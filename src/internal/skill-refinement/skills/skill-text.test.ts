@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeIntake } from '../feedback/intake';
 
-import { applyEdits, lineBudgetOf, shaOf, SkillFiles, SkillFilesLive, skillsTextSha, syncedEditOf, type SyncedSkills } from './skill-text';
+import { applyEdits, lineBudgetOf, pointedSections, sectionsOf, sentencesRemoved, shaOf, SkillFiles, SkillFilesLive, skillsTextSha, syncedEditOf, type PullWait, type SyncedSkills } from './skill-text';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-text-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -30,9 +30,11 @@ const skillsFolder = (name: string, editedAt: Date) => {
 /** The synced list holding the skill, last edited at `at` on `machine`. */
 const listed = (at: Date, machine: string): SyncedSkills => async () => [{ name: 'jive', files: 15, editedAt: at.getTime(), editedBy: machine }];
 
-const install = (skills: string, list: SyncedSkills) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(function* () {
-  return yield* files.install({ skill: 'jive', draftedOn: shaOf(TEXT), newText: `${TEXT}- a new rule\n`, history: '## A new rule', example: { name: 'x.md', text: 'x' }, evalCase: { file: 'case-01.json', json: '{}' } });
-})).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedSkills: list })))));
+const NO_WAIT = { tries: 0, interval: '0 millis' } as const;
+
+const install = (skills: string, list: SyncedSkills, pullWait: PullWait = NO_WAIT) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(function* () {
+  return yield* files.install({ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- a new rule\n`, history: '## A new rule', example: { name: 'x.md', text: 'x' }, evalCase: { file: 'case-01.json', json: '{}' } });
+})).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedSkills: list, pullWait })))));
 
 test('an install on a copy that has not pulled the latest synced edit of the skill is refused', async () => {
   const pulledAt = new Date(Date.now() - 120_000);
@@ -53,15 +55,42 @@ test('an install on a copy that holds the latest synced edit is written', async 
   expect(fs.readFileSync(path.join(skills, 'jive', 'SKILL.md'), 'utf8')).toContain('a new rule');
 });
 
-test('a synced edit from another machine that replaced the installed text fails the install check', async () => {
+test('a synced edit from another machine that replaced the installed text fails the install check as a changed skill, which the workflow installs on again', async () => {
   const skills = skillsFolder('overwritten', new Date());
   const since = Date.now() - 1000;
   const check = (sha: string) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(() => files.confirmSynced({ skill: 'jive', since, afterSha: sha }))).pipe(
     Effect.provide(SkillFilesLive({ root: skills, syncedSkills: listed(new Date(), 'fox') })),
   )));
   const replaced = await check(shaOf('the text the install wrote'));
-  expect(Result.isFailure(replaced) && replaced.failure.reason).toContain('an edit from fox replaced it');
+  expect(Result.isFailure(replaced) && replaced.failure).toMatchObject({ _tag: 'SkillChangedError', reason: expect.stringContaining('an edit from fox replaced it') });
   expect(Result.isSuccess(await check(shaOf(TEXT)))).toBe(true);
+});
+
+test('an install waits for this copy to pull the latest synced edit, then finds the skill changed and writes nothing', async () => {
+  const pulledAt = new Date(Date.now() - 120_000);
+  const skills = skillsFolder('pulled-while-waiting', pulledAt);
+  const skillFile = path.join(skills, 'jive', 'SKILL.md');
+  const editedAt = new Date(pulledAt.getTime() + 60_000);
+  let reads = 0;
+  // The second read of the list comes after skill-sync pulled the edit, which takes the server's edit time.
+  const list: SyncedSkills = async () => {
+    if (++reads === 2) { fs.writeFileSync(skillFile, `${TEXT}- a rule from fox\n`); fs.utimesSync(skillFile, editedAt, editedAt); }
+    return listed(editedAt, 'fox')();
+  };
+  const result = await install(skills, list, { tries: 3, interval: '10 millis' });
+  expect(Result.isFailure(result) && result.failure).toMatchObject({ _tag: 'SkillChangedError' });
+  expect(fs.readFileSync(skillFile, 'utf8')).toBe(`${TEXT}- a rule from fox\n`);
+  expect(fs.existsSync(path.join(skills, 'jive', 'examples', 'x.md'))).toBe(false);
+});
+
+test('the same install written twice, as after a changed skill, adds one history entry', async () => {
+  const pulledAt = new Date(Date.now() - 120_000);
+  const skills = skillsFolder('installed-twice', pulledAt);
+  expect(Result.isSuccess(await install(skills, listed(pulledAt, 'rose')))).toBe(true);
+  // Another machine's edit replaced the text; the workflow installs the same change on it again.
+  fs.writeFileSync(path.join(skills, 'jive', 'SKILL.md'), TEXT);
+  expect(Result.isSuccess(await install(skills, listed(pulledAt, 'rose')))).toBe(true);
+  expect(fs.readFileSync(path.join(skills, 'jive', 'history.md'), 'utf8').split('## A new rule').length - 1).toBe(1);
 });
 
 test("the synced list gives a skill's last edit and its machine, and none for a skill with no files", () => {
@@ -104,4 +133,29 @@ test("one hash of the skills' text, which changes with any skill's text and with
   expect(skillsTextSha(skills)).toBe(before);
   fs.appendFileSync(path.join(skills, 'b', 'SKILL.md'), '- a rule\n');
   expect(skillsTextSha(skills)).not.toBe(before);
+});
+
+test("a section that points to another skill's section for a rule names that section and its subsections, and only those", () => {
+  const sections = [
+    ...sectionsOf('senior-swe', '## 1. Do what was asked\n### Communicating precisely\nReply shape, length, links and **Blocked on you**: `agentic-collaboration` section 2. Engineering writing adds:\n- Plain names.\n## 2. Decide and act\n- Rule 2 of `senior-swe` section 1 is its own.\n'),
+    ...sectionsOf('agentic-collaboration', '## 2. Replies\nHow replies read.\n### Blocked on you\n- Number each item.\n## 20. Other\n- Not section 2.\n## 3. Proof\n- Prove claims.\n'),
+  ];
+  const at = (label: string) => sections.find((s) => s.label === label)!;
+  expect(pointedSections(at('senior-swe § 1. Do what was asked › Communicating precisely'), sections).map((s) => s.label))
+    .toEqual(['agentic-collaboration § 2. Replies', 'agentic-collaboration § 2. Replies › Blocked on you']);
+  // A pointer to its own skill is not followed: Classify already chose among that skill's sections.
+  expect(pointedSections(at('senior-swe § 2. Decide and act'), sections)).toEqual([]);
+  expect(pointedSections(at('agentic-collaboration § 3. Proof'), sections)).toEqual([]);
+});
+
+test('a sentence a change takes out counts as removed only when no synced skill holds its words after it', () => {
+  const before = '## 1. Replies\n- **Blocked on you numbers never change** before the old ones are settled. Keep each item short and plain.\n- Link every reference.\n';
+  // Deleted outright: removed. Its neighbour on the line, and the short line, are not.
+  expect(sentencesRemoved({ before, after: '## 1. Replies\n- Keep each item short and plain.\n- Link every reference.\n', elsewhere: '' }))
+    .toEqual(['Blocked on you numbers never change before the old ones are settled']);
+  // Already in another skill, in other markdown: not removed.
+  expect(sentencesRemoved({ before, after: '## 1. Replies\n- Keep each item short and plain.\n', elsewhere: '1. Blocked on you numbers never change before the old ones are settled: always.' })).toEqual([]);
+  // Reworded in place, so its words differ: removed, for Jev to judge whether the new text still requires it.
+  expect(sentencesRemoved({ before, after: before.replace('never change', 'stay fixed'), elsewhere: '' }))
+    .toEqual(['Blocked on you numbers never change before the old ones are settled']);
 });

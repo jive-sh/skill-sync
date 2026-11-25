@@ -168,6 +168,15 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
+- **Edits made while a run works:** a run takes minutes, and the skill it changes can be edited meanwhile, by hand or
+  by another machine's install pulled here. Install applies the winner's exact replacements to the skill's text as it
+  is then, so every edit outside the lines the winner replaces is kept, and runs the rule-deletion check again on that
+  text. It first waits up to two minutes for this copy to pull an edit the server lists but this copy lacks, and writes
+  only if the text is still the one it built on; an edit landing during the write, or another machine's later edit
+  replacing it afterwards, makes it install again on the new text, up to three times. When an edit has changed the
+  lines the winner replaces, nothing is installed, and the item's next run drafts on the new text. Still open:
+  skill-sync keeps the later of two edits to a file, so a `history.md` entry two machines append within one sync cycle
+  loses one of them, and two machines can pick the same A/B case number.
 - A machine with no copy of the skill, or no `claude` CLI, runs no workflow; the dashboard says which.
 
 ## Configuration

@@ -4,10 +4,12 @@
  *   Pick              takes the head of the intake's queue.
  *   Calibrate judge   Jev, the judge of reply cases, grades the original replies Alex objected to (and the one he called
  *                     good) once per judge version; agreeing with him less often than the Opus judge did ends the run here.
- *   Classify          Jev names the skill section the item is about, and whether it is new, a repeat or a correction.
+ *   Classify          Jev names the skill section the item is about, and whether it is new, a repeat or a correction;
+ *                     a section that points to another skill's section for the rule is asked again with those sections.
  *   Draft             the generative model reads only that skill (with its line budget, where it states a cap), its
  *                     example names, its rules for changing skills and the item, and writes candidate edits, the item's
- *                     example and its A/B case.
+ *                     example and its A/B case. A candidate applies when its edits do, and every sentence it takes out
+ *                     that no synced skill holds after it is still required by its new text, as Jev judges.
  *   Choose examples   Jev names the section that owns each A/B case's failure; the changed section's cases, and the
  *                     item's own, are tested.
  *   A/B               for each chosen case, the generative model writes the reply under the current text and under
@@ -15,7 +17,8 @@
  *   Judge             each reply goes to its case kind's judge: an action case to the Opus judge, a reply case to Jev;
  *                     candidates are ranked by their passes.
  *   Install           the best candidate that fails no case the current text passes is written to the synced skill,
- *                     then skill-sync's synced list must show the skill edited after the install.
+ *                     rebased on any edit made to it since Draft, then skill-sync's synced list must show the skill
+ *                     edited after the install.
  *
  * With no winner (or no candidate that applies), Draft writes new candidates once more in the same run, reading why each
  * reply failed, against the same case; the current text's replies and verdicts are reused, so only the new candidates
@@ -33,7 +36,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Jev } from '../jev/interface';
 import { Writer, type WriterSpend } from '../writer/interface';
-import { applyEdits, lineBudgetOf, shaOf, SkillFiles, type SkillSection } from '../skills/skill-text';
+import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, SkillFiles, type SkillEdit, type SkillSection } from '../skills/skill-text';
 import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
@@ -49,6 +52,8 @@ export const CANDIDATES = 2;
 export const DRAFT_ROUNDS = 2;
 /** Writer calls at once. */
 const WRITERS_AT_ONCE = 4;
+/** Installs per run on the skill's latest text, when an edit lands while one is being written or replaces it afterwards. */
+const INSTALL_TRIES = 3;
 
 export interface SkillRefinementDeps {
   readonly platform: WorkflowPlatform<'skills', never>;
@@ -81,7 +86,7 @@ const Ranked = Schema.Struct({
   winner: Schema.NullOr(Schema.Finite),
   why: Schema.String,
 });
-const InstalledStep = Schema.Struct({ skill: Schema.String, wordsBefore: Schema.Finite, wordsAfter: Schema.Finite, files: Schema.Array(Schema.String), syncListLine: Schema.String });
+const InstalledStep = Schema.Struct({ skill: Schema.String, wordsBefore: Schema.Finite, wordsAfter: Schema.Finite, files: Schema.Array(Schema.String), rebased: Schema.Boolean, syncListLine: Schema.String });
 export const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
 export type Outcome = typeof Outcome.Type;
 
@@ -107,6 +112,43 @@ const recordWriterSpend = (id: string, spend: WriterSpend) => Effect.flatMap(Age
 const recordJevSpend = (id: string, model: string, inputTokens: number, outputTokens: number) => Effect.flatMap(AgentStep, (step) => Effect.sync(() => {
   step.usage(id, model, { input_tokens: inputTokens, output_tokens: outputTokens });
 }));
+
+/** How likely Jev must find it that a removed sentence's requirement is still stated, for the change to keep it. */
+const KEPT_REQUIREMENT_CUT = 0.5;
+
+/**
+ * Whether a drafted candidate may be tested and installed: its edits apply to the skill's text, and every sentence it
+ * takes out that no synced skill holds after it is still required by the text that replaced it, as Jev judges. Deleting a
+ * rule he set needs his yes (autonomous-skill-refinement § 3 rule 4); on 2026-11-20 a candidate that moved his numbering
+ * rule out of senior-swe "with" an edit to agentic-collaboration installed the deletion alone, as a change to one skill does.
+ */
+const checkCandidate = (input: { readonly current: string; readonly elsewhere: string; readonly edits: ReadonlyArray<SkillEdit> }) => Effect.gen(function* () {
+  const applied = applyEdits(input.current, input.edits);
+  if (Result.isFailure(applied)) return { applies: false, why: applied.failure };
+  const removed = sentencesRemoved({ before: input.current, after: applied.success, elsewhere: input.elsewhere });
+  if (removed.length === 0) return { applies: true, why: 'applies' };
+  const jev = yield* Jev;
+  const asked = yield* jev.ask({
+    state: { removed_sentences: removed, text_that_replaced_them: input.edits.map((e) => e.replace).join('\n\n') },
+    questions: Object.fromEntries(removed.map((sentence, i) => [`kept_${i}`, { type: 'noul' as const, instructions: { question: 'Does the text that replaced them still require what this removed sentence requires?', focus: sentence } }])),
+  });
+  yield* recordJevSpend('draft kept rules', asked.model, asked.inputTokens, asked.outputTokens);
+  const lost = removed.filter((_, i) => (asked.answers[`kept_${i}`] as number) < KEPT_REQUIREMENT_CUT);
+  return lost.length === 0
+    ? { applies: true, why: 'applies' }
+    : { applies: false, why: `it deletes a rule no synced skill states after it, which needs his yes: "${lost[0]}"${lost.length > 1 ? ` and ${lost.length - 1} more` : ''}` };
+});
+
+/**
+ * The candidates A/B tests: those Draft found may be tested, as edits of the skill's text now, each under the number Draft
+ * gave it (`version`), which Judge ranks it by and Install takes the winner by, whichever others stop applying. Pure.
+ */
+const testedVersions = (input: { readonly reply: DraftReply; readonly drafted: typeof Drafted.Type; readonly current: string }) =>
+  input.reply.candidates.flatMap((c, i) => {
+    if (input.drafted.candidates[i]?.applies !== true) return [];
+    const applied = applyEdits(input.current, c.edits);
+    return Result.isSuccess(applied) ? [{ candidate: c, version: i + 1, text: applied.success }] : [];
+  });
 
 /** Every section of the skills as Jev chooses among them: its label, and its opening as what it means. Pure. */
 const sectionCriteria = (sections: ReadonlyArray<{ readonly label: string; readonly text: string }>) => Object.fromEntries(sections.map((x) => [x.label, x.text.slice(0, 600)]));
@@ -225,7 +267,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const CALIBRATE = defineStep({ name: 'Calibrate judge', agent: true, shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
   const AB = defineStep({ name: 'A/B', agent: true, at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
   const JUDGE = defineStep({ name: 'Judge', agent: true, at, description: 'Each reply is judged by its case kind\'s judge (an action case by the Opus judge, a reply case by Jev), and the candidates are ranked.', success: Ranked, reason: (r) => r.why });
-  const INSTALL = defineStep({ name: 'Install', agent: false, at, description: 'Writes the winner to the synced skill and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
+  const INSTALL = defineStep({ name: 'Install', agent: true, at, description: 'Writes the winner to the synced skill, rebased on any edit made since Draft (Jev re-checks a rebased change for deleted rules), and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
 
   /** Pick: the queue's head, the platform's order. */
   const pick = (run: string) => Effect.map(queueNow({ workflow: WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
@@ -240,7 +282,16 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     });
     yield* recordJevSpend('classify section', where.model, where.inputTokens, where.outputTokens);
     const placed = placeBySkill({ probabilities: where.answers.section.probabilities, sections });
-    const section = sections.find((s) => s.label === placed.section)!;
+    const placedSection = sections.find((s) => s.label === placed.section)!;
+    // A section that points to another skill's section for a rule does not hold it: Jev chooses again among it and those.
+    const pointed = pointedSections(placedSection, sections);
+    const holder = pointed.length === 0 ? null : yield* jev.ask({
+      state: { feedback_item: text },
+      questions: { section: { type: 'choice', instructions: 'Which of these sections holds the rule this feedback is about, the one a change for it would edit? A section that only points to another skill\'s section for the rule does not hold it.', criteria: sectionCriteria([placedSection, ...pointed]) } },
+    });
+    if (holder !== null) yield* recordJevSpend('classify pointed section', holder.model, holder.inputTokens, holder.outputTokens);
+    const section = holder === null ? placedSection : sections.find((s) => s.label === holder.answers.section.choice)!;
+    const sectionConfidence = holder === null ? placed.sectionProbability : holder.answers.section.confidence;
     const kind = yield* jev.ask({
       state: { feedback_item: text, the_section_now: section.text },
       questions: { kind: { type: 'choice', instructions: 'What is this feedback, against the section as it reads now?', criteria: {
@@ -250,7 +301,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       } } },
     });
     yield* recordJevSpend('classify kind', kind.model, kind.inputTokens, kind.outputTokens);
-    return { skill: section.skill, section: section.label, sectionConfidence: placed.sectionProbability, kind: kind.answers.kind.choice, kindConfidence: kind.answers.kind.confidence, jevModel: kind.model };
+    return { skill: section.skill, section: section.label, sectionConfidence, kind: kind.answers.kind.choice, kindConfidence: kind.answers.kind.confidence, jevModel: kind.model };
   });
 
   /**
@@ -283,14 +334,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const reply: DraftReply = earlier === null
       ? yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(DraftReply))(jsonIn(written.text)), (e) => `the draft was not the JSON asked for: ${e.message}`)
       : { ...earlier.reply, candidates: (yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(RevisedCandidates))(jsonIn(written.text)), (e) => `round ${input.round}'s draft was not the JSON asked for: ${e.message}`)).candidates };
+    const elsewhere = (yield* files.sections()).filter((x) => x.skill !== input.classified.skill).map((x) => x.text).join('\n');
     const file = path.join(runFolder(deps.folders, input.run), roundFile('draft', input.round));
     yield* writeJson(file, { ...reply, skill: input.classified.skill, draftedOn: target.sha, raw: written.text });
     return {
       skill: input.classified.skill, draftedOn: target.sha, file, costUsd: written.spend.costUsd,
-      candidates: reply.candidates.map((c) => {
-        const applied = applyEdits(target.text, c.edits);
-        return { summary: c.summary, applies: Result.isSuccess(applied), why: Result.isSuccess(applied) ? 'applies' : applied.failure };
-      }),
+      candidates: yield* Effect.forEach(reply.candidates, (c) => Effect.map(checkCandidate({ current: target.text, elsewhere, edits: c.edits }), (checked) => ({ summary: c.summary, ...checked }))),
     };
   });
 
@@ -373,10 +422,10 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return result;
   });
 
-  /** Every (case, version, sample) to write: version 0 is the current text, 1.. the candidates that apply. */
-  const abJobs = (input: { readonly reply: DraftReply; readonly current: string; readonly cases: ReadonlyArray<typeof EvalCase.Type> }) => {
-    const versions = [input.current, ...input.reply.candidates.flatMap((c) => { const r = applyEdits(input.current, c.edits); return Result.isSuccess(r) ? [r.success] : []; })];
-    return input.cases.flatMap((c) => versions.flatMap((text, version) => Array.from({ length: SAMPLES }, (_, sample) => ({ c, version, text, sample }))));
+  /** Every (case, version, sample) to write: version 0 is the current text, then each candidate that applies under its number from Draft. */
+  const abJobs = (input: { readonly reply: DraftReply; readonly drafted: typeof Drafted.Type; readonly current: string; readonly cases: ReadonlyArray<typeof EvalCase.Type> }) => {
+    const versions = [{ version: 0, text: input.current }, ...testedVersions(input)];
+    return input.cases.flatMap((c) => versions.flatMap(({ version, text }) => Array.from({ length: SAMPLES }, (_, sample) => ({ c, version, text, sample }))));
   };
 
   type WrittenReply = { readonly case: typeof EvalCase.Type; readonly version: number; readonly sample: number; readonly reply: string; readonly costUsd: number };
@@ -389,7 +438,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const all = yield* readCases(evalCasesFolder(deps.folders));
     const cases = [...all.filter((c) => input.chosen.cases.includes(c.id)), itemCase(reply, `this item (${input.item})`)];
     const reused = input.currentTextReplies === null ? [] : (yield* readJson<ReadonlyArray<WrittenReply>>(input.currentTextReplies)).filter((w) => w.version === 0);
-    const jobs = abJobs({ reply, current, cases }).filter((j) => reused.length === 0 || j.version !== 0);
+    const jobs = abJobs({ reply, drafted: input.drafted, current, cases }).filter((j) => reused.length === 0 || j.version !== 0);
     const written = yield* Effect.forEach(jobs, (j) => Effect.gen(function* () {
       const w = yield* writer.write({ system: writerSystem(input.drafted.skill, j.text), prompt: writerPrompt(j.c) });
       yield* recordWriterSpend(`${input.round === 1 ? '' : `round ${input.round} `}${j.c.id} v${j.version} s${j.sample}`, w.spend);
@@ -430,20 +479,43 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return { file, ...ranked, why };
   });
 
+  /**
+   * Installs the winner on the skill's text as it is now, which may hold edits made since Draft read it (here, or pulled
+   * from another machine): the winner's exact replacements are applied to that text, so every edit outside the lines it
+   * replaces is kept. On rebased text the rule-deletion check runs again. An edit landing during the install, or one from
+   * another machine replacing it afterwards, rebases it again, up to `INSTALL_TRIES` times. A winner whose lines another
+   * edit has changed no longer applies, and the item's next run drafts on the new text.
+   */
   const install = (input: { readonly item: string; readonly run: string; readonly drafted: typeof Drafted.Type; readonly winner: number }) => Effect.gen(function* () {
     const files = yield* SkillFiles;
     const reply = yield* readJson<DraftReply>(input.drafted.file);
-    const current = yield* files.skillText(input.drafted.skill);
-    const applying = reply.candidates.filter((c) => Result.isSuccess(applyEdits(current.text, c.edits)));
-    const chosen = applying[input.winner - 1]!;
-    const newText = yield* Effect.mapError(Effect.fromResult(applyEdits(current.text, chosen.edits)), (why) => `the winner no longer applies: ${why}`);
+    const winner = reply.candidates[input.winner - 1];
+    if (winner === undefined) return yield* Effect.fail(`Draft wrote no candidate ${input.winner}`);
+    // Chosen once, so a retry rewrites this case instead of taking the next free number.
     const caseFile = nextCaseFile(fs.readdirSync(evalCasesFolder(deps.folders)));
     const evalCase = itemCase(reply, caseFile.replace(/\.json$/, ''));
-    const before = Date.now();
-    const installed = yield* files.install({ skill: input.drafted.skill, draftedOn: input.drafted.draftedOn, newText, history: reply.history, example: reply.example, evalCase: { file: caseFile, json: JSON.stringify(evalCase, null, 1) } });
-    const syncListLine = yield* files.confirmSynced({ skill: input.drafted.skill, since: before, afterSha: installed.afterSha });
-    yield* deps.intake.recordInstalled(input.item, { item: input.item, run: input.run, rule: chosen.summary, ...installed, syncListLine, at: new Date().toISOString() });
-    return { skill: installed.skill, wordsBefore: installed.wordsBefore, wordsAfter: installed.wordsAfter, files: installed.files, syncListLine };
+    for (let tries = 1; ; tries++) {
+      const current = yield* files.skillText(input.drafted.skill);
+      const rebased = current.sha !== input.drafted.draftedOn;
+      const applied = rebased
+        ? yield* checkCandidate({ current: current.text, elsewhere: (yield* files.sections()).filter((x) => x.skill !== input.drafted.skill).map((x) => x.text).join('\n'), edits: winner.edits })
+        : { applies: true, why: 'applies' };
+      if (!applied.applies) return yield* Effect.fail(`skill ${input.drafted.skill} changed since Draft, and the winner, candidate ${input.winner}, no longer applies to it: ${applied.why}`);
+      const newText = Result.getOrThrow(applyEdits(current.text, winner.edits));
+      const before = Date.now();
+      const attempt = yield* Effect.result(Effect.gen(function* () {
+        const installed = yield* files.install({ skill: input.drafted.skill, onSha: current.sha, newText, history: reply.history, example: reply.example, evalCase: { file: caseFile, json: JSON.stringify(evalCase, null, 1) } });
+        const syncListLine = yield* files.confirmSynced({ skill: input.drafted.skill, since: before, afterSha: installed.afterSha });
+        return { installed, syncListLine };
+      }));
+      if (Result.isFailure(attempt)) {
+        if (attempt.failure._tag === 'SkillChangedError' && tries < INSTALL_TRIES) continue;
+        return yield* Effect.fail(attempt.failure.reason);
+      }
+      const { installed, syncListLine } = attempt.success;
+      yield* deps.intake.recordInstalled(input.item, { item: input.item, run: input.run, rule: winner.summary, draftedOn: input.drafted.draftedOn, rebased, ...installed, syncListLine, at: new Date().toISOString() });
+      return { skill: installed.skill, wordsBefore: installed.wordsBefore, wordsAfter: installed.wordsAfter, files: installed.files, rebased, syncListLine };
+    }
   });
 
   const workflow = defineWorkflow<Outcome>({

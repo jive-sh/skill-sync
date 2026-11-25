@@ -380,3 +380,101 @@ test("Draft is told the skill's line budget when the skill states a cap, and not
   expect(revised).toContain('over its own cap of 200');
   expect(revised).toContain('cap of 200, so it has no room');
 });
+
+test("a candidate that deletes a rule no synced skill states after it is never tested or installed, and the next Draft reads why", async () => {
+  const folders = setUp('deletes-a-rule');
+  const skillFile = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+  const before = fs.readFileSync(skillFile, 'utf8');
+  const drafts: string[] = [];
+  let replies = 0;
+  // Each draft moves the rule "into another skill" the way the 2026-11-20 candidate did: by deleting it from this one.
+  const movingWriter: IWriter = { *write(input) {
+    // The calibration's Opus judge grades as in every other run.
+    if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
+    if (input.prompt.includes('Return only JSON: {"candidates"') || input.prompt.includes('Why none of them won')) {
+      drafts.push(input.prompt);
+      return { spend, text: JSON.stringify({
+        candidates: [{ summary: 'moves the rule to autonomous-skill-refinement; that edit must install with this one', edits: [{ find: `${RULE}\n`, replace: '' }] }],
+        history: '## Reply before any tool call\n2026-11-20: moved.',
+        example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
+        eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
+      }) };
+    }
+    replies++;
+    return { spend, text: 'GOOD reply first' };
+  } };
+  // Jev finds the removed rule nowhere in the text that replaced it (none).
+  const keptAsked: string[] = [];
+  const strictJev: IJev = { *ask(input) {
+    const asked = yield* fakeJev.ask(input);
+    const answers = { ...(asked.answers as Record<string, unknown>) };
+    for (const key of Object.keys(answers)) if (key.startsWith('kept_')) { keptAsked.push(JSON.stringify(input.state)); answers[key] = 0.05; }
+    return { ...asked, answers: answers as never };
+  } };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, strictJev), Layer.succeed(Writer, movingWriter), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [] })),
+  );
+  await service.runtime.runPromise(Effect.void);
+  await service.turn();
+  for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+  expect(outcomesOf(folders)[0]).toBe('after 2 drafts, no candidate applies: it deletes a rule no synced skill states after it, which needs his yes: "Reply before any tool call"');
+  expect(keptAsked[0]).toContain('Reply before any tool call');
+  expect(drafts[1]).toContain('it deletes a rule no synced skill states after it');
+  expect(replies).toBe(0);
+  expect(fs.readFileSync(skillFile, 'utf8')).toBe(before);
+  void service.runtime.dispose();
+}, 150_000);
+
+/** The fake writer, which also edits the skill as another machine's pulled edit would, at the first Opus judge call: after A/B, before Install. */
+const editingWriter = (input: { readonly skillFile: string; readonly edit: (text: string) => string }): IWriter => {
+  let edited = false;
+  return {
+    *write(call) {
+      const written = yield* fakeWriter.write(call);
+      // Calibration grades an original with the same prompt, before Draft has made the run's folder.
+      if (!edited && call.prompt.startsWith('Grade what an agent decided') && fs.existsSync(path.join(path.dirname(input.skillFile), '..', '..', 'local', 'runs'))) {
+        edited = true;
+        fs.writeFileSync(input.skillFile, input.edit(fs.readFileSync(input.skillFile, 'utf8')));
+      }
+      return written;
+    },
+  };
+};
+
+const editingService = (input: { readonly folders: WorkflowFolders; readonly edit: (text: string) => string }) => makeService(
+  { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
+  Layer.mergeAll(
+    Layer.succeed(Jev, fakeJev),
+    Layer.succeed(Writer, editingWriter({ skillFile: path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md'), edit: input.edit })),
+    SkillFilesLive({ root: input.folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+  ),
+);
+
+test('an edit made to the skill after Draft, outside the lines the winner replaces, is kept: the winner installs on top of it', async () => {
+  const folders = setUp('rebased-install');
+  const service = editingService({ folders, edit: (text) => text.replace('- Test before installing.', '- Test before installing, on every machine.') });
+  await service.runtime.runPromise(Effect.void);
+  await service.turn();
+  const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
+  for (let waited = 0; !fs.existsSync(record) && waited < 60_000; waited += 250) await Bun.sleep(250);
+  expect(fs.existsSync(record)).toBe(true);
+  const skill = fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), 'utf8');
+  expect(skill).toContain(BETTER);
+  expect(skill).toContain('- Test before installing, on every machine.');
+  expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({ rebased: true, rule: 'makes the rule prominent' });
+  void service.runtime.dispose();
+}, 90_000);
+
+test('an edit made to the skill after Draft, to the lines the winner replaces, is never overwritten: nothing installs, and the item stays queued saying why', async () => {
+  const folders = setUp('conflicting-edit');
+  const theirs = '- Reply before any tool call, and before any skill read.';
+  const service = editingService({ folders, edit: (text) => text.replace(RULE, theirs) });
+  await service.runtime.runPromise(Effect.void);
+  await service.turn();
+  for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+  expect(outcomesOf(folders)[0]).toContain('changed since Draft, and the winner, candidate 1, no longer applies to it');
+  expect(fs.existsSync(path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json'))).toBe(false);
+  expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), 'utf8')).toContain(theirs);
+  void service.runtime.dispose();
+}, 90_000);

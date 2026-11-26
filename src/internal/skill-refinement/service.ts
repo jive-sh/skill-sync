@@ -53,6 +53,8 @@ export interface ServiceConfig {
   readonly opusActionJudgeGrades: ReadonlyArray<{ readonly case: string; readonly pass: boolean }>;
   /** Every intake the items are read from (`machineIntakeFolders`). */
   readonly intakes: ReadonlyArray<string>;
+  /** The time now, unix seconds, which decides when a failed item runs again (`retry.ts`); a test gives its own clock. */
+  readonly now?: () => number;
 }
 
 /**
@@ -82,11 +84,12 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   // Everything a run reads beyond the item: an item that ended without an install runs again once any of it changes.
   // A key put in place queues the items its absence stopped; a change to Draft or the judge queues every item that
   // ended under the old one; an edit to a skill (an install, another machine's edit pulled) queues those that would draft on it.
+  const now = config.now ?? (() => Date.now() / 1000);
   const configFingerprint = () => JSON.stringify({
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
     jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, writer: config.writerModel, account: config.claudeConfigDir,
   });
-  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint });
+  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now });
   const layer = pipe(
     maintenance.layer as Layer.Layer<never>,
     Layer.provideMerge(ClusterWorkflowEngine.layer),
@@ -130,8 +133,17 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   }, TURN_LIMIT_MS);
   const kick = () => { void turn().catch((e: unknown) => console.error(`[keep running] ${describeFailure(e)}`)); };
   platform.steps.onRunEnded(kick);
+  // A retry time passing (`retry.ts`) changes an item's inputs with no note, listing or edit to announce it: the waiting
+  // Pick is woken for it. The first check covers every time already passed, so a restart picks up what fell due while down.
+  let retriesCheckedTo = 0;
+  const wakeDueRetries = async () => {
+    const to = now();
+    const due = await runtime.runPromise(maintenance.retryFallsDue({ from: retriesCheckedTo, to }));
+    retriesCheckedTo = to;
+    if (due) platform.wakes.wakePicksOf(WORKFLOW, "a failed item's retry time passed");
+  };
 
-  return { platform, intake, runtime, turn, kick };
+  return { platform, intake, runtime, turn, kick, wakeDueRetries };
 };
 
 /** What the live modules need beyond the service's configuration: the `claude` CLI, and skill-sync's synced list. */
@@ -239,8 +251,12 @@ export const startSkillRefinement = async (input: {
   for (const skill of fs.readdirSync(copy.folders.skills).filter((d) => fs.existsSync(path.join(copy.folders.skills, d, 'SKILL.md')))) {
     fs.watch(path.join(copy.folders.skills, skill), (_, file) => { if (file === 'SKILL.md') service.platform.wakes.wakePicksOf(WORKFLOW, `skill ${skill} changed`); });
   }
-  setInterval(service.kick, KEEP_RUNNING_EVERY_SECONDS * 1000);
-  service.kick();
+  const keepRunning = () => {
+    void service.wakeDueRetries().catch((e: unknown) => console.error(`[skill refinement] could not check for retries due: ${describeFailure(e)}`));
+    service.kick();
+  };
+  setInterval(keepRunning, KEEP_RUNNING_EVERY_SECONDS * 1000);
+  keepRunning();
 
   const { platform } = service;
   // Each queue counted when it may have changed, for the dashboard's queues over time; only the process running the workflow records them.

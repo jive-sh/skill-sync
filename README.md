@@ -168,6 +168,11 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
+- **When a failed item runs again:** an item whose run ends without an install waits until something it runs on
+  changes (its text, a skill, Draft or the judge). A failure of a service outside it changes none of those, so it carries
+  a retry time instead: a Claude usage limit at the reset its message states (an hour on when it states none), any other
+  failure of Jev or the generative model an hour on. The daemon checks every minute and runs the item again once that
+  time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`).
 - **Edits made while a run works:** a run takes minutes, and the skill it changes can be edited meanwhile, by hand or
   by another machine's install pulled here. Install applies the winner's exact replacements to the skill's text as it
   is then, so every edit outside the lines the winner replaces is kept, and runs the rule-deletion check again on that

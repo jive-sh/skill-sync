@@ -8,7 +8,7 @@ import { Effect, Layer } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
-import { Writer, type IWriter } from '../writer/interface';
+import { Writer, WriterError, type IWriter } from '../writer/interface';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
@@ -478,3 +478,49 @@ test('an edit made to the skill after Draft, to the lines the winner replaces, i
   expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), 'utf8')).toContain(theirs);
   void service.runtime.dispose();
 }, 90_000);
+
+test('an item that hit a usage limit waits until the reset the limit states, then runs again and installs', async () => {
+  const folders = setUp('usage-limit-retry');
+  let clock = Date.now() / 1000;
+  let limited = true;
+  const limitedWriter: IWriter = {
+    *write(call) {
+      if (limited && call.prompt.includes('Return only JSON: {"candidates"')) {
+        limited = false;
+        return yield* new WriterError({ reason: "claude failed: You've hit your weekly limit · resets 6am (UTC)" });
+      }
+      return yield* fakeWriter.write(call);
+    },
+  };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
+    Layer.mergeAll(
+      Layer.succeed(Jev, fakeJev),
+      Layer.succeed(Writer, limitedWriter),
+      SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+    ),
+  );
+  await service.runtime.runPromise(Effect.void);
+  await service.turn();
+  for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+  expect(outcomesOf(folders)[0]).toContain("You've hit your weekly limit");
+
+  // The platform stamps the outcome with the real time: the reset is the next 6am UTC after it.
+  const failedAt = new Date();
+  const reset = Date.UTC(failedAt.getUTCFullYear(), failedAt.getUTCMonth(), failedAt.getUTCDate(), 6) / 1000 + (failedAt.getUTCHours() >= 6 ? 24 * 3600 : 0);
+
+  // Before the reset nothing it runs on has changed: a wake finds nothing to take.
+  clock = reset - 60;
+  await service.wakeDueRetries();
+  service.platform.wakes.wakePicksOf(WORKFLOW, 'test');
+  await Bun.sleep(3000);
+  expect(outcomesOf(folders)).toHaveLength(1);
+
+  // At the reset the waiting Pick is woken, takes the item again, and this time it installs.
+  clock = reset + 30;
+  await service.wakeDueRetries();
+  const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
+  for (let waited = 0; !fs.existsSync(record) && waited < 60_000; waited += 250) await Bun.sleep(250);
+  expect(fs.existsSync(record)).toBe(true);
+  void service.runtime.dispose();
+}, 150_000);

@@ -40,6 +40,7 @@ import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, Ski
 import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
+import { retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
 /** The skill that owns this process: Draft reads its rules for a good change on each run. */
@@ -65,6 +66,8 @@ export interface SkillRefinementDeps {
   readonly opusActionJudgeGrades: ReadonlyArray<{ readonly case: string; readonly pass: boolean }>;
   /** What decides a task's inputs beyond its own text: the judge's and writer's versions, and whether Jev is reachable. */
   readonly configFingerprint: () => string;
+  /** The time now, unix seconds: when a failed item's retry time has passed (`retry.ts`). */
+  readonly now: () => number;
 }
 
 const Classified = Schema.Struct({ skill: Schema.String, section: Schema.String, sectionConfidence: Schema.Finite, kind: Schema.String, kindConfidence: Schema.Finite, jevModel: Schema.String });
@@ -518,16 +521,37 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     }
   });
 
+  /** An item's outcomes, oldest first, as the platform noted them. */
+  const outcomesOf = (item: string) => Effect.map(
+    Effect.orElseSucceed(deps.platform.tasks.taskNotes({ workflow: WORKFLOW, item }), () => []),
+    (notes): ReadonlyArray<NotedOutcome> => notes.filter((n) => n.kind === 'outcome').map((n) => ({ why: n.why, at: n.at })),
+  );
+
+  /** Whether an open item's retry time falls after `from` and by `to` (unix seconds): its waiting Pick is woken then, as nothing else wakes it. */
+  const retryFallsDue = (input: { readonly from: number; readonly to: number }) => Effect.orElseSucceed(Effect.gen(function* () {
+    for (const id of yield* deps.intake.open()) {
+      const newest = (yield* outcomesOf(id)).at(-1);
+      const at = newest === undefined ? null : retryAt(newest);
+      if (at !== null && at > input.from && at <= input.to) return true;
+    }
+    return false;
+  }), () => false);
+
   const workflow = defineWorkflow<Outcome>({
     phase: 'skills', at, item: 'feedback item', finishedWord: 'installed',
     description: 'Turns each feedback item into a tested change to the synced skills.',
     steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, AB, JUDGE, INSTALL],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), (open) => ({ lines: [{ label: 'feedback items to install', items: open }], waits: [] })), () => ({ lines: [], waits: [] })),
+    // An item that failed on Jev or the generative model also runs on the retry time that failure gives it (`retry.ts`).
     taskInputs: () => Effect.orElseSucceed(Effect.gen(function* () {
       const open = yield* deps.intake.open();
+      const now = deps.now();
       const out = new Map<string, { readonly fingerprint: string }>();
-      for (const id of open) out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}`) });
+      for (const id of open) {
+        const retry = retryInput({ outcomes: yield* outcomesOf(id), now });
+        out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}${retry === null ? '' : `\nretry at ${retry}`}`) });
+      }
       return out as ReadonlyMap<string, { readonly fingerprint: string }>;
     }), () => new Map()),
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
@@ -597,7 +621,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return { item, outcome: `after ${DRAFT_ROUNDS} drafts, ${outcome}`, finished: false };
   }));
 
-  return { workflow, layer, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, CALIBRATE, AB, JUDGE, INSTALL } };
+  return { workflow, layer, retryFallsDue, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, CALIBRATE, AB, JUDGE, INSTALL } };
 };
 
 

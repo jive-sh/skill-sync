@@ -51,7 +51,7 @@ const resetAfter = (input: { readonly message: string; readonly at: number }): n
 export const retryAt = (outcome: Outcome): number | null => {
   if (!outcome.why.startsWith('failed: ')) return null;
   if (/hit your .*limit|usage limit|rate limit/i.test(outcome.why)) return resetAfter({ message: outcome.why, at: outcome.at }) ?? outcome.at + RETRY_AFTER_SECONDS;
-  if (/\b(JevError|WriterError)\b/.test(outcome.why)) return outcome.at + RETRY_AFTER_SECONDS;
+  if (/\b(JevError|WriterError|OutsideServiceUnavailable)\b/.test(outcome.why)) return outcome.at + RETRY_AFTER_SECONDS;
   return null;
 };
 

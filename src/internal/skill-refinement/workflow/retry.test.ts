@@ -3,6 +3,9 @@
  * other such failure, and once per failure.
  */
 import { expect, test } from 'bun:test';
+import { describeFailure, isOutsideFailure } from '@jive-sh/workflow-platform';
+import { jevRefused } from '../jev/impl';
+import { claudeFailure } from '../writer/impl';
 import { RETRY_AFTER_SECONDS, retryAt, retryInput } from './retry';
 
 const utc = (iso: string) => Date.parse(iso) / 1000;
@@ -44,4 +47,20 @@ test('the retry time joins the inputs once passed, stays through a retry that en
 test('an item that never failed on a service has no retry time', () => {
   expect(retryInput({ outcomes: [], now: utc('2026-11-26T00:00:00Z') })).toBeNull();
   expect(retryInput({ outcomes: [{ why: 'after 2 drafts, no candidate wins: …', at: utc('2026-11-25T00:00:00Z') }], now: utc('2026-11-26T00:00:00Z') })).toBeNull();
+});
+
+test('a failure the workflow platform counts as no try is retried as the error a step fails with words it', () => {
+  const at = utc('2026-11-28T01:00:00Z');
+  const limit = `failed: ${describeFailure(claudeFailure({ text: WEEKLY.replace(/^.*?You/, 'You'), reason: 'claude failed' }))}`;
+  expect(isOutsideFailure(limit)).toBe(true);
+  expect(retryAt({ why: limit, at })).toBe(utc('2026-11-28T06:00:00Z'));
+  const jev = `failed: ${describeFailure(jevRefused({ status: 400, text: '{"detail":{"error_type":"api_usage_error","message":"Unknown model: jev-latest"}}' }))}`;
+  expect(isOutsideFailure(jev)).toBe(true);
+  expect(retryAt({ why: jev, at })).toBe(at + RETRY_AFTER_SECONDS);
+});
+
+test('a failure of the call itself stays a try', () => {
+  expect(claudeFailure({ text: 'the prompt is too long', reason: 'claude failed: the prompt is too long' })._tag).toBe('WriterError');
+  expect(jevRefused({ status: 422, text: 'questions: too many' })._tag).toBe('JevError');
+  expect(jevRefused({ status: 503, text: '' })._tag).toBe('OutsideServiceUnavailable');
 });

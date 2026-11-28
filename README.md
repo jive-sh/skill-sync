@@ -173,7 +173,10 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   changes (its text, a skill, Draft or the judge). A failure of a service outside it changes none of those, so it carries
   a retry time instead: a Claude usage limit at the reset its message states (an hour on when it states none), any other
   failure of Jev or the generative model an hour on. The daemon checks every minute and runs the item again once that
-  time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`).
+  time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). A run Claude or Jev could not do at
+  all (a usage or rate limit, an overload, Jev unreachable, a 408, 429 or 5xx from it, or the model unknown to it) fails
+  with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
+  tries; any other failure of either is one.
 - **Edits made while a run works:** a run takes minutes, and the skill it changes can be edited meanwhile, by hand or
   by another machine's install pulled here. Install applies the winner's exact replacements to the skill's text as it
   is then, so every edit outside the lines the winner replaces is kept, and runs the rule-deletion check again on that

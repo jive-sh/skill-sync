@@ -1,7 +1,14 @@
+import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Layer, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Writer, WriterError, type IWriter, type Written } from './interface';
+
+/** Claude's own words where it could not do the work: "You've hit your weekly limit · resets 6am (UTC)", a 429, a 529. */
+const CLAUDE_UNAVAILABLE = /hit your .*limit|usage limit|rate limit|overloaded/i;
+/** Claude's failure `text`: an outside one where its words say it could not do the work, else `WriterError` with `reason`. */
+export const claudeFailure = (input: { readonly text: string; readonly reason: string }): WriterError | OutsideServiceUnavailable =>
+  CLAUDE_UNAVAILABLE.test(input.text) ? new OutsideServiceUnavailable({ service: 'claude', reason: input.text.slice(0, 600) }) : new WriterError({ reason: input.reason });
 
 /** Which Claude account and model the calls run on, and where each call's system prompt file is written. */
 export interface WriterConfig {
@@ -30,7 +37,7 @@ const decodeResult = Schema.decodeUnknownEffect(Schema.fromJsonString(ClaudeResu
 class ClaudeCliWriter implements IWriter {
   constructor(private readonly config: WriterConfig) {}
 
-  *write(input: { readonly system: string; readonly prompt: string }): Effect.fn.Return<Written, WriterError> {
+  *write(input: { readonly system: string; readonly prompt: string }): Effect.fn.Return<Written, WriterError | OutsideServiceUnavailable> {
     const { config } = this;
     // The system prompt goes in a file: a skill is longer than an argument should carry.
     const systemFile = path.join(config.scratch, `system-${Bun.hash(input.system).toString(36)}.md`);
@@ -49,8 +56,8 @@ class ClaudeCliWriter implements IWriter {
       },
       catch: (e) => new WriterError({ reason: `claude could not start: ${String(e)}` }),
     });
-    const parsed = yield* Effect.mapError(decodeResult(out.stdout), () => new WriterError({ reason: `claude exited ${out.code}: ${(out.stdout + out.stderr).slice(0, 600)}` }));
-    if (parsed.is_error) return yield* Effect.fail(new WriterError({ reason: `claude failed: ${parsed.result.slice(0, 600)}` }));
+    const parsed = yield* Effect.mapError(decodeResult(out.stdout), () => claudeFailure({ text: out.stdout + out.stderr, reason: `claude exited ${out.code}: ${(out.stdout + out.stderr).slice(0, 600)}` }));
+    if (parsed.is_error) return yield* Effect.fail(claudeFailure({ text: parsed.result, reason: `claude failed: ${parsed.result.slice(0, 600)}` }));
     return {
       text: parsed.result,
       spend: {

@@ -1,6 +1,18 @@
+import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Layer, pipe, Schema } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { Jev, JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
+
+/**
+ * A response of Jev's that is not an answer: an outside failure where Jev could not answer at all (a 408, 429 or 5xx, or
+ * the model asked for unknown to it: `HTTP 400 … "Unknown model: jev-latest"` for 15 hours on 2026-11-26), else `JevError`.
+ */
+export const jevRefused = (input: { readonly status: number; readonly text: string }): JevError | OutsideServiceUnavailable => {
+  const reason = `HTTP ${input.status}: ${input.text.slice(0, 600)}`;
+  return input.status === 408 || input.status === 429 || input.status >= 500 || /unknown model/i.test(input.text)
+    ? new OutsideServiceUnavailable({ service: 'jev', reason })
+    : new JevError({ reason });
+};
 
 const SYSTEM_ONE_URL = 'https://api.typesafe.ai/v1/systemone';
 
@@ -25,7 +37,7 @@ export interface JevConfig {
 class JevImpl implements IJev {
   constructor(private readonly client: HttpClient.HttpClient, private readonly config: JevConfig) {}
 
-  *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError> {
+  *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable> {
     const body = { model: this.config.model, state: input.state, questions: input.questions };
     const request = pipe(
       HttpClientRequest.post(SYSTEM_ONE_URL),
@@ -35,10 +47,11 @@ class JevImpl implements IJev {
       HttpClientRequest.bodyJsonUnsafe(body),
     );
     const failed = (reason: string) => new JevError({ reason });
-    const response = yield* Effect.mapError(this.client.execute(request), (e) => failed(e.message));
+    // Unreachable is an outside failure: no answer came.
+    const response = yield* Effect.mapError(this.client.execute(request), (e) => new OutsideServiceUnavailable({ service: 'jev', reason: e.message }));
     if (response.status < 200 || response.status >= 300) {
       const text = yield* Effect.orElseSucceed(response.text, () => '');
-      return yield* Effect.fail(failed(`HTTP ${response.status}: ${text.slice(0, 600)}`));
+      return yield* Effect.fail(jevRefused({ status: response.status, text }));
     }
     const decoded = yield* Effect.mapError(HttpClientResponse.schemaJson(Schema.Struct({ body: SystemOneResponse }))(response), (e) => failed(`unexpected response: ${e.message}`));
     const reply = decoded.body;

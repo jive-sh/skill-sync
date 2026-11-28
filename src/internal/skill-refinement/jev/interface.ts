@@ -6,6 +6,7 @@
  * The HTTP contract is TypeSafe's (https://docs.typesafe.ai/api/system-one.md): `POST /v1/systemone` with `model`, `state`
  * and `questions` keyed by our own names; each answer comes back under its question's key.
  */
+import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Context, Data, type Effect } from 'effect';
 
 /** A yes-or-no question: its answer is the probability of yes. */
@@ -44,8 +45,12 @@ export interface JevAnswers<Q extends Readonly<Record<string, JevQuestion>>> {
 export class JevError extends Data.TaggedError('JevError')<{ readonly reason: string }> {}
 
 export interface IJev {
-  /** Asks every question about one `state` in one request; Jev evaluates them in parallel. */
-  readonly ask: <Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }) => Effect.fn.Return<JevAnswers<Q>, JevError>;
+  /**
+   * Asks every question about one `state` in one request; Jev evaluates them in parallel. Fails with
+   * `OutsideServiceUnavailable` where Jev could not answer at all (unreachable, a 408, 429 or 5xx, or the model asked for
+   * unknown to it, as on 2026-11-26), which the workflow platform counts as no try; with `JevError` for any other failure.
+   */
+  readonly ask: <Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }) => Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable>;
 }
 
 export class Jev extends Context.Service<Jev, IJev>()('Jev') {}

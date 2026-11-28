@@ -300,3 +300,13 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   runner against fake service managers (`systemctl`, `launchctl`, `schtasks`), starts the daemon from its recorded
   registration, and checks it deregisters after an uninstall.
 - **Belongs in:** jive-abstract-library's tests, run by its pipeline on Linux, macOS and Windows runners.
+
+## Deploying skill-sync-service once its Cloudflare token has expired
+- **By hand:** on 2026-11-28 the push of skill-sync-service 1ed2208 failed its deploy: Cloudflare refused the
+  repository's `CLOUDFLARE_API_TOKEN` secret, set 2026-11-19 ("Invalid access token", code 9109), at the `schema`
+  step, so nothing deployed. An agent ran `bun run jive:cicd:deploy` from the agenticloud droplet's checkout of that
+  commit, with the OAuth sign-in wrangler keeps there, which deployed version dc8bc8ef.
+- **Should be:** the deploy job signs in to Jive with its OIDC token (`jive login --cicd`) and Jive's server acts on
+  Cloudflare through a provider holding the account's OAuth refresh token, so no deploy depends on a token that
+  expires in a repository secret.
+- **Belongs in:** `@jive-sh/server` (a Cloudflare provider) and the reusable pipeline in `@jive-sh/jive`.

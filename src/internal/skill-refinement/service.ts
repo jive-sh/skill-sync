@@ -11,6 +11,7 @@
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import {
+  claimsCounting,
   describeFailure, KEEP_RUNNING_EVERY_SECONDS, newRunId, oneTurnAtATime, planRunStarts, runsNow, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL,
   START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
 } from '@jive-sh/workflow-platform';
@@ -30,7 +31,7 @@ import { skillRefinementPlatform } from './platform';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from './jev/interface';
 import type { Writer } from './writer/interface';
-import { defineSkillRefinement, draftVersion, WORKFLOW, WORKFLOW_DESCRIPTION } from './workflow/skill-refinement';
+import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
 import { WriterLive } from './writer/impl';
 import type { LimitChange, RefinementPageData } from '../wire';
 
@@ -89,9 +90,10 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
     jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, writer: config.writerModel, account: config.claudeConfigDir,
   });
-  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now });
+  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, models: { jev: config.jevModel, writer: config.writerModel } });
   const layer = pipe(
-    maintenance.layer as Layer.Layer<never>,
+    // The platform's own workflows (Retention) run in the same engine as this one.
+    Layer.mergeAll(maintenance.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(ClusterWorkflowEngine.layer),
     Layer.provideMerge(SingleRunner.layer({
       runnerStorage: 'sql',
@@ -161,8 +163,6 @@ export const liveModules = (config: ServiceConfig, live: LiveInputs): Layer.Laye
   SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills }),
 );
 
-/** The phase this machine's one workflow is shown under: the platform groups workflows by phase. */
-const PHASES = ['skills'] as const;
 /** The window of each workflow's figures, as the platform's dashboard states it. */
 const FIGURES_HOURS = 24;
 /** A runner whose heartbeat is older than this is gone, whatever its process does now. */
@@ -259,6 +259,12 @@ export const startSkillRefinement = async (input: {
   };
   setInterval(keepRunning, KEEP_RUNNING_EVERY_SECONDS * 1000);
   keepRunning();
+  // The platform's own workflows, each on its own schedule: Retention prunes step records past the days they are kept.
+  for (const w of service.platform.system.workflows) {
+    let turn = 0;
+    const runIt = () => { turn += 1; void service.runtime.runPromise(w.start(turn)).catch((e: unknown) => console.error(`[skill refinement] ${w.name} did not start: ${describeFailure(e)}`)); };
+    setTimeout(() => { runIt(); setInterval(runIt, w.everySeconds * 1000); }, w.firstAfterSeconds * 1000);
+  }
 
   const { platform } = service;
   // Each queue counted when it may have changed, for the dashboard's queues over time; only the process running the workflow records them.
@@ -275,8 +281,8 @@ export const startSkillRefinement = async (input: {
         if (read !== null) figures[d.name] = read;
       }
       return {
-        view: await Effect.runPromise(platform.view({ now, phases: PHASES, top: { name: WORKFLOW, description: WORKFLOW_DESCRIPTION } })),
-        runsNow: runsNow({ phases: PHASES, undefinedPhase: 'skills', declared, unfinished, newest }),
+        view: await Effect.runPromise(platform.view({ now, top: WORKFLOW })),
+        runsNow: runsNow({ declared, unfinished, newest, claims: claimsCounting(await Effect.runPromise(platform.storage.claims.openAgentClaims()), new Set(unfinished.map((u) => u.run))) }),
         cpu: { limit: os.cpus().length, use: null },
         figures,
       };

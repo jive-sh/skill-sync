@@ -59,7 +59,7 @@ const WRITERS_AT_ONCE = 4;
 const INSTALL_TRIES = 3;
 
 export interface SkillRefinementDeps {
-  readonly platform: WorkflowPlatform<'skills', never>;
+  readonly platform: WorkflowPlatform<never>;
   readonly intake: Intake;
   readonly folders: WorkflowFolders;
   /** The Opus judge's grades of the original replies (`evals/opus-judge-original.json`), the bar a new judge must meet. */
@@ -70,6 +70,8 @@ export interface SkillRefinementDeps {
   readonly configFingerprint: () => string;
   /** The time now, unix seconds: when a failed item's retry time has passed (`retry.ts`). */
   readonly now: () => number;
+  /** The models the agent steps run on, as the platform records them: Jev for the steps only Jev answers, the writer for the rest. */
+  readonly models: { readonly jev: string; readonly writer: string };
 }
 
 const Classified = Schema.Struct({ skill: Schema.String, section: Schema.String, sectionConfidence: Schema.Finite, kind: Schema.String, kindConfidence: Schema.Finite, jevModel: Schema.String });
@@ -266,13 +268,13 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const at = import.meta.path;
 
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the intake queue.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o), picked: Option.isSome });
-  const CLASSIFY = defineStep({ name: 'Classify', runs: 'agentic', at, description: 'Jev names the skill section the item is about, and whether it is new, a repeat or a correction.', success: Classified, reason: (c) => `${c.section} (${c.kind})` });
+  const CLASSIFY = defineStep({ name: 'Classify', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the skill section the item is about, and whether it is new, a repeat or a correction.', success: Classified, reason: (c) => `${c.section} (${c.kind})` });
   const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', at, description: 'The generative model drafts candidate edits from the target skill, its example names and the item.', success: Drafted, reason: (d) => `${d.candidates.filter((c) => c.applies).length} of ${d.candidates.length} candidates apply` });
-  const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
+  const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
   const CALIBRATE = defineStep({ name: 'Calibrate judge', runs: 'agentic', shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
   const AB = defineStep({ name: 'A/B', runs: 'agentic', at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
   const JUDGE = defineStep({ name: 'Judge', runs: 'agentic', at, description: 'Each reply is judged by its case kind\'s judge (an action case by the Opus judge, a reply case by Jev), and the candidates are ranked.', success: Ranked, reason: (r) => r.why });
-  const INSTALL = defineStep({ name: 'Install', runs: 'agentic', at, description: 'Writes the winner to the synced skill, rebased on any edit made since Draft (Jev re-checks a rebased change for deleted rules), and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
+  const INSTALL = defineStep({ name: 'Install', runs: 'agentic', model: deps.models.jev, at, description: 'Writes the winner to the synced skill, rebased on any edit made since Draft (Jev re-checks a rebased change for deleted rules), and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
 
   /** Pick: the queue's head, the platform's order. */
   const pick = (run: string) => Effect.map(queueNow({ workflow: WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
@@ -540,7 +542,9 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   }), () => false);
 
   const workflow = defineWorkflow<Outcome>({
-    phase: 'skills', at, item: 'feedback item', finishedWord: 'installed',
+    at, item: 'feedback item', finishedWord: 'installed',
+    // Draft, A/B and the Opus judge in Calibrate and Judge run on the writer; Classify, Choose examples and Install set Jev.
+    model: deps.models.writer,
     description: WORKFLOW_DESCRIPTION,
     steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, AB, JUDGE, INSTALL],
     picksQueueHead: true,

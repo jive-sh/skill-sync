@@ -46,7 +46,7 @@ const textStore = (folder: string) => ({
 
 export const skillRefinementPlatform = (folders: WorkflowFolders) => {
   fs.mkdirSync(folders.local, { recursive: true });
-  return createWorkflowPlatform<'skills', never>({
+  return createWorkflowPlatform<never>({
     project: {
       sourceRoot: CODE_ROOT,
       // No agent step here has tools, so none edits a file: the skills folder is only where a step's changed files would be read from.

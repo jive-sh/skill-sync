@@ -310,3 +310,77 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   Cloudflare through a provider holding the account's OAuth refresh token, so no deploy depends on a token that
   expires in a repository secret.
 - **Belongs in:** `@jive-sh/server` (a Cloudflare provider) and the reusable pipeline in `@jive-sh/jive`.
+
+## Installing a package made from an unpublished workspace abstract
+- **By hand:** on 2026-11-28 in the open-empires workspace, `jive create agentic workforce --name decomp-workforce`
+  made `jive-agentic-decomp-workforce` from the workspace's build of `jive-abstract-agentic-workforce` and pinned its
+  dependency to `0.1.0`, which npm does not have. `bun install` in it stops at that 404 and writes no `node_modules`,
+  so `jive load`'s install fails and `jive init`'s workspace link has no entry to replace (it skips a dependency not
+  installed). `jive-agentic-match-a-function` hits the same with `@jive-sh/workflow-platform` 1.0.0 and
+  `jive-abstract-agentic-workflow` 0.1.0. Nothing in Jive makes such a package installable before its dependencies
+  are published. The workspace linker can't help: `link()` in `src/modules/bun/impl.ts` (line 97 at 0.13.1)
+  returns `NotInstalled` when `node_modules/<dependency>` doesn't exist, and bun never writes it,
+  because the install aborts on the 404. Stopgap: the created packages (`jive-agentic-decomp-workforce`,
+  `open-empires-organization`, `jive-agentic-match-a-function`) and the two abstracts reach the workspace packages
+  through bun's `link:` protocol to their checkouts: `node_modules/<name>` is a symlink to the workspace folder.
+  - First they were `file:` paths, which copy the whole folder, its `dist/` and `.scratch/` included. On 2026-11-28
+    switching to `link:` took `node_modules` from 2.1 GB to 551 MB in `open-empires-organization`, from 1.3 GB to
+    171 MB in `jive-agentic-decomp-workforce`, from 1.3 GB to 387 MB in `jive-abstract-organization`, and from 390 MB
+    to 2.3 MB in `jive-abstract-agentic-workforce`.
+  - A linked package resolves its own imports from its real folder, so each package installs its own `link:`
+    `devDependencies`. The organization abstract also maps `jive-abstract-agentic-workforce/*` in its tsconfig
+    `paths`, because its linked sample workforce sits inside the workforce abstract, which doesn't install itself.
+  - Every package that others install declares workspace-only packages as `peerDependencies` with a version range,
+    and puts the `link:` paths in `devDependencies` for its own install. Only the root app (the organization) has
+    `link:` paths in `dependencies`.
+  - `jive create` pins the abstract to its version in every dependency field, so each created package's `link:`
+    entry is restored by hand after `jive create`.
+  - They import an abstract by its source file (`jive-abstract-agentic-workforce/src/index`), because an abstract's
+    source manifest has no `exports` (its build writes them into `dist/base`).
+- **Should be:** `jive load` and `jive init` install any dependency that a workspace package provides from that
+  package, before or instead of asking the registry.
+  - Before `bun install`, they make `node_modules/<name>` for every dependency whose name is a workspace package. It
+    links to the same target `linkTarget()` picks today: the checkout if its source manifest names `main`, `module` or
+    `exports`, otherwise `dist/base` at the checkout's version or `<version>-local`.
+  - The install then skips the registry for those names, and the 404 never happens.
+  - The same holds for a dependency of a dependency: one workspace package pinning another unpublished one.
+  - `link()` keeps returning `NotInstalled` only for a name that no workspace package provides.
+  - Once this lands, the `link:` stopgap above is removed and the created packages go back to the pins and bare
+    imports that `jive create` wrote.
+- **Belongs in:** `@jive-sh/jive` (`src/modules/bun/impl.ts`'s `link()` and the install step of `load` and `init`).
+
+## Building an abstract whose dependencies are local paths
+- **By hand:** jive-abstract-library 0.14.5's build packs `dist/base` and installs it into the package's own
+  `node_modules`; a `file:` dependency in the packed manifest (`file:../workflow-platform/next` in
+  `jive-abstract-agentic-workforce`) resolves from the pack's location and fails, so the template step never runs.
+  An agent ran `jive-abstraction build-template` after the failed build to get `dist/base/template`. On 2026-11-28
+  the organization abstract built cleanly once its workspace-only packages moved to `peerDependencies` (the `file:`
+  paths only in `devDependencies`), so the failure is now limited to an abstract that lists a `file:` path in
+  `dependencies`.
+- **Should be:** the build makes the template whether or not the local install succeeds, or rewrites local
+  dependency paths for the packed copy.
+- **Belongs in:** jive-abstract-library's build (its local-install step) and jive-abstract-abstraction's
+  `cicd build`, which runs the template step only after that build succeeds.
+
+## Generated Convex code in an abstract's sample
+- **By hand:** an abstract's sample Convex component or app (`src/template/`) needs its `_generated` code to
+  typecheck, and Convex generates it only against a deployment. The abstract's repository holds no deployment, so the
+  sample's generated code is refreshed by running a package made from the template and copying its output back.
+  On 2026-11-28 an agent instead edited the samples' `_generated` types by hand for the platform's new functions and
+  the workforce's new components. Once the packages were joined by `link:`, `convex dev` in `open-empires-organization`
+  regenerated the linked packages' own files in place (the platform's, `jive-agentic-decomp-workforce`'s). An agent
+  copied the regenerated workforce types back into the workforce abstract's sample, which nothing regenerates.
+- **Should be:** the template step, or a Convex abstract's build, generates the sample's Convex code itself (with a
+  throwaway local deployment) before writing the template.
+- **Belongs in:** jive-abstract-abstraction's template step, or a Convex-component abstract built on it.
+
+## Loading a repository made for a package `jive create` already wrote
+- **By hand:** on 2026-11-28 `jive create` wrote `jive-agentic-decomp-workforce` and `open-empires-organization`, and
+  `gh repo create --private --add-readme` made their repos in `open-empires`. `jive load` adopts only a folder that is
+  already a checkout of the repo, and it can't clone a README-only repo, since that has no `package.json`. So an agent
+  cloned each repo outside the workspace over `jive-ssh` and moved its `.git` into the created folder. `jive load` then
+  adopted it, with the created files uncommitted, and staged only the `.gitmodules` entry and the gitlink.
+- **Should be:** `jive load` adopts a folder `jive create` wrote: it takes the repo's history into that folder and keeps
+  the created files as uncommitted work. Better still, `jive create` (or `jive provision` with a code-repository kind)
+  makes the repo and its submodule entry in the same step.
+- **Belongs in:** `@jive-sh/jive` (`placeAsSubmodule` in `src/modules/git/impl.ts`, and `create`).

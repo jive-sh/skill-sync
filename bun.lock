@@ -7,7 +7,7 @@
       "devDependencies": {
         "@effect/platform-bun": "^4.0.0",
         "@effect/sql-sqlite-bun": "4.0.5",
-        "@jive-sh/workflow-platform": "^0.6.2",
+        "@jive-sh/workflow-platform": "^0.6.3",
         "@types/bun": "^1.3.14",
         "effect": "^4.0.0",
         "jive-abstract-library": "0.16.0",
@@ -26,7 +26,7 @@
 
     "@effect/sql-sqlite-bun": ["@effect/sql-sqlite-bun@4.0.5", "", { "peerDependencies": { "effect": "^4.0.5" } }, "sha512-gL6mOT/BPM/AOWzcHhFphv6092zpgbJC79j29vfORakJ2ZLE/p+Eah9DeahokI6WBOk7AqFcaXsKVnjJBTUNXw=="],
 
-    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@0.6.2", "", { "peerDependencies": { "effect": "^4.0.0" } }, "sha512-VwAgkWC/PtX/yXb0Rah+t7HQlX0SKBy8Qz9vyk7rq3iFvBcUM6ziGSWi5fMT7hIURt/mHxfPGK7BJOBmLj2VbQ=="],
+    "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@0.6.3", "", { "peerDependencies": { "effect": "^4.0.0" } }, "sha512-vZW3wYQqaBZzUkZ4at3oZBgl3Ms3c3KHu6M49OIp7nk/1VUJsIfdg4xg1tjbWLjTrPKZ4NKvZyLOJCSdr9sh4Q=="],
 
     "@types/bun": ["@types/bun@1.4.3", "", { "dependencies": { "bun-types": "1.4.3" } }, "sha512-N67Pqy8JXbAY/j0tNraS3V5mubGvc6rrrNDmDCtZLlFzccbUJPDb0tvgUBC5q4m8ybkP93Jcn1QB+RYQ6PvBhw=="],
 

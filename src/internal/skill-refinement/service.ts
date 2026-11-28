@@ -30,7 +30,7 @@ import { skillRefinementPlatform } from './platform';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from './jev/interface';
 import type { Writer } from './writer/interface';
-import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
+import { defineSkillRefinement, draftVersion, WORKFLOW, WORKFLOW_DESCRIPTION } from './workflow/skill-refinement';
 import { WriterLive } from './writer/impl';
 import type { LimitChange, RefinementPageData } from '../wire';
 
@@ -109,14 +109,16 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     for (const d of declared) {
       if (d.pending === undefined) continue;
       const work = await Effect.runPromise(d.pending());
-      await Effect.runPromise(platform.tasks.recordListing(d.name, work));
+      await Effect.runPromise(platform.tasks.recordListing({ workflow: d.name, work, everyItem: false }));
     }
     const limits = await Effect.runPromise(platform.storage.budgets.limitsOf(WORKFLOW));
     const going = await Effect.runPromise(platform.storage.engine.runningRuns(WORKFLOW));
+    const noWork = await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(WORKFLOW));
     const plans = planRunStarts({
       declared,
       limitsOf: () => limits ?? { agents: 0, runs: null },
       runningRuns: () => going,
+      noWork: () => noWork,
     });
     for (const p of plans) {
       for (let i = 0; i < p.start; i++) {
@@ -219,7 +221,7 @@ export const startSkillRefinement = async (input: {
   /** Called once the runner is up, and again with why whenever it is waiting or cannot run. */
   readonly onState: (state: SkillRefinementRunner | NotRunning) => void;
 }): Promise<void> => {
-  const copy = locateSkillCopy({ home: input.home, claudeConfigDir: process.env.SKILL_REFINEMENT_CLAUDE_CONFIG_DIR });
+  const copy = locateSkillCopy({ home: input.home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   if (copy === null) return input.onState({ notRunning: 'this machine has no copy of the autonomous-skill-refinement skill' });
   if (input.claudeCommand === undefined) return input.onState({ notRunning: 'no `claude` CLI was found on this machine for the drafting and A/B steps' });
   let waitingFor = '';
@@ -232,9 +234,9 @@ export const startSkillRefinement = async (input: {
   }
   const config: ServiceConfig = {
     folders: copy.folders,
-    typesafeApiKey: () => process.env.TYPESAFE_API_KEY ?? (fs.existsSync(copy.jevKeyFile) ? fs.readFileSync(copy.jevKeyFile, 'utf8').trim() : ''),
+    typesafeApiKey: () => process.env["TYPESAFE_API_KEY"] ?? (fs.existsSync(copy.jevKeyFile) ? fs.readFileSync(copy.jevKeyFile, 'utf8').trim() : ''),
     jevModel: 'jev-latest',
-    claudeConfigDir: process.env.SKILL_REFINEMENT_CLAUDE_CONFIG_DIR ?? copy.accountFolder,
+    claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] ?? copy.accountFolder,
     writerModel: 'claude-opus-5-5',
     opusJudgeGrades: OPUS_JUDGE_ORIGINAL.grades,
     opusActionJudgeGrades: OPUS_ACTION_JUDGE_ORIGINAL.grades,
@@ -273,7 +275,7 @@ export const startSkillRefinement = async (input: {
         if (read !== null) figures[d.name] = read;
       }
       return {
-        view: await Effect.runPromise(platform.view({ now, phases: PHASES })),
+        view: await Effect.runPromise(platform.view({ now, phases: PHASES, top: { name: WORKFLOW, description: WORKFLOW_DESCRIPTION } })),
         runsNow: runsNow({ phases: PHASES, undefinedPhase: 'skills', declared, unfinished, newest }),
         cpu: { limit: os.cpus().length, use: null },
         figures,

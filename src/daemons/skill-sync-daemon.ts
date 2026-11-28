@@ -218,7 +218,13 @@ function report(folder: string, state: FolderState, detail?: string, activity?: 
   const key = `${state}|${detail ?? ""}`;
   if (reported.get(folder) === key && activity === undefined) return;
   if (socket === undefined) return;
-  const message: DaemonMessage = { type: "status", folder, state, detail, activity };
+  const message: DaemonMessage = {
+    type: "status",
+    folder,
+    state,
+    ...(detail === undefined ? {} : { detail }),
+    ...(activity === undefined ? {} : { activity }),
+  };
   socket.send(JSON.stringify(message));
   reported.set(folder, key);
 }

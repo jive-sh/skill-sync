@@ -65,7 +65,6 @@ export const skillRefinementPlatform = (folders: WorkflowFolders) => {
       budgetsFile: () => platformDatabase(folders),
       processes: { thisProcess, isAlive },
     }),
-    rules: { urgent: () => false },
   });
 };
 

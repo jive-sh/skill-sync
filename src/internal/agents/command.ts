@@ -55,7 +55,7 @@ export const isFile = (path: string): boolean => {
  */
 export function findCommand(input: { readonly name: string; readonly home: string; readonly also?: ReadonlyArray<string> }): string | undefined {
   const file = process.platform === "win32" ? `${input.name}.exe` : input.name;
-  const onPath = (process.env.PATH ?? "").split(delimiter).filter((folder) => folder !== "");
+  const onPath = (process.env["PATH"] ?? "").split(delimiter).filter((folder) => folder !== "");
   const candidates = [...[...onPath, ...installFolders(input.home)].map((folder) => join(folder, file)), ...(input.also ?? [])];
   return candidates.find(isFile)
     ?? loginShellFolders().map((folder) => join(folder, file)).find(isFile)
@@ -134,7 +134,7 @@ export function loginShellFolders(): ReadonlyArray<string> {
 }
 
 function readLoginShellPath(): string[] {
-  const shell = process.env.SHELL ?? userInfo().shell ?? "/bin/sh";
+  const shell = process.env["SHELL"] ?? userInfo().shell ?? "/bin/sh";
   // `env` prints PATH joined by ":" in every shell (fish keeps it as a list internally).
   const run = spawnSync(shell, ["-l", "-i", "-c", "env"], { encoding: "utf-8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] });
   const line = (run.stdout ?? "").split("\n").find((entry) => entry.startsWith("PATH="));

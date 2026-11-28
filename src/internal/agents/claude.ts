@@ -191,7 +191,7 @@ function wallClock(at: number, timeZone: string): { year: number; month: number;
   const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
     timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
   }).formatToParts(new Date(at)).map((part) => [part.type, Number(part.value)]));
-  return { year: parts.year!, month: parts.month! - 1, day: parts.day!, hour: parts.hour!, minute: parts.minute!, second: parts.second! };
+  return { year: parts["year"]!, month: parts["month"]! - 1, day: parts["day"]!, hour: parts["hour"]!, minute: parts["minute"]!, second: parts["second"]! };
 }
 
 /** The instant a wall-clock time in a time zone names: its UTC reading, moved by the zone's offset at that instant. */
@@ -244,7 +244,7 @@ export function settingsUseBedrock(text: string): boolean {
   }
   const env = Schema.decodeUnknownOption(Schema.Struct({ env: Schema.Record(Schema.String, Schema.Unknown) }))(settings);
   if (env._tag === "None") return false;
-  return [env.value.env.CLAUDE_CODE_USE_BEDROCK, env.value.env.CLAUDE_CODE_USE_MANTLE]
+  return [env.value.env["CLAUDE_CODE_USE_BEDROCK"], env.value.env["CLAUDE_CODE_USE_MANTLE"]]
     .some((value) => value === true || (typeof value === "string" && /^(1|true)$/i.test(value.trim())));
 }
 

@@ -31,7 +31,7 @@
  * reads them from it each run. Jev classifies and judges; only Draft and A/B, which must write text, call a generative model.
  */
 import { AgentStep, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, pipe, Result, Schema } from 'effect';
+import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev } from '../jev/interface';
@@ -43,6 +43,8 @@ import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
 import { retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
+/** What the workflow does, in a line: its definition's description and the dashboard's top level. */
+export const WORKFLOW_DESCRIPTION = 'Turns each feedback item into a tested change to the synced skills.';
 /** The skill that owns this process: Draft reads its rules for a good change on each run. */
 export const OWNING_SKILL = 'autonomous-skill-refinement';
 /** Replies written per case and version: one varies too much to decide on (`evals/README.md`). */
@@ -263,14 +265,14 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const { defineStep, defineWorkflow, queueNow } = deps.platform.steps;
   const at = import.meta.path;
 
-  const PICK = defineStep({ name: 'Pick', agent: false, at, description: 'Takes the head of the intake queue.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o), picked: Option.isSome });
-  const CLASSIFY = defineStep({ name: 'Classify', agent: true, at, description: 'Jev names the skill section the item is about, and whether it is new, a repeat or a correction.', success: Classified, reason: (c) => `${c.section} (${c.kind})` });
-  const DRAFT = defineStep({ name: 'Draft', agent: true, at, description: 'The generative model drafts candidate edits from the target skill, its example names and the item.', success: Drafted, reason: (d) => `${d.candidates.filter((c) => c.applies).length} of ${d.candidates.length} candidates apply` });
-  const CHOOSE = defineStep({ name: 'Choose examples', agent: true, at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
-  const CALIBRATE = defineStep({ name: 'Calibrate judge', agent: true, shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
-  const AB = defineStep({ name: 'A/B', agent: true, at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
-  const JUDGE = defineStep({ name: 'Judge', agent: true, at, description: 'Each reply is judged by its case kind\'s judge (an action case by the Opus judge, a reply case by Jev), and the candidates are ranked.', success: Ranked, reason: (r) => r.why });
-  const INSTALL = defineStep({ name: 'Install', agent: true, at, description: 'Writes the winner to the synced skill, rebased on any edit made since Draft (Jev re-checks a rebased change for deleted rules), and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
+  const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the intake queue.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o), picked: Option.isSome });
+  const CLASSIFY = defineStep({ name: 'Classify', runs: 'agentic', at, description: 'Jev names the skill section the item is about, and whether it is new, a repeat or a correction.', success: Classified, reason: (c) => `${c.section} (${c.kind})` });
+  const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', at, description: 'The generative model drafts candidate edits from the target skill, its example names and the item.', success: Drafted, reason: (d) => `${d.candidates.filter((c) => c.applies).length} of ${d.candidates.length} candidates apply` });
+  const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
+  const CALIBRATE = defineStep({ name: 'Calibrate judge', runs: 'agentic', shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
+  const AB = defineStep({ name: 'A/B', runs: 'agentic', at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
+  const JUDGE = defineStep({ name: 'Judge', runs: 'agentic', at, description: 'Each reply is judged by its case kind\'s judge (an action case by the Opus judge, a reply case by Jev), and the candidates are ranked.', success: Ranked, reason: (r) => r.why });
+  const INSTALL = defineStep({ name: 'Install', runs: 'agentic', at, description: 'Writes the winner to the synced skill, rebased on any edit made since Draft (Jev re-checks a rebased change for deleted rules), and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
 
   /** Pick: the queue's head, the platform's order. */
   const pick = (run: string) => Effect.map(queueNow({ workflow: WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
@@ -539,7 +541,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
 
   const workflow = defineWorkflow<Outcome>({
     phase: 'skills', at, item: 'feedback item', finishedWord: 'installed',
-    description: 'Turns each feedback item into a tested change to the synced skills.',
+    description: WORKFLOW_DESCRIPTION,
     steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, AB, JUDGE, INSTALL],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), (open) => ({ lines: [{ label: 'feedback items to install', items: open }], waits: [] })), () => ({ lines: [], waits: [] })),

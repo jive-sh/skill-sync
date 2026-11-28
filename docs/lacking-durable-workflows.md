@@ -249,7 +249,9 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   @jive-sh/jive depend on jive-abstract-abstraction 0.1.0 before it is published: jive-abstract-library was installed
   from its committed lockfile and built with that devDependency held out of package.json, and @jive-sh/jive's
   `node_modules/jive-abstract-abstraction` was symlinked to its `dist/base` and run with `NODE_PRESERVE_SYMLINKS=1`
-  so one copy of `effect` loads.
+  so one copy of `effect` loads. For the shared tsconfig (2026-11-26), an agent packed jive-abstract-library's
+  unreleased `dist/base`, ran `bun add --no-save` of that tarball in each of its 14 dependents, ran each one's `tsc`
+  against it, then ran `bun install --frozen-lockfile` in each and re-made the workspace symlinks the installs removed.
 - **Should be:** the workspace links a package from another workspace's checkout as `jive init` links its own, or a
   release of the dependency is published to a staging tag the dependent can install.
 - **Belongs in:** `jive load` and `jive init` in @jive-sh/jive.

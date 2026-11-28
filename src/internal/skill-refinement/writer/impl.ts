@@ -74,6 +74,6 @@ export const WriterLive = (config: WriterConfig) => Layer.succeed(Writer, new Cl
 const childEnv = (claudeConfigDir: string): Record<string, string> => {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith('CLAUDE_CODE') && k !== 'CLAUDECODE') env[k] = v;
-  env.CLAUDE_CONFIG_DIR = claudeConfigDir;
+  env["CLAUDE_CONFIG_DIR"] = claudeConfigDir;
   return env;
 };

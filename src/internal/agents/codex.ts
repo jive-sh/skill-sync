@@ -129,7 +129,7 @@ export function parseAppServerAnswers(input: { readonly account: RpcResponse; re
   }
   const decodedLimits = Schema.decodeUnknownResult(RateLimitsResponse)(input.rateLimits.result);
   if (Result.isFailure(decodedLimits)) return { identity, limits: unknownShape("Codex's `account/rateLimits/read` answer", decodedLimits.failure.issue) };
-  const snapshot = decodedLimits.success.rateLimitsByLimitId?.codex ?? decodedLimits.success.rateLimits;
+  const snapshot = decodedLimits.success.rateLimitsByLimitId?.["codex"] ?? decodedLimits.success.rateLimits;
   return {
     identity,
     limits: {

@@ -74,7 +74,8 @@ one open, `#accounts`, `#computers` or `#refinement`):
 - **Skill refinement**: each machine's skill refinement workflow (below), drawn by
   [`@jive-sh/workflow-platform`](https://www.npmjs.com/package/@jive-sh/workflow-platform)'s own dashboard: its queue,
   where each run is and every step's tokens, spend and time over the last day, with − / + for its run and agent limits,
-  which go to that machine's daemon. An offline machine shows what it last reported; one that runs no workflow says why.
+  which go to that machine's daemon. An offline machine shows what it last reported; one that runs no workflow says why;
+  one whose last report came from skill-sync before 0.8.0, on the platform's older report shape, says to upgrade it.
 
 Every file shows the first 8 characters of its SHA-256, amber when a folder's copy differs from the synced
 one. The page reloads itself when a new version of the service is deployed.

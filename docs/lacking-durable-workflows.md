@@ -384,3 +384,15 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   the created files as uncommitted work. Better still, `jive create` (or `jive provision` with a code-repository kind)
   makes the repo and its submodule entry in the same step.
 - **Belongs in:** `@jive-sh/jive` (`placeAsSubmodule` in `src/modules/git/impl.ts`, and `create`).
+
+## Reading which EAS update a deploy published
+- **By hand:** on 2026-11-29, releasing @jive-sh/app 0.10.0, an agent needed the id of the EAS update the deploy
+  published to channel `production`, to tell Alex which id his phone's version line should show. The deploy runs
+  `eas update --json` (`publishUpdate` in jive-abstract-app-expo's `src/internal/modules/eas/impl.ts`) but discards
+  its output and logs only "android: published an update to channel production". So the agent asked EAS Update's
+  manifest endpoint, as a phone does (`GET https://u.expo.dev/<projectId>` with `expo-runtime-version`,
+  `expo-platform`, `expo-channel-name` and `accept: multipart/mixed`), and read the newest update's `id` and
+  `createdAt`.
+- **Should be:** the deploy logs each update it publishes (its group id, the per-platform update ids, the runtime
+  version and the message), so the pipeline's log names what installed apps will download.
+- **Belongs in:** jive-abstract-app-expo's `publishUpdate`, which parses the `--json` output it already asks for.

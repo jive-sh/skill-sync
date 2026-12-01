@@ -298,10 +298,10 @@ export const startSkillRefinement = async (input: {
     intakes: machineIntakeFolders({ home: input.home, own: copy.folders }),
   };
   const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills };
+  const service = makeService(config, liveModules(config, live), () => outbox?.cutOver() ?? false);
   const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
   const outboxDb = input.managed !== undefined || fs.existsSync(outboxPath) ? new Database(outboxPath) : undefined;
   const outbox = outboxDb === undefined ? undefined : makeFeedbackOutbox(outboxDb);
-  const service = makeService(config, liveModules(config, live), () => outbox?.cutOver() ?? false);
   let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
   console.log(`[skill refinement] working from ${copy.skillFolder}; Jev key ${config.typesafeApiKey().length > 0 ? 'set' : 'NOT set: Classify fails until it is'}; generative calls on ${config.claudeConfigDir} with ${input.claudeCommand}`);
   // The engine starts with the runtime; resumed runs continue from their records.

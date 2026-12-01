@@ -35,9 +35,10 @@ import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json'
 import { skillRefinementPlatform } from './platform';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from './jev/interface';
-import type { Writer } from './writer/interface';
 import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
-import { WriterLive } from './writer/impl';
+import { Writer } from '../writer/interface';
+import { liveWriters } from '../writer/live';
+import type { WriterSelection } from '../writer/selection';
 import type { LimitChange, RefinementPageData } from '../wire';
 
 /** Bun's WebCrypto, as the cluster's message storage needs it. */
@@ -81,7 +82,7 @@ const ensureLimits = (folders: WorkflowFolders) => {
 };
 
 /** The workflow, its engine and its modules, on one machine's folders; a test gives fake modules. */
-export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Writer | SkillFiles>, legacyCutOver = () => false) => {
+export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Writer | SkillFiles>, legacyCutOver = () => false, writers?: WriterSelection) => {
   const { folders } = config;
   fs.mkdirSync(intakeFolder(folders), { recursive: true });
   ensureLimits(folders);
@@ -95,7 +96,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
     jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, writer: config.writerModel, account: config.claudeConfigDir,
   });
-  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, models: { jev: config.jevModel, writer: config.writerModel } });
+  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models: { jev: config.jevModel, writer: config.writerModel } });
   const layer = pipe(
     // The platform's own workflows (Retention) run in the same engine as this one.
     Layer.mergeAll(maintenance.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
@@ -195,9 +196,9 @@ export interface LiveInputs {
 }
 
 /** The live modules the workflow's steps call: Jev, the generative model and the synced skills. */
-export const liveModules = (config: ServiceConfig, live: LiveInputs): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
+export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
   JevLive({ apiKey: config.typesafeApiKey, model: config.jevModel }),
-  WriterLive({ claudeCommand: live.claudeCommand, claudeConfigDir: config.claudeConfigDir, model: config.writerModel, scratch: runFolder(config.folders, 'writer-scratch') }),
+  Layer.succeed(Writer, writers.writer),
   SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills }),
 );
 
@@ -278,7 +279,6 @@ export const startSkillRefinement = async (input: {
 }): Promise<void> => {
   const copy = locateSkillCopy({ home: input.home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   if (copy === null) return input.onState({ notRunning: 'this machine has no copy of the autonomous-skill-refinement skill' });
-  if (input.claudeCommand === undefined) return input.onState({ notRunning: 'no `claude` CLI was found on this machine for the drafting and A/B steps' });
   let waitingFor = '';
   for (;;) {
     const other = otherLiveRunner(copy.folders, Date.now());
@@ -297,17 +297,22 @@ export const startSkillRefinement = async (input: {
     opusActionJudgeGrades: OPUS_ACTION_JUDGE_ORIGINAL.grades,
     intakes: machineIntakeFolders({ home: input.home, own: copy.folders }),
   };
-  const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills };
-  const service = makeService(config, liveModules(config, live), () => outbox?.cutOver() ?? false);
+  const writers = liveWriters({
+    home: input.home, scratch: runFolder(config.folders, 'writer-scratch'),
+    claudeCommand: input.claudeCommand, claudeConfigDir: config.claudeConfigDir, claudeModel: config.writerModel,
+  });
+  if (writers === undefined) return input.onState({ notRunning: 'no generative writer CLI was found on this machine' });
+  const service = makeService(config, liveModules(config, input, writers), () => outbox?.cutOver() ?? false, writers);
   const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
   const outboxDb = input.managed !== undefined || fs.existsSync(outboxPath) ? new Database(outboxPath) : undefined;
   const outbox = outboxDb === undefined ? undefined : makeFeedbackOutbox(outboxDb);
   let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
-  console.log(`[skill refinement] working from ${copy.skillFolder}; Jev key ${config.typesafeApiKey().length > 0 ? 'set' : 'NOT set: Classify fails until it is'}; generative calls on ${config.claudeConfigDir} with ${input.claudeCommand}`);
+  console.log(`[skill refinement] working from ${copy.skillFolder}; Jev key ${config.typesafeApiKey().length > 0 ? 'set' : 'NOT set: Classify fails until it is'}; generative writers: ${writers.tools.join(', ')}`);
   // The engine starts with the runtime; resumed runs continue from their records.
   await service.runtime.runPromise(Effect.void);
-  if (input.managed !== undefined && outbox !== undefined) {
+  if (input.managed !== undefined && outbox !== undefined && input.claudeCommand !== undefined) {
     const managed = input.managed;
+    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills };
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(5_000); },

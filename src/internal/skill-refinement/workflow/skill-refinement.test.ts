@@ -8,7 +8,8 @@ import { Effect, Layer } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
-import { Writer, WriterError, type IWriter } from '../writer/interface';
+import { Writer, WriterError, type IWriter, type WriterBackend } from '../writer/interface';
+import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
@@ -524,3 +525,57 @@ test('an item that hit a usage limit waits until the reset the limit states, the
   expect(fs.existsSync(record)).toBe(true);
   void service.runtime.dispose();
 }, 150_000);
+
+test('a Claude limit restarts the comparison on Codex and only a calibrated action judge can finish it', async () => {
+  const folders = setUp('alternate-writer');
+  const made: Record<string, number> = {};
+  const backend = (tool: string, model: string): WriterBackend => ({
+    tool, model,
+    async available() { return { available: true }; },
+    *write(input) {
+      if (input.system.includes('These are your rules, loaded at the start')) {
+        made[tool] = (made[tool] ?? 0) + 1;
+        if (tool === 'claude' && made[tool] === 2) {
+          return yield* unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...spend, model, tool });
+        }
+        const written = yield* fakeWriter.write(input);
+        return { text: written.text + ' [' + tool + ']', spend: { ...spend, model, tool } };
+      }
+      const written = yield* fakeWriter.write(input);
+      return { ...written, spend: { ...spend, model, tool } };
+    },
+  });
+  const writers = selectWriter([backend('claude', 'claude-opus-5-5'), backend('codex', 'gpt-6.2-sol')]);
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(
+      Layer.succeed(Jev, fakeJev),
+      Layer.succeed(Writer, writers.writer),
+      SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+    ),
+    () => false,
+    writers,
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let elapsed = 0; outcomesOf(folders).length === 0 && elapsed < 9_000; elapsed += 100) await Bun.sleep(100);
+    expect(outcomesOf(folders)[0]).toContain('installed in agentic-collaboration');
+    const results = fs.readdirSync(path.join(folders.local, 'runs'))
+      .map(run => path.join(folders.local, 'runs', run, 'replies.json')).find(file => fs.existsSync(file));
+    const replies = JSON.parse(fs.readFileSync(results!, 'utf8')) as Array<{ reply: string }>;
+    expect(replies).toHaveLength(16);
+    expect(replies.every(r => r.reply.endsWith('[codex]'))).toBe(true);
+    expect(made['claude']).toBeGreaterThan(1);
+    expect(fs.readdirSync(path.join(folders.local, 'judge-calibration'))).toHaveLength(2);
+    const db = new Database(platformDatabase(folders), { readonly: true });
+    try {
+      const spent = db.query("SELECT requests, model FROM step_runs WHERE step='A/B' LIMIT 1").get() as { requests: number; model: string };
+      expect(spent.requests).toBe(32);
+      expect(spent.model).toContain('claude (claude-opus-5-5)');
+      expect(spent.model).toContain('codex (gpt-6.2-sol)');
+    } finally { db.close(); }
+  } finally {
+    void service.runtime.dispose();
+  }
+}, 12_000);

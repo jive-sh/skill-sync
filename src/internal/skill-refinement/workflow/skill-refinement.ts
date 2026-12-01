@@ -35,12 +35,13 @@ import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev } from '../jev/interface';
-import { Writer, type WriterSpend } from '../writer/interface';
+import { Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
+import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, SkillFiles, type SkillEdit, type SkillSection } from '../skills/skill-text';
 import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
-import { retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
+import { canRetryWithAlternate, retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
 /** What the workflow does, in a line: its definition's description and the dashboard's top level. */
@@ -70,6 +71,7 @@ export interface SkillRefinementDeps {
   readonly configFingerprint: () => string;
   /** The time now, unix seconds: when a failed item's retry time has passed (`retry.ts`). */
   readonly now: () => number;
+  readonly writers?: WriterSelection | undefined;
   /** The models the agent steps run on, as the platform records them: Jev for the steps only Jev answers, the writer for the rest. */
   readonly models: { readonly jev: string; readonly writer: string };
 }
@@ -86,7 +88,7 @@ const Calibration = Schema.Struct({
   actionAgreed: Schema.Finite, actionGraded: Schema.Finite, actionBaselineAgreed: Schema.Finite, actionBaselineGraded: Schema.Finite,
   usable: Schema.Boolean, file: Schema.String,
 });
-const Replies = Schema.Struct({ file: Schema.String, replies: Schema.Finite, costUsd: Schema.Finite });
+const Replies = Schema.Struct({ file: Schema.String, replies: Schema.Finite, costUsd: Schema.Finite, writer: Schema.optionalKey(Schema.String), reused: Schema.optionalKey(Schema.Boolean) });
 const Ranked = Schema.Struct({
   file: Schema.String,
   versions: Schema.Array(Schema.Struct({ version: Schema.String, passes: Schema.Finite, of: Schema.Finite, score: Schema.Finite, losesTo: Schema.Array(Schema.String) })),
@@ -112,12 +114,37 @@ const jsonIn = (text: string): string => text.slice(text.indexOf('{'), text.last
 const writeJson = (file: string, value: unknown) => Effect.sync(() => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value, null, 1)); });
 const readJson = <A>(file: string) => Effect.sync(() => JSON.parse(fs.readFileSync(file, 'utf8')) as A);
 
+const stepModels = new WeakMap<object, Set<string>>();
+const namesOnStep = (step: object, model: string) => {
+  const names = stepModels.get(step) ?? new Set<string>();
+  names.add(model);
+  stepModels.set(step, names);
+  return [...names].join(', ');
+};
+
 /** Puts one model call's spend on the step's record as it lands. */
 const recordWriterSpend = (id: string, spend: WriterSpend) => Effect.flatMap(AgentStep, (step) => Effect.sync(() => {
-  step.usage(id, spend.model, { input_tokens: spend.inputTokens, cache_read_input_tokens: spend.cacheReadTokens, cache_creation_input_tokens: spend.cacheWriteTokens, output_tokens: spend.outputTokens });
+  step.usage(spend.tool === undefined ? id : id + ' [' + spend.tool + ']', namesOnStep(step, spend.tool === undefined ? spend.model : spend.tool + ' (' + spend.model + ')'), { input_tokens: spend.inputTokens, cache_read_input_tokens: spend.cacheReadTokens, cache_creation_input_tokens: spend.cacheWriteTokens, output_tokens: spend.outputTokens });
 }));
+const writeWithSpend = (writer: IWriter, id: string, input: Parameters<IWriter['write']>[0]) => Effect.gen(function* () {
+  const result = yield* Effect.result(Effect.gen(() => writer.write(input)));
+  if (Result.isFailure(result)) {
+    for (const spend of spendsOnFailure(result.failure)) yield* recordWriterSpend(id, spend);
+    return yield* Effect.fail(result.failure);
+  }
+  for (const spend of result.success.earlierAttempts ?? []) yield* recordWriterSpend(id, spend);
+  yield* recordWriterSpend(id, result.success.spend);
+  return result.success;
+});
+
+/** Let every in-flight call settle so a failed batch keeps the spend of every attempt. */
+const batch = <A, B, E, R>(items: ReadonlyArray<A>, run: (item: A) => Effect.Effect<B, E, R>) => Effect.gen(function* () {
+  const results = yield* Effect.forEach(items, item => Effect.result(run(item)), { concurrency: WRITERS_AT_ONCE });
+  return yield* Effect.forEach(results, result => Result.isSuccess(result) ? Effect.succeed(result.success) : Effect.fail(result.failure));
+});
+
 const recordJevSpend = (id: string, model: string, inputTokens: number, outputTokens: number) => Effect.flatMap(AgentStep, (step) => Effect.sync(() => {
-  step.usage(id, model, { input_tokens: inputTokens, output_tokens: outputTokens });
+  step.usage(id, namesOnStep(step, model), { input_tokens: inputTokens, output_tokens: outputTokens });
 }));
 
 /** How likely Jev must find it that a removed sentence's requirement is still stated, for the change to keep it. */
@@ -261,7 +288,13 @@ export const draftVersion = (): string => {
 const roundFile = (name: string, round: number): string => (round === 1 ? `${name}.json` : `${name}-${round}.json`);
 
 /** What calibration measured, in a line: each judge against its baseline. Pure. */
-const calibrationLine = (c: typeof Calibration.Type) => `Jev agrees with Alex on ${c.agreed} of ${c.graded} original replies (Opus judge: ${c.opusAgreed} of ${c.opusGraded}); the action judge fails ${c.actionAgreed} of ${c.actionGraded} action originals he objected to (original prompt: ${c.actionBaselineAgreed} of ${c.actionBaselineGraded})`;
+const calibrationLine = (c: typeof Calibration.Type) =>
+  `Jev agrees with Alex on ${c.agreed} of ${c.graded} original replies (Opus judge: ${c.opusAgreed} of ${c.opusGraded})`
+  + (c.actionGraded === 0 ? '' : `; the action judge fails ${c.actionAgreed} of ${c.actionGraded} action originals he objected to (original prompt: ${c.actionBaselineAgreed} of ${c.actionBaselineGraded})`);
+
+export const meetsActionBar = ({ rejected, total, expected, baseline }: {
+  readonly rejected: number; readonly total: number; readonly expected: number; readonly baseline: number;
+}) => total > 0 && baseline > 0 && rejected * baseline >= expected * total;
 
 export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const { defineStep, defineWorkflow, queueNow } = deps.platform.steps;
@@ -331,13 +364,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       skill: input.classified.skill, skillText: target.text,
     };
     const earlier = input.previous === null ? null : { ...input.previous, reply: yield* readJson<DraftReply>(input.previous.drafted.file) };
-    const written = yield* writer.write({
+    const written = yield* writeWithSpend(writer, input.round === 1 ? 'draft' : `draft ${input.round}`, {
       system: draftSystem(howToChange),
       prompt: earlier === null
         ? draftPrompt(context)
         : reviseDraftPrompt({ ...context, evalCase: earlier.reply.eval_case, tried: earlier.drafted.candidates, whyNoneWon: earlier.whyNoneWon }),
     });
-    yield* recordWriterSpend(input.round === 1 ? 'draft' : `draft ${input.round}`, written.spend);
     const reply: DraftReply = earlier === null
       ? yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(DraftReply))(jsonIn(written.text)), (e) => `the draft was not the JSON asked for: ${e.message}`)
       : { ...earlier.reply, candidates: (yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(RevisedCandidates))(jsonIn(written.text)), (e) => `round ${input.round}'s draft was not the JSON asked for: ${e.message}`)).candidates };
@@ -383,10 +415,33 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const judgeFingerprint = (cases: ReadonlyArray<typeof EvalCase.Type>, model: string) => shaOf(JSON.stringify({ judge: judgeVersion(), model, cases: cases.map((c) => [c.id, c.original_reply]) }));
 
   /** The Opus judge's grade of one plan and reply for an action case, its spend on the step's record. */
-  const opusGrade = (input: { readonly id: string; readonly c: typeof EvalCase.Type; readonly reply: string }) => Effect.gen(function* () {
-    const graded = yield* (yield* Writer).write({ system: 'You grade one agent\'s plan and reply. Return only the JSON asked for.', prompt: actionJudgePrompt(input.c, input.reply) });
-    yield* recordWriterSpend(input.id, graded.spend);
-    return yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(ActionVerdict))(jsonIn(graded.text)), (e) => `the Opus judge's verdict on ${input.c.id} was not the JSON asked for: ${e.message}`);
+  const actionGrade = (writer: IWriter, input: { readonly id: string; readonly c: typeof EvalCase.Type; readonly reply: string }) => Effect.gen(function* () {
+    const graded = yield* writeWithSpend(writer, input.id, { system: 'You grade one agent\'s plan and reply. Return only the JSON asked for.', prompt: actionJudgePrompt(input.c, input.reply) });
+    return yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(ActionVerdict))(jsonIn(graded.text)), (e) => `the action judge's verdict on ${input.c.id} was not the JSON asked for: ${e.message}`);
+  });
+
+  const gradeOriginals = (writer: IWriter, cases: ReadonlyArray<EvalCase>) =>
+    batch(cases, c => Effect.map(actionGrade(writer, { id: `calibrate ${c.id}`, c, reply: c.original_reply }), verdict => ({
+      id: c.id, pass: actionPasses(verdict), why: verdict.why,
+    })));
+
+  const calibratedActionWriter = (writer: WriterBackend) => Effect.gen(function* () {
+    const baseline = deps.opusActionJudgeGrades;
+    const ids = new Set(baseline.map(grade => grade.case));
+    const cases = (yield* readCases(evalCasesFolder(deps.folders))).filter(c => ids.has(c.id) && judgeOf(c) !== 'jev');
+    const file = path.join(deps.folders.local, 'judge-calibration', judgeFingerprint(cases, writer.tool + ':' + writer.model) + '.json');
+    const actions = fs.existsSync(file)
+      ? yield* readJson<ReadonlyArray<{ readonly id: string; readonly pass: boolean; readonly why: string }>>(file)
+      : yield* gradeOriginals(writer, cases);
+    if (!fs.existsSync(file)) yield* writeJson(file, actions);
+    const rejected = actions.filter(action => !action.pass).length;
+    const expected = baseline.filter(action => !action.pass).length;
+    const line = writer.tool + ' ' + writer.model + ' rejected ' + rejected + ' of ' + actions.length
+      + ' originals (baseline ' + expected + ' of ' + baseline.length + ')';
+    if (!meetsActionBar({ rejected, total: actions.length, expected, baseline: baseline.length })) {
+      return yield* unavailable('action judge', 'below calibration bar: ' + line);
+    }
+    return line;
   });
 
   /**
@@ -407,7 +462,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const cases = all.filter((c) => graded.has(c.id));
     const actionIds = new Set(actionBaseline.map((o) => o.case));
     const actionCases = all.filter((c) => actionIds.has(c.id));
-    const fingerprint = judgeFingerprint([...cases, ...actionCases], 'jev-latest');
+    const fingerprint = judgeFingerprint([...cases, ...actionCases], deps.writers === undefined ? 'jev-latest' : 'reply:' + deps.models.jev);
     const file = path.join(deps.folders.local, 'judge-calibration', `${fingerprint}.json`);
     if (fs.existsSync(file)) return yield* readJson<typeof Calibration.Type>(file);
     // He objected to every original reply but the ones he labelled good: a judge agrees with him when it fails those and passes these.
@@ -416,13 +471,13 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     for (const v of verdicts) yield* recordJevSpend(`calibrate ${v.id}`, v.a.model, v.a.inputTokens, v.a.outputTokens);
     const agreed = verdicts.filter((v) => v.verdict.pass === wanted(v.id)).length;
     const opusAgreed = opus.filter((o) => o.pass === wanted(o.case)).length;
-    const actions = yield* Effect.forEach(actionCases, (c) => Effect.map(opusGrade({ id: `calibrate ${c.id}`, c, reply: c.original_reply }), (v) => ({ id: c.id, pass: actionPasses(v), why: v.why })), { concurrency: WRITERS_AT_ONCE });
+    const actions = deps.writers === undefined ? yield* gradeOriginals(yield* Writer, actionCases) : [];
     const actionAgreed = actions.filter((a) => !a.pass).length;
     const actionBaselineAgreed = actionBaseline.filter((o) => !o.pass).length;
     const result = {
       fingerprint, agreed, graded: verdicts.length, opusAgreed, opusGraded: opus.length,
       actionAgreed, actionGraded: actions.length, actionBaselineAgreed, actionBaselineGraded: actionBaseline.length,
-      usable: verdicts.length > 0 && agreed / verdicts.length >= opusAgreed / opus.length && actionAgreed / actions.length >= actionBaselineAgreed / actionBaseline.length,
+      usable: verdicts.length > 0 && agreed / verdicts.length >= opusAgreed / opus.length && (deps.writers !== undefined || actionAgreed / actions.length >= actionBaselineAgreed / actionBaseline.length),
       file,
     };
     yield* writeJson(file, { ...result, verdicts: verdicts.map((v) => ({ id: v.id, ...v.a.answers, ...v.verdict })), actions });
@@ -438,22 +493,29 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   type WrittenReply = { readonly case: typeof EvalCase.Type; readonly version: number; readonly sample: number; readonly reply: string; readonly costUsd: number };
 
   /** A/B for one round; given an earlier round's replies, the current text's are taken from them, not written again. */
-  const ab = (input: { readonly run: string; readonly drafted: typeof Drafted.Type; readonly chosen: typeof Chosen.Type; readonly item: string; readonly round: number; readonly currentTextReplies: string | null }) => Effect.gen(function* () {
+  const ab = (input: { readonly run: string; readonly drafted: typeof Drafted.Type; readonly chosen: typeof Chosen.Type; readonly item: string; readonly round: number; readonly currentTextReplies: string | null; readonly previousWriter?: string }) => Effect.gen(function* () {
     const writer = yield* Writer;
     const reply = yield* readJson<DraftReply>(input.drafted.file);
     const current = (yield* (yield* SkillFiles).skillText(input.drafted.skill)).text;
     const all = yield* readCases(evalCasesFolder(deps.folders));
     const cases = [...all.filter((c) => input.chosen.cases.includes(c.id)), itemCase(reply, `this item (${input.item})`)];
-    const reused = input.currentTextReplies === null ? [] : (yield* readJson<ReadonlyArray<WrittenReply>>(input.currentTextReplies)).filter((w) => w.version === 0);
-    const jobs = abJobs({ reply, drafted: input.drafted, current, cases }).filter((j) => reused.length === 0 || j.version !== 0);
-    const written = yield* Effect.forEach(jobs, (j) => Effect.gen(function* () {
-      const w = yield* writer.write({ system: writerSystem(input.drafted.skill, j.text), prompt: writerPrompt(j.c) });
-      yield* recordWriterSpend(`${input.round === 1 ? '' : `round ${input.round} `}${j.c.id} v${j.version} s${j.sample}`, w.spend);
-      return { case: j.c, version: j.version, sample: j.sample, reply: w.text, costUsd: w.spend.costUsd };
-    }), { concurrency: WRITERS_AT_ONCE });
+    const compared = (selected: IWriter, tool?: string) => Effect.gen(function* () {
+      const reuse = input.currentTextReplies !== null && tool === input.previousWriter;
+      const reused = reuse ? (yield* readJson<ReadonlyArray<WrittenReply>>(input.currentTextReplies!)).filter(w => w.version === 0) : [];
+      const jobs = abJobs({ reply, drafted: input.drafted, current, cases }).filter(j => reused.length === 0 || j.version !== 0);
+      const written = yield* batch(jobs, j => Effect.map(
+        writeWithSpend(selected, `${input.round === 1 ? '' : `round ${input.round} `}${j.c.id} v${j.version} s${j.sample}`, { system: writerSystem(input.drafted.skill, j.text), prompt: writerPrompt(j.c) }),
+        (w: Written) => ({ case: j.c, version: j.version, sample: j.sample, reply: w.text, costUsd: w.spend.costUsd }),
+      ));
+      return { reused, written, ...(tool === undefined ? {} : { writer: tool }) };
+    });
+    const { reused, written, writer: comparedOn } = deps.writers === undefined
+      ? yield* compared(writer)
+      : yield* deps.writers.run(backend => compared(backend, backend.tool));
+
     const file = path.join(runFolder(deps.folders, input.run), roundFile('replies', input.round));
     yield* writeJson(file, [...reused, ...written]);
-    return { file, replies: written.length, costUsd: written.reduce((s, w) => s + w.costUsd, 0) };
+    return { file, replies: written.length, ...(comparedOn === undefined ? {} : { writer: comparedOn }), reused: reused.length > 0, costUsd: written.reduce((s, w) => s + w.costUsd, 0) };
   });
 
   /**
@@ -465,24 +527,35 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const written = yield* readJson<ReadonlyArray<WrittenReply>>(input.replies.file);
     // An earlier round's verdicts on the current text's replies stand: those replies are the same ones.
     const reused = input.currentTextVerdicts === null ? [] : (yield* readJson<{ readonly judged: ReadonlyArray<Judged> }>(input.currentTextVerdicts)).judged.filter((j) => j.version === 0);
-    const fresh = yield* Effect.forEach(written.filter((w) => reused.length === 0 || w.version !== 0), (w) => Effect.gen(function* () {
+    const active = written.filter(w => reused.length === 0 || w.version !== 0);
+    const actionCases = active.filter(w => judgeOf(w.case) === 'opus');
+    const replyCases = active.filter(w => judgeOf(w.case) === 'jev');
+    const replies = yield* Effect.forEach(replyCases, w => Effect.gen(function* () {
       const id = `judge ${input.round === 1 ? '' : `round ${input.round} `}${w.case.id} v${w.version} s${w.sample}`;
-      // Each case goes to its kind's judge (`judgeOf`): an action case to the Opus judge, a reply case to Jev.
-      if (judgeOf(w.case) === 'opus') {
-        const verdict = yield* opusGrade({ id, c: w.case, reply: w.reply });
-        return { caseId: w.case.id, version: w.version, sample: w.sample, judge: 'opus' as const, verdict, pass: actionPasses(verdict), score: actionPasses(verdict) ? 1 : 0 };
-      }
       const a = yield* jev.ask({ state: judgeState(w.case, w.reply), questions: judgeQuestions() });
       yield* recordJevSpend(id, a.model, a.inputTokens, a.outputTokens);
       return { caseId: w.case.id, version: w.version, sample: w.sample, judge: 'jev' as const, answers: a.answers, ...verdictOf(a.answers as Record<string, number>) };
     }), { concurrency: WRITERS_AT_ONCE });
+    const judgeActions = (selected: IWriter) => batch(actionCases, w => Effect.map(
+      actionGrade(selected, { id: `judge ${input.round} ${w.case.id} v${w.version} s${w.sample}`, c: w.case, reply: w.reply }),
+      verdict => ({ caseId: w.case.id, version: w.version, sample: w.sample, judge: 'opus' as const, verdict, pass: actionPasses(verdict), score: actionPasses(verdict) ? 1 : 0 }),
+    ));
+    const actions = actionCases.length === 0 ? { verdicts: [], calibration: '' }
+      : deps.writers === undefined ? { verdicts: yield* judgeActions(yield* Writer), calibration: '' }
+      : yield* deps.writers.run(backend => Effect.gen(function* () {
+        const calibration = yield* calibratedActionWriter(backend);
+        const verdicts = yield* judgeActions(backend);
+        return { verdicts, calibration };
+      }));
+    const fresh = [...replies, ...actions.verdicts];
     const judged = [...reused, ...fresh];
     const ranked = rank(judged);
     const file = path.join(runFolder(deps.folders, input.run), roundFile('judged', input.round));
     yield* writeJson(file, { judged, ranked });
     // The outcome note the next Draft of this item reads: with no winner, why each failing reply failed, so it can aim there.
     const failures = failureReasons(judged);
-    const why = ranked.winner === null && failures.length > 0 ? `${ranked.why}. Why replies failed: ${failures.join(' | ')}` : ranked.why;
+    const result = ranked.winner === null && failures.length > 0 ? `${ranked.why}. Why replies failed: ${failures.join(' | ')}` : ranked.why;
+    const why = actions.calibration === '' ? result : actions.calibration + '. ' + result;
     return { file, ...ranked, why };
   });
 
@@ -533,10 +606,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
 
   /** Whether an open item's retry time falls after `from` and by `to` (unix seconds): its waiting Pick is woken then, as nothing else wakes it. */
   const retryFallsDue = (input: { readonly from: number; readonly to: number }) => Effect.orElseSucceed(Effect.gen(function* () {
+    const writers = deps.writers === undefined ? undefined : yield* Effect.promise(deps.writers.available);
     for (const id of yield* deps.intake.open()) {
       const newest = (yield* outcomesOf(id)).at(-1);
       const at = newest === undefined ? null : retryAt(newest);
       if (at !== null && at > input.from && at <= input.to) return true;
+      if (newest !== undefined && canRetryWithAlternate(newest, writers)) return true;
     }
     return false;
   }), () => false);
@@ -554,8 +629,18 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const open = yield* deps.intake.open();
       const now = deps.now();
       const out = new Map<string, { readonly fingerprint: string }>();
+      const writers = deps.writers === undefined ? undefined : yield* Effect.promise(deps.writers.available);
       for (const id of open) {
-        const retry = retryInput({ outcomes: yield* outcomesOf(id), now });
+        const outcomes = yield* outcomesOf(id);
+        const newest = outcomes.at(-1);
+        const file = path.join(deps.folders.local, 'writer-retries', shaOf(id) + '.json');
+        let unlocked = fs.existsSync(file) ? yield* readJson<ReadonlyArray<number>>(file) : [];
+        if (newest !== undefined && !unlocked.includes(newest.at) && canRetryWithAlternate(newest, writers)
+          && (retryAt(newest) ?? now) > now) {
+          unlocked = [...unlocked, newest.at];
+          yield* writeJson(file, unlocked);
+        }
+        const retry = retryInput({ outcomes, now, unlocked });
         out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}${retry === null ? '' : `\nretry at ${retry}`}`) });
       }
       return out as ReadonlyMap<string, { readonly fingerprint: string }>;
@@ -599,7 +684,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     let chosen: typeof Chosen.Type | null = null;
     let previous: { readonly drafted: typeof Drafted.Type; readonly whyNoneWon: string } | null = null;
     // The current text's replies and verdicts, once a round has written them: a later round drafted on the same text compares against these.
-    let currentText: { readonly sha: string; readonly replies: string; readonly verdicts: string } | null = null;
+    let currentText: { readonly sha: string; readonly replies: string; readonly verdicts: string; readonly writer?: string } | null = null;
     let outcome = '';
     for (let round = 1; round <= DRAFT_ROUNDS; round++) {
       // The first round's steps keep their plain names, so a run started before rounds existed resumes from its records.
@@ -614,15 +699,15 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       chosen = chosen ?? (yield* CHOOSE.run(choose(classified)));
       // Replies to a text that has changed since (another machine's edit pulled between rounds) are not this text's: written again.
       const reuse = currentText !== null && currentText.sha === drafted.draftedOn ? currentText : null;
-      const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies }), call);
-      const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null ? null : reuse.verdicts }), call);
+      const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies, ...(reuse?.writer === undefined ? {} : { previousWriter: reuse.writer }) }), call);
+      const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null || replies.reused === false ? null : reuse.verdicts }), call);
       if (ranked.winner !== null) {
         const installed = yield* INSTALL.run(install({ item, run, drafted, winner: ranked.winner }));
         return { item, outcome: `installed in ${installed.skill} (${installed.wordsBefore} to ${installed.wordsAfter} words)${round === 1 ? '' : `, from draft ${round}`}`, finished: true };
       }
       outcome = `no candidate wins: ${ranked.why}`;
       previous = { drafted, whyNoneWon: ranked.why };
-      currentText = { sha: drafted.draftedOn, replies: replies.file, verdicts: ranked.file };
+      currentText = { sha: drafted.draftedOn, replies: replies.file, verdicts: ranked.file, ...(replies.writer === undefined ? {} : { writer: replies.writer }) };
     }
     return { item, outcome: `after ${DRAFT_ROUNDS} drafts, ${outcome}`, finished: false };
   }));

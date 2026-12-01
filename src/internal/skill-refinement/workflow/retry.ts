@@ -1,3 +1,5 @@
+import { resetAfter } from '../../writer/reset';
+
 /**
  * WHEN AN ITEM THAT FAILED ON A SERVICE OUTSIDE IT RUNS AGAIN. A run that ends without an install waits until its inputs
  * change (`taskInputs`), but a Claude usage limit resetting, or Jev answering again, changes none of them: on 2026-11-25 an
@@ -19,30 +21,6 @@ export interface Outcome {
 /** How long after a failure of Jev or of the generative model, other than a usage limit with a stated reset, an item runs again. */
 export const RETRY_AFTER_SECONDS = 60 * 60;
 
-const HOUR = 60 * 60;
-const DAY = 24 * HOUR;
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-
-/**
- * The reset a usage-limit message states ("resets 6am (UTC)", "resets 3:30pm (UTC)", "resets Nov 27, 6am (UTC)"), as the
- * first such moment after `at` (unix seconds); none when the message states none it can read. Pure.
- */
-const resetAfter = (input: { readonly message: string; readonly at: number }): number | null => {
-  const m = /resets\s+(?:([A-Za-z]{3})[a-z]*\s+(\d{1,2}),?\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(UTC\)/i.exec(input.message);
-  if (m === null) return null;
-  const hour = (Number(m[3]) % 12) + (m[5]!.toLowerCase() === 'pm' ? 12 : 0);
-  const minute = m[4] === undefined ? 0 : Number(m[4]);
-  const from = new Date(input.at * 1000);
-  if (m[1] !== undefined) {
-    const month = MONTHS.indexOf(m[1].toLowerCase());
-    if (month < 0) return null;
-    const thisYear = Date.UTC(from.getUTCFullYear(), month, Number(m[2]), hour, minute) / 1000;
-    return thisYear > input.at ? thisYear : Date.UTC(from.getUTCFullYear() + 1, month, Number(m[2]), hour, minute) / 1000;
-  }
-  const today = Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate(), hour, minute) / 1000;
-  return today > input.at ? today : today + DAY;
-};
-
 /**
  * When an item whose run ended with `outcome` runs again although its inputs have not changed: a usage limit at the reset
  * it states (an hour on when it states none), any other failure of Jev or of the generative model an hour on; none for any
@@ -61,16 +39,23 @@ export const retryAt = (outcome: Outcome): number | null => {
  * other way records, and keeps, the same inputs and waits for them to change. None for an item never retried. Outcomes
  * oldest first. Pure.
  */
-export const retryInput = (input: { readonly outcomes: ReadonlyArray<Outcome>; readonly now: number }): number | null => {
+export const retryInput = (input: { readonly outcomes: ReadonlyArray<Outcome>; readonly now: number; readonly unlocked?: ReadonlyArray<number> }): number | null => {
   let recorded: number | null = null;
   let newest: Outcome | null = null;
   const heldAt = (t: number): number | null => {
     const due = newest === null ? null : retryAt(newest);
-    return due !== null && due <= t ? due : recorded;
+    return due !== null && (due <= t || input.unlocked?.includes(newest!.at)) ? due : recorded;
   };
   for (const outcome of input.outcomes) {
     recorded = heldAt(outcome.at);
     newest = outcome;
   }
   return heldAt(input.now);
+};
+
+/** Older daemon versions parked items against a single writer. A different available writer can take them now. */
+export const canRetryWithAlternate = (outcome: Outcome, writers: ReadonlyArray<string> | undefined) => {
+  if (writers === undefined || !/hit your .*limit|usage limit|rate limit/i.test(outcome.why)) return false;
+  const service = /\bservice[=:]\s*["']?(claude|codex)\b/i.exec(outcome.why)?.[1];
+  return service !== undefined && writers.some(writer => writer !== service);
 };

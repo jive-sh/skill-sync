@@ -22,7 +22,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { judgeVersion } from './evals/cases';
-import { makeIntake } from './feedback/intake';
+import { itemId, makeIntake } from './feedback/intake';
+import { importLegacyFeedback } from './feedback/import-legacy';
+import { makeFeedbackOutbox, type FeedbackToSend } from './feedback/outbox';
+import { makeManagedIntake } from './feedback/managed-intake';
+import { makeManagedWorkerFiles } from './managed-worker-files';
+import { runManagedWorker } from './managed-worker-loop';
 import { JevLive } from './jev/impl';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
@@ -76,7 +81,7 @@ const ensureLimits = (folders: WorkflowFolders) => {
 };
 
 /** The workflow, its engine and its modules, on one machine's folders; a test gives fake modules. */
-export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Writer | SkillFiles>) => {
+export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Writer | SkillFiles>, legacyCutOver = () => false) => {
   const { folders } = config;
   fs.mkdirSync(intakeFolder(folders), { recursive: true });
   ensureLimits(folders);
@@ -104,9 +109,12 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     Layer.provideMerge(modules),
   );
   const runtime = ManagedRuntime.make(layer);
+  let importing = false;
+  let startsInFlight = 0;
 
   /** One turn: the list read into the task queue, then the runs the limits keep, started and left to the engine. */
   const turn = oneTurnAtATime(async (stillCurrent) => {
+    if (importing || legacyCutOver()) return;
     const declared = platform.steps.declaredWorkflows();
     for (const d of declared) {
       if (d.pending === undefined) continue;
@@ -124,13 +132,16 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     });
     for (const p of plans) {
       for (let i = 0; i < p.start; i++) {
-        if (!stillCurrent()) return;
+        if (importing || legacyCutOver() || !stillCurrent()) return;
         const run = newRunId();
+        startsInFlight += 1;
         try {
           await runtime.runPromise(Effect.timeout(Effect.asVoid(p.declaration.start(run)), `${START_LIMIT_SECONDS} seconds`));
           console.log(`[keep running] ${p.declaration.name}: started run ${run}`);
         } catch (e) {
           console.error(`[keep running] ${p.declaration.name}: run ${run} did not start: ${describeFailure(e)}`);
+        } finally {
+          startsInFlight -= 1;
         }
       }
     }
@@ -147,7 +158,34 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     if (due) platform.wakes.wakePicksOf(WORKFLOW, "a failed item's retry time passed");
   };
 
-  return { platform, intake, runtime, turn, kick, wakeDueRetries };
+  const copyDrainedQueue = (input: { readonly managedCompletedRealWork: boolean; readonly commit: (items: ReadonlyArray<FeedbackToSend>) => void }) =>
+    importLegacyFeedback({
+      ...input,
+      withDrainedLegacyQueue: async (read) => {
+        if (importing) throw new Error('Legacy queue import is already running');
+        importing = true;
+        try {
+          const deadline = Date.now() + 10_000;
+          while (startsInFlight > 0 || await Effect.runPromise(platform.storage.engine.runningRuns(WORKFLOW)) > 0) {
+            if (Date.now() >= deadline) throw new Error('Legacy workflow still has active runs');
+            await Bun.sleep(250);
+          }
+          const items = await Effect.runPromise(intake.open());
+          return await read((async function* () {
+            for (const item of items) {
+              const text = await Effect.runPromise(intake.text(item));
+              const notes = await Effect.runPromise(platform.tasks.notesForAgent({ workflow: WORKFLOW, item }));
+              yield { item, text, ...(notes.length === 0 ? {} : { earlierTries: notes }) };
+            }
+          })());
+        } finally {
+          importing = false;
+          kick();
+        }
+      },
+    });
+
+  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue };
 };
 
 /** What the live modules need beyond the service's configuration: the `claude` CLI, and skill-sync's synced list. */
@@ -220,6 +258,23 @@ export const startSkillRefinement = async (input: {
   readonly syncedSkills: SyncedSkills;
   /** Called once the runner is up, and again with why whenever it is waiting or cannot run. */
   readonly onState: (state: SkillRefinementRunner | NotRunning) => void;
+  /** Present only when the daemon can acquire purpose-scoped credentials for its configured organization. */
+  readonly managed?: {
+    readonly signal: AbortSignal;
+    readonly connect: () => Promise<{
+      readonly deployment: URL;
+      readonly site: URL;
+      readonly workToken: () => Promise<string>;
+      readonly intakeToken: () => Promise<string>;
+    }>;
+    readonly workOnce: (input: {
+      readonly deployment: URL;
+      readonly token: () => Promise<string>;
+      readonly filesForRun: (run: string) => ReturnType<typeof makeManagedWorkerFiles>['forRun'] extends (run: string) => infer Files ? Files : never;
+      readonly config: ServiceConfig;
+      readonly live: LiveInputs;
+    }) => Promise<{ readonly worked: boolean; readonly installedTask: string | undefined }>;
+  };
 }): Promise<void> => {
   const copy = locateSkillCopy({ home: input.home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   if (copy === null) return input.onState({ notRunning: 'this machine has no copy of the autonomous-skill-refinement skill' });
@@ -242,10 +297,49 @@ export const startSkillRefinement = async (input: {
     opusActionJudgeGrades: OPUS_ACTION_JUDGE_ORIGINAL.grades,
     intakes: machineIntakeFolders({ home: input.home, own: copy.folders }),
   };
-  const service = makeService(config, liveModules(config, { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills }));
+  const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills };
+  const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
+  const outboxDb = input.managed !== undefined || fs.existsSync(outboxPath) ? new Database(outboxPath) : undefined;
+  const outbox = outboxDb === undefined ? undefined : makeFeedbackOutbox(outboxDb);
+  const service = makeService(config, liveModules(config, live), () => outbox?.cutOver() ?? false);
+  let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
   console.log(`[skill refinement] working from ${copy.skillFolder}; Jev key ${config.typesafeApiKey().length > 0 ? 'set' : 'NOT set: Classify fails until it is'}; generative calls on ${config.claudeConfigDir} with ${input.claudeCommand}`);
   // The engine starts with the runtime; resumed runs continue from their records.
   await service.runtime.runPromise(Effect.void);
+  if (input.managed !== undefined && outbox !== undefined) {
+    const managed = input.managed;
+    void runManagedWorker({
+      signal: managed.signal,
+      wait: async () => { await Bun.sleep(5_000); },
+      deliverNext: outbox.deliverNext,
+      connect: async () => {
+        const connection = await managed.connect();
+        const sendFeedback = makeManagedIntake({ site: connection.site, token: connection.intakeToken });
+        const files = makeManagedWorkerFiles({ site: connection.site, token: connection.workToken });
+        managedOutbox = outbox;
+        if (!outbox.cutOver() && outbox.installedRealFeedback()) {
+          await service.copyDrainedQueue({ managedCompletedRealWork: true, commit: outbox.commitLegacy }).catch(() => {
+            // Existing managed work can proceed while a legacy run finishes or the import is retried.
+          });
+        }
+        return {
+          sendFeedback,
+          workOnce: async () => {
+            const result = await managed.workOnce({ deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config, live });
+            if (result.installedTask !== undefined) outbox.recordInstallation(result.installedTask);
+            return result.worked;
+          },
+        };
+      },
+      onUnavailable: (operation) => {
+        if (operation === 'connection') managedOutbox = undefined;
+      },
+    }).catch(() => {
+      console.error('skill refinement: the managed worker stopped');
+    }).finally(() => {
+      managedOutbox = undefined;
+    });
+  }
   for (const folder of config.intakes) fs.watch(folder, () => service.kick());
   // The key's arrival changes every task's inputs (`configFingerprint`), which no note or listing announces: the waiting Pick is woken to read them.
   fs.watch(copy.skillFolder, (_, file) => { if (file === path.basename(copy.jevKeyFile)) service.platform.wakes.wakePicksOf(WORKFLOW, 'the Jev key was set'); });
@@ -302,6 +396,13 @@ export const startSkillRefinement = async (input: {
       service.kick();
       console.log(`[skill refinement] ${workflow}: ${limit} limit set to ${String(value)} from the dashboard`);
     },
-    addFeedback: ({ slug, text }) => Effect.runPromise(service.intake.add({ arrived: new Date(), slug, text })),
+    addFeedback: async ({ slug, text }) => {
+      const arrived = new Date();
+      const destination = outbox?.cutOver() ? outbox : managedOutbox;
+      if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
+      const item = itemId({ arrived, slug });
+      destination.enqueue({ item, text });
+      return item;
+    },
   });
 };

@@ -1,1 +1,4 @@
-{ "extends": "jive-abstract-library/tsconfig.json" }
+{
+  "extends": "jive-abstract-library/tsconfig.json",
+  "compilerOptions": { "preserveSymlinks": false }
+}

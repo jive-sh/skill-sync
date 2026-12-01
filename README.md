@@ -169,6 +169,12 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
+- **Managed worker:** the daemon asks the sibling Jive daemon for short-lived grants for the configured `jive-sh`
+  deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The worker bundles the
+  managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files. A confirmed
+  managed installation of feedback acknowledged to this machine allows it to drain active local runs and copy the
+  pending intake into the managed outbox in one transaction. The original intake files and SQLite history stay on
+  the machine.
 - **The platform's own workflow beside it:** the daemon also runs workflow-platform's Retention every hour, first 5
   minutes after it starts. It deletes a finished run's step records once they are 7 days old and none of their step's
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.

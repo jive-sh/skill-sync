@@ -15,6 +15,7 @@ import { checkSkillToAdd } from "../internal/skill-check";
 import { detectFolders, readUsage } from "../internal/agents";
 import { findCommand } from "../internal/agents/command";
 import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } from "../internal/skill-refinement/service";
+import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import {
   DAEMON_VERSION_HEADER, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
   type ListSkillsResponse, type Refinement,
@@ -628,6 +629,7 @@ if (await serve(handleControl) === false) {
 autoUpgrade({ packageName: name });
 startSkillRefinement({
   home: homedir(),
+  managed: managedDaemon({ home: homedir(), machine: settings.machine, signal: new AbortController().signal }),
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   syncedSkills,
   onState: (state) => {

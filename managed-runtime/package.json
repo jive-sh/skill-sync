@@ -1,0 +1,16 @@
+{
+  "name": "skill-sync-managed-runtime",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "effect": "4.1.7",
+    "@jive-sh/workflow-platform": "1.4.9",
+    "jive-agentic-skill-refinement": "0.1.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+node_modules
+.next
+next-env.d.ts
+.env.local
+open-prs.md
+.github-token
+jev-token
+.t3-webhooks.json
+dist
+package.schema.json
+.scratch-home

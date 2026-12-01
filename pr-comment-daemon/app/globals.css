@@ -1,0 +1,104 @@
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --border: #d1d9e0;
+  --row-alt: #f6f8fa;
+  --link: #0969da;
+  --good-bg: #dafbe1;
+  --wait-bg: #fff8c5;
+  --error-bg: #ffebe9;
+  --error-fg: #d1242f;
+  --you-bg: #fff1e5;
+  --you-fg: #bc4c00;
+  --you-border: #fb8f44;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --fg: #e6edf3;
+    --muted: #9198a1;
+    --border: #3d444d;
+    --row-alt: #151b23;
+    --link: #4493f8;
+    --good-bg: #12361f;
+    --wait-bg: #3b2e00;
+    --error-bg: #3c1618;
+    --error-fg: #ff7b72;
+    --you-bg: #3d1f05;
+    --you-fg: #ffa657;
+    --you-border: #db6d28;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--fg);
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+
+main { padding: 24px 16px; max-width: 1600px; margin: 0 auto; }
+main.loading { color: var(--muted); }
+
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+h1 { margin: 0 0 4px; font-size: 24px; }
+h2 { font-size: 16px; margin: 24px 0 8px; }
+header p { margin: 2px 0; }
+
+.muted { color: var(--muted); }
+.error { background: var(--error-bg); color: var(--error-fg); padding: 6px 10px; border-radius: 6px; display: inline-block; }
+
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 24px; }
+@media (max-width: 1000px) { .layout { grid-template-columns: minmax(0, 1fr); } }
+
+.table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 6px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { padding: 6px 10px; text-align: left; vertical-align: top; border-bottom: 1px solid var(--border); }
+th { font-weight: 600; white-space: nowrap; background: var(--row-alt); }
+tr:last-child td { border-bottom: none; }
+tr.draft td { color: var(--muted); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.nowrap, .reviewer { white-space: nowrap; }
+td.title { min-width: 280px; }
+
+.pill { display: inline-block; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+.pill.good { background: var(--good-bg); border-color: transparent; }
+.pill.wait { background: var(--wait-bg); border-color: transparent; }
+
+aside ul { list-style: none; padding: 0; margin: 0; }
+aside li { padding: 6px 0; border-bottom: 1px solid var(--border); }
+aside .when { display: block; font-size: 12px; }
+
+.tabs { display: flex; gap: 4px; margin-top: 16px; border-bottom: 1px solid var(--border); }
+.tabs button {
+  font: inherit; color: var(--muted); background: none; border: none; cursor: pointer;
+  padding: 8px 12px; border-bottom: 2px solid transparent; margin-bottom: -1px;
+}
+.tabs button[aria-selected="true"] { color: var(--fg); font-weight: 600; border-bottom-color: var(--link); }
+.tabs .count { background: var(--row-alt); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; font-size: 12px; margin-left: 4px; }
+
+.day { border-bottom: 1px solid var(--border); }
+.day summary { cursor: pointer; padding: 8px 0; font-weight: 600; list-style-position: inside; }
+.day summary .count { background: var(--row-alt); border: 1px solid var(--border); border-radius: 999px; padding: 0 6px; font-size: 12px; font-weight: 400; margin-left: 4px; }
+.day ul { padding-bottom: 8px; }
+.day li:last-child { border-bottom: none; }
+
+.pr-ref { font-weight: 600; }
+
+h3 { font-size: 15px; margin: 16px 0 8px; }
+.chips { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.chip { display: inline-block; padding: 0 8px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+.chip.you { background: var(--you-bg); color: var(--you-fg); border-color: var(--you-border); font-weight: 700; }
+.chip.teammate { font-weight: 600; }
+.chip.other { color: var(--muted); }
+.chip.team { background: var(--row-alt); color: var(--muted); border-style: dashed; }
+.assigned-group { margin-bottom: 8px; }
+.assigned-group.mine { border: 2px solid var(--you-border); background: var(--you-bg); border-radius: 8px; padding: 0 12px 12px; margin-top: 16px; }
+.assigned-group.mine > h2 { color: var(--you-fg); }
+.tabs .count.you { background: var(--you-bg); color: var(--you-fg); border-color: var(--you-border); font-weight: 700; }

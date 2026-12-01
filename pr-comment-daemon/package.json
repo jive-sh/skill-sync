@@ -1,0 +1,63 @@
+{
+  "$schema": "./package.schema.json",
+  "name": "pr-comment-daemon",
+  "version": "0.1.0",
+  "license": "UNLICENSED",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "predev": "convex dev --until-success",
+    "dev": "concurrently -k -n convex,web -c blue,green \"bun run dev:convex\" \"next dev\"",
+    "pr-comment-daemon": "bun run src/daemons/pr-comment-daemon.ts",
+    "typecheck": "tsc --noEmit",
+    "dev:convex": "convex dev --tail-logs disable 2>&1 | grep --line-buffered -v \"Retrying request\"",
+    "install:local": "bun run jive:cicd:build && bun add -g \"$(pwd)/dist/base\" && node \"$HOME/.bun/install/global/node_modules/pr-comment-daemon/install.cjs\"",
+    "jive:cicd:get-config": "jive-library cicd get-config",
+    "jive:cicd:build": "jive-library cicd build",
+    "jive:cicd:audit": "tsc --noEmit && bun test",
+    "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
+    "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
+    "jive:cicd:deploy": "jive-library cicd deploy"
+  },
+  "devDependencies": {
+    "@effect/ai-typesafe": "^4.0.2",
+    "@effect/platform-bun": "^4.0.2",
+    "@types/bun": "latest",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "concurrently": "^10.0.6",
+    "convex": "^1.46.0",
+    "effect": "^4.0.2",
+    "jive-abstract-library": "^0.13.0",
+    "next": "^16.4.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "typescript": "^5.9.0"
+  },
+  "jive": {
+    "cicd": {
+      "deploy": {
+        "verb": "Install",
+        "branches": {},
+        "previews": false,
+        "sequentially": true
+      },
+      "runsOnPullRequests": false,
+      "runsOn": "ubuntu-latest"
+    },
+    "library": {
+      "daemons": [
+        "pr-comment-daemon"
+      ],
+      "provisionWithJive": null
+    }
+  },
+  "githubOrg": "<GitHub org whose open PRs are tracked>",
+  "threadRunWatch": {
+    "projectId": "<T3 project id>",
+    "notifyThreadId": "<T3 thread id told about the project's runs>",
+    "ignoredThreadIds": []
+  },
+  "githubTeams": [],
+  "githubUsers": {}
+}

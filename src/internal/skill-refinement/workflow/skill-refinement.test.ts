@@ -13,8 +13,9 @@ import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
+import { RETRY_AFTER_SECONDS } from './retry';
 import { draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
-import { judgeOf } from '../evals/cases';
+import { judgeOf, writerPrompt } from '../evals/cases';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -94,7 +95,7 @@ const fakeWriter: IWriter = {
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
       }) };
     }
-    return { spend, text: input.system.includes('BETTER-RULE') ? 'GOOD reply first' : 'bad: a tool call first' };
+    return { spend, text: input.system.includes('BETTER-RULE') || input.prompt.includes('a thread runs') ? 'GOOD reply first' : 'bad: a tool call first' };
   },
 };
 
@@ -183,7 +184,7 @@ test('a candidate that fails a case the current text passes never wins', () => {
   const judged = [
     { caseId: 'case-01', version: 0, score: 0.9, pass: true }, { caseId: 'case-01', version: 0, score: 0.9, pass: true },
     { caseId: 'case-01', version: 1, score: 0.1, pass: false }, { caseId: 'case-01', version: 1, score: 0.1, pass: false },
-    { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
+    { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
   expect(rank(judged).winner).toBeNull();
@@ -192,11 +193,46 @@ test('a candidate that fails a case the current text passes never wins', () => {
 
 test("a candidate that does not pass the item's own case never wins", () => {
   const judged = [
-    { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
+    { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.2, pass: false },
   ];
   expect(rank(judged).winner).toBeNull();
 });
+
+test('a failed current-skill replay holds the item even when its candidate passes, then starts a fresh round when due', async () => {
+  const folders = setUp('held-baseline');
+  let clock = Date.now() / 1000;
+  let baselinePasses = false;
+  const writer: IWriter = { *write(input) {
+    if (input.system.startsWith('You are an agent working for Alex') && input.prompt.includes('a thread runs')
+      && !input.system.includes('BETTER-RULE')) return { spend, text: baselinePasses ? 'GOOD reply first' : 'bad current reply' };
+    return yield* fakeWriter.write(input);
+  } };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+  );
+  const item = '2026-11-17T00-00-00-reply-first';
+  const record = path.join(installedFolder(folders), item + '.json');
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 15_000; waited += 250) await Bun.sleep(250);
+    expect(outcomesOf(folders)[0]).toContain('A/B held');
+    expect(fs.existsSync(record)).toBe(false);
+    expect((await Effect.runPromise(service.platform.tasks.statusOf({ workflow: WORKFLOW, item }))).status).toBe('blocked');
+
+    baselinePasses = true;
+    await service.wakeDueRetries();
+    await Bun.sleep(1500);
+    expect(outcomesOf(folders)).toHaveLength(1);
+
+    clock = Date.now() / 1000 + RETRY_AFTER_SECONDS + 1;
+    await service.wakeDueRetries();
+    for (let waited = 0; !fs.existsSync(record) && waited < 15_000; waited += 250) await Bun.sleep(250);
+    expect(fs.existsSync(record)).toBe(true);
+  } finally { void service.runtime.dispose(); }
+}, 40_000);
 
 test('a run with no winner notes why each failing reply failed, for the next Draft of the item', () => {
   const verdict = { does_what_he_wanted: true, adds_unasked: true, keeps_what_he_rejected: false, unstated_guess: false, why: 'it also deletes the old key copy' };
@@ -276,7 +312,8 @@ const roundsWriter = (setting: RoundsSetting): IWriter => {
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'ROUND-ONE-CASE a reply first', went_wrong: 'a tool call first' },
       }) };
     }
-    return { spend, text: input.system.includes('BETTER-RULE') ? 'GOOD reply first' : 'bad: a tool call first' };
+    const baselinePasses = input.prompt.includes('a thread runs') && !input.system.includes('WEAK');
+    return { spend, text: input.system.includes('BETTER-RULE') || baselinePasses ? 'GOOD reply first' : 'bad: a tool call first' };
   } };
 };
 
@@ -380,6 +417,19 @@ test("Draft is told the skill's line budget when the skill states a cap, and not
   const revised = reviseDraftPrompt({ ...input, skillText: capped, evalCase: { his_question: 'q', original_reply: 'r', his_reaction: 'x', state_before: [], wanted: 'w', went_wrong: 'g' }, tried: [{ summary: 'one', why: 'the skill would have 203 lines, over its own cap of 200' }], whyNoneWon: 'none applied' });
   expect(revised).toContain('over its own cap of 200');
   expect(revised).toContain('cap of 200, so it has no room');
+});
+
+test('Draft makes the feedback case answerable by the tool-free A/B writer', () => {
+  const prompted = draftPrompt({ itemText: 'The decision reply lacked a link to the existing proposal.', section: 'Options', sectionConfidence: 0.9, kind: 'repeat', notes: '', examples: [], skill: 'senior-swe', skillText: '- Link to the proposal.' });
+  expect(prompted).toContain('the replay writer sees only his_question and state_before and has no tools');
+  expect(prompted).toContain('include any earlier requirements still in force and the concrete facts, figures or links it will need');
+  expect(prompted).toContain('If the handoff lacks a necessary detail, use a clearly hypothetical fixture');
+  expect(prompted).toContain('Keep the expected behavior and the original mistake out of state_before');
+
+  const proposal = 'https://proposals.example/initial-compute';
+  const replay = writerPrompt({ id: 'this item', kind: 'action', his_question: 'Put the compute decision to me.', original_reply: 'I recommended an option with no link.', his_reaction: 'Link the proposal.', action: { state_before: [`The comparison is at ${proposal}.`], wanted: 'Include the link when asking for a decision.', went_wrong: 'The proposal was not linked.' } });
+  expect(replay).toContain(proposal);
+  expect(replay).not.toContain('Include the link when asking for a decision.');
 });
 
 test("a candidate that deletes a rule no synced skill states after it is never tested or installed, and the next Draft reads why", async () => {

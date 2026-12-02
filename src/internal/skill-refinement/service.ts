@@ -152,11 +152,16 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   // A retry time passing (`retry.ts`) changes an item's inputs with no note, listing or edit to announce it: the waiting
   // Pick is woken for it. The first check covers every time already passed, so a restart picks up what fell due while down.
   let retriesCheckedTo = 0;
+  let checkingRetries = false;
   const wakeDueRetries = async () => {
-    const to = now();
-    const due = await runtime.runPromise(maintenance.retryFallsDue({ from: retriesCheckedTo, to }));
-    retriesCheckedTo = to;
-    if (due) platform.wakes.wakePicksOf(WORKFLOW, "a failed item's retry time passed");
+    if (checkingRetries) return;
+    checkingRetries = true;
+    try {
+      const to = now();
+      const due = await runtime.runPromise(maintenance.retryFallsDue({ from: retriesCheckedTo, to }));
+      retriesCheckedTo = to;
+      if (due) platform.wakes.wakePicksOf(WORKFLOW, "a failed item's retry time passed");
+    } finally { checkingRetries = false; }
   };
 
   const copyDrainedQueue = (input: { readonly managedCompletedRealWork: boolean; readonly commit: (items: ReadonlyArray<FeedbackToSend>) => void }) =>

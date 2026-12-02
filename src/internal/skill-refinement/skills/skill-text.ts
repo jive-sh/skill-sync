@@ -82,6 +82,8 @@ const sentenceWords = (sentence: string): string => sentence.replace(/[*`_]/g, '
 
 /** A text's sentences of four words or more, each as its words without the stop that ends it. Pure. */
 const sentencesOf = (text: string): ReadonlyArray<string> => text.split('\n')
+  // Closing emphasis after punctuation still ends the sentence, as in **Keep this rule.** The next rule changes.
+  .map((line) => line.replace(/([.!?:;])(?:\*{1,3}|_{1,3})(?=\s|$)/g, '$1'))
   .flatMap((line) => line.split(/(?<=[.!?:;])\s+(?=[*`"(A-Z])/))
   .map((sentence) => sentenceWords(sentence).replace(/[.!?:;]+$/, ''))
   .filter((sentence) => sentence.split(' ').length >= 4);

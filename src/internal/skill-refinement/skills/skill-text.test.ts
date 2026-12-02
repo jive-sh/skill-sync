@@ -159,3 +159,11 @@ test('a sentence a change takes out counts as removed only when no synced skill 
   expect(sentencesRemoved({ before, after: before.replace('never change', 'stay fixed'), elsewhere: '' }))
     .toEqual(['Blocked on you numbers never change before the old ones are settled']);
 });
+
+test('rewording a sentence after bold text leaves the preceding rule out of the preservation check', () => {
+  const closing = 'Check that the scheduled task exists before ending the turn.';
+  const moved = 'A watch he calls noise moves to the event-loop thread.';
+  const before = `- **${closing}** ${moved}`;
+  const after = `- **${closing}** Move a noisy watch to the event-loop thread.`;
+  expect(sentencesRemoved({ before, after, elsewhere: '' })).toEqual([moved.slice(0, -1)]);
+});

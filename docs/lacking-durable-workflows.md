@@ -184,7 +184,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   same id, then deleting the custom domain removed the record.
 - **Should be:** the deploy sets them through the organization's DNS connection, idempotently, and replaces a
   record another product owns by releasing it through that product.
-- **Belongs in:** a DNS resource connector (`jive-abstract-resource-connector-dns`, proposed on the design page),
+- **Belongs in:** the domain host connector (`jive-abstract-connector-domain-host`, implemented by
+  `jive-connector-domain-host-cloudflare`),
   installed in @jive-sh/server and called by both abstracts' deploys.
 
 ## Testing skill-sync's Tab completion in a real shell
@@ -289,7 +290,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   resulting OAuth access token as the repository secret. That token expires an hour after it is issued.
 - **Should be:** a Cloudflare connector in `@jive-sh/server`, so a Worker's deploy job signs in with `jive login --cicd`
   and the server deploys or hands it a short-lived token; no Cloudflare token in any repository.
-- **Belongs in:** `@jive-sh/server` (a `jive-resource-*` Cloudflare connector) and `@jive-sh/jive` (`jive provision`).
+- **Belongs in:** `@jive-sh/server` (a Cloudflare connector, `jive-connector-*`) and `@jive-sh/jive` (`jive provision`).
 
 ## Testing a package's daemon install and start
 - **By hand:** on 2026-11-19, for `@ozyman42/agenticloud-connect`, an agent installed the built package globally with
@@ -313,19 +314,19 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 
 ## Installing a package made from an unpublished workspace abstract
 - **By hand:** on 2026-11-28 in the open-empires workspace, `jive create agentic workforce --name decomp-workforce`
-  made `jive-agentic-decomp-workforce` from the workspace's build of `jive-abstract-agentic-workforce` and pinned its
+  made `@open-empires/agentic-workforce-decomp` from the workspace's build of `jive-abstract-agentic-workforce` and pinned its
   dependency to `0.1.0`, which npm does not have. `bun install` in it stops at that 404 and writes no `node_modules`,
   so `jive load`'s install fails and `jive init`'s workspace link has no entry to replace (it skips a dependency not
-  installed). `jive-agentic-match-a-function` hits the same with `@jive-sh/workflow-platform` 1.0.0 and
+  installed). `@open-empires/agentic-workflow-match-a-function` hits the same with `@jive-sh/workflow-platform` 1.0.0 and
   `jive-abstract-agentic-workflow` 0.1.0. Nothing in Jive makes such a package installable before its dependencies
   are published. The workspace linker can't help: `link()` in `src/modules/bun/impl.ts` (line 97 at 0.13.1)
   returns `NotInstalled` when `node_modules/<dependency>` doesn't exist, and bun never writes it,
-  because the install aborts on the 404. Stopgap: the created packages (`jive-agentic-decomp-workforce`,
-  `open-empires-organization`, `jive-agentic-match-a-function`) and the two abstracts reach the workspace packages
+  because the install aborts on the 404. Stopgap: the created packages (`@open-empires/agentic-workforce-decomp`,
+  `open-empires-organization`, `@open-empires/agentic-workflow-match-a-function`) and the two abstracts reach the workspace packages
   through bun's `link:` protocol to their checkouts: `node_modules/<name>` is a symlink to the workspace folder.
   - First they were `file:` paths, which copy the whole folder, its `dist/` and `.scratch/` included. On 2026-11-28
     switching to `link:` took `node_modules` from 2.1 GB to 551 MB in `open-empires-organization`, from 1.3 GB to
-    171 MB in `jive-agentic-decomp-workforce`, from 1.3 GB to 387 MB in `jive-abstract-organization`, and from 390 MB
+    171 MB in `@open-empires/agentic-workforce-decomp`, from 1.3 GB to 387 MB in `jive-abstract-organization`, and from 390 MB
     to 2.3 MB in `jive-abstract-agentic-workforce`.
   - A linked package resolves its own imports from its real folder, so each package installs its own `link:`
     `devDependencies`. The organization abstract also maps `jive-abstract-agentic-workforce/*` in its tsconfig
@@ -368,14 +369,14 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   sample's generated code is refreshed by running a package made from the template and copying its output back.
   On 2026-11-28 an agent instead edited the samples' `_generated` types by hand for the platform's new functions and
   the workforce's new components. Once the packages were joined by `link:`, `convex dev` in `open-empires-organization`
-  regenerated the linked packages' own files in place (the platform's, `jive-agentic-decomp-workforce`'s). An agent
+  regenerated the linked packages' own files in place (the platform's, `@open-empires/agentic-workforce-decomp`'s). An agent
   copied the regenerated workforce types back into the workforce abstract's sample, which nothing regenerates.
 - **Should be:** the template step, or a Convex abstract's build, generates the sample's Convex code itself (with a
   throwaway local deployment) before writing the template.
 - **Belongs in:** jive-abstract-abstraction's template step, or a Convex-component abstract built on it.
 
 ## Loading a repository made for a package `jive create` already wrote
-- **By hand:** on 2026-11-28 `jive create` wrote `jive-agentic-decomp-workforce` and `open-empires-organization`, and
+- **By hand:** on 2026-11-28 `jive create` wrote `@open-empires/agentic-workforce-decomp` and `open-empires-organization`, and
   `gh repo create --private --add-readme` made their repos in `open-empires`. `jive load` adopts only a folder that is
   already a checkout of the repo, and it can't clone a README-only repo, since that has no `package.json`. So an agent
   cloned each repo outside the workspace over `jive-ssh` and moved its `.git` into the created folder. `jive load` then
@@ -396,3 +397,15 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** the deploy logs each update it publishes (its group id, the per-platform update ids, the runtime
   version and the message), so the pipeline's log names what installed apps will download.
 - **Belongs in:** jive-abstract-app-expo's `publishUpdate`, which parses the `--json` output it already asks for.
+
+## Retiring a package name on npm
+- **By hand:** to deprecate (2026-12-01) and try to unpublish (2026-12-02) the retired jive-abstract-resource,
+  jive-abstract-resource-connector, jive-abstract-resource-connector-package-registry and
+  jive-agentic-skill-refinement names, an agent pushed a one-off maintenance branch to jive-sh/jive-abstract-connector
+  whose build hook ran npm with the repository's NPM_TOKEN secret, then deleted the branch. npm refused every
+  unpublish: "Granular access tokens that bypass two-factor authentication may not perform this action."
+- **Should be:** a workflow that retires a name. It checks that no current manifest or lockfile depends on the name,
+  deprecates it, and unpublishes it once npm's policy allows (no dependents, under 300 downloads a week), through the
+  npm connector's remove call, which answers a write npm guards with the account's security-key page.
+- **Belongs in:** `jive-connector-package-registry-npm` (`packages.remove`) and @jive-sh/server, run from a workflow
+  on @jive-sh/workflow-platform.

@@ -1,1 +1,1 @@
-export { runManagedTurn } from "jive-agentic-skill-refinement";
+export { runManagedTurn } from "jive-agentic-workflow-skill-refinement";

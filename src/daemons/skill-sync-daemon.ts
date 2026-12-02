@@ -2,6 +2,8 @@ import { mkdirSync, watch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { autoUpgrade, exitWhenUninstalled } from "jive-abstract-library";
+import { Effect } from "effect";
+import { FetchHttpClient, type HttpClient } from "effect/http";
 import { name, version } from "../../package.json";
 import {
   CONFIG_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken, stateFor,
@@ -16,6 +18,8 @@ import { detectFolders, readUsage } from "../internal/agents";
 import { findCommand } from "../internal/agents/command";
 import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } from "../internal/skill-refinement/service";
 import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
+import { GoogleDocs } from "../internal/comment-watch/google-docs";
+import { changeSettings, type WatchChange } from "../internal/comment-watch/settings";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
 import {
   DAEMON_VERSION_HEADER, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
@@ -337,23 +341,69 @@ function addFeedback(item: { readonly slug: string; readonly text: string }, rep
 
 // ── Comment watch ───────────────────────────────────────────────────────────────────────────────────
 
-/** The comment watch running here, or why it watches nothing; what is asked of it as it starts waits for it. */
-let startWatch: (starting: Promise<CommentWatch>) => void = () => undefined;
-const commentWatch = startedCommentWatch(new Promise<CommentWatch>((resolve) => { startWatch = resolve; }));
+const watchOptions = {
+  home: homedir(), settingsFile: CONFIG_PATH,
+  claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
+};
+const googleDocs = new GoogleDocs(watchOptions);
 
-/** What it is watching, for `skill-sync watching`. */
-function watching(reply: Reply): void {
-  commentWatch.watching().then(
-    (found) => reply.send({ type: "watching", watching: found }),
-    (cause) => reply.send({ type: "error", message: `what is watched could not be read: ${describeError(cause)}` }),
+function answerGoogleRequest(event: Effect.Effect<Parameters<Reply["send"]>[0], string, HttpClient.HttpClient>, reply: Reply): void {
+  void Effect.runPromise(Effect.provide(Effect.result(event), FetchHttpClient.layer)).then(
+    (result) => reply.send(result._tag === "Success" ? result.success : { type: "error", message: result.failure }),
+    (cause) => reply.send({ type: "error", message: describeError(cause) }),
   );
 }
 
-/** Posts an agent's words for a comment, for `skill-sync reply`. */
+let startWatch: () => void = () => undefined;
+let currentWatch = startedCommentWatch(new Promise<CommentWatch>((resolve) => {
+  startWatch = () => resolve(startCommentWatch(watchOptions));
+})).started;
+let edited: Promise<void> = Promise.resolve();
+const activeWatchRequests = new Set<Promise<unknown>>();
+
+async function useWatch<A>(use: (watch: CommentWatch) => Promise<A>): Promise<A> {
+  await edited;
+  const request = currentWatch.then(use);
+  activeWatchRequests.add(request);
+  try {
+    return await request;
+  } finally {
+    activeWatchRequests.delete(request);
+  }
+}
+
+function changeWatch(change: WatchChange, reply: Reply): void {
+  const edit = edited.then(async () => {
+    const previous = await currentWatch;
+    const changed = await Effect.runPromise(changeSettings(CONFIG_PATH, change));
+    // A repeat also retries a reload that previously failed.
+    if (changed || previous.notWatching !== null) {
+      await Promise.allSettled(activeWatchRequests);
+      await previous.stop?.();
+      currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
+    }
+    const state = await currentWatch;
+    const unavailable = state.notWatching !== null && (await state.watching()).state === "not watching" ? state.notWatching : null;
+    reply.send({ type: "watchChanged", changed, unavailable });
+  });
+  edited = edit.catch((cause) => {
+    reply.send({ type: "error", message: describeError(cause) });
+  });
+}
+
+/** What it is watching, for the CLI and its completion. */
+function watching(reply: Reply): void {
+  useWatch((watch) => watch.watching()).then(
+    (found) => reply.send({ type: "watching", watching: found }),
+    (cause) => reply.send({ type: "error", message: "what is watched could not be read: " + describeError(cause) }),
+  );
+}
+
+/** Posts an agent's words for a comment, for skill-sync reply. */
 function postReply(words: { readonly key: string; readonly text: string }, reply: Reply): void {
-  commentWatch.reply({ key: words.key, text: words.text }).then(
+  useWatch((watch) => watch.reply({ key: words.key, text: words.text })).then(
     (replied) => reply.send({ type: "replied", replied }),
-    (cause) => reply.send({ type: "error", message: `the reply could not be taken: ${describeError(cause)}` }),
+    (cause) => reply.send({ type: "error", message: "the reply could not be taken: " + describeError(cause) }),
   );
 }
 
@@ -644,6 +694,19 @@ function handleControl(message: ControlRequest, reply: Reply): void {
   else if (message.type === "add") add(message.skill, reply);
   else if (message.type === "feedback") addFeedback(message, reply);
   else if (message.type === "watching") watching(reply);
+  else if (message.type === "listWatchDocs") answerGoogleRequest(Effect.gen(function* () {
+    const docs = yield* googleDocs.list();
+    return { type: "watchDocs", docs };
+  }), reply);
+  else if (message.type === "readWatchDoc") {
+    if (typeof message.document !== "string" || !/^[A-Za-z0-9_-]+$/.test(message.document)) {
+      reply.send({ type: "error", message: "give a Google Doc ID" });
+    } else answerGoogleRequest(Effect.gen(function* () {
+      const doc = yield* googleDocs.read(message.document);
+      return { type: "watchDocRead", doc };
+    }), reply);
+  }
+  else if (message.type === "changeWatch") changeWatch(message.change, reply);
   else if (message.type === "reply") postReply(message, reply);
   else reply.send({ type: "error", message: `unknown request ${JSON.stringify(message)}` });
 }
@@ -670,8 +733,8 @@ startSkillRefinement({
   console.error(`skill refinement: ${refinement.notRunning}`);
   void reportRefinement();
 });
-startWatch(startCommentWatch({ home: homedir(), settingsFile: CONFIG_PATH, claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }) }));
-void commentWatch.started.then((watch) => console.log(`comment watch: ${watch.notWatching ?? "watching"}`));
+startWatch();
+void currentWatch.then((watch) => console.log("comment watch: " + (watch.notWatching ?? "watching")));
 const savedToken = loadToken();
 if (savedToken !== undefined) resume(savedToken);
 else console.log(`skill-sync daemon for ${settings.machine}; waiting for \`skill-sync login\``);

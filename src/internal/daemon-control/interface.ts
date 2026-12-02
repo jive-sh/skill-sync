@@ -1,5 +1,6 @@
 import { Context, type Effect } from "effect";
 import type { DaemonFailed, DaemonNotRunning } from "../control";
+import type { WatchChange } from "../comment-watch/settings";
 import type { Replied } from "../comment-watch/service";
 import type { Watching } from "../comment-watch/watching";
 import type { ListedSkill } from "../wire";
@@ -37,6 +38,7 @@ export interface IDaemonControl {
   addFeedback(item: { readonly slug: string; readonly text: string }): Effect.fn.Return<string, DaemonError>;
   /** What the daemon is watching for comments now, as its own reads found it. */
   watching(): Effect.fn.Return<Watching, DaemonError>;
+  changeWatch(change: WatchChange): Effect.fn.Return<{ readonly changed: boolean; readonly unavailable: string | null }, DaemonError>;
   /** Hands over an agent's words for a comment it was told of; says what became of them. */
   reply(words: { readonly key: string; readonly text: string }): Effect.fn.Return<Replied, DaemonError>;
   /** Starts this package's registered daemon through its service manager (launchd, systemd or Task Scheduler). */

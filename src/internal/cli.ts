@@ -7,16 +7,17 @@ import { detectFolders } from "./agents";
 import { loadSettings } from "./config";
 import { DaemonFailed } from "./control";
 import { DaemonControl, type DaemonError, type IDaemonControl } from "./daemon-control/interface";
+import type { WatchChange } from "./comment-watch/settings";
 import { watchingLines } from "./comment-watch/watching";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 
 /**
- * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `watching`, `reply`, `upgrade` and `version`. Which
+ * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `watch`, `unwatch`, `watching`, `reply`, `upgrade` and `version`. Which
  * folders sync is chosen on the dashboard; skills are ticked there too, or added with `add` by the agent that
  * wrote one.
  *
  * The daemon owns the sync token and keeps it in `~/.jive/skill-sync-token.json`. `login`, `logout`, `list`,
- * `add`, `feedback`, `watching` and `reply` are requests to it over the control socket; the daemon claims the token from the server itself, so it
+ * `add`, `feedback`, `watch`, `unwatch`, `watching` and `reply` are requests to it over the control socket; the daemon claims the token from the server itself, so it
  * never passes through here. Tab after `show` lists the synced skills and Tab after `add` the skills that could be
  * added, both asked of the daemon when Tab is pressed.
  */
@@ -128,6 +129,24 @@ export const skillSync = Cli.make("skill-sync", {
     },
   }),
 
+  watch: { pr: pullWatch("watch") },
+
+  unwatch: {
+    pr: pullWatch("unwatch"),
+    doc: Cli.choose({
+      description: "stop watching a Google Doc by its document ID",
+      *choices() {
+        const places = yield* placesForTab;
+        return places.flatMap((place) => {
+          if (place.kind !== "google-doc") return [];
+          const document = new URL(place.link).pathname.split("/")[3];
+          return document === undefined ? [] : [decodeURIComponent(document)];
+        });
+      },
+      next: (document) => watchCommand({ action: "unwatch", kind: "doc", document }),
+    }),
+  },
+
   watching: Cli.command({
     description: "list the Google Docs subtabs and GitHub pull requests this machine's daemon is watching for comments, and when each was last read",
     flags: { json: Cli.flag.boolean({ description: "print the same as JSON" }) },
@@ -227,15 +246,57 @@ function withDaemon<A>(use: (daemon: IDaemonControl) => Effect.fn.Return<A, Daem
  * The synced list for Tab: asked of the daemon, which must already be running, within a time limit, so Tab shows
  * why it has nothing to offer rather than hanging.
  */
-const listForTab = pipe(
-  Effect.gen(function* () {
-    return yield* (yield* DaemonControl).listSyncedSkills();
-  }),
-  Effect.timeoutOrElse({
-    duration: `${TAB_TIME_LIMIT_SECONDS} seconds`,
-    orElse: () => Effect.fail(new DaemonFailed({ message: `the skill-sync daemon did not answer within ${TAB_TIME_LIMIT_SECONDS} seconds` })),
-  }),
+const listForTab = daemonForTab((daemon) => daemon.listSyncedSkills());
+
+const placesForTab = pipe(
+  daemonForTab((daemon) => daemon.watching()),
+  Effect.map((watching) => watching.state === "watching" ? watching.places : []),
 );
+
+function daemonForTab<A>(use: (daemon: IDaemonControl) => Effect.fn.Return<A, DaemonError>) {
+  return pipe(
+    Effect.gen(function* () { return yield* use(yield* DaemonControl); }),
+    Effect.timeoutOrElse({
+      duration: TAB_TIME_LIMIT_SECONDS * 1000,
+      orElse: () => Effect.fail(new DaemonFailed({ message: "the skill-sync daemon did not answer within " + TAB_TIME_LIMIT_SECONDS + " seconds" })),
+    }),
+  );
+}
+
+function pullWatch(action: "watch" | "unwatch") {
+  return Cli.choose({
+    description: (action === "watch" ? "watch" : "stop watching") + " open pull requests by an author in a repository (owner/name)",
+    *choices() {
+      const places = yield* placesForTab;
+      return places.flatMap((place) => place.kind === "github-pull-requests" && place.repository !== null ? [place.repository] : []);
+    },
+    next: (repository) => Cli.choose({
+      description: "the GitHub author's login",
+      *choices() {
+        const places = yield* placesForTab;
+        return places.flatMap((place) => place.kind === "github-pull-requests" && place.repository?.toLowerCase() === repository.toLowerCase()
+          ? place.authors.flatMap(({ author }) => author === null ? [] : [author])
+          : []);
+      },
+      next: (author) => watchCommand({ action, kind: "pr", repository, author }),
+    }),
+  });
+}
+
+function watchCommand(change: WatchChange) {
+  return Cli.command({
+    description: change.action === "watch" ? "add this comment watch" : "remove this comment watch",
+    *run({ args }) {
+      if (args.length !== 0) return yield* new Cli.CliError({ message: "unexpected arguments: " + args.join(" "), exitCode: 2 });
+      const result = yield* withDaemon((daemon) => daemon.changeWatch(change));
+      const target = change.kind === "doc" ? change.document : change.repository + " by " + change.author;
+      yield* Effect.log(change.action === "watch"
+        ? (result.changed ? "Added watch for " : "Already configured to watch ") + target
+        : (result.changed ? "Removed watch for " : "No watch configured for ") + target);
+      if (result.unavailable !== null) return yield* new DaemonFailed({ message: "The comment watch is inactive: " + result.unavailable });
+    },
+  });
+}
 
 function openBrowser(url: string): void {
   const command = process.platform === "darwin" ? "open"

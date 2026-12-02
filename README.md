@@ -22,6 +22,9 @@ skill-sync list      list the skills that sync, as the server holds them (needs 
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
 skill-sync show <skill> print a synced skill's description and where its copies are on this machine
 skill-sync feedback <slug> <file>  hand one feedback item to this machine's skill refinement workflow
+skill-sync watch pr <owner/repo> <author>    watch new and open pull requests by that author
+skill-sync unwatch pr <owner/repo> <author>  stop watching that repository and author pair
+skill-sync unwatch doc <document-id>        stop watching the entire Google Doc
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
 skill-sync upgrade   upgrade with the package manager that installed it
@@ -220,8 +223,14 @@ another automation on your account posts it to say it saw a comment, so it is ne
   request, and the reply "🤖: 👀" in a Doc. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
 
-**Setting it up.** Add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
-so restart the daemon after an edit, then check it with `skill-sync watching` (below):
+**Changing what is watched.** Run `skill-sync watch pr <owner/repo> <author>` to follow current and future pull requests
+by that author in that repository. Run `skill-sync unwatch pr <owner/repo> <author>` to remove just that pair, or
+`skill-sync unwatch doc <document-id>` to remove all watched subtabs of a Doc. Use Tab after either PR subcommand for
+watched repositories, and after the repository for its watched authors. Tab after `unwatch doc` offers the IDs of
+watched Docs. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
+
+**Setting it up.** To configure Doc watches or set the GitHub tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
+and the watch commands reload it. Check what is active with `skill-sync watching` (below):
 
 ```json
 {
@@ -251,7 +260,8 @@ so restart the daemon after an edit, then check it with `skill-sync watching` (b
   answers what is left there.
 - **`tokenCommand`** prints a Google access token for the account the machine reads and posts as. It is run without a shell,
   when a token is needed and again when Google refuses the one it gave. `quotaProject` (optional) is the Google Cloud project
-  the Docs API counts the reads against.
+  the Docs API counts the reads against. Removing the last watched Doc keeps its Google sign-in as the machine default
+  under `commentWatch.google` unless a default is already configured.
 - **`repositories`** and **`authors`**: the open pull requests these people wrote there. GitHub is read and answered as `gh` is
   signed in (`gh auth token`).
 

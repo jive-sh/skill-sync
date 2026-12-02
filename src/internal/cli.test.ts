@@ -25,6 +25,7 @@ function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
     *addSkill() { return { added: true, folders: ["/home/.claude/skills"], syncingFolders: [] }; },
     *addFeedback() { return "2026-11-17T11-30-00-reply-first"; },
     *watching() { return { state: "nothing set up" }; },
+    *changeWatch() { return { changed: true, unavailable: null }; },
     *reply() { return { posted: "https://example.invalid/1" }; },
     *startDaemon() {},
     ...overrides,
@@ -221,4 +222,40 @@ test.each([
   const { stdout, stderr, exitCode } = await invoke(args, fakeDaemon({ *reply() { asked++; return { posted: "" }; } }));
   expect({ asked, stdout, exitCode }).toEqual({ asked: 0, stdout: "", exitCode: 1 });
   expect(stderr).toMatch(/^(usage: skill-sync reply <comment> <file>|could not read \/not\/there)/);
+});
+
+
+test("watch and unwatch send the selected repository-author pair or Doc to the daemon", async () => {
+  const changes: unknown[] = [];
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  expect((await invoke(["watch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Added watch for owner/repo by alice\n");
+  expect((await invoke(["unwatch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Removed watch for owner/repo by alice\n");
+  expect((await invoke(["unwatch", "doc", "doc-id"], daemon)).stdout).toBe("Removed watch for doc-id\n");
+  expect((await invoke(["watch", "pr", "owner/repo", "alice", "extra"], daemon)).exitCode).toBe(2);
+  expect(changes).toEqual([
+    { kind: "pr", action: "watch", repository: "owner/repo", author: "alice" },
+    { kind: "pr", action: "unwatch", repository: "owner/repo", author: "alice" },
+    { kind: "doc", action: "unwatch", document: "doc-id" },
+  ]);
+});
+
+test("Tab uses the running watch's repository and author pairs and Doc IDs", async () => {
+  const read = { lastRead: null, failing: null };
+  const daemon = fakeDaemon({
+    *watching() {
+      return { state: "watching", places: [
+        { kind: "google-doc", title: "A Doc", link: "https://docs.google.com/document/d/doc-id/edit", subtabs: [], ...read },
+        { kind: "github-pull-requests", repository: "owner/repo", link: "https://github.com/owner/repo", ...read, authors: [
+          { author: "alice", link: "https://github.com/alice", openPullRequests: [], ...read },
+          { author: "bob", link: "https://github.com/bob", openPullRequests: [], ...read },
+        ] },
+      ] };
+    },
+  });
+  for (const action of ["watch", "unwatch"]) {
+    expect((await invoke(["--compgen", action, "pr", "own"], daemon)).stdout).toBe("owner/repo\n");
+    expect((await invoke(["--compgen", action, "pr", "OWNER/REPO", "b"], daemon)).stdout).toBe("bob\n");
+    expect((await invoke(["--compgen", action, "pr", "owner/elsewhere", ""], daemon)).stdout).toBe("");
+  }
+  expect((await invoke(["--compgen", "unwatch", "doc", "doc"], daemon)).stdout).toBe("doc-id\n");
 });

@@ -14,6 +14,17 @@ import { Doc, postsOf, tabIds, tabPaths, threadTabs, type CommentThread, type Po
 const ORIGIN = 'https://docs.googleapis.com';
 const SERVICE = 'Google Docs';
 
+export const googleDocsApi = (input: { readonly client: HttpClient.HttpClient; readonly signIn: ISignIn; readonly quotaProject?: string }) =>
+  new HttpApi({ service: SERVICE, origin: ORIGIN, headers: input.quotaProject === undefined ? {} : { 'x-goog-user-project': input.quotaProject }, ...input });
+
+export function* readDoc(api: HttpApi, document: string): Effect.fn.Return<Doc, SourceFailure> {
+  const query = new URLSearchParams({ includeTabsContent: 'true', commentsViewMode: 'COMMENTS_VIEW_MODE_INCLUDED', suggestionsViewMode: 'SUGGESTIONS_INLINE' });
+  const { body } = yield* api.get(`${ORIGIN}/v1/documents/${encodeURIComponent(document)}?${query.toString()}`, Doc);
+  // An answer without comments would read as every comment being gone.
+  if (body.commentsViewMode !== 'COMMENTS_VIEW_MODE_INCLUDED') return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: 'the Doc came back without its comments', plain: 'the Doc came back without its comments' }));
+  return body;
+}
+
 /** The longest post the Docs API takes: "May not exceed 2048 UTF-8 code units" (`Post.content`). */
 const MAX_POST_BYTES = 2048;
 
@@ -54,7 +65,7 @@ export class GoogleDocSource implements ICommentSource {
     this.id = `google-doc:${set.document}`;
     this.tabs = set.tabs.map((t) => t.tab);
     this.settings = [{ id: set.document, kind: 'google-doc', name: null, link: this.url(undefined), missing: null, entries: this.tabs.map((id) => ({ id, name: null, link: this.url(id), missing: null, pulls: null })) }];
-    this.api = new HttpApi({ service: SERVICE, origin: ORIGIN, headers: set.quotaProject === undefined ? {} : { 'x-goog-user-project': set.quotaProject }, ...deps });
+    this.api = googleDocsApi({ ...deps, ...set });
   }
 
   *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
@@ -170,11 +181,7 @@ export class GoogleDocSource implements ICommentSource {
   }
 
   private *read(): Effect.fn.Return<Doc, SourceFailure> {
-    const query = new URLSearchParams({ includeTabsContent: 'true', commentsViewMode: 'COMMENTS_VIEW_MODE_INCLUDED', suggestionsViewMode: 'SUGGESTIONS_INLINE' });
-    const { body } = yield* this.api.get(`${ORIGIN}/v1/documents/${encodeURIComponent(this.set.document)}?${query.toString()}`, Doc);
-    // An answer without comments would read as every comment being gone.
-    if (body.commentsViewMode !== 'COMMENTS_VIEW_MODE_INCLUDED') return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: 'the Doc came back without its comments', plain: 'the Doc came back without its comments' }));
-    return body;
+    return yield* readDoc(this.api, this.set.document);
   }
 
   /** Makes the request, and its replies where Google says it saved them. Anything else leaves it unknown whether it did. */

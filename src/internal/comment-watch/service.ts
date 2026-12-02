@@ -67,12 +67,21 @@ export const makeCommentWatch = (input: {
   const { folder, sources, told, tag } = input;
   const platform = commentWatchPlatform(folder);
   ensureLimits(folder);
-  const store = new SqliteCommentStore(new Database(watchDatabase(folder)), heldIn(watchHeld(folder)));
+  const database = new Database(watchDatabase(folder));
+  const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)));
+  let stopped = false;
+  const pending = new Set<Promise<unknown>>();
+  const whileRunning = (work: () => Promise<unknown>) => {
+    if (stopped) return Promise.resolve();
+    const running = work().finally(() => pending.delete(running));
+    pending.add(running);
+    return running;
+  };
   const now = input.now ?? (() => Date.now() / 1000);
   const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
   /** What could not be done a moment ago, and when: it is tried again once a turn, not as soon as its run ends. */
   const resting = new Recent(REST_SECONDS);
-  const watch = defineCommentWatch({ platform, sources, store, told, tag, now, rests: (item) => { resting.mark({ item, now: now() }); }, onQueued: () => { void deliver().catch(said('what was found could not be delivered')); } });
+  const watch = defineCommentWatch({ platform, sources, store, told, tag, now, rests: (item) => { resting.mark({ item, now: now() }); }, onQueued: () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); } });
   const runtime = ManagedRuntime.make(pipe(
     // The platform's own workflows (Retention) run in the same engine.
     Layer.mergeAll(watch.layer, platform.system.layer as Layer.Layer<never>),
@@ -119,7 +128,19 @@ export const makeCommentWatch = (input: {
     }
   };
 
-  return { platform, store, runtime, find, deliver, post, reply };
+  return {
+    platform, store, runtime, reply,
+    find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
+    stop: async () => {
+      stopped = true;
+      try {
+        await runtime.dispose();
+      } finally {
+        await Promise.allSettled(pending);
+        database.close();
+      }
+    },
+  };
 };
 
 /** What became of an agent's words. */
@@ -130,6 +151,7 @@ export interface CommentWatch {
   /** Why it watches nothing, in a line; none where it watches something. */
   readonly notWatching: string | null;
   readonly watching: () => Promise<Watching>;
+  readonly stop?: () => Promise<void>;
   readonly reply: (words: { readonly key: string; readonly text: string }) => Promise<Replied>;
 }
 
@@ -169,7 +191,12 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   const told = new T3({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : agents.available()) });
   const watch = makeCommentWatch({ folder, sources, told, tag });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
-  await watch.runtime.runPromise(Effect.void);
+  try {
+    await watch.runtime.runPromise(Effect.void);
+  } catch (cause) {
+    await watch.stop();
+    throw cause;
+  }
   const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
   const waiting = () => {
     void watch.deliver().catch(said('what was found could not be delivered'));
@@ -180,14 +207,24 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
     waiting();
   };
   watch.platform.steps.onRunEnded(waiting);
-  setInterval(turn, FIND_EVERY_SECONDS * 1000);
+  const timers = [setInterval(turn, FIND_EVERY_SECONDS * 1000)];
+  let stopped = false;
   turn();
   for (const w of watch.platform.system.workflows) {
     const run = () => { void watch.runtime.runPromise(w.start(Date.now())).catch(said(`${w.name} did not start`)); };
-    setTimeout(() => { run(); setInterval(run, w.everySeconds * 1000); }, w.firstAfterSeconds * 1000);
+    timers.push(setTimeout(() => {
+      if (stopped) return;
+      run();
+      timers.push(setInterval(run, w.everySeconds * 1000));
+    }, w.firstAfterSeconds * 1000));
   }
   return {
     notWatching: null,
+    stop: async () => {
+      stopped = true;
+      for (const timer of timers) clearTimeout(timer);
+      await watch.stop();
+    },
     reply: watch.reply,
     watching: () => Effect.runPromise(Effect.gen(function* () {
       const places: Array<ReturnType<typeof watchedPlace>> = [];

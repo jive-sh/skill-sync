@@ -2,6 +2,8 @@ import { createConnection, createServer, type Server, type Socket } from "node:n
 import { chmodSync, rmSync } from "node:fs";
 import { Cause, Data, Effect, Queue, Stream } from "effect";
 import { CONTROL_SOCKET } from "./config";
+import type { DriveDoc, ReadableDoc } from "./comment-watch/google-docs";
+import type { WatchChange } from "./comment-watch/settings";
 import type { Replied } from "./comment-watch/service";
 import type { Watching } from "./comment-watch/watching";
 import type { ListedSkill } from "./wire";
@@ -26,6 +28,9 @@ export type ControlRequest =
   | { readonly type: "feedback"; readonly slug: string; readonly text: string }
   /** What the daemon is watching for comments, as its own reads found it. */
   | { readonly type: "watching" }
+  | { readonly type: "listWatchDocs" }
+  | { readonly type: "readWatchDoc"; readonly document: string }
+  | { readonly type: "changeWatch"; readonly change: WatchChange }
   /** An agent's words for a comment it was told of, to be posted once. */
   | { readonly type: "reply"; readonly key: string; readonly text: string };
 
@@ -49,6 +54,9 @@ export type ControlEvent =
   /** The item is in the workflow's intake, under this id. */
   | { readonly type: "feedbackAdded"; readonly id: string }
   | { readonly type: "watching"; readonly watching: Watching }
+  | { readonly type: "watchDocs"; readonly docs: ReadonlyArray<DriveDoc> }
+  | { readonly type: "watchDocRead"; readonly doc: ReadableDoc }
+  | { readonly type: "watchChanged"; readonly changed: boolean; readonly unavailable: string | null }
   | { readonly type: "replied"; readonly replied: Replied }
   | { readonly type: "error"; readonly message: string };
 

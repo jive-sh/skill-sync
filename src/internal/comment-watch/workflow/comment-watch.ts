@@ -1,0 +1,34 @@
+/** COMMENT WATCH: the workflow made of finding the comments left for an agent, delivering them to whoever answers, and posting what is handed back. */
+import type { WorkflowPlatform } from '@jive-sh/workflow-platform';
+import { Layer, Schema } from 'effect';
+import type { ICommentSource } from '../source/interface';
+import type { ICommentStore } from '../store/interface';
+import type { ITold } from '../t3';
+import { defineDeliver, DELIVER_WORKFLOW } from './deliver';
+import { defineFind, FIND_WORKFLOW } from './find';
+import { definePost, POST_WORKFLOW } from './post';
+
+export const COMMENT_WATCH = 'Comment watch';
+
+export const defineCommentWatch = (deps: {
+  readonly platform: WorkflowPlatform<never>;
+  readonly sources: ReadonlyArray<ICommentSource>;
+  readonly store: ICommentStore;
+  readonly told: ITold;
+  readonly tag: string;
+  readonly rests: (item: string) => void;
+  readonly now: () => number;
+  readonly onQueued: () => void;
+}) => {
+  const find = defineFind(deps);
+  const deliver = defineDeliver(deps);
+  const post = definePost(deps);
+  const { defineWorkflow, defineWorkflowStep, graphOfFeeds } = deps.platform.steps;
+  const parts = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW].map((name) => defineWorkflowStep(name));
+  defineWorkflow({
+    at: import.meta.path, item: null, description: 'Finds the comments left for an agent in the places this machine watches, has them answered in T3, and posts the answers.',
+    steps: () => parts,
+    graph: () => graphOfFeeds(parts.map((p) => p.name)),
+  })(COMMENT_WATCH, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
+  return { layer: Layer.mergeAll(find.layer as Layer.Layer<never>, deliver.layer as Layer.Layer<never>, post.layer as Layer.Layer<never>) };
+};

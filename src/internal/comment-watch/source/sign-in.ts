@@ -1,0 +1,45 @@
+/** The signed-in account of one source: its access token, from the command its settings name, kept a few minutes. */
+import { Effect } from 'effect';
+import { findCommand, runCommand } from '../../agents/command';
+import { SignInExpired } from './interface';
+
+/** Shorter than any token's life, so a token is asked for again before it runs out. */
+const KEPT_MS = 10 * 60_000;
+const COMMAND_LIMIT_MS = 30_000;
+
+/**
+ * What a failed token command said, as far as it may be kept: its first line, with each run of characters a token is made of
+ * that is long enough to be one taken out. It goes into logs, the database and `skill-sync watching`.
+ */
+export const firstLineRedacted = (stderr: string): string =>
+  (stderr.trim().split('\n')[0] ?? '').trim().replace(/[A-Za-z0-9._~+/=-]{20,}/g, '[redacted]').slice(0, 200);
+
+export interface ISignIn {
+  /** The access token: the kept one, or a new one when `fresh` or it is old. */
+  token(input: { readonly fresh: boolean }): Effect.fn.Return<string, SignInExpired>;
+}
+
+export class CommandSignIn implements ISignIn {
+  private kept: { readonly token: string; readonly at: number } | null = null;
+
+  constructor(private readonly input: { readonly service: string; readonly command: ReadonlyArray<string>; readonly home: string }) {}
+
+  *token({ fresh }: { readonly fresh: boolean }): Effect.fn.Return<string, SignInExpired> {
+    if (!fresh && this.kept !== null && Date.now() - this.kept.at < KEPT_MS) return this.kept.token;
+    const { service, command, home } = this.input;
+    const program = command[0]!;
+    const failed = (reason: string) => new SignInExpired({ service, reason, plain: `${service} needs signing in again: ${reason}` });
+    // The service manager's PATH is not the shell's, so a bare name is looked for where installers put it.
+    const found = program.includes('/') ? program : findCommand({ name: program, home });
+    if (found === undefined) return yield* Effect.fail(failed(`its token command, ${program}, was not found on this machine`));
+    const ran = yield* Effect.promise(() => runCommand({ command: found, args: command.slice(1), env: process.env, cwd: home, timeoutMs: COMMAND_LIMIT_MS }));
+    const token = ran.stdout.trim();
+    // Its output is never in the reason: it is a credential where the command half worked.
+    if (ran.failure !== undefined || ran.status !== 0 || token === '') {
+      const said = firstLineRedacted(ran.stderr);
+      return yield* Effect.fail(failed(`its token command gave no token (${ran.failure ?? `exit ${String(ran.status)}`})${said === '' ? '' : `: ${said}`}`));
+    }
+    this.kept = { token, at: Date.now() };
+    return token;
+  }
+}

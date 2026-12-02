@@ -1,0 +1,72 @@
+/**
+ * POSTING ONCE, whatever is lost on the way. Neither service takes a key that would make a post idempotent, so the
+ * conversation is the record of what landed: before a post is made, the posts there with the same words are noted, and one
+ * that was not there then is it. A try whose answer was lost is not looked for until the conversation is sure to show it.
+ *
+ * An acknowledgement that ends with a hidden line is known by that line instead, through the agent's edit of it and without
+ * any record here.
+ */
+import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
+import { Effect, Option, pipe, Schema } from 'effect';
+import { holdsAcknowledgementLine, sameWords } from '../protocol';
+import { ServiceUnavailable, type ICommentSource, type Refused, type SignInExpired } from '../source/interface';
+import type { ICommentStore, WatchStoreError } from '../store/interface';
+
+export const Made = Schema.Struct({ outcome: Schema.Literals(['posted', 'already there', 'refused', 'held']), post: Schema.String, url: Schema.String, why: Schema.String });
+export type Made = typeof Made.Type;
+
+const held = (why: string): Made => ({ outcome: 'held', post: '', url: '', why });
+
+/** Makes a post, or finds it made. */
+export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>; readonly store: ICommentStore; readonly now: () => number }) => (id: string): Effect.Effect<Made, OutsideServiceUnavailable | WatchStoreError> => {
+  const { store, now } = deps;
+  const refused = (why: string) => Effect.as(Effect.gen(() => store.recordRefused({ id, why })), { outcome: 'refused' as const, post: '', url: '', why });
+
+  const make = Effect.gen(function* (): Effect.fn.Return<Made, SignInExpired | ServiceUnavailable | Refused | WatchStoreError> {
+    const post = yield* store.post({ id, now: now() });
+    if (Option.isSome(post.posted)) return { outcome: 'already there', ...post.posted.value, why: 'it was recorded as posted' };
+    if (post.refused !== null) return { outcome: 'refused', post: '', url: '', why: post.refused };
+    const source = deps.sources.find((s) => s.id === post.event.source);
+    if (source === undefined) return yield* refused(`this machine no longer watches ${post.event.url}`);
+    const bytes = Buffer.byteLength(post.text);
+    if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return yield* refused(`it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be`);
+
+    if (post.purpose === 'edit') {
+      // Edited again to the same words, it reads the same: there is nothing to find.
+      const acknowledgement = yield* store.acknowledgementOf(post.event.key);
+      if (Option.isNone(acknowledgement)) return yield* refused('the plan has no acknowledgement to edit');
+      yield* source.edit(post.event, acknowledgement.value, post.text);
+      yield* store.recordPosted({ id, post: acknowledgement.value, url: post.event.url, at: now() });
+      return { outcome: 'posted', post: acknowledgement.value, url: post.event.url, why: '' };
+    }
+    if (post.mayHaveJustLanded) return held('it was tried a moment ago, and its conversation may not show it yet');
+    const line = post.event.acknowledgementLine;
+    const hidden = post.purpose === 'acknowledgement' ? line : null;
+    const posts = yield* source.thread(post.event);
+    const same = posts.filter((p) => p.mine && (hidden === null ? sameWords(p.text, post.text) : holdsAcknowledgementLine({ text: p.text, line: hidden })));
+    const landed = hidden !== null ? same[0] : post.thereBefore === null ? undefined : same.find((p) => !post.thereBefore!.includes(p.post) && !store.postedHere({ source: source.id, post: p.post }));
+    if (landed !== undefined) {
+      yield* store.recordPosted({ id, post: landed.post, url: landed.url, at: now() });
+      return { outcome: 'already there', post: landed.post, url: landed.url, why: 'an earlier try posted it' };
+    }
+    yield* store.recordPosting({ id, thereBefore: same.map((p) => p.post), at: now() });
+    const made = yield* pipe(
+      Effect.gen(() => source.reply(post.event, post.text)),
+      // It was not made: nothing to look for.
+      Effect.tapErrorTag(['Refused', 'SignInExpired'], () => Effect.gen(() => store.recordNotPosted(id))),
+    );
+    yield* store.recordPosted({ id, post: made.post, url: made.url, at: now() });
+    console.log(`[comment watch] posted: ${made.url}`);
+    return { outcome: 'posted', post: made.post, url: made.url, why: '' };
+  });
+
+  return pipe(
+    make,
+    Effect.catchTags({
+      Refused: (e) => refused(e.plain === e.reason ? e.plain : `${e.plain} (${e.reason})`),
+      // A service that cannot now is no try of the post: the platform counts none, and it is tried again.
+      SignInExpired: (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: `its sign-in expired: ${e.reason}` })),
+      ServiceUnavailable: (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason })),
+    }),
+  );
+};

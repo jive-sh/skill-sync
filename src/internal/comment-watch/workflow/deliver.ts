@@ -1,0 +1,115 @@
+/**
+ * DELIVER COMMENTS: one run a target (a pull request's T3 thread, a project's command thread), in code. What was found for it
+ * since goes as one message. Where a plan was approved, code first posts the acknowledgement the agent later edits into its
+ * "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
+ * else does; one the place refused is recorded so, and is never delivered.
+ *
+ * Exactly once: a delivery is recorded with what is in it before T3 is told, and as told after. One cut off between is told
+ * again under the same id, which T3 drops if it has it.
+ */
+import { describeFailure, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
+import { Effect, Option, pipe, Result, Schema } from 'effect';
+import { deliveryMessage } from '../message';
+import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
+import type { ICommentSource, SourceEvent } from '../source/interface';
+import type { ICommentStore } from '../store/interface';
+import type { ITold } from '../t3';
+import { FIND_WORKFLOW } from './find';
+import { postOnce } from './post-once';
+
+export const DELIVER_WORKFLOW = 'Deliver comments';
+
+const Prepared = Schema.Struct({ delivery: Schema.NullOr(Schema.String), events: Schema.Finite, waiting: Schema.Array(Schema.String) });
+const DeliverOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
+
+/** What an acknowledgement says: its words, and where the place can hide one, the line it is known by. */
+export const acknowledgementText = (input: { readonly event: Pick<SourceEvent, 'opening' | 'acknowledgementLine'>; readonly text: string; readonly tag: string }): string =>
+  [asAgents({ text: input.text, opening: input.event.opening, tag: input.tag }), ...(input.event.acknowledgementLine === null ? [] : [input.event.acknowledgementLine])].join('\n\n');
+
+export const defineDeliver = (deps: {
+  readonly platform: WorkflowPlatform<never>;
+  readonly sources: ReadonlyArray<ICommentSource>;
+  readonly store: ICommentStore;
+  readonly told: ITold;
+  readonly tag: string;
+  /** A target could not be told now: it rests until the next turn, so a service that is down is not asked again at once. */
+  readonly rests: (target: string) => void;
+  /** Unix seconds. */
+  readonly now: () => number;
+}) => {
+  const { defineStep, defineWorkflow, queueNow } = deps.platform.steps;
+  const { store, tag, now } = deps;
+  const at = import.meta.path;
+
+  const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of targets with something to deliver.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
+  const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges each approved plan, and puts what the target has not been told in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...p.waiting].join('; ') });
+  const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Tells T3, by its webhook, and records it.', success: Schema.String, reason: (id) => `delivered ${id}` });
+
+  const pick = (run: string) => Effect.map(queueNow({ workflow: DELIVER_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
+
+  const acknowledged = (event: SourceEvent) => Effect.gen(function* () {
+    const id = yield* store.addPost({ key: event.key, purpose: 'acknowledgement', text: acknowledgementText({ event, text: ACKNOWLEDGEMENT, tag }), at: now() });
+    return yield* postOnce(deps)(id);
+  });
+
+  const prepare = (target: string) => Effect.gen(function* () {
+    // One prepared before and not told is told first: what is in it is in no other.
+    const before = yield* store.untold(target);
+    if (Option.isSome(before)) return { delivery: before.value.id, events: 0, waiting: [] };
+    const ready: SourceEvent[] = [];
+    const waiting: string[] = [];
+    for (const { event } of yield* store.undelivered(target)) {
+      if (event.kind !== 'plan approved') { ready.push(event); continue; }
+      const result = yield* Effect.result(acknowledged(event));
+      if (Result.isSuccess(result) && (result.success.outcome === 'posted' || result.success.outcome === 'already there')) { ready.push(event); continue; }
+      // Refused, it is recorded with its post, and `undelivered` gives it no more.
+      if (Result.isSuccess(result) && result.success.outcome === 'refused') waiting.push(`an approval is not delivered: its acknowledgement was refused: ${result.success.why}`);
+      else waiting.push(`an approval waits for its acknowledgement: ${Result.isSuccess(result) ? result.success.why : describeFailure(result.failure)}`);
+    }
+    if (ready.length === 0) return { delivery: null, events: 0, waiting };
+    const delivery = yield* store.prepare({ target: ready[0]!.target, events: ready.map((e) => e.key), message: deliveryMessage({ events: ready, tag }), at: now() });
+    return { delivery: delivery.id, events: ready.length, waiting };
+  });
+
+  const tell = (target: string) => Effect.gen(function* () {
+    const delivery = yield* store.untold(target);
+    if (Option.isNone(delivery)) return 'nothing: it was told';
+    yield* pipe(Effect.gen(() => deps.told.tell(delivery.value)), Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))));
+    yield* store.recordTold({ id: delivery.value.id, at: now() });
+    console.log(`[comment watch] delivered ${delivery.value.id}`);
+    return delivery.value.id;
+  });
+
+  const workflow = defineWorkflow<typeof DeliverOutcome.Type>({
+    at, item: 'target', finishedWord: 'told', description: 'Tells the T3 thread that answers in a place what was found for it.',
+    steps: () => [PICK, PREPARE, TELL],
+    fedBy: [FIND_WORKFLOW],
+    picksQueueHead: true,
+    pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'targets to tell', items: yield* store.toDeliver() }], waits: [] }; }), () => ({ lines: [], waits: [] })),
+    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
+    graph: () => [
+      { from: RUN_STARTS, to: PICK.name, when: 'something was found' },
+      { from: PICK.name, to: PREPARE.name, when: 'a target picked' },
+      { from: PICK.name, to: RUN_ENDS, when: 'none left' },
+      { from: PREPARE.name, to: TELL.name, when: 'there is a delivery' },
+      { from: PREPARE.name, to: RUN_ENDS, when: 'everything waits for its acknowledgement' },
+      { from: TELL.name, to: RUN_ENDS, when: 'always' },
+      { from: A_STEP_FAILS, to: RUN_ENDS, when: 'a step fails' },
+    ],
+  })(DELIVER_WORKFLOW, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: DeliverOutcome, error: Schema.String });
+
+  const layer = workflow.toLayer((payload) => Effect.gen(function* () {
+    const { run } = payload as { readonly run: string };
+    const picked = yield* PICK.run(pick(run));
+    if (Option.isNone(picked)) return { item: null, outcome: 'nothing to deliver', finished: false };
+    const orRest = <A, R>(step: Effect.Effect<A, string, R>) => Effect.tapCause(step, () => Effect.sync(() => deps.rests(picked.value)));
+    const prepared = yield* orRest(PREPARE.run(prepare(picked.value)));
+    if (prepared.delivery === null) deps.rests(picked.value);
+    // Not a failed try: what it waits for is tried again by the next run.
+    if (prepared.delivery === null) return { item: picked.value, outcome: prepared.waiting.join('; '), finished: true };
+    const id = yield* orRest(TELL.run(tell(picked.value)));
+    return { item: picked.value, outcome: `delivered ${id}`, finished: true };
+  }));
+
+  return { workflow, layer };
+};

@@ -7,15 +7,16 @@ import { detectFolders } from "./agents";
 import { loadSettings } from "./config";
 import { DaemonFailed } from "./control";
 import { DaemonControl, type DaemonError, type IDaemonControl } from "./daemon-control/interface";
+import { watchingLines } from "./comment-watch/watching";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 
 /**
- * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `upgrade` and `version`. Which
+ * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `watching`, `reply`, `upgrade` and `version`. Which
  * folders sync is chosen on the dashboard; skills are ticked there too, or added with `add` by the agent that
  * wrote one.
  *
  * The daemon owns the sync token and keeps it in `~/.jive/skill-sync-token.json`. `login`, `logout`, `list`,
- * `add` and `feedback` are requests to it over the control socket; the daemon claims the token from the server itself, so it
+ * `add`, `feedback`, `watching` and `reply` are requests to it over the control socket; the daemon claims the token from the server itself, so it
  * never passes through here. Tab after `show` lists the synced skills and Tab after `add` the skills that could be
  * added, both asked of the daemon when Tab is pressed.
  */
@@ -31,6 +32,7 @@ const RETRIES = 20;
 
 class SkillNotOnThisMachine extends Data.TaggedError("SkillNotOnThisMachine")<{ readonly message: string }> {}
 class FeedbackNotRead extends Data.TaggedError("FeedbackNotRead")<{ readonly message: string }> {}
+class ReplyNotPosted extends Data.TaggedError("ReplyNotPosted")<{ readonly message: string }> {}
 class UpgradeFailed extends Data.TaggedError("UpgradeFailed")<{ readonly message: string }> {}
 
 export const skillSync = Cli.make("skill-sync", {
@@ -126,6 +128,35 @@ export const skillSync = Cli.make("skill-sync", {
     },
   }),
 
+  watching: Cli.command({
+    description: "list the Google Docs subtabs and GitHub pull requests this machine's daemon is watching for comments, and when each was last read",
+    flags: { json: Cli.flag.boolean({ description: "print the same as JSON" }) },
+    *run({ flags }) {
+      // Never starts a daemon: one just started would show what it is about to read, not what was being watched.
+      const watching = yield* pipe(
+        Effect.gen(function* () { return yield* (yield* DaemonControl).watching(); }),
+        Effect.catchTag("DaemonNotRunning", () => Effect.fail(new DaemonFailed({ message: "the skill-sync daemon is not running" }))),
+      );
+      if (flags.json) yield* Effect.log(JSON.stringify(watching, null, 2));
+      else for (const line of watchingLines(watching, (time) => new Date(time).toLocaleString())) yield* Effect.log(line);
+    },
+  }),
+
+  reply: Cli.command({
+    description: "post an agent's words, held in a file, in the conversation of a comment it was told of: `skill-sync reply <comment> <file>`. Run again with the same words, it posts nothing more",
+    *run({ args }) {
+      const [key, file] = args;
+      if (key === undefined || file === undefined || args.length > 2) return yield* new ReplyNotPosted({ message: "usage: skill-sync reply <comment> <file>, the comment as it was named to you and the file holding your words" });
+      const text = yield* Effect.try({
+        try: () => readFileSync(file, "utf-8"),
+        catch: (cause) => new ReplyNotPosted({ message: `could not read ${file}: ${cause instanceof Error ? cause.message : String(cause)}` }),
+      });
+      const replied = yield* withDaemon((daemon) => daemon.reply({ key, text }));
+      if ("refused" in replied) return yield* new ReplyNotPosted({ message: `not posted: ${replied.refused}` });
+      yield* Effect.log("posted" in replied ? `Posted: ${replied.posted}` : `Not posted yet: ${replied.waiting}.`);
+    },
+  }),
+
   upgrade: Cli.command({
     description: "upgrade skill-sync to the latest version with the package manager that installed it",
     *run() {
@@ -152,6 +183,7 @@ export function runSkillSync() {
       DaemonFailed: report,
       SkillNotOnThisMachine: report,
       FeedbackNotRead: report,
+      ReplyNotPosted: report,
       UpgradeFailed: report,
     }),
   );

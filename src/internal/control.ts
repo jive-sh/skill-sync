@@ -2,6 +2,8 @@ import { createConnection, createServer, type Server, type Socket } from "node:n
 import { chmodSync, rmSync } from "node:fs";
 import { Cause, Data, Effect, Queue, Stream } from "effect";
 import { CONTROL_SOCKET } from "./config";
+import type { Replied } from "./comment-watch/service";
+import type { Watching } from "./comment-watch/watching";
 import type { ListedSkill } from "./wire";
 
 /**
@@ -21,7 +23,11 @@ export type ControlRequest =
   /** Puts a skill on this machine on the synced list, after checking its files (`checkSkillToAdd`). */
   | { readonly type: "add"; readonly skill: string }
   /** Hands one feedback item to this machine's skill refinement workflow: a few words naming it, and its text. */
-  | { readonly type: "feedback"; readonly slug: string; readonly text: string };
+  | { readonly type: "feedback"; readonly slug: string; readonly text: string }
+  /** What the daemon is watching for comments, as its own reads found it. */
+  | { readonly type: "watching" }
+  /** An agent's words for a comment it was told of, to be posted once. */
+  | { readonly type: "reply"; readonly key: string; readonly text: string };
 
 export type ControlEvent =
   /** Sign-in has started: the page that approves it with a passkey, from a browser on this computer or any other. */
@@ -42,6 +48,8 @@ export type ControlEvent =
   }
   /** The item is in the workflow's intake, under this id. */
   | { readonly type: "feedbackAdded"; readonly id: string }
+  | { readonly type: "watching"; readonly watching: Watching }
+  | { readonly type: "replied"; readonly replied: Replied }
   | { readonly type: "error"; readonly message: string };
 
 const isFinal = (event: ControlEvent): boolean => event.type !== "open";

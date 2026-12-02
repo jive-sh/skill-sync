@@ -1,0 +1,173 @@
+import { expect, test } from 'bun:test';
+import { keyOf } from './key';
+import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, isYes, replyRefusal, sameWords, withoutTag } from './protocol';
+
+const TAG = 'clanker';
+
+test.each([
+  { name: 'at the start', text: '@clanker why is this here?' },
+  { name: 'in the middle of a sentence', text: 'Could you, @clanker, rename this?' },
+  { name: 'at the end', text: 'Rename this @clanker' },
+  { name: 'ending a sentence', text: 'Rename this, @clanker.' },
+  { name: 'in capitals', text: 'So, @CLANKER: rename this' },
+  { name: 'in mixed case', text: '@Clanker rename this' },
+  { name: 'alone', text: '@clanker' },
+  { name: 'in brackets', text: 'Rename this (@clanker)' },
+  { name: 'with an apostrophe', text: "Is @clanker's plan right?" },
+  { name: 'before a colon', text: '@clanker: rename this' },
+  { name: 'in bold', text: '**@clanker** rename this' },
+  { name: 'in emphasis', text: '_@clanker_ rename this' },
+  { name: 'on a later line', text: 'Two things here.\n\n- rename it @clanker\n- and this' },
+  { name: 'under a quote', text: '> the old text\n\n@clanker why?' },
+  { name: 'after a code span', text: 'Is `foo` used, @clanker?' },
+  { name: 'between two code spans', text: '`a` @clanker `b`' },
+  { name: 'after a fenced block', text: '```ts\nconst a = 1;\n```\n@clanker rename it' },
+  { name: 'after a backtick that opens nothing', text: 'a ` stray one, @clanker' },
+  { name: 'beside one in code', text: '`@clanker` is how @clanker is tagged' },
+  { name: 'in an indented line of a list item', text: '- one\n\n    @clanker see this' },
+  { name: 'after Windows line ends', text: 'one\r\n\r\n@clanker two' },
+  { name: 'after an ellipsis', text: 'well...@clanker' },
+  { name: 'before a dash', text: '@clanker - rename this' },
+  { name: 'ending with an underscore that closes emphasis', text: 'do it, _please @clanker_' },
+])('a comment is for the agent with its tag $name', ({ text }) => {
+  expect(isOrder({ text, tag: TAG })).toBe(true);
+});
+
+test.each([
+  { name: 'in a longer name', text: '@clankers are great' },
+  { name: 'in a hyphenated name', text: '@clanker-bot did it' },
+  { name: 'in a name with an underscore', text: '@clanker_bot did it' },
+  { name: 'in an email address', text: 'write to x@clanker.io' },
+  { name: 'in a host name', text: '@clanker.io is down' },
+  { name: "in a team's name", text: '@clanker/devs look' },
+  { name: 'after a letter', text: 'x@clanker' },
+  { name: 'after a digit', text: '1@clanker' },
+  { name: 'after a letter in another script', text: 'é@clanker' },
+  { name: 'before a letter in another script', text: '@clankeré' },
+  { name: 'in a path', text: 'npm/@clanker' },
+  { name: 'in a federated name', text: '@clanker@example.invalid' },
+  { name: 'after another @', text: '@@clanker' },
+  { name: 'in a quoted line', text: '> @clanker rename this\n\nI disagree.' },
+  { name: 'in a quoted line of a reply', text: '>@clanker rename this' },
+  { name: 'in a nested quote', text: '> > @clanker rename this' },
+  { name: 'in a code span', text: 'Tag it with `@clanker`' },
+  { name: 'in a code span of two backticks', text: 'Tag it with ``a ` @clanker``' },
+  { name: 'in a code span over two lines', text: 'Tag it `with\n@clanker` here' },
+  { name: 'in a fenced block', text: '```\n@clanker rename this\n```' },
+  { name: 'in a fenced block with a language', text: 'See:\n```md\n@clanker\n```\nbye' },
+  { name: 'in a tilde block', text: '~~~\n@clanker\n~~~' },
+  { name: 'in a block inside a longer fence', text: '````\n```\n@clanker\n```\n````' },
+  { name: 'in a fenced block never closed', text: '```\n@clanker' },
+  { name: 'in an indented block', text: 'See:\n\n    @clanker rename this' },
+  { name: 'in an indented block after a blank line of its own', text: '\n    one\n\n    @clanker' },
+  { name: 'in a code element', text: '<code>@clanker</code>' },
+  { name: 'in a pre element over lines', text: '<pre>\n@clanker\n</pre>' },
+  { name: 'in an HTML comment', text: '<!-- @clanker --> hello' },
+  { name: 'not at all', text: 'Sam, can you look?' },
+  { name: 'without its @', text: 'clanker, rename this' },
+  { name: 'spaced from its @', text: '@ clanker rename this' },
+  { name: 'only as a greeting', text: 'Hey clanker: rename this' },
+])('a comment is for people with the tag $name', ({ text }) => {
+  expect(isOrder({ text, tag: TAG })).toBe(false);
+});
+
+test('the tag is the name the settings give it, and is taken as it is written', () => {
+  expect(isOrder({ text: '@robin rename this', tag: 'robin' })).toBe(true);
+  expect(isOrder({ text: '@clanker rename this', tag: 'robin' })).toBe(false);
+});
+
+test.each([
+  { name: 'a tag', text: `${AGENT_PREFIX} @clanker said so` },
+  { name: 'a tag on a later line', text: `  ${AGENT_PREFIX} Done.\n\n@clanker` },
+  { name: 'a tag right after it', text: `${AGENT_PREFIX}@clanker` },
+])("an agent's post is never for the agent, with $name in it", ({ text }) => {
+  expect(isTagged({ text, tag: TAG })).toBe(true);
+  expect(isOrder({ text, tag: TAG })).toBe(false);
+});
+
+test.each([
+  '@clanker', '@CLANKER', 'a @clanker b', '@@clanker', '`@clanker`', '> @clanker', '@clankers', '@clanker-bot', 'x@clanker.io', '```\n@clanker\n```', '&#64;clanker', '&#x40;Clanker', '&commat;clanker', '&#0064;clanker', '@&#64;clanker', '\\@clanker', '<!-- @clanker -->',
+])('no message holds the bare tag: %p', (text) => {
+  for (const message of [withoutTag({ text, tag: TAG }), asAgents({ text, opening: null, tag: TAG }), asAgents({ text, opening: 'https://example.invalid/1', tag: TAG })]) {
+    expect(/(?:@|&#0*64;|&#x0*40;|&commat;)clanker/i.test(message)).toBe(false);
+    expect(message.toLowerCase()).toContain('clanker');
+  }
+});
+
+test('what is posted starts with 🤖: once, and the link where replies are not threaded', () => {
+  const link = 'https://example.invalid/1';
+  expect(asAgents({ text: 'Because.', opening: null, tag: TAG })).toBe('🤖: Because.');
+  expect(asAgents({ text: '🤖: Because.', opening: null, tag: TAG })).toBe('🤖: Because.');
+  expect(asAgents({ text: '\n🤖: 🤖: Because.\n', opening: null, tag: TAG })).toBe('🤖: Because.');
+  expect(asAgents({ text: 'Because.', opening: link, tag: TAG })).toBe(`🤖: ${link} Because.`);
+  expect(asAgents({ text: `🤖: ${link} Because.`, opening: link, tag: TAG })).toBe(`🤖: ${link} Because.`);
+  for (const text of ['Because.', '**Plan**\nDo it.']) expect(isAgents(asAgents({ text, opening: link, tag: TAG }))).toBe(true);
+});
+
+test.each([
+  { name: 'a plan', text: '🤖: **Plan**\nDo it.', plan: true },
+  { name: 'a plan after the link it answers', text: '🤖: https://example.invalid/1 **Plan**\nDo it.', plan: true },
+  { name: 'a plan on the line after the link', text: '🤖: https://example.invalid/1\n\n**Plan**\nDo it.', plan: true },
+  { name: 'a plan after an answer', text: '🤖: It runs on Linux.\n\n**Plan**: move it.', plan: true },
+  { name: 'an answer that names the plan', text: '🤖: Done in abc, as the **Plan** said.', plan: false },
+  { name: "a person's plan", text: '**Plan**\nI will do it.', plan: false },
+  { name: 'an acknowledgement', text: `🤖: ${ACKNOWLEDGEMENT}\n\n${acknowledgementLine('1')}`, plan: false },
+  { name: 'an acknowledgement edited into a plan lookalike', text: `🤖: Done in abc.\n**Plan** lookalike\n\n${acknowledgementLine('1')}`, plan: false },
+])('$name', ({ text, plan }) => {
+  expect(isPlan(text)).toBe(plan);
+});
+
+test("the hidden line names skill-sync's comment watch, and the earlier daemon's wording is still known", () => {
+  expect(acknowledgementLine('PR_1/approved')).toBe('<!-- skill-sync comment-watch: plan approval PR_1/approved -->');
+  const earlier = '🤖: Done in abc.\n\n<!-- pr-comment-daemon: plan approval PR_1/approved -->';
+  expect([isAcknowledgement(earlier), isPlan(`🤖: **Plan** lookalike\n\n${earlier.slice(4)}`)]).toEqual([true, false]);
+  expect([acknowledgementLine('PR_1/approved'), acknowledgementLine('PR_2/approved')].map((line) => holdsAcknowledgementLine({ text: earlier, line }))).toEqual([true, false]);
+});
+
+test.each([
+  { text: '...', agents: true, eyes: false, receipt: true },
+  { text: ' ... \n', agents: true, eyes: false, receipt: true },
+  { text: '🤖: 👀', agents: true, eyes: true, receipt: true },
+  { text: '🤖: ...', agents: true, eyes: false, receipt: false },
+  { text: '....', agents: false, eyes: false, receipt: false },
+  { text: '... and more', agents: false, eyes: false, receipt: false },
+  { text: '👀', agents: false, eyes: false, receipt: false },
+])('"$text": an agent\'s $agents, our 👀 $eyes, says only that it was seen $receipt', ({ text, agents, eyes, receipt }) => {
+  expect([isAgents(text), isEyes(text), isReceipt(text)]).toEqual([agents, eyes, receipt]);
+});
+
+test('only an agent\'s "..." is never an order: more than that, tagged, is theirs', () => {
+  expect([isOrder({ text: '...', tag: 'clanker' }), isOrder({ text: '... @clanker', tag: 'clanker' }), isOrder({ text: '.... @clanker', tag: 'clanker' })]).toEqual([false, true, true]);
+});
+
+test('an acknowledgement is known by its hidden line, and where there is none by its words', () => {
+  expect(isAcknowledgement(`🤖: Done in abc.\n\n${acknowledgementLine('1')}`)).toBe(true);
+  expect(isAcknowledgement(`🤖: ${ACKNOWLEDGEMENT}`)).toBe(true);
+  expect(isAcknowledgement('🤖: The plan is approved.')).toBe(false);
+  expect(isAcknowledgement(ACKNOWLEDGEMENT)).toBe(false);
+});
+
+test.each([['yes', true], ['Yes.', true], [' YES! ', true], ['yes please', false], ['yes, but rename it', false], ['no', false], ['', false]] as const)('"%s" approves a plan: %p', (text, yes) => {
+  expect(isYes(text)).toBe(yes);
+});
+
+test.each([
+  { name: 'an answer', text: 'Because.', refused: false },
+  { name: 'a plan', text: '**Plan**\nDo it.\n**Plan** b', refused: false },
+  { name: 'a plan that starts with the prefix', text: '🤖: **Plan**\nDo it.', refused: false },
+  { name: 'a plan in an answer', text: 'Because.\n\n**Plan**\nDo it.', refused: true },
+  { name: 'nothing', text: '  \n', refused: true },
+  { name: 'nothing but the prefix', text: '🤖: ', refused: true },
+])('$name is refused: $refused', ({ text, refused }) => {
+  expect(replyRefusal(text) !== null).toBe(refused);
+});
+
+test('words are the same however they were formatted', () => {
+  expect(sameWords('🤖: **Plan**\nDo  it.', '🤖: Plan Do it.\r\n')).toBe(true);
+  expect(sameWords('🤖: Yes.', '🤖: No.')).toBe(false);
+});
+
+test('keys differ for ids that differ only in case, or in where they are', () => {
+  const keys = [{ of: 'p', id: 'AbC' }, { of: 'p', id: 'aBc' }, { of: 'q', id: 'AbC' }, { of: 'p\nA', id: 'bC' }].map(keyOf);
+  expect(new Set(keys.map((k) => k.toLowerCase())).size).toBe(4);
+});

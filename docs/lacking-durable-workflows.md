@@ -418,3 +418,11 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** the repository calls Jive's shared pipeline like every other package, so a push to `main` builds the
   site and publishes it through jive-app-github-pages' deploy.
 - **Belongs in:** jive-sh/docs (its `pipeline.yml`).
+
+## Checking a release as the package it ships, and that its tests catch what they claim
+- **By hand:** before skill-sync 0.11.0 shipped, an agent installed the packed package into a scratch home and drove its
+  daemon against fakes of Google's, GitHub's and T3's APIs with a scratch script, and ran a second scratch script that
+  breaks each rule of the comment watch in a copy of the source and runs the tests nearest it, to see one fail.
+- **Should be:** a release step that installs the packed package and runs the package's acceptance checks against those
+  fakes, and a step that plants each listed break and fails the build when no test catches it.
+- **Belongs in:** jive-abstract-library's build and audit hooks, so every package built from it gets both.

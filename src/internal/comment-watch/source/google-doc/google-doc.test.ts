@@ -1,0 +1,345 @@
+/** What only a Google Doc has: tabs, anchors, "yes", and 👀 as a reply. */
+import { expect, test } from 'bun:test';
+import { Effect, Option, Result } from 'effect';
+import { FakeSignIn } from '../../fakes/fake-fetch.test';
+import type { FakeGoogleDoc } from '../../fakes/fake-docs.test';
+import { docPlace } from '../../fakes/places.test';
+import { keyOf } from '../../key';
+import type { ICommentSource, Listing, SourceEvent } from '../interface';
+import { GoogleDocSource } from './impl';
+
+const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor))));
+/** The events a reply was recorded for, as the store keeps them: what `showReceived` is told is answered. */
+const answered = new WeakMap<FakeGoogleDoc, Set<string>>();
+const answeredIn = (doc: FakeGoogleDoc) => { const keys = answered.get(doc) ?? new Set<string>(); answered.set(doc, keys); return keys; };
+const sourceDoc = new WeakMap<ICommentSource, FakeGoogleDoc>();
+const reply = async (source: ICommentSource, e: SourceEvent, text: string) => {
+  const made = await Effect.runPromise(Effect.gen(() => source.reply(e, text)));
+  answeredIn(sourceDoc.get(source)!).add(e.key);
+  return made;
+};
+const thread = (source: ICommentSource, e: SourceEvent) => Effect.runPromise(Effect.gen(() => source.thread(e)));
+const show = (source: ICommentSource, isQueued: (key: string) => boolean = () => true) => {
+  const keys = answeredIn(sourceDoc.get(source)!);
+  return Effect.runPromise(Effect.gen(() => source.showReceived({ isQueued, isAnswered: (key) => keys.has(key) })));
+};
+const texts = (l: Listing) => l.events.filter((e) => !e.before).map((e) => e.event.text);
+const on = (doc: FakeGoogleDoc, ...tabs: ReadonlyArray<string>) => {
+  const source = new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: tabs.map((tab) => ({ tab, project: `project of ${tab}` })) as never, tokenCommand: ['unused'] }, { client: doc.client(), signIn: new FakeSignIn(), now: () => doc.now });
+  sourceDoc.set(source, doc);
+  return source;
+};
+/** Reads a Doc again and again, as Find does. */
+const reader = (source: ICommentSource, from: string | null = null) => { let cursor = from; return async () => { const l = await list(source, cursor); cursor = l.cursor; return l; }; };
+
+test('a comment is on the tab holding its anchor, however deep that tab is', async () => {
+  const { doc } = docPlace();
+  doc.tab('t.1a', { under: 't.1' });
+  doc.tab('t.1aa', { under: 't.1a' });
+  const read = reader(on(doc, 't.1aa'));
+  await read();
+  for (const tab of ['t.1', 't.1a', 't.1aa', 't.2']) doc.comment({ tab, text: `on ${tab}` });
+  // Nothing on another tab is given at all, not even as from before.
+  expect((await read()).events.map((e) => e.event.text)).toEqual(['on t.1aa']);
+});
+
+test("every comment and reply of theirs counts, tagged or not, once; nobody else's does, nor an agent's", async () => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  await read();
+  const mine = doc.comment({ tab: 't.1', text: 'a question' });
+  doc.replyTo(mine, { text: '@clanker and another' });
+  doc.replyTo(mine, { text: 'theirs', by: 'A reader' });
+  doc.replyTo(mine, { text: '🤖: an answer' });
+  doc.replyTo(mine, { text: '🤖: @clanker an answer that names the tag' });
+  const theirs = doc.comment({ tab: 't.1', text: '@clanker from a reader', by: 'A reader' });
+  doc.replyTo(theirs, { text: 'and from the owner' });
+  expect(texts(await read())).toEqual(['a question', '@clanker and another', 'and from the owner']);
+});
+
+test('an event holds what its answer needs: the Doc and tab, the text it is on, its conversation, and who answers', async () => {
+  const { doc } = docPlace();
+  doc.title = 'A plan';
+  doc.tabs[0]!.title = 'This week';
+  const read = reader(on(doc, 't.1'));
+  await read();
+  const t = doc.comment({ tab: 't.1', text: 'a question', quote: 'some words' });
+  doc.replyTo(t, { text: '🤖: an answer' });
+  doc.replyTo(t, { text: '🤖: 👀' });
+  doc.replyTo(t, { text: 'from a reader', by: 'A reader' });
+  doc.replyTo(t, { text: 'another' });
+  expect((await read()).events[1]!.event).toMatchObject({
+    kind: 'comment', title: 'A plan › This week', where: 'some words', target: { kind: 'project', id: 'project of t.1' }, url: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1', opening: null,
+    conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: an answer' }, { author: 'A reader', text: 'from a reader' }, { author: 'The owner', text: 'another' }],
+  });
+});
+
+test.each([
+  { name: 'a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes'], kinds: ['comment', 'plan approved'] },
+  { name: 'a "yes" after a plan with a 👀 between', posts: ['🤖: **Plan**\nDo it.', '🤖: 👀', 'Yes!'], kinds: ['comment', 'plan approved'] },
+  { name: 'a "yes" after a plan with another automation\'s "..." between', posts: ['🤖: **Plan**\nDo it.', '...', 'yes'], kinds: ['comment', 'plan approved'] },
+  { name: 'a "yes" after an answer', posts: ['🤖: Because.', 'yes'], kinds: ['comment', 'comment'] },
+  { name: 'a "yes" with no agent before it', posts: ['yes'], kinds: ['comment', 'comment'] },
+  { name: 'more than a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes, but rename it'], kinds: ['comment', 'comment'] },
+  { name: 'a "no" after a plan', posts: ['🤖: **Plan**\nDo it.', 'no'], kinds: ['comment', 'comment'] },
+  { name: 'a second "yes" to one plan', posts: ['🤖: **Plan**\nDo it.', 'yes', 'yes'], kinds: ['comment', 'plan approved', 'comment'] },
+  { name: 'a "yes" after the plan was acknowledged', posts: ['🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'yes'], kinds: ['comment', 'plan approved', 'comment'] },
+  { name: 'a "yes" to the next plan', posts: ['🤖: **Plan**\nDo it.', 'rename it', '🤖: **Plan**\nDo that.', 'yes'], kinds: ['comment', 'comment', 'plan approved'] },
+])('$name', async ({ posts, kinds }) => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  await read();
+  const t = doc.comment({ tab: 't.1', text: 'change this' });
+  for (const text of posts) doc.replyTo(t, { text });
+  const { events } = await read();
+  expect(events.map((e) => e.event.kind)).toEqual([...kinds] as never);
+  for (const { event } of events.filter((e) => e.event.kind === 'plan approved')) expect(event.text).toStartWith('🤖: **Plan**');
+});
+
+test('a reply that is exactly "..." is an agent\'s: it is no order, and no conversation it is in shows it', async () => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  await read();
+  const t = doc.comment({ tab: 't.1', text: 'a question' });
+  for (const text of [' ... ', 'and this?', '... and more', '....']) doc.replyTo(t, { text });
+  const { events } = await read();
+  expect(events.map((e) => e.event.text)).toEqual(['a question', 'and this?', '... and more', '....']);
+  expect(events[1]!.event.conversation!.map((p) => p.text)).toEqual(['a question', 'and this?']);
+});
+
+test("a reply goes in the comment's own thread, and that thread is all a reply is looked for in", async () => {
+  const { doc } = docPlace();
+  const s = on(doc, 't.1');
+  const read = reader(s);
+  await read();
+  const asked = doc.comment({ tab: 't.1', text: 'a question' });
+  doc.comment({ tab: 't.1', text: 'another' });
+  const [c] = (await read()).events;
+  const made = await reply(s, c!.event, '🤖: Because.');
+  expect(doc.posts(asked)).toEqual(['a question', '🤖: Because.']);
+  expect((await thread(s, c!.event)).map((p) => ({ text: p.text, post: p.post, mine: p.mine }))).toEqual([{ text: 'a question', post: `${asked.commentId}/${asked.headPost.postId}`, mine: true }, { text: '🤖: Because.', post: made.post, mine: true }]);
+});
+
+test("someone else's yes approves nothing", async () => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  await read();
+  const t = doc.comment({ tab: 't.1', text: 'change this' });
+  doc.replyTo(t, { text: '🤖: **Plan**\nDo it.' });
+  doc.replyTo(t, { text: 'yes', by: 'A reader' });
+  expect((await read()).events.map((e) => e.event.kind)).toEqual(['comment']);
+});
+
+test('a comment on the whole Doc is on no tab: it is not given, and the listing says so', async () => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  await read();
+  doc.comment({ tab: null, text: 'on the Doc' });
+  const next = await read();
+  expect([texts(next), next.notes]).toEqual([[], ['1 comment is on no tab']]);
+});
+
+test('a reply in a thread whose text was deleted, its anchor with it, is still on the tab it was on', async () => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  const c = doc.comment({ tab: 't.1', text: 'first' });
+  await read();
+  doc.tabs[0]!.anchors.clear();
+  for (const text of ['and then', 'and again']) {
+    doc.replyTo(c, { text });
+    expect(texts(await read())).toContain(text);
+  }
+});
+
+test('a tab named later gives nothing that was on it by then', async () => {
+  const { doc } = docPlace();
+  doc.comment({ tab: 't.2', text: 'old' });
+  const first = await list(on(doc, 't.1'), null);
+  const read = reader(on(doc, 't.1', 't.2'), first.cursor);
+  expect((await read()).events.map((e) => ({ text: e.event.text, before: e.before }))).toEqual([{ text: 'old', before: true }]);
+});
+
+test('a deleted post and a bare resolve hold no words and are not given', async () => {
+  const { doc, source } = docPlace();
+  const c = doc.comment({ tab: 't.1', text: 'kept' });
+  doc.replyTo(c, { text: 'removed' }).deleted = true;
+  doc.replyTo(c, { text: '' }).commentAction = 'RESOLVE';
+  expect((await list(source(), null)).events.map((e) => e.event.text)).toEqual(['kept']);
+});
+
+test('a tab the Doc does not have is said to be missing, and holds up no other', async () => {
+  const { doc } = docPlace();
+  const read = reader(on(doc, 't.1', 't.9'));
+  await read();
+  doc.comment({ tab: 't.1', text: 'a question' });
+  const next = await read();
+  expect(texts(next)).toEqual(['a question']);
+  expect(next.notes).toEqual(['the Doc has no tab t.9']);
+  expect(next.watched[0]!.entries.map((e) => ({ name: e.name, missing: e.missing }))).toEqual([{ name: 'Tab t.1', missing: null }, { name: null, missing: 'the Doc has no such subtab' }]);
+  // Once it is there, what it holds by then is from before: it was not read until then.
+  doc.tab('t.9');
+  doc.comment({ tab: 't.9', text: 'there when it first was' });
+  const there = await read();
+  expect(there.events.filter((e) => e.event.text === 'there when it first was').map((e) => e.before)).toEqual([true]);
+  doc.comment({ tab: 't.9', text: 'left after' });
+  expect(texts(await read())).toContain('left after');
+});
+
+test('a tab that goes and comes back is the same tab: nothing on it is given again, nor left out', async () => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  const tab = doc.tabs[0]!;
+  doc.comment({ tab: 't.1', text: 'there all along' });
+  // Each read lists what is there; its key is what the store takes once.
+  const keys = async () => (await read()).events.map((e) => e.event.key);
+  const first = await keys();
+  doc.tabs.splice(0, 1);
+  expect(await keys()).toEqual(first);
+  doc.tabs.unshift(tab);
+  for (let i = 0; i < 3; i++) expect(await keys()).toEqual(first);
+});
+
+test('a comment left on a tab while it was gone is found when it is back', async () => {
+  const { doc, source } = docPlace();
+  const read = reader(source());
+  const tab = doc.tabs[0]!;
+  await read();
+  doc.tabs.splice(0, 1);
+  await read();
+  doc.tabs.unshift(tab);
+  doc.comment({ tab: 't.1', text: 'while it was gone' });
+  expect(texts(await read())).toEqual(['while it was gone']);
+});
+
+test('each subtab is named by the titles of the tabs it is under and its own, as they are now', async () => {
+  const { doc } = docPlace();
+  doc.title = 'A plan';
+  doc.tabs[0]!.title = 'This week';
+  doc.tab('t.1a', { under: 't.1' }).title = 'Questions';
+  const read = reader(on(doc, 't.1a', 't.2'));
+  expect((await read()).watched).toMatchObject([{ name: 'A plan', link: 'https://docs.google.com/document/d/doc-1/edit', entries: [
+    { name: 'This week › Questions', link: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1a', missing: null },
+    { name: 'Tab t.2' },
+  ] }]);
+  doc.tabs[0]!.title = 'Next week';
+  expect((await read()).watched[0]!.entries[0]!.name).toBe('Next week › Questions');
+});
+
+test('a Doc that comes back without its comments fails the listing', async () => {
+  const { doc, source } = docPlace();
+  doc.faults.push({ on: () => true, does: { answer: () => Response.json({ tabs: [], commentsViewMode: 'COMMENTS_VIEW_MODE_OMITTED' }) } });
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none()))));
+  expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable');
+});
+
+test('a reply Google did not say it saved is not known to be posted', async () => {
+  const { doc, source } = docPlace();
+  const s = source();
+  const read = reader(s);
+  await read();
+  doc.comment({ tab: 't.1', text: 'a question' });
+  const [c] = (await read()).events;
+  doc.faults.push({ on: (r) => r.method === 'POST', does: { answer: () => Response.json({ commentUpdateState: 'ALL_FAILED_UNKNOWN_REASON', replies: [{ addCommentReply: { post: { postId: 'p9' } } }] }) } });
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => s.reply(c!.event, 'x'))));
+  expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable');
+});
+
+test('the project the Docs API counts reads against is named where the settings name one', async () => {
+  const { doc, signIn } = docPlace();
+  await list(new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'p' }], tokenCommand: ['unused'], quotaProject: 'a-project' }, { client: doc.client(), signIn }), null);
+  expect(doc.requests[0]!.headers.get('x-goog-user-project')).toBe('a-project');
+});
+
+// ----------------------------------------------------------------------------------------------- 👀 in a thread
+
+const inThread = async (...posts: ReadonlyArray<string>) => {
+  const place = docPlace();
+  const source = on(place.doc, 't.1');
+  const read = reader(source);
+  await read();
+  const t = place.doc.comment({ tab: 't.1', text: 'a question' });
+  for (const text of posts) place.doc.replyTo(t, { text });
+  const find = async () => { await read(); return show(source); };
+  /** A reply to the thread's post at `i`, 0 for the comment that starts it, is recorded. */
+  const answer = (i: number) => answeredIn(place.doc).add(keyOf({ of: source.id, id: `${t.commentId}/${[t.headPost, ...t.replies][i]!.postId}` }));
+  return { ...place, source, t, find, answer, said: () => place.doc.posts(t) };
+};
+
+test('👀 is one reply in the comment, deleted once a reply to it is recorded; the reply stays a post of its own', async () => {
+  const { doc, t, find, said, answer } = await inThread();
+  for (let i = 0; i < 3; i++) await find();
+  expect(said()).toEqual(['a question', '🤖: 👀']);
+  doc.replyTo(t, { text: '🤖: Because.' });
+  answer(0);
+  for (let i = 0; i < 3; i++) await find();
+  expect(said()).toEqual(['a question', '🤖: Because.']);
+});
+
+test.each([
+  { name: 'a comment a reply was recorded for gets none', posts: ['🤖: Because.'], answered: [0], left: ['a question', '🤖: Because.'] },
+  { name: 'an answer with no reply recorded for the comment answers nothing', posts: ['🤖: Because.'], answered: [], left: ['a question', '🤖: Because.', '🤖: 👀'] },
+  { name: 'a reply to a later comment answers no earlier one', posts: ['and this?', '🤖: Because.'], answered: [1], left: ['a question', 'and this?', '🤖: Because.', '🤖: 👀'] },
+  { name: 'a second comment before the answer gets its own', posts: ['🤖: 👀', 'and this?'], answered: [], left: ['a question', '🤖: 👀', 'and this?', '🤖: 👀'] },
+  { name: 'one after both shows for both', posts: ['and this?'], answered: [], left: ['a question', 'and this?', '🤖: 👀'] },
+  { name: 'one too many is deleted', posts: ['🤖: 👀', '🤖: 👀'], answered: [], left: ['a question', '🤖: 👀'] },
+  { name: 'one left behind by an answer is deleted', posts: ['🤖: 👀', '🤖: Because.'], answered: [0], left: ['a question', '🤖: Because.'] },
+  { name: 'an acknowledgement answers nothing', posts: ['🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'and this?'], answered: [0], left: ['a question', '🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'and this?', '🤖: 👀'] },
+  { name: 'an approval gets none', posts: ['🤖: **Plan**\nDo it.', 'yes'], answered: [0], left: ['a question', '🤖: **Plan**\nDo it.', 'yes'] },
+  { name: 'another automation\'s "..." is no 👀 of ours: it is left, and ours is shown', posts: ['...'], answered: [], left: ['a question', '...', '🤖: 👀'] },
+  { name: 'another automation\'s "..." stays once a reply is recorded', posts: ['...', '🤖: 👀', '🤖: Because.'], answered: [0], left: ['a question', '...', '🤖: Because.'] },
+])('👀 in a thread: $name', async ({ posts, answered: replied, left }) => {
+  const { find, said, answer } = await inThread(...posts);
+  for (const i of replied) answer(i);
+  for (let i = 0; i < 2; i++) await find();
+  expect(said()).toEqual([...left]);
+});
+
+test("👀 goes on no comment that isn't queued, and none of a reader's is deleted", async () => {
+  const { doc, t, source } = await inThread();
+  doc.replyTo(t, { text: '🤖: 👀', by: 'A reader' });
+  await list(source, null);
+  await show(source, () => false);
+  expect(doc.posts(t)).toEqual(['a question', '🤖: 👀']);
+});
+
+test("a reader's 🤖: 👀 shows for nothing of ours, and is left alone", async () => {
+  const { doc, t, find, said, answer } = await inThread();
+  doc.replyTo(t, { text: '🤖: 👀', by: 'A reader' });
+  expect(await find()).toEqual({ changed: 1, failed: [] });
+  expect(said()).toEqual(['a question', '🤖: 👀', '🤖: 👀']);
+  doc.replyTo(t, { text: '🤖: Because.' });
+  answer(0);
+  expect(await find()).toEqual({ changed: 1, failed: [] });
+  expect(said()).toEqual(['a question', '🤖: 👀', '🤖: Because.']);
+  expect(await find()).toEqual({ changed: 0, failed: [] });
+});
+
+test("a reader's plan is no plan of ours: a yes to it is a reply like any other", async () => {
+  const { doc, t, source } = await inThread();
+  doc.replyTo(t, { text: '🤖: **Plan**\nDo it.', by: 'A reader' });
+  doc.replyTo(t, { text: 'yes' });
+  const { cursor } = await list(source, null);
+  expect((await list(source, cursor)).events.map((e) => e.event.kind)).toEqual(['comment', 'comment']);
+});
+
+test('a 👀 whose answer was lost is not posted again while a read may not show it', async () => {
+  const { doc, find, said } = await inThread();
+  doc.everyRead = 30_000;
+  doc.faults.push({ on: (r) => r.method === 'POST', does: 'lost' });
+  expect((await find()).failed.length).toBe(1);
+  expect(said()).toEqual(['a question', '🤖: 👀']);
+  // Google's reads are behind its writes: the thread is given as it was.
+  doc.threads[0]!.replies.length = 0;
+  await find();
+  expect(said()).toEqual(['a question']);
+});
+
+test('a 👀 Google refused is tried again after the next read', async () => {
+  const { doc, find, said } = await inThread();
+  doc.everyRead = 30_000;
+  doc.faults.push({ on: (r) => r.method === 'POST', does: { answer: () => Response.json({ error: { code: 400 } }, { status: 400 }) } });
+  expect((await find()).failed.length).toBe(1);
+  expect(said()).toEqual(['a question']);
+  expect(await find()).toEqual({ changed: 1, failed: [] });
+  expect(said()).toEqual(['a question', '🤖: 👀']);
+});

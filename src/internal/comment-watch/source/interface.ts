@@ -1,0 +1,116 @@
+/**
+ * A PLACE COMMENTS ARE LEFT, WHATEVER SYSTEM HOLDS IT: a Google Doc's tabs, a repository's pull requests. The workflow knows
+ * only this; each kind of place is one implementation of it, in a folder of its own.
+ */
+import { Data, Schema, type Effect, type Option } from 'effect';
+import type { NamedPlace } from '../watching';
+
+/** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
+export const Target = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal('pull request'), url: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal('project'), id: Schema.String }),
+]);
+export type Target = typeof Target.Type;
+
+export const EventKind = Schema.Literals(['comment', 'review', 'line comment', 'plan approved', 'plan rejected']);
+export type EventKind = typeof EventKind.Type;
+/** Whether an event is something to answer, and not a verdict on a plan. */
+export const isOrderKind = (kind: EventKind): boolean => kind !== 'plan approved' && kind !== 'plan rejected';
+
+/** What was left for an agent, with everything its delivery says, so nothing is read again to make it. */
+export const SourceEvent = Schema.Struct({
+  /** Names this event and no other, on every machine (`keyOf`). */
+  key: Schema.String,
+  kind: EventKind,
+  /** The post it is, or the reaction. */
+  post: Schema.String,
+  target: Target,
+  /** What its source needs to read its conversation and to act in it, which nothing else reads. */
+  ref: Schema.String,
+  /** Where a person sees it. */
+  url: Schema.String,
+  /** What it is on: the pull request's title, the Doc and tab's. */
+  title: Schema.String,
+  /** Their words; for a verdict, the plan's. */
+  text: Schema.String,
+  /** The file and line, or the text the comment is on. */
+  where: Schema.NullOr(Schema.String),
+  /** The conversation so far, where whoever answers cannot read it themselves. */
+  conversation: Schema.NullOr(Schema.Array(Schema.Struct({ author: Schema.String, text: Schema.String }))),
+  /** The link a reply opens with, where the place doesn't thread replies. */
+  opening: Schema.NullOr(Schema.String),
+  /** For a plan approved: the hidden line its acknowledgement ends with; none where the place can't hide one. */
+  acknowledgementLine: Schema.NullOr(Schema.String),
+});
+export type SourceEvent = typeof SourceEvent.Type;
+
+/** An event as a listing gives it. */
+export interface Listed {
+  readonly event: SourceEvent;
+  /** It was there before its place was first watched. */
+  readonly before: boolean;
+}
+
+/** What a source found. It may give an event again, and gives each until its place no longer holds it: the store takes each once. */
+export interface Listing {
+  readonly events: ReadonlyArray<Listed>;
+  /** Where the next listing starts, which nothing but this source reads. */
+  readonly cursor: string;
+  /** Each place and each entry the settings name in it, by the names the service gives them now. */
+  readonly watched: ReadonlyArray<NamedPlace>;
+  /** What the listing cost, and what it could not place, in words, for the step's record. */
+  readonly notes: ReadonlyArray<string>;
+}
+
+export interface ThreadPost {
+  readonly post: string;
+  readonly author: string;
+  readonly text: string;
+  readonly url: string;
+  /** The account this machine is signed in as wrote it: a person's or their agent's. */
+  readonly mine: boolean;
+}
+
+interface FailureFields {
+  readonly service: string;
+  /** What happened, for a record. */
+  readonly reason: string;
+  /** What happened, for the person who reads `skill-sync watching`. */
+  readonly plain: string;
+}
+
+/** The signed-in account's access ran out, so nothing can be read or posted until it is signed in again. */
+export class SignInExpired extends Data.TaggedError('SignInExpired')<FailureFields> {}
+/** The service could not do it now and may later: no answer, a limit reached, a fault of its own. Whether a post landed is not known. */
+export class ServiceUnavailable extends Data.TaggedError('ServiceUnavailable')<FailureFields> {}
+/** The service answered and will not do it: not there, not allowed, not valid. Nothing was posted. */
+export class Refused extends Data.TaggedError('Refused')<FailureFields & { readonly status: number | null }> {}
+export type SourceFailure = SignInExpired | ServiceUnavailable | Refused;
+
+type Where = Pick<SourceEvent, 'key' | 'ref'>;
+
+/** What changed of the 👀 shown, and why each that did not could not. */
+export interface Shown { readonly changed: number; readonly failed: ReadonlyArray<string> }
+
+export interface ICommentSource {
+  /** Names it in the store and in records: the same for as long as the settings name any of its places. */
+  readonly id: string;
+  /** Its places and their entries as the settings alone name them, for what no read has come to. */
+  readonly settings: ReadonlyArray<NamedPlace>;
+  /** What is there for an agent; none on the first listing, when everything found was there before. */
+  newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure>;
+  /**
+   * Shows 👀 on each queued comment the last listing found, until a reply to that comment is recorded. What shows is worked
+   * out from the place itself each time, so nothing here is kept: one that fails is tried again after the next listing, and
+   * none is shown twice or left behind.
+   */
+  showReceived(input: { readonly isQueued: (key: string) => boolean; readonly isAnswered: (key: string) => boolean }): Effect.fn.Return<Shown>;
+  /** Every post of an event's conversation, oldest first, however long it is: Post looks here for a reply already made. */
+  thread(event: Where): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure>;
+  /** Posts one reply in an event's conversation, exactly as given. Never checks for an earlier one: that is Post's. */
+  reply(event: Where, text: string): Effect.fn.Return<ThreadPost, SourceFailure>;
+  /** Makes a post of this account's in an event's conversation read as given. */
+  edit(event: Where, post: string, text: string): Effect.fn.Return<void, SourceFailure>;
+  /** The most bytes of UTF-8 a post may hold here; none where the service states no limit. */
+  readonly maxPostBytes: Option.Option<number>;
+}

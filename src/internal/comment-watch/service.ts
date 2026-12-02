@@ -1,0 +1,198 @@
+/**
+ * THE COMMENT WATCH'S RUNNER: hosts its workflows' engine inside the skill-sync daemon, on a machine whose settings name
+ * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts. Deliver and Post
+ * run while something waits in their queues: one run of each at a time, the next as the last ends.
+ */
+import { SqliteClient } from '@effect/sql-sqlite-bun';
+import {
+  describeFailure, newRunId, oneTurnAtATime, queueOrder, SET_WORKFLOW_RUNS_SQL, START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
+} from '@jive-sh/workflow-platform';
+import { Database } from 'bun:sqlite';
+import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe } from 'effect';
+import { ClusterWorkflowEngine, RunnerAddress, SingleRunner } from 'effect/cluster';
+import { FetchHttpClient, HttpClient } from 'effect/http';
+import path from 'node:path';
+import { liveWriters } from '../writer/live';
+import { locateSkillCopy } from '../skill-refinement/paths';
+import { heldIn } from './held';
+import { Recent } from './recent';
+import { commentWatchPlatform } from './platform';
+import { t3File, watchDatabase, watchEngineDatabase, watchFolder, watchHeld } from './paths';
+import { handOver } from './replies';
+import { readSettings } from './settings';
+import type { ICommentSource } from './source/interface';
+import { CommandSignIn } from './source/sign-in';
+import { sourcesOf } from './source/sources';
+import { SqliteCommentStore } from './store/impl';
+import { defineCommentWatch } from './workflow/comment-watch';
+import { DELIVER_WORKFLOW } from './workflow/deliver';
+import { FIND_WORKFLOW } from './workflow/find';
+import { POST_WORKFLOW } from './workflow/post';
+import { readT3Settings, T3, type ITold } from './t3';
+import { watchedPlace, type Watching } from './watching';
+
+/** How often every source is read. */
+export const FIND_EVERY_SECONDS = 30;
+/** Less than a turn, so each turn tries again. */
+const REST_SECONDS = FIND_EVERY_SECONDS - 5;
+/** How long `skill-sync reply` waits for its post to be made before it says it is still waiting. */
+const REPLY_WAIT_MS = 25_000;
+
+/** Bun's WebCrypto, as the cluster's message storage needs it. */
+const CryptoLive = Layer.succeed(Crypto.Crypto, Crypto.make({
+  randomBytes: (size) => globalThis.crypto.getRandomValues(new Uint8Array(size)),
+  digest: (algorithm, data) => Effect.promise(async () => new Uint8Array(await globalThis.crypto.subtle.digest(algorithm, new Uint8Array(data)))),
+}));
+
+/** One run of each at a time: a read overlapping the last would only read the same stretch twice. Set once, never changed here. */
+const ensureLimits = (folder: string) => {
+  const db = new Database(watchDatabase(folder), { create: true });
+  try {
+    db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
+    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW]) if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) === null) db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
+  } finally {
+    db.close();
+  }
+};
+
+/** The watch on one folder and its sources; a test gives sources over fakes. */
+export const makeCommentWatch = (input: {
+  readonly folder: string;
+  readonly sources: ReadonlyArray<ICommentSource>;
+  readonly told: ITold;
+  readonly tag: string;
+  /** Unix seconds; a test gives its own clock. */
+  readonly now?: () => number;
+}) => {
+  const { folder, sources, told, tag } = input;
+  const platform = commentWatchPlatform(folder);
+  ensureLimits(folder);
+  const store = new SqliteCommentStore(new Database(watchDatabase(folder)), heldIn(watchHeld(folder)));
+  const now = input.now ?? (() => Date.now() / 1000);
+  const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
+  /** What could not be done a moment ago, and when: it is tried again once a turn, not as soon as its run ends. */
+  const resting = new Recent(REST_SECONDS);
+  const watch = defineCommentWatch({ platform, sources, store, told, tag, now, rests: (item) => { resting.mark({ item, now: now() }); }, onQueued: () => { void deliver().catch(said('what was found could not be delivered')); } });
+  const runtime = ManagedRuntime.make(pipe(
+    // The platform's own workflows (Retention) run in the same engine.
+    Layer.mergeAll(watch.layer, platform.system.layer as Layer.Layer<never>),
+    Layer.provideMerge(ClusterWorkflowEngine.layer),
+    Layer.provideMerge(SingleRunner.layer({
+      runnerStorage: 'sql',
+      shardingConfig: { runnerAddress: Option.some(RunnerAddress.make('comment-watch', process.pid)), entityTerminationTimeout: Duration.minutes(10) },
+    })),
+    Layer.provideMerge(SqliteClient.layer({ filename: watchEngineDatabase(folder), busyTimeout: Duration.seconds(1) })),
+    Layer.provideMerge(CryptoLive),
+  ));
+
+  const start = (workflow: string, payload: object) => {
+    const declaration = platform.steps.declaredWorkflows().find((d) => d.name === workflow)!;
+    return runtime.runPromise(Effect.timeout(declaration.startOn(payload, { wait: false }), `${START_LIMIT_SECONDS} seconds`));
+  };
+
+  /** Starts one Find. A turn is the time it starts: numbered from 1 each time the daemon starts, a turn already run would start nothing. */
+  const find = () => start(FIND_WORKFLOW, { turn: Date.now() });
+
+  /** Starts a run of a workflow where something waits in its queue and no run of it is going. */
+  const keepGoing = (workflow: string, label: string, work: () => Effect.Effect<ReadonlyArray<string>, unknown>) => oneTurnAtATime(async (stillCurrent) => {
+    const items = (await Effect.runPromise(work())).filter((item) => !resting.isRecent({ item, now: now() }));
+    await Effect.runPromise(platform.tasks.recordListing({ workflow, work: { lines: [{ label, items }], waits: [] }, everyItem: false }));
+    if (queueOrder(await Effect.runPromise(platform.tasks.taskSummaries({ workflow }))).length === 0) return;
+    if (await Effect.runPromise(platform.storage.engine.runningRuns(workflow)) > 0 || !stillCurrent()) return;
+    await start(workflow, { run: newRunId() });
+  }, TURN_LIMIT_MS);
+  const deliver = keepGoing(DELIVER_WORKFLOW, 'targets to tell', () => Effect.gen(() => store.toDeliver()));
+  const post = keepGoing(POST_WORKFLOW, 'posts to make', () => Effect.gen(() => store.toPost(now())));
+
+  /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
+  const reply = async (words: { readonly key: string; readonly text: string }): Promise<Replied> => {
+    const handed = await Effect.runPromise(handOver({ store, sources, tag, now })(words));
+    if ('refused' in handed) return handed;
+    const until = Date.now() + REPLY_WAIT_MS;
+    for (;;) {
+      await post();
+      const made = await Effect.runPromise(Effect.gen(() => store.post({ id: handed.id, now: now() })));
+      if (made.refused !== null) return { refused: made.refused };
+      if (Option.isSome(made.posted)) return { posted: made.posted.value.url };
+      if (Date.now() > until) return { waiting: 'it is kept, and is posted as soon as it can be' };
+      await Bun.sleep(250);
+    }
+  };
+
+  return { platform, store, runtime, find, deliver, post, reply };
+};
+
+/** What became of an agent's words. */
+export type Replied = { readonly posted: string } | { readonly waiting: string } | { readonly refused: string };
+
+/** The running watch: what it watches now, as its own reads found it (`skill-sync watching`). */
+export interface CommentWatch {
+  /** Why it watches nothing, in a line; none where it watches something. */
+  readonly notWatching: string | null;
+  readonly watching: () => Promise<Watching>;
+  readonly reply: (words: { readonly key: string; readonly text: string }) => Promise<Replied>;
+}
+
+/** A watch that watches nothing, and why. */
+export const watchingNothing = (input: { readonly why: string; readonly watching: Watching }): CommentWatch => ({
+  notWatching: input.why, watching: async () => input.watching, reply: async () => ({ refused: `this machine watches nothing: ${input.why}` }),
+});
+
+/**
+ * The watch as the daemon starts it. What is asked of it meanwhile waits for it: an agent was told a refusal is final, so a
+ * reply sent as the daemon starts must not be refused for that. A start that fails watches nothing, and says why.
+ */
+export const startedCommentWatch = (starting: Promise<CommentWatch>): Pick<CommentWatch, 'watching' | 'reply'> & { readonly started: Promise<CommentWatch> } => {
+  const started = starting.catch((cause: unknown) => {
+    const reason = `it could not start: ${describeFailure(cause)}`;
+    return watchingNothing({ why: reason, watching: { state: 'not watching', reason } });
+  });
+  return { started, watching: async () => (await started).watching(), reply: async (words) => (await started).reply(words) };
+};
+
+/** Starts the watch on what the machine's settings file names. Nothing is made on a machine whose settings name nothing. */
+export const startCommentWatch = async (input: { readonly home: string; readonly settingsFile: string; readonly claudeCommand: string | undefined }): Promise<CommentWatch> => {
+  const { home } = input;
+  const cannot = (reason: string) => watchingNothing({ why: reason, watching: { state: 'not watching', reason } });
+  const settings = await Effect.runPromise(Effect.result(readSettings(input.settingsFile)));
+  if (settings._tag === 'Failure') return cannot(settings.failure);
+  if (settings.success.sources.length === 0) return watchingNothing({ why: 'this machine\'s settings name nothing to watch', watching: { state: 'nothing set up' } });
+  const t3 = await Effect.runPromise(Effect.result(readT3Settings(t3File(home))));
+  // 👀 on a comment nobody can be told of would say an agent has it.
+  if (t3._tag === 'Failure') return cannot(t3.failure);
+  const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
+  const { tag } = settings.success;
+  const sources = sourcesOf({ settings: settings.success, client, signIn: (by) => new CommandSignIn({ ...by, home }) });
+  const folder = watchFolder(home);
+  const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
+  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, claudeConfigDir: copy?.accountFolder ?? path.join(home, '.claude'), claudeModel: 'claude-opus-5-5' });
+  const told = new T3({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : agents.available()) });
+  const watch = makeCommentWatch({ folder, sources, told, tag });
+  // The engine starts with the runtime; a run cut off by a restart goes on from its records.
+  await watch.runtime.runPromise(Effect.void);
+  const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
+  const waiting = () => {
+    void watch.deliver().catch(said('what was found could not be delivered'));
+    void watch.post().catch(said('what was handed over could not be posted'));
+  };
+  const turn = () => {
+    void watch.find().catch(said('a read did not start'));
+    waiting();
+  };
+  watch.platform.steps.onRunEnded(waiting);
+  setInterval(turn, FIND_EVERY_SECONDS * 1000);
+  turn();
+  for (const w of watch.platform.system.workflows) {
+    const run = () => { void watch.runtime.runPromise(w.start(Date.now())).catch(said(`${w.name} did not start`)); };
+    setTimeout(() => { run(); setInterval(run, w.everySeconds * 1000); }, w.firstAfterSeconds * 1000);
+  }
+  return {
+    notWatching: null,
+    reply: watch.reply,
+    watching: () => Effect.runPromise(Effect.gen(function* () {
+      const places: Array<ReturnType<typeof watchedPlace>> = [];
+      for (const source of sources) places.push(...(yield* watch.store.watched(source)).map(watchedPlace));
+      return { state: 'watching' as const, places };
+    })),
+  };
+};

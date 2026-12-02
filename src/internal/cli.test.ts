@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { Effect, Exit, Layer, Logger, Option, Sink, Stdio, pipe } from "effect";
 import { Cli } from "jive-abstract-library";
 import { runSkillSync } from "./cli";
+import type { Watching } from "./comment-watch/watching";
 import { DaemonFailed, DaemonNotRunning } from "./control";
 import { DaemonControl, type IDaemonControl } from "./daemon-control/interface";
 import type { ListedSkill } from "./wire";
@@ -23,6 +24,8 @@ function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
     *listSyncedSkills() { return listed; },
     *addSkill() { return { added: true, folders: ["/home/.claude/skills"], syncingFolders: [] }; },
     *addFeedback() { return "2026-11-17T11-30-00-reply-first"; },
+    *watching() { return { state: "nothing set up" }; },
+    *reply() { return { posted: "https://example.invalid/1" }; },
     *startDaemon() {},
     ...overrides,
   };
@@ -157,4 +160,65 @@ test("feedback without a slug and a file says how to call it, and asks nothing o
   const result = await invoke(["feedback", "reply-first"], fakeDaemon({ *addFeedback() { asked++; return "x"; } }));
   expect(asked).toBe(0);
   expect(result).toEqual({ stdout: "", stderr: "usage: skill-sync feedback <slug> <file>, a few words naming the item and the file holding it\n", exitCode: 1 });
+});
+
+const doc: Watching = {
+  state: "watching",
+  places: [{
+    kind: "google-doc", title: "A Doc", link: "https://example.invalid/d", lastRead: "2026-01-05T09:00:00.000Z", failing: null,
+    subtabs: [{ path: "Plans › Questions", link: "https://example.invalid/d?tab=a", lastRead: "2026-01-05T09:00:00.000Z", failing: null }],
+  }],
+};
+
+test("watching prints what the daemon says it watches, a line each", async () => {
+  const { stdout, stderr, exitCode } = await invoke(["watching"], fakeDaemon({ *watching() { return doc; } }));
+  const read = new Date("2026-01-05T09:00:00.000Z").toLocaleString();
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: `A Doc  read ${read}  https://example.invalid/d\n  Plans › Questions  read ${read}  https://example.invalid/d?tab=a\n`, stderr: "", exitCode: 0,
+  });
+});
+
+test("watching --json prints the same as JSON", async () => {
+  const { stdout, exitCode } = await invoke(["watching", "--json"], fakeDaemon({ *watching() { return doc; } }));
+  expect(JSON.parse(stdout)).toEqual(doc);
+  expect(exitCode).toBe(0);
+  expect(JSON.parse((await invoke(["watching", "--json"])).stdout)).toEqual({ state: "nothing set up" });
+});
+
+test("watching says when nothing is set up", async () => {
+  expect(await invoke(["watching"])).toEqual({ stdout: "nothing is set up to watch\n", stderr: "", exitCode: 0 });
+});
+
+test("watching with no daemon says so, exits 1, and starts none", async () => {
+  let started = 0;
+  const stopped = fakeDaemon({
+    *startDaemon() { started++; },
+    *watching() { return yield* new DaemonNotRunning({ message: "ENOENT on the socket" }); },
+  });
+  for (const args of [["watching"], ["watching", "--json"]]) expect(await invoke(args, stopped)).toEqual({ stdout: "", stderr: "the skill-sync daemon is not running\n", exitCode: 1 });
+  expect(started).toBe(0);
+});
+
+const words = `${import.meta.dir}/../../package.json`;
+
+test.each([
+  { name: "posted", replied: { posted: "https://example.invalid/1" }, says: { stdout: "Posted: https://example.invalid/1\n", stderr: "", exitCode: 0 } },
+  { name: "still waiting", replied: { waiting: "it is kept" }, says: { stdout: "Not posted yet: it is kept.\n", stderr: "", exitCode: 0 } },
+  { name: "refused", replied: { refused: "the plan was rejected" }, says: { stdout: "", stderr: "not posted: the plan was rejected\n", exitCode: 1 } },
+])("reply hands the file's words to the daemon, and says when they are $name", async ({ replied, says }) => {
+  const handed: Array<{ readonly key: string; readonly text: string }> = [];
+  expect(await invoke(["reply", "a1", words], fakeDaemon({ *reply(input) { handed.push(input); return replied; } }))).toEqual(says);
+  expect(handed).toEqual([{ key: "a1", text: await Bun.file(words).text() }]);
+});
+
+test.each([
+  { name: "no file", args: ["reply", "a1"] },
+  { name: "nothing", args: ["reply"] },
+  { name: "words in place of a file", args: ["reply", "a1", "some", "words"] },
+  { name: "a file that is not there", args: ["reply", "a1", "/not/there"] },
+])("reply with $name asks nothing of the daemon and exits 1", async ({ args }) => {
+  let asked = 0;
+  const { stdout, stderr, exitCode } = await invoke(args, fakeDaemon({ *reply() { asked++; return { posted: "" }; } }));
+  expect({ asked, stdout, exitCode }).toEqual({ asked: 0, stdout: "", exitCode: 1 });
+  expect(stderr).toMatch(/^(usage: skill-sync reply <comment> <file>|could not read \/not\/there)/);
 });

@@ -1,0 +1,93 @@
+/** A source's calls to its service: signed in, bounded, and every answer that is not one mapped to why (`SourceFailure`). */
+import { Effect, pipe, Schema } from 'effect';
+import { type HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
+import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from './interface';
+import type { ISignIn } from './sign-in';
+
+const CALL_LIMIT = '30 seconds';
+/** Answers kept to ask the service only whether they changed: the newest this many. */
+const ANSWERS_KEPT = 500;
+
+/** Google's words for a limit reached, which it answers with 403; GitHub's are in its headers, or say "rate limit". */
+const LIMIT_WORDS = /rate ?limit|quota|userRateLimitExceeded|dailyLimitExceeded|RESOURCE_EXHAUSTED/i;
+
+/** What an answer that is not a success means. A 403 is a limit reached only where the service says so. Pure. */
+export const failureOf = (input: { readonly service: string; readonly status: number; readonly headers: Readonly<Record<string, string | undefined>>; readonly text: string }): SourceFailure => {
+  const { service, status, headers, text } = input;
+  const reason = `HTTP ${status}: ${text.slice(0, 300)}`;
+  if (status === 401) return new SignInExpired({ service, reason, plain: `${service} needs signing in again` });
+  const limited = status === 403 && (headers['x-ratelimit-remaining'] === '0' || headers['retry-after'] !== undefined || LIMIT_WORDS.test(text));
+  if (limited || status === 429) return new ServiceUnavailable({ service, reason, plain: `${service}'s limit on requests is reached` });
+  if (status === 408 || status >= 500) return new ServiceUnavailable({ service, reason, plain: `${service} is at fault (${status})` });
+  return new Refused({ service, reason, status, plain: status === 404 ? 'not there, or the signed-in account can\'t see it' : status === 403 ? 'the signed-in account isn\'t allowed to' : `${service} refused (${status})` });
+};
+
+export interface Answer<A> {
+  readonly body: A;
+  readonly headers: Readonly<Record<string, string | undefined>>;
+}
+
+export class HttpApi {
+  private readonly answers = new Map<string, { readonly etag: string; readonly json: unknown; readonly headers: Answer<unknown>['headers'] }>();
+
+  constructor(private readonly input: {
+    readonly service: string;
+    /** The only origin the token is ever sent to. */
+    readonly origin: string;
+    readonly headers: Readonly<Record<string, string>>;
+    readonly client: HttpClient.HttpClient;
+    readonly signIn: ISignIn;
+  }) {}
+
+  *get<A>(url: string, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
+    const kept = this.answers.get(url);
+    const request = HttpClientRequest.get(url);
+    const response = yield* this.request(kept === undefined ? request : HttpClientRequest.setHeader(request, 'if-none-match', kept.etag));
+    if (response.status === 304 && kept !== undefined) return yield* this.decoded({ json: kept.json, headers: kept.headers }, schema);
+    const json = yield* this.jsonOf(response);
+    const etag = response.headers['etag'];
+    if (etag !== undefined) {
+      this.answers.delete(url);
+      this.answers.set(url, { etag, json, headers: response.headers });
+      if (this.answers.size > ANSWERS_KEPT) this.answers.delete(this.answers.keys().next().value!);
+    }
+    return yield* this.decoded({ json, headers: response.headers }, schema);
+  }
+
+  *send<A>(call: { readonly method: 'POST' | 'PATCH'; readonly url: string; readonly body: unknown }, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
+    const response = yield* this.request(HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.make(call.method)(call.url), call.body));
+    return yield* this.decoded({ json: yield* this.jsonOf(response), headers: response.headers }, schema);
+  }
+
+  /** Sends it signed in. A token the service refuses is asked for again once: it can run out while it is kept. */
+  private *request(request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<HttpClientResponse.HttpClientResponse, SourceFailure> {
+    const { service, origin, headers, client, signIn } = this.input;
+    if (new URL(request.url).origin !== origin) return yield* Effect.fail(new Refused({ service, reason: `${new URL(request.url).origin} is not ${origin}, the one place its sign-in is for`, status: null, plain: `${service} pointed somewhere else` }));
+    for (const fresh of [false, true]) {
+      const token = yield* signIn.token({ fresh });
+      const response = yield* pipe(
+        client.execute(pipe(request, HttpClientRequest.bearerToken(token), HttpClientRequest.setHeaders(headers))),
+        Effect.mapError((e) => new ServiceUnavailable({ service, reason: e.message, plain: `${service} can't be reached` })),
+        Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service, reason: `no answer within ${CALL_LIMIT}`, plain: `${service} didn't answer` })) }),
+      );
+      if ((response.status >= 200 && response.status < 300) || response.status === 304) return response;
+      const failure = failureOf({ service, status: response.status, headers: response.headers, text: yield* Effect.orElseSucceed(response.text, () => '') });
+      if (failure._tag !== 'SignInExpired' || fresh) return yield* Effect.fail(failure);
+    }
+    return yield* Effect.die('unreachable: the second try returns or fails');
+  }
+
+  /** The answer's JSON. A body that ends early says nothing about the request: for a post, it may have landed. */
+  private *jsonOf(response: HttpClientResponse.HttpClientResponse): Effect.fn.Return<unknown, SourceFailure> {
+    return yield* pipe(
+      response.json,
+      Effect.mapError((e) => new ServiceUnavailable({ service: this.input.service, reason: `its answer could not be read: ${e.message}`, plain: `${this.input.service}'s answer was cut short` })),
+      Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service: this.input.service, reason: `its answer did not end within ${CALL_LIMIT}`, plain: `${this.input.service}'s answer was cut short` })) }),
+    );
+  }
+
+  private *decoded<A>(answer: { readonly json: unknown; readonly headers: Answer<A>['headers'] }, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
+    const body = yield* Effect.mapError(Schema.decodeUnknownEffect(schema)(answer.json), (e) => new ServiceUnavailable({ service: this.input.service, reason: `an answer of a shape this version does not know: ${e.message.slice(0, 300)}`, plain: `${this.input.service} answered in a way this version doesn't know` }));
+    return { body, headers: answer.headers };
+  }
+}

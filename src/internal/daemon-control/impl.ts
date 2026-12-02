@@ -3,6 +3,8 @@ import { Effect, Layer, Option, Stream, pipe } from "effect";
 import { daemonStatuses } from "jive-abstract-library";
 import { name } from "../../../package.json";
 import { DaemonFailed, requestEvents, type ControlEvent, type ControlRequest } from "../control";
+import type { Replied } from "../comment-watch/service";
+import type { Watching } from "../comment-watch/watching";
 import type { ListedSkill } from "../wire";
 import { DaemonControl, type AddedSkill, type DaemonError, type IDaemonControl } from "./interface";
 
@@ -35,6 +37,18 @@ class DaemonControlImpl implements IDaemonControl {
     const event = yield* finalEvent({ type: "feedback", slug: item.slug, text: item.text });
     if (event.type !== "feedbackAdded") return yield* unexpected(event);
     return event.id;
+  }
+
+  *watching(): Effect.fn.Return<Watching, DaemonError> {
+    const event = yield* finalEvent({ type: "watching" });
+    if (event.type !== "watching") return yield* unexpected(event);
+    return event.watching;
+  }
+
+  *reply(words: { readonly key: string; readonly text: string }): Effect.fn.Return<Replied, DaemonError> {
+    const event = yield* finalEvent({ type: "reply", ...words });
+    if (event.type !== "replied") return yield* unexpected(event);
+    return event.replied;
   }
 
   *startDaemon(): Effect.fn.Return<void> {

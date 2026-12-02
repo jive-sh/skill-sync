@@ -1,0 +1,679 @@
+/**
+ * Find, Deliver and Post on the real engine and platform storage in a scratch folder, over fakes of each service: the same
+ * tests for every kind of place. A restart is a second service on the same folder.
+ */
+import { afterAll, afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { Effect } from 'effect';
+import fs from 'node:fs';
+import path from 'node:path';
+import { FakeT3 } from '../fakes/fake-t3.test';
+import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
+import { acknowledgementLine } from '../protocol';
+import { watchDatabase, watchHeld } from '../paths';
+import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
+import type { ICommentSource } from '../source/interface';
+import { watchedPlace } from '../watching';
+
+const root = path.join(import.meta.dir, '../../../../.synctest', `comment-watch-${Date.now().toString(36)}`);
+type Watch = ReturnType<typeof makeCommentWatch>;
+const open: Watch[] = [];
+/** How far the watch's clock is ahead of this machine's, in seconds. */
+let ahead = 0;
+afterEach(async () => {
+  ahead = 0;
+  while (open.length > 0) await stop(open[0]!);
+}, 30_000);
+afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+let folders = 0;
+const folderFor = () => { folders += 1; return path.join(root, String(folders)); };
+const watchOn = async (input: { readonly folder: string; readonly sources: ReadonlyArray<ICommentSource>; readonly told: FakeT3 }): Promise<Watch> => {
+  const watch = makeCommentWatch({ ...input, tag: TAG, now: () => Date.now() / 1000 + ahead });
+  open.push(watch);
+  await watch.runtime.runPromise(Effect.void);
+  return watch;
+};
+/** Ends it as a restart does: the next service opens the same folder. */
+const stop = async (watch: Watch) => { open.splice(open.indexOf(watch), 1); await watch.runtime.dispose(); };
+
+const rows = <A>(folder: string, sql: string): ReadonlyArray<A> => {
+  const db = new Database(watchDatabase(folder), { readonly: true });
+  try { return db.query(sql).all() as ReadonlyArray<A>; } finally { db.close(); }
+};
+/** How many records of a step have ended: none before the platform's first write makes its tables. */
+const ended = (folder: string, step: string) => (rows(folder, "SELECT 1 FROM sqlite_master WHERE name = 'step_runs'").length === 0 ? 0 : rows<{ n: number }>(folder, `SELECT COUNT(*) AS n FROM step_runs WHERE step = '${step}' AND outcome IS NOT NULL`)[0]!.n);
+const until = async (what: string, done: () => boolean | Promise<boolean>) => {
+  for (let waited = 0; !(await done()); waited += 20) { if (waited > 20_000) throw new Error(`waited 20 s for ${what}`); await Bun.sleep(20); }
+};
+const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, async () => await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow)) === 0);
+/** One turn of Find, waited for to its run's end and to that of the delivery it set off. */
+const find = async (folder: string, watch: Watch) => {
+  const before = ended(folder, 'Find');
+  // A turn is a millisecond: the next is another.
+  await Bun.sleep(2);
+  await watch.find();
+  await until('a Find to end', () => ended(folder, 'Find') > before);
+  await idle(watch, 'Find comments');
+  await deliver(watch);
+};
+const deliver = async (watch: Watch) => { await idle(watch, 'Deliver comments'); await watch.deliver(); await idle(watch, 'Deliver comments'); };
+const post = async (watch: Watch) => { await watch.post(); await idle(watch, 'Post reply'); };
+const lastFind = (folder: string) => rows<{ outcome: string; reason: string }>(folder, "SELECT outcome, reason FROM step_runs WHERE step = 'Find' AND outcome IS NOT NULL ORDER BY id DESC LIMIT 1")[0]!;
+const keyOfComment = (t3: FakeT3) => t3.keys().at(-1)!;
+/** Hands words over without waiting for them to be posted. */
+const give = async (watch: Watch, key: string, text: string): Promise<Replied> => {
+  const realNow = Date.now;
+  const until = realNow();
+  // The command's patience is cut short: what it would wait for is what these tests look at.
+  let asked = 0;
+  Date.now = () => { asked += 1; return asked === 1 ? until - 60_000 : realNow(); };
+  try { return await watch.reply({ key, text }); } finally { Date.now = realNow; await idle(watch, 'Post reply'); }
+};
+
+for (const { name, make } of PLACES) {
+  const setUp = async (options?: { readonly unread?: true }) => {
+    const place = make();
+    const folder = folderFor();
+    const t3 = new FakeT3();
+    const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+    const restart = async (from: Watch = watch) => { await stop(from); return watchOn({ folder, sources: [place.source()], told: t3 }); };
+    if (options?.unread !== true) { await find(folder, watch); place.later(); }
+    return { place, folder, t3, watch, restart };
+  };
+  /** A question asked, delivered and not answered. */
+  const asked = async (text = 'a question') => {
+    const up = await setUp();
+    up.place.comment(text);
+    await find(up.folder, up.watch);
+    return { ...up, key: keyOfComment(up.t3) };
+  };
+  /** A plan posted for a comment, and approved. */
+  const approved = async () => {
+    const up = await asked('change this');
+    expect(await give(up.watch, up.key, '**Plan**\nRename it.')).toMatchObject({ posted: expect.any(String) });
+    up.place.later();
+    await find(up.folder, up.watch);
+    up.place.approve('**Plan**');
+    up.place.later();
+    return up;
+  };
+  const ACK = '🤖: Plan is approved, working on it...';
+
+  test(`${name}: each comment of theirs is delivered once; nothing from before, from elsewhere, or anyone else's is`, async () => {
+    const { place, folder, t3, watch } = await setUp({ unread: true });
+    place.comment('from before');
+    place.later();
+    await find(folder, watch);
+    place.later();
+    place.comment('first');
+    place.comment('second');
+    place.commentBy('a-reader', 'from a reader');
+    place.commentElsewhere('from elsewhere');
+    for (let i = 0; i < 3; i++) await find(folder, watch);
+    // Told once, not told again and dropped.
+    expect([t3.woken.length, t3.posts.length]).toEqual([1, 1]);
+    expect([t3.keys().length, new Set(t3.keys()).size]).toEqual([2, 2]);
+    expect(t3.woken[0]!.message.indexOf('first')).toBeLessThan(t3.woken[0]!.message.indexOf('second'));
+    for (const other of ['from before', 'from a reader', 'from elsewhere']) expect(t3.woken[0]!.message).not.toContain(other);
+  }, 60_000);
+
+  test(`${name}: a restart delivers nothing twice and leaves nothing out`, async () => {
+    const { place, folder, t3, restart } = await asked('before the restart');
+    place.later();
+    place.comment('while it was down');
+    const next = await restart();
+    await find(folder, next);
+    await find(folder, next);
+    expect(t3.woken.length).toBe(2);
+    expect(t3.woken[1]!.message).toContain('while it was down');
+    expect(t3.woken[1]!.message).not.toContain('before the restart\n');
+    expect(new Set(t3.keys()).size).toBe(2);
+  }, 90_000);
+
+  test(`${name}: 👀 shows as soon as it is found, before T3 is told, once, and goes when an answer is there`, async () => {
+    const { place, folder, t3, watch, restart } = await setUp();
+    t3.faults.push('down', 'down');
+    place.comment('a question');
+    await find(folder, watch);
+    expect([t3.woken.length, place.eyes('a question')]).toEqual([0, 1]);
+    for (let i = 0; i < 2; i++) { ahead += 61; await find(folder, watch); }
+    expect([t3.woken.length, place.eyes('a question')]).toEqual([1, 1]);
+    const next = await restart();
+    await find(folder, next);
+    expect(place.eyes('a question')).toBe(1);
+    place.later();
+    expect(await give(next, keyOfComment(t3), 'Because.')).toMatchObject({ posted: expect.any(String) });
+    place.later();
+    await find(folder, next);
+    expect([place.eyes('a question'), place.holding('Because.').length]).toEqual([0, 1]);
+    await find(folder, next);
+    expect(place.eyes('a question')).toBe(0);
+  }, 90_000);
+
+  test(`${name}: an answer that never comes leaves 👀 showing`, async () => {
+    const { place, folder, watch, restart } = await asked();
+    for (let i = 0; i < 3; i++) { ahead += 61; place.later(); await find(folder, watch); }
+    expect(place.eyes('a question')).toBe(1);
+    const next = await restart();
+    await find(folder, next);
+    expect(place.eyes('a question')).toBe(1);
+  }, 60_000);
+
+  for (const fault of [{ what: 'fails', does: 'unreachable' as const }, { what: 'is refused', does: { answer: () => Response.json({ error: {} }, { status: 400 }) } }]) {
+    test(`${name}: a 👀 that ${fault.what} holds up no delivery, and is tried again`, async () => {
+      const { place, folder, t3, watch, restart } = await setUp();
+      place.service.faults.push({ on: place.isEyes, does: fault.does });
+      place.comment('a question');
+      await find(folder, watch);
+      expect([t3.woken.length, place.eyes('a question'), lastFind(folder).outcome]).toEqual([1, 0, 'success']);
+      expect(lastFind(folder).reason).toContain('👀 could not be');
+      // A 👀 that may have landed is not posted again until a read is sure to show it: this is a new process.
+      const next = await restart();
+      await find(folder, next);
+      expect(place.eyes('a question')).toBe(1);
+    }, 60_000);
+  }
+
+  test(`${name}: Find itself starts the delivery, and a 👀 whose answer never comes holds it up no more than one that fails`, async () => {
+    const { place, folder, t3, watch } = await setUp();
+    let answer: (response: Response) => void = () => undefined;
+    place.service.faults.push({ on: place.isEyes, does: { answer: () => new Promise<Response>((resolve) => { answer = resolve; }) } });
+    place.comment('a question');
+    const before = ended(folder, 'Find');
+    await watch.find();
+    await until('the delivery', () => t3.woken.length === 1);
+    expect([place.eyes('a question'), ended(folder, 'Find')]).toEqual([0, before]);
+    answer(Response.json({ error: {} }, { status: 400 }));
+    await until('Find to end', () => ended(folder, 'Find') > before);
+  }, 60_000);
+
+  test(`${name}: an agent's post is never delivered, whoever's account it is from, with the tag in it or not`, async () => {
+    const { place, folder, t3, watch, key } = await asked();
+    place.post('a question', '🤖: an answer');
+    place.post('a question', '🤖: @clanker an answer that names the tag');
+    place.post('a question', '  🤖: @clanker yes');
+    place.commentBy('another-account', '🤖: @clanker from an agent elsewhere');
+    place.later();
+    await find(folder, watch);
+    await find(folder, watch);
+    expect(t3.keys()).toEqual([key]);
+  }, 60_000);
+
+  test(`${name}: what it posts itself is never delivered, even with its 🤖: edited away and the tag edited in`, async () => {
+    const { place, folder, t3, watch, key } = await asked();
+    await give(watch, key, 'an answer');
+    place.rewrite('an answer', '@clanker an answer, reworded by a person');
+    place.later();
+    await find(folder, watch);
+    await find(folder, watch);
+    expect(t3.keys()).toEqual([key]);
+  }, 60_000);
+
+  test(`${name}: nothing posted or delivered holds the bare tag`, async () => {
+    const { place, watch, t3, key } = await asked('ask @clanker and @CLANKER, `@clanker`');
+    await give(watch, key, 'I am @clanker and @Clanker, `@clanker`, > @clanker');
+    for (const text of [...place.holding('🤖:'), ...t3.woken.map((d) => d.message)]) expect(text.toLowerCase()).not.toContain('@clanker');
+    expect(place.holding('🤖: I am clanker').length).toBe(1);
+  }, 60_000);
+
+  for (const fault of [
+    { what: 'a service that does not answer', does: 'unreachable' as const },
+    { what: 'a service at fault', does: { answer: () => new Response('', { status: 503 }) } },
+    { what: 'a limit reached', does: { answer: () => new Response('rate limit exceeded', { status: 403 }) } },
+    { what: 'an answer cut short', does: { answer: () => new Response('{"tabs":[', { headers: { 'content-type': 'application/json' } }) } },
+  ]) {
+    test(`${name}: ${fault.what} fails the read and loses nothing`, async () => {
+      const { place, folder, t3, watch } = await setUp();
+      place.comment('a question');
+      place.service.faults.push({ on: () => true, does: fault.does });
+      await find(folder, watch);
+      expect([lastFind(folder).outcome, t3.woken.length]).toEqual(['failure', 0]);
+      await find(folder, watch);
+      expect([lastFind(folder).outcome, t3.woken.length]).toEqual(['success', 1]);
+    }, 60_000);
+  }
+
+  test(`${name}: a read that fails part way loses nothing and delivers nothing twice`, async () => {
+    const { place, folder, t3, watch } = await setUp();
+    for (let i = 0; i < 4; i++) {
+      place.later();
+      place.comment(`question ${i}`);
+      let left = i;
+      place.service.faults.push({ on: () => left-- === 0, does: 'unreachable' });
+      await find(folder, watch);
+      place.service.faults.length = 0;
+    }
+    await find(folder, watch);
+    await find(folder, watch);
+    expect([t3.keys().length, new Set(t3.keys()).size]).toEqual([4, 4]);
+  }, 120_000);
+
+  test(`${name}: an expired sign-in fails each read until it is signed in again, then loses nothing`, async () => {
+    const { place, folder, t3, watch } = await setUp();
+    place.service.tokens.clear();
+    place.comment('while signed out');
+    await find(folder, watch);
+    await find(folder, watch);
+    expect(lastFind(folder)).toMatchObject({ outcome: 'failure' });
+    expect(lastFind(folder).reason).toContain('SignInExpired');
+    place.service.tokens.add('token-2');
+    place.signIn.newest = 'token-2';
+    await find(folder, watch);
+    expect([t3.keys().length, rows<{ failing_since: number | null }>(folder, 'SELECT failing_since FROM comment_sources')[0]!.failing_since]).toEqual([1, null]);
+  }, 60_000);
+
+  // ----------------------------------------------------------------------------------------------------- delivering
+
+  for (const fault of ['down', 'lost'] as const) {
+    test(`${name}: a delivery whose webhook is ${fault} is told again under the same id, through a restart, and wakes its thread once`, async () => {
+      const { place, folder, t3, watch, restart } = await setUp();
+      t3.faults.push(fault);
+      place.comment('a question');
+      await find(folder, watch);
+      const next = await restart();
+      place.later();
+      place.comment('another');
+      await find(folder, next);
+      for (let i = 0; i < 2; i++) { ahead += 61; await deliver(next); }
+      expect(t3.woken.length).toBe(2);
+      expect([t3.keys().length, new Set(t3.keys()).size]).toEqual([2, 2]);
+      expect(new Set(t3.posts.map((d) => d.id)).size).toBe(2);
+      expect(t3.posts.length).toBe(fault === 'lost' ? 3 : 2);
+    }, 90_000);
+  }
+
+  test(`${name}: T3 being down is asked again once a turn, not as soon as a run ends`, async () => {
+    const { place, folder, t3, watch } = await setUp();
+    t3.faults.push(...Array.from({ length: 20 }, () => 'down' as const));
+    place.comment('a question');
+    await find(folder, watch);
+    for (let i = 0; i < 5; i++) await deliver(watch);
+    expect(t3.faults.length).toBe(19);
+    ahead += 30;
+    await deliver(watch);
+    expect(t3.faults.length).toBe(18);
+  }, 60_000);
+
+  test(`${name}: the words of what was delivered are kept no longer`, async () => {
+    const { folder } = await asked();
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
+  }, 60_000);
+
+  // -------------------------------------------------------------------------------------------------------- posting
+
+  test(`${name}: a reply is posted once however often it is handed over, and another is another`, async () => {
+    const { place, watch, key, restart, folder } = await asked();
+    const first = await give(watch, key, 'an answer');
+    expect(first).toMatchObject({ posted: expect.any(String) });
+    expect(await give(watch, key, 'an answer')).toEqual(first);
+    const next = await restart();
+    expect(await give(next, key, 'an answer')).toEqual(first);
+    expect(place.holding('🤖: an answer').length).toBe(1);
+    expect(await give(next, key, '**Plan**\nRename it.')).toMatchObject({ posted: expect.any(String) });
+    expect(place.holding('**Plan**').length).toBe(1);
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
+  }, 60_000);
+
+  for (const fault of [
+    { what: 'its answer is lost', does: 'lost' as const, landed: 1 },
+    { what: 'it never arrives', does: 'unreachable' as const, landed: 0 },
+    { what: 'the service is at fault', does: { answer: () => new Response('', { status: 502 }) }, landed: 0 },
+  ]) {
+    test(`${name}: a post is retried without posting twice when ${fault.what}`, async () => {
+      const { place, folder, watch, key } = await asked();
+      place.service.faults.push({ on: place.isReply, does: fault.does });
+      expect(await give(watch, key, 'an answer')).toHaveProperty('waiting');
+      expect(place.holding('an answer').length).toBe(fault.landed);
+      // The run after it starts at once, and must not go by a conversation that may not show the post yet.
+      const requests = place.service.requests.length;
+      await post(watch);
+      expect(place.service.requests.length).toBe(requests);
+      ahead += 61;
+      for (let i = 0; i < 3; i++) await post(watch);
+      expect(place.holding('an answer').length).toBe(1);
+      expect(await give(watch, key, 'an answer')).toMatchObject({ posted: expect.any(String) });
+      // A service that could not is no try of the reply.
+      expect(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM task_notes WHERE kind = 'outcome' AND why LIKE 'failed: OutsideServiceUnavailable%'")[0]!.n).toBe(1);
+    }, 60_000);
+  }
+
+  test(`${name}: a post whose answer was lost is found after a restart, and not while its conversation may not show it`, async () => {
+    const { place, watch, key, restart } = await asked();
+    place.service.faults.push({ on: place.isReply, does: 'lost' });
+    await give(watch, key, 'an answer');
+    const next = await restart();
+    await post(next);
+    expect(place.holding('an answer').length).toBe(1);
+    ahead += 61;
+    await post(next);
+    expect(place.holding('an answer').length).toBe(1);
+    expect(await give(next, key, 'an answer')).toMatchObject({ posted: expect.any(String) });
+  }, 60_000);
+
+  test(`${name}: the same words already there before it are not taken for it`, async () => {
+    const { place, watch, key } = await asked();
+    place.post('a question', '🤖: an answer');
+    await give(watch, key, 'an answer');
+    expect(place.holding('🤖: an answer').length).toBe(2);
+  }, 60_000);
+
+  test(`${name}: the same words already there before it are not taken for it, when it never arrived`, async () => {
+    const { place, watch, key } = await asked();
+    place.post('a question', '🤖: an answer');
+    place.service.faults.push({ on: place.isReply, does: 'unreachable' });
+    await give(watch, key, 'an answer');
+    ahead += 61;
+    await post(watch);
+    expect(place.holding('🤖: an answer').length).toBe(2);
+  }, 60_000);
+
+  test(`${name}: the same words of another comment's reply are not taken for it`, async () => {
+    const { place, folder, t3, watch, key } = await asked();
+    place.reply('a question', 'and this one?');
+    place.later();
+    await find(folder, watch);
+    const other = keyOfComment(t3);
+    expect(other).not.toBe(key);
+    place.service.faults.push({ on: place.isReply, does: 'unreachable' });
+    await give(watch, key, 'an answer');
+    await give(watch, other, 'an answer');
+    ahead += 61;
+    for (let i = 0; i < 3; i++) await post(watch);
+    expect(place.holding('🤖: an answer').length).toBe(2);
+  }, 60_000);
+
+  test(`${name}: a reply is looked for through the whole conversation, however long`, async () => {
+    const { place, watch, key } = await asked();
+    if ('github' in place) (place as ReturnType<typeof pullsPlace>).github.pageSize = 3;
+    for (let i = 0; i < 10; i++) place.post('a question', `chatter ${i}`);
+    place.service.faults.push({ on: place.isReply, does: 'lost' });
+    await give(watch, key, 'an answer');
+    for (let i = 10; i < 20; i++) place.post('a question', `chatter ${i}`);
+    ahead += 61;
+    await post(watch);
+    expect(place.holding('an answer').length).toBe(1);
+  }, 60_000);
+
+  test(`${name}: two posts at once post once`, async () => {
+    const { place, watch, key } = await asked();
+    await Promise.all([watch.reply({ key, text: 'an answer' }), watch.reply({ key, text: 'an answer' }), watch.post()]);
+    expect(place.holding('an answer').length).toBe(1);
+  }, 60_000);
+
+  test(`${name}: a reply the service will not take is refused with why, and never tried again`, async () => {
+    const { place, watch, key } = await asked();
+    place.service.faults.push({ on: place.isReply, does: { answer: () => new Response('not allowed', { status: 403 }) } });
+    const refused = await give(watch, key, 'an answer');
+    expect(refused).toHaveProperty('refused');
+    ahead += 61;
+    await post(watch);
+    expect(await give(watch, key, 'an answer')).toEqual(refused);
+    expect(place.holding('an answer')).toEqual([]);
+  }, 60_000);
+
+  // ------------------------------------------------------------------------------------------------------ plans
+
+  test(`${name}: an approved plan is acknowledged once by code before its thread is told, and the thread edits that into its "Done in"`, async () => {
+    const { place, folder, t3, watch } = await approved();
+    await find(folder, watch);
+    expect([place.holding(ACK).length, t3.woken.length]).toEqual([1, 2]);
+    expect(t3.woken[1]!.message).toContain('plan approved');
+    const key = keyOfComment(t3);
+    place.later();
+    for (let i = 0; i < 2; i++) await find(folder, watch);
+    expect([place.holding(ACK).length, t3.woken.length]).toEqual([1, 2]);
+    expect(await give(watch, key, 'Done in https://example.invalid/commit: renamed it.')).toMatchObject({ posted: expect.any(String) });
+    expect([place.holding(ACK).length, place.holding('Done in').length]).toEqual([0, 1]);
+    expect(place.holding('Done in')[0]).toStartWith('🤖: Done in');
+    place.later();
+    for (let i = 0; i < 2; i++) await find(folder, watch);
+    expect([place.holding('Done in').length, place.holding(ACK).length, t3.woken.length]).toEqual([1, 0, 2]);
+  }, 90_000);
+
+  for (const fault of [{ what: 'posted with its answer lost', does: 'lost' as const }, { what: 'not posted', does: 'unreachable' as const }]) {
+    test(`${name}: an approval whose acknowledgement was ${fault.what} waits, is acknowledged once, then delivered; nothing else waits with it`, async () => {
+      const { place, folder, t3, watch, restart } = await approved();
+      place.comment('something else');
+      place.service.faults.push({ on: place.isReply, does: fault.does });
+      await find(folder, watch);
+      expect(t3.woken.length).toBe(2);
+      expect(t3.woken[1]!.message).toContain('something else');
+      expect(t3.woken[1]!.message).not.toContain('plan approved:');
+      const next = await restart();
+      ahead += 61;
+      place.later();
+      await find(folder, next);
+      expect(t3.woken.length).toBe(3);
+      expect(t3.woken[2]!.message).toContain('plan approved');
+      expect(place.holding(ACK).length).toBe(1);
+    }, 90_000);
+  }
+
+  test(`${name}: an approval whose acknowledgement was refused is never delivered, nor tried again each turn; nothing else waits with it`, async () => {
+    const { place, folder, t3, watch } = await approved();
+    place.comment('something else');
+    place.service.faults.push({ on: place.isReply, does: { answer: () => new Response('not allowed', { status: 403 }) } });
+    await find(folder, watch);
+    expect(t3.woken.length).toBe(2);
+    expect(t3.woken[1]!.message).toContain('something else');
+    expect(t3.woken[1]!.message).not.toContain('plan approved:');
+    const tries = async () => (await Promise.all(place.service.requests.map(async (r) => place.isReply(r)))).filter(Boolean).length;
+    const tried = await tries();
+    for (let i = 0; i < 2; i++) { ahead += 61; place.later(); await find(folder, watch); }
+    expect([t3.woken.length, await tries(), place.holding(ACK).length]).toEqual([2, tried, 0]);
+  }, 90_000);
+
+  test(`${name}: a reply after a plan is a comment like any other, and approves nothing`, async () => {
+    const { place, folder, t3, watch, key } = await asked('change this');
+    await give(watch, key, '**Plan**\nRename it.');
+    place.later();
+    place.reply('change this', 'yes, but rename it differently');
+    await find(folder, watch);
+    expect(place.holding(ACK)).toEqual([]);
+    expect(t3.woken[1]!.message).not.toContain('plan approved:');
+  }, 60_000);
+
+  test(`${name}: what is watched says when it was read, and while that fails since when and why, through a restart`, async () => {
+    const { place, folder, watch, restart } = await setUp({ unread: true });
+    const source = place.source();
+    const watched = async (w: Watch) => (await Effect.runPromise(Effect.gen(() => w.store.watched(source)))).map(watchedPlace)[0]!;
+    const unread = await watched(watch);
+    expect([unread.lastRead, unread.failing]).toEqual([null, null]);
+    await find(folder, watch);
+    const read = await watched(watch);
+    expect(read.failing).toBeNull();
+    place.service.tokens.clear();
+    ahead += 100;
+    await find(folder, watch);
+    const failing = await watched(watch);
+    expect(failing.lastRead).toBe(read.lastRead);
+    expect(failing.failing!.reason).toEndWith('needs signing in again');
+    const since = failing.failing!.since;
+    expect(Date.parse(since) - Date.parse(read.lastRead!)).toBeGreaterThan(90_000);
+    const next = await restart();
+    ahead += 100;
+    await find(folder, next);
+    const still = await watched(next);
+    expect([still.lastRead, still.failing!.since]).toEqual([read.lastRead, since]);
+    for (const line of still.kind === 'google-doc' ? still.subtabs : still.authors) expect([line.lastRead, line.failing!.since]).toEqual([read.lastRead, since]);
+    if (still.kind === 'github-pull-requests') expect(still.authors[0]!.openPullRequests.map((p) => [p.title, p.failing!.since])).toEqual([['Change 1', since]]);
+    else expect(still.subtabs[0]!.path).toBe('Tab t.1');
+    place.service.tokens.add('token-1');
+    await find(folder, next);
+    expect((await watched(next)).failing).toBeNull();
+  }, 90_000);
+
+  for (const answer of [
+    { status: 404, reason: "not there, or the signed-in account can't see it" },
+    { status: 403, reason: "the signed-in account isn't allowed to" },
+    { status: 500, reason: /^(Google Docs|GitHub) is at fault \(500\)$/ },
+    { status: 429, reason: /^(Google Docs|GitHub)'s limit on requests is reached$/ },
+  ]) {
+    test(`${name}: a place never read, because it answers ${answer.status}, is listed with why`, async () => {
+      const { place, folder, watch } = await setUp({ unread: true });
+      const source = place.source();
+      for (let i = 0; i < 20; i++) place.service.faults.push({ on: () => true, does: { answer: () => new Response('{}', { status: answer.status }) } });
+      await find(folder, watch);
+      const found = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace)[0]!;
+      expect(found.lastRead).toBeNull();
+      expect(found.failing!.reason).toMatch(answer.reason);
+      for (const line of found.kind === 'google-doc' ? found.subtabs : found.authors) expect(line.failing!.reason).toMatch(answer.reason);
+    }, 60_000);
+  }
+}
+
+test('a source that cannot be read never holds up another, nor its 👀', async () => {
+  const [doc, pulls] = [docPlace(), pullsPlace()];
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [doc.source(), pulls.source()], told: t3 });
+  await find(folder, watch);
+  doc.later();
+  pulls.later();
+  pulls.comment('a question');
+  doc.service.tokens.clear();
+  await find(folder, watch);
+  expect([t3.woken.length, pulls.eyes('a question'), lastFind(folder).outcome]).toEqual([1, 1, 'failure']);
+  expect(lastFind(folder).reason).toContain('google-doc:doc-1');
+}, 60_000);
+
+test('each pull request is told apart, and a Doc goes to its project', async () => {
+  const [doc, pulls] = [docPlace(), pullsPlace()];
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const second = pulls.github.pull({ author: 'an-author' });
+  const watch = await watchOn({ folder, sources: [doc.source(), pulls.source()], told: t3 });
+  await find(folder, watch);
+  pulls.later();
+  pulls.comment('on the first');
+  pulls.github.note({ on: second, text: '@clanker on the second' });
+  doc.comment('on the Doc');
+  await find(folder, watch);
+  for (let i = 0; i < 3; i++) await deliver(watch);
+  expect(t3.woken.map((d) => d.target).map((t) => (t.kind === 'project' ? t.id : t.url)).sort()).toEqual(['a-project', 'https://github.com/some-owner/some-repo/pull/1', 'https://github.com/some-owner/some-repo/pull/3']);
+}, 60_000);
+
+test('a comment in the second its pull request was first watched is delivered, since which came first is not known', async () => {
+  const place = pullsPlace();
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+  place.comment('in that second');
+  await find(folder, watch);
+  expect([t3.keys().length, t3.woken[0]!.message.includes('in that second')]).toEqual([1, true]);
+}, 60_000);
+
+test('a 👍 taken back and given again, or given after a 👎 and taken back, is acknowledged and delivered once', async () => {
+  const place = pullsPlace();
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+  await find(folder, watch);
+  place.later();
+  place.comment('change this');
+  await find(folder, watch);
+  await give(watch, keyOfComment(t3), '**Plan**\nRename it.');
+  place.later();
+  await find(folder, watch);
+  const plan = place.github.notes.find((n) => n.body.includes('**Plan**'))!;
+  // Each change is read with the next change to the pull request: a verdict stops the cheap poll asking.
+  const again = async (...contents: ReadonlyArray<'THUMBS_UP' | 'THUMBS_DOWN'>) => {
+    plan.reactions.length = 0;
+    for (const content of contents) place.github.react(plan, content);
+    place.github.note({ on: place.pull, text: 'something else', kind: 'line' });
+    place.later();
+    await find(folder, watch);
+  };
+  await again('THUMBS_UP');
+  expect([place.holding('Plan is approved').length, t3.woken.length]).toEqual([1, 2]);
+  await again('THUMBS_UP');
+  await again('THUMBS_DOWN');
+  await again('THUMBS_UP');
+  expect(place.holding('Plan is approved').length).toBe(1);
+  expect(t3.woken.filter((w) => w.message.includes('plan approved')).length).toBe(1);
+}, 90_000);
+
+test('a reply asked for while the watch starts waits for it, and is answered by the watch that started', async () => {
+  let start: (watch: CommentWatch) => void = () => undefined;
+  const watch = startedCommentWatch(new Promise<CommentWatch>((resolve) => { start = resolve; }));
+  const replied = watch.reply({ key: 'k', text: 'words' });
+  const watched = watch.watching();
+  start({ notWatching: null, watching: async () => ({ state: 'nothing set up' }), reply: async (words) => ({ posted: `posted ${words.text}` }) });
+  expect([await replied, await watched]).toEqual([{ posted: 'posted words' }, { state: 'nothing set up' }]);
+});
+
+test('a watch that could not start says why to what is asked of it', async () => {
+  const watch = startedCommentWatch(Promise.reject(new Error('no database')));
+  expect(await watch.reply({ key: 'k', text: 'words' })).toEqual({ refused: expect.stringContaining('it could not start') });
+  expect(await watch.watching()).toMatchObject({ state: 'not watching', reason: expect.stringContaining('no database') });
+});
+
+test('a rejected plan is told, gets no acknowledgement, and takes no words', async () => {
+  const place = pullsPlace();
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+  await find(folder, watch);
+  place.later();
+  place.comment('change this');
+  await find(folder, watch);
+  await give(watch, keyOfComment(t3), '**Plan**\nRename it.');
+  place.later();
+  await find(folder, watch);
+  place.github.react(place.github.notes.find((n) => n.body.includes('**Plan**'))!, 'THUMBS_DOWN');
+  await find(folder, watch);
+  expect(t3.woken[1]!.message).toContain('plan rejected');
+  expect(place.holding('Plan is approved')).toEqual([]);
+  const { key } = rows<{ key: string }>(folder, "SELECT key FROM comments WHERE kind = 'plan rejected'")[0]!;
+  expect(await give(watch, key, 'But I think so.')).toHaveProperty('refused');
+}, 60_000);
+
+test('an acknowledgement with its hidden line is found on GitHub with no record of it here, before and after the edit, in either wording', async () => {
+  for (const { text, wording } of [
+    { text: 'Plan is approved, working on it...', wording: (line: string) => line },
+    { text: 'Done in https://example.invalid/commit: renamed it.', wording: (line: string) => line },
+    { text: 'Plan is approved, working on it...', wording: (line: string) => line.replace('skill-sync comment-watch:', 'pr-comment-daemon:') },
+  ]) {
+    const place = pullsPlace();
+    const folder = folderFor();
+    const t3 = new FakeT3();
+    const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+    await find(folder, watch);
+    place.later();
+    place.github.note({ on: place.pull, text: '🤖: **Plan**\nRename it.', kind: 'line' });
+    const plan = place.github.notes.at(-1)!;
+    place.github.react(plan, 'THUMBS_UP');
+    const line = acknowledgementLine(`${place.github.nodeId(plan)}/approved`);
+    // What a daemon before this one left, with no record of it in this one's database.
+    place.github.note({ on: place.pull, text: `🤖: ${text}\n\n${wording(line)}`, kind: 'line', thread: plan.id });
+    await find(folder, watch);
+    expect([place.holding('plan approval').length, t3.woken.length]).toEqual([1, 1]);
+    expect(await give(watch, keyOfComment(t3), 'Done in https://example.invalid/2: renamed it.')).toMatchObject({ posted: expect.any(String) });
+    expect(place.holding('plan approval')).toEqual([`🤖: Done in https://example.invalid/2: renamed it.\n\n${line}`]);
+    await stop(watch);
+  }
+}, 90_000);
+
+test("a Doc's comment ids that differ only in case are two comments", async () => {
+  const place = docPlace();
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+  await find(folder, watch);
+  place.doc.comment({ tab: 't.1', text: 'one' }).commentId = 'AAAAbC';
+  place.doc.comment({ tab: 't.1', text: 'two' }).commentId = 'AAAABc';
+  for (const t of place.doc.threads) t.headPost.postId = 'p';
+  await find(folder, watch);
+  expect(new Set(t3.keys()).size).toBe(2);
+  for (const [i, key] of t3.keys().entries()) await give(watch, key, `answer ${i}`);
+  expect(place.holding('🤖: answer').length).toBe(2);
+}, 60_000);
+
+test('a platform view draws the watch as a workflow made of its three', async () => {
+  const watch = await watchOn({ folder: folderFor(), sources: [docPlace().source()], told: new FakeT3() });
+  const view = await Effect.runPromise(watch.platform.view({ now: Date.now() / 1000, top: 'Comment watch' }));
+  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Comment watch']);
+});
+
+test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });

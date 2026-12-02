@@ -22,6 +22,8 @@ skill-sync list      list the skills that sync, as the server holds them (needs 
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
 skill-sync show <skill> print a synced skill's description and where its copies are on this machine
 skill-sync feedback <slug> <file>  hand one feedback item to this machine's skill refinement workflow
+skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
+skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
 skill-sync upgrade   upgrade with the package manager that installed it
 skill-sync version   print the installed version
 ```
@@ -197,9 +199,139 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   loses one of them, and two machines can pick the same A/B case number.
 - A machine with no copy of the skill, or no `claude` CLI, runs no workflow; the dashboard says which.
 
+## Comment watch
+
+Leave a comment on a pull request or in a Google Doc, and an agent answers it there. On a machine whose settings name
+somewhere to watch, the daemon finds each new comment of yours, shows 👀 on it, hands it once to the T3 thread that answers
+it, and posts the thread's answer once. A machine whose settings name nothing runs none of this and makes no files for it.
+
+**Talking to it.** You and the agents post from one account, so what a post says is how they are told apart: every agent's
+post starts with `🤖:`, and a post that does is never taken for yours. A Doc reply that is exactly "..." is an agent's too:
+another automation on your account posts it to say it saw a comment, so it is never an order, and the daemon never deletes it.
+
+- **On a pull request,** a comment, review or line comment of yours that tags `@clanker` is for the agent. Any capitals and any
+  place in your words count. Not in a longer name (`@clankers`, `x@clanker.io`), a quoted line, or code.
+- **In a Doc,** every comment and reply of yours on a watched subtab is, with or without the tag. Text typed in the Doc
+  itself is not read.
+- **A change waits for you.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. On a pull request, 👍 the
+  plan to approve it, or 👎 it to stop it until your next comment. In a Doc, reply "yes" to approve it. The daemon then
+  posts "🤖: Plan is approved, working on it...", which the agent edits into "🤖: Done in" and a link when it is done.
+- **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted: a reaction on a pull
+  request, and the reply "🤖: 👀" in a Doc. A reply to a later comment takes none off an earlier one. One that never goes
+  says no answer came.
+
+**Setting it up.** Add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
+so restart the daemon after an edit, then check it with `skill-sync watching` (below):
+
+```json
+{
+  "commentWatch": {
+    "tag": "clanker",
+    "sources": [
+      {
+        "kind": "google-doc",
+        "document": "<the Doc's id>",
+        "tabs": [{ "tab": "<a tab's id>", "project": "<a T3 project's id>" }],
+        "tokenCommand": ["<a program>", "<its arguments>"]
+      },
+      {
+        "kind": "github-pull-requests",
+        "repositories": ["<owner>/<name>"],
+        "authors": ["<a login>"]
+      }
+    ]
+  }
+}
+```
+
+- **`tag`** (optional, `clanker`) is the name that tags the agent on a pull request, without its @.
+- **`document`** and **`tabs`**: open the tab you want watched and copy both from its address,
+  `https://docs.google.com/document/d/<document>/edit?tab=<tab>`. A subtab is named itself, and watching a tab doesn't watch
+  the subtabs under it. Renaming or moving a tab changes nothing here. `project` is the T3 project whose command thread
+  answers what is left there.
+- **`tokenCommand`** prints a Google access token for the account the machine reads and posts as. It is run without a shell,
+  when a token is needed and again when Google refuses the one it gave. `quotaProject` (optional) is the Google Cloud project
+  the Docs API counts the reads against.
+- **`repositories`** and **`authors`**: the open pull requests these people wrote there. GitHub is read and answered as `gh` is
+  signed in (`gh auth token`).
+
+Then say where T3 is told, in `~/.jive/comment-watch-t3.json`. Anyone who has one of these addresses can wake its thread, so
+make the file readable by you alone:
+
+```json
+{ "router": "<a T3 webhook>", "projects": { "<a T3 project's id>": "<a T3 webhook>" } }
+```
+
+A T3 webhook wakes one thread. A project's own, under `projects` (optional), is its command thread's. Everything else goes
+to `router`, the thread that passes a delivery on: to the pull request's thread, starting one where there is none, or to
+the project's command thread. Set the task's replay key to `{{body.deliveryId}}`, which drops a delivery sent again. The body:
+
+| Field | Holds |
+| --- | --- |
+| `kind` | `thread-prompt` |
+| `deliveryId` | the delivery's id, the same each time it is sent |
+| `message` | what to give the answering thread, whole |
+| `prUrl` | the pull request's link, or empty |
+| `projectId` | the T3 project's id, or empty |
+| `agent` | what to start a new thread on, `claude` or `codex`: the first that can work on this machine now, or empty |
+
+A key the daemon doesn't know, a place named twice, a file it can't read or no T3 webhook leaves nothing watched, and
+`skill-sync watching` says why.
+
+**Checking it.** `skill-sync watching` asks the running daemon what it is really watching, whatever the file says now:
+
+```
+<the Doc's title>  read <when>  <link>
+  <tab> › <subtab>  read <when>  <link>
+  <tab> › <subtab>  failing since <when>: the Doc has no such subtab; last read <when>  <link>
+<owner>/<name>  read <when>  <link>
+  <author>  read <when>  <link>
+    <an open pull request's title> #<number>  read <when>  <link>
+  <author> (no open pull requests)  read <when>  <link>
+  <author>  failing since <when>: GitHub has no such account; never read  <link>
+```
+
+Every name is the one Google or GitHub gave at the last good read, and every line says when that was and, while its reads
+fail, since when and why. Everything the settings name is a line, also what matches nothing. With no daemon running it says
+so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
+
+**Answering, for an agent.** A delivery holds each comment, its link and the command that answers it,
+`skill-sync reply <comment> <file>`. The file holds only the words: the command adds `🤖:`, links what they answer where
+GitHub doesn't thread replies, and takes the tag out, so nothing the watch posts holds it. Run again with the same words, it
+posts nothing more. It refuses, with why, a plan in the same reply as an answer, any words for a rejected plan or for a
+conversation whose newest word from you is a 👎, and words too long to post: a Doc's posts hold 2,048 bytes, which is
+Google's limit. For an approved plan it edits the acknowledgement. Sent while the daemon starts, it waits for the watch.
+
+**What it makes sure of:**
+
+- **Each comment once.** Every source is read every 30 seconds and as the daemon starts. What was there when a subtab, or an
+  author in a repository, was first watched is not new. A read that fails (no answer, a limit reached, an expired sign-in)
+  moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
+  is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
+  that closes is read one last time.
+- **Each delivery once.** A delivery is recorded before T3 is told, and sent again under the same id until T3 takes it. An
+  approved plan is delivered once its acknowledgement is posted; one whose acknowledgement the place refused is not
+  delivered at all. A 👍 taken back and given again is the same approval, so it is acknowledged and delivered once.
+- **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
+  a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
+  with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is
+  refused, with why.
+- **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
+  "..." and one this machine posted whose `🤖:` someone has since edited away.
+- **👀 is worked out again at each read,** with nothing stored, so a restart never shows it twice or leaves it behind. One that
+  can't be shown is tried again and holds up nothing.
+- **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on
+  open plans. A pull request's comments are read only when it changed.
+- **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
+  posted, the workflow engine's own, and, until each is told or posted, its words.
+
+The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
+comments** and **Post reply**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`).
+
 ## Configuration
 
-`~/.jive/skill-sync.json` holds the endpoint and the machine name, written on first run.
+`~/.jive/skill-sync.json` holds the endpoint and the machine name, written on first run, and what the machine watches (above)
+where you add it.
 `~/.jive/skill-sync-token.json` holds this machine's token while it is signed in. It is an ordinary file,
 so anything that can read your home directory can copy the token; signing out, or the server rejecting the
 token, deletes it.

@@ -1,0 +1,140 @@
+/**
+ * THE PROTOCOL BETWEEN A PERSON AND THE AGENTS THAT ANSWER FROM THEIR ACCOUNT, the same wherever a comment is left. Both post
+ * as one account, so what a post says is the only way to tell who wrote it:
+ *
+ *   an agent's post starts with 🤖:, and is never an order, whatever else it says;
+ *   on a pull request, a comment of theirs is for the agent when it tags it (`@clanker`), and only then;
+ *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it.
+ *
+ * Nothing this posts or delivers holds the bare tag: on GitHub it notifies whoever has that login, and in a post it would be
+ * an order to itself. All of it is pure.
+ */
+
+/** What every agent's post starts with. */
+export const AGENT_PREFIX = '🤖:';
+/** What a plan's text starts with, after its opening. */
+export const PLAN = '**Plan**';
+/** What code posts, after the opening, where a plan is approved; the agent edits it into its "Done in". */
+export const ACKNOWLEDGEMENT = 'Plan is approved, working on it...';
+/** What code shows on a comment as soon as it is queued, until it is answered: a reaction, or where there is none a reply. */
+export const EYES = '👀';
+export const EYES_REPLY = `${AGENT_PREFIX} ${EYES}`;
+export const DEFAULT_TAG = 'clanker';
+/** What another automation on the same account replies where it has seen a comment in a Doc, as this one shows 👀. */
+export const SEEN_ELSEWHERE = '...';
+
+const ACKNOWLEDGEMENT_LINE = '<!-- skill-sync comment-watch: plan approval ';
+/** How the daemon that posted the first acknowledgements began the line. */
+const EARLIER_ACKNOWLEDGEMENT_LINE = '<!-- pr-comment-daemon: plan approval ';
+/**
+ * The hidden line an acknowledgement on GitHub ends with, before and after the agent's edit: how it is found again, so it is
+ * never posted twice, and how it is told from a plan or an answer.
+ */
+export const acknowledgementLine = (approval: string): string => `${ACKNOWLEDGEMENT_LINE}${approval} -->`;
+/** Whether a post holds an approval's hidden line, as it is written now or as the earlier daemon wrote it. */
+export const holdsAcknowledgementLine = (input: { readonly text: string; readonly line: string }): boolean =>
+  input.text.includes(input.line) || input.text.includes(input.line.replace(ACKNOWLEDGEMENT_LINE, EARLIER_ACKNOWLEDGEMENT_LINE));
+export const isAcknowledgement = (text: string): boolean =>
+  text.includes(ACKNOWLEDGEMENT_LINE) || text.includes(EARLIER_ACKNOWLEDGEMENT_LINE) || afterOpening(text).startsWith(ACKNOWLEDGEMENT);
+
+/** Whether an agent wrote a post: one that starts with 🤖:, or is exactly another automation's "...". */
+export const isAgents = (text: string): boolean => text.trimStart().startsWith(AGENT_PREFIX) || text.trim() === SEEN_ELSEWHERE;
+
+/** An agent's words, without the 🤖: and, where it opens with one, the link to what it answers. */
+const afterOpening = (text: string): string => {
+  const words = text.trimStart().slice(AGENT_PREFIX.length).trimStart();
+  return text.trimStart().startsWith(AGENT_PREFIX) ? (words.startsWith('https://') ? words.replace(/^\S+\s*/, '') : words) : '';
+};
+
+/** Whether a post is this watch's 👀 reply: one only it posts, and deletes. */
+export const isEyes = (text: string): boolean => afterOpening(text).trim() === EYES;
+
+/** Whether a post only says that a comment was received, by this watch or another automation: no answer to it. */
+export const isReceipt = (text: string): boolean => isEyes(text) || text.trim() === SEEN_ELSEWHERE;
+
+/**
+ * Whether a post is a plan. A plan is its own reply, starting **Plan**; a line starting so further down counts too, since an
+ * approval of a plan put after an answer must still reach the agent.
+ */
+export const isPlan = (text: string): boolean => isAgents(text) && !isAcknowledgement(text) && afterOpening(text).split('\n').some((line) => line.startsWith(PLAN));
+
+/** Whether a reply of theirs approves the plan above it, where the place has no 👍. */
+export const isYes = (text: string): boolean => /^yes[.!]*$/i.test(text.trim());
+
+const escaped = (s: string) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
+
+/**
+ * A comment's own words as Markdown shows them: no quoted line, no code (fenced, indented, in backticks, in `<code>` or
+ * `<pre>`), no HTML comment. What is cut leaves a space, so the words around it stay apart.
+ */
+export const ownWords = (text: string): string => {
+  const kept: string[] = [];
+  let fence: string | null = null;
+  let previous = '';
+  let inCode = false;
+  for (const line of text.replace(/\r\n?/g, '\n').replace(/<!--[\s\S]*?(?:-->|$)/g, ' ').replace(/<(pre|code)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, ' ').split('\n')) {
+    const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence !== null) {
+      if (mark !== null && mark[1]!.startsWith(fence) && mark[2]!.trim() === '') fence = null;
+      kept.push('');
+      continue;
+    }
+    // A backtick fence's first line holds no other backtick: with one it is a code span in a sentence.
+    if (mark !== null && !(mark[1]!.startsWith('`') && mark[2]!.includes('`'))) {
+      fence = mark[1]!;
+      kept.push('');
+      continue;
+    }
+    const quoted = /^ {0,3}>/.test(line);
+    // Four spaces start a code block after a blank line, never in a list, where they go on with an item.
+    const indented: boolean = /^(?: {4}|\t)/.test(line) && line.trim() !== '' && (inCode || (previous.trim() === '' && !lastWordsAreAList(kept)));
+    inCode = indented || (inCode && line.trim() === '');
+    previous = line;
+    kept.push(quoted || indented ? '' : line);
+  }
+  // A code span ends at as many backticks as it starts with, in the same paragraph.
+  return kept.join('\n').split(/\n[ \t]*\n/).map((paragraph) => paragraph.replace(/(?<!`)(`+)(?!`)([\s\S]*?[^`])\1(?!`)/g, ' ')).join('\n\n');
+};
+
+const lastWordsAreAList = (lines: ReadonlyArray<string>): boolean => {
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i]!;
+    if (line.trim() === '') continue;
+    if (/^ {0,3}(?:[-*+]|\d{1,9}[.)])\s/.test(line)) return true;
+    // A line of an item's own text: the item is further up.
+    if (!/^(?: {2,}|\t)/.test(line)) return false;
+  }
+  return false;
+};
+
+/** Whether text tags the agent: the whole name after an @ that starts a word, in any case, in its own words. */
+export const isTagged = (input: { readonly text: string; readonly tag: string }): boolean =>
+  new RegExp(`(?<![\\p{L}\\p{N}/@]|[\\p{L}\\p{N}]_)@${escaped(input.tag)}(?![\\p{L}\\p{N}]|[-_./@][\\p{L}\\p{N}])`, 'iu').test(ownWords(input.text));
+
+/** Whether a comment of theirs is for the agent, where it has to say so. An agent's post never is. */
+export const isOrder = (input: { readonly text: string; readonly tag: string }): boolean =>
+  !isAgents(input.text) && isTagged(input);
+
+/** Text with the agent's name in place of its tag, however the @ is written: what is posted, and what is delivered. */
+export const withoutTag = (input: { readonly text: string; readonly tag: string }): string =>
+  input.text.replace(new RegExp(`(?:@|&#0*64;|&#x0*40;|&commat;)+(?=${escaped(input.tag)})`, 'gi'), '');
+
+/** An agent's words as they are posted: 🤖:, the link to what they answer where the place doesn't thread replies, the words. */
+export const asAgents = (input: { readonly text: string; readonly opening: string | null; readonly tag: string }): string => {
+  const words = input.text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
+  return withoutTag({ text: [AGENT_PREFIX, ...(input.opening === null || words.startsWith(input.opening) ? [] : [input.opening]), words].join(' '), tag: input.tag });
+};
+
+/** Why a reply is not one the protocol lets an agent post; none where it is. */
+export const replyRefusal = (text: string): string | null => {
+  const words = text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
+  if (words === '') return 'it is empty';
+  const lines = words.split('\n');
+  return !words.startsWith(PLAN) && lines.some((line) => line.startsWith(PLAN)) ? `a plan is a reply of its own, starting ${PLAN}: post the answer first, then the plan` : null;
+};
+
+/** Two posts' words as a service may have given them back: formatting marks and spacing apart. */
+export const sameWords = (a: string, b: string): boolean => {
+  const plain = (t: string) => t.normalize('NFC').replace(/[\s*_~`​️]+/gu, '');
+  return plain(a) === plain(b);
+};

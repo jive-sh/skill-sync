@@ -16,6 +16,7 @@ import { detectFolders, readUsage } from "../internal/agents";
 import { findCommand } from "../internal/agents/command";
 import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } from "../internal/skill-refinement/service";
 import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
+import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
 import {
   DAEMON_VERSION_HEADER, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
   type ListSkillsResponse, type Refinement,
@@ -46,6 +47,9 @@ import {
  * It runs this machine's skill refinement workflow (`startSkillRefinement`): Alex's feedback, handed over with
  * `skill-sync feedback`, becomes tested changes to the synced skills. It reports the workflow's queue and runs to the hub for
  * the dashboard's Skill refinement tab, and takes that tab's limit changes.
+ *
+ * On a machine whose settings name somewhere to watch (`commentWatch` in `~/.jive/skill-sync.json`), it also runs the comment
+ * watch (`startCommentWatch`): each new comment left there is queued once, and each reply to one is posted once.
  *
  * It keeps itself on the latest published version (`autoUpgrade`): every 5 minutes it asks the package
  * manager that installed it whether a newer one is out, installs it the same way, and is restarted on it.
@@ -328,6 +332,28 @@ function addFeedback(item: { readonly slug: string; readonly text: string }, rep
       reply.send({ type: "feedbackAdded", id });
     },
     (cause) => reply.send({ type: "error", message: describeError(cause) }),
+  );
+}
+
+// ── Comment watch ───────────────────────────────────────────────────────────────────────────────────
+
+/** The comment watch running here, or why it watches nothing; what is asked of it as it starts waits for it. */
+let startWatch: (starting: Promise<CommentWatch>) => void = () => undefined;
+const commentWatch = startedCommentWatch(new Promise<CommentWatch>((resolve) => { startWatch = resolve; }));
+
+/** What it is watching, for `skill-sync watching`. */
+function watching(reply: Reply): void {
+  commentWatch.watching().then(
+    (found) => reply.send({ type: "watching", watching: found }),
+    (cause) => reply.send({ type: "error", message: `what is watched could not be read: ${describeError(cause)}` }),
+  );
+}
+
+/** Posts an agent's words for a comment, for `skill-sync reply`. */
+function postReply(words: { readonly key: string; readonly text: string }, reply: Reply): void {
+  commentWatch.reply({ key: words.key, text: words.text }).then(
+    (replied) => reply.send({ type: "replied", replied }),
+    (cause) => reply.send({ type: "error", message: `the reply could not be taken: ${describeError(cause)}` }),
   );
 }
 
@@ -617,6 +643,8 @@ function handleControl(message: ControlRequest, reply: Reply): void {
   else if (message.type === "list") list(reply);
   else if (message.type === "add") add(message.skill, reply);
   else if (message.type === "feedback") addFeedback(message, reply);
+  else if (message.type === "watching") watching(reply);
+  else if (message.type === "reply") postReply(message, reply);
   else reply.send({ type: "error", message: `unknown request ${JSON.stringify(message)}` });
 }
 
@@ -642,6 +670,8 @@ startSkillRefinement({
   console.error(`skill refinement: ${refinement.notRunning}`);
   void reportRefinement();
 });
+startWatch(startCommentWatch({ home: homedir(), settingsFile: CONFIG_PATH, claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }) }));
+void commentWatch.started.then((watch) => console.log(`comment watch: ${watch.notWatching ?? "watching"}`));
 const savedToken = loadToken();
 if (savedToken !== undefined) resume(savedToken);
 else console.log(`skill-sync daemon for ${settings.machine}; waiting for \`skill-sync login\``);

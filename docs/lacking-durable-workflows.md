@@ -399,9 +399,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-app-expo's `publishUpdate`, which parses the `--json` output it already asks for.
 
 ## Retiring a package name on npm
-- **By hand:** to deprecate (2026-12-01) and try to unpublish (2026-12-02) the retired jive-abstract-resource,
-  jive-abstract-resource-connector, jive-abstract-resource-connector-package-registry and
-  jive-agentic-skill-refinement names, an agent pushed a one-off maintenance branch to jive-sh/jive-abstract-connector
+- **By hand:** to deprecate (2026-12-01) and try to unpublish (2026-12-02) five retired Jive package names, an agent
+  pushed a one-off maintenance branch to jive-sh/jive-abstract-connector
   whose build hook ran npm with the repository's NPM_TOKEN secret, then deleted the branch. npm refused every
   unpublish: "Granular access tokens that bypass two-factor authentication may not perform this action."
 - **Should be:** a workflow that retires a name. It checks that no current manifest or lockfile depends on the name,

@@ -403,8 +403,18 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   pushed a one-off maintenance branch to jive-sh/jive-abstract-connector
   whose build hook ran npm with the repository's NPM_TOKEN secret, then deleted the branch. npm refused every
   unpublish: "Granular access tokens that bypass two-factor authentication may not perform this action."
+  The same route deprecated all 19 versions of jive-abstract-agentic-workforce on 2026-12-02
+  (maintenance/deprecate-workforce-2026-12-02, run 46826201435).
 - **Should be:** a workflow that retires a name. It checks that no current manifest or lockfile depends on the name,
   deprecates it, and unpublishes it once npm's policy allows (no dependents, under 300 downloads a week), through the
   npm connector's remove call, which answers a write npm guards with the account's security-key page.
 - **Belongs in:** `jive-connector-package-registry-npm` (`packages.remove`) and @jive-sh/server, run from a workflow
   on @jive-sh/workflow-platform.
+
+## Publishing docs.jive.sh
+- **By hand:** jive-sh/docs has no `.github/workflows/pipeline.yml`, so a push to `main` runs nothing and its
+  jive-app-github-pages hooks never build or publish. On 2026-12-02 an agent ran `astro build` locally and pushed
+  `dist/` to `gh-pages` (keeping `CNAME` and `.nojekyll`) as "Publish ... from ae0cac8", as earlier changes were.
+- **Should be:** the repository calls Jive's shared pipeline like every other package, so a push to `main` builds the
+  site and publishes it through jive-app-github-pages' deploy.
+- **Belongs in:** jive-sh/docs (its `pipeline.yml`).

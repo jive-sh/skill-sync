@@ -25,6 +25,8 @@ skill-sync feedback <slug> <file>  hand one feedback item to this machine's skil
 skill-sync watch pr <owner/repo> <author>    watch new and open pull requests by that author
 skill-sync unwatch pr <owner/repo> <author>  stop watching that repository and author pair
 skill-sync unwatch doc <document-id>        stop watching the entire Google Doc
+skill-sync watch page <page-link> <project>  watch a Confluence page's comments, a draft included, answered by that T3 project
+skill-sync unwatch page <page-link>          stop watching that Confluence page (or give its ID to stop on every site)
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
 skill-sync upgrade   upgrade with the package manager that installed it
@@ -204,7 +206,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 
 ## Comment watch
 
-Leave a comment on a pull request or in a Google Doc, and an agent answers it there. On a machine whose settings name
+Leave a comment on a pull request, in a Google Doc or on a Confluence page, and an agent answers it there. On a machine whose settings name
 somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it once to the T3 thread that
 answers it, and posts the thread's answer once. A machine whose settings name nothing runs none of this and makes no files for it.
 
@@ -214,23 +216,32 @@ an agent's too: another automation on your account posts it to say it saw a comm
 daemon never deletes it.
 
 - **A comment that tags `@clanker` is for the agent, whoever wrote it,** on a watched pull request (a comment, review or line
-  comment) and on a watched Doc subtab alike. Any capitals and any place in the words count. Not in a longer name
+  comment), on a watched Doc subtab and on a watched Confluence page (an inline or a footer comment, or a reply in its
+  thread) alike. Any capitals and any place in the words count. Not in a longer name
   (`@clankers`, `x@clanker.io`), a quoted line, or code.
 - **In a Doc,** every comment and reply of yours on a watched subtab is for the agent too, with or without the tag. Text
   typed in the Doc itself is not read.
+- **On a Confluence page,** only a comment that tags the agent is for it, yours included, since a page is where you talk
+  to colleagues too. A post starting with 🤖, with or without the colon, is an agent's: that is how
+  `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
 - **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. On a pull request,
-  👍 the plan to approve it, or 👎 it to stop it until your next comment; only your own reactions count. In a Doc, reply
-  "yes" to approve it; anyone else approves it with "@clanker yes". The daemon then posts "🤖: Plan is approved, working on
+  👍 the plan to approve it, or 👎 it to stop it until your next comment; only your own reactions count. In a Doc or on a
+  Confluence page, reply "yes" to approve it; anyone else approves it with "@clanker yes". The daemon then posts "🤖: Plan is approved, working on
   it...", which the agent edits into "🤖: Done in" and a link when it is done.
 - **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted: a reaction on a pull
-  request, and the reply "🤖: 👀" in a Doc. A reply to a later comment takes none off an earlier one. One that never goes
+  request or a Confluence comment, and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
+  left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
 
 **Changing what is watched.** Run `skill-sync watch pr <owner/repo> <author>` to follow current and future pull requests
 by that author in that repository. Run `skill-sync unwatch pr <owner/repo> <author>` to remove just that pair, or
 `skill-sync unwatch doc <document-id>` to remove all watched subtabs of a Doc. Use Tab after either PR subcommand for
 watched repositories, and after the repository for its watched authors. Tab after `unwatch doc` offers the IDs of
-watched Docs. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
+watched Docs. Run `skill-sync watch page <page-link> <project>` to watch a Confluence page, with its link copied from the
+address bar of the page or of its editor, and the T3 project whose command thread answers it. The link names the site,
+so pages on another Confluence site are watched the same way. Watching a page again with another project hands it to that
+project. `skill-sync unwatch page <page-link>` stops watching it, and Tab after `unwatch page` offers the watched pages'
+links. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
 
 **Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
 and the watch commands reload it. Check what is active with `skill-sync watching` (below):
@@ -250,6 +261,11 @@ and the watch commands reload it. Check what is active with `skill-sync watching
         "kind": "github-pull-requests",
         "repositories": ["<owner>/<name>"],
         "authors": ["<a login>"]
+      },
+      {
+        "kind": "confluence",
+        "site": "https://transcore.jira.com",
+        "pages": [{ "page": "<a page's id>", "project": "<a T3 project's id>" }]
       }
     ]
   }
@@ -267,6 +283,14 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   under `commentWatch.google` unless a default is already configured.
 - **`repositories`** and **`authors`**: the open pull requests these people wrote there. GitHub is read and answered as `gh` is
   signed in (`gh auth token`).
+- **`site`** and **`pages`**: a Confluence site's address, with no path (`https://transcore.jira.com` is DAT's), and each
+  watched page's id, the number in its link, which stays the same when a draft is published. `project` is the T3 project
+  whose command thread answers what is left there. Each site is read and answered as you are signed in to it in Google
+  Chrome on this Mac, with no API token: every request is a same-origin `fetch` run in a Chrome tab you already have open
+  on the site. The daemon uses any tab on the site's address that is not the one shown in its window, so it never changes
+  what you are looking at. It never opens a tab or a window and never brings Chrome to the front. This needs macOS, Chrome
+  running, and one such tab; without them the site fails to read and `skill-sync watching` says why. On Linux and Windows a
+  Confluence site always fails to read, and nothing else stops.
 
 Then say where T3 is told, in `~/.jive/comment-watch-t3.json`. Anyone who has one of these addresses can wake its thread, so
 make the file readable by you alone:
@@ -302,6 +326,8 @@ A key the daemon doesn't know, a place named twice, a file it can't read or no T
     <an open pull request's title> #<number>  read <when>  <link>
   <author> (no open pull requests)  read <when>  <link>
   <author>  failing since <when>: GitHub has no such account; never read  <link>
+Confluence at <site>  read <when>  <link>
+  <a page's title>  read <when>  <link>
 ```
 
 Every name is the one Google or GitHub gave at the last good read, and every line says when that was and, while its reads
@@ -334,12 +360,19 @@ Google's limit. For an approved plan it edits the acknowledgement. Sent while th
 - **👀 is worked out again at each read,** with nothing stored, so a restart never shows it twice or leaves it behind. One that
   can't be shown is tried again and holds up nothing.
 - **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on
-  open plans. A pull request's comments are read only when it changed.
+  open plans. A pull request's comments are read only when it changed. A Confluence page costs more: each read asks for
+  the page, its inline and footer comments, and the replies of each thread, one request each.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
   posted, the workflow engine's own, and, until each is told or posted, its words.
 
+**One page, two answering daemons.** `@ozyman42/confluence-review-loop` also answers `@clanker` on Confluence pages, from the
+same account. A page watched by both gets two replies to each comment, so watch each page with one of them. Neither
+checks the other.
+
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments** and **Post reply**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`).
+comments** and **Post reply**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
+commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
+`source/kinds.ts`: `google-doc/`, `github-pull-requests/` and `confluence-page/`.
 
 ## Configuration
 

@@ -426,3 +426,13 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** a release step that installs the packed package and runs the package's acceptance checks against those
   fakes, and a step that plants each listed break and fails the build when no test catches it.
 - **Belongs in:** jive-abstract-library's build and audit hooks, so every package built from it gets both.
+
+## Checking the Confluence comment source against a live page
+- **By hand:** before the Confluence source shipped, on 2026-12-03, an agent ran the daemon from a checkout with `HOME` in a
+  scratch folder, a local listener standing in for T3's webhook, and the test draft "Comment loop test (delete me)" watched.
+  It posted one `@clanker` reply there through Chrome, watched 👀 appear, the delivery arrive and `skill-sync reply` post
+  once, and checked `lsappinfo front` after each step. That run found a fault the fakes could not: the gateway types
+  `reactionsSummary`'s `containerId` as `ID!`.
+- **Should be:** a release check that runs the same loop against a page kept for it, on a Mac with Chrome signed in, and
+  fails the release when any step does or when Chrome comes to the front.
+- **Belongs in:** skill-sync's release steps, once Jive's pipeline can run a job on a Mac signed in to Confluence.

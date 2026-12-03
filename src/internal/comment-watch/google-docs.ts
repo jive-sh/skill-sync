@@ -1,6 +1,7 @@
 import { Effect, Schema } from 'effect';
 import { HttpClient } from 'effect/http';
-import { googleSignIn, readSettings } from './settings';
+import { readSettings } from './settings';
+import { googleSignIn } from './source/google-doc/settings';
 import { googleDocsApi, readDoc } from './source/google-doc/impl';
 import { tabPaths } from './source/google-doc/doc';
 import { HttpApi } from './source/http-api';

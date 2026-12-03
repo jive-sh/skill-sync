@@ -29,7 +29,8 @@ import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
 import { readT3Settings, T3, type ITold } from './t3';
-import { watchedPlace, type Watching } from './watching';
+import { watchedPlace } from './watched';
+import type { Watching } from './watching';
 
 /** How often every source is read. */
 export const FIND_EVERY_SECONDS = 30;
@@ -184,7 +185,7 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   if (t3._tag === 'Failure') return cannot(t3.failure);
   const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
   const { tag } = settings.success;
-  const sources = sourcesOf({ settings: settings.success, client, signIn: (by) => new CommandSignIn({ ...by, home }) });
+  const sources = sourcesOf({ settings: settings.success, client, signIn: (by) => new CommandSignIn({ ...by, home }), home });
   const folder = watchFolder(home);
   const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, claudeConfigDir: copy?.accountFolder ?? path.join(home, '.claude'), claudeModel: 'claude-opus-5-5' });

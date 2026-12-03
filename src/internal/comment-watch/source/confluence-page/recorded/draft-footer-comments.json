@@ -1,0 +1,9 @@
+{
+  "path": "/wiki/api/v2/pages/5747802131/footer-comments?body-format=storage&sort=created-date&limit=250",
+  "json": {
+    "results": [],
+    "_links": {
+      "base": "https://transcore.jira.com/wiki"
+    }
+  }
+}

@@ -4,7 +4,7 @@ import type { HttpClient } from 'effect/http';
 import { keyOf } from '../../key';
 import { EYES_REPLY, isAgents, isEyes, isOrder, isPlan, isReceipt, isYes } from '../../protocol';
 import { Recent } from '../../recent';
-import type { GoogleDocSettings } from '../../settings';
+import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';

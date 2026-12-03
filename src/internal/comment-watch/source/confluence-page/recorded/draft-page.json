@@ -1,0 +1,32 @@
+{
+  "path": "/wiki/api/v2/pages/5747802131",
+  "json": {
+    "parentType": "page",
+    "authorId": "712020:00000000-0000-0000-0000-000000000001",
+    "parentId": "5695275198",
+    "ownerId": "712020:00000000-0000-0000-0000-000000000001",
+    "lastOwnerId": null,
+    "createdAt": "2026-11-19T14:59:28.970Z",
+    "position": 2143,
+    "version": {
+      "number": 1,
+      "message": "",
+      "minorEdit": false,
+      "authorId": "712020:00000000-0000-0000-0000-000000000001",
+      "createdAt": "2026-11-19T15:41:56.950Z",
+      "ncsStepVersion": "10"
+    },
+    "spaceId": "5695275031",
+    "body": {},
+    "status": "draft",
+    "title": "Comment loop test (delete me)",
+    "id": "5747802131",
+    "_links": {
+      "editui": "/spaces/MKTENG/pages/edit-v2/5747802131?draftShareId=00000000-0000-0000-0000-000000005ae0",
+      "webui": "/pages/resumedraft.action?draftId=5747802131&draftShareId=00000000-0000-0000-0000-000000005ae0",
+      "edituiv2": "/spaces/MKTENG/pages/edit-v2/5747802131?draftShareId=00000000-0000-0000-0000-000000005ae0",
+      "tinyui": "/x/E4CYVgE",
+      "base": "https://transcore.jira.com/wiki"
+    }
+  }
+}

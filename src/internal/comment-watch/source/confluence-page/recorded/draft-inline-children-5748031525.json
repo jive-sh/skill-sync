@@ -1,0 +1,106 @@
+{
+  "path": "/wiki/api/v2/inline-comments/5748031525/children?body-format=storage&sort=created-date&limit=250",
+  "json": {
+    "results": [
+      {
+        "id": "5748457477",
+        "status": "draft",
+        "title": "Re: Comment loop test (delete me)",
+        "pageId": "5747802131",
+        "parentCommentId": "5748031525",
+        "version": {
+          "number": 1,
+          "message": "",
+          "minorEdit": false,
+          "authorId": "712020:00000000-0000-0000-0000-000000000001",
+          "createdAt": "2026-11-19T15:41:26.347Z",
+          "contributorIds": []
+        },
+        "body": {
+          "storage": {
+            "representation": "storage",
+            "value": "<p>🤖 Done. Section A now reads &quot;The slow red fox jumps over the lazy dog&quot;. The rest of the sentence is unchanged.</p>"
+          }
+        },
+        "_links": {
+          "webui": "/pages/resumedraft.action?draftId=5747802131&draftShareId=00000000-0000-0000-0000-000000005ae0&focusedCommentId=5748457477"
+        }
+      },
+      {
+        "id": "5747802151",
+        "status": "draft",
+        "title": "Re: Comment loop test (delete me)",
+        "pageId": "5747802131",
+        "parentCommentId": "5748031525",
+        "version": {
+          "number": 1,
+          "message": "",
+          "minorEdit": false,
+          "authorId": "712020:00000000-0000-0000-0000-000000000001",
+          "createdAt": "2026-11-19T15:41:46.570Z",
+          "contributorIds": []
+        },
+        "body": {
+          "storage": {
+            "representation": "storage",
+            "value": "<p>Thanks. @Clanker also make the dog energetic rather than lazy</p>"
+          }
+        },
+        "_links": {
+          "webui": "/pages/resumedraft.action?draftId=5747802131&draftShareId=00000000-0000-0000-0000-000000005ae0&focusedCommentId=5747802151"
+        }
+      },
+      {
+        "id": "5748457483",
+        "status": "draft",
+        "title": "Re: Comment loop test (delete me)",
+        "pageId": "5747802131",
+        "parentCommentId": "5748031525",
+        "version": {
+          "number": 1,
+          "message": "",
+          "minorEdit": false,
+          "authorId": "712020:00000000-0000-0000-0000-000000000001",
+          "createdAt": "2026-11-19T15:42:01.486Z",
+          "contributorIds": []
+        },
+        "body": {
+          "storage": {
+            "representation": "storage",
+            "value": "<p>🤖 Done. Section A now reads &quot;The slow red fox jumps over the energetic dog&quot;.</p>"
+          }
+        },
+        "_links": {
+          "webui": "/pages/resumedraft.action?draftId=5747802131&draftShareId=00000000-0000-0000-0000-000000005ae0&focusedCommentId=5748457483"
+        }
+      },
+      {
+        "id": "5747802157",
+        "status": "draft",
+        "title": "Re: Comment loop test (delete me)",
+        "pageId": "5747802131",
+        "parentCommentId": "5748031525",
+        "version": {
+          "number": 1,
+          "message": "",
+          "minorEdit": false,
+          "authorId": "712020:00000000-0000-0000-0000-000000000001",
+          "createdAt": "2026-11-19T15:42:39.835Z",
+          "contributorIds": []
+        },
+        "body": {
+          "storage": {
+            "representation": "storage",
+            "value": "<p>🤖 You asked @clanker to change the dog; done.</p>"
+          }
+        },
+        "_links": {
+          "webui": "/pages/resumedraft.action?draftId=5747802131&draftShareId=00000000-0000-0000-0000-000000005ae0&focusedCommentId=5747802157"
+        }
+      }
+    ],
+    "_links": {
+      "base": "https://transcore.jira.com/wiki"
+    }
+  }
+}

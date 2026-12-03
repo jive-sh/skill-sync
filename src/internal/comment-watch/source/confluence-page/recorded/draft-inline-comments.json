@@ -1,0 +1,70 @@
+{
+  "path": "/wiki/api/v2/pages/5747802131/inline-comments?body-format=storage&sort=created-date&limit=250",
+  "json": {
+    "results": [
+      {
+        "id": "5747638275",
+        "status": "draft",
+        "title": "Re: Comment loop test (delete me)",
+        "pageId": "5747802131",
+        "version": {
+          "number": 1,
+          "message": "",
+          "minorEdit": false,
+          "authorId": "712020:00000000-0000-0000-0000-000000000001",
+          "createdAt": "2026-11-19T15:01:10.768Z",
+          "contributorIds": []
+        },
+        "resolutionStatus": "open",
+        "body": {
+          "storage": {
+            "representation": "storage",
+            "value": "<p>Should this say every two minutes?</p>"
+          }
+        },
+        "properties": {
+          "inlineMarkerRef": "07fe2b5a-68e2-4e31-b4d0-3e8a982b7fa4",
+          "inlineOriginalSelection": "every ten minutes",
+          "inline-original-selection": "every ten minutes",
+          "inline-marker-ref": "07fe2b5a-68e2-4e31-b4d0-3e8a982b7fa4"
+        },
+        "_links": {
+          "webui": "/pages/resumedraft.action?draftId=5747802131&draftShareId=00000000-0000-0000-0000-000000005ae0&focusedCommentId=5747638275"
+        }
+      },
+      {
+        "id": "5748031525",
+        "status": "draft",
+        "title": "Re: Comment loop test (delete me)",
+        "pageId": "5747802131",
+        "version": {
+          "number": 1,
+          "message": "",
+          "minorEdit": false,
+          "authorId": "712020:00000000-0000-0000-0000-000000000001",
+          "createdAt": "2026-11-19T15:41:04.333Z",
+          "contributorIds": []
+        },
+        "resolutionStatus": "open",
+        "body": {
+          "storage": {
+            "representation": "storage",
+            "value": "<p>@clanker make this a slow red fox instead</p>"
+          }
+        },
+        "properties": {
+          "inlineMarkerRef": "5bb6f7b1-26e5-4bc8-8c42-5097dffcab6b",
+          "inlineOriginalSelection": "quick brown fox",
+          "inline-original-selection": "quick brown fox",
+          "inline-marker-ref": "5bb6f7b1-26e5-4bc8-8c42-5097dffcab6b"
+        },
+        "_links": {
+          "webui": "/pages/resumedraft.action?draftId=5747802131&draftShareId=00000000-0000-0000-0000-000000005ae0&focusedCommentId=5748031525"
+        }
+      }
+    ],
+    "_links": {
+      "base": "https://transcore.jira.com/wiki"
+    }
+  }
+}

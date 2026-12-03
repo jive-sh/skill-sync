@@ -4,7 +4,7 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
-import type { RepositoryAuthor } from '../../settings';
+import type { RepositoryAuthor } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';

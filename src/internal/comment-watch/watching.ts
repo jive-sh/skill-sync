@@ -4,6 +4,7 @@
  * settings name is listed, one that matches nothing included.
  */
 import { Schema } from 'effect';
+import type { SourceSettings } from './settings';
 
 /** An entry as a read found it. `id` is the settings' own name for it, which nothing shows. */
 export interface NamedEntry {
@@ -18,7 +19,7 @@ export interface NamedEntry {
 }
 export interface NamedPlace {
   readonly id: string;
-  readonly kind: 'google-doc' | 'github-pull-requests';
+  readonly kind: SourceSettings['kind'];
   readonly name: string | null;
   readonly link: string;
   /** Why none of it could be read, in plain words, where the rest of its source was; none where it was read. */
@@ -34,7 +35,7 @@ const KeptEntry = Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.
  * entry's, kept apart, so a sign-in that expires later is not dated from when the entry stopped matching. Unix seconds.
  */
 export const KeptPlace = Schema.Struct({
-  id: Schema.String, kind: Schema.Literals(['google-doc', 'github-pull-requests']), name: Schema.NullOr(Schema.String), link: Schema.String,
+  id: Schema.String, kind: Schema.String, name: Schema.NullOr(Schema.String), link: Schema.String,
   entries: Schema.Array(KeptEntry), readAt: Schema.NullOr(Schema.Finite), failing: Failing,
 });
 export type KeptPlace = typeof KeptPlace.Type;
@@ -84,39 +85,31 @@ export interface WatchedRepository extends ReadState {
   readonly link: string;
   readonly authors: ReadonlyArray<ReadState & { readonly author: string | null; readonly link: string; readonly openPullRequests: ReadonlyArray<WatchedPull> }>;
 }
+export interface WatchedConfluenceSite extends ReadState {
+  readonly kind: 'confluence';
+  /** The site's origin. */
+  readonly site: string;
+  readonly link: string;
+  /** Each watched page, by its title; a draft's link opens it in the editor. */
+  readonly pages: ReadonlyArray<ReadState & { readonly title: string | null; readonly link: string }>;
+}
+export type WatchedPlace = WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite;
 /** What the running daemon watches, or why it watches nothing. */
 export type Watching =
-  | { readonly state: 'watching'; readonly places: ReadonlyArray<WatchedGoogleDoc | WatchedRepository> }
+  | { readonly state: 'watching'; readonly places: ReadonlyArray<WatchedPlace> }
   | { readonly state: 'nothing set up' }
   | { readonly state: 'not watching'; readonly reason: string };
 
 const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
-const readState = (r: Pick<KeptPlace, 'readAt' | 'failing'>): ReadState => ({ lastRead: r.readAt === null ? null : iso(r.readAt), failing: r.failing === null ? null : { since: iso(r.failing.since), reason: r.failing.reason } });
+export const readState = (r: Pick<KeptPlace, 'readAt' | 'failing'>): ReadState => ({ lastRead: r.readAt === null ? null : iso(r.readAt), failing: r.failing === null ? null : { since: iso(r.failing.since), reason: r.failing.reason } });
 
 /** An entry's: the place's failure while it has one, else its own. */
-const entryState = (p: KeptPlace, e: KeptPlace['entries'][number]) => readState({ readAt: e.readAt, failing: p.failing ?? e.missing });
-
-export const watchedPlace = (p: KeptPlace): WatchedGoogleDoc | WatchedRepository => (p.kind === 'google-doc'
-  ? { kind: p.kind, title: p.name, link: p.link, ...readState(p), subtabs: p.entries.map((e) => ({ path: e.name, link: e.link, ...entryState(p, e) })) }
-  : { kind: p.kind, repository: p.name, link: p.link, ...readState(p), authors: p.entries.map((e) => ({ author: e.name, link: e.link, ...entryState(p, e), openPullRequests: (e.pulls ?? []).map((pull) => ({ ...pull, ...entryState(p, e) })) })) });
+export const entryState = (p: KeptPlace, e: KeptPlace['entries'][number]) => readState({ readAt: e.readAt, failing: p.failing ?? e.missing });
 
 /** Control characters as spaces: a title is whatever its author typed, and a terminal obeys some of them. */
-const plainText = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+export const plainText = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
 
-const stateWords = (r: ReadState, at: (time: string) => string): string => {
+export const stateWords = (r: ReadState, at: (time: string) => string): string => {
   if (r.failing !== null) return `failing since ${at(r.failing.since)}: ${r.failing.reason}; ${r.lastRead === null ? 'never read' : `last read ${at(r.lastRead)}`}`;
   return r.lastRead === null ? 'not read yet' : `read ${at(r.lastRead)}`;
-};
-
-/** What `skill-sync watching` prints, a line each: the name, when it was read, the link. Pure. */
-export const watchingLines = (watching: Watching, at: (time: string) => string): ReadonlyArray<string> => {
-  if (watching.state === 'nothing set up') return ['nothing is set up to watch'];
-  if (watching.state === 'not watching') return [`nothing is watched: ${plainText(watching.reason)}`];
-  const line = (depth: number, name: string, r: ReadState & { readonly link: string }) => `${'  '.repeat(depth)}${plainText(name)}  ${plainText(stateWords(r, at))}  ${r.link}`;
-  return watching.places.flatMap((p) => (p.kind === 'google-doc'
-    ? [line(0, p.title ?? 'a Google Doc', p), ...p.subtabs.map((t) => line(1, t.path ?? 'a subtab', t))]
-    : [line(0, p.repository ?? 'a repository', p), ...p.authors.flatMap((a) => [
-      line(1, `${a.author ?? 'an author'}${a.failing === null && a.lastRead !== null && a.openPullRequests.length === 0 ? ' (no open pull requests)' : ''}`, a),
-      ...a.openPullRequests.map((pull) => line(2, `${pull.title} #${pull.number}`, pull)),
-    ])]));
 };

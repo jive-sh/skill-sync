@@ -13,7 +13,7 @@ import { acknowledgementLine } from '../protocol';
 import { watchDatabase, watchHeld } from '../paths';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
 import type { ICommentSource } from '../source/interface';
-import { watchedPlace } from '../watching';
+import { watchedPlace } from '../watched';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `comment-watch-${Date.now().toString(36)}`);
 type Watch = ReturnType<typeof makeCommentWatch>;
@@ -510,9 +510,9 @@ for (const { name, make } of PLACES) {
     await find(folder, next);
     const still = await watched(next);
     expect([still.lastRead, still.failing!.since]).toEqual([read.lastRead, since]);
-    for (const line of still.kind === 'google-doc' ? still.subtabs : still.authors) expect([line.lastRead, line.failing!.since]).toEqual([read.lastRead, since]);
+    for (const line of still.kind === 'google-doc' ? still.subtabs : still.kind === 'github-pull-requests' ? still.authors : still.pages) expect([line.lastRead, line.failing!.since]).toEqual([read.lastRead, since]);
     if (still.kind === 'github-pull-requests') expect(still.authors[0]!.openPullRequests.map((p) => [p.title, p.failing!.since])).toEqual([['Change 1', since]]);
-    else expect(still.subtabs[0]!.path).toBe('Tab t.1');
+    else if (still.kind === 'google-doc') expect(still.subtabs[0]!.path).toBe('Tab t.1');
     place.service.tokens.add('token-1');
     await find(folder, next);
     expect((await watched(next)).failing).toBeNull();
@@ -532,7 +532,7 @@ for (const { name, make } of PLACES) {
       const found = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace)[0]!;
       expect(found.lastRead).toBeNull();
       expect(found.failing!.reason).toMatch(answer.reason);
-      for (const line of found.kind === 'google-doc' ? found.subtabs : found.authors) expect(line.failing!.reason).toMatch(answer.reason);
+      for (const line of found.kind === 'google-doc' ? found.subtabs : found.kind === 'github-pull-requests' ? found.authors : found.pages) expect(line.failing!.reason).toMatch(answer.reason);
     }, 60_000);
   }
 }

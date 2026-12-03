@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
-import { afterFailure, afterRead, asSet, watchedPlace, watchingLines, type NamedPlace, type Watching } from './watching';
+import { watchedPlace, watchingLines } from './watched';
+import { afterFailure, afterRead, asSet, type NamedPlace, type Watching } from './watching';
 
 const tab = (id: string, name: string | null, missing: string | null = null) => ({ id, name, link: `https://example.invalid/d?tab=${id}`, missing, pulls: null });
 const doc = (...entries: NamedPlace['entries']): NamedPlace => ({ id: 'd', missing: null, kind: 'google-doc', name: 'A Doc', link: 'https://example.invalid/d', entries });
@@ -94,4 +95,21 @@ test('a title cannot move the cursor or colour the terminal', () => {
   const place = watchedPlace(afterRead({ kept: null, read: { ...doc(), name: 'A\u001b[31m Doc\r\n\u009bK' }, at: 1 }));
   const [line] = lines({ state: 'watching', places: [place] });
   expect(/[\u0000-\u001f\u007f-\u009f]/.test(line!)).toBe(false);
+});
+
+test('a Confluence site, a line for it and one for each page, a draft by its editor link', () => {
+  const site = afterRead({
+    kept: null, at: clock(4), read: {
+      id: 'https://transcore.jira.com', missing: null, kind: 'confluence', name: 'transcore.jira.com', link: 'https://transcore.jira.com/wiki', entries: [
+        { id: '5747802131', name: 'Comment loop test (delete me)', link: 'https://transcore.jira.com/wiki/spaces/MKTENG/pages/edit-v2/5747802131', missing: null, pulls: null },
+        { id: '42', name: null, link: 'https://transcore.jira.com/wiki/pages/viewpage.action?pageId=42', missing: "the page is not there, or this account can't see it", pulls: null },
+      ],
+    },
+  });
+  expect(lines({ state: 'watching', places: [watchedPlace(site)] })).toEqual([
+    'Confluence at https://transcore.jira.com  read 09:00:04  https://transcore.jira.com/wiki',
+    '  Comment loop test (delete me)  read 09:00:04  https://transcore.jira.com/wiki/spaces/MKTENG/pages/edit-v2/5747802131',
+    "  a page  failing since 09:00:04: the page is not there, or this account can't see it; never read  https://transcore.jira.com/wiki/pages/viewpage.action?pageId=42",
+  ]);
+  expect(JSON.stringify(watchedPlace(site))).not.toContain('"5747802131"');
 });

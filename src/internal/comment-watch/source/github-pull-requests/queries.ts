@@ -5,7 +5,7 @@
  * `updatedAt` changed. A reaction doesn't change it, which is why open plans are read on their own.
  */
 import { Schema } from 'effect';
-import type { RepositoryAuthor } from '../../settings';
+import type { RepositoryAuthor } from './settings';
 
 const Author = Schema.NullOr(Schema.Struct({ login: Schema.String }));
 export const Reactions = Schema.Struct({ nodes: Schema.Array(Schema.Struct({ id: Schema.String, content: Schema.String, createdAt: Schema.String, user: Author })) });

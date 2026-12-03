@@ -8,7 +8,8 @@ import { loadSettings } from "./config";
 import { DaemonFailed } from "./control";
 import { DaemonControl, type DaemonError, type IDaemonControl } from "./daemon-control/interface";
 import type { WatchChange } from "./comment-watch/settings";
-import { watchingLines } from "./comment-watch/watching";
+import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
+import { watchingLines } from "./comment-watch/watched";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 
 /**
@@ -129,7 +130,19 @@ export const skillSync = Cli.make("skill-sync", {
     },
   }),
 
-  watch: { pr: pullWatch("watch") },
+  watch: {
+    pr: pullWatch("watch"),
+    page: Cli.command({
+      description: "watch the comments on a Confluence page, a draft included: `skill-sync watch page <page link> <T3 project id>`, the link as the browser shows it. The project's command thread answers them. Watched again with another project, that project answers from then on",
+      *run({ args }) {
+        const [link, project] = args;
+        if (link === undefined || project === undefined || args.length > 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch page <page link> <T3 project id>", exitCode: 2 });
+        const found = pageOfLink(link);
+        if (found._tag === "None") return yield* new Cli.CliError({ message: `${link} is not a Confluence page link: copy it from the address bar of the page or its editor`, exitCode: 2 });
+        yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page, project });
+      },
+    }),
+  },
 
   unwatch: {
     pr: pullWatch("unwatch"),
@@ -145,10 +158,24 @@ export const skillSync = Cli.make("skill-sync", {
       },
       next: (document) => watchCommand({ action: "unwatch", kind: "doc", document }),
     }),
+    page: Cli.choose({
+      description: "stop watching a Confluence page, by its link, or by its ID on every site",
+      *choices() {
+        const places = yield* placesForTab;
+        return places.flatMap((place) => (place.kind === "confluence" ? place.pages.map((page) => page.link) : []));
+      },
+      next: (page) => {
+        const found = pageOfLink(page);
+        if (found._tag === "Some") return watchCommand({ action: "unwatch", kind: "page", page: found.value.page, site: found.value.site });
+        return /^\d+$/.test(page)
+          ? watchCommand({ action: "unwatch", kind: "page", page })
+          : Cli.command({ description: "not a page", *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
+      },
+    }),
   },
 
   watching: Cli.command({
-    description: "list the Google Docs subtabs and GitHub pull requests this machine's daemon is watching for comments, and when each was last read",
+    description: "list the Google Docs subtabs, GitHub pull requests and Confluence pages this machine's daemon is watching for comments, and when each was last read",
     flags: { json: Cli.flag.boolean({ description: "print the same as JSON" }) },
     *run({ flags }) {
       // Never starts a daemon: one just started would show what it is about to read, not what was being watched.
@@ -288,14 +315,25 @@ function watchCommand(change: WatchChange) {
     description: change.action === "watch" ? "add this comment watch" : "remove this comment watch",
     *run({ args }) {
       if (args.length !== 0) return yield* new Cli.CliError({ message: "unexpected arguments: " + args.join(" "), exitCode: 2 });
-      const result = yield* withDaemon((daemon) => daemon.changeWatch(change));
-      const target = change.kind === "doc" ? change.document : change.repository + " by " + change.author;
-      yield* Effect.log(change.action === "watch"
-        ? (result.changed ? "Added watch for " : "Already configured to watch ") + target
-        : (result.changed ? "Removed watch for " : "No watch configured for ") + target);
-      if (result.unavailable !== null) return yield* new DaemonFailed({ message: "The comment watch is inactive: " + result.unavailable });
+      yield* runWatchChange(change);
     },
   });
+}
+
+/** What a watch change names, in the words the command prints. */
+const changeTarget = (change: WatchChange): string => {
+  if (change.kind === "doc") return change.document;
+  if (change.kind === "pr") return change.repository + " by " + change.author;
+  return "Confluence page " + change.page + (change.site === undefined ? "" : " on " + change.site) + (change.action === "watch" ? ", answered by project " + change.project : "");
+};
+
+function* runWatchChange(change: WatchChange) {
+  const result = yield* withDaemon((daemon) => daemon.changeWatch(change));
+  const target = changeTarget(change);
+  yield* Effect.log(change.action === "watch"
+    ? (result.changed ? "Added watch for " : "Already configured to watch ") + target
+    : (result.changed ? "Removed watch for " : "No watch configured for ") + target);
+  if (result.unavailable !== null) return yield* new DaemonFailed({ message: "The comment watch is inactive: " + result.unavailable });
 }
 
 function openBrowser(url: string): void {

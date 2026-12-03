@@ -14,7 +14,7 @@ export interface Place {
   readonly later: () => void;
   /** The account's owner leaves a comment for the agent. Each is its own conversation. */
   readonly comment: (text: string) => void;
-  /** Someone else does. */
+  /** Someone else leaves a comment holding exactly `text`, tagged or not. Each is its own conversation. */
   readonly commentBy: (who: string, text: string) => void;
   /** The owner does, where it is not watched. */
   readonly commentElsewhere: (text: string) => void;
@@ -46,7 +46,7 @@ export const docPlace = (): Place & { readonly doc: FakeGoogleDoc } => {
   const threadOf = (text: string) => doc.threads.find((t) => doc.posts(t).some((p) => p.includes(text)))!;
   return {
     service: doc, signIn, doc,
-    source: () => new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['unused'] }, { client: doc.client(), signIn, now: () => doc.now }),
+    source: () => new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn, now: () => doc.now }),
     later: () => undefined,
     comment: (text) => { doc.comment({ tab: 't.1', text }); },
     commentBy: (by, text) => { doc.comment({ tab: 't.1', text, by }); },
@@ -76,7 +76,7 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
     source: () => new GitHubPullRequestsSource({ pairs: [{ repository: github.repository, author: 'An-Author' }], tag: TAG }, { client: github.client(), signIn }),
     later: () => { github.now += 60; },
     comment: (text) => { github.note({ on: pull, text: `@clanker ${text}`, kind: 'line' }); },
-    commentBy: (by, text) => { github.note({ on: pull, text: `@clanker ${text}`, kind: 'line', by }); },
+    commentBy: (by, text) => { github.note({ on: pull, text, kind: 'line', by }); },
     commentElsewhere: (text) => { github.note({ on: other, text: `@clanker ${text}`, kind: 'line' }); },
     reply: (to, text) => { github.note({ on: pull, text: `@clanker ${text}`, kind: 'line', thread: note(to).thread ?? note(to).id }); },
     post: (to, text) => { github.note({ on: pull, text, kind: 'line', thread: note(to).thread ?? note(to).id }); },

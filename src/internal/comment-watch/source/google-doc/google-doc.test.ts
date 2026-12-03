@@ -3,7 +3,7 @@ import { expect, test } from 'bun:test';
 import { Effect, Option, Result } from 'effect';
 import { FakeSignIn } from '../../fakes/fake-fetch.test';
 import type { FakeGoogleDoc } from '../../fakes/fake-docs.test';
-import { docPlace } from '../../fakes/places.test';
+import { docPlace, TAG } from '../../fakes/places.test';
 import { keyOf } from '../../key';
 import type { ICommentSource, Listing, SourceEvent } from '../interface';
 import { GoogleDocSource } from './impl';
@@ -25,7 +25,7 @@ const show = (source: ICommentSource, isQueued: (key: string) => boolean = () =>
 };
 const texts = (l: Listing) => l.events.filter((e) => !e.before).map((e) => e.event.text);
 const on = (doc: FakeGoogleDoc, ...tabs: ReadonlyArray<string>) => {
-  const source = new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: tabs.map((tab) => ({ tab, project: `project of ${tab}` })) as never, tokenCommand: ['unused'] }, { client: doc.client(), signIn: new FakeSignIn(), now: () => doc.now });
+  const source = new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: tabs.map((tab) => ({ tab, project: `project of ${tab}` })) as never, tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn: new FakeSignIn(), now: () => doc.now });
   sourceDoc.set(source, doc);
   return source;
 };
@@ -43,18 +43,21 @@ test('a comment is on the tab holding its anchor, however deep that tab is', asy
   expect((await read()).events.map((e) => e.event.text)).toEqual(['on t.1aa']);
 });
 
-test("every comment and reply of theirs counts, tagged or not, once; nobody else's does, nor an agent's", async () => {
+test("every comment and reply of theirs counts, tagged or not, once; anyone else's counts only tagged, and an agent's never", async () => {
   const { doc, source } = docPlace();
   const read = reader(source());
   await read();
   const mine = doc.comment({ tab: 't.1', text: 'a question' });
   doc.replyTo(mine, { text: '@clanker and another' });
   doc.replyTo(mine, { text: 'theirs', by: 'A reader' });
+  doc.replyTo(mine, { text: 'a reader asks too, @Clanker', by: 'A reader' });
   doc.replyTo(mine, { text: '🤖: an answer' });
   doc.replyTo(mine, { text: '🤖: @clanker an answer that names the tag' });
+  doc.replyTo(mine, { text: '🤖: @clanker an agent of a reader', by: 'A reader' });
   const theirs = doc.comment({ tab: 't.1', text: '@clanker from a reader', by: 'A reader' });
   doc.replyTo(theirs, { text: 'and from the owner' });
-  expect(texts(await read())).toEqual(['a question', '@clanker and another', 'and from the owner']);
+  doc.comment({ tab: 't.1', text: '> @clanker quoted by a reader', by: 'A reader' });
+  expect(texts(await read())).toEqual(['a question', '@clanker and another', 'a reader asks too, @Clanker', '@clanker from a reader', 'and from the owner']);
 });
 
 test('an event holds what its answer needs: the Doc and tab, the text it is on, its conversation, and who answers', async () => {
@@ -120,14 +123,20 @@ test("a reply goes in the comment's own thread, and that thread is all a reply i
   expect((await thread(s, c!.event)).map((p) => ({ text: p.text, post: p.post, mine: p.mine }))).toEqual([{ text: 'a question', post: `${asked.commentId}/${asked.headPost.postId}`, mine: true }, { text: '🤖: Because.', post: made.post, mine: true }]);
 });
 
-test("someone else's yes approves nothing", async () => {
+test.each([
+  { name: "someone else's untagged yes approves nothing", posts: [{ text: 'yes', by: 'A reader' }], kinds: ['comment'] },
+  { name: "someone else's tagged yes approves it", posts: [{ text: '@clanker yes', by: 'A reader' }], kinds: ['comment', 'plan approved'] },
+  { name: 'a tagged yes of theirs approves it', posts: [{ text: '@Clanker, yes!' }], kinds: ['comment', 'plan approved'] },
+  { name: "someone else's tagged yes after it was approved is a comment", posts: [{ text: 'yes' }, { text: '@clanker yes', by: 'A reader' }], kinds: ['comment', 'plan approved', 'comment'] },
+  { name: "someone else's tagged more than a yes is a comment", posts: [{ text: '@clanker yes, but rename it', by: 'A reader' }], kinds: ['comment', 'comment'] },
+])('$name', async ({ posts, kinds }) => {
   const { doc, source } = docPlace();
   const read = reader(source());
   await read();
   const t = doc.comment({ tab: 't.1', text: 'change this' });
   doc.replyTo(t, { text: '🤖: **Plan**\nDo it.' });
-  doc.replyTo(t, { text: 'yes', by: 'A reader' });
-  expect((await read()).events.map((e) => e.event.kind)).toEqual(['comment']);
+  for (const post of posts) doc.replyTo(t, post);
+  expect((await read()).events.map((e) => e.event.kind)).toEqual([...kinds] as never);
 });
 
 test('a comment on the whole Doc is on no tab: it is not given, and the listing says so', async () => {
@@ -246,7 +255,7 @@ test('a reply Google did not say it saved is not known to be posted', async () =
 
 test('the project the Docs API counts reads against is named where the settings name one', async () => {
   const { doc, signIn } = docPlace();
-  await list(new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'p' }], tokenCommand: ['unused'], quotaProject: 'a-project' }, { client: doc.client(), signIn }), null);
+  await list(new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'p' }], tokenCommand: ['unused'], quotaProject: 'a-project', tag: TAG }, { client: doc.client(), signIn }), null);
   expect(doc.requests[0]!.headers.get('x-goog-user-project')).toBe('a-project');
 });
 
@@ -312,6 +321,21 @@ test("a reader's 🤖: 👀 shows for nothing of ours, and is left alone", async
   expect(await find()).toEqual({ changed: 1, failed: [] });
   expect(said()).toEqual(['a question', '🤖: 👀', '🤖: Because.']);
   expect(await find()).toEqual({ changed: 0, failed: [] });
+});
+
+test("a reader's reply that tags the agent gets 👀 until a reply to it is recorded; one that doesn't gets none", async () => {
+  const { doc, t, find, said, answer } = await inThread('🤖: Because.');
+  answer(0);
+  doc.replyTo(t, { text: 'a reader not tagging it', by: 'A reader' });
+  await find();
+  expect(said()).toEqual(['a question', '🤖: Because.', 'a reader not tagging it']);
+  doc.replyTo(t, { text: '@clanker and this?', by: 'A reader' });
+  await find();
+  expect(said()).toEqual(['a question', '🤖: Because.', 'a reader not tagging it', '@clanker and this?', '🤖: 👀']);
+  doc.replyTo(t, { text: '🤖: That.' });
+  answer(3);
+  await find();
+  expect(said()).toEqual(['a question', '🤖: Because.', 'a reader not tagging it', '@clanker and this?', '🤖: That.']);
 });
 
 test("a reader's plan is no plan of ours: a yes to it is a reply like any other", async () => {

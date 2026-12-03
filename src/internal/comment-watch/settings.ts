@@ -44,7 +44,7 @@ export type GitHubPullRequestsSettings = typeof GitHubPullRequestsSettings.Type;
 
 export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings;
 export interface CommentWatchSettings {
-  /** The name that tags the agent in a pull request comment, without its @. */
+  /** The name that tags the agent in a pull request or Doc comment, without its @. */
   readonly tag: string;
   readonly google?: GoogleSignIn;
   readonly sources: ReadonlyArray<SourceSettings>;

@@ -29,7 +29,7 @@ const setUp = async () => {
 };
 const PLAN = '🤖: **Plan**\nDo it.';
 
-test("their tagged comments, on the watched authors' open pull requests alone", async () => {
+test("tagged comments, whoever wrote them, on the watched authors' open pull requests alone", async () => {
   const { github, pull, read } = await setUp();
   const other = github.pull({ author: 'another-author' });
   const top = github.note({ on: pull, text: '@clanker on a line', kind: 'line' });
@@ -38,12 +38,20 @@ test("their tagged comments, on the watched authors' open pull requests alone", 
   github.note({ on: pull, text: '@clanker a review', kind: 'review' });
   github.note({ on: pull, text: 'Sam, can you look?' });
   github.note({ on: pull, text: '@clanker from a reader', by: 'a-reader' });
+  github.note({ on: pull, text: '@clanker a reader on a line', kind: 'line', by: 'a-reader' });
+  github.note({ on: pull, text: '@clanker a reader in its thread', kind: 'line', thread: top.id, by: 'a-reader' });
+  github.note({ on: pull, text: '@clanker a review by a reader', kind: 'review', by: 'a-reader' });
+  github.note({ on: pull, text: 'a reader not tagging it', by: 'a-reader' });
+  github.note({ on: pull, text: '🤖: @clanker an agent of a reader said so', by: 'a-reader' });
   github.note({ on: pull, text: '@clanker still being written', kind: 'review', pending: true });
   github.note({ on: pull, text: '@clanker on a line still being written', kind: 'line', pending: true });
   github.note({ on: pull, text: '🤖: @clanker an agent said so' });
   github.note({ on: pull, text: '> @clanker quoted' });
   github.note({ on: other, text: "@clanker on another author's" });
-  expect(texts(await read())).toEqual(['@clanker a review', '@clanker on a line', 'conversation @clanker', 'in its thread, @Clanker']);
+  expect(texts(await read())).toEqual([
+    '@clanker a reader in its thread', '@clanker a reader on a line', '@clanker a review', '@clanker a review by a reader', '@clanker from a reader', '@clanker on a line',
+    'conversation @clanker', 'in its thread, @Clanker',
+  ]);
 });
 
 test('a comment that comes to tag the agent when it is edited counts from then', async () => {

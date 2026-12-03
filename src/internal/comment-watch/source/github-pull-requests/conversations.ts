@@ -54,7 +54,8 @@ export const readConversations = (input: {
       readonly kind: 'comment' | 'review' | 'line comment'; readonly id: string; readonly post: string; readonly url: string; readonly body: string; readonly time: string;
       readonly author: IssueComment['author']; readonly groups: IssueComment['reactionGroups']; readonly thread: string | null; readonly where: string | null;
     }) => {
-      if (!isMe(c.author) || at(c.time) < at(since) || !isOrder({ text: c.body, tag: input.tag })) return;
+      // Whoever wrote it: the tag is what makes it an order.
+      if (at(c.time) < at(since) || !isOrder({ text: c.body, tag: input.tag })) return;
       events.push({ at: at(c.time), event: {
         ...common, key: keyOf({ of: 'github', id: c.id }), kind: c.kind, post: c.post, ref: refOf(c.thread), url: c.url, text: c.body, where: c.where,
         // GitHub threads line comments alone: a reply to any other is a comment of its own that links what it answers.

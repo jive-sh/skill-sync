@@ -3,7 +3,7 @@
  * as one account, so what a post says is the only way to tell who wrote it:
  *
  *   an agent's post starts with 🤖:, and is never an order, whatever else it says;
- *   on a pull request, a comment of theirs is for the agent when it tags it (`@clanker`), and only then;
+ *   a post that tags the agent (`@clanker`) is for it, whoever wrote it; in a Google Doc, so is every other post of theirs;
  *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it.
  *
  * Nothing this posts or delivers holds the bare tag: on GitHub it notifies whoever has that login, and in a post it would be
@@ -58,8 +58,9 @@ export const isReceipt = (text: string): boolean => isEyes(text) || text.trim() 
  */
 export const isPlan = (text: string): boolean => isAgents(text) && !isAcknowledgement(text) && afterOpening(text).split('\n').some((line) => line.startsWith(PLAN));
 
-/** Whether a reply of theirs approves the plan above it, where the place has no 👍. */
-export const isYes = (text: string): boolean => /^yes[.!]*$/i.test(text.trim());
+/** Whether a reply approves the plan above it, where the place has no 👍: "yes", with nothing before it but the agent's tag. */
+export const isYes = (input: { readonly text: string; readonly tag: string }): boolean =>
+  new RegExp(`^(?:@${escaped(input.tag)}[\\s,:]+)?yes[.!]*$`, 'iu').test(input.text.trim());
 
 const escaped = (s: string) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
 

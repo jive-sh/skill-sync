@@ -147,8 +147,13 @@ test('an acknowledgement is known by its hidden line, and where there is none by
   expect(isAcknowledgement(ACKNOWLEDGEMENT)).toBe(false);
 });
 
-test.each([['yes', true], ['Yes.', true], [' YES! ', true], ['yes please', false], ['yes, but rename it', false], ['no', false], ['', false]] as const)('"%s" approves a plan: %p', (text, yes) => {
-  expect(isYes(text)).toBe(yes);
+test.each([
+  { text: 'yes', yes: true }, { text: 'Yes.', yes: true }, { text: ' YES! ', yes: true },
+  { text: '@clanker yes', yes: true }, { text: '@Clanker, yes!', yes: true }, { text: '@clanker: yes', yes: true },
+  { text: 'yes please', yes: false }, { text: 'yes, but rename it', yes: false }, { text: 'no', yes: false }, { text: '', yes: false },
+  { text: '@clanker', yes: false }, { text: '@clankeryes', yes: false }, { text: '@clankers yes', yes: false }, { text: 'yes @clanker', yes: false }, { text: '@robin yes', yes: false },
+])('"$text" approves a plan: $yes', ({ text, yes }) => {
+  expect(isYes({ text, tag: TAG })).toBe(yes);
 });
 
 test.each([

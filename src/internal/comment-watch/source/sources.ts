@@ -13,7 +13,7 @@ export const sourcesOf = (input: { readonly settings: CommentWatchSettings; read
   const { settings, client, signIn } = input;
   const pairs = repositoryAuthors(settings.sources);
   return [
-    ...settings.sources.flatMap((s) => (s.kind === 'google-doc' ? [new GoogleDocSource(s, { client, signIn: signIn({ service: 'Google Docs', command: s.tokenCommand }) })] : [])),
+    ...settings.sources.flatMap((s) => (s.kind === 'google-doc' ? [new GoogleDocSource({ ...s, tag: settings.tag }, { client, signIn: signIn({ service: 'Google Docs', command: s.tokenCommand }) })] : [])),
     // Every repository and author in one source: one poll covers them all.
     ...(pairs.length === 0 ? [] : [new GitHubPullRequestsSource({ pairs, tag: settings.tag }, { client, signIn: signIn({ service: 'GitHub', command: GH_TOKEN }) })]),
   ];

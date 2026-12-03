@@ -205,20 +205,23 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 ## Comment watch
 
 Leave a comment on a pull request or in a Google Doc, and an agent answers it there. On a machine whose settings name
-somewhere to watch, the daemon finds each new comment of yours, shows 👀 on it, hands it once to the T3 thread that answers
-it, and posts the thread's answer once. A machine whose settings name nothing runs none of this and makes no files for it.
+somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it once to the T3 thread that
+answers it, and posts the thread's answer once. A machine whose settings name nothing runs none of this and makes no files for it.
 
 **Talking to it.** You and the agents post from one account, so what a post says is how they are told apart: every agent's
-post starts with `🤖:`, and a post that does is never taken for yours. A Doc reply that is exactly "..." is an agent's too:
-another automation on your account posts it to say it saw a comment, so it is never an order, and the daemon never deletes it.
+post starts with `🤖:`, and a post that does is never for the agent, whoever wrote it. A Doc reply that is exactly "..." is
+an agent's too: another automation on your account posts it to say it saw a comment, so it is never an order, and the
+daemon never deletes it.
 
-- **On a pull request,** a comment, review or line comment of yours that tags `@clanker` is for the agent. Any capitals and any
-  place in your words count. Not in a longer name (`@clankers`, `x@clanker.io`), a quoted line, or code.
-- **In a Doc,** every comment and reply of yours on a watched subtab is, with or without the tag. Text typed in the Doc
-  itself is not read.
-- **A change waits for you.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. On a pull request, 👍 the
-  plan to approve it, or 👎 it to stop it until your next comment. In a Doc, reply "yes" to approve it. The daemon then
-  posts "🤖: Plan is approved, working on it...", which the agent edits into "🤖: Done in" and a link when it is done.
+- **A comment that tags `@clanker` is for the agent, whoever wrote it,** on a watched pull request (a comment, review or line
+  comment) and on a watched Doc subtab alike. Any capitals and any place in the words count. Not in a longer name
+  (`@clankers`, `x@clanker.io`), a quoted line, or code.
+- **In a Doc,** every comment and reply of yours on a watched subtab is for the agent too, with or without the tag. Text
+  typed in the Doc itself is not read.
+- **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. On a pull request,
+  👍 the plan to approve it, or 👎 it to stop it until your next comment; only your own reactions count. In a Doc, reply
+  "yes" to approve it; anyone else approves it with "@clanker yes". The daemon then posts "🤖: Plan is approved, working on
+  it...", which the agent edits into "🤖: Done in" and a link when it is done.
 - **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted: a reaction on a pull
   request, and the reply "🤖: 👀" in a Doc. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
@@ -229,7 +232,7 @@ by that author in that repository. Run `skill-sync unwatch pr <owner/repo> <auth
 watched repositories, and after the repository for its watched authors. Tab after `unwatch doc` offers the IDs of
 watched Docs. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
 
-**Setting it up.** To configure Doc watches or set the GitHub tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
+**Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
 and the watch commands reload it. Check what is active with `skill-sync watching` (below):
 
 ```json
@@ -253,7 +256,7 @@ and the watch commands reload it. Check what is active with `skill-sync watching
 }
 ```
 
-- **`tag`** (optional, `clanker`) is the name that tags the agent on a pull request, without its @.
+- **`tag`** (optional, `clanker`) is the name that tags the agent on a pull request or in a Doc, without its @.
 - **`document`** and **`tabs`**: open the tab you want watched and copy both from its address,
   `https://docs.google.com/document/d/<document>/edit?tab=<tab>`. A subtab is named itself, and watching a tab doesn't watch
   the subtabs under it. Renaming or moving a tab changes nothing here. `project` is the T3 project whose command thread

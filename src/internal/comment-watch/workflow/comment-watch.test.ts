@@ -100,7 +100,7 @@ for (const { name, make } of PLACES) {
   };
   const ACK = '🤖: Plan is approved, working on it...';
 
-  test(`${name}: each comment of theirs is delivered once; nothing from before, from elsewhere, or anyone else's is`, async () => {
+  test(`${name}: each comment of theirs, and anyone's that tags the agent, is delivered once; nothing from before, from elsewhere, or anyone else's untagged is`, async () => {
     const { place, folder, t3, watch } = await setUp({ unread: true });
     place.comment('from before');
     place.later();
@@ -108,14 +108,16 @@ for (const { name, make } of PLACES) {
     place.later();
     place.comment('first');
     place.comment('second');
-    place.commentBy('a-reader', 'from a reader');
+    place.commentBy('a-reader', '@clanker tagged by a reader');
+    place.commentBy('a-reader', 'untagged by a reader');
     place.commentElsewhere('from elsewhere');
     for (let i = 0; i < 3; i++) await find(folder, watch);
     // Told once, not told again and dropped.
     expect([t3.woken.length, t3.posts.length]).toEqual([1, 1]);
-    expect([t3.keys().length, new Set(t3.keys()).size]).toEqual([2, 2]);
+    expect([t3.keys().length, new Set(t3.keys()).size]).toEqual([3, 3]);
     expect(t3.woken[0]!.message.indexOf('first')).toBeLessThan(t3.woken[0]!.message.indexOf('second'));
-    for (const other of ['from before', 'from a reader', 'from elsewhere']) expect(t3.woken[0]!.message).not.toContain(other);
+    expect(t3.woken[0]!.message).toContain('clanker tagged by a reader');
+    for (const other of ['from before', 'untagged by a reader', 'from elsewhere']) expect(t3.woken[0]!.message).not.toContain(other);
   }, 60_000);
 
   test(`${name}: a restart delivers nothing twice and leaves nothing out`, async () => {
@@ -150,6 +152,18 @@ for (const { name, make } of PLACES) {
     await find(folder, next);
     expect(place.eyes('a question')).toBe(0);
   }, 90_000);
+
+  test(`${name}: someone else's comment that tags the agent shows 👀 and is answered in its conversation`, async () => {
+    const { place, folder, t3, watch } = await setUp();
+    place.commentBy('a-reader', '@clanker a question from a reader');
+    await find(folder, watch);
+    expect([t3.woken.length, place.eyes('a question from a reader')]).toEqual([1, 1]);
+    place.later();
+    expect(await give(watch, keyOfComment(t3), 'Because.')).toMatchObject({ posted: expect.any(String) });
+    place.later();
+    await find(folder, watch);
+    expect([place.eyes('a question from a reader'), place.holding('Because.').length]).toEqual([0, 1]);
+  }, 60_000);
 
   test(`${name}: an answer that never comes leaves 👀 showing`, async () => {
     const { place, folder, watch, restart } = await asked();

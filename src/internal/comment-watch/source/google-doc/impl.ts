@@ -2,7 +2,7 @@
 import { Effect, Option, Result, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
 import { keyOf } from '../../key';
-import { EYES_REPLY, isAgents, isEyes, isPlan, isReceipt, isYes } from '../../protocol';
+import { EYES_REPLY, isAgents, isEyes, isOrder, isPlan, isReceipt, isYes } from '../../protocol';
 import { Recent } from '../../recent';
 import type { GoogleDocSettings } from '../../settings';
 import type { NamedPlace } from '../../watching';
@@ -60,7 +60,7 @@ export class GoogleDocSource implements ICommentSource {
   /** Unix milliseconds. */
   private readonly now: () => number;
 
-  constructor(private readonly set: GoogleDocSettings, deps: { readonly client: HttpClient.HttpClient; readonly signIn: ISignIn; readonly now?: () => number }) {
+  constructor(private readonly set: GoogleDocSettings & { readonly tag: string }, deps: { readonly client: HttpClient.HttpClient; readonly signIn: ISignIn; readonly now?: () => number }) {
     this.now = deps.now ?? (() => Date.now());
     this.id = `google-doc:${set.document}`;
     this.tabs = set.tabs.map((t) => t.tab);
@@ -82,8 +82,7 @@ export class GoogleDocSource implements ICommentSource {
       if (tab === undefined || !this.tabs.includes(tab)) continue;
       const posts = postsOf(thread);
       for (const [i, post] of posts.entries()) {
-        // What an agent wrote from this account is never for an agent, nor is what anyone else wrote.
-        if (post.author?.me !== true || isAgents(post.content ?? '')) continue;
+        if (!this.isForTheAgent(post)) continue;
         const plan = this.planApprovedBy(posts, i);
         const id = `${thread.commentId}/${post.postId}`;
         events.push({ before: !was.tabs.includes(tab), event: {
@@ -132,7 +131,7 @@ export class GoogleDocSource implements ICommentSource {
       // A comment waits from when it is queued until a reply to it is recorded: one to a later comment answers no earlier one.
       const waiting = posts.flatMap((p, i) => {
         const key = keyOf({ of: this.id, id: `${thread.commentId}/${p.postId}` });
-        return isMine(p) && !isAgents(p.content ?? '') && isQueued(key) && !isAnswered(key) && !this.isApproval(posts, i) ? [i] : [];
+        return this.isForTheAgent(p) && isQueued(key) && !isAnswered(key) && !this.isApproval(posts, i) ? [i] : [];
       });
       const eyes = posts.flatMap((p, i) => (isMine(p) && isEyes(p.content ?? '') ? [i] : []));
       // The first after each comment that waits is the one that shows for it; any other is one too many, or is done.
@@ -152,11 +151,25 @@ export class GoogleDocSource implements ICommentSource {
     return this.planApprovedBy(posts, i) !== undefined;
   }
 
-  /** The plan a "yes" of theirs approves: the last an agent said before it, past any receipt, and not approved before. */
+  /**
+   * Whether a post is for the agent: any of this account's, or anyone's that tags it. What an agent wrote, from this account
+   * or another, never is.
+   */
+  private isForTheAgent(post: Post): boolean {
+    const text = post.content ?? '';
+    return post.author?.me === true ? !isAgents(text) : isOrder({ text, tag: this.set.tag });
+  }
+
+  /** Whether a post for the agent says "yes". */
+  private saysYes(post: Post): boolean {
+    return this.isForTheAgent(post) && isYes({ text: post.content ?? '', tag: this.set.tag });
+  }
+
+  /** The plan a "yes" for the agent approves: the last an agent said before it, past any receipt, and not approved before. */
   private planApprovedBy(posts: ReadonlyArray<Post>, i: number): Post | undefined {
-    if (!isYes(posts[i]!.content ?? '')) return undefined;
+    if (!this.saysYes(posts[i]!)) return undefined;
     const said = posts.slice(0, i).findLast((p) => p.author?.me === true && isAgents(p.content ?? '') && !isReceipt(p.content ?? ''));
-    return said !== undefined && isPlan(said.content ?? '') && !posts.slice(posts.indexOf(said), i).some((p) => p.author?.me === true && isYes(p.content ?? '')) ? said : undefined;
+    return said !== undefined && isPlan(said.content ?? '') && !posts.slice(posts.indexOf(said), i).some((p) => this.saysYes(p)) ? said : undefined;
   }
 
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {

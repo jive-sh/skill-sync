@@ -181,21 +181,54 @@ const checkCandidate = (input: { readonly current: string; readonly elsewhere: s
   const removed = sentencesRemoved({ before: input.current, after: applied.success, elsewhere: input.elsewhere });
   if (removed.length === 0) return { applies: true, why: 'applies' };
   const jev = yield* Jev;
-  const asked = yield* jev.ask({
+  const supersession = input.supersession;
+  const asked = yield* jev.ask(supersession === undefined ? {
     state: {
       removed_sentences: removed,
-      text_that_replaced_them: input.edits.map((e) => e.replace).join('\n\n'),
-      ...(input.supersession === undefined ? {} : {
-        newer_order: input.supersession.rule.text,
-        confirmed_conflicts: input.supersession.contradictions.map(r => r.excerpt),
-      }),
+      text_that_replaced_them: input.edits.map(e => e.replace).join('\n\n'),
     },
-    questions: Object.fromEntries(removed.map((sentence, i) => [`kept_${i}`, { type: 'noul' as const, instructions: { question: input.supersession === undefined
-      ? 'Does the text that replaced them still require what this removed sentence requires?'
-      : 'Does the replacement preserve every part of this sentence except the part directly contradicted by the newer order? A part can be omitted only when it is required by a confirmed conflict and directly incompatible with the newer order. Preserve the rest of a mixed sentence.', focus: sentence } }])),
+    questions: Object.fromEntries(removed.map((sentence, i) => [`kept_${i}`, {
+      type: 'noul' as const,
+      instructions: { question: 'Does the text that replaced them still require what this removed sentence requires?', focus: sentence },
+    }])),
+  } : {
+    state: {
+      explicit_new_order: supersession.rule.behavior ?? supersession.rule.text,
+      revised_skill: applied.success,
+    },
+    questions: Object.fromEntries(removed.map((sentence, i) => [`kept_${i}`, {
+      type: 'noul' as const,
+      instructions: {
+        question: 'After applying the explicit new order, are the remaining obligations in the quoted old sentence observed in the revised skill? Answer yes for a superseded requirement or a label with no independent remaining obligation. If the old sentence combines a superseded action with independent requirements, answer yes only if those independent requirements remain in the revised skill. Wording and references may change.',
+        focus: sentence,
+      },
+    }])),
   });
   yield* recordJevSpend('draft kept rules', asked.model, asked.inputTokens, asked.outputTokens);
-  const lost = removed.filter((_, i) => (asked.answers[`kept_${i}`] as number) < KEPT_REQUIREMENT_CUT);
+  let lost = removed.filter((_, i) => (asked.answers[`kept_${i}`] as number) < KEPT_REQUIREMENT_CUT);
+  if (supersession !== undefined && lost.length > 0) {
+    const comparable = lost.map(sentence => {
+      const words = (text: string) => new Set(text.toLowerCase().match(/[a-z]{4,}/g) ?? []);
+      const original = words(sentence);
+      const alternatives = applied.success.split('\n').filter(Boolean).map(text => ({
+        text, score: [...words(text)].filter(word => original.has(word)).length,
+      }));
+      alternatives.sort((a, b) => b.score - a.score);
+      return { sentence, replacement: alternatives[0]?.text ?? '' };
+    });
+    const narrow = yield* jev.ask({
+      state: { explicit_new_order: supersession.rule.behavior ?? supersession.rule.text },
+      questions: Object.fromEntries(comparable.map(({ sentence, replacement }, i) => [`kept_${i}`, {
+        type: 'noul' as const,
+        instructions: {
+          question: 'Compare these two passages. Does the replacement keep each operative requirement except exactly the part made obsolete by the new order? A changed heading reference or destination is allowed. If any independent obligation disappears, answer no.',
+          previous: sentence, replacement,
+        },
+      }])),
+    });
+    yield* recordJevSpend('recheck changed clauses', narrow.model, narrow.inputTokens, narrow.outputTokens);
+    lost = lost.filter((_, i) => (narrow.answers[`kept_${i}`] as number) < KEPT_REQUIREMENT_CUT);
+  }
   return lost.length === 0
     ? { applies: true, why: 'applies' }
     : { applies: false, why: `it deletes a rule no synced skill states after it, which needs his yes: "${lost[0]}"${lost.length > 1 ? ` and ${lost.length - 1} more` : ''}` };
@@ -470,8 +503,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         if (change === undefined) return { summary, applies: false, why: 'companion edits require an explicit superseding order' };
         const names = companions.map(companion => companion.skill);
         const affected = new Set(change.contradictions.map(conflict => conflict.skill));
+        const targetConflicts = new Set(change.contradictions.filter(conflict => conflict.skill === target.skill).map(conflict => conflict.section));
+        for (const section of otherSections) {
+          if (pointedSections(section, sections).some(referenced => targetConflicts.has(referenced.label))) affected.add(section.skill);
+        }
         if (new Set(names).size !== names.length || names.some(name => name === target.skill || !affected.has(name))) {
-          return { summary, applies: false, why: 'each companion skill must contain a confirmed conflicting instruction and occur once' };
+          return { summary, applies: false, why: 'each companion skill must contain or point to a conflicting instruction and occur once' };
         }
         const edited = [{ skill: target.skill, edits: c.edits, before: target.text }, ...yield* Effect.forEach(
           companions, companion => Effect.gen(function* () {

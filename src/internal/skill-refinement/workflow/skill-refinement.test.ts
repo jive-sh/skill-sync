@@ -699,14 +699,14 @@ test('an explicit newer order replaces conflicting instructions across skills an
   };
   const jev: IJev = {
     *ask(input) {
-      const state = input.state as { excerpt_instruction?: string; requires?: string };
+      const state = input.state as { excerpt_instruction?: string };
       const keys = Object.keys(input.questions);
       if (keys.includes('relation')) {
-        const choice = state.excerpt_instruction?.includes(oldRule) ? 'contradicts' : state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
+        const choice = state.excerpt_instruction?.includes('List blockers in chat.') ? 'contradicts' : state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
         return { answers: { relation: { choice, confidence: 1, probabilities: { [choice]: 1 } }, incompatible: Number(choice === 'contradicts'), directs_forbidden_behavior: Number(choice === 'contradicts'), same_obligation: Number(choice === 'restates') } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
       }
-      if (keys.includes('authorized') || keys.includes('obsolete')) {
-        return { answers: { authorized: 1, entailed: 1, obsolete: state.requires === 'List blockers in chat.' ? 1 : 0 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
+      if (keys.includes('attributed')) {
+        return { answers: { attributed: 1, explicit: 1, entailed: 1 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
       }
       return yield* fakeJev.ask(input);
     },

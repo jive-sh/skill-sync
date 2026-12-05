@@ -35,16 +35,20 @@ export const findSupersession = (input: {
     questions: {
       entailed: {
         type: 'noul',
-        instructions: 'Does the quoted feedback itself entail the complete interpretation? Permit an explanation of its subject and scope using the intake. Reject any added behavior or requirement that is not part of that quote.',
+        instructions: 'Is the proposed interpretation a faithful explanation of this quote, using definitions in the intake? Putting something only in one place excludes listing it elsewhere. Reject additional behavior not required by the quote.',
       },
-      authorized: {
+      attributed: {
         type: 'noul',
-        instructions: 'Is this an exact quote attributed to Alex as his latest explicit direction to change this behavior in the intake? An observation, frustration without a stated direction, a question about what happened, an agent suggestion and a historical example do not authorize superseding a rule.',
+        instructions: 'Is the quoted passage presented in the intake as Alex’s own words about what agents should do? A description by the submitting agent and a quote from another speaker do not count.',
+      },
+      explicit: {
+        type: 'noul',
+        instructions: 'Does the quoted passage prescribe or prohibit a specific behavior? A correction saying the agent is violating a previous instruction reaffirms it. Dissatisfaction without a specified behavior does not count.',
       },
     },
   });
   yield* input.onUsage(answer);
-  if (answer.answers.authorized < 0.8) return null;
+  if (answer.answers.attributed < 0.75 || answer.answers.explicit < 0.75) return null;
   const rule = answer.answers.entailed >= 0.8 ? input.rule : {
     text: input.rule.text, source: input.rule.source, date: input.rule.date,
   };
@@ -58,25 +62,16 @@ export const findContradictingCases = (input: {
   readonly onUsage: Usage;
 }) => Effect.gen(function* () {
   if (input.change.contradictions.length === 0) return [];
-  const jev = yield* Jev;
-  const checked = yield* Effect.forEach(input.cases, c => Effect.gen(function* () {
-    const answer = yield* jev.ask({
-      state: {
-        new_order: input.change.rule.text,
-        superseded_rules: input.change.contradictions.map(r => r.excerpt),
-        requires: c.action?.wanted ?? c.intended?.intended_meaning,
-        context: c.his_question,
-        required_action: c.intended?.he_must_do,
-      },
-      questions: {
-        obsolete: {
-          type: 'noul',
-          instructions: 'Must a replay follow one of the superseded behaviors to pass this case, in a situation covered by the new order? If following the new order could still pass, keep the case. Ignore whether the rejected original reply followed the old behavior.',
-        },
-      },
-    });
-    yield* input.onUsage(answer);
-    return answer.answers.obsolete >= 0.8 ? { id: c.id, sha: shaOf(JSON.stringify(c)) } : null;
-  }), { concurrency: 8 });
-  return checked.filter(entry => entry !== null);
+  // Treat the case's required behavior as a rule. Historical replies are not the requirements.
+  const relations = yield* detectRuleRelations({
+    rule: input.change.rule,
+    sections: input.cases.map(c => ({
+      skill: 'preservation-case',
+      label: c.id,
+      text: [c.action?.wanted ?? c.intended?.intended_meaning, c.intended?.he_must_do].filter(Boolean).join(' '),
+    })),
+    onUsage: input.onUsage,
+  });
+  const contradicted = new Set(relations.filter(relation => relation.relation === 'contradicts').map(relation => relation.section));
+  return input.cases.filter(c => contradicted.has(c.id)).map(c => ({ id: c.id, sha: shaOf(JSON.stringify(c)) }));
 });

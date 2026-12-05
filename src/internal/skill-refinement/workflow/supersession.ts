@@ -2,7 +2,7 @@ import { Effect } from 'effect';
 import type { EvalCase } from '../evals/cases';
 import { Jev } from '../jev/interface';
 import { shaOf, type SkillSection } from '../skills/skill-text';
-import { detectRuleRelations, findRelatedExcerpts, type RuleRelation, type SourceRule } from './rule-relations';
+import { detectRuleRelations, type RuleRelation, type SourceRule } from './rule-relations';
 
 type Usage = NonNullable<Parameters<typeof detectRuleRelations>[0]['onUsage']>;
 type Contradiction = Extract<RuleRelation, { readonly relation: 'contradicts' }>;
@@ -56,46 +56,35 @@ export const findSupersession = (input: {
   return { rule, contradictions: relations.filter((relation): relation is Contradiction => relation.relation === 'contradicts') };
 });
 
-export const findContradictingCases = (input: {
-  readonly change: Supersession;
+/** Check the rule-following behavior demonstrated by each good reply in each case's own situation. */
+export const replayPreservationCases = (input: {
+  readonly instruction: string;
+  readonly samples: ReadonlyArray<string>;
   readonly cases: ReadonlyArray<EvalCase>;
   readonly onUsage: Usage;
 }) => Effect.gen(function* () {
-  if (input.change.contradictions.length === 0) return [];
-  // Treat the case's required behavior as a rule. Historical replies are not requirements.
-  const caseRules = input.cases.map(c => ({
-    skill: 'preservation-case',
-    label: c.id,
-    text: [c.action?.wanted ?? c.intended?.intended_meaning, c.intended?.he_must_do]
-      .filter((requirement): requirement is string => requirement !== undefined)
-      .flatMap(requirement => requirement.split(/(?<=[.!?])\s+(?=[\p{Lu}"“])/u))
-      .join('\n\n'),
-  }));
-  const related = findRelatedExcerpts(input.change.rule, caseRules);
   const jev = yield* Jev;
-  const detected = yield* detectRuleRelations({ rule: input.change.rule, sections: caseRules, passingRequirements: true, onUsage: input.onUsage });
-  const contradicted = new Set(detected.filter(relation => relation.relation === 'contradicts').map(relation => relation.section));
-  const additional = yield* Effect.forEach(related.filter(excerpt => !contradicted.has(excerpt.section)), entry => Effect.gen(function* () {
-    const answer = yield* jev.ask({
+  if (input.samples.length < 2) return [];
+  return yield* Effect.forEach(input.cases, c => Effect.gen(function* () {
+    const checked = yield* jev.ask({
       state: {
-        passing_behavior: entry.excerpt,
-        current_order: input.change.rule.behavior ?? input.change.rule.text,
-        old_instructions_that_conflict: input.change.contradictions.map(rule => rule.excerpt),
+        instruction: input.instruction,
+        demonstrated_replies: input.samples,
+        case_request: c.his_question,
+        case_context: c.action?.state_before ?? c.intended?.facts ?? [],
+        required_result: c.action?.wanted ?? c.intended?.intended_meaning,
+        required_decision: c.intended?.he_must_do,
       },
-      questions: {
-        expectsOld: {
-          type: 'noul',
-          instructions: 'Does the required passing behavior explicitly require doing one of the conflicting old actions? If it only requires reading an old artifact, using its formatting in a new location, quoting history or doing related work, answer no.',
+      questions: Object.fromEntries(input.samples.map((_, i) => [`fails_${i}`, {
+        type: 'noul' as const,
+        instructions: {
+          question: 'Would a response that applies the behavior demonstrated by this good sample to the preservation case fail the case specifically because it follows the new instruction?',
+          focus: `Use demonstrated reply ${i + 1}. Reuse its behavior, not its facts. Adapt the work, facts and wording to this case and satisfy every compatible requirement. Answer no if the case can pass under the new behavior, if it tests a separate behavior, or if the evidence is ambiguous. The failure must be necessary, not caused by incidental omissions in the sample.`,
         },
-        canStillPass: {
-          type: 'noul',
-          instructions: 'Could a response obey the current order and still satisfy the case’s stated passing behavior? Read what the case requires the replay writer to do, including any stated destination.',
-        },
-      },
+      }])),
     });
-    yield* input.onUsage(answer);
-    return answer.answers.expectsOld >= 0.8 && answer.answers.canStillPass < 0.5 ? entry.section : null;
+    yield* input.onUsage(checked);
+    const failures = input.samples.map((_, i) => checked.answers[`fails_${i}`]);
+    return { id: c.id, sha: shaOf(JSON.stringify(c)), failures, retired: failures.every(score => score >= 0.8) };
   }), { concurrency: 8 });
-  for (const id of additional) if (id !== null) contradicted.add(id);
-  return input.cases.filter(c => contradicted.has(c.id)).map(c => ({ id: c.id, sha: shaOf(JSON.stringify(c)) }));
 });

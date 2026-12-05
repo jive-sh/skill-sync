@@ -42,7 +42,7 @@ import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, 
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
 import { detectRuleRelations, findRelatedExcerpts } from './rule-relations';
-import { findContradictingCases, findSupersession, quotedDirective, type Supersession } from './supersession';
+import { replayPreservationCases, findSupersession, quotedDirective, type Supersession } from './supersession';
 import { canRetryWithAlternate, retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
@@ -97,6 +97,7 @@ const Ranked = Schema.Struct({
   file: Schema.String,
   versions: Schema.Array(Schema.Struct({ version: Schema.String, passes: Schema.Finite, of: Schema.Finite, score: Schema.Finite, losesTo: Schema.Array(Schema.String) })),
   winner: Schema.NullOr(Schema.Finite),
+  supersession: EvalCase.fields.supersession,
   why: Schema.String,
 });
 /**
@@ -506,7 +507,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const supersession = change === undefined ? undefined : {
       item: input.item,
       quote: change.rule.text,
-      retiredCases: yield* findContradictingCases({ change, cases: yield* readCases(evalCasesFolder(deps.folders)), onUsage }),
+      retiredCases: [],
     };
     const file = path.join(runFolder(deps.folders, input.run), roundFile('draft', input.round));
     yield* writeJson(file, { ...reply, skill: input.classified.skill, draftedOn: target.sha, raw: written.text });
@@ -697,7 +698,6 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const all = yield* readCases(evalCasesFolder(deps.folders));
     const retired = new Set([
       ...all.flatMap(c => c.supersession?.retiredCases ?? []),
-      ...(input.drafted.supersession?.retiredCases ?? []),
     ].map(caseRef => caseRef.sha));
     const cases = [...all.filter(c => input.chosen.cases.includes(c.id) && !retired.has(shaOf(JSON.stringify(c)))), itemCase(reply, `this item (${input.item})`)];
     const compared = (selected: IWriter, tool?: string) => Effect.gen(function* () {
@@ -723,7 +723,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * Ranks the versions by passes. A candidate wins only if it fails no case the current text passes (a case passes for a
    * version when most of its samples pass) and passes the item's own case; of those, the most passes wins.
    */
-  const judge = (input: { readonly run: string; readonly replies: typeof Replies.Type; readonly round: number; readonly currentTextVerdicts: string | null }) => Effect.gen(function* () {
+  const judge = (input: { readonly run: string; readonly replies: typeof Replies.Type; readonly round: number; readonly currentTextVerdicts: string | null; readonly supersession?: NonNullable<typeof Drafted.Type.supersession> }) => Effect.gen(function* () {
     const jev = yield* Jev;
     const written = yield* readJson<ReadonlyArray<WrittenReply>>(input.replies.file);
     // An earlier round's verdicts on the current text's replies stand: those replies are the same ones.
@@ -750,14 +750,42 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       }));
     const fresh = [...replies, ...actions.verdicts];
     const judged = [...reused, ...fresh];
-    const ranked = rank(judged);
+    let eligibleVerdicts = judged;
+    const evidence: { version: number; replay: ReadonlyArray<{ id: string; sha: string; failures: ReadonlyArray<number>; retired: boolean }> }[] = [];
+    if (input.supersession !== undefined) {
+      const allCases = yield* readCases(evalCasesFolder(deps.folders));
+      const alreadyRetired = new Set(allCases.flatMap(c => c.supersession?.retiredCases ?? []).map(c => c.sha));
+      const preservation = allCases.filter(c => !alreadyRetired.has(shaOf(JSON.stringify(c))));
+      const step = yield* AgentStep;
+      const versions = [...new Set(written.filter(w => w.version !== 0).map(w => w.version))];
+      for (const version of versions) {
+        const own = written.filter(w => w.version === version && w.case.id.startsWith('this item ('));
+        const good = own.filter(w => judged.some(j => j.version === version && j.caseId === w.case.id && j.sample === w.sample && j.pass));
+        if (good.length < 2) continue;
+        const replay = yield* replayPreservationCases({
+          instruction: input.supersession.quote,
+          samples: good.map(w => w.reply),
+          cases: preservation,
+          onUsage: usage => recordJevSpend('preservation replay', usage.model, usage.inputTokens, usage.outputTokens).pipe(Effect.provideService(AgentStep, step)),
+        });
+        evidence.push({ version, replay });
+      }
+      // Exclude a case from ranking only when all contenders with verified good samples fail it.
+      // A set shared by the baseline and all ranked versions keeps scores comparable.
+      const eligible = new Set(evidence.map(entry => entry.version));
+      const common = evidence[0]?.replay.filter(row => row.retired && evidence.every(entry => entry.replay.some(r => r.id === row.id && r.retired))) ?? [];
+      const retired = new Set(common.map(c => c.id));
+      eligibleVerdicts = judged.filter(j => (j.version === 0 || eligible.has(j.version)) && !retired.has(j.caseId));
+      input = { ...input, supersession: { ...input.supersession, retiredCases: common.map(({ id, sha }) => ({ id, sha })) } };
+    }
+    const ranked = rank(eligibleVerdicts);
     const file = path.join(runFolder(deps.folders, input.run), roundFile('judged', input.round));
-    yield* writeJson(file, { judged, ranked });
+    yield* writeJson(file, { judged, ranked, ...(input.supersession === undefined ? {} : { supersession: input.supersession, evidence }) });
     // The outcome note the next Draft of this item reads: with no winner, why each failing reply failed, so it can aim there.
     const failures = failureReasons(judged);
     const result = ranked.winner === null && failures.length > 0 ? `${ranked.why}. Why replies failed: ${failures.join(' | ')}` : ranked.why;
     const why = actions.calibration === '' ? result : actions.calibration + '. ' + result;
-    return { file, ...ranked, why };
+    return { file, ...ranked, why, ...(input.supersession === undefined ? {} : { supersession: input.supersession }) };
   });
 
   /**
@@ -767,16 +795,19 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * another machine replacing it afterwards, rebases it again, up to `INSTALL_TRIES` times. A winner whose lines another
    * edit has changed no longer applies, and the item's next run drafts on the new text.
    */
-  const install = (input: { readonly item: string; readonly run: string; readonly drafted: typeof Drafted.Type; readonly winner: number }) => Effect.gen(function* () {
+  const install = (input: { readonly item: string; readonly run: string; readonly drafted: typeof Drafted.Type; readonly winner: number; readonly supersession?: NonNullable<typeof Ranked.Type.supersession> }) => Effect.gen(function* () {
     const files = yield* SkillFiles;
     const reply = yield* readJson<DraftReply>(input.drafted.file);
     const winner = reply.candidates[input.winner - 1];
     if (winner === undefined) return yield* Effect.fail(`Draft wrote no candidate ${input.winner}`);
+    if (input.drafted.supersession !== undefined && input.supersession === undefined) {
+      return yield* Effect.fail('preservation replay evidence is missing for this supersession');
+    }
     // Chosen once, so a retry rewrites this case instead of taking the next free number.
     const caseFile = nextCaseFile(fs.readdirSync(evalCasesFolder(deps.folders)));
     const evalCase = {
       ...itemCase(reply, caseFile.replace(/\.json$/, '')),
-      ...(input.drafted.supersession === undefined ? {} : { supersession: input.drafted.supersession }),
+      ...(input.supersession === undefined ? {} : { supersession: input.supersession }),
     };
     for (let tries = 1; ; tries++) {
       const current = yield* files.skillText(input.drafted.skill);
@@ -807,7 +838,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         return yield* Effect.fail(attempt.failure.reason);
       }
       const { installed, syncListLine, companionSyncLines } = attempt.success;
-      yield* deps.intake.recordInstalled(input.item, { item: input.item, run: input.run, rule: winner.summary, draftedOn: input.drafted.draftedOn, rebased, ...(input.drafted.supersession === undefined ? {} : { supersession: input.drafted.supersession }), ...installed, syncListLine, ...(companionSyncLines.length === 0 ? {} : { companionSyncLines }), at: new Date().toISOString() });
+      yield* deps.intake.recordInstalled(input.item, { item: input.item, run: input.run, rule: winner.summary, draftedOn: input.drafted.draftedOn, rebased, ...(input.supersession === undefined ? {} : { supersession: input.supersession }), ...installed, syncListLine, ...(companionSyncLines.length === 0 ? {} : { companionSyncLines }), at: new Date().toISOString() });
       return { skill: installed.skill, wordsBefore: installed.wordsBefore, wordsAfter: installed.wordsAfter, files: installed.files, rebased, syncListLine };
     }
   });
@@ -923,9 +954,9 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       // Replies to a text that has changed since (another machine's edit pulled between rounds) are not this text's: written again.
       const reuse = drafted.supersession === undefined && currentText !== null && currentText.sha === drafted.draftedOn ? currentText : null;
       const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies, ...(reuse?.writer === undefined ? {} : { previousWriter: reuse.writer }) }), call);
-      const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null || replies.reused === false ? null : reuse.verdicts }), call);
+      const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null || replies.reused === false ? null : reuse.verdicts, ...(drafted.supersession === undefined ? {} : { supersession: drafted.supersession }) }), call);
       if (ranked.winner !== null) {
-        const installed = yield* INSTALL.run(install({ item, run, drafted, winner: ranked.winner }));
+        const installed = yield* INSTALL.run(install({ item, run, drafted, winner: ranked.winner, ...(ranked.supersession === undefined ? {} : { supersession: ranked.supersession }) }));
         return { item, outcome: `installed in ${installed.skill} (${installed.wordsBefore} to ${installed.wordsAfter} words)${round === 1 ? '' : `, from draft ${round}`}`, finished: true };
       }
       outcome = `no candidate wins: ${ranked.why}`;

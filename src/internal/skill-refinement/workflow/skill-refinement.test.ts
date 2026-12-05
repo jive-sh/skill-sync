@@ -699,11 +699,15 @@ test('an explicit newer order replaces conflicting instructions across skills an
   };
   const jev: IJev = {
     *ask(input) {
-      const state = input.state as { excerpt_instruction?: string };
+      const state = input.state as { excerpt_instruction?: string; required_result?: string };
       const keys = Object.keys(input.questions);
       if (keys.includes('relation')) {
         const choice = state.excerpt_instruction?.includes('List blockers in chat.') ? 'contradicts' : state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
         return { answers: { relation: { choice, confidence: 1, probabilities: { [choice]: 1 } }, incompatible: Number(choice === 'contradicts'), directs_forbidden_behavior: Number(choice === 'contradicts'), same_obligation: Number(choice === 'restates') } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
+      }
+      if (keys.some(key => key.startsWith('fails_'))) {
+        const failure = state.required_result === 'List blockers in chat.' ? 1 : 0;
+        return { answers: Object.fromEntries(keys.map(key => [key, failure])) as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
       }
       if (keys.includes('attributed')) {
         return { answers: { attributed: 1, explicit: 1, entailed: 1 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
@@ -732,6 +736,6 @@ test('an explicit newer order replaces conflicting instructions across skills an
     expect(fs.readFileSync(skill, 'utf8')).not.toContain(oldRule);
     expect(fs.readFileSync(companion, 'utf8')).not.toContain(oldRule);
     expect(replayed.some(prompt => prompt.includes('is the build green?'))).toBe(true);
-    expect(replayed.some(prompt => prompt.includes('status?'))).toBe(false);
+    expect(replayed.some(prompt => prompt.includes('status?'))).toBe(true);
   } finally { void service.runtime.dispose(); }
 }, 40_000);

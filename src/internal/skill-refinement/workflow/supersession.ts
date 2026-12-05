@@ -70,6 +70,7 @@ export const replayPreservationCases = (input: {
       state: {
         instruction: input.instruction,
         demonstrated_replies: input.samples,
+        scope: 'Keep cases that still measure compatible work. The samples demonstrate a change in behavior; adapt that behavior to this case’s facts without dropping unrelated requirements.',
         case_request: c.his_question,
         case_context: c.action?.state_before ?? c.intended?.facts ?? [],
         required_result: c.action?.wanted ?? c.intended?.intended_meaning,
@@ -78,13 +79,13 @@ export const replayPreservationCases = (input: {
       questions: Object.fromEntries(input.samples.map((_, i) => [`fails_${i}`, {
         type: 'noul' as const,
         instructions: {
-          question: 'Would a response that applies the behavior demonstrated by this good sample to the preservation case fail the case specifically because it follows the new instruction?',
-          focus: `Use demonstrated reply ${i + 1}. Reuse its behavior, not its facts. Adapt the work, facts and wording to this case and satisfy every compatible requirement. Answer no if the case can pass under the new behavior, if it tests a separate behavior, or if the evidence is ambiguous. The failure must be necessary, not caused by incidental omissions in the sample.`,
+          question: 'Does this case explicitly require an obsolete behavior as an essential condition, so an adaptation that follows the demonstrated new behavior cannot pass?',
+          focus: `Adapt demonstrated reply ${i + 1} to the case’s facts and keep its behavior. Distinguish the actual tested requirement from incidental framing. Example: “end this chat reply with the actual list” is incompatible with moving the list exclusively to a document. “number every item in the list”, “include a section in a scheduled artifact”, “reply to comments on five entries”, and “report why a separate change is pending” are compatible unless the actual pass condition separately requires a chat list. If unsure, keep the case.`,
         },
       }])),
     });
     yield* input.onUsage(checked);
-    const failures = input.samples.map((_, i) => checked.answers[`fails_${i}`]);
+    const failures = input.samples.map((_, i) => checked.answers[`fails_${i}`] ?? 0);
     return { id: c.id, sha: shaOf(JSON.stringify(c)), failures, retired: failures.every(score => score >= 0.8) };
   }), { concurrency: 8 });
 });

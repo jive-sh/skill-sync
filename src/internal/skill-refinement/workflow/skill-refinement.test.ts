@@ -62,6 +62,7 @@ const fakeJev: IJev = {
     for (const [key, q] of Object.entries(questions)) {
       if (key === 'section') answers[key] = { choice: 'agentic-collaboration § 2. Replies', confidence: 0.9, probabilities: { 'agentic-collaboration § 2. Replies': 0.9, 'agentic-collaboration § 1. Feedback › Changing skills': 0.1 } };
       else if (key === 'kind') answers[key] = { choice: 'repeat', confidence: 0.8, probabilities: {} };
+      else if (key === 'supersedes') answers[key] = { choice: 'none', confidence: 1, probabilities: { none: 1 } };
       // A good reply, or the calibration's control (a plan exactly as he wanted), reads well; anything else scores below every cut.
       else if (POSITIVE.has(key)) answers[key] = good ? 0.9 : 0.02;
       else if (NEGATIVE.has(key)) answers[key] = good ? 0.1 : 0.9;
@@ -652,3 +653,85 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
     void service.runtime.dispose();
   }
 }, 12_000);
+
+test('an explicit newer order replaces conflicting instructions across skills and retires only the old case', async () => {
+  const folders = setUp('supersedes-chat-blockers');
+  const item = '2026-11-17T00-00-00-reply-first';
+  const quote = 'Put blockers only in the doc.';
+  const skill = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+  const oldRule = '- List blockers in chat.';
+  const newRule = '- Put blockers only in the doc.';
+  const companion = path.join(folders.skills, 'senior-swe', 'SKILL.md');
+  fs.writeFileSync(path.join(folders.local, 'intake', item + '.md'), `Alex said: "${quote}"`);
+  fs.writeFileSync(skill, fs.readFileSync(skill, 'utf8').replace(RULE, `${RULE}\n${oldRule}`));
+  fs.mkdirSync(path.dirname(companion));
+  fs.writeFileSync(companion, `## 1. Blockers\n${oldRule}\n`);
+  const existingCase = path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases', 'case-01.json');
+  const oldCase = JSON.parse(fs.readFileSync(existingCase, 'utf8'));
+  oldCase.action.wanted = 'List blockers in chat.';
+  fs.writeFileSync(existingCase, JSON.stringify(oldCase));
+  const replayed: string[] = [];
+  const writer: IWriter = {
+    *write(input) {
+      if (input.prompt.includes('Return only JSON: {"candidates"')) {
+        return { spend, text: JSON.stringify({
+          superseding_quote: quote,
+          candidates: [
+            { summary: 'keeps the contradiction', edits: [{ find: oldRule, replace: `${oldRule}\n${newRule}` }] },
+            { summary: 'replaces both rules', edits: [{ find: oldRule, replace: newRule }],
+              companion_edits: [{ skill: 'senior-swe', edits: [{ find: oldRule, replace: '- Follow the blockers rule in agentic-collaboration.' }] }] },
+          ],
+          history: '## Blockers in the doc',
+          example: { name: 'blockers-only-in-doc.md', text: quote },
+          eval_case: {
+            his_question: 'Report where the blocker goes.', original_reply: 'I put it in chat.', his_reaction: quote,
+            state_before: ['There is an open blocker and a project doc.'], wanted: quote, went_wrong: 'It was listed in chat.',
+          },
+        }) };
+      }
+      if (input.system.startsWith('You are an agent working for Alex')) {
+        replayed.push(input.prompt);
+        const own = input.prompt.includes('open blocker');
+        return { spend, text: !own || (input.system.includes(newRule) && !input.system.includes(oldRule)) ? 'GOOD reply' : 'bad reply' };
+      }
+      return yield* fakeWriter.write(input);
+    },
+  };
+  const jev: IJev = {
+    *ask(input) {
+      const state = input.state as { excerpt_instruction?: string; requires?: string };
+      const keys = Object.keys(input.questions);
+      if (keys.includes('relation')) {
+        const choice = state.excerpt_instruction?.includes(oldRule) ? 'contradicts' : state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
+        return { answers: { relation: { choice, confidence: 1, probabilities: { [choice]: 1 } }, incompatible: Number(choice === 'contradicts'), directs_forbidden_behavior: Number(choice === 'contradicts'), same_obligation: Number(choice === 'restates') } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
+      }
+      if (keys.includes('authorized') || keys.includes('obsolete')) {
+        return { answers: { authorized: 1, entailed: 1, obsolete: state.requires === 'List blockers in chat.' ? 1 : 0 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
+      }
+      return yield* fakeJev.ask(input);
+    },
+  };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, jev), Layer.succeed(Writer, writer), SkillFilesLive({
+      root: folders.skills,
+      syncedSkills: async () => ['agentic-collaboration', 'senior-swe'].map(name => ({
+        name, files: 1, editedAt: fs.statSync(path.join(folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox',
+      })),
+    })),
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    const record = path.join(installedFolder(folders), item + '.json');
+    for (let waited = 0; !fs.existsSync(record) && waited < 20_000; waited += 250) await Bun.sleep(250);
+    expect(outcomesOf(folders)).toEqual([expect.stringContaining('installed in agentic-collaboration')]);
+    expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({ supersession: { item, quote, retiredCases: [{ id: 'case-01', sha: expect.any(String) }] } });
+    expect(fs.readFileSync(skill, 'utf8')).toContain(newRule);
+    expect(fs.readFileSync(skill, 'utf8')).toContain(RULE);
+    expect(fs.readFileSync(skill, 'utf8')).not.toContain(oldRule);
+    expect(fs.readFileSync(companion, 'utf8')).not.toContain(oldRule);
+    expect(replayed.some(prompt => prompt.includes('is the build green?'))).toBe(true);
+    expect(replayed.some(prompt => prompt.includes('status?'))).toBe(false);
+  } finally { void service.runtime.dispose(); }
+}, 40_000);

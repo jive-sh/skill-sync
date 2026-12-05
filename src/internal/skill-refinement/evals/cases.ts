@@ -16,6 +16,9 @@ export const EvalCase = Schema.Struct({
   his_reaction: Schema.String,
   intended: Schema.optionalKey(Schema.Struct({ facts: Schema.Array(Schema.String), he_must_do: Schema.String, intended_meaning: Schema.String })),
   action: Schema.optionalKey(Schema.Struct({ state_before: Schema.Array(Schema.String), wanted: Schema.String, went_wrong: Schema.String })),
+  supersession: Schema.optionalKey(Schema.Struct({
+    item: Schema.String, quote: Schema.String, retiredCases: Schema.Array(Schema.Struct({ id: Schema.String, sha: Schema.String })),
+  })),
 });
 export type EvalCase = typeof EvalCase.Type;
 

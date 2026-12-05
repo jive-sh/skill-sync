@@ -129,6 +129,12 @@ export const skillsTextSha = (root: string): string => shaOf(fs.readdirSync(root
   .map((d) => `${d}\n${fs.readFileSync(path.join(root, d, 'SKILL.md'), 'utf8')}`)
   .join('\n'));
 
+export interface SkillWrite {
+  readonly skill: string;
+  readonly onSha: string;
+  readonly newText: string;
+}
+
 export interface ISkillFiles {
   /** Every synced skill's sections. */
   readonly sections: () => Effect.fn.Return<ReadonlyArray<SkillSection>, SkillFilesError>;
@@ -147,6 +153,7 @@ export interface ISkillFiles {
     readonly skill: string;
     readonly onSha: string;
     readonly newText: string;
+    readonly companionWrites?: ReadonlyArray<SkillWrite>;
     readonly history: string;
     readonly example: { readonly name: string; readonly text: string };
     readonly evalCase: { readonly file: string; readonly json: string };
@@ -203,13 +210,22 @@ class SkillFolder implements ISkillFiles {
   }
 
   *install(input: Parameters<ISkillFiles['install']>[0]): Effect.fn.Return<Installed, SkillFilesError | SkillChangedError> {
-    const unpulled = yield* this.unpulledEdit(input.skill);
-    if (unpulled !== null) return yield* Effect.fail(new SkillFilesError({ reason: `skill ${input.skill} has a synced edit from ${unpulled.machine} at ${new Date(unpulled.at).toISOString()} that this copy has not pulled yet` }));
-    const before = yield* this.skillText(input.skill);
-    const changed = () => new SkillChangedError({ skill: input.skill, reason: `skill ${input.skill} changed while the change was being made on it` });
-    if (before.sha !== input.onSha) return yield* Effect.fail(changed());
+    const writes = [input, ...(input.companionWrites ?? [])];
+    const names = writes.map(write => write.skill);
+    if (new Set(names).size !== writes.length || names.some(name => !/^[a-z0-9-]+$/.test(name))) {
+      return yield* Effect.fail(new SkillFilesError({ reason: 'a change must name each skill once by its folder name' }));
+    }
+    const changed = () => new SkillChangedError({ skill: input.skill, reason: `a skill in the ${input.skill} change was edited while the change was being made` });
+    const files = this;
+    const originals = yield* Effect.forEach(writes, write => Effect.gen(function* () {
+      const unpulled = yield* files.unpulledEdit(write.skill);
+      if (unpulled !== null) return yield* Effect.fail(new SkillFilesError({ reason: `skill ${write.skill} has a synced edit from ${unpulled.machine} at ${new Date(unpulled.at).toISOString()} that this copy has not pulled yet` }));
+      const original = yield* files.skillText(write.skill);
+      if (original.sha !== write.onSha) return yield* Effect.fail(changed());
+      return { ...write, original, file: path.join(files.root, write.skill, 'SKILL.md') };
+    }));
+    const before = originals[0]!.original;
     const dir = path.join(this.root, input.skill);
-    const skillFile = path.join(dir, 'SKILL.md');
     const historyFile = path.join(dir, 'history.md');
     const exampleFile = path.join(dir, 'examples', input.example.name);
     const caseFile = path.join(this.root, 'agentic-collaboration', 'evals', 'cases', input.evalCase.file);
@@ -219,27 +235,48 @@ class SkillFolder implements ISkillFiles {
       if (holdsOther(exampleFile, input.example.text)) throw new Error(`example ${input.example.name} already exists`);
       if (holdsOther(caseFile, input.evalCase.json)) throw new Error(`A/B case ${input.evalCase.file} already exists`);
     });
-    // Written beside it, then renamed over it, so no reader ever sees half a skill; the text is checked once more right
-    // before the rename, so an edit that landed while the change was being made is never overwritten.
-    const next = `${skillFile}.installing`;
+    // Prepare every replacement before changing any skill. Commit synchronously so this
+    // daemon's watchers cannot sync an intermediate state while a write is being rolled back.
     const landed = yield* attempt('the change could not be written', () => {
-      fs.writeFileSync(next, input.newText);
-      if (shaOf(fs.readFileSync(skillFile, 'utf8')) !== input.onSha) {
-        fs.rmSync(next);
-        return false;
+      const previous = (file: string) => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null;
+      const history = input.history.trim();
+      const oldHistory = fs.readFileSync(historyFile, 'utf8');
+      const pending = [
+        ...originals.map(write => ({ file: write.file, before: write.original.text, after: write.newText })),
+        { file: historyFile, before: oldHistory, after: oldHistory.includes(history) ? oldHistory : `${oldHistory}\n${history}\n` },
+        { file: exampleFile, before: previous(exampleFile), after: input.example.text },
+        { file: caseFile, before: previous(caseFile), after: input.evalCase.json },
+      ];
+      const staged = pending.filter(write => write.before !== write.after).map(write => ({
+        ...write,
+        stage: path.join(path.dirname(write.file), `.${path.basename(write.file)}.installing-${process.pid}-${crypto.randomUUID()}`),
+      }));
+      const attempted: typeof staged[number][] = [];
+      try {
+        fs.mkdirSync(path.dirname(exampleFile), { recursive: true });
+        for (const write of staged) fs.writeFileSync(write.stage, write.after, { flag: 'wx' });
+        if (pending.some(write => previous(write.file) !== write.before)) return false;
+        for (const write of staged) {
+          fs.renameSync(write.stage, write.file);
+          attempted.push(write);
+        }
+        return true;
+      } catch (error) {
+        for (const write of attempted.reverse()) {
+          if (previous(write.file) !== write.after) continue;
+          if (write.before === null) fs.unlinkSync(write.file);
+          else {
+            fs.writeFileSync(write.stage, write.before, { flag: 'wx' });
+            fs.renameSync(write.stage, write.file);
+          }
+        }
+        throw error;
+      } finally {
+        for (const write of staged) fs.rmSync(write.stage, { force: true });
       }
-      fs.renameSync(next, skillFile);
-      return true;
     });
     if (!landed) return yield* Effect.fail(changed());
-    yield* attempt('the change could not be written', () => {
-      const history = input.history.trim();
-      if (!fs.readFileSync(historyFile, 'utf8').includes(history)) fs.appendFileSync(historyFile, `\n${history}\n`);
-      fs.mkdirSync(path.dirname(exampleFile), { recursive: true });
-      fs.writeFileSync(exampleFile, input.example.text);
-      fs.writeFileSync(caseFile, input.evalCase.json);
-    });
-    return { skill: input.skill, beforeSha: before.sha, afterSha: shaOf(input.newText), wordsBefore: words(before.text), wordsAfter: words(input.newText), files: [skillFile, historyFile, exampleFile, caseFile] };
+    return { skill: input.skill, beforeSha: before.sha, afterSha: shaOf(input.newText), wordsBefore: words(before.text), wordsAfter: words(input.newText), files: [...originals.map(write => write.file), historyFile, exampleFile, caseFile] };
   }
 
   *confirmSynced(input: { readonly skill: string; readonly since: number; readonly afterSha: string }): Effect.fn.Return<string, SkillFilesError | SkillChangedError> {

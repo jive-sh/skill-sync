@@ -37,10 +37,12 @@ import path from 'node:path';
 import { Jev } from '../jev/interface';
 import { Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
-import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, SkillFiles, type SkillEdit, type SkillSection } from '../skills/skill-text';
+import { applyEdits, lineBudgetOf, pointedSections, sectionsOf, sentencesRemoved, shaOf, SkillFiles, type SkillEdit, type SkillSection } from '../skills/skill-text';
 import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
+import { detectRuleRelations, findRelatedExcerpts } from './rule-relations';
+import { findContradictingCases, findSupersession, quotedDirective, type Supersession } from './supersession';
 import { canRetryWithAlternate, retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
@@ -81,6 +83,8 @@ const Drafted = Schema.Struct({
   skill: Schema.String, draftedOn: Schema.String, file: Schema.String,
   candidates: Schema.Array(Schema.Struct({ summary: Schema.String, applies: Schema.Boolean, why: Schema.String })),
   costUsd: Schema.Finite,
+  supersession: EvalCase.fields.supersession,
+  supersessionScope: Schema.optionalKey(Schema.String),
 });
 const Chosen = Schema.Struct({ cases: Schema.Array(Schema.String), considered: Schema.Finite });
 const Calibration = Schema.Struct({
@@ -107,9 +111,18 @@ export type Outcome = typeof Outcome.Type;
 
 /** What Draft writes for one item, as the model returns it. */
 const DraftReply = Schema.Struct({
-  candidates: Schema.Array(Schema.Struct({ summary: Schema.String, edits: Schema.Array(Schema.Struct({ find: Schema.String, replace: Schema.String })) })),
+  candidates: Schema.Array(Schema.Struct({
+    summary: Schema.String,
+    edits: Schema.Array(Schema.Struct({ find: Schema.String, replace: Schema.String })),
+    companion_edits: Schema.optionalKey(Schema.Array(Schema.Struct({
+      skill: Schema.String,
+      edits: Schema.Array(Schema.Struct({ find: Schema.String, replace: Schema.String })),
+    }))),
+  })),
   history: Schema.String,
   example: Schema.Struct({ name: Schema.String, text: Schema.String }),
+  superseding_quote: Schema.optionalKey(Schema.String),
+  superseding_behavior: Schema.optionalKey(Schema.String),
   eval_case: Schema.Struct({ his_question: Schema.String, original_reply: Schema.String, his_reaction: Schema.String, state_before: Schema.Array(Schema.String), wanted: Schema.String, went_wrong: Schema.String }),
 });
 type DraftReply = typeof DraftReply.Type;
@@ -162,15 +175,24 @@ const KEPT_REQUIREMENT_CUT = 0.5;
  * rule he set needs his yes (autonomous-skill-refinement § 3 rule 4); on 2026-11-20 a candidate that moved his numbering
  * rule out of senior-swe "with" an edit to agentic-collaboration installed the deletion alone, as a change to one skill does.
  */
-const checkCandidate = (input: { readonly current: string; readonly elsewhere: string; readonly edits: ReadonlyArray<SkillEdit> }) => Effect.gen(function* () {
+const checkCandidate = (input: { readonly current: string; readonly elsewhere: string; readonly edits: ReadonlyArray<SkillEdit>; readonly supersession?: Supersession }) => Effect.gen(function* () {
   const applied = applyEdits(input.current, input.edits);
   if (Result.isFailure(applied)) return { applies: false, why: applied.failure };
   const removed = sentencesRemoved({ before: input.current, after: applied.success, elsewhere: input.elsewhere });
   if (removed.length === 0) return { applies: true, why: 'applies' };
   const jev = yield* Jev;
   const asked = yield* jev.ask({
-    state: { removed_sentences: removed, text_that_replaced_them: input.edits.map((e) => e.replace).join('\n\n') },
-    questions: Object.fromEntries(removed.map((sentence, i) => [`kept_${i}`, { type: 'noul' as const, instructions: { question: 'Does the text that replaced them still require what this removed sentence requires?', focus: sentence } }])),
+    state: {
+      removed_sentences: removed,
+      text_that_replaced_them: input.edits.map((e) => e.replace).join('\n\n'),
+      ...(input.supersession === undefined ? {} : {
+        newer_order: input.supersession.rule.text,
+        confirmed_conflicts: input.supersession.contradictions.map(r => r.excerpt),
+      }),
+    },
+    questions: Object.fromEntries(removed.map((sentence, i) => [`kept_${i}`, { type: 'noul' as const, instructions: { question: input.supersession === undefined
+      ? 'Does the text that replaced them still require what this removed sentence requires?'
+      : 'Does the replacement preserve every part of this sentence except the part directly contradicted by the newer order? A part can be omitted only when it is required by a confirmed conflict and directly incompatible with the newer order. Preserve the rest of a mixed sentence.', focus: sentence } }])),
   });
   yield* recordJevSpend('draft kept rules', asked.model, asked.inputTokens, asked.outputTokens);
   const lost = removed.filter((_, i) => (asked.answers[`kept_${i}`] as number) < KEPT_REQUIREMENT_CUT);
@@ -231,11 +253,12 @@ export interface DraftInput {
   readonly examples: ReadonlyArray<string>;
   readonly skill: string;
   readonly skillText: string;
+  readonly relatedExcerpts?: ReadonlyArray<{ readonly skill: string; readonly section: string; readonly excerpt: string }>;
 }
 
 /** Draft's system prompt: the rules for changing skills, from the skill that owns them. Pure. */
 export const draftSystem = (howToChange: string): string =>
-  `You maintain Alex's skills: the rules every agent working for him loads. You change one skill's text for one piece of his feedback. These are the rules for changing skills, from the skill that owns them (${OWNING_SKILL}):\n\n${howToChange}`;
+  `You maintain Alex's skills: the rules every agent working for him loads. Place each rule in its owning skill and update conflicting instructions in companion skills when the feedback supersedes them. These are the rules for changing skills, from the skill that owns them (${OWNING_SKILL}):\n\n${howToChange}`;
 
 const draftContext = (input: DraftInput): ReadonlyArray<string> => [
   `The feedback item, as the agent that received it handed it over:\n${input.itemText}`,
@@ -244,9 +267,13 @@ const draftContext = (input: DraftInput): ReadonlyArray<string> => [
   `The skill's example files, by name: ${input.examples.join(', ')}`,
   `The skill ${input.skill}'s whole text now:\n<<<SKILL\n${input.skillText}\nSKILL>>>`,
   lineBudgetLine(input.skillText),
+  input.relatedExcerpts?.length ? `Relevant excerpts in other skills. Only update an excerpt whose instruction itself conflicts with this newer order; plain references can stay:\n${JSON.stringify(input.relatedExcerpts)}` : '',
+
+  'An explicit newer order from Alex supersedes only the behavior it directly contradicts. Replace the old instruction in place and update any conflicting references. Keep all unrelated requirements in a mixed paragraph. Do not leave a competing rule beside the new one.',
+
 ];
 
-const CANDIDATE_JSON = '{"summary": "the rule change in one sentence", "edits": [{"find": "...", "replace": "..."}]}';
+const CANDIDATE_JSON = '{"summary": "the rule change in one sentence", "edits": [{"find": "...", "replace": "..."}], "companion_edits": [{"skill":"other skill", "edits":[{"find":"...", "replace":"..."}]}]}';
 const EDITS_ASKED = 'each a list of exact replacements in that text: "find" must be copied exactly from the text and occur once.';
 
 /** Draft's first prompt for an item: candidates, the history entry, the example and the item's A/B case. Pure. */
@@ -261,7 +288,8 @@ export const draftPrompt = (input: DraftInput): string => [
   'The case tests the behavior his reaction is about, and nothing else. Set his_question at the moment that behavior is decided, and keep the task around it no bigger than that decision needs.'
     + ' Write wanted as only what his reaction asks for, in about his words: never a spec of the rest of the task (which files, how many tests, which fields), since the judge fails a reply on anything wanted lists.'
     + ' A reply that breaks his rule must fail it, and one that follows his rule must pass it whatever else it does well or badly.',
-  `Return only JSON: {"candidates": [${CANDIDATE_JSON}], "history": "...", "example": {"name": "topic-words.md", "text": "..."}, "eval_case": {"his_question": "his message that the agent acted on", "original_reply": "what the agent did and said", "his_reaction": "his exact words", "state_before": ["fact"], "wanted": "...", "went_wrong": "..."}}`,
+  'Omit companion_edits unless an explicit newer order changes an instruction in another skill. Only include exact replacements from that skill. If Alex explicitly changed an existing rule, provide superseding_quote with the exact clause in his quoted words in the handoff. Use superseding_behavior to spell out the single obligation or prohibition this exact clause states, with no additional requirements. Otherwise omit both fields.',
+  `Return only JSON: {"candidates": [${CANDIDATE_JSON}], "superseding_quote": "optional exact clause", "superseding_behavior": "optional plain rule from that clause", "history": "...", "example": {"name": "topic-words.md", "text": "..."}, "eval_case": {"his_question": "his message that the agent acted on", "original_reply": "what the agent did and said", "his_reaction": "his exact words", "state_before": ["fact"], "wanted": "...", "went_wrong": "..."}}`,
 ].filter(Boolean).join('\n\n');
 
 /**
@@ -280,7 +308,7 @@ export const reviseDraftPrompt = (input: DraftInput & {
   `Why none of them won: ${input.whyNoneWon}`,
   'Each failure above is a judge\'s reason for one reply written under one version of the skill: the current text or a candidate. A failure every version shares comes from text they all keep, which can be a rule other than the one the feedback names.'
     + ` Find the rules in the skill text that produce the failures, and write ${CANDIDATES} new candidate changes that remove them, ${EDITS_ASKED}`
-    + ' A candidate never drops or weakens a requirement he stated (the rules for changing skills); where passing the case would need that, its summary names the rule and his words that stand in the way.',
+    + ' Replace an old rule only where this item explicitly supersedes it. Preserve every other requirement, including the rest of mixed paragraphs.',
   `Return only JSON: {"candidates": [${CANDIDATE_JSON}]}`,
 ].filter(Boolean).join('\n\n');
 
@@ -369,8 +397,19 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const writer = yield* Writer;
     const target = yield* files.skillText(input.classified.skill);
     const howToChange = (yield* files.skillText(OWNING_SKILL)).text;
+    const itemText = yield* deps.intake.text(input.item);
+    const sections = yield* files.sections();
+    const otherSections = sections.filter(x => x.skill !== input.classified.skill);
+    const quotations = [...itemText.matchAll(/"([^"]+)"|“([^”]+)”/g)]
+      .flatMap(match => (match[1] ?? match[2] ?? '').split(/(?<=[.!?])\s+/))
+      .filter(quote => quote.trim().length > 14);
+    const refs = quotations.flatMap(quote => {
+      const rule = quotedDirective(input.item, itemText, quote);
+      return rule === null ? [] : findRelatedExcerpts(rule, otherSections);
+    });
+    const relatedExcerpts = [...new Map(refs.map(ref => [`${ref.section}\n${ref.excerpt}`, ref])).values()];
     const context: DraftInput = {
-      itemText: yield* deps.intake.text(input.item),
+      itemText, relatedExcerpts,
       section: input.classified.section, sectionConfidence: input.classified.sectionConfidence, kind: input.classified.kind,
       notes: yield* Effect.orElseSucceed(deps.platform.tasks.notesForAgent({ workflow: WORKFLOW, item: input.item }), () => ''),
       examples: yield* files.exampleNames(input.classified.skill),
@@ -386,12 +425,85 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const reply: DraftReply = earlier === null
       ? yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(DraftReply))(jsonIn(written.text)), (e) => `the draft was not the JSON asked for: ${e.message}`)
       : { ...earlier.reply, candidates: (yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(RevisedCandidates))(jsonIn(written.text)), (e) => `round ${input.round}'s draft was not the JSON asked for: ${e.message}`)).candidates };
-    const elsewhere = (yield* files.sections()).filter((x) => x.skill !== input.classified.skill).map((x) => x.text).join('\n');
+    const elsewhere = otherSections.map(x => x.text).join('\n');
+    // The candidate writer does not decide whether conflicting instructions may stay.
+    const quote = reply.superseding_quote;
+    let rule = quote === undefined ? null : quotedDirective(input.item, context.itemText, quote);
+    if (quote === undefined && quotations.length > 0) {
+      const jev = yield* Jev;
+      const choices = Object.fromEntries(quotations.map((text, i) => [`quote_${i}`, text]));
+      const selected = yield* jev.ask({
+        state: { feedback: context.itemText, section: input.classified.section, text_in_force: target.text },
+        questions: { supersedes: { type: 'choice', instructions: 'Choose the exact quoted directive from Alex that requires replacing a current instruction. Choose none for additions, repeats, unclear feedback, or historical and agent quotes.', criteria: { none: 'No explicit superseding order', ...choices } } },
+      });
+      yield* recordJevSpend('find superseding order', selected.model, selected.inputTokens, selected.outputTokens);
+      const selectedQuote = choices[selected.answers.supersedes.choice];
+      if (typeof selectedQuote === "string" && selected.answers.supersedes.confidence >= 0.75) {
+        rule = quotedDirective(input.item, context.itemText, selectedQuote);
+      }
+    }
+    const step = yield* AgentStep;
+    const onUsage = (usage: { model: string; inputTokens: number; outputTokens: number }) =>
+      recordJevSpend('rule supersession', usage.model, usage.inputTokens, usage.outputTokens).pipe(Effect.provideService(AgentStep, step));
+    const found = rule === null ? null : yield* findSupersession({
+      rule: reply.superseding_behavior === undefined ? rule : { ...rule, behavior: reply.superseding_behavior },
+      intake: itemText, sections, onUsage,
+    });
+    const change = found === null || found.contradictions.length === 0 ? undefined : found;
+    const supersession = change === undefined ? undefined : {
+      item: input.item,
+      quote: change.rule.text,
+      retiredCases: yield* findContradictingCases({ change, cases: yield* readCases(evalCasesFolder(deps.folders)), onUsage }),
+    };
     const file = path.join(runFolder(deps.folders, input.run), roundFile('draft', input.round));
     yield* writeJson(file, { ...reply, skill: input.classified.skill, draftedOn: target.sha, raw: written.text });
     return {
       skill: input.classified.skill, draftedOn: target.sha, file, costUsd: written.spend.costUsd,
-      candidates: yield* Effect.forEach(reply.candidates, (c) => Effect.map(checkCandidate({ current: target.text, elsewhere, edits: c.edits }), (checked) => ({ summary: c.summary, ...checked }))),
+      ...(supersession === undefined ? {} : { supersession, supersessionScope: shaOf(JSON.stringify(sections)) }),
+      candidates: yield* Effect.forEach(reply.candidates, c => Effect.gen(function* () {
+        const summary = c.summary;
+        if (quote !== undefined && rule === null) return { summary, applies: false, why: 'the superseding clause is not in the quoted feedback' };
+        const companions = c.companion_edits ?? [];
+        if (companions.length === 0 && change === undefined) {
+          return { summary, ...(yield* checkCandidate({ current: target.text, elsewhere, edits: c.edits })) };
+        }
+        if (change === undefined) return { summary, applies: false, why: 'companion edits require an explicit superseding order' };
+        const names = companions.map(companion => companion.skill);
+        const affected = new Set(change.contradictions.map(conflict => conflict.skill));
+        if (new Set(names).size !== names.length || names.some(name => name === target.skill || !affected.has(name))) {
+          return { summary, applies: false, why: 'each companion skill must contain a confirmed conflicting instruction and occur once' };
+        }
+        const edited = [{ skill: target.skill, edits: c.edits, before: target.text }, ...yield* Effect.forEach(
+          companions, companion => Effect.gen(function* () {
+            const skill = yield* files.skillText(companion.skill);
+            return { ...companion, before: skill.text };
+          }),
+        )];
+        const replacements = new Map<string, string>();
+        for (const { skill, edits, before } of edited) {
+          const applied = applyEdits(before, edits);
+          if (Result.isFailure(applied)) return { summary, applies: false, why: `${skill}: ${applied.failure}` };
+          replacements.set(skill, applied.success);
+        }
+        const proposedSections = [
+          ...sections.filter(section => !replacements.has(section.skill)),
+          ...[...replacements].flatMap(([skill, text]) => sectionsOf(skill, text)),
+        ];
+        for (const { skill, edits, before } of edited) {
+          const nearby = proposedSections.filter(section => section.skill !== skill).map(section => section.text).join('\n');
+          const checked = yield* checkCandidate({ current: before, elsewhere: nearby, edits, supersession: change });
+          if (!checked.applies) return { summary, applies: false, why: `${skill}: ${checked.why}` };
+        }
+        const remaining = yield* detectRuleRelations({ rule: change.rule, sections: proposedSections, onUsage });
+        const conflict = remaining.find(relation => relation.relation === 'contradicts');
+        if (conflict !== undefined) return {
+          summary, applies: false, why: `the new order still contradicts ${conflict.section}: ${conflict.excerpt}`,
+        };
+        if (!remaining.some(relation => relation.relation === 'restates' && relation.skill === target.skill)) {
+          return { summary, applies: false, why: 'the owning skill must state the replacement rule' };
+        }
+        return { summary, applies: true, why: 'applies' };
+      })),
     };
   });
 
@@ -509,15 +621,32 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const ab = (input: { readonly run: string; readonly drafted: typeof Drafted.Type; readonly chosen: typeof Chosen.Type; readonly item: string; readonly round: number; readonly currentTextReplies: string | null; readonly previousWriter?: string }) => Effect.gen(function* () {
     const writer = yield* Writer;
     const reply = yield* readJson<DraftReply>(input.drafted.file);
-    const current = (yield* (yield* SkillFiles).skillText(input.drafted.skill)).text;
+    const files = yield* SkillFiles;
+    const current = (yield* files.skillText(input.drafted.skill)).text;
+    if (input.drafted.supersessionScope !== undefined
+      && input.drafted.supersessionScope !== shaOf(JSON.stringify(yield* files.sections()))) {
+      return yield* Effect.fail('skills changed after the supersession check; draft again');
+    }
+    const companions = [...new Set(reply.candidates.flatMap((candidate, index) =>
+      input.drafted.candidates[index]?.applies ? (candidate.companion_edits ?? []).map(edit => edit.skill) : [],
+    ))];
+    const companionTexts = yield* Effect.forEach(companions, skill => Effect.gen(function* () { return yield* files.skillText(skill); }));
+    const textsFor = (version: number) => companionTexts.map(({ skill, text }) => {
+      const change = reply.candidates[version - 1]?.companion_edits?.find(edit => edit.skill === skill);
+      return `# Skill: ${skill}\n\n${change === undefined ? text : Result.getOrThrow(applyEdits(text, change.edits))}`;
+    });
     const all = yield* readCases(evalCasesFolder(deps.folders));
-    const cases = [...all.filter((c) => input.chosen.cases.includes(c.id)), itemCase(reply, `this item (${input.item})`)];
+    const retired = new Set([
+      ...all.flatMap(c => c.supersession?.retiredCases ?? []),
+      ...(input.drafted.supersession?.retiredCases ?? []),
+    ].map(caseRef => caseRef.sha));
+    const cases = [...all.filter(c => input.chosen.cases.includes(c.id) && !retired.has(shaOf(JSON.stringify(c)))), itemCase(reply, `this item (${input.item})`)];
     const compared = (selected: IWriter, tool?: string) => Effect.gen(function* () {
       const reuse = input.currentTextReplies !== null && tool === input.previousWriter;
       const reused = reuse ? (yield* readJson<ReadonlyArray<WrittenReply>>(input.currentTextReplies!)).filter(w => w.version === 0) : [];
       const jobs = abJobs({ reply, drafted: input.drafted, current, cases }).filter(j => reused.length === 0 || j.version !== 0);
       const written = yield* batch(jobs, j => Effect.map(
-        writeWithSpend(selected, `${input.round === 1 ? '' : `round ${input.round} `}${j.c.id} v${j.version} s${j.sample}`, { system: writerSystem(input.drafted.skill, j.text), prompt: writerPrompt(j.c) }),
+        writeWithSpend(selected, `${input.round === 1 ? '' : `round ${input.round} `}${j.c.id} v${j.version} s${j.sample}`, { system: writerSystem(input.drafted.skill, [j.text, ...textsFor(j.version)].join('\n\n')), prompt: writerPrompt(j.c) }),
         (w: Written) => ({ case: j.c, version: j.version, sample: j.sample, reply: w.text, costUsd: w.spend.costUsd }),
       ));
       return { reused, written, ...(tool === undefined ? {} : { writer: tool }) };
@@ -586,10 +715,20 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     if (winner === undefined) return yield* Effect.fail(`Draft wrote no candidate ${input.winner}`);
     // Chosen once, so a retry rewrites this case instead of taking the next free number.
     const caseFile = nextCaseFile(fs.readdirSync(evalCasesFolder(deps.folders)));
-    const evalCase = itemCase(reply, caseFile.replace(/\.json$/, ''));
+    const evalCase = {
+      ...itemCase(reply, caseFile.replace(/\.json$/, '')),
+      ...(input.drafted.supersession === undefined ? {} : { supersession: input.drafted.supersession }),
+    };
     for (let tries = 1; ; tries++) {
       const current = yield* files.skillText(input.drafted.skill);
       const rebased = current.sha !== input.drafted.draftedOn;
+      if (input.drafted.supersession !== undefined && (rebased || input.drafted.supersessionScope !== shaOf(JSON.stringify(yield* files.sections())))) {
+        return yield* Effect.fail('skills changed after the supersession was checked; a fresh comparison is needed');
+      }
+      const companionWrites = yield* Effect.forEach(winner.companion_edits ?? [], companion => Effect.gen(function* () {
+        const original = yield* files.skillText(companion.skill);
+        return { skill: companion.skill, onSha: original.sha, newText: Result.getOrThrow(applyEdits(original.text, companion.edits)) };
+      }));
       const applied = rebased
         ? yield* checkCandidate({ current: current.text, elsewhere: (yield* files.sections()).filter((x) => x.skill !== input.drafted.skill).map((x) => x.text).join('\n'), edits: winner.edits })
         : { applies: true, why: 'applies' };
@@ -597,16 +736,19 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const newText = Result.getOrThrow(applyEdits(current.text, winner.edits));
       const before = Date.now();
       const attempt = yield* Effect.result(Effect.gen(function* () {
-        const installed = yield* files.install({ skill: input.drafted.skill, onSha: current.sha, newText, history: reply.history, example: reply.example, evalCase: { file: caseFile, json: JSON.stringify(evalCase, null, 1) } });
+        const installed = yield* files.install({ skill: input.drafted.skill, onSha: current.sha, newText, companionWrites, history: reply.history, example: reply.example, evalCase: { file: caseFile, json: JSON.stringify(evalCase, null, 1) } });
         const syncListLine = yield* files.confirmSynced({ skill: input.drafted.skill, since: before, afterSha: installed.afterSha });
-        return { installed, syncListLine };
+        const companionSyncLines = yield* Effect.forEach(companionWrites, write => Effect.gen(function* () {
+          return yield* files.confirmSynced({ skill: write.skill, since: before, afterSha: shaOf(write.newText) });
+        }));
+        return { installed, syncListLine, companionSyncLines };
       }));
       if (Result.isFailure(attempt)) {
         if (attempt.failure._tag === 'SkillChangedError' && tries < INSTALL_TRIES) continue;
         return yield* Effect.fail(attempt.failure.reason);
       }
-      const { installed, syncListLine } = attempt.success;
-      yield* deps.intake.recordInstalled(input.item, { item: input.item, run: input.run, rule: winner.summary, draftedOn: input.drafted.draftedOn, rebased, ...installed, syncListLine, at: new Date().toISOString() });
+      const { installed, syncListLine, companionSyncLines } = attempt.success;
+      yield* deps.intake.recordInstalled(input.item, { item: input.item, run: input.run, rule: winner.summary, draftedOn: input.drafted.draftedOn, rebased, ...(input.drafted.supersession === undefined ? {} : { supersession: input.drafted.supersession }), ...installed, syncListLine, ...(companionSyncLines.length === 0 ? {} : { companionSyncLines }), at: new Date().toISOString() });
       return { skill: installed.skill, wordsBefore: installed.wordsBefore, wordsAfter: installed.wordsAfter, files: installed.files, rebased, syncListLine };
     }
   });
@@ -720,7 +862,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       }
       chosen = chosen ?? (yield* CHOOSE.run(choose(classified)));
       // Replies to a text that has changed since (another machine's edit pulled between rounds) are not this text's: written again.
-      const reuse = currentText !== null && currentText.sha === drafted.draftedOn ? currentText : null;
+      const reuse = drafted.supersession === undefined && currentText !== null && currentText.sha === drafted.draftedOn ? currentText : null;
       const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies, ...(reuse?.writer === undefined ? {} : { previousWriter: reuse.writer }) }), call);
       const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null || replies.reused === false ? null : reuse.verdicts }), call);
       if (ranked.winner !== null) {

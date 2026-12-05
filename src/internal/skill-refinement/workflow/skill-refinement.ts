@@ -41,7 +41,7 @@ import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, Ski
 import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
-import { canRetryWithAlternate, RETRY_AFTER_SECONDS, retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
+import { canRetryWithAlternate, retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
 /** What the workflow does, in a line: its definition's description and the dashboard's top level. */
@@ -93,9 +93,13 @@ const Ranked = Schema.Struct({
   file: Schema.String,
   versions: Schema.Array(Schema.Struct({ version: Schema.String, passes: Schema.Finite, of: Schema.Finite, score: Schema.Finite, losesTo: Schema.Array(Schema.String) })),
   winner: Schema.NullOr(Schema.Finite),
-  baselinePassesOwnCase: Schema.optionalKey(Schema.Boolean),
   why: Schema.String,
 });
+/**
+ * The outcome 0.10.4 to 0.14.0 noted, blocking the item's task, when the current skill failed the item's own case. Every
+ * feedback item is one the current skill fails, so from 2026-12-02 to 2026-12-05 it held nearly all of them and none
+ * installed. No run notes it now; a task still blocked on it is requeued at once (`retryFallsDue`).
+ */
 const HELD_BASELINE = "A/B held: the current skill did not pass the item's own case";
 const InstalledStep = Schema.Struct({ skill: Schema.String, wordsBefore: Schema.Finite, wordsAfter: Schema.Finite, files: Schema.Array(Schema.String), rebased: Schema.Boolean, syncListLine: Schema.String });
 export const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
@@ -254,6 +258,9 @@ export const draftPrompt = (input: DraftInput): string => [
     + ' Give it the request to act on, not a note saying the request is unavailable. In state_before, include any earlier requirements still in force and the concrete facts, figures or links it will need to act or reply without guessing.'
     + ' If the handoff lacks a necessary detail, use a clearly hypothetical fixture that exercises the same requirement. Keep fixture values out of the history and the example of what actually happened.'
     + ' Keep the expected behavior and the original mistake out of state_before. The judge gets those separately as wanted and went_wrong.',
+  'The case tests the behavior his reaction is about, and nothing else. Set his_question at the moment that behavior is decided, and keep the task around it no bigger than that decision needs.'
+    + ' Write wanted as only what his reaction asks for, in about his words: never a spec of the rest of the task (which files, how many tests, which fields), since the judge fails a reply on anything wanted lists.'
+    + ' A reply that breaks his rule must fail it, and one that follows his rule must pass it whatever else it does well or badly.',
   `Return only JSON: {"candidates": [${CANDIDATE_JSON}], "history": "...", "example": {"name": "topic-words.md", "text": "..."}, "eval_case": {"his_question": "his message that the agent acted on", "original_reply": "what the agent did and said", "his_reaction": "his exact words", "state_before": ["fact"], "wanted": "...", "went_wrong": "..."}}`,
 ].filter(Boolean).join('\n\n');
 
@@ -559,7 +566,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const file = path.join(runFolder(deps.folders, input.run), roundFile('judged', input.round));
     yield* writeJson(file, { judged, ranked });
     // The outcome note the next Draft of this item reads: with no winner, why each failing reply failed, so it can aim there.
-    const failures = failureReasons(ranked.baselinePassesOwnCase ? judged : judged.filter(j => j.version === 0 && j.caseId.startsWith('this item')));
+    const failures = failureReasons(judged);
     const result = ranked.winner === null && failures.length > 0 ? `${ranked.why}. Why replies failed: ${failures.join(' | ')}` : ranked.why;
     const why = actions.calibration === '' ? result : actions.calibration + '. ' + result;
     return { file, ...ranked, why };
@@ -616,11 +623,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     let due = false;
     for (const id of yield* deps.intake.open()) {
       const newest = (yield* outcomesOf(id)).at(-1);
-      if (newest?.why.startsWith(HELD_BASELINE) && newest.at + RETRY_AFTER_SECONDS <= input.to) {
+      if (newest?.why.startsWith(HELD_BASELINE)) {
         const task = { workflow: WORKFLOW, item: id };
         const status = yield* deps.platform.tasks.statusOf(task);
         if (status.status === 'blocked' && status.noted.why === HELD_BASELINE) {
-          yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: JUDGE.name }, why: 'Retry the invalid A/B round with a fresh case and samples' });
+          yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: JUDGE.name }, why: 'Run again: 0.10.4 to 0.14.0 held every item whose current skill failed its own case' });
+          due = true;
         }
       }
       const at = newest === undefined ? null : retryAt(newest);
@@ -659,7 +667,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       }
       return out as ReadonlyMap<string, { readonly fingerprint: string }>;
     }), () => new Map()),
-    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished, ...(o.outcome.startsWith(HELD_BASELINE) ? { blocked: HELD_BASELINE } : {}) }]),
+    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'each run' },
       { from: PICK.name, to: CALIBRATE.name, when: 'an item picked' },
@@ -673,7 +681,6 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       { from: DRAFT.name, to: RUN_ENDS, when: 'no candidate applies in the last round' },
       { from: CHOOSE.name, to: AB.name, when: 'always' },
       { from: AB.name, to: JUDGE.name, when: 'always' },
-      { from: JUDGE.name, to: RUN_ENDS, when: "the current skill failed the item's own case: hold the item for a fresh run" },
       { from: JUDGE.name, to: INSTALL.name, when: 'a candidate wins' },
       { from: JUDGE.name, to: DRAFT.name, when: 'no candidate wins, and a round is left: the next reads why each reply failed' },
       { from: JUDGE.name, to: RUN_ENDS, when: 'no candidate wins in the last round' },
@@ -716,9 +723,6 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const reuse = currentText !== null && currentText.sha === drafted.draftedOn ? currentText : null;
       const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies, ...(reuse?.writer === undefined ? {} : { previousWriter: reuse.writer }) }), call);
       const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null || replies.reused === false ? null : reuse.verdicts }), call);
-      // An in-flight run can resume from a Judge result written before it stored the baseline decision.
-      const baselinePasses = ranked.baselinePassesOwnCase ?? rank((yield* readJson<{ readonly judged: ReadonlyArray<Judged> }>(ranked.file)).judged).baselinePassesOwnCase;
-      if (!baselinePasses) return { item, outcome: `${HELD_BASELINE}. ${ranked.why}`, finished: false };
       if (ranked.winner !== null) {
         const installed = yield* INSTALL.run(install({ item, run, drafted, winner: ranked.winner }));
         return { item, outcome: `installed in ${installed.skill} (${installed.wordsBefore} to ${installed.wordsAfter} words)${round === 1 ? '' : `, from draft ${round}`}`, finished: true };
@@ -765,13 +769,10 @@ export const rank = (judged: ReadonlyArray<{ readonly caseId: string; readonly v
     losesTo: v === 0 ? [] : caseIds.filter((c) => passesCase(0, c) && !passesCase(v, c)),
   }));
   const ownCase = caseIds.find((c) => c.startsWith('this item'));
-  const baselinePassesOwnCase = ownCase !== undefined && passesCase(0, ownCase);
-  const eligible = baselinePassesOwnCase
-    ? versions.filter((v) => v !== 0 && rows[versions.indexOf(v)]!.losesTo.length === 0 && passesCase(v, ownCase))
-    : [];
+  const eligible = versions.filter((v) => v !== 0 && rows[versions.indexOf(v)]!.losesTo.length === 0 && (ownCase === undefined || passesCase(v, ownCase)));
   const best = eligible.sort((a, b) => rows[versions.indexOf(b)]!.passes - rows[versions.indexOf(a)]!.passes || rows[versions.indexOf(b)]!.score - rows[versions.indexOf(a)]!.score)[0];
-  const why = !baselinePassesOwnCase ? 'the current skill failed the feedback case' : best === undefined
+  const why = best === undefined
     ? `no candidate passes the item's own case without failing a case the current text passes (${rows.map((r) => `${r.version}: ${r.passes}/${r.of}`).join(', ')})`
     : `candidate ${best} passes ${rows[versions.indexOf(best)]!.passes} of ${caseIds.length} cases, the current text ${rows[0]!.passes}`;
-  return { versions: rows, winner: best ?? null, why, baselinePassesOwnCase };
+  return { versions: rows, winner: best ?? null, why };
 };

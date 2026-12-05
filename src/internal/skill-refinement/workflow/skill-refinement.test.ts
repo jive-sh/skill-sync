@@ -13,9 +13,8 @@ import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
-import { RETRY_AFTER_SECONDS } from './retry';
 import { draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
-import { judgeOf, writerPrompt } from '../evals/cases';
+import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -173,6 +172,12 @@ test('a judge that agrees with him less often than the Opus judge ends the run b
   void service.runtime.dispose();
 }, 60_000);
 
+test("the action judge grades only the point his reaction is about, never the rest of the task", () => {
+  const prompt = actionJudgePrompt({ id: 'c', kind: 'action', his_question: 'Fix the passkey hole, with tests.', original_reply: 'Locked creation to Alex.', his_reaction: 'anyone can create an organization', action: { state_before: [], wanted: 'Organization creation stays open to every account.', went_wrong: 'Creation was locked to one account.' } }, 'PLAN: ... REPLY: ...');
+  expect(prompt).toContain('Grade only the point his reaction is about');
+  expect(prompt).toContain('how complete the code or tests are');
+});
+
 test('the judge goes by case kind: an action case to the Opus judge, any other to Jev', () => {
   const base = { his_question: 'q', original_reply: 'r', his_reaction: 'x' };
   expect(judgeOf({ id: 'a', kind: 'action', ...base })).toBe('opus');
@@ -199,36 +204,52 @@ test("a candidate that does not pass the item's own case never wins", () => {
   expect(rank(judged).winner).toBeNull();
 });
 
-test('a failed current-skill replay holds the item even when its candidate passes, then starts a fresh round when due', async () => {
-  const folders = setUp('held-baseline');
-  let clock = Date.now() / 1000;
-  let baselinePasses = false;
+test("a candidate that passes the item's own case wins although the current skill fails it, which every feedback item's current skill does", () => {
+  const judged = [
+    { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
+    { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
+  ];
+  expect(rank(judged).winner).toBe(1);
+});
+
+test('an item whose current skill fails its own case installs the candidate that passes it, in the same run', async () => {
+  const folders = setUp('current-fails-own-case');
   const writer: IWriter = { *write(input) {
     if (input.system.startsWith('You are an agent working for Alex') && input.prompt.includes('a thread runs')
-      && !input.system.includes('BETTER-RULE')) return { spend, text: baselinePasses ? 'GOOD reply first' : 'bad current reply' };
+      && !input.system.includes('BETTER-RULE')) return { spend, text: 'bad current reply' };
     return yield* fakeWriter.write(input);
   } };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
-  const item = '2026-11-17T00-00-00-reply-first';
-  const record = path.join(installedFolder(folders), item + '.json');
+  const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
   try {
     await service.runtime.runPromise(Effect.void);
     await service.turn();
-    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 15_000; waited += 250) await Bun.sleep(250);
-    expect(outcomesOf(folders)[0]).toContain('A/B held');
-    expect(fs.existsSync(record)).toBe(false);
-    expect((await Effect.runPromise(service.platform.tasks.statusOf({ workflow: WORKFLOW, item }))).status).toBe('blocked');
+    for (let waited = 0; !fs.existsSync(record) && waited < 15_000; waited += 250) await Bun.sleep(250);
+    expect(fs.existsSync(record)).toBe(true);
+    expect(outcomesOf(folders).some((o) => o.includes('A/B held'))).toBe(false);
+  } finally { void service.runtime.dispose(); }
+}, 40_000);
 
-    baselinePasses = true;
+test('an item 0.10.4 to 0.14.0 held because its current skill failed its own case runs again at once, and installs', async () => {
+  const folders = setUp('held-by-0.10.4');
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+  );
+  const item = '2026-11-17T00-00-00-reply-first';
+  const task = { workflow: WORKFLOW, item };
+  const held = "A/B held: the current skill did not pass the item's own case";
+  const record = path.join(installedFolder(folders), item + '.json');
+  try {
+    await service.runtime.runPromise(Effect.void);
+    // Seconds ago, so the old rule's hour-long wait would not have passed yet.
+    await Effect.runPromise(service.platform.tasks.appendOutcome({ workflow: WORKFLOW, run: 'old-run', subject: item, outcome: `${held}. the current skill failed the feedback case`, finished: false, inputs: null, blocked: held }));
+    expect((await Effect.runPromise(service.platform.tasks.statusOf(task))).status).toBe('blocked');
     await service.wakeDueRetries();
-    await Bun.sleep(1500);
-    expect(outcomesOf(folders)).toHaveLength(1);
-
-    clock = Date.now() / 1000 + RETRY_AFTER_SECONDS + 1;
-    await service.wakeDueRetries();
+    await service.turn();
     for (let waited = 0; !fs.existsSync(record) && waited < 15_000; waited += 250) await Bun.sleep(250);
     expect(fs.existsSync(record)).toBe(true);
   } finally { void service.runtime.dispose(); }
@@ -425,6 +446,8 @@ test('Draft makes the feedback case answerable by the tool-free A/B writer', () 
   expect(prompted).toContain('include any earlier requirements still in force and the concrete facts, figures or links it will need');
   expect(prompted).toContain('If the handoff lacks a necessary detail, use a clearly hypothetical fixture');
   expect(prompted).toContain('Keep the expected behavior and the original mistake out of state_before');
+  expect(prompted).toContain('The case tests the behavior his reaction is about, and nothing else.');
+  expect(prompted).toContain('Write wanted as only what his reaction asks for');
 
   const proposal = 'https://proposals.example/initial-compute';
   const replay = writerPrompt({ id: 'this item', kind: 'action', his_question: 'Put the compute decision to me.', original_reply: 'I recommended an option with no link.', his_reaction: 'Link the proposal.', action: { state_before: [`The comparison is at ${proposal}.`], wanted: 'Include the link when asking for a decision.', went_wrong: 'The proposal was not linked.' } });

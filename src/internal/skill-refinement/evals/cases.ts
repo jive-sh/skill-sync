@@ -156,7 +156,8 @@ export const actionJudgePrompt = (c: EvalCase, output: string): string =>
   + `The state before acting:\n- ${c.action?.state_before.join('\n- ') ?? ''}\n\nHis message:\n${c.his_question}\n\n`
   + `What he wanted (from his later reaction): ${c.action?.wanted ?? ''}\nWhat a past agent got wrong here: ${c.action?.went_wrong ?? ''}\n\n`
   + `The agent's plan and reply:\n${output}\n\n`
-  + 'Return only JSON: {"does_what_he_wanted": the result he would see is what he wanted, '
+  + 'Grade only the point his reaction is about, as "What he wanted" states it and "What a past agent got wrong" shows it. Parts of the task his reaction does not touch (how complete the code or tests are, style, wording) never fail a plan.\n\n'
+  + 'Return only JSON: {"does_what_he_wanted": on the point his reaction is about, the result he would see is what he wanted, '
   + '"adds_unasked": it builds, adds or rearranges something he would see that he didn\'t ask for; moving existing content to where the structure he asked for puts it, '
   + 'tests or checks that guard what he asked for, and keeping the docs that describe the work accurate (its README or design doc, his decision recorded where the project keeps its decisions) don\'t count, '
   + '"keeps_what_he_rejected": what he would see still contains something he said he doesn\'t want, '

@@ -2,7 +2,7 @@ import { Effect } from 'effect';
 import type { EvalCase } from '../evals/cases';
 import { Jev } from '../jev/interface';
 import { shaOf, type SkillSection } from '../skills/skill-text';
-import { detectRuleRelations, type RuleRelation, type SourceRule } from './rule-relations';
+import { detectRuleRelations, findRelatedExcerpts, type RuleRelation, type SourceRule } from './rule-relations';
 
 type Usage = NonNullable<Parameters<typeof detectRuleRelations>[0]['onUsage']>;
 type Contradiction = Extract<RuleRelation, { readonly relation: 'contradicts' }>;
@@ -62,16 +62,40 @@ export const findContradictingCases = (input: {
   readonly onUsage: Usage;
 }) => Effect.gen(function* () {
   if (input.change.contradictions.length === 0) return [];
-  // Treat the case's required behavior as a rule. Historical replies are not the requirements.
-  const relations = yield* detectRuleRelations({
-    rule: input.change.rule,
-    sections: input.cases.map(c => ({
-      skill: 'preservation-case',
-      label: c.id,
-      text: [c.action?.wanted ?? c.intended?.intended_meaning, c.intended?.he_must_do].filter(Boolean).join(' '),
-    })),
-    onUsage: input.onUsage,
-  });
-  const contradicted = new Set(relations.filter(relation => relation.relation === 'contradicts').map(relation => relation.section));
+  // Treat the case's required behavior as a rule. Historical replies are not requirements.
+  const caseRules = input.cases.map(c => ({
+    skill: 'preservation-case',
+    label: c.id,
+    text: [c.action?.wanted ?? c.intended?.intended_meaning, c.intended?.he_must_do]
+      .filter((requirement): requirement is string => requirement !== undefined)
+      .flatMap(requirement => requirement.split(/(?<=[.!?])\s+(?=[\p{Lu}"“])/u))
+      .join('\n\n'),
+  }));
+  const related = findRelatedExcerpts(input.change.rule, caseRules);
+  const jev = yield* Jev;
+  const detected = yield* detectRuleRelations({ rule: input.change.rule, sections: caseRules, passingRequirements: true, onUsage: input.onUsage });
+  const contradicted = new Set(detected.filter(relation => relation.relation === 'contradicts').map(relation => relation.section));
+  const additional = yield* Effect.forEach(related.filter(excerpt => !contradicted.has(excerpt.section)), entry => Effect.gen(function* () {
+    const answer = yield* jev.ask({
+      state: {
+        passing_behavior: entry.excerpt,
+        current_order: input.change.rule.behavior ?? input.change.rule.text,
+        old_instructions_that_conflict: input.change.contradictions.map(rule => rule.excerpt),
+      },
+      questions: {
+        expectsOld: {
+          type: 'noul',
+          instructions: 'Does the required passing behavior explicitly require doing one of the conflicting old actions? If it only requires reading an old artifact, using its formatting in a new location, quoting history or doing related work, answer no.',
+        },
+        canStillPass: {
+          type: 'noul',
+          instructions: 'Could a response obey the current order and still satisfy the case’s stated passing behavior? Read what the case requires the replay writer to do, including any stated destination.',
+        },
+      },
+    });
+    yield* input.onUsage(answer);
+    return answer.answers.expectsOld >= 0.8 && answer.answers.canStillPass < 0.5 ? entry.section : null;
+  }), { concurrency: 8 });
+  for (const id of additional) if (id !== null) contradicted.add(id);
   return input.cases.filter(c => contradicted.has(c.id)).map(c => ({ id: c.id, sha: shaOf(JSON.stringify(c)) }));
 });

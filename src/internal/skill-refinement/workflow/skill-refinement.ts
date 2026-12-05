@@ -228,6 +228,26 @@ const checkCandidate = (input: { readonly current: string; readonly elsewhere: s
     });
     yield* recordJevSpend('recheck changed clauses', narrow.model, narrow.inputTokens, narrow.outputTokens);
     lost = lost.filter((_, i) => (narrow.answers[`kept_${i}`] as number) < KEPT_REQUIREMENT_CUT);
+    if (lost.length > 0) {
+      const exact = lost.filter(sentence => supersession.contradictions.some(conflict =>
+        sentencesRemoved({ before: conflict.excerpt, after: '', elsewhere: '' }).includes(sentence),
+      ));
+      if (exact.length > 0) {
+        const obsolete = yield* jev.ask({
+          state: { new_order: supersession.rule.behavior ?? supersession.rule.text },
+          questions: Object.fromEntries(exact.map((sentence, i) => [`obsolete_${i}`, {
+            type: 'noul' as const,
+            instructions: {
+              question: 'Is the only obligation in this old sentence the behavior now prohibited by the new order? A detail about how or when to perform a prohibited action goes with that action. Say no if the sentence independently requires any other action or check.',
+              previous: sentence,
+            },
+          }])),
+        });
+        yield* recordJevSpend('identify wholly superseded clauses', obsolete.model, obsolete.inputTokens, obsolete.outputTokens);
+        const whollySuperseded = new Set(exact.filter((_, i) => (obsolete.answers[`obsolete_${i}`] as number) >= 0.8));
+        lost = lost.filter(sentence => !whollySuperseded.has(sentence));
+      }
+    }
   }
   return lost.length === 0
     ? { applies: true, why: 'applies' }
@@ -503,19 +523,21 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         if (change === undefined) return { summary, applies: false, why: 'companion edits require an explicit superseding order' };
         const names = companions.map(companion => companion.skill);
         const affected = new Set(change.contradictions.map(conflict => conflict.skill));
+        const known = new Set(otherSections.map(section => section.skill));
+        if (new Set(names).size !== names.length || names.some(name => !known.has(name))) {
+          return { summary, applies: false, why: 'each companion must be an existing different skill and occur once' };
+        }
         const targetConflicts = new Set(change.contradictions.filter(conflict => conflict.skill === target.skill).map(conflict => conflict.section));
-        for (const section of otherSections) {
-          if (pointedSections(section, sections).some(referenced => targetConflicts.has(referenced.label))) affected.add(section.skill);
-        }
-        if (new Set(names).size !== names.length || names.some(name => name === target.skill || !affected.has(name))) {
-          return { summary, applies: false, why: 'each companion skill must contain or point to a conflicting instruction and occur once' };
-        }
         const edited = [{ skill: target.skill, edits: c.edits, before: target.text }, ...yield* Effect.forEach(
           companions, companion => Effect.gen(function* () {
             const skill = yield* files.skillText(companion.skill);
-            return { ...companion, before: skill.text };
+            const pointed = pointedSections({ skill: skill.skill, label: skill.skill, text: skill.text }, sections);
+            return { ...companion, before: skill.text, relevant: affected.has(skill.skill) || pointed.some(section => targetConflicts.has(section.label)) };
           }),
         )];
+        if (edited.some(entry => 'relevant' in entry && !entry.relevant)) {
+          return { summary, applies: false, why: 'each companion skill must contain or point to a conflicting instruction' };
+        }
         const replacements = new Map<string, string>();
         for (const { skill, edits, before } of edited) {
           const applied = applyEdits(before, edits);

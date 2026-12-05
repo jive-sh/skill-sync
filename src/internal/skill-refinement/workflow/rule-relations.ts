@@ -62,6 +62,7 @@ const RELATION: ChoiceQuestion<'contradicts' | 'restates' | 'unrelated'> = {
 export const detectRuleRelations = (input: {
   readonly rule: SourceRule;
   readonly sections: ReadonlyArray<SkillSection>;
+  readonly passingRequirements?: boolean;
   readonly onUsage?: (usage: { readonly model: string; readonly inputTokens: number; readonly outputTokens: number }) => Effect.Effect<void>;
 }) => Effect.gen(function* () {
   const jev = yield* Jev;
@@ -91,7 +92,11 @@ export const detectRuleRelations = (input: {
     const { choice, probabilities } = answer.answers.relation;
     const probability = probabilities[choice];
     const { incompatible, directs_forbidden_behavior: direct, same_obligation: sameObligation } = answer.answers;
-    if (direct >= 0.65 && (incompatible >= 0.7 || (choice === 'contradicts' && probability >= 0.7))) {
+    const directConflict = direct >= 0.65 && (incompatible >= 0.7 || (choice === 'contradicts' && probability >= 0.7));
+    const corroboratedConflict = choice === 'contradicts' && probability >= 0.87 && incompatible >= 0.62;
+    const explicitCaseConflict = input.passingRequirements === true && choice === 'contradicts'
+      && probability >= 0.87 && incompatible >= 0.55 && direct >= 0.5;
+    if (directConflict || corroboratedConflict || explicitCaseConflict) {
       return { ...excerpt, relation: 'contradicts', probability: incompatible, contradictedClause: input.rule.text } as const;
     }
     return choice === 'restates' && probability >= 0.7 && sameObligation >= 0.75 && incompatible < 0.5

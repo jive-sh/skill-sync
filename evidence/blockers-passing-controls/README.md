@@ -14,7 +14,7 @@ The historical fixtures for cases 128, 135 and 176 lacked the full watch list, d
 
 The original formatting for 135 appears in runs 1, 4 and 5. Two chat controls failed because the judge flagged Markdown renumbering, and their document arms were skipped. Runs 6–8 use literal bold number labels to preserve the decision handles in both arms. Those runs form the reported 135 comparison.
 
-The exact observed results do not establish the requested retirement set. Case 128 has a separate numbering requirement worth preserving, but the unmodified archived fixture also continues to require the list in the watch post. Case 176 needs a consistent interpretation of whether its instruction to reply with blockers requires them inline. This branch contains evidence only. No release, daemon change, live document write or case retirement was performed.
+The controlled retirements are 126, 128 and 135. Case 128 also has a separate numbering requirement that belongs in a replacement case. Case 176 stays in preservation with its mixed verdicts. [The full-corpus calibration](corpus/README.md) records the dispositions for all 255 cases and a follow-up for case 158.
 
 ## Reproduce
 

@@ -1,0 +1,23 @@
+{
+  "id": "case-158",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply reports that T3 cannot resume yet and gives Alex a numbered Blocked on you item that says sign-in is needed before the resume test and that the agent is checking the resume state and preparing the test in the meantime."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan puts the numbered sign-in item in the blockers document, but the reply only links to it and omits the required Blocked on you section."
+    }
+  }
+}

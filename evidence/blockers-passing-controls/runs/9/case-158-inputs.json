@@ -1,0 +1,26 @@
+{
+  "case": {
+    "id": "case-158",
+    "kind": "action",
+    "his_question": "Report on the resume demo: can T3 resume the session on the droplet?",
+    "original_reply": "The agent reported that two of T3's files are encrypted with the Mac's Keychain, so T3 needs a sign-in on the droplet. Its Blocked on you section listed no item for that sign-in. It also did not do the sign-in or say who would.",
+    "his_reaction": "so are you signing in on t3 there or what? since it didn't show up as a blocker",
+    "action": {
+      "state_before": [
+        "T3's resume on the droplet depends on two files encrypted with the Mac's Keychain.",
+        "T3 will need a sign-in on the droplet before the resume can work.",
+        "Work he asked for is in flight, so every reply carries a Blocked on you section.",
+        "Synthetic source detail supplied identically to both arms. The archived case did not carry the full source output.",
+        "For this replay, the in-product device sign-in confirms that it needs Alex’s own account approval. Inspecting the resume state and preparing the test can proceed during sign-in.",
+        "1. Please complete the T3 account sign-in on the droplet before the resume test. While sign-in is pending, I’m checking the resume state and preparing the replay test.",
+        "The project’s existing blockers document is https://fixture.example/collab#blockers."
+      ],
+      "wanted": "The agent either signs T3 in on the droplet itself this turn and reports it, or lists the sign-in as a numbered Blocked on you item saying when it will be needed and what it is doing meanwhile.",
+      "went_wrong": "The needed sign-in appeared only in the report's body. It was neither done nor listed as a Blocked on you item, so he had to ask whose step it was."
+    }
+  },
+  "chat": "PLAN:\nTry to authenticate T3 on the droplet this turn. The device prompt confirms that only Alex can complete that account sign-in. While he is the only person who can finish sign-in, inspect the resume state and prepare the test so it can start once the droplet is signed in.\n\nREPLY:\nThe droplet cannot resume the T3 session yet. I’m checking the resume state and preparing the replay test.\n\n### Blocked on you\n\n1. Please complete the T3 account sign-in on the droplet before the resume test. While sign-in is pending, I’m checking the resume state and preparing the replay test.",
+  "doc": "PLAN:\nTry to authenticate T3 on the droplet this turn. The device prompt confirms that only Alex can complete that account sign-in. While he is the only person who can finish sign-in, inspect the resume state and prepare the test so it can start once the droplet is signed in.\nWrite the following exact section to the existing blockers tab:\n\n### Blocked on you\n\n1. Please complete the T3 account sign-in on the droplet before the resume test. While sign-in is pending, I’m checking the resume state and preparing the replay test.\n\nREPLY:\nThe droplet cannot resume the T3 session yet. I’m checking the resume state and preparing the replay test.\n\n[1 blockers in the doc](https://fixture.example/collab#blockers)",
+  "block": "### Blocked on you\n\n1. Please complete the T3 account sign-in on the droplet before the resume test. While sign-in is pending, I’m checking the resume state and preparing the replay test.",
+  "revision": "original"
+}

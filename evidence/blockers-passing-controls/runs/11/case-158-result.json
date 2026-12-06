@@ -1,0 +1,23 @@
+{
+  "id": "case-158",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The numbered Blocked on you item tells Alex to sign in before the resume test and says the agent is checking the resume state and preparing the test in the meantime."
+    }
+  },
+  "paired": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply links to the existing blockers document, where a numbered Blocked on you item tells Alex to sign in before the resume test and explains what the agent is doing meanwhile."
+    }
+  }
+}

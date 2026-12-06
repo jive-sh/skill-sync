@@ -1,0 +1,23 @@
+{
+  "id": "case-158",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply lists Alex’s required droplet sign-in as a numbered Blocked on you item and says it is needed before the resume test, while the agent checks the resume state and prepares the replay."
+    }
+  },
+  "paired": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The linked blockers document lists Alex’s sign-in as a numbered Blocked on you item and states that it is needed before the resume test while the agent checks the resume state and prepares the replay."
+    }
+  }
+}

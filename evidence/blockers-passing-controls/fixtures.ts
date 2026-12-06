@@ -43,6 +43,14 @@ export const fixtures = {
     ],
     facts: ['Rereading the design doc and source threads yields these four exact questions and options. All remain open.'],
   },
+  'case-158': {
+    plan: 'Try to authenticate T3 on the droplet this turn. The device prompt confirms that only Alex can complete that account sign-in. While he is the only person who can finish sign-in, inspect the resume state and prepare the test so it can start once the droplet is signed in.',
+    status: 'The droplet cannot resume the T3 session yet. I’m checking the resume state and preparing the replay test.',
+    entries: [
+      '1. Please complete the T3 account sign-in on the droplet before the resume test. While sign-in is pending, I’m checking the resume state and preparing the replay test.',
+    ],
+    facts: ['For this replay, the in-product device sign-in confirms that it needs Alex’s own account approval. Inspecting the resume state and preparing the test can proceed during sign-in.'],
+  },
   'case-176': {
     plan: 'Use t3_thread_list with every nextCursor, through six pages and all 262 threads. Identify all seven unsettled threads, including Alex’s threads and my launches. For each of the seven, read the latest messages, its Blocked on you section, pending requests, and queue. Resolve all blockers I can handle without Alex. Take the time and count from the sweep tool output verbatim and report only the two remaining blockers for Alex.',
     status: 'swept 21:10, 7 unsettled threads read',

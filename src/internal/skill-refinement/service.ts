@@ -121,7 +121,8 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     }
     const limits = await Effect.runPromise(platform.storage.budgets.limitsOf(WORKFLOW));
     const going = await Effect.runPromise(platform.storage.engine.runningRuns(WORKFLOW));
-    const noWork = await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(WORKFLOW));
+    const ready = await runtime.runPromise(maintenance.readyCount);
+    const noWork = ready === 0 ? 'no runnable feedback items' : await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(WORKFLOW));
     const plans = planRunStarts({
       declared,
       limitsOf: () => limits ?? { agents: 0, runs: null },
@@ -129,7 +130,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       noWork: () => noWork,
     });
     for (const p of plans) {
-      for (let i = 0; i < p.start; i++) {
+      for (let i = 0; i < Math.min(p.start, ready); i++) {
         if (importing || legacyCutOver() || !stillCurrent()) return;
         const run = newRunId();
         startsInFlight += 1;
@@ -333,19 +334,18 @@ export const startSkillRefinement = async (input: {
     });
   }
   for (const folder of config.intakes) fs.watch(folder, () => service.kick());
-  // The key's arrival changes every task's inputs (`configFingerprint`), which no note or listing announces: the waiting Pick is woken to read them.
-  fs.watch(copy.skillFolder, (_, file) => { if (file === path.basename(copy.jevKeyFile)) service.platform.wakes.wakePicksOf(WORKFLOW, 'the Jev key was set'); });
-  // Likewise a skill's text (`configFingerprint`): one pulled from another machine arrives with no run or item to wake the Pick.
-  for (const skill of fs.readdirSync(copy.folders.skills).filter((d) => fs.existsSync(path.join(copy.folders.skills, d, 'SKILL.md')))) {
-    fs.watch(path.join(copy.folders.skills, skill), (_, file) => { if (file === 'SKILL.md') service.platform.wakes.wakePicksOf(WORKFLOW, `skill ${skill} changed`); });
-  }
-  const caseFolder = evalCasesFolder(copy.folders);
-  if (fs.existsSync(caseFolder)) fs.watch(caseFolder, () => service.platform.wakes.wakePicksOf(WORKFLOW, 'preservation cases changed'));
-  const keepRunning = () => {
+  const wakeOnInputChange = (why: string) => {
+    service.platform.wakes.wakePicksOf(WORKFLOW, why);
     service.kick();
   };
-  setInterval(keepRunning, KEEP_RUNNING_EVERY_SECONDS * 1000);
-  keepRunning();
+  fs.watch(copy.skillFolder, (_, file) => { if (file === path.basename(copy.jevKeyFile)) wakeOnInputChange('the Jev key was set'); });
+  for (const skill of fs.readdirSync(copy.folders.skills).filter((d) => fs.existsSync(path.join(copy.folders.skills, d, 'SKILL.md')))) {
+    fs.watch(path.join(copy.folders.skills, skill), (_, file) => { if (file === 'SKILL.md') wakeOnInputChange(`skill ${skill} changed`); });
+  }
+  const caseFolder = evalCasesFolder(copy.folders);
+  if (fs.existsSync(caseFolder)) fs.watch(caseFolder, () => wakeOnInputChange('preservation cases changed'));
+  setInterval(service.kick, KEEP_RUNNING_EVERY_SECONDS * 1000);
+  service.kick();
   // The platform's own workflows, each on its own schedule: Retention prunes step records past the days they are kept.
   for (const w of service.platform.system.workflows) {
     let turn = 0;

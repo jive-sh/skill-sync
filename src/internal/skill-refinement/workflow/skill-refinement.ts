@@ -925,7 +925,37 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     }
   });
 
-  /** An item's outcomes, oldest first, as the platform noted them. */
+  /** Stable inputs shared by queue admission and Pick. */
+  const taskInputs = () => Effect.orElseSucceed(Effect.gen(function* () {
+    const out = new Map<string, { readonly fingerprint: string }>();
+    const open = yield* deps.intake.open();
+    if (open.length === 0) return out;
+    const config = deps.configFingerprint();
+    const cases = shaOf(JSON.stringify(yield* readCases(evalCasesFolder(deps.folders))));
+    for (const id of open) {
+      const task = { workflow: WORKFLOW, item: id };
+      const notes = yield* Effect.orElseSucceed(deps.platform.tasks.taskNotes(task), () => []);
+      if (notes.some(note => note.why === OBSOLETE_BASELINE_BLOCK)) {
+        const status = yield* deps.platform.tasks.statusOf(task);
+        if (status.status === 'blocked' && status.noted.why === OBSOLETE_BASELINE_BLOCK) {
+          yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: PICK.name }, why: 'Draft now validates that the current skill fails the feedback case' });
+        }
+      }
+      const newInputs = [...new Set(notes.flatMap(note => note.inputSha === null ? [] : [note.inputSha]))];
+      out.set(id.toLowerCase(), { fingerprint: shaOf(JSON.stringify([yield* deps.intake.text(id), config, cases, newInputs])) });
+    }
+    return out;
+  }), () => new Map());
+
+  // The trigger and Pick use the platform's same input-based queue settlement.
+  const readyCount = Effect.gen(function* () {
+    const inputs = yield* taskInputs();
+    deps.platform.tasks.recordTaskInputs(WORKFLOW, inputs);
+    if (inputs.size === 0) return 0;
+    const tasks = yield* deps.platform.tasks.settleQueue({ workflow: WORKFLOW, by: { workflow: WORKFLOW, run: null, step: PICK.name } });
+    return tasks.filter(task => task.status === 'queued' && inputs.has(task.ref.item.toLowerCase())).length;
+  });
+
   const workflow = defineWorkflow<Outcome>({
     at, item: 'feedback item', finishedWord: 'installed',
     // Draft, A/B and the Opus judge in Calibrate and Judge run on the writer; Classify, Choose examples and Install set Jev.
@@ -934,24 +964,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, AB, JUDGE, INSTALL],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), (open) => ({ lines: [{ label: 'feedback items to install', items: open }], waits: [] })), () => ({ lines: [], waits: [] })),
-    taskInputs: () => Effect.orElseSucceed(Effect.gen(function* () {
-      const config = deps.configFingerprint();
-      const cases = shaOf(JSON.stringify(yield* readCases(evalCasesFolder(deps.folders))));
-      const out = new Map<string, { readonly fingerprint: string }>();
-      for (const id of yield* deps.intake.open()) {
-        const task = { workflow: WORKFLOW, item: id };
-        const notes = yield* Effect.orElseSucceed(deps.platform.tasks.taskNotes(task), () => []);
-        if (notes.some(note => note.why === OBSOLETE_BASELINE_BLOCK)) {
-          const status = yield* deps.platform.tasks.statusOf(task);
-          if (status.status === 'blocked' && status.noted.why === OBSOLETE_BASELINE_BLOCK) {
-            yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: PICK.name }, why: 'Draft now validates that the current skill fails the feedback case' });
-          }
-        }
-        const newInputs = [...new Set(notes.flatMap(note => note.inputSha === null ? [] : [note.inputSha]))];
-        out.set(id, { fingerprint: shaOf(JSON.stringify([yield* deps.intake.text(id), config, cases, newInputs])) });
-      }
-      return out;
-    }), () => new Map()),
+    taskInputs,
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'each run' },
@@ -1022,7 +1035,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return { item, outcome: `after ${DRAFT_ROUNDS} drafts, ${outcome}`, finished: false };
   }));
 
-  return { workflow, layer, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, CALIBRATE, AB, JUDGE, INSTALL } };
+  return { workflow, layer, readyCount, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, CALIBRATE, AB, JUDGE, INSTALL } };
 };
 
 

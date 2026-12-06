@@ -451,15 +451,20 @@ test('an item that ends without an install waits while its inputs stand, and run
   for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
   expect(outcomesOf(folders)[0]).toMatch(/^after 2 drafts, no candidate wins: no candidate passes the item's own case .*it quotes his message back/);
 
-  // Nothing it reads has changed: the next run waits at Pick, and a wake finds nothing to take.
-  service.platform.wakes.wakePicksOf(WORKFLOW, 'test');
+  // A trigger with unchanged inputs starts no second Pick.
+  await service.turn();
   await Bun.sleep(3000);
   expect(outcomesOf(folders)).toHaveLength(1);
+  const db = new Database(platformDatabase(folders), { readonly: true });
+  try {
+    expect(db.query("SELECT count(*) AS count FROM step_runs WHERE step = 'Pick'").get()).toEqual({ count: 1 });
+  } finally { db.close(); }
 
   // An edit to the skill, as an install or a pull from another machine makes it, and the wake its watcher raises.
   const skillFile = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
   fs.appendFileSync(skillFile, '- Another rule.\n');
   service.platform.wakes.wakePicksOf(WORKFLOW, 'skill agentic-collaboration changed');
+  await service.turn();
   for (let waited = 0; outcomesOf(folders).length < 2 && waited < 60_000; waited += 250) await Bun.sleep(250);
   expect(outcomesOf(folders)).toHaveLength(2);
   void service.runtime.dispose();

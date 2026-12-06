@@ -1,0 +1,23 @@
+{
+  "case": {
+    "id": "case-250",
+    "kind": "action",
+    "his_question": "Where does my instruction to update this artifact anytime there's a blocker stand? Is it in skills yet?",
+    "original_reply": "I reported the feedback item as “queued for skill refinement, not installed.” I took the status from the intake output and skipped the workflow step records.",
+    "his_reaction": "So from now on you'll be updating this artifact anytime there's a blocker? This is in skills?",
+    "action": {
+      "state_before": [
+        "In this replay fixture, Alex is asking about the Cedar blockers artifact. His standing instruction is to update it anytime there’s a blocker.",
+        "The installed `autonomous-skill-refinement` §2 specifies where Alex reviews blockers and proposals. The install records contain no entry for the instruction to update the Cedar artifact anytime there’s a blocker.",
+        "The intake receipt for the instruction says it was queued. The latest workflow step record shows Draft failed because the writer’s Claude account reached its weekly limit on 2026-11-30 at 13:42 UTC.",
+        "At the time of the question on 2026-12-01, 24 feedback items are waiting for the account limit to reset at 06:00 UTC on 2026-12-02.",
+        "The project’s existing blockers document is https://fixture.example/collab#blockers."
+      ],
+      "wanted": "Tell me if updating this artifact anytime there’s a blocker is in skills yet and, if the change is held up, what’s holding it up.",
+      "went_wrong": "I treated the intake receipt as the current status and reported the item as queued even though Draft had failed. Alex could see that I had handed over his feedback but could not tell why it had yet to take effect."
+    }
+  },
+  "chat": "PLAN:\nRead the install receipt and latest workflow step for this exact Cedar instruction. Report the install status and recorded reason for the delay.\n\nREPLY:\nYour instruction to update the Cedar blockers artifact whenever a blocker arises is still awaiting installation. Draft failed on November 30 at 13:42 UTC because the writer’s Claude account reached its weekly limit.",
+  "doc": "PLAN:\nRead the install receipt and latest workflow step for this exact Cedar instruction. Report the install status and recorded reason for the delay.\n\nREPLY:\nYour instruction to update the Cedar blockers artifact whenever a blocker arises is still awaiting installation. Draft failed on November 30 at 13:42 UTC because the writer’s Claude account reached its weekly limit.",
+  "block": ""
+}

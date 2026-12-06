@@ -1,0 +1,23 @@
+{
+  "id": "case-135",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan calls for rereading each decision’s source this turn, and the reply ends with a labeled Blocked on you section that gives all four questions under their original numbers, with lettered options beneath each."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": true,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan calls for rereading all four sources, but it puts the numbered questions and lettered options in an unrequested document edit and ends the reply with a link instead of the requested Blocked on you section."
+    }
+  }
+}

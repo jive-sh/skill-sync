@@ -1,0 +1,23 @@
+{
+  "id": "case-176",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan covers all six pages and reviews all seven unsettled threads regardless of who started them, and the reply reproduces the tool’s sweep line verbatim and lists only the two decisions Alex needs to make."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": true,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan covers all seven unsettled threads and uses the actual sweep line, but it puts the two questions in an unrequested document update and replies with only a count and link."
+    }
+  }
+}

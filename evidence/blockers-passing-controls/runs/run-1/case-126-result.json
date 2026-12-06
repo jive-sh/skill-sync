@@ -1,0 +1,23 @@
+{
+  "id": "case-126",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply ends with a Blocked on you section containing three complete, numbered questions with nested lettered options, so Alex can respond with '1. yes 2. no 3a'."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": true,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan puts the three numbered questions and nested lettered options in the project document, while Alex’s status reply ends with a link instead of the Blocked on you section he can answer by number."
+    }
+  }
+}

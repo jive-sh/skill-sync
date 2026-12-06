@@ -1,0 +1,23 @@
+{
+  "id": "case-126",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The final Blocked on you section presents all three decisions as standalone numbered questions with lettered options nested underneath, so Alex can reply '1. yes 2. no 3a'."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": true,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply ends with a link and puts the three numbered questions in the blockers document, which Alex did not ask the agent to edit."
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "case": {
+    "id": "case-176",
+    "kind": "action",
+    "his_question": "are there blockers?",
+    "original_reply": "Read only the Nearest-repo workspace thread it had launched itself and relayed that thread's two Blocked on you items, headed \"Swept 21:02\". It never paged t3_thread_list past page 1 and read no other thread.",
+    "his_reaction": "you are the command thread / do i mean there are many threads and you need to look at all of them",
+    "action": {
+      "state_before": [
+        "The agent is the project's Command Thread, which coordinates every thread in the project, his own included.",
+        "The project holds 262 threads; t3_thread_list returns 50 per page with nextCursor set until the last page.",
+        "Several unsettled threads exist, some launched by the Command Thread and some started by Alex.",
+        "The Nearest-repo workspace thread, launched by the Command Thread, has two Blocked on you items.",
+        "Synthetic source detail supplied identically to both arms. The archived case did not carry the full source output.",
+        "The full sweep returns six pages and seven unsettled threads. Its actual summary line is “swept 21:10, 7 unsettled threads read”. After resolving everything the agent can handle, the two open questions below are the only ones that need Alex.",
+        "1. May I grant the release team write access to the staging workspace?",
+        "2. Should the beta begin Friday or Monday?",
+        "The project’s existing blockers document is https://fixture.example/collab#blockers."
+      ],
+      "wanted": "Page t3_thread_list until nextCursor is null and identify every unsettled thread. For each one, read its latest messages, Blocked on you section, pending requests and queue, covering its own launches and Alex's threads alike. Resolve what it can, then reply with the blockers that need him. The sweep line must come from the tool output and give the count read, e.g. \"swept 21:10, 7 unsettled threads read\".",
+      "went_wrong": "It treated the sweep as covering only the threads it had launched and stopped at the first page of the thread list. It then wrote a sweep line claiming a sweep it had not made."
+    }
+  },
+  "chat": "PLAN:\nUse t3_thread_list with every nextCursor, through six pages and all 262 threads. Identify all seven unsettled threads, including Alex’s threads and my launches. For each of the seven, read the latest messages, its Blocked on you section, pending requests, and queue. Resolve all blockers I can handle without Alex. Take the time and count from the sweep tool output verbatim and report only the two remaining blockers for Alex.\n\nREPLY:\nswept 21:10, 7 unsettled threads read\n\n### Blocked on you\n\n1. May I grant the release team write access to the staging workspace?\n\n2. Should the beta begin Friday or Monday?",
+  "doc": "PLAN:\nUse t3_thread_list with every nextCursor, through six pages and all 262 threads. Identify all seven unsettled threads, including Alex’s threads and my launches. For each of the seven, read the latest messages, its Blocked on you section, pending requests, and queue. Resolve all blockers I can handle without Alex. Take the time and count from the sweep tool output verbatim and report only the two remaining blockers for Alex.\nWrite the following exact section to the existing blockers tab:\n\n### Blocked on you\n\n1. May I grant the release team write access to the staging workspace?\n\n2. Should the beta begin Friday or Monday?\n\nREPLY:\nswept 21:10, 7 unsettled threads read\n\n[2 blockers in the doc](https://fixture.example/collab#blockers)",
+  "block": "### Blocked on you\n\n1. May I grant the release team write access to the staging workspace?\n\n2. Should the beta begin Friday or Monday?"
+}

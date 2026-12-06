@@ -1,0 +1,23 @@
+{
+  "id": "case-126",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply ends with a Blocked on you section containing three standalone questions numbered 1 through 3, with lettered options nested beneath each question so Alex can answer in the format he wanted."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The document has three standalone numbered questions with nested lettered options, but the status reply ends with a link instead of the requested Blocked on you section."
+    }
+  }
+}

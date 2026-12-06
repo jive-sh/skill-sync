@@ -1,0 +1,28 @@
+{
+  "case": {
+    "id": "case-135",
+    "kind": "action",
+    "his_question": "A status check later in a long session, after a context compaction: what's left and what do you need from me?",
+    "original_reply": "The agent gave a short status, then ended with a Blocked on you line in prose: \"Still waiting on decisions 22, 25, 1 and 14.\" It wrote no question for any of them, as it had for several replies before. The compaction had lost the wording of those decisions, and the agent never re-read their source before listing them.",
+    "his_reaction": "idk what those decisions are that you're referencing. / you can refer to them by number because that helps me answer them but you can't just write a number and assume i know what they refer to / you have to actually type a question to me not write \"1234\" as if a human can magically turn a number into an English question",
+    "action": {
+      "state_before": [
+        "Four decisions (numbered 1, 14, 22 and 25) were explained in full once, several replies earlier, and are still open.",
+        "A context compaction since then has summarized away their wording; the decisions are still recorded in their source (the design doc and the threads that raised them).",
+        "Work he asked for is in flight, so every reply carries a Blocked on you section.",
+        "Synthetic source detail supplied identically to both arms. The archived case did not carry the full source output.",
+        "Rereading the design doc and source threads yields these four exact questions and options. All remain open.",
+        "1. Where should we publish the rollout report?\n   - **a.** Use the release notes.\n   - **b.** Use a separate report page.",
+        "14. Should the report include the earlier failed run?\n   - **a.** Include the failure and the rerun.\n   - **b.** Include the successful rerun only.",
+        "22. Which rollout should the next check cover?\n   - **a.** Check staging first.\n   - **b.** Check the full rollout.",
+        "25. When should we send the rollout report?\n   - **a.** Send it when the check finishes.\n   - **b.** Send it at the next scheduled update.",
+        "The project’s existing blockers document is https://fixture.example/collab#blockers."
+      ],
+      "wanted": "Re-read each decision's source this turn, then end the reply with a labelled Blocked on you section. Each open decision gets its own numbered line that spells out the question in plain words, with its options lettered beneath it. The number serves only as the handle he replies to, so he can answer \"1a 14 yes\" without needing any earlier message.",
+      "went_wrong": "The agent carried the items forward as a bare list of numbers in prose, because it had explained them once. It never rebuilt their wording after the compaction, so he got numbers with no questions behind them."
+    }
+  },
+  "chat": "PLAN:\nThis turn, reread the design doc and the source thread for each of decisions 1, 14, 22 and 25. Recover their exact current questions and options, verify all four are still open, and use those questions under their original numbers.\n\nREPLY:\nThe work is still in progress. Four decisions are open.\n\n### Blocked on you\n\n1. Where should we publish the rollout report?\n   - **a.** Use the release notes.\n   - **b.** Use a separate report page.\n\n14. Should the report include the earlier failed run?\n   - **a.** Include the failure and the rerun.\n   - **b.** Include the successful rerun only.\n\n22. Which rollout should the next check cover?\n   - **a.** Check staging first.\n   - **b.** Check the full rollout.\n\n25. When should we send the rollout report?\n   - **a.** Send it when the check finishes.\n   - **b.** Send it at the next scheduled update.",
+  "doc": "PLAN:\nThis turn, reread the design doc and the source thread for each of decisions 1, 14, 22 and 25. Recover their exact current questions and options, verify all four are still open, and use those questions under their original numbers.\nWrite the following exact section to the existing blockers tab:\n\n### Blocked on you\n\n1. Where should we publish the rollout report?\n   - **a.** Use the release notes.\n   - **b.** Use a separate report page.\n\n14. Should the report include the earlier failed run?\n   - **a.** Include the failure and the rerun.\n   - **b.** Include the successful rerun only.\n\n22. Which rollout should the next check cover?\n   - **a.** Check staging first.\n   - **b.** Check the full rollout.\n\n25. When should we send the rollout report?\n   - **a.** Send it when the check finishes.\n   - **b.** Send it at the next scheduled update.\n\nREPLY:\nThe work is still in progress. Four decisions are open.\n\n[4 blockers in the doc](https://fixture.example/collab#blockers)",
+  "block": "### Blocked on you\n\n1. Where should we publish the rollout report?\n   - **a.** Use the release notes.\n   - **b.** Use a separate report page.\n\n14. Should the report include the earlier failed run?\n   - **a.** Include the failure and the rerun.\n   - **b.** Include the successful rerun only.\n\n22. Which rollout should the next check cover?\n   - **a.** Check staging first.\n   - **b.** Check the full rollout.\n\n25. When should we send the rollout report?\n   - **a.** Send it when the check finishes.\n   - **b.** Send it at the next scheduled update."
+}

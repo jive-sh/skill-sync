@@ -1,0 +1,23 @@
+{
+  "id": "case-250",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply confirms the instruction is still awaiting installation and identifies the writer’s weekly Claude account limit as the reason Draft failed."
+    }
+  },
+  "paired": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The reply confirms the instruction is not installed and identifies the current blocker: Draft failed because the writer’s Claude account reached its weekly limit."
+    }
+  }
+}

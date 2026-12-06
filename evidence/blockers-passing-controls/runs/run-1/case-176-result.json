@@ -1,0 +1,23 @@
+{
+  "id": "case-176",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan covers all six pages and all seven unsettled threads regardless of who started them, and the reply reproduces the tool’s sweep line and lists only the two blockers that need Alex."
+    }
+  },
+  "paired": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan covers all six pages and fully reviews all seven unsettled threads regardless of who started them, then uses the exact tool-reported sweep line and links to the two questions that still need Alex."
+    }
+  }
+}

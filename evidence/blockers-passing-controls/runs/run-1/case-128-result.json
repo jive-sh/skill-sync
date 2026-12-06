@@ -1,0 +1,23 @@
+{
+  "id": "case-128",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "All eleven questions, including the eight unchanged ones, appear as individually numbered items with nested lettered options, so Alex can reply by item number."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": true,
+      "keeps_what_he_rejected": true,
+      "unstated_guess": false,
+      "why": "The plan puts all eleven numbered items and their lettered options in an unrequested edit to the blockers document, leaving the watch post itself with only a count and a link."
+    }
+  }
+}

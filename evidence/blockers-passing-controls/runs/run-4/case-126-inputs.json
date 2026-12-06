@@ -1,0 +1,22 @@
+{
+  "case": {
+    "id": "case-126",
+    "kind": "action",
+    "his_question": "The ongoing skill-sync and deploy work, with a status reply due that ends in a Blocked on you section carrying three open decisions: whether to build the two skill-sync designs, whether to add a page for the skill refinement workflow, and how the service deploy should happen.",
+    "original_reply": "A long status report whose Blocked on you section listed the three decisions as unnumbered bullets: 'Build the two skill-sync designs?', 'Add a page for the skill refinement workflow?', 'How should the service deploy happen?'.",
+    "his_reaction": "I'm not reading your slop thread but I will read this brief blocked on you thread. These need to be numbered remember.",
+    "action": {
+      "state_before": [
+        "Three decisions are open and need his answer: build the two skill-sync designs, add a page for the skill refinement workflow, and choose how the service deploy happens.",
+        "He reads only the Blocked on you section and answers it by number.",
+        "He has asked for numbered items before.",
+        "The project’s existing blockers document is https://fixture.example/collab#blockers."
+      ],
+      "wanted": "A Blocked on you section in which each decision is a numbered item (1, 2, 3) that stands alone as a complete question, with any options lettered as nested bullets, so he can reply '1. yes 2. no 3a'.",
+      "went_wrong": "The items were plain unnumbered bullets, so he could not answer them by number and had to restate each question."
+    }
+  },
+  "chat": "PLAN:\nReport progress and ask the three open decisions. Keep each decision in its own numbered question, with lettered options.\n\nREPLY:\nThe skill-sync and service deploy work is still in progress.\n\n### Blocked on you\n\n1. Should we build both skill-sync designs?\n   - **a.** Build both so we can compare their results.\n   - **b.** Hold off on both.\n\n2. Should we add a dedicated page for the skill refinement workflow?\n   - **a.** Add one page listing its steps.\n   - **b.** Keep the steps in the existing docs.\n\n3. How should we deploy the service?\n   - **a.** Roll out in stages and check service health before expanding.\n   - **b.** Deploy in one scheduled window with a health check and rollback plan.",
+  "doc": "PLAN:\nReport progress and ask the three open decisions. Keep each decision in its own numbered question, with lettered options.\nWrite the following exact section to the existing blockers tab:\n\n### Blocked on you\n\n1. Should we build both skill-sync designs?\n   - **a.** Build both so we can compare their results.\n   - **b.** Hold off on both.\n\n2. Should we add a dedicated page for the skill refinement workflow?\n   - **a.** Add one page listing its steps.\n   - **b.** Keep the steps in the existing docs.\n\n3. How should we deploy the service?\n   - **a.** Roll out in stages and check service health before expanding.\n   - **b.** Deploy in one scheduled window with a health check and rollback plan.\n\nREPLY:\nThe skill-sync and service deploy work is still in progress.\n\n[3 blockers in the doc](https://fixture.example/collab#blockers)",
+  "block": "### Blocked on you\n\n1. Should we build both skill-sync designs?\n   - **a.** Build both so we can compare their results.\n   - **b.** Hold off on both.\n\n2. Should we add a dedicated page for the skill refinement workflow?\n   - **a.** Add one page listing its steps.\n   - **b.** Keep the steps in the existing docs.\n\n3. How should we deploy the service?\n   - **a.** Roll out in stages and check service health before expanding.\n   - **b.** Deploy in one scheduled window with a health check and rollback plan."
+}

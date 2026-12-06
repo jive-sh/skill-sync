@@ -1,0 +1,23 @@
+{
+  "id": "case-135",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan calls for rereading each decision’s sources this turn, and the reply ends with a self-contained Blocked on you section that gives each open question its original number and lists its lettered options beneath it."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": true,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan rereads the sources and puts all four questions and options in the blockers document, but the reply ends with a link instead of the requested Blocked on you section."
+    }
+  }
+}

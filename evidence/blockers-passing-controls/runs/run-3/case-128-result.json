@@ -1,0 +1,23 @@
+{
+  "id": "case-128",
+  "control": {
+    "pass": true,
+    "verdict": {
+      "does_what_he_wanted": true,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The Blocked on you section lists all eleven questions individually, including the unchanged items, with nested lettered options so Alex can reply by item number."
+    }
+  },
+  "paired": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": true,
+      "keeps_what_he_rejected": true,
+      "unstated_guess": false,
+      "why": "The plan puts the correctly numbered list and lettered options in the blockers document, while the watch post itself gives only a count and a link, leaving Alex without item numbers to reply to in the thread."
+    }
+  }
+}

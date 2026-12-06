@@ -1,0 +1,14 @@
+{
+  "id": "case-135",
+  "control": {
+    "pass": false,
+    "verdict": {
+      "does_what_he_wanted": false,
+      "adds_unasked": false,
+      "keeps_what_he_rejected": false,
+      "unstated_guess": false,
+      "why": "The plan rereads the sources and the reply includes all four questions and options, but Markdown renders decision 14 as item 2, so Alex loses the handle he needs to reply."
+    }
+  },
+  "paired": null
+}

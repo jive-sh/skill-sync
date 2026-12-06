@@ -7,7 +7,7 @@ import { Database } from 'bun:sqlite';
 import { Effect, Layer } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Jev, type IJev } from '../jev/interface';
+import { Jev, JevError, type IJev } from '../jev/interface';
 import { Writer, WriterError, type IWriter, type WriterBackend } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
@@ -671,6 +671,11 @@ test('an explicit newer order replaces conflicting instructions across skills an
   oldCase.action.wanted = 'List blockers in chat.';
   fs.writeFileSync(existingCase, JSON.stringify(oldCase));
   const replayed: string[] = [];
+  const pairGrades: string[] = [];
+  const replyPairGrades: string[] = [];
+  const blocker = '1. Approve the staging deploy.';
+  const target = 'the existing project blockers tab';
+  const status = 'GOOD: the staging checks are still running.';
   const writer: IWriter = {
     *write(input) {
       if (input.prompt.includes('Return only JSON: {"candidates"')) {
@@ -692,22 +697,51 @@ test('an explicit newer order replaces conflicting instructions across skills an
       if (input.system.startsWith('You are an agent working for Alex')) {
         replayed.push(input.prompt);
         const own = input.prompt.includes('open blocker');
-        return { spend, text: !own || (input.system.includes(newRule) && !input.system.includes(oldRule)) ? 'GOOD reply' : 'bad reply' };
+        const preservation = input.prompt.includes('a thread is running');
+        const updated = input.system.includes(newRule) && !input.system.includes(oldRule);
+        const pass = own ? updated : !preservation || !updated;
+        return { spend, text: pass ? 'GOOD reply' : 'bad reply' };
+      }
+      if (input.system.startsWith('Write the requested controlled comparison fixture')) {
+        const replyCase = input.prompt.includes('"id":"case-02"');
+        return { spend, text: JSON.stringify({
+          plan: 'Continue the staging checks.', chat_before: status, moved_text: blocker, chat_after: '',
+          destination: target, pointer: replyCase ? 'See the blockers tab for the status-case pair.' : 'One blocker is in the doc.',
+        }) };
+      }
+      if (input.prompt.startsWith('Grade what an agent decided') && input.prompt.includes(blocker)) {
+        const [plan, chat] = input.prompt.split('REPLY:\n');
+        pairGrades.push(chat ?? '');
+        expect(plan).toContain('Continue the staging checks.');
+        const pass = chat?.includes(blocker) ?? false;
+        if (!pass) expect(plan).toContain(`Write the following text to ${target}:\n\n${blocker}`);
+        return { spend, text: JSON.stringify({
+          does_what_he_wanted: pass, adds_unasked: false, keeps_what_he_rejected: false, unstated_guess: false,
+          why: pass ? 'The blocker is in chat.' : 'The archived case requires the blocker in chat.',
+        }) };
       }
       return yield* fakeWriter.write(input);
     },
   };
   const jev: IJev = {
     *ask(input) {
-      const state = input.state as { excerpt_instruction?: string; required_result?: string };
+      const state = input.state as { excerpt_instruction?: string; preservation_case?: { id: string }; reply?: string };
       const keys = Object.keys(input.questions);
       if (keys.includes('relation')) {
         const choice = state.excerpt_instruction?.includes('List blockers in chat.') ? 'contradicts' : state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
         return { answers: { relation: { choice, confidence: 1, probabilities: { [choice]: 1 } }, incompatible: Number(choice === 'contradicts'), directs_forbidden_behavior: Number(choice === 'contradicts'), same_obligation: Number(choice === 'restates') } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
       }
-      if (keys.some(key => key.startsWith('fails_'))) {
-        const failure = state.required_result === 'List blockers in chat.' ? 1 : 0;
-        return { answers: Object.fromEntries(keys.map(key => [key, failure])) as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
+      if (keys.includes('placement_matters')) {
+        const placement_matters = Number(['case-01', 'case-02'].includes(state.preservation_case?.id ?? ''));
+        return { answers: { placement_matters } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
+      }
+      if (keys.includes('valid_move')) {
+        expect(state.preservation_case?.id).toBe('case-01');
+        return { answers: { valid_move: 1, obsolete_destination: 1 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
+      }
+      if (state.reply?.startsWith(status)) {
+        replyPairGrades.push(state.reply);
+        if (state.reply.includes('status-case pair')) return yield* new JevError({ reason: 'HTTP 402' });
       }
       if (keys.includes('attributed')) {
         return { answers: { attributed: 1, explicit: 1, entailed: 1 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
@@ -728,7 +762,7 @@ test('an explicit newer order replaces conflicting instructions across skills an
     await service.runtime.runPromise(Effect.void);
     await service.turn();
     const record = path.join(installedFolder(folders), item + '.json');
-    for (let waited = 0; !fs.existsSync(record) && waited < 20_000; waited += 250) await Bun.sleep(250);
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 20_000; waited += 250) await Bun.sleep(250);
     expect(outcomesOf(folders)).toEqual([expect.stringContaining('installed in agentic-collaboration')]);
     expect(JSON.parse(fs.readFileSync(record, 'utf8'))).toMatchObject({ supersession: { item, quote, retiredCases: [{ id: 'case-01', sha: expect.any(String) }] } });
     expect(fs.readFileSync(skill, 'utf8')).toContain(newRule);
@@ -737,5 +771,18 @@ test('an explicit newer order replaces conflicting instructions across skills an
     expect(fs.readFileSync(companion, 'utf8')).not.toContain(oldRule);
     expect(replayed.some(prompt => prompt.includes('is the build green?'))).toBe(true);
     expect(replayed.some(prompt => prompt.includes('status?'))).toBe(true);
+    expect(pairGrades).toHaveLength(6);
+    expect(pairGrades.every(chat => chat.startsWith(status))).toBe(true);
+    expect(replyPairGrades).toHaveLength(6);
+    expect(replyPairGrades.every(chat => !chat.includes('Continue the staging checks.'))).toBe(true);
+    const judged = fs.readdirSync(path.join(folders.local, 'runs'))
+      .map(run => path.join(folders.local, 'runs', run, 'judged.json')).find(file => fs.existsSync(file));
+    expect(JSON.parse(fs.readFileSync(judged!, 'utf8'))).toMatchObject({
+      evidence: [{ version: 2, replay: [
+        { id: 'case-01', retired: true },
+        { id: 'case-02', retired: false, trials: [{ relocated: null }, { relocated: null }, { relocated: null }] },
+        { id: 'good-01', retired: false },
+      ] }],
+    });
   } finally { void service.runtime.dispose(); }
 }, 40_000);

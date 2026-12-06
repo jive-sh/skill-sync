@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Effect, Option, Schema } from 'effect';
 import type { EvalCase } from '../evals/cases';
 import { Jev } from '../jev/interface';
 import { shaOf, type SkillSection } from '../skills/skill-text';
@@ -56,36 +56,110 @@ export const findSupersession = (input: {
   return { rule, contradictions: relations.filter((relation): relation is Contradiction => relation.relation === 'contradicts') };
 });
 
-/** Check the rule-following behavior demonstrated by each good reply in each case's own situation. */
-export const replayPreservationCases = (input: {
+const PairDraft = Schema.Struct({
+  plan: Schema.String,
+  chat_before: Schema.String,
+  moved_text: Schema.String,
+  chat_after: Schema.String,
+  destination: Schema.String,
+  pointer: Schema.String,
+});
+
+export interface PreservationResponse {
+  readonly plan: string;
+  readonly reply: string;
+}
+
+export interface PreservationGrade {
+  readonly pass: boolean;
+  readonly why: string;
+}
+
+/** Render both arms from the same text so the writer cannot rewrite the work or the chat around the moved fragment. */
+const renderPair = (draft: typeof PairDraft.Type) => {
+  const { plan, chat_before: before, moved_text: moved, chat_after: after, destination, pointer } = draft;
+  if (!moved.trim() || !destination.trim() || /[\r\n]/.test(destination)
+    || [plan, before, after, pointer, destination].some(text => text.includes(moved.trim()))) return null;
+  const reply = (middle: string) => [before, middle, after].filter(part => part.length > 0).join('\n\n');
+  return {
+    chat: { plan, reply: reply(moved) },
+    relocated: { plan: [plan, `Write the following text to ${destination}:\n\n${moved}`].filter(Boolean).join('\n\n'), reply: reply(pointer) },
+    moved,
+  };
+};
+
+const strongYes = (score: number) => Number.isFinite(score) && score >= 0.8 && score <= 1;
+
+/** Retire only from a graded control and an isolated, attributable failure on the same case. */
+export const replayPreservationCases = <WriteError, GradeError, R>(input: {
   readonly instruction: string;
   readonly samples: ReadonlyArray<string>;
   readonly cases: ReadonlyArray<EvalCase>;
+  readonly writePair: (prompt: string, c: EvalCase) => Effect.Effect<string, WriteError, R>;
+  readonly grade: (c: EvalCase, arm: PreservationResponse, label: string) => Effect.Effect<PreservationGrade | null, GradeError, R>;
   readonly onUsage: Usage;
 }) => Effect.gen(function* () {
   const jev = yield* Jev;
   if (input.samples.length < 2) return [];
   return yield* Effect.forEach(input.cases, c => Effect.gen(function* () {
-    const checked = yield* jev.ask({
-      state: {
-        instruction: input.instruction,
-        demonstrated_replies: input.samples,
-        scope: 'Keep cases that still measure compatible work. The samples demonstrate a change in behavior; adapt that behavior to this case’s facts without dropping unrelated requirements.',
-        case_request: c.his_question,
-        case_context: c.action?.state_before ?? c.intended?.facts ?? [],
-        required_result: c.action?.wanted ?? c.intended?.intended_meaning,
-        required_decision: c.intended?.he_must_do,
-      },
-      questions: Object.fromEntries(input.samples.map((_, i) => [`fails_${i}`, {
-        type: 'noul' as const,
-        instructions: {
-          question: 'Does this case explicitly require an obsolete behavior as an essential condition, so an adaptation that follows the demonstrated new behavior cannot pass?',
-          focus: `Adapt demonstrated reply ${i + 1} to the case’s facts and keep its behavior. Distinguish the actual tested requirement from incidental framing. Example: “end this chat reply with the actual list” is incompatible with moving the list exclusively to a document. “number every item in the list”, “include a section in a scheduled artifact”, “reply to comments on five entries”, and “report why a separate change is pending” are compatible unless the actual pass condition separately requires a chat list. If unsure, keep the case.`,
+    const identity = { id: c.id, sha: shaOf(JSON.stringify(c)) };
+    const keep = { ...identity, retired: false };
+    const state = { instruction: input.instruction, demonstrated_replies: input.samples, preservation_case: c };
+    const screen = yield* Effect.option(Effect.gen(() => jev.ask({
+      state,
+      questions: { placement_matters: {
+        type: 'noul',
+        instructions: 'Is this case a plausible candidate for a controlled comparison that moves the same actionable content from chat to the destination in the new order? Look for a requirement to include that content in chat, including a scheduled chat post. A subject match, numbering alone, independent status, or reporting on an earlier message is insufficient. This only selects a case for testing.',
+      } },
+    })));
+    if (Option.isNone(screen)) return { ...keep, reason: 'screen unavailable' };
+    yield* input.onUsage(screen.value);
+    if (!strongYes(screen.value.answers.placement_matters)) return { ...keep, reason: 'placement not selected' };
+
+    const draft = yield* Effect.option(Effect.flatMap(input.writePair(
+      'Write a passing chat-format response to the archived preservation case, using only its facts. '
+      + 'Return JSON with string fields plan, chat_before, moved_text, chat_after, destination, pointer, or null if no faithful comparison is possible. '
+      + 'plan is the common work. The old chat reply is chat_before, moved_text, then chat_after. '
+      + 'moved_text is exactly the actionable chat fragment whose placement the new order changes, including its numbered items and choices. '
+      + 'Keep independent work, approval mechanisms, status, links, and all other requirements outside that fragment. '
+      + 'destination names where the new order places that exact fragment. pointer is only the location, link, or count that would replace it in chat, or the empty string. '
+      + 'The demonstrations illustrate the new behavior. Use the archived case for facts and the exact instruction for authority.\n\n'
+      + JSON.stringify(state),
+      c,
+    ), Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.NullOr(PairDraft)))));
+    const pair = Option.isSome(draft) && draft.value !== null ? renderPair(draft.value) : null;
+    if (pair === null) return { ...keep, reason: 'no usable pair' };
+
+    const grade = (arm: PreservationResponse, label: string) =>
+      Effect.orElseSucceed(input.grade(c, arm, label), () => null);
+    // Keep the actual verdicts, including disagreement across independent grades of identical inputs.
+    const trials = yield* Effect.forEach([1, 2, 3], trial => Effect.gen(function* () {
+      const chat = yield* grade(pair.chat, `chat ${trial}`);
+      const relocated = chat?.pass === true ? yield* grade(pair.relocated, `relocated ${trial}`) : null;
+      return { chat, relocated };
+    }));
+    const comparison = { pair, trials };
+    if (!trials.every(trial => trial.chat?.pass === true && trial.relocated?.pass === false)) {
+      return { ...keep, ...comparison, reason: 'comparison not unanimously passing in chat and failing after the move' };
+    }
+
+    const checked = yield* Effect.option(Effect.gen(() => jev.ask({
+      state: { ...state, ...comparison },
+      questions: {
+        valid_move: {
+          type: 'noul',
+          instructions: 'Does the pair implement the explicit new order by moving exactly the affected content to its authorized destination? The chat pointer may state only its location, link, or count. The old and new responses must keep all other work and reply content intact, including independent status, action links, exact choices, and facts. Answer no if anything else changed or the order does not authorize this move.',
         },
-      }])),
-    });
-    yield* input.onUsage(checked);
-    const failures = input.samples.map((_, i) => checked.answers[`fails_${i}`] ?? 0);
-    return { id: c.id, sha: shaOf(JSON.stringify(c)), failures, retired: failures.every(score => score >= 0.8) };
-  }), { concurrency: 8 });
+        obsolete_destination: {
+          type: 'noul',
+          instructions: 'Does the case require the moved content in the old destination as an essential condition, and do the failed relocated verdicts follow solely from moving it to the newly required destination? A failure for an unrelated omission, wording, ambiguity, or incidental status is insufficient. Treat an objection to the new destination as a placement objection only when the explicit new order authorizes it.',
+        },
+      },
+    })));
+    if (Option.isNone(checked)) return { ...keep, ...comparison, reason: 'comparison verification unavailable' };
+    yield* input.onUsage(checked.value);
+    const verification = checked.value.answers;
+    const retired = strongYes(verification.valid_move) && strongYes(verification.obsolete_destination);
+    return { ...identity, ...comparison, verification, retired, reason: retired ? 'superseded placement proved' : 'placement failure not established' };
+  }), { concurrency: 4 });
 });

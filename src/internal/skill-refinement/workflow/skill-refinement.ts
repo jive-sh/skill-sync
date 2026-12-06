@@ -14,8 +14,9 @@
  *                     item's own, are tested.
  *   A/B               for each chosen case, the generative model writes the reply under the current text and under
  *                     each candidate, two samples each.
- *   Judge             each reply goes to its case kind's judge: an action case to the Opus judge, a reply case to Jev;
- *                     candidates are ranked by their passes.
+ *   Judge             each reply goes to its case kind's judge: an action case to the action judge, a reply case to Jev.
+ *                     An explicit destination change can retire a case after a passing control and a verified move.
+ *                     Candidates are ranked by their passes.
  *   Install           the best candidate that fails no case the current text passes is written to the synced skill,
  *                     rebased on any edit made to it since Draft, then skill-sync's synced list must show the skill
  *                     edited after the install.
@@ -28,7 +29,7 @@
  * only as a note for a next run, and an item whose inputs are unchanged gets none.
  *
  * The content rules (what a good change is) live in the `autonomous-skill-refinement` skill around this code; Draft
- * reads them from it each run. Jev classifies and judges; only Draft and A/B, which must write text, call a generative model.
+ * reads them from it each run. Jev classifies case scope and verifies the reason a paired comparison failed.
  */
 import { AgentStep, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
@@ -98,6 +99,7 @@ const Ranked = Schema.Struct({
   versions: Schema.Array(Schema.Struct({ version: Schema.String, passes: Schema.Finite, of: Schema.Finite, score: Schema.Finite, losesTo: Schema.Array(Schema.String) })),
   winner: Schema.NullOr(Schema.Finite),
   supersession: EvalCase.fields.supersession,
+  pairedPreservation: Schema.optionalKey(Schema.Boolean),
   why: Schema.String,
 });
 /**
@@ -401,7 +403,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
   const CALIBRATE = defineStep({ name: 'Calibrate judge', runs: 'agentic', shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
   const AB = defineStep({ name: 'A/B', runs: 'agentic', at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
-  const JUDGE = defineStep({ name: 'Judge', runs: 'agentic', at, description: 'Each reply is judged by its case kind\'s judge (an action case by the Opus judge, a reply case by Jev), and the candidates are ranked.', success: Ranked, reason: (r) => r.why });
+  const JUDGE = defineStep({ name: 'Judge', runs: 'agentic', at, description: 'Grade replies with their case judges, verify any superseded cases with paired comparisons, and rank the candidates.', success: Ranked, reason: (r) => r.why });
   const INSTALL = defineStep({ name: 'Install', runs: 'agentic', model: deps.models.jev, at, description: 'Writes the winner to the synced skill, rebased on any edit made since Draft (Jev re-checks a rebased change for deleted rules), and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
 
   /** Pick: the queue's head, the platform's order. */
@@ -605,6 +607,13 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(ActionVerdict))(jsonIn(graded.text)), (e) => `the action judge's verdict on ${input.c.id} was not the JSON asked for: ${e.message}`);
   });
 
+  const replyGrade = (id: string, c: EvalCase, reply: string) => Effect.gen(function* () {
+    const jev = yield* Jev;
+    const grade = yield* jev.ask({ state: judgeState(c, reply), questions: judgeQuestions() });
+    yield* recordJevSpend(id, grade.model, grade.inputTokens, grade.outputTokens);
+    return grade.answers;
+  });
+
   const gradeOriginals = (writer: IWriter, cases: ReadonlyArray<EvalCase>) =>
     batch(cases, c => Effect.map(actionGrade(writer, { id: `calibrate ${c.id}`, c, reply: c.original_reply }), verdict => ({
       id: c.id, pass: actionPasses(verdict), why: verdict.why,
@@ -724,7 +733,6 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * version when most of its samples pass) and passes the item's own case; of those, the most passes wins.
    */
   const judge = (input: { readonly run: string; readonly replies: typeof Replies.Type; readonly round: number; readonly currentTextVerdicts: string | null; readonly supersession?: NonNullable<typeof Drafted.Type.supersession> }) => Effect.gen(function* () {
-    const jev = yield* Jev;
     const written = yield* readJson<ReadonlyArray<WrittenReply>>(input.replies.file);
     // An earlier round's verdicts on the current text's replies stand: those replies are the same ones.
     const reused = input.currentTextVerdicts === null ? [] : (yield* readJson<{ readonly judged: ReadonlyArray<Judged> }>(input.currentTextVerdicts)).judged.filter((j) => j.version === 0);
@@ -733,25 +741,25 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const replyCases = active.filter(w => judgeOf(w.case) === 'jev');
     const replies = yield* Effect.forEach(replyCases, w => Effect.gen(function* () {
       const id = `judge ${input.round === 1 ? '' : `round ${input.round} `}${w.case.id} v${w.version} s${w.sample}`;
-      const a = yield* jev.ask({ state: judgeState(w.case, w.reply), questions: judgeQuestions() });
-      yield* recordJevSpend(id, a.model, a.inputTokens, a.outputTokens);
-      return { caseId: w.case.id, version: w.version, sample: w.sample, judge: 'jev' as const, answers: a.answers, ...verdictOf(a.answers as Record<string, number>) };
+      const answers = yield* replyGrade(id, w.case, w.reply);
+      return { caseId: w.case.id, version: w.version, sample: w.sample, judge: 'jev' as const, answers, ...verdictOf(answers) };
     }), { concurrency: WRITERS_AT_ONCE });
     const judgeActions = (selected: IWriter) => batch(actionCases, w => Effect.map(
       actionGrade(selected, { id: `judge ${input.round} ${w.case.id} v${w.version} s${w.sample}`, c: w.case, reply: w.reply }),
       verdict => ({ caseId: w.case.id, version: w.version, sample: w.sample, judge: 'opus' as const, verdict, pass: actionPasses(verdict), score: actionPasses(verdict) ? 1 : 0 }),
     ));
-    const actions = actionCases.length === 0 ? { verdicts: [], calibration: '' }
-      : deps.writers === undefined ? { verdicts: yield* judgeActions(yield* Writer), calibration: '' }
+    const writer = yield* Writer;
+    const actions = actionCases.length === 0 ? { verdicts: [], calibration: '', writer }
+      : deps.writers === undefined ? { verdicts: yield* judgeActions(writer), calibration: '', writer }
       : yield* deps.writers.run(backend => Effect.gen(function* () {
         const calibration = yield* calibratedActionWriter(backend);
         const verdicts = yield* judgeActions(backend);
-        return { verdicts, calibration };
+        return { verdicts, calibration, writer: backend };
       }));
     const fresh = [...replies, ...actions.verdicts];
     const judged = [...reused, ...fresh];
     let eligibleVerdicts = judged;
-    const evidence: { version: number; replay: ReadonlyArray<{ id: string; sha: string; failures: ReadonlyArray<number>; retired: boolean }> }[] = [];
+    const evidence: { version: number; replay: Effect.Success<ReturnType<typeof replayPreservationCases>> }[] = [];
     if (input.supersession !== undefined) {
       const allCases = yield* readCases(evalCasesFolder(deps.folders));
       const alreadyRetired = new Set(allCases.flatMap(c => c.supersession?.retiredCases ?? []).map(c => c.sha));
@@ -766,11 +774,30 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
           instruction: input.supersession.quote,
           samples: good.map(w => w.reply),
           cases: preservation,
+          writePair: (prompt, c) => Effect.map(writeWithSpend(writer, `preservation pair ${c.id} v${version}`, {
+            system: 'Write the requested controlled comparison fixture. Return only the requested JSON.',
+            prompt,
+          }), written => written.text.trim() === 'null' ? 'null' : jsonIn(written.text)),
+          grade: (c, arm, label) => Effect.gen(function* () {
+            const id = `preservation grade ${c.id} v${version} ${label}`;
+            if (judgeOf(c) === 'opus') {
+              const verdict = yield* actionGrade(actions.writer, { id, c, reply: `PLAN:\n${arm.plan}\n\nREPLY:\n${arm.reply}` });
+              return { pass: actionPasses(verdict), why: verdict.why };
+            }
+            const answers = yield* replyGrade(id, c, arm.reply);
+            const scores = Object.entries(REPLY_CRITERIA).map(([key, criterion]) => {
+              const score = answers[key] ?? Number.NaN;
+              return criterion.passesWhen === 'yes' ? score : 1 - score;
+            });
+            if (!scores.every(score => Number.isFinite(score) && score >= 0 && score <= 1)) return null;
+            const pass = scores.every(score => score >= 0.8);
+            return pass || scores.some(score => score <= 0.2) ? { pass, why: JSON.stringify(answers) } : null;
+          }),
           onUsage: usage => recordJevSpend('preservation replay', usage.model, usage.inputTokens, usage.outputTokens).pipe(Effect.provideService(AgentStep, step)),
         });
         evidence.push({ version, replay });
       }
-      // Exclude a case from ranking only when all contenders with verified good samples fail it.
+      // Exclude a case from ranking only when all eligible contenders have paired evidence of supersession.
       // A set shared by the baseline and all ranked versions keeps scores comparable.
       const eligible = new Set(evidence.map(entry => entry.version));
       const common = evidence[0]?.replay.filter(row => row.retired && evidence.every(entry => entry.replay.some(r => r.id === row.id && r.retired))) ?? [];
@@ -785,7 +812,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const failures = failureReasons(judged);
     const result = ranked.winner === null && failures.length > 0 ? `${ranked.why}. Why replies failed: ${failures.join(' | ')}` : ranked.why;
     const why = actions.calibration === '' ? result : actions.calibration + '. ' + result;
-    return { file, ...ranked, why, ...(input.supersession === undefined ? {} : { supersession: input.supersession }) };
+    return { file, ...ranked, why, ...(input.supersession === undefined ? {} : { supersession: input.supersession, pairedPreservation: true }) };
   });
 
   /**
@@ -795,13 +822,16 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * another machine replacing it afterwards, rebases it again, up to `INSTALL_TRIES` times. A winner whose lines another
    * edit has changed no longer applies, and the item's next run drafts on the new text.
    */
-  const install = (input: { readonly item: string; readonly run: string; readonly drafted: typeof Drafted.Type; readonly winner: number; readonly supersession?: NonNullable<typeof Ranked.Type.supersession> }) => Effect.gen(function* () {
+  const install = (input: { readonly item: string; readonly run: string; readonly drafted: typeof Drafted.Type; readonly winner: number; readonly supersession?: NonNullable<typeof Ranked.Type.supersession>; readonly pairedPreservation?: boolean }) => Effect.gen(function* () {
     const files = yield* SkillFiles;
     const reply = yield* readJson<DraftReply>(input.drafted.file);
     const winner = reply.candidates[input.winner - 1];
     if (winner === undefined) return yield* Effect.fail(`Draft wrote no candidate ${input.winner}`);
     if (input.drafted.supersession !== undefined && input.supersession === undefined) {
       return yield* Effect.fail('preservation replay evidence is missing for this supersession');
+    }
+    if (input.supersession?.retiredCases.length && input.pairedPreservation !== true) {
+      return yield* Effect.fail('retirement was judged without paired preservation evidence; a fresh comparison is needed');
     }
     // Chosen once, so a retry rewrites this case instead of taking the next free number.
     const caseFile = nextCaseFile(fs.readdirSync(evalCasesFolder(deps.folders)));
@@ -956,7 +986,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies, ...(reuse?.writer === undefined ? {} : { previousWriter: reuse.writer }) }), call);
       const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null || replies.reused === false ? null : reuse.verdicts, ...(drafted.supersession === undefined ? {} : { supersession: drafted.supersession }) }), call);
       if (ranked.winner !== null) {
-        const installed = yield* INSTALL.run(install({ item, run, drafted, winner: ranked.winner, ...(ranked.supersession === undefined ? {} : { supersession: ranked.supersession }) }));
+        const installed = yield* INSTALL.run(install({ item, run, drafted, winner: ranked.winner, ...(ranked.supersession === undefined ? {} : { supersession: ranked.supersession, pairedPreservation: ranked.pairedPreservation === true }) }));
         return { item, outcome: `installed in ${installed.skill} (${installed.wordsBefore} to ${installed.wordsAfter} words)${round === 1 ? '' : `, from draft ${round}`}`, finished: true };
       }
       outcome = `no candidate wins: ${ranked.why}`;

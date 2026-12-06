@@ -14,6 +14,13 @@ export interface JevBillingStall {
 // TypeSafe exposes no documented free balance check. Authenticated model discovery cannot clear the stall.
 export const JEV_CREDITS_RESTORED_FILE = 'jev-credits-restored';
 
+/** Outcome notes written before the adapter typed this particular 402. */
+export const isJevBillingFailure = (outcome: string): boolean =>
+  outcome.startsWith('failed: ') && (
+    outcome.includes('JevOutOfCredits')
+    || (outcome.includes('JevError:') && outcome.includes('HTTP 402') && outcome.includes('no available TypeSafe API credits'))
+  );
+
 export const jevBilling = (local: string) => {
   const alertFile = path.join(local, 'jev-billing-stall.json');
   const restoredFile = path.join(local, JEV_CREDITS_RESTORED_FILE);

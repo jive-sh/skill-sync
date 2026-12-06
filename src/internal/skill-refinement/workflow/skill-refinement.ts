@@ -37,7 +37,7 @@ import { Effect, Layer, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev } from '../jev/interface';
-import type { jevBilling } from '../jev/billing';
+import { isJevBillingFailure, type jevBilling } from '../jev/billing';
 import { Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { applyEdits, lineBudgetOf, pointedSections, sectionsOf, sentencesRemoved, shaOf, skillSetSha, skillWords, wordBudgetOf, SkillFiles, type SkillEdit, type SkillSection } from '../skills/skill-text';
@@ -955,7 +955,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const notes = yield* Effect.orElseSucceed(deps.platform.tasks.taskNotes(task), () => []);
       // Recovery can arrive while the failed run is still recording its outcome and input fingerprint.
       const lastAttempt = notes.findLast(note => note.kind === 'outcome' || note.kind === 'queued');
-      if (creditsRestored !== null && lastAttempt?.kind === 'outcome' && lastAttempt.why.includes('JevOutOfCredits')) {
+      if (creditsRestored !== null && lastAttempt?.kind === 'outcome' && isJevBillingFailure(lastAttempt.why)) {
         yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: PICK.name }, why: 'TypeSafe credits restored' });
       }
       if (notes.some(note => note.why === OBSOLETE_BASELINE_BLOCK)) {

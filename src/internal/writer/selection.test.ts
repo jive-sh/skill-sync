@@ -5,13 +5,11 @@ import { join } from 'node:path';
 import { Effect } from 'effect';
 import { claudeWriter } from './claude';
 import { meetsActionBar } from '../skill-refinement/workflow/skill-refinement';
-import { canRetryWithAlternate, retryAt, retryInput } from '../skill-refinement/workflow/retry';
 import { codexWriter } from './codex';
 import { selectWriter } from './selection';
 
 const prompt = { system: 'system', prompt: 'reply' };
 const now = Date.parse('2026-12-01T19:00:00Z') / 1000;
-const utc = (s: string) => Date.parse(s) / 1000;
 
 function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed out'; codex?: 'ready' | 'limited' | 'signed out' }) {
   const home = mkdtempSync(join(tmpdir(), 'writer-fake-'));
@@ -86,16 +84,4 @@ test('the action judge must meet the complete original bar, and a missing calibr
   expect(meetsActionBar({ rejected: 66, total: 68, expected: 67, baseline: 68 })).toBe(false);
   expect(meetsActionBar({ rejected: 67, total: 68, expected: 67, baseline: 68 })).toBe(true);
   expect(meetsActionBar({ rejected: 0, total: 0, expected: 0, baseline: 0 })).toBe(false);
-});
-
-test('a parked Claude limit is due on an available alternate with the same retry input after completion', () => {
-  const old = { why: 'failed: OutsideServiceUnavailable: service=claude reason=You hit your weekly limit · resets 6am (UTC)', at: now };
-  const reset = utc('2026-12-02T06:00:00Z');
-  expect(canRetryWithAlternate(old, ['claude'])).toBe(false);
-  expect(canRetryWithAlternate(old, ['codex'])).toBe(true);
-  expect(retryInput({ outcomes: [old], now })).toBeNull();
-  expect(retryInput({ outcomes: [old], now, unlocked: [old.at] })).toBe(reset);
-  expect(retryInput({ outcomes: [old, { why: 'no candidate wins', at: now + 1 }], now: now + 2, unlocked: [old.at] })).toBe(reset);
-  expect(retryAt({ why: 'failed: OutsideServiceUnavailable: service=codex reason=You hit your usage limit. Try again at Dec 3rd, 2026 11:00 PM.', at: now }))
-    .toBe(utc('2026-12-03T23:00:00Z'));
 });

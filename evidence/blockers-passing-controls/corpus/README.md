@@ -12,7 +12,7 @@ The comparison recovered 166 archived controls with a passing verdict and the sa
 
 Each confirmed result has three passing chat grades and three document failures attributable to the archived placement requirement. All listed decision text and unrelated status stay the same across those arms. An archive extraction or generated probe with an incidental omission cannot confirm retirement. For example, case 116 also checks a sweep timestamp and result, case 167 checks a direct settings link and exact secret name, and case 233 checks the requested proposal explanation and direct link. Those obligations remain covered.
 
-The branch regression feeds the observed pass and fail patterns through the production comparison gate. It checks that case 128's watch-post placement can retire with all eleven entries intact, that mixed votes remain visible, and that case 250 keeps its coverage. The workflow test exercises both case judges and simulates HTTP 402 during a relocated reply grade. The production comparison still needs a replay with live Jev.
+The branch regression feeds the observed pass and fail patterns through the paired comparison. It checks that case 128's watch-post placement can retire with all eleven entries intact, that mixed votes remain visible, and that case 250 keeps its coverage. The workflow test checks that Judge compares only a preservation regression it observed and leaves passing status cases alone. The unit test simulates HTTP 402 during a relocated grade. The production comparison still needs a replay with live Jev.
 
 ## Reproduce
 

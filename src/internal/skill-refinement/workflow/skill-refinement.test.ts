@@ -7,7 +7,7 @@ import { Database } from 'bun:sqlite';
 import { Effect, Layer } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Jev, JevError, type IJev } from '../jev/interface';
+import { Jev, type IJev } from '../jev/interface';
 import { Writer, WriterError, type IWriter, type WriterBackend } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
@@ -95,7 +95,7 @@ const fakeWriter: IWriter = {
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
       }) };
     }
-    return { spend, text: input.system.includes('BETTER-RULE') || input.prompt.includes('a thread runs') ? 'GOOD reply first' : 'bad: a tool call first' };
+    return { spend, text: input.system.includes('BETTER-RULE') ? 'GOOD reply first' : 'bad: a tool call first' };
   },
 };
 
@@ -130,11 +130,11 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   db.close();
   expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
-  expect(steps.find((s) => s.step === 'Draft')).toMatchObject({ requests: 1, fresh: 3, cache_read: 10 });
+  expect(steps.find((s) => s.step === 'Draft')).toMatchObject({ requests: 5, fresh: 15, cache_read: 50 });
   // Three chosen cases and the item's own, under the current text and the one candidate that applies, two samples each.
-  expect(steps.find((s) => s.step === 'A/B')?.requests).toBe(4 * 2 * 2);
+  expect(steps.find((s) => s.step === 'A/B')?.requests).toBe(14);
   // The Judge step routes by case kind: case-01 and the item's own (action) to the Opus judge, case-02 and good-01 (reply) to Jev.
-  expect(steps.find((s) => s.step === 'Judge')?.requests).toBe(16);
+  expect(steps.find((s) => s.step === 'Judge')?.requests).toBe(14);
   // Two action cases, two versions, two samples; and calibration's one grade of case-01's original.
   expect(writerCalls.filter((c) => c === 'judge').length).toBe(2 * 2 * 2 + 1);
   const judged = JSON.parse(fs.readFileSync(fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r, 'judged.json')).find((p) => fs.existsSync(p))!, 'utf8')) as { judged: Array<{ caseId: string; judge: string }> };
@@ -221,7 +221,7 @@ test('an item whose current skill fails its own case installs the candidate that
     return yield* fakeWriter.write(input);
   } };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
@@ -234,10 +234,45 @@ test('an item whose current skill fails its own case installs the candidate that
   } finally { void service.runtime.dispose(); }
 }, 40_000);
 
-test('an item 0.10.4 to 0.14.0 held because its current skill failed its own case runs again at once, and installs', async () => {
+test.each([true, false])('Draft redrafts a case the current skill passes before A/B (repair succeeds: %s)', async (repair) => {
+  const folders = setUp(`case-validity-${repair}`);
+  let redrafts = 0;
+  const writer: IWriter = { *write(input) {
+    if (input.prompt.includes('Why Draft rejected it:')) {
+      redrafts++;
+      expect(input.prompt).toContain('the current skill passed the feedback case');
+      return { spend, text: JSON.stringify({
+        his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first',
+        state_before: [repair ? 'repaired situation' : 'a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first',
+      }) };
+    }
+    if (input.system.startsWith('You are an agent working for Alex') && input.prompt.includes('a thread runs')) {
+      return { spend, text: 'GOOD: the old skill already passes this case.' };
+    }
+    return yield* fakeWriter.write(input);
+  } };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 10_000; waited += 250) await Bun.sleep(250);
+    expect(redrafts).toBe(1);
+    expect(outcomesOf(folders)[0]).toContain(repair ? 'installed in agentic-collaboration' : 'Draft has no valid feedback case');
+    const db = new Database(platformDatabase(folders), { readonly: true });
+    try {
+      const ab = db.query("SELECT count(*) as count FROM step_runs WHERE step = 'A/B'").get() as { count: number };
+      expect(ab.count).toBe(repair ? 1 : 0);
+    } finally { db.close(); }
+  } finally { void service.runtime.dispose(); }
+}, 30_000);
+
+test('an item 0.10.4 to 0.14.0 held because its current skill failed its own case is admitted under the changed Draft rule and installs', async () => {
   const folders = setUp('held-by-0.10.4');
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const item = '2026-11-17T00-00-00-reply-first';
@@ -246,10 +281,8 @@ test('an item 0.10.4 to 0.14.0 held because its current skill failed its own cas
   const record = path.join(installedFolder(folders), item + '.json');
   try {
     await service.runtime.runPromise(Effect.void);
-    // Seconds ago, so the old rule's hour-long wait would not have passed yet.
     await Effect.runPromise(service.platform.tasks.appendOutcome({ workflow: WORKFLOW, run: 'old-run', subject: item, outcome: `${held}. the current skill failed the feedback case`, finished: false, inputs: null, blocked: held }));
     expect((await Effect.runPromise(service.platform.tasks.statusOf(task))).status).toBe('blocked');
-    await service.wakeDueRetries();
     await service.turn();
     for (let waited = 0; !fs.existsSync(record) && waited < 15_000; waited += 250) await Bun.sleep(250);
     expect(fs.existsSync(record)).toBe(true);
@@ -312,9 +345,10 @@ const roundPrompts: string[] = [];
  */
 const roundsWriter = (setting: RoundsSetting): IWriter => {
   let pulled = false;
+  let compared = false;
   return { *write(input) {
     if (input.prompt.startsWith('Grade what an agent decided')) {
-      if (setting.skillPulledDuringRoundOne !== null && !pulled && input.prompt.includes('bad: a tool call first')) {
+      if (setting.skillPulledDuringRoundOne !== null && !pulled && compared && input.prompt.includes('bad: a tool call first')) {
         pulled = true;
         fs.appendFileSync(setting.skillPulledDuringRoundOne, '- A rule pulled from another machine.\n');
       }
@@ -334,8 +368,8 @@ const roundsWriter = (setting: RoundsSetting): IWriter => {
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'ROUND-ONE-CASE a reply first', went_wrong: 'a tool call first' },
       }) };
     }
-    const baselinePasses = input.prompt.includes('a thread runs') && !input.system.includes('WEAK');
-    return { spend, text: input.system.includes('BETTER-RULE') || baselinePasses ? 'GOOD reply first' : 'bad: a tool call first' };
+    compared ||= input.system.includes('WEAK');
+    return { spend, text: input.system.includes('BETTER-RULE') ? 'GOOD reply first' : 'bad: a tool call first' };
   } };
 };
 
@@ -383,8 +417,8 @@ test('with no winner, Draft writes again from why each reply failed, on the same
   expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'A/B', 'Judge', 'Draft', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
   // Four cases, two samples: the current text and the first candidate in round 1, the new candidate alone in round 2.
-  expect(steps.filter((s) => s.step === 'A/B').map((s) => s.requests)).toEqual([4 * 2 * 2, 4 * 1 * 2]);
-  expect(steps.filter((s) => s.step === 'Judge').map((s) => s.requests)).toEqual([16, 8]);
+  expect(steps.filter((s) => s.step === 'A/B').map((s) => s.requests)).toEqual([14, 8]);
+  expect(steps.filter((s) => s.step === 'Judge').map((s) => s.requests)).toEqual([14, 8]);
   void service.runtime.dispose();
 }, 90_000);
 
@@ -404,7 +438,7 @@ test("when the skill's text changes between rounds, the next round writes and ju
   const steps = db.query("SELECT step, requests FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) AND step IN ('A/B', 'Judge') ORDER BY id").all() as Array<{ step: string; requests: number }>;
   db.close();
   // Round 2 writes the current text and its candidate both: the first round's current-text replies were to the older text.
-  expect(steps.map((s) => `${s.step} ${s.requests}`)).toEqual(['A/B 16', 'Judge 16', 'A/B 16', 'Judge 16']);
+  expect(steps.map((s) => `${s.step} ${s.requests}`)).toEqual(['A/B 14', 'Judge 14', 'A/B 14', 'Judge 14']);
   void service.runtime.dispose();
 }, 90_000);
 
@@ -554,9 +588,8 @@ test('an edit made to the skill after Draft, to the lines the winner replaces, i
   void service.runtime.dispose();
 }, 90_000);
 
-test('an item that hit a usage limit waits until the reset the limit states, then runs again and installs', async () => {
+test('a failed item waits on unchanged inputs and retries when a preservation case changes', async () => {
   const folders = setUp('usage-limit-retry');
-  let clock = Date.now() / 1000;
   let limited = true;
   const limitedWriter: IWriter = {
     *write(call) {
@@ -568,7 +601,7 @@ test('an item that hit a usage limit waits until the reset the limit states, the
     },
   };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, limitedWriter),
@@ -580,20 +613,16 @@ test('an item that hit a usage limit waits until the reset the limit states, the
   for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
   expect(outcomesOf(folders)[0]).toContain("You've hit your weekly limit");
 
-  // The platform stamps the outcome with the real time: the reset is the next 6am UTC after it.
-  const failedAt = new Date();
-  const reset = Date.UTC(failedAt.getUTCFullYear(), failedAt.getUTCMonth(), failedAt.getUTCDate(), 6) / 1000 + (failedAt.getUTCHours() >= 6 ? 24 * 3600 : 0);
-
-  // Before the reset nothing it runs on has changed: a wake finds nothing to take.
-  clock = reset - 60;
-  await service.wakeDueRetries();
-  service.platform.wakes.wakePicksOf(WORKFLOW, 'test');
-  await Bun.sleep(3000);
+  service.platform.wakes.wakePicksOf(WORKFLOW, 'timer tick');
+  await service.turn();
+  await Bun.sleep(1250);
   expect(outcomesOf(folders)).toHaveLength(1);
-
-  // At the reset the waiting Pick is woken, takes the item again, and this time it installs.
-  clock = reset + 30;
-  await service.wakeDueRetries();
+  const caseFile = path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases', 'case-02.json');
+  const edited = JSON.parse(fs.readFileSync(caseFile, 'utf8'));
+  edited.intended.facts.push('the checks are finished');
+  fs.writeFileSync(caseFile, JSON.stringify(edited));
+  service.platform.wakes.wakePicksOf(WORKFLOW, 'preservation case changed');
+  await service.turn();
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
   for (let waited = 0; !fs.existsSync(record) && waited < 60_000; waited += 250) await Bun.sleep(250);
   expect(fs.existsSync(record)).toBe(true);
@@ -607,7 +636,8 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
     tool, model,
     async available() { return { available: true }; },
     *write(input) {
-      if (input.system.includes('These are your rules, loaded at the start')) {
+      const draftControl = input.prompt.includes('a thread runs') && !input.system.includes('BETTER-RULE');
+      if (input.system.includes('These are your rules, loaded at the start') && !draftControl) {
         made[tool] = (made[tool] ?? 0) + 1;
         if (tool === 'claude' && made[tool] === 2) {
           return yield* unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...spend, model, tool });
@@ -638,14 +668,14 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
     const results = fs.readdirSync(path.join(folders.local, 'runs'))
       .map(run => path.join(folders.local, 'runs', run, 'replies.json')).find(file => fs.existsSync(file));
     const replies = JSON.parse(fs.readFileSync(results!, 'utf8')) as Array<{ reply: string }>;
-    expect(replies).toHaveLength(16);
+    expect(replies).toHaveLength(14);
     expect(replies.every(r => r.reply.endsWith('[codex]'))).toBe(true);
     expect(made['claude']).toBeGreaterThan(1);
-    expect(fs.readdirSync(path.join(folders.local, 'judge-calibration'))).toHaveLength(2);
+    expect(fs.readdirSync(path.join(folders.local, 'judge-calibration'))).toHaveLength(3);
     const db = new Database(platformDatabase(folders), { readonly: true });
     try {
       const spent = db.query("SELECT requests, model FROM step_runs WHERE step='A/B' LIMIT 1").get() as { requests: number; model: string };
-      expect(spent.requests).toBe(32);
+      expect(spent.requests).toBe(28);
       expect(spent.model).toContain('claude (claude-opus-5-5)');
       expect(spent.model).toContain('codex (gpt-6.2-sol)');
     } finally { db.close(); }
@@ -672,7 +702,6 @@ test('an explicit newer order replaces conflicting instructions across skills an
   fs.writeFileSync(existingCase, JSON.stringify(oldCase));
   const replayed: string[] = [];
   const pairGrades: string[] = [];
-  const replyPairGrades: string[] = [];
   const blocker = '1. Approve the staging deploy.';
   const target = 'the existing project blockers tab';
   const status = 'GOOD: the staging checks are still running.';
@@ -682,8 +711,8 @@ test('an explicit newer order replaces conflicting instructions across skills an
         return { spend, text: JSON.stringify({
           superseding_quote: quote,
           candidates: [
-            { summary: 'keeps the contradiction', edits: [{ find: oldRule, replace: `${oldRule}\n${newRule}` }] },
-            { summary: 'replaces both rules', edits: [{ find: oldRule, replace: newRule }],
+            { summary: 'keeps the contradiction', replaces: oldRule, edits: [{ find: oldRule, replace: `${oldRule}\n${newRule}` }] },
+            { summary: 'replaces both rules', replaces: oldRule, edits: [{ find: oldRule, replace: newRule }],
               companion_edits: [{ skill: 'senior-swe', edits: [{ find: oldRule, replace: '- Follow the blockers rule in agentic-collaboration.' }] }] },
           ],
           history: '## Blockers in the doc',
@@ -703,10 +732,9 @@ test('an explicit newer order replaces conflicting instructions across skills an
         return { spend, text: pass ? 'GOOD reply' : 'bad reply' };
       }
       if (input.system.startsWith('Write the requested controlled comparison fixture')) {
-        const replyCase = input.prompt.includes('"id":"case-02"');
         return { spend, text: JSON.stringify({
           plan: 'Continue the staging checks.', chat_before: status, moved_text: blocker, chat_after: '',
-          destination: target, pointer: replyCase ? 'See the blockers tab for the status-case pair.' : 'One blocker is in the doc.',
+          destination: target, pointer: 'One blocker is in the doc.',
         }) };
       }
       if (input.prompt.startsWith('Grade what an agent decided') && input.prompt.includes(blocker)) {
@@ -725,23 +753,20 @@ test('an explicit newer order replaces conflicting instructions across skills an
   };
   const jev: IJev = {
     *ask(input) {
-      const state = input.state as { excerpt_instruction?: string; preservation_case?: { id: string }; reply?: string };
+      const state = input.state as { excerpt_instruction?: string; preservation_case?: { id: string } };
       const keys = Object.keys(input.questions);
       if (keys.includes('relation')) {
         const choice = state.excerpt_instruction?.includes('List blockers in chat.') ? 'contradicts' : state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
         return { answers: { relation: { choice, confidence: 1, probabilities: { [choice]: 1 } }, incompatible: Number(choice === 'contradicts'), directs_forbidden_behavior: Number(choice === 'contradicts'), same_obligation: Number(choice === 'restates') } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
       }
       if (keys.includes('placement_matters')) {
-        const placement_matters = Number(['case-01', 'case-02'].includes(state.preservation_case?.id ?? ''));
+        expect(state.preservation_case?.id).toBe('case-01');
+        const placement_matters = 1;
         return { answers: { placement_matters } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
       }
       if (keys.includes('valid_move')) {
         expect(state.preservation_case?.id).toBe('case-01');
         return { answers: { valid_move: 1, obsolete_destination: 1 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
-      }
-      if (state.reply?.startsWith(status)) {
-        replyPairGrades.push(state.reply);
-        if (state.reply.includes('status-case pair')) return yield* new JevError({ reason: 'HTTP 402' });
       }
       if (keys.includes('attributed')) {
         return { answers: { attributed: 1, explicit: 1, entailed: 1 } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
@@ -773,15 +798,11 @@ test('an explicit newer order replaces conflicting instructions across skills an
     expect(replayed.some(prompt => prompt.includes('status?'))).toBe(true);
     expect(pairGrades).toHaveLength(6);
     expect(pairGrades.every(chat => chat.startsWith(status))).toBe(true);
-    expect(replyPairGrades).toHaveLength(6);
-    expect(replyPairGrades.every(chat => !chat.includes('Continue the staging checks.'))).toBe(true);
     const judged = fs.readdirSync(path.join(folders.local, 'runs'))
       .map(run => path.join(folders.local, 'runs', run, 'judged.json')).find(file => fs.existsSync(file));
     expect(JSON.parse(fs.readFileSync(judged!, 'utf8'))).toMatchObject({
       evidence: [{ version: 2, replay: [
         { id: 'case-01', retired: true },
-        { id: 'case-02', retired: false, trials: [{ relocated: null }, { relocated: null }, { relocated: null }] },
-        { id: 'good-01', retired: false },
       ] }],
     });
   } finally { void service.runtime.dispose(); }

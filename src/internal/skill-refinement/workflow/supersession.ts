@@ -93,6 +93,7 @@ const strongYes = (score: number) => Number.isFinite(score) && score >= 0.8 && s
 /** Retire only from a graded control and an isolated, attributable failure on the same case. */
 export const replayPreservationCases = <WriteError, GradeError, R>(input: {
   readonly instruction: string;
+  readonly replacedRule: string;
   readonly samples: ReadonlyArray<string>;
   readonly cases: ReadonlyArray<EvalCase>;
   readonly writePair: (prompt: string, c: EvalCase) => Effect.Effect<string, WriteError, R>;
@@ -100,11 +101,11 @@ export const replayPreservationCases = <WriteError, GradeError, R>(input: {
   readonly onUsage: Usage;
 }) => Effect.gen(function* () {
   const jev = yield* Jev;
-  if (input.samples.length < 2) return [];
+  if (input.samples.length < 2 || !input.replacedRule.trim()) return [];
   return yield* Effect.forEach(input.cases, c => Effect.gen(function* () {
     const identity = { id: c.id, sha: shaOf(JSON.stringify(c)) };
     const keep = { ...identity, retired: false };
-    const state = { instruction: input.instruction, demonstrated_replies: input.samples, preservation_case: c };
+    const state = { instruction: input.instruction, replaced_rule: input.replacedRule, demonstrated_replies: input.samples, preservation_case: c };
     const screen = yield* Effect.option(Effect.gen(() => jev.ask({
       state,
       questions: { placement_matters: {

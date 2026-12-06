@@ -29,7 +29,7 @@ import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedWorkerFiles } from './managed-worker-files';
 import { runManagedWorker } from './managed-worker-loop';
 import { JevLive } from './jev/impl';
-import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
+import { engineDatabase, evalCasesFolder, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
 import { skillRefinementPlatform } from './platform';
@@ -60,8 +60,6 @@ export interface ServiceConfig {
   readonly opusActionJudgeGrades: ReadonlyArray<{ readonly case: string; readonly pass: boolean }>;
   /** Every intake the items are read from (`machineIntakeFolders`). */
   readonly intakes: ReadonlyArray<string>;
-  /** The time now, unix seconds, which decides when a failed item runs again (`retry.ts`); a test gives its own clock. */
-  readonly now?: () => number;
 }
 
 /**
@@ -91,12 +89,11 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   // Everything a run reads beyond the item: an item that ended without an install runs again once any of it changes.
   // A key put in place queues the items its absence stopped; a change to Draft or the judge queues every item that
   // ended under the old one; an edit to a skill (an install, another machine's edit pulled) queues those that would draft on it.
-  const now = config.now ?? (() => Date.now() / 1000);
   const configFingerprint = () => JSON.stringify({
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
     jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, writer: config.writerModel, account: config.claudeConfigDir,
   });
-  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models: { jev: config.jevModel, writer: config.writerModel } });
+  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, writers, models: { jev: config.jevModel, writer: config.writerModel } });
   const layer = pipe(
     // The platform's own workflows (Retention) run in the same engine as this one.
     Layer.mergeAll(maintenance.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
@@ -149,21 +146,6 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   }, TURN_LIMIT_MS);
   const kick = () => { void turn().catch((e: unknown) => console.error(`[keep running] ${describeFailure(e)}`)); };
   platform.steps.onRunEnded(kick);
-  // A retry time passing (`retry.ts`) changes an item's inputs with no note, listing or edit to announce it: the waiting
-  // Pick is woken for it. The first check covers every time already passed, so a restart picks up what fell due while down.
-  let retriesCheckedTo = 0;
-  let checkingRetries = false;
-  const wakeDueRetries = async () => {
-    if (checkingRetries) return;
-    checkingRetries = true;
-    try {
-      const to = now();
-      const due = await runtime.runPromise(maintenance.retryFallsDue({ from: retriesCheckedTo, to }));
-      retriesCheckedTo = to;
-      if (due) platform.wakes.wakePicksOf(WORKFLOW, "a failed item's retry time passed");
-    } finally { checkingRetries = false; }
-  };
-
   const copyDrainedQueue = (input: { readonly managedCompletedRealWork: boolean; readonly commit: (items: ReadonlyArray<FeedbackToSend>) => void }) =>
     importLegacyFeedback({
       ...input,
@@ -191,7 +173,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       },
     });
 
-  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue };
+  return { platform, intake, runtime, turn, kick, copyDrainedQueue };
 };
 
 /** What the live modules need beyond the service's configuration: the `claude` CLI, and skill-sync's synced list. */
@@ -357,8 +339,9 @@ export const startSkillRefinement = async (input: {
   for (const skill of fs.readdirSync(copy.folders.skills).filter((d) => fs.existsSync(path.join(copy.folders.skills, d, 'SKILL.md')))) {
     fs.watch(path.join(copy.folders.skills, skill), (_, file) => { if (file === 'SKILL.md') service.platform.wakes.wakePicksOf(WORKFLOW, `skill ${skill} changed`); });
   }
+  const caseFolder = evalCasesFolder(copy.folders);
+  if (fs.existsSync(caseFolder)) fs.watch(caseFolder, () => service.platform.wakes.wakePicksOf(WORKFLOW, 'preservation cases changed'));
   const keepRunning = () => {
-    void service.wakeDueRetries().catch((e: unknown) => console.error(`[skill refinement] could not check for retries due: ${describeFailure(e)}`));
     service.kick();
   };
   setInterval(keepRunning, KEEP_RUNNING_EVERY_SECONDS * 1000);

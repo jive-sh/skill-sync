@@ -51,7 +51,7 @@ test('only verified destination failures retire across the preservation corpus',
     return { ...sent, answers: { valid_move: 0.95, obsolete_destination: 0.95 } as never };
   } };
   const checked = await Effect.runPromise(replayPreservationCases({
-    instruction, samples, cases: corpus, onUsage: () => Effect.void,
+    instruction, replacedRule: 'List blockers in the chat reply.', samples, cases: corpus, onUsage: () => Effect.void,
     writePair: (_prompt, c) => Effect.sync(() => {
       written.push(c.id);
       return JSON.stringify(c.id === 'case-250' ? null : fixtureFor(c));
@@ -98,7 +98,7 @@ test('missing, unavailable and unrelated comparisons keep their case', async () 
   } };
   const assessed: string[] = [];
   const checked = await Effect.runPromise(replayPreservationCases({
-    instruction, samples, cases, onUsage: () => Effect.void,
+    instruction, replacedRule: 'List blockers in the chat reply.', samples, cases, onUsage: () => Effect.void,
     writePair: (_prompt, c) => c.id === 'pair-error' ? Effect.fail('writer unavailable') : Effect.succeed(JSON.stringify(
       c.id === 'bad-pair' ? { ...fixture, pointer: fixture.moved_text } : fixture,
     )),

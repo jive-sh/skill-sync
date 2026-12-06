@@ -12,15 +12,19 @@ export interface Supersession {
   readonly contradictions: ReadonlyArray<Contradiction>;
 }
 
+export const feedbackDate = (item: string): string | undefined => {
+  const stamp = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})/.exec(item);
+  return stamp === null ? undefined : `${stamp[1]}T${stamp[2]}:${stamp[3]}:${stamp[4]}Z`;
+};
+
 /** Preserve the writer's exact claimed clause, but require it to occur inside a quote in the intake. */
 export const quotedDirective = (item: string, intake: string, clause: string): SourceRule | null => {
   const text = clause.trim();
   const normalize = (value: string) => value.replace(/\s+/g, ' ');
   const quotations = intake.matchAll(/"([^"]+)"|“([^”]+)”/g);
   if (!text || ![...quotations].some(match => normalize(match[1] ?? match[2] ?? '').includes(normalize(text)))) return null;
-  const stamp = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})/.exec(item);
-  if (stamp === null) return null;
-  return { text, source: { kind: 'feedback', itemId: item }, date: `${stamp[1]}T${stamp[2]}:${stamp[3]}:${stamp[4]}Z` };
+  const date = feedbackDate(item);
+  return date === undefined ? null : { text, source: { kind: 'feedback', itemId: item }, date };
 };
 
 export const findSupersession = (input: {

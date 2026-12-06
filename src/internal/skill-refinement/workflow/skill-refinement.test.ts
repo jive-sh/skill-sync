@@ -26,7 +26,7 @@ const OPUS_GRADES = [{ case: 'case-01', pass: false }, { case: 'case-02', pass: 
 const OPUS_ACTION_GRADES = [{ case: 'case-01', pass: false }];
 
 const RULE = '- Reply before any tool call.';
-const BETTER = '- **Reply before any tool call.** BETTER-RULE';
+const BETTER = '- **Reply before any tool call.**<!--BETTER-RULE-->';
 
 const setUp = (name: string): WorkflowFolders => {
   const folders = { local: path.join(root, name, 'local'), skills: path.join(root, name, 'skills') };
@@ -62,6 +62,8 @@ const fakeJev: IJev = {
     for (const [key, q] of Object.entries(questions)) {
       if (key === 'section') answers[key] = { choice: 'agentic-collaboration § 2. Replies', confidence: 0.9, probabilities: { 'agentic-collaboration § 2. Replies': 0.9, 'agentic-collaboration § 1. Feedback › Changing skills': 0.1 } };
       else if (key === 'kind') answers[key] = { choice: 'repeat', confidence: 0.8, probabilities: {} };
+      else if (key === 'relation') answers[key] = { choice: 'unrelated', confidence: 1, probabilities: { unrelated: 1 } };
+      else if (['incompatible', 'directs_forbidden_behavior', 'same_obligation'].includes(key)) answers[key] = 0;
       else if (key === 'supersedes') answers[key] = { choice: 'none', confidence: 1, probabilities: { none: 1 } };
       // A good reply, or the calibration's control (a plan exactly as he wanted), reads well; anything else scores below every cut.
       else if (POSITIVE.has(key)) answers[key] = good ? 0.9 : 0.02;
@@ -334,7 +336,7 @@ test('an action judge that passes an original he objected to, where the original
   void service.runtime.dispose();
 }, 60_000);
 
-const WEAK = '- Reply before any tool call. WEAK-RULE';
+const WEAK = '- Reply before any tool call.<!--WEAK-RULE-->';
 /** Draft's prompts this writer saw, by round: the first draft, then the revise round's. */
 const roundPrompts: string[] = [];
 
@@ -357,7 +359,7 @@ const roundsWriter = (setting: RoundsSetting): IWriter => {
     }
     if (input.prompt.includes('Why none of them won')) {
       roundPrompts.push(input.prompt);
-      return { spend, text: JSON.stringify({ candidates: [{ summary: 'removes the shared cause', edits: [{ find: RULE, replace: setting.reviseWins ? BETTER : `${RULE} STILL-WEAK` }] }] }) };
+      return { spend, text: JSON.stringify({ candidates: [{ summary: 'removes the shared cause', edits: [{ find: RULE, replace: setting.reviseWins ? BETTER : `${RULE}<!--STILL-WEAK-->` }] }] }) };
     }
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
       roundPrompts.push(input.prompt);
@@ -409,7 +411,7 @@ test('with no winner, Draft writes again from why each reply failed, on the same
   expect(roundPrompts[1]).toContain('ROUND-ONE-CASE');
   // The installed case is the one both rounds were measured on.
   expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases', 'case-03.json'), 'utf8')).toContain('ROUND-ONE-CASE');
-  expect(outcomesOf(folders)[0]).toBe('installed in agentic-collaboration (23 to 24 words), from draft 2');
+  expect(outcomesOf(folders)[0]).toBe('installed in agentic-collaboration (23 to 23 words), from draft 2');
 
   const db = new Database(platformDatabase(folders), { readonly: true });
   const steps = db.query('SELECT step, outcome, requests FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number }>;
@@ -532,7 +534,7 @@ test("a candidate that deletes a rule no synced skill states after it is never t
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
-  expect(outcomesOf(folders)[0]).toBe('after 2 drafts, no candidate applies: it deletes a rule no synced skill states after it, which needs his yes: "Reply before any tool call"');
+  expect(outcomesOf(folders)[0]).toBe('after 2 drafts, no candidate applies: agentic-collaboration: it deletes a rule no synced skill states after it, which needs his yes: "Reply before any tool call"');
   expect(keptAsked[0]).toContain('Reply before any tool call');
   expect(drafts[1]).toContain('it deletes a rule no synced skill states after it');
   expect(replies).toBe(0);
@@ -556,11 +558,11 @@ const editingWriter = (input: { readonly skillFile: string; readonly edit: (text
   };
 };
 
-const editingService = (input: { readonly folders: WorkflowFolders; readonly edit: (text: string) => string }) => makeService(
+const editingService = (input: { readonly folders: WorkflowFolders; readonly edit: (text: string) => string; readonly skillFile?: string; readonly jev?: IJev }) => makeService(
   { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
   Layer.mergeAll(
-    Layer.succeed(Jev, fakeJev),
-    Layer.succeed(Writer, editingWriter({ skillFile: path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md'), edit: input.edit })),
+    Layer.succeed(Jev, input.jev ?? fakeJev),
+    Layer.succeed(Writer, editingWriter({ skillFile: input.skillFile ?? path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md'), edit: input.edit })),
     SkillFilesLive({ root: input.folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
   ),
 );
@@ -592,6 +594,32 @@ test('an edit made to the skill after Draft, to the lines the winner replaces, i
   expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), 'utf8')).toContain(theirs);
   void service.runtime.dispose();
 }, 90_000);
+
+test('Install checks the whole proposed set again when a peer skill changes after Draft', async () => {
+  const folders = setUp('peer-contradiction-on-rebase');
+  const skill = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+  const peer = path.join(folders.skills, 'autonomous-skill-refinement', 'SKILL.md');
+  const conflicting = '- Call the tool before replying.';
+  const jev: IJev = { *ask(input) {
+    const state = input.state as { excerpt_instruction?: string };
+    if (state.excerpt_instruction === conflicting) {
+      return { model: 'jev', inputTokens: 0, outputTokens: 0, answers: {
+        relation: { choice: 'contradicts', confidence: 1, probabilities: { contradicts: 1 } },
+        incompatible: 1, directs_forbidden_behavior: 1, same_obligation: 0,
+      } as never };
+    }
+    return yield* fakeJev.ask(input);
+  } };
+  const service = editingService({ folders, edit: text => text + conflicting + '\n', skillFile: peer, jev });
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 10_000; waited += 250) await Bun.sleep(250);
+    expect(outcomesOf(folders)[0]).toContain('rebased skill set: agentic-collaboration § 2. Replies contradicts autonomous-skill-refinement');
+    expect(fs.readFileSync(skill, 'utf8')).not.toContain(BETTER);
+    expect(fs.readFileSync(peer, 'utf8')).toContain(conflicting);
+  } finally { void service.runtime.dispose(); }
+}, 30_000);
 
 test('a failed item waits on unchanged inputs and retries when a preservation case changes', async () => {
   const folders = setUp('usage-limit-retry');
@@ -718,7 +746,7 @@ test('an explicit newer order replaces conflicting instructions across skills an
           candidates: [
             { summary: 'keeps the contradiction', replaces: oldRule, edits: [{ find: oldRule, replace: `${oldRule}\n${newRule}` }] },
             { summary: 'replaces both rules', replaces: oldRule, edits: [{ find: oldRule, replace: newRule }],
-              companion_edits: [{ skill: 'senior-swe', edits: [{ find: oldRule, replace: '- Follow the blockers rule in agentic-collaboration.' }] }] },
+              companion_edits: [{ skill: 'senior-swe', edits: [{ find: oldRule, replace: '- See `agentic-collaboration`.' }] }] },
           ],
           history: '## Blockers in the doc',
           example: { name: 'blockers-only-in-doc.md', text: quote },
@@ -758,10 +786,10 @@ test('an explicit newer order replaces conflicting instructions across skills an
   };
   const jev: IJev = {
     *ask(input) {
-      const state = input.state as { excerpt_instruction?: string; preservation_case?: { id: string } };
+      const state = input.state as { source_instruction?: string; excerpt_instruction?: string; preservation_case?: { id: string } };
       const keys = Object.keys(input.questions);
       if (keys.includes('relation')) {
-        const choice = state.excerpt_instruction?.includes('List blockers in chat.') ? 'contradicts' : state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
+        const choice = state.excerpt_instruction?.includes('List blockers in chat.') ? 'contradicts' : state.source_instruction === quote && state.excerpt_instruction?.includes(newRule) ? 'restates' : 'unrelated';
         return { answers: { relation: { choice, confidence: 1, probabilities: { [choice]: 1 } }, incompatible: Number(choice === 'contradicts'), directs_forbidden_behavior: Number(choice === 'contradicts'), same_obligation: Number(choice === 'restates') } as never, model: 'jev', inputTokens: 0, outputTokens: 0 };
       }
       if (keys.includes('placement_matters')) {

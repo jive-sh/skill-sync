@@ -33,12 +33,15 @@ const terms = (text: string) => new Set((text.toLowerCase().match(/[a-z]{4,}/g) 
   COMMON_WORDS.has(word) ? [] : [word.replace(/(?:ers?|ing|ed|s)$/, '')],
 ));
 
+export const ruleExcerpts = (text: string): ReadonlyArray<string> => text
+  .split(/\n\s*\n|\n(?=(?:[-*+] |\d+[.)] ))/).map(part => part.trim()).filter(Boolean);
+
 /** Retrieve whole Markdown paragraphs/list items, retaining the source text and section for review. */
 export const findRelatedExcerpts = (rule: SourceRule, sections: ReadonlyArray<SkillSection>): ReadonlyArray<RelevantExcerpt> => {
   const keywords = terms(`${rule.text} ${rule.behavior ?? ''}`);
   return sections.flatMap(({ skill, label, text }) => {
     const subject = label.split(' › ').at(-1) ?? label;
-    return [...new Set(text.split(/\n\s*\n|\n(?=(?:[-*+] |\d+[.)] ))/).map(part => part.trim()).filter(Boolean))]
+    return [...new Set(ruleExcerpts(text))]
       .filter(excerpt => {
         if (rule.source.kind === 'skill' && rule.source.skill === skill && rule.source.section === label
           && excerpt.includes(rule.text)) return false;
@@ -53,7 +56,7 @@ const RELATION: ChoiceQuestion<'contradicts' | 'restates' | 'unrelated'> = {
   instructions: 'Classify whether following the excerpt violates the source instruction. Compare actual behavior, not topical similarity. Example: “List releases only in the changelog” versus “List each release in chat” contradicts; “Record releases exclusively in the changelog” restates; “Mention a failed deployment in chat” is unrelated because a failed deployment is not a release. Compare only current operative instructions, not references or historical quotations.',
   criteria: {
     contradicts: 'Both direct behavior in a shared situation and following the excerpt would violate an explicit requirement or prohibition in the source rule.',
-    restates: 'The excerpt independently imposes substantially the same instruction in the same situation.',
+    restates: 'The excerpt independently imposes at least one substantially identical instruction in the same situation, even if either passage also carries other obligations.',
     unrelated: 'Neither condition is established, including a compatible extra constraint, a historical example, or a pointer to where the rule is defined.',
   },
 };
@@ -67,7 +70,7 @@ export const detectRuleRelations = (input: {
   const jev = yield* Jev;
   const checked = yield* Effect.forEach(findRelatedExcerpts(input.rule, input.sections), excerpt => Effect.gen(function* () {
     const answer = yield* jev.ask({
-      state: { source_instruction: input.rule.behavior ?? input.rule.text, excerpt_instruction: excerpt.excerpt },
+      state: { source_instruction: input.rule.behavior ?? input.rule.text, rule_source: input.rule.source, excerpt_instruction: excerpt.excerpt, excerpt_section: excerpt.section },
       questions: {
         relation: RELATION,
         incompatible: {
@@ -83,7 +86,7 @@ export const detectRuleRelations = (input: {
         },
         same_obligation: {
           type: 'noul',
-          instructions: 'Do both passages independently require the same action, for the same subject and destination in the same situation? Opposite destinations, related instructions and pointers are not the same rule.',
+          instructions: 'Do both passages independently require the same action, for the same subject and destination in the same situation? Check each obligation in a passage. Opposite destinations, different conditions, related instructions and pointers are not the same rule.',
         },
       },
     });

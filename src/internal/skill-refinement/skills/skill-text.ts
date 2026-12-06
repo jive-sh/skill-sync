@@ -4,6 +4,7 @@
  * reads skill-sync's synced list (`SyncedSkills`), before an install and after it.
  */
 import { Context, Data, Duration, Effect, Layer, Result } from 'effect';
+import { readFrontmatter } from '../../skill-check';
 import type { ListedSkill } from '../../wire';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -99,6 +100,14 @@ export const sentencesRemoved = (input: { readonly before: string; readonly afte
   return [...new Set(sentencesOf(input.before))].filter((sentence) => !kept.includes(sentence));
 };
 
+export const skillBody = (text: string): string => text.replace(/^(?:\uFEFF)?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+export const skillWords = (text: string): number => words(skillBody(text));
+export const wordBudgetOf = (text: string): number | undefined => {
+  const budget = readFrontmatter(text)?.get('budget');
+  if (budget === undefined) return undefined;
+  return /^[1-9]\d*$/.test(budget) && Number.isSafeInteger(Number(budget)) ? Number(budget) : Number.NaN;
+};
+
 /** A skill's length against the cap it states for itself ("**Cap: 200 lines.**"); none for a skill that states none. Pure. */
 export const lineBudgetOf = (text: string): { readonly lines: number; readonly cap: number } | null => {
   const cap = /\*\*Cap: (\d+) lines\.\*\*/.exec(text);
@@ -114,7 +123,7 @@ export const applyEdits = (text: string, edits: ReadonlyArray<SkillEdit>): Resul
     if (out.indexOf(e.find, first + 1) >= 0) return Result.fail(`edit ${i + 1}'s text to replace occurs more than once: ${e.find.slice(0, 120)}`);
     out = out.slice(0, first) + e.replace + out.slice(first + e.find.length);
   }
-  const budget = lineBudgetOf(out);
+  const budget = wordBudgetOf(out) === undefined ? lineBudgetOf(out) : null;
   if (budget !== null && budget.lines > budget.cap) return Result.fail(`the skill would have ${budget.lines} lines, over its own cap of ${budget.cap}`);
   return Result.succeed(out);
 };
@@ -123,11 +132,14 @@ export const applyEdits = (text: string, edits: ReadonlyArray<SkillEdit>): Resul
  * One hash of every synced skill's text: what Classify and Draft read, so an item parked on its last outcome runs again
  * once a skill it may draft on has changed (an install, or another machine's edit pulled).
  */
-export const skillsTextSha = (root: string): string => shaOf(fs.readdirSync(root)
-  .filter((d) => !d.startsWith('.') && fs.existsSync(path.join(root, d, 'SKILL.md')))
-  .sort()
-  .map((d) => `${d}\n${fs.readFileSync(path.join(root, d, 'SKILL.md'), 'utf8')}`)
-  .join('\n'));
+const skillFolders = (root: string): ReadonlyArray<string> => fs.readdirSync(root)
+  .filter(d => !d.startsWith('.') && fs.existsSync(path.join(root, d, 'SKILL.md'))).sort();
+
+export const skillSetSha = (skills: ReadonlyArray<Pick<SkillText, 'skill' | 'text'>>) =>
+  shaOf(JSON.stringify(skills.map(({ skill, text }) => [skill, text])));
+
+export const skillsTextSha = (root: string): string => skillSetSha(skillFolders(root)
+  .map(skill => ({ skill, text: fs.readFileSync(path.join(root, skill, 'SKILL.md'), 'utf8') })));
 
 export interface SkillWrite {
   readonly skill: string;
@@ -136,6 +148,7 @@ export interface SkillWrite {
 }
 
 export interface ISkillFiles {
+  readonly skills: () => Effect.fn.Return<ReadonlyArray<SkillText>, SkillFilesError>;
   /** Every synced skill's sections. */
   readonly sections: () => Effect.fn.Return<ReadonlyArray<SkillSection>, SkillFilesError>;
   readonly skillText: (skill: string) => Effect.fn.Return<SkillText, SkillFilesError>;
@@ -154,6 +167,7 @@ export interface ISkillFiles {
     readonly onSha: string;
     readonly newText: string;
     readonly companionWrites?: ReadonlyArray<SkillWrite>;
+    readonly checkedSkillSet?: string;
     readonly history: string;
     readonly example: { readonly name: string; readonly text: string };
     readonly evalCase: { readonly file: string; readonly json: string };
@@ -178,12 +192,13 @@ class SkillFolder implements ISkillFiles {
     return syncedEditOf(skills, skill);
   }
 
+  *skills(): Effect.fn.Return<ReadonlyArray<SkillText>, SkillFilesError> {
+    const names = yield* attempt('the skills folder could not be listed', () => skillFolders(this.root));
+    return yield* Effect.forEach(names, name => Effect.gen(() => this.skillText(name)));
+  }
+
   *sections(): Effect.fn.Return<ReadonlyArray<SkillSection>, SkillFilesError> {
-    const skills = yield* attempt('the skills folder could not be listed', () =>
-      fs.readdirSync(this.root).filter((d) => !d.startsWith('.') && fs.existsSync(path.join(this.root, d, 'SKILL.md'))).sort());
-    const out: SkillSection[] = [];
-    for (const skill of skills) out.push(...sectionsOf(skill, (yield* this.skillText(skill)).text));
-    return out;
+    return (yield* this.skills()).flatMap(skill => sectionsOf(skill.skill, skill.text));
   }
 
   *skillText(skill: string): Effect.fn.Return<SkillText, SkillFilesError> {
@@ -255,7 +270,8 @@ class SkillFolder implements ISkillFiles {
       try {
         fs.mkdirSync(path.dirname(exampleFile), { recursive: true });
         for (const write of staged) fs.writeFileSync(write.stage, write.after, { flag: 'wx' });
-        if (pending.some(write => previous(write.file) !== write.before)) return false;
+        if (pending.some(write => previous(write.file) !== write.before)
+          || (input.checkedSkillSet !== undefined && skillsTextSha(this.root) !== input.checkedSkillSet)) return false;
         for (const write of staged) {
           fs.renameSync(write.stage, write.file);
           attempted.push(write);

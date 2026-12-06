@@ -37,6 +37,7 @@ import { Effect, Layer, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev } from '../jev/interface';
+import type { jevBilling } from '../jev/billing';
 import { Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { applyEdits, lineBudgetOf, pointedSections, sectionsOf, sentencesRemoved, shaOf, skillSetSha, skillWords, wordBudgetOf, SkillFiles, type SkillEdit, type SkillSection } from '../skills/skill-text';
@@ -75,6 +76,7 @@ export interface SkillRefinementDeps {
   readonly opusActionJudgeGrades: ReadonlyArray<{ readonly case: string; readonly pass: boolean }>;
   /** What decides a task's inputs beyond its own text: the judge's and writer's versions, and whether Jev is reachable. */
   readonly configFingerprint: () => string;
+  readonly billing: Pick<ReturnType<typeof jevBilling>, 'current' | 'recovery'>;
   readonly writers?: WriterSelection | undefined;
   /** The models the agent steps run on, as the platform records them: Jev for the steps only Jev answers, the writer for the rest. */
   readonly models: { readonly jev: string; readonly writer: string };
@@ -442,7 +444,11 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const INSTALL = defineStep({ name: 'Install', runs: 'agentic', model: deps.models.jev, at, description: 'Writes the winner to the synced skill, rebased on any edit made since Draft (Jev re-checks a rebased change for deleted rules), and checks that the synced list shows it.', success: InstalledStep, writes: [], reason: (i) => i.syncListLine });
 
   /** Pick: the queue's head, the platform's order. */
-  const pick = (run: string) => Effect.map(queueNow({ workflow: WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
+  const pick = (run: string) => Effect.gen(function* () {
+    if (deps.billing.current() !== null) return Option.none<string>();
+    const queue = yield* queueNow({ workflow: WORKFLOW, run });
+    return deps.billing.current() === null ? Option.fromNullishOr(queue[0]?.ref.item) : Option.none();
+  });
 
   const classify = (item: string) => Effect.gen(function* () {
     const jev = yield* Jev;
@@ -943,9 +949,15 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     if (open.length === 0) return out;
     const config = deps.configFingerprint();
     const cases = shaOf(JSON.stringify(yield* readCases(evalCasesFolder(deps.folders))));
+    const creditsRestored = deps.billing.current() === null ? deps.billing.recovery() : null;
     for (const id of open) {
       const task = { workflow: WORKFLOW, item: id };
       const notes = yield* Effect.orElseSucceed(deps.platform.tasks.taskNotes(task), () => []);
+      // Recovery can arrive while the failed run is still recording its outcome and input fingerprint.
+      const lastAttempt = notes.findLast(note => note.kind === 'outcome' || note.kind === 'queued');
+      if (creditsRestored !== null && lastAttempt?.kind === 'outcome' && lastAttempt.why.includes('JevOutOfCredits')) {
+        yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: PICK.name }, why: 'TypeSafe credits restored' });
+      }
       if (notes.some(note => note.why === OBSOLETE_BASELINE_BLOCK)) {
         const status = yield* deps.platform.tasks.statusOf(task);
         if (status.status === 'blocked' && status.noted.why === OBSOLETE_BASELINE_BLOCK) {
@@ -953,13 +965,14 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         }
       }
       const newInputs = [...new Set(notes.flatMap(note => note.inputSha === null ? [] : [note.inputSha]))];
-      out.set(id.toLowerCase(), { fingerprint: shaOf(JSON.stringify([yield* deps.intake.text(id), config, cases, newInputs])) });
+      out.set(id.toLowerCase(), { fingerprint: shaOf(JSON.stringify([yield* deps.intake.text(id), config, cases, newInputs, creditsRestored])) });
     }
     return out;
   }), () => new Map());
 
   // The trigger and Pick use the platform's same input-based queue settlement.
   const readyCount = Effect.gen(function* () {
+    if (deps.billing.current() !== null) return 0;
     const inputs = yield* taskInputs();
     deps.platform.tasks.recordTaskInputs(WORKFLOW, inputs);
     if (inputs.size === 0) return 0;
@@ -1051,7 +1064,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     description: WORKFLOW_DESCRIPTION,
     steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, AB, JUDGE, INSTALL],
     picksQueueHead: true,
-    pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), (open) => ({ lines: [{ label: 'feedback items to install', items: open }], waits: [] })), () => ({ lines: [], waits: [] })),
+    pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), open => {
+      const stall = deps.billing.current();
+      return stall === null
+        ? { lines: [{ label: 'feedback items to install', items: open }], waits: [] }
+        : { lines: [], waits: open.length === 0 ? [] : [{ label: `Stall alert: ${stall.reason}. ${stall.billingUrl}`, on: 'TypeSafe API credits', items: open }] };
+    }), () => ({ lines: [], waits: [] })),
     taskInputs,
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
     graph: () => [

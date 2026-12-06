@@ -7,7 +7,7 @@ import { Database } from 'bun:sqlite';
 import { Effect, Layer } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Jev, type IJev } from '../jev/interface';
+import { Jev, JevOutOfCredits, JEV_BILLING_URL, type IJev } from '../jev/interface';
 import { Writer, WriterError, type IWriter, type WriterBackend } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
@@ -642,6 +642,51 @@ test('Install checks the whole proposed set again when a peer skill changes afte
     expect(outcomesOf(folders)[0]).toContain('rebased skill set: agentic-collaboration § 2. Replies contradicts autonomous-skill-refinement');
     expect(fs.readFileSync(skill, 'utf8')).not.toContain(BETTER);
     expect(fs.readFileSync(peer, 'utf8')).toContain(conflicting);
+  } finally { void service.runtime.dispose(); }
+}, 30_000);
+
+test('a typed Jev billing stall stops the queue until a later credit confirmation', async () => {
+  const folders = setUp('jev-billing-stall');
+  const second = '2026-11-17T00-00-01-second-item';
+  fs.writeFileSync(path.join(intakeFolder(folders), second + '.md'), 'A second pending item.');
+  let calls = 0;
+  let restored = false;
+  const client: IJev = { *ask(input) {
+    calls++;
+    if (!restored) return yield* new JevOutOfCredits({
+      reason: 'Your organization has no available TypeSafe API credits', billingUrl: JEV_BILLING_URL,
+    });
+    return yield* fakeJev.ask(input);
+  } };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, client), Layer.succeed(Writer, fakeWriter),
+      SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    const alert = path.join(folders.local, 'jev-billing-stall.json');
+    for (let waited = 0; !fs.existsSync(alert) && waited < 10_000; waited += 100) await Bun.sleep(100);
+    expect(JSON.parse(fs.readFileSync(alert, 'utf8'))).toMatchObject({ kind: 'jev-out-of-credits', billingUrl: JEV_BILLING_URL });
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 10_000; waited += 100) await Bun.sleep(100);
+    expect(outcomesOf(folders)[0]).toContain('JevOutOfCredits');
+    const original = calls;
+    fs.appendFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), '\n- Input changed.');
+    await service.turn();
+    await service.turn();
+    const status = await Effect.runPromise(service.platform.tasks.statusOf({ workflow: WORKFLOW, item: second }));
+    expect(status.status).toBe('blocked');
+    expect(status.why).toContain(JEV_BILLING_URL);
+    expect(calls).toBe(original);
+    restored = true;
+    fs.unlinkSync(path.join(intakeFolder(folders), second + '.md'));
+    fs.writeFileSync(path.join(folders.local, 'jev-credits-restored'), new Date().toISOString());
+    await service.turn();
+    const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
+    for (let waited = 0; !fs.existsSync(record) && waited < 10_000; waited += 100) await Bun.sleep(100);
+    expect(fs.existsSync(record), JSON.stringify(outcomesOf(folders))).toBe(true);
+    expect(calls).toBeGreaterThan(original);
   } finally { void service.runtime.dispose(); }
 }, 30_000);
 

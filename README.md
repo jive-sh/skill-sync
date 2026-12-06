@@ -185,14 +185,11 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 - **The platform's own workflow beside it:** the daemon also runs workflow-platform's Retention every hour, first 5
   minutes after it starts. It deletes a finished run's step records once they are 7 days old and none of their step's
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.
-- **When a failed item runs again:** an item whose run ends without an install waits until something it runs on
-  changes (its text, a skill, Draft or the judge). A failure of a service outside it changes none of those, so it carries
-  a retry time instead: a Claude usage limit at the reset its message states (an hour on when it states none), any other
-  failure of Jev or the generative model an hour on. The daemon checks every minute and runs the item again once that
-  time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). A run Claude or Jev could not do at
-  all (a usage or rate limit, an overload, Jev unreachable, a 408, 429 or 5xx from it, or the model unknown to it) fails
-  with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
-  tries; any other failure of either is one.
+- **When a failed item runs again:** the queue waits for changed inputs, such as feedback, a skill, a case, or the
+  judge. An out-of-credits response from TypeSafe records a persistent stall and lists the pending items as waiting for
+  [TypeSafe Billing](https://console.typesafe.ai/settings/billing). The runner makes no inference requests while the
+  stall is active. A later, confirmed credit restoration is an input to the queue. Record its ISO timestamp in
+  `.local/jev-credits-restored` only after confirming it in TypeSafe Billing.
 - **Edits made while a run works:** a run takes minutes, and the skill it changes can be edited meanwhile, by hand or
   by another machine's install pulled here. Install applies the winner's exact replacements to the skill's text as it
   is then, so every edit outside the lines the winner replaces is kept, and runs the rule-deletion check again on that

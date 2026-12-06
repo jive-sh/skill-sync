@@ -44,13 +44,19 @@ export interface JevAnswers<Q extends Readonly<Record<string, JevQuestion>>> {
 
 export class JevError extends Data.TaggedError('JevError')<{ readonly reason: string }> {}
 
+export const JEV_BILLING_URL = 'https://console.typesafe.ai/settings/billing';
+export class JevOutOfCredits extends Data.TaggedError('JevOutOfCredits')<{
+  readonly reason: string;
+  readonly billingUrl: typeof JEV_BILLING_URL;
+}> {}
+
 export interface IJev {
   /**
    * Asks every question about one `state` in one request; Jev evaluates them in parallel. Fails with
    * `OutsideServiceUnavailable` where Jev could not answer at all (unreachable, a 408, 429 or 5xx, or the model asked for
    * unknown to it, as on 2026-11-26), which the workflow platform counts as no try; with `JevError` for any other failure.
    */
-  readonly ask: <Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }) => Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable>;
+  readonly ask: <Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }) => Effect.fn.Return<JevAnswers<Q>, JevError | JevOutOfCredits | OutsideServiceUnavailable>;
 }
 
 export class Jev extends Context.Service<Jev, IJev>()('Jev') {}

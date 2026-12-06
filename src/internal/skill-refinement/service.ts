@@ -34,7 +34,8 @@ import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
 import { skillRefinementPlatform } from './platform';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type SyncedSkills } from './skills/skill-text';
-import type { Jev } from './jev/interface';
+import { Jev } from './jev/interface';
+import { jevBilling, JEV_CREDITS_RESTORED_FILE } from './jev/billing';
 import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
 import { Writer } from '../writer/interface';
 import { liveWriters } from '../writer/live';
@@ -93,7 +94,9 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
     jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, writer: config.writerModel, account: config.claudeConfigDir,
   });
-  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, writers, models: { jev: config.jevModel, writer: config.writerModel } });
+  const billing = jevBilling(folders.local);
+  const guardedModules = Layer.effect(Jev, Effect.map(Jev, billing.guard)).pipe(Layer.provideMerge(modules));
+  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, billing, writers, models: { jev: config.jevModel, writer: config.writerModel } });
   const layer = pipe(
     // The platform's own workflows (Retention) run in the same engine as this one.
     Layer.mergeAll(maintenance.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
@@ -104,7 +107,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     })),
     Layer.provideMerge(SqliteClient.layer({ filename: engineDatabase(folders), busyTimeout: Duration.seconds(1) })),
     Layer.provideMerge(CryptoLive),
-    Layer.provideMerge(modules),
+    Layer.provideMerge(guardedModules),
   );
   const runtime = ManagedRuntime.make(layer);
   let importing = false;
@@ -342,6 +345,9 @@ export const startSkillRefinement = async (input: {
   for (const skill of fs.readdirSync(copy.folders.skills).filter((d) => fs.existsSync(path.join(copy.folders.skills, d, 'SKILL.md')))) {
     fs.watch(path.join(copy.folders.skills, skill), (_, file) => { if (file === 'SKILL.md') wakeOnInputChange(`skill ${skill} changed`); });
   }
+  fs.watch(copy.folders.local, (_, file) => {
+    if (file === JEV_CREDITS_RESTORED_FILE) wakeOnInputChange('Jev credits restored');
+  });
   const caseFolder = evalCasesFolder(copy.folders);
   if (fs.existsSync(caseFolder)) fs.watch(caseFolder, () => wakeOnInputChange('preservation cases changed'));
   setInterval(service.kick, KEEP_RUNNING_EVERY_SECONDS * 1000);

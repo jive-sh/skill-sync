@@ -129,10 +129,15 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   const db = new Database(platformDatabase(folders), { readonly: true });
   // The first run's steps: the run that starts after it waits at Pick, with nothing left to pick.
   const steps = db.query('SELECT step, outcome, requests, fresh, cache_read, model FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number; fresh: number; cache_read: number; model: string | null }>;
+  const draftSteps = db.query("SELECT step, requests, fresh, cache_read FROM step_runs WHERE workflow = 'Draft skill feedback' ORDER BY id").all();
   db.close();
   expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
-  expect(steps.find((s) => s.step === 'Draft')).toMatchObject({ requests: 5, fresh: 15, cache_read: 50 });
+  expect(draftSteps).toEqual([
+    { step: 'Write draft', requests: 1, fresh: 3, cache_read: 10 },
+    { step: 'Run case on current skill', requests: 2, fresh: 6, cache_read: 20 },
+    { step: 'Verify case validity', requests: 2, fresh: 6, cache_read: 20 },
+  ]);
   // Three chosen cases and the item's own, under the current text and the one candidate that applies, two samples each.
   expect(steps.find((s) => s.step === 'A/B')?.requests).toBe(14);
   // The Judge step routes by case kind: case-01 and the item's own (action) to the Opus judge, case-02 and good-01 (reply) to Jev.
@@ -265,8 +270,25 @@ test.each([true, false])('Draft redrafts a case the current skill passes before 
     expect(outcomesOf(folders)[0]).toContain(repair ? 'installed in agentic-collaboration' : 'Draft has no valid feedback case');
     const db = new Database(platformDatabase(folders), { readonly: true });
     try {
-      const ab = db.query("SELECT count(*) as count FROM step_runs WHERE step = 'A/B'").get() as { count: number };
-      expect(ab.count).toBe(repair ? 1 : 0);
+      const rows = db.query("SELECT step, reason, requests, fresh, cache_read FROM step_runs ORDER BY id").all() as Array<{ step: string; reason: string; requests: number; fresh: number; cache_read: number }>;
+      const subgraph = rows.filter(row => ['Write draft', 'Run case on current skill', 'Verify case validity', 'Escalate case validity stall'].includes(row.step));
+      const attempt = ['Write draft', 'Run case on current skill', 'Verify case validity'];
+      expect(subgraph.map(row => row.step)).toEqual([...attempt, ...attempt, ...(repair ? [] : ['Escalate case validity stall'])]);
+      expect(subgraph[2]?.reason).toContain('the current skill passed the feedback case');
+      expect(subgraph[5]?.reason).toContain(repair ? 'failed the feedback behavior' : 'passed the feedback case');
+      const afterDraft = rows.filter(row => ['A/B', 'Judge', 'Install'].includes(row.step));
+      expect(afterDraft.map(row => row.step)).toEqual(repair ? ['A/B', 'Judge', 'Install'] : []);
+      const runFolder = path.join(folders.local, 'runs');
+      const run = fs.readdirSync(runFolder).find(id => fs.existsSync(path.join(runFolder, id, 'draft.json')))!;
+      const alertPath = path.join(runFolder, run, 'stall-alert.json');
+      const alert = fs.existsSync(alertPath) ? JSON.parse(fs.readFileSync(alertPath, 'utf8')) : null;
+      if (repair) expect(alert).toBeNull();
+      else {
+        expect(alert.attempts).toBe(2);
+        expect(alert.verdict.valid).toBe(false);
+        expect(alert.verdict.reason).toContain('passed the feedback case');
+      }
+      console.log('DRAFT TRACE', JSON.stringify({ repair, run, subgraph, afterDraft, alert, outcome: outcomesOf(folders)[0] }));
     } finally { db.close(); }
   } finally { void service.runtime.dispose(); }
 }, 30_000);
@@ -548,8 +570,10 @@ const editingWriter = (input: { readonly skillFile: string; readonly edit: (text
   return {
     *write(call) {
       const written = yield* fakeWriter.write(call);
-      // Calibration grades an original with the same prompt, before Draft has made the run's folder.
-      if (!edited && call.prompt.startsWith('Grade what an agent decided') && fs.existsSync(path.join(path.dirname(input.skillFile), '..', '..', 'local', 'runs'))) {
+      // Draft verification uses the same case judge. Trigger the simulated pull only after A/B writes its replies.
+      const runs = path.join(path.dirname(input.skillFile), '..', '..', 'local', 'runs');
+      if (!edited && call.prompt.startsWith('Grade what an agent decided') && fs.existsSync(runs)
+        && fs.readdirSync(runs).some(run => fs.existsSync(path.join(runs, run, 'replies.json')))) {
         edited = true;
         fs.writeFileSync(input.skillFile, input.edit(fs.readFileSync(input.skillFile, 'utf8')));
       }

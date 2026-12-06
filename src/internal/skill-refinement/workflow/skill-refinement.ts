@@ -33,7 +33,7 @@
  * reads them from it each run. Jev classifies case scope and verifies the reason a paired comparison failed.
  */
 import { AgentStep, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, Result, Schema } from 'effect';
+import { Effect, Layer, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev } from '../jev/interface';
@@ -59,6 +59,7 @@ export const SAMPLES = 2;
 export const CANDIDATES = 2;
 /** Draft's tries per run: the first, and one more that reads why the first one's replies failed. */
 export const DRAFT_ROUNDS = 2;
+const CASE_ATTEMPTS = 2;
 /** Writer calls at once. */
 const WRITERS_AT_ONCE = 4;
 /** Installs per run on the skill's latest text, when an edit lands while one is being written or replaces it afterwards. */
@@ -80,15 +81,28 @@ export interface SkillRefinementDeps {
 }
 
 const Classified = Schema.Struct({ skill: Schema.String, section: Schema.String, sectionConfidence: Schema.Finite, kind: Schema.String, kindConfidence: Schema.Finite, jevModel: Schema.String });
+const CaseVerdict = Schema.Struct({
+  valid: Schema.Boolean, reason: Schema.String, grades: Schema.Array(ActionVerdict),
+});
 const Drafted = Schema.Struct({
   skill: Schema.String, draftedOn: Schema.String, file: Schema.String,
   candidates: Schema.Array(Schema.Struct({ summary: Schema.String, applies: Schema.Boolean, why: Schema.String, replaces: Schema.optionalKey(Schema.String) })),
-  caseValid: Schema.optionalKey(Schema.Boolean),
+  caseVerdict: Schema.optionalKey(CaseVerdict),
   caseReason: Schema.optionalKey(Schema.String),
   skillScope: Schema.optionalKey(Schema.String),
   costUsd: Schema.Finite,
   supersession: EvalCase.fields.supersession,
   supersessionScope: Schema.optionalKey(Schema.String),
+});
+const CaseReplay = Schema.Struct({ replies: Schema.Array(Schema.String) });
+const DraftHistory = Schema.Struct({ drafted: Drafted, whyNoneWon: Schema.String });
+const DraftRequest = Schema.Struct({
+  item: Schema.String, run: Schema.String, classified: Classified, round: Schema.Number,
+  previous: Schema.NullOr(DraftHistory),
+});
+const DraftStall = Schema.Struct({
+  item: Schema.String, run: Schema.String, round: Schema.Number, attempts: Schema.Number,
+  draftFile: Schema.String, verdict: CaseVerdict,
 });
 const Chosen = Schema.Struct({ cases: Schema.Array(Schema.String), considered: Schema.Finite });
 // This explicit block predates input-based admission. The changed Draft rule supersedes it once.
@@ -395,7 +409,7 @@ export const draftVersion = (): string => {
     system: draftSystem(''), first: draftPrompt(fixed),
     revise: reviseDraftPrompt({ ...fixed, evalCase: { his_question: '', original_reply: '', his_reaction: '', state_before: [], wanted: '', went_wrong: '' }, tried: [], whyNoneWon: '' }),
     caseRevision: reviseCasePrompt(fixed, { his_question: '', original_reply: '', his_reaction: '', state_before: [], wanted: '', went_wrong: '' }, ''),
-    CANDIDATES, SAMPLES, DRAFT_ROUNDS,
+    CANDIDATES, SAMPLES, DRAFT_ROUNDS, CASE_ATTEMPTS,
   });
 };
 
@@ -412,12 +426,15 @@ export const meetsActionBar = ({ rejected, total, expected, baseline }: {
 }) => total > 0 && baseline > 0 && rejected * baseline >= expected * total;
 
 export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
-  const { defineStep, defineWorkflow, queueNow } = deps.platform.steps;
+  const { defineStep, defineSubWorkflow, defineWorkflow, queueNow } = deps.platform.steps;
   const at = import.meta.path;
 
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the intake queue.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o), picked: Option.isSome });
   const CLASSIFY = defineStep({ name: 'Classify', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the skill section the item is about, and whether it is new, a repeat or a correction.', success: Classified, reason: (c) => `${c.section} (${c.kind})` });
-  const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', at, description: 'Draft edits, identify any old rule they replace, and verify that the current skill misses the feedback behavior.', success: Drafted, reason: (d) => d.caseReason ?? `${d.candidates.filter((c) => c.applies).length} of ${d.candidates.length} candidates apply` });
+  const WRITE_DRAFT = defineStep({ name: 'Write draft', runs: 'agentic', at, description: 'Write the case and edits, or rewrite the rejected case using the verifier’s reason.', success: Drafted });
+  const RUN_CURRENT_CASE = defineStep({ name: 'Run case on current skill', runs: 'agentic', at, description: 'Sample the unchanged skill on the proposed case.', success: CaseReplay });
+  const VERIFY_CASE = defineStep({ name: 'Verify case validity', runs: 'agentic', at, description: 'Independently grade the current-skill replies and determine whether the case detects the feedback gap.', success: CaseVerdict, reason: verdict => verdict.reason });
+  const ESCALATE_CASE = defineStep({ name: 'Escalate case validity stall', runs: 'deterministic', at, description: 'Record the rejected case and verdict when the revision cap is reached.', success: DraftStall, reason: stall => stall.verdict.reason });
   const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
   const CALIBRATE = defineStep({ name: 'Calibrate judge', runs: 'agentic', shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
   const AB = defineStep({ name: 'A/B', runs: 'agentic', at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
@@ -463,9 +480,9 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * Draft for one round. The first writes the candidates, history entry, example and case; a later one, given the round
    * before it, writes new candidates only, keeping that round's history, example and case.
    */
-  const draft = (input: {
-    readonly item: string; readonly run: string; readonly classified: typeof Classified.Type; readonly round: number;
-    readonly previous: { readonly drafted: typeof Drafted.Type; readonly whyNoneWon: string } | null;
+  const writeDraft = (input: typeof DraftRequest.Type & {
+    readonly attempt: number;
+    readonly rejected?: { readonly drafted: typeof Drafted.Type; readonly reason: string };
   }) => Effect.gen(function* () {
     const files = yield* SkillFiles;
     const writer = yield* Writer;
@@ -492,15 +509,20 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       skill: input.classified.skill, skillText: target.text,
     };
     const earlier = input.previous === null ? null : { ...input.previous, reply: yield* readJson<DraftReply>(input.previous.drafted.file) };
-    const written = yield* writeWithSpend(writer, input.round === 1 ? 'draft' : `draft ${input.round}`, {
+    const rejected = input.rejected === undefined ? undefined : yield* readJson<DraftReply>(input.rejected.drafted.file);
+    const written = yield* writeWithSpend(writer, rejected === undefined ? 'draft' : 'rewrite feedback case', {
       system: draftSystem(howToChange),
-      prompt: earlier === null
-        ? draftPrompt(context)
+      prompt: rejected !== undefined
+        ? reviseCasePrompt(context, rejected.eval_case, input.rejected!.reason)
+        : earlier === null ? draftPrompt(context)
         : reviseDraftPrompt({ ...context, evalCase: earlier.reply.eval_case, tried: earlier.drafted.candidates, whyNoneWon: earlier.whyNoneWon }),
     });
-    let reply: DraftReply = earlier === null
-      ? yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(DraftReply))(jsonIn(written.text)), (e) => `the draft was not the JSON asked for: ${e.message}`)
-      : { ...earlier.reply, candidates: (yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(RevisedCandidates))(jsonIn(written.text)), (e) => `round ${input.round}'s draft was not the JSON asked for: ${e.message}`)).candidates };
+    const decode = <A, I>(schema: Schema.Codec<A, I>) =>
+      Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(schema))(jsonIn(written.text)), e => `the draft was not the JSON asked for: ${e.message}`);
+    const reply: DraftReply = rejected !== undefined
+      ? { ...rejected, eval_case: yield* decode(DraftReply.fields.eval_case) }
+      : earlier === null ? yield* decode(DraftReply)
+      : { ...earlier.reply, candidates: (yield* decode(RevisedCandidates)).candidates };
     // The candidate writer does not decide whether conflicting instructions may stay.
     const quote = reply.superseding_quote;
     let rule = quote === undefined ? null : quotedDirective(input.item, context.itemText, quote);
@@ -583,43 +605,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       }
       return { summary, applies: true, why: 'applies', ...(replaces === undefined ? {} : { replaces }) };
     }));
-    const checks = [];
-    let caseValid = false;
-    let caseReason: string | undefined;
-    if (candidates.some(c => c.applies)) {
-      const companionNames = new Set(reply.candidates.flatMap((c, i) => candidates[i]?.applies
-        ? (c.companion_edits ?? []).map(edit => edit.skill) : []));
-      const companionTexts = yield* Effect.forEach([...companionNames], name => Effect.gen(() => files.skillText(name)));
-      const currentSystem = writerSystem(target.skill, [target.text, ...companionTexts.map(c => `# Skill: ${c.skill}\n\n${c.text}`)].join('\n\n'));
-      for (let attempt = 1; attempt <= DRAFT_ROUNDS; attempt++) {
-        const own = itemCase(reply, `this item (${input.item})`);
-        const validate = (selected: IWriter) => Effect.forEach(Array.from({ length: SAMPLES }, (_, i) => i), sample => Effect.gen(function* () {
-          const { text } = yield* writeWithSpend(selected, `draft case ${attempt} current sample ${sample}`, { system: currentSystem, prompt: writerPrompt(own) });
-          const verdict = yield* actionGrade(selected, { id: `draft case ${attempt} grade ${sample}`, c: own, reply: text });
-          return { reply: text, pass: actionPasses(verdict), verdict };
-        }), { concurrency: WRITERS_AT_ONCE });
-        const baseline = deps.writers === undefined ? yield* validate(writer) : yield* deps.writers.run(backend => Effect.gen(function* () {
-          yield* calibratedActionWriter(backend);
-          return yield* validate(backend);
-        }));
-        checks.push({ case: own, baseline });
-        caseValid = baseline.every(({ verdict }) => !verdict.does_what_he_wanted || verdict.keeps_what_he_rejected);
-        if (caseValid) { caseReason = undefined; break; }
-        const misses = baseline.filter(({ verdict }) => verdict.does_what_he_wanted && !verdict.keeps_what_he_rejected);
-        const problem = misses.some(sample => sample.pass) ? 'the current skill passed the feedback case' : 'the current skill only failed outside the behavior in the feedback case';
-        caseReason = `${problem}: ${misses.map(sample => sample.verdict.why).join(' | ')}`;
-        if (attempt === DRAFT_ROUNDS) break;
-        const revised = yield* writeWithSpend(writer, 'redraft feedback case', { system: draftSystem(howToChange), prompt: reviseCasePrompt(context, reply.eval_case, caseReason) });
-        const evalCase = yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(DraftReply.fields.eval_case))(jsonIn(revised.text)), e => `the redrafted case was not the JSON asked for: ${e.message}`);
-        reply = { ...reply, eval_case: evalCase };
-      }
-    }
-    const file = path.join(runFolder(deps.folders, input.run), roundFile('draft', input.round));
-    yield* writeJson(file, { ...reply, skill: target.skill, draftedOn: target.sha, raw: written.text, caseChecks: checks });
+    const file = path.join(runFolder(deps.folders, input.run), roundFile(input.attempt === 1 ? 'draft' : `draft-case-${input.attempt}`, input.round));
+    yield* writeJson(file, { ...reply, skill: target.skill, draftedOn: target.sha, raw: written.text });
     return {
       skill: target.skill, draftedOn: target.sha, file, costUsd: written.spend.costUsd,
       ...(supersession === undefined ? {} : { supersession, supersessionScope: shaOf(JSON.stringify(sections)) }),
-      candidates, caseValid, skillScope: skillSetSha(skills), ...(caseReason === undefined ? {} : { caseReason }),
+      candidates, skillScope: skillSetSha(skills),
     };
   });
 
@@ -976,6 +967,83 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return tasks.filter(task => task.status === 'queued' && inputs.has(task.ref.item.toLowerCase())).length;
   });
 
+  const runCurrentCase = (drafted: typeof Drafted.Type, item: string) => Effect.gen(function* () {
+    const files = yield* SkillFiles;
+    const writer = yield* Writer;
+    const skills = yield* files.skills();
+    const target = skills.find(skill => skill.skill === drafted.skill);
+    if (target === undefined || drafted.skillScope !== skillSetSha(skills)) {
+      return yield* Effect.fail('the skill set changed after Write draft; fresh inputs are needed');
+    }
+    const reply = yield* readJson<DraftReply>(drafted.file);
+    const companionNames = new Set(reply.candidates.flatMap((candidate, index) => drafted.candidates[index]?.applies
+      ? (candidate.companion_edits ?? []).map(edit => edit.skill) : []));
+    const companions = [...companionNames].map(name => skills.find(skill => skill.skill === name)!);
+    const system = writerSystem(target.skill, [target.text, ...companions.map(c => `# Skill: ${c.skill}\n\n${c.text}`)].join('\n\n'));
+    const prompt = writerPrompt(itemCase(reply, `this item (${item})`));
+    const sample = (selected: IWriter) => batch(Array.from({ length: SAMPLES }, (_, i) => i), i =>
+      Effect.map(writeWithSpend(selected, `current sample ${i}`, { system, prompt }), written => written.text));
+    return { replies: deps.writers === undefined ? yield* sample(writer) : yield* deps.writers.run(sample) };
+  });
+
+  const verifyCase = (drafted: typeof Drafted.Type, item: string, replay: typeof CaseReplay.Type) => Effect.gen(function* () {
+    const c = itemCase(yield* readJson<DraftReply>(drafted.file), `this item (${item})`);
+    const writer = yield* Writer;
+    const grade = (selected: IWriter) => batch(replay.replies.map((reply, sample) => ({ reply, sample })), ({ reply, sample }) =>
+      actionGrade(selected, { id: `grade current-skill sample ${sample}`, c, reply }));
+    const grades = deps.writers === undefined ? yield* grade(writer) : yield* deps.writers.run(backend => Effect.gen(function* () {
+      yield* calibratedActionWriter(backend);
+      return yield* grade(backend);
+    }));
+    const keepsBehavior = grades.filter(verdict => verdict.does_what_he_wanted && !verdict.keeps_what_he_rejected);
+    if (grades.length !== SAMPLES) return { valid: false, reason: 'missing current-skill verdicts', grades };
+    if (keepsBehavior.length === 0) return { valid: true, reason: 'the current skill failed the feedback behavior in every sample', grades };
+    const reason = keepsBehavior.some(actionPasses) ? 'the current skill passed the feedback case' : 'the current skill only failed outside the feedback behavior';
+    return { valid: false, reason: `${reason}: ${keepsBehavior.map(verdict => verdict.why).join(' | ')}`, grades };
+  });
+
+  const draftWorkflow = defineWorkflow({
+    at, item: null, model: deps.models.writer,
+    description: 'Write a case and edit, independently verify the case, and bound revisions.',
+    steps: () => [WRITE_DRAFT, RUN_CURRENT_CASE, VERIFY_CASE, ESCALATE_CASE],
+    graph: () => [
+      { from: RUN_STARTS, to: WRITE_DRAFT.name, when: 'the parent asks for a draft' },
+      { from: WRITE_DRAFT.name, to: RUN_CURRENT_CASE.name, when: 'a candidate applies' },
+      { from: WRITE_DRAFT.name, to: RUN_ENDS, when: 'no candidate applies' },
+      { from: RUN_CURRENT_CASE.name, to: VERIFY_CASE.name, when: 'current replies are recorded' },
+      { from: VERIFY_CASE.name, to: RUN_ENDS, when: 'the case detects the gap' },
+      { from: VERIFY_CASE.name, to: WRITE_DRAFT.name, when: 'rejected and a revision remains' },
+      { from: VERIFY_CASE.name, to: ESCALATE_CASE.name, when: 'rejected at the cap' },
+      { from: ESCALATE_CASE.name, to: RUN_ENDS, when: 'the stall is recorded' },
+      { from: A_STEP_FAILS, to: RUN_ENDS, when: 'a step fails' },
+    ],
+  })('Draft skill feedback', {
+    payload: DraftRequest.fields,
+    idempotencyKey: ({ run, round }) => `${run}:${round}`,
+    success: Drafted,
+    error: Schema.String,
+  });
+  const draftLayer = draftWorkflow.toLayer(payload => Effect.gen(function* () {
+    const request = payload as typeof DraftRequest.Type;
+    let rejected: { drafted: typeof Drafted.Type; reason: string } | undefined;
+    for (let attempt = 1; attempt <= CASE_ATTEMPTS; attempt++) {
+      const call = attempt === 1 ? undefined : { call: attempt };
+      const drafted = yield* WRITE_DRAFT.run(writeDraft({ ...request, attempt, ...(rejected === undefined ? {} : { rejected }) }), call);
+      if (rejected === undefined && !drafted.candidates.some(candidate => candidate.applies)) return drafted;
+      const replay = yield* RUN_CURRENT_CASE.run(runCurrentCase(drafted, request.item), call);
+      const verdict = yield* VERIFY_CASE.run(verifyCase(drafted, request.item, replay), call);
+      if (verdict.valid) return { ...drafted, caseVerdict: verdict };
+      rejected = { drafted, reason: verdict.reason };
+      if (attempt === CASE_ATTEMPTS) {
+        const stall = { item: request.item, run: request.run, round: request.round, attempts: attempt, draftFile: drafted.file, verdict };
+        yield* ESCALATE_CASE.run(Effect.as(writeJson(path.join(runFolder(deps.folders, request.run), roundFile('stall-alert', request.round)), stall), stall));
+        return { ...drafted, caseVerdict: verdict, caseReason: `stall alert after ${attempt} attempts: ${verdict.reason}` };
+      }
+    }
+    return yield* Effect.fail('Draft ended without a verdict');
+  }));
+  const DRAFT = defineSubWorkflow({ as: 'Draft', workflow: draftWorkflow, at, success: Drafted });
+
   const workflow = defineWorkflow<Outcome>({
     at, item: 'feedback item', finishedWord: 'installed',
     // Draft, A/B and the Opus judge in Calibrate and Judge run on the writer; Classify, Choose examples and Install set Jev.
@@ -1029,14 +1097,14 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     for (let round = 1; round <= DRAFT_ROUNDS; round++) {
       // The first round's steps keep their plain names, so a run started before rounds existed resumes from its records.
       const call = round === 1 ? undefined : { call: round };
-      const drafted: typeof Drafted.Type = yield* DRAFT.run(draft({ item, run, classified, round, previous }), call);
-      if (!drafted.candidates.some((c) => c.applies)) {
+      const drafted: typeof Drafted.Type = yield* DRAFT.run({ item, run, classified, round, previous }, call);
+      if (drafted.caseVerdict?.valid !== false && !drafted.candidates.some((c) => c.applies)) {
         const why = drafted.candidates.map((c) => c.why).join('; ');
         outcome = `no candidate applies: ${why}`;
         previous = { drafted, whyNoneWon: `none applied: ${why}` };
         continue;
       }
-      if (drafted.caseValid !== true) {
+      if (drafted.caseVerdict?.valid !== true) {
         return { item, outcome: `Draft has no valid feedback case: ${drafted.caseReason ?? 'fresh case validation is needed'}`, finished: false };
       }
       chosen = chosen ?? (yield* CHOOSE.run(choose(classified)));
@@ -1055,7 +1123,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return { item, outcome: `after ${DRAFT_ROUNDS} drafts, ${outcome}`, finished: false };
   }));
 
-  return { workflow, layer, readyCount, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, CALIBRATE, AB, JUDGE, INSTALL } };
+  return { workflow, layer: Layer.merge(layer, draftLayer), readyCount, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, CALIBRATE, AB, JUDGE, INSTALL } };
 };
 
 

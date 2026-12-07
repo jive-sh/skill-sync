@@ -156,6 +156,17 @@ test("feedback hands the file's text to the daemon under its slug and prints the
   expect(result).toEqual({ stdout: "Added 2026-11-17T11-30-00-reply-first to the skill refinement queue; see it at https://skill-sync.jive.sh/#refinement\n", stderr: "", exitCode: 0 });
 });
 
+test("feedback reports a refusal from an older daemon that sends an empty message", async () => {
+  const file = `${import.meta.dir}/../../.synctest/feedback-refusal.md`;
+  await Bun.write(file, "feedback text");
+  const result = await invoke(["feedback", "reply-first", file], fakeDaemon({
+    *addFeedback() { return yield* new DaemonFailed({ message: "" }); },
+  }));
+  expect(result).toEqual({
+    stdout: "", stderr: "the skill-sync daemon could not add feedback and returned no reason; check the intake before retrying\n", exitCode: 1,
+  });
+});
+
 test("feedback without a slug and a file says how to call it, and asks nothing of the daemon", async () => {
   let asked = 0;
   const result = await invoke(["feedback", "reply-first"], fakeDaemon({ *addFeedback() { asked++; return "x"; } }));

@@ -125,7 +125,12 @@ export const skillSync = Cli.make("skill-sync", {
         catch: (cause) => new FeedbackNotRead({ message: `could not read ${file}: ${cause instanceof Error ? cause.message : String(cause)}` }),
       });
       if (text.trim() === "") return yield* new FeedbackNotRead({ message: `${file} is empty` });
-      const id = yield* withDaemon((daemon) => daemon.addFeedback({ slug, text }));
+      const id = yield* pipe(
+        withDaemon((daemon) => daemon.addFeedback({ slug, text })),
+        Effect.mapError(error => error.message.trim() === ""
+          ? new DaemonFailed({ message: "the skill-sync daemon could not add feedback and returned no reason; check the intake before retrying" })
+          : error),
+      );
       yield* Effect.log(`Added ${id} to the skill refinement queue; see it at ${DASHBOARD}#refinement`);
     },
   }),

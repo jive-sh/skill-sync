@@ -2,7 +2,7 @@
  * The install's two guards against another machine's edit of the same skill (skill-sync keeps the later edit of a file
  * and drops the other), and the intake read across every copy of the skill on a machine.
  */
-import { afterAll, expect, test } from 'bun:test';
+import { afterAll, expect, spyOn, test } from 'bun:test';
 import { Effect, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -111,6 +111,30 @@ test('the intake lists the items of every copy of the skill and adds to its own'
   expect(await Effect.runPromise(intake.open())).toEqual(['2026-11-17T03-01-09-from-another-account', added]);
   expect(await Effect.runPromise(intake.text('2026-11-17T03-01-09-from-another-account'))).toBe('his words');
   expect(fs.existsSync(path.join(own, `${added}.md`))).toBe(true);
+});
+
+test('feedback reports a partial disk write and publishes no incomplete item', async () => {
+  const own = path.join(root, 'intake-disk-full');
+  const intake = makeIntake({ intake: own, intakes: [own], installed: path.join(root, 'installed') });
+  const input = { arrived: new Date('2026-11-17T04:00:00Z'), slug: 'partial-write', text: 'complete feedback' };
+  const write = fs.writeFileSync;
+  const failing = spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
+    if (typeof file !== 'string' || path.dirname(file) !== own) return write(file, data, options);
+    write(file, 'partial', options);
+    throw new Error('ENOSPC: no space left on device');
+  });
+  try {
+    const error = await Effect.runPromise(Effect.flip(intake.add(input)));
+    expect(error.message).toBe('the item could not be added: ENOSPC: no space left on device');
+    expect(await Effect.runPromise(intake.open())).toEqual([]);
+    expect(fs.readdirSync(own)).toEqual([]);
+  } finally { failing.mockRestore(); }
+
+  const id = await Effect.runPromise(intake.add(input));
+  const duplicate = await Effect.runPromise(Effect.flip(intake.add({ ...input, text: 'different feedback' })));
+  expect(duplicate.message).toContain('EEXIST');
+  expect(await Effect.runPromise(intake.text(id))).toBe(input.text);
+  expect(fs.readdirSync(own)).toEqual([`${id}.md`]);
 });
 
 test("a change that leaves a skill over its own stated line cap does not apply", () => {

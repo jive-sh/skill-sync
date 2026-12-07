@@ -10,7 +10,9 @@ import { Data, Effect } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export class IntakeError extends Data.TaggedError('IntakeError')<{ readonly reason: string }> {}
+export class IntakeError extends Data.TaggedError('IntakeError')<{ readonly reason: string }> {
+  override get message(): string { return this.reason; }
+}
 
 const attempt = <A>(what: string, f: () => A) => Effect.try({ try: f, catch: (e) => new IntakeError({ reason: `${what}: ${e instanceof Error ? e.message : String(e)}` }) });
 
@@ -31,9 +33,18 @@ export const makeIntake = (folders: {
 }) => {
   /** Adds an item; adding the same id again is refused, so an item is never handed over twice under one name. */
   const add = (input: { readonly arrived: Date; readonly slug: string; readonly text: string }) => attempt('the item could not be added', () => {
+    if (input.text.trim() === '') throw new Error('the feedback is empty');
     const id = itemId(input);
     fs.mkdirSync(folders.intake, { recursive: true });
-    fs.writeFileSync(path.join(folders.intake, `${id}.md`), input.text, { flag: 'wx' });
+    const staged = path.join(folders.intake, `.${id}.${crypto.randomUUID()}.tmp`);
+    try {
+      fs.writeFileSync(staged, input.text, { flag: 'wx' });
+      // Publish only complete feedback and preserve the no-overwrite guarantee for the final name.
+      fs.linkSync(staged, path.join(folders.intake, `${id}.md`));
+    } finally {
+      // A cleanup failure must not hide the write error or turn a committed item into a failed receipt.
+      try { fs.rmSync(staged, { force: true }); } catch { /* Staging files are never intake items. */ }
+    }
     return id;
   });
 

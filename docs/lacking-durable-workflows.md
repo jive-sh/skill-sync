@@ -436,3 +436,16 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** a release check that runs the same loop against a page kept for it, on a Mac with Chrome signed in, and
   fails the release when any step does or when Chrome comes to the front.
 - **Belongs in:** skill-sync's release steps, once Jive's pipeline can run a job on a Mac signed in to Confluence.
+
+## Checking that an Expo app's installed build takes each update it is sent
+- **By hand:** on 2026-12-06, after @jive-sh/app's phone footer said "0.37.0 · Up to date" while 0.38.0 to 0.41.0 had been
+  published, an agent pushed a throwaway branch of jive-sh/app whose workflow downloaded the installed production APK
+  from EAS, ran it three times on an Android emulator and read expo-updates' log and screenshots; it did the same after
+  0.42.0. It also read `eas update:insights` for each update group, and ran jive-sh/server's Phone check-ins workflow
+  to see which release phones report.
+- **Should be:** a step of every app deploy that, after the update is published, installs the newest build of the
+  environment's profile on an emulator, launches it until it runs the just-published update, and fails the release
+  when it doesn't; then a later step that reads the server's per-version phone check-ins and reports which phones are
+  not on it yet.
+- **Belongs in:** jive-abstract-app-expo's deploy hook (the emulator step), and a workflow on the workflow platform for the
+  phone check-in read.

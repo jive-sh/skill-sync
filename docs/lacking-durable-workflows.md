@@ -61,17 +61,6 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** the release practice for Jive packages and branch protection on their repos; the pipeline
   already runs on pull requests (`runsOnPullRequests`).
 
-## npm trusted publishers set up per package on npmjs.com
-- **By hand:** ozy-cli 0.5.0's first publish through jive-abstract-library failed with `ENEEDAUTH` on every
-  platform tarball ([run](https://github.com/ozyman42/ozy-cli/actions/runs/40235464175)). 0.4.9 was published
-  over OIDC from the build job, with no GitHub environment; the library publishes from the deploy job in the
-  `latest` environment, and the package's npm trusted publisher has to be edited by hand on npmjs.com to match
-  (workflow `pipeline.yml`, environment `latest`, "Allow npm publish").
-- **Should be:** moving a package onto an abstract, or scaffolding one, writes its trusted publisher to match
-  the pipeline, through the custodian (`@jive-sh/app`) so the one npm consent is given once.
-- **Belongs in:** jive-abstract-library (it knows the workflow and environment names) calling `@jive-sh/app`.
-  ozy-cli's `INpm.ensureTrustedPublisher` already posts to npm's trust endpoint but sets no environment.
-
 ## skill-sync-service is tested by hand, with hooks of its own
 - **By hand:** jive-sh/skill-sync-service deploys on the Jive pipeline (schema, then `wrangler deploy`), but its
   audit hook only typechecks. An agent runs the end-to-end test (`test/e2e.ts`) against a local `wrangler dev`,

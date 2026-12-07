@@ -3,7 +3,6 @@ import { Effect, Option } from 'effect';
 import { asAgents, replyRefusal } from './protocol';
 import type { ICommentSource } from './source/interface';
 import type { ICommentStore, WatchStoreError } from './store/interface';
-import { acknowledgementText } from './workflow/deliver';
 
 export type Handed = { readonly refused: string } | { readonly id: string };
 
@@ -19,10 +18,10 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     if (event.kind === 'plan rejected' || (!approved && store.standsRejected(event.key))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
     const why = replyRefusal(input.text);
     if (why !== null) return { refused: why };
-    const text = approved ? acknowledgementText({ event, text: input.text, tag }) : asAgents({ text: input.text, opening: event.opening, tag });
+    const text = asAgents({ text: input.text, opening: event.opening, tag });
     const source = deps.sources.find((s) => s.id === event.source);
     if (source === undefined) return { refused: `this machine no longer watches ${event.url}` };
     const bytes = Buffer.byteLength(text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return { refused: `it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be` };
-    return { id: yield* store.addPost({ key: event.key, purpose: approved ? 'edit' : 'reply', text, at: now() }) };
+    return { id: yield* store.addPost({ key: event.key, purpose: 'reply', text, at: now() }) };
   });

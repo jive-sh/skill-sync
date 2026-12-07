@@ -22,7 +22,7 @@ const SCHEMA = [
   )`,
   'CREATE INDEX IF NOT EXISTS comment_deliveries_untold ON comment_deliveries (target_key) WHERE told_at IS NULL',
   `CREATE TABLE IF NOT EXISTS comment_posts (
-    id TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES comments (key), purpose TEXT NOT NULL CHECK (purpose IN ('reply', 'acknowledgement', 'edit')),
+    id TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES comments (key), purpose TEXT NOT NULL CHECK (purpose IN ('reply', 'acknowledgement', 'edit')), -- 'edit': a "Done in" from before 0.15.0, which edited the acknowledgement
     added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
   )`,
   'CREATE INDEX IF NOT EXISTS comment_posts_posted ON comment_posts (posted_post)',
@@ -90,9 +90,8 @@ export class SqliteCommentStore implements ICommentStore {
       toPost: db.query<{ id: string }, [number]>(`SELECT id FROM comment_posts WHERE purpose <> 'acknowledgement' AND posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?) ORDER BY added_at, rowid`),
       posted: db.query<null, [number, string, string, string]>('UPDATE comment_posts SET posted_at = ?, posted_post = ?, posted_url = ? WHERE id = ? AND posted_at IS NULL'),
       refused: db.query<null, [string, string]>('UPDATE comment_posts SET refused = ? WHERE id = ? AND posted_at IS NULL'),
-      acknowledgement: db.query<{ posted_post: string }, [string]>(`SELECT posted_post FROM comment_posts WHERE key = ? AND purpose = 'acknowledgement' AND posted_post IS NOT NULL`),
       postedHere: db.query<{ id: string }, [string, string]>('SELECT p.id FROM comment_posts p JOIN comments c ON c.key = p.key WHERE c.source = ? AND p.posted_post = ?'),
-      answered: db.query<{ id: string }, [string]>(`SELECT id FROM comment_posts WHERE key = ? AND purpose IN ('reply', 'edit') AND posted_post IS NOT NULL LIMIT 1`),
+      answered: db.query<{ id: string }, [string]>(`SELECT id FROM comment_posts WHERE key = ? AND purpose <> 'acknowledgement' AND posted_post IS NOT NULL LIMIT 1`),
       newestThere: db.query<{ kind: string }, [string]>(
         `SELECT n.kind FROM comments e JOIN comments n ON n.source = e.source AND n.ref = e.ref AND n.found = 'queued' WHERE e.key = ? ORDER BY n.rowid DESC LIMIT 1`),
     };
@@ -190,7 +189,7 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *addPost({ key, purpose, text, at }: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError> {
-    // One acknowledgement to an approval; a reply, or an edit, by its words.
+    // One acknowledgement to an approval; a reply by its words.
     const id = keyOf({ of: key, id: purpose === 'acknowledgement' ? purpose : `${purpose}\n${text}` });
     return yield* this.attempt('keep a post to be made', () => {
       if (this.sql.event.get(key) === null) throw new Error(`${key} is no comment in the queue`);
@@ -240,10 +239,6 @@ export class SqliteCommentStore implements ICommentStore {
       this.sql.refused.run(why, id);
       this.held.remove(heldPost(id));
     });
-  }
-
-  *acknowledgementOf(key: string): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
-    return Option.fromNullishOr((yield* this.attempt('read an acknowledgement', () => this.sql.acknowledgement.get(key)))?.posted_post);
   }
 
   postedHere(input: { readonly source: string; readonly post: string }): boolean {

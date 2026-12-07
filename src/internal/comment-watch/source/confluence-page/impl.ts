@@ -157,25 +157,6 @@ export class ConfluencePageSource implements ICommentSource {
     return { post: id, author: 'this account', text, url: `${link}${link.includes('?') ? '&' : '?'}focusedCommentId=${id}`, mine: true };
   }
 
-  *edit(event: Pick<SourceEvent, 'key' | 'ref'>, post: string, text: string): Effect.fn.Return<void, SourceFailure> {
-    const { ref, meta, thread } = yield* this.threadOf(event);
-    const found = thread.posts.find((p) => p.id === post);
-    if (found === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `comment ${post} is not in its thread`, status: null, plain: 'the post to edit is no longer there' }));
-    if (isDraft(meta)) {
-      // A draft's comments are edited the way its editor edits them: REST v2 can't see them.
-      yield* this.api.graphql({
-        query: 'mutation UpdateComment($input: UpdateCommentInput!) { updateComment(input: $input) { id } }',
-        variables: { input: { commentId: post, version: found.version + 1, commentBody: { representationFormat: 'ATLAS_DOC_FORMAT', value: JSON.stringify(textToAdf(text)) } } },
-        data: Schema.Struct({ updateComment: Schema.NullOr(Schema.Struct({ id: Schema.String })) }),
-      });
-      return;
-    }
-    yield* this.api.send({
-      method: 'PUT', path: `/wiki/api/v2/${ref.location}-comments/${encodeURIComponent(post)}`,
-      maybeBody: Option.some({ version: { number: found.version + 1 }, body: { representation: 'storage', value: textToStorage(text) } }),
-    }, Created);
-  }
-
   /** Whether a post is for the agent: one that tags it, or a "yes" of this account's to a plan. An agent's never is. */
   private isCandidate(input: { readonly post: PagePost; readonly me: string }): boolean {
     const { text } = input.post;

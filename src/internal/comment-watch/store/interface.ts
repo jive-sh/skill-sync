@@ -18,8 +18,8 @@ export type Found = 'queued' | 'before' | 'agent';
 /** What was found, without its words: those are held only until it is delivered. */
 export type KnownEvent = Pick<SourceEvent, 'key' | 'kind' | 'post' | 'target' | 'ref' | 'url' | 'opening' | 'acknowledgementLine'> & { readonly source: string };
 
-/** A post an agent hands over: a reply in a conversation, the acknowledgement of an approved plan, or an edit of that. */
-export type Purpose = 'reply' | 'acknowledgement' | 'edit';
+/** A post an agent hands over: a reply in a conversation, or the acknowledgement of an approved plan. */
+export type Purpose = 'reply' | 'acknowledgement';
 export interface Post {
   readonly id: string;
   readonly event: KnownEvent;
@@ -61,7 +61,7 @@ export interface ICommentStore {
   /** Keeps a post to be made. The same again changes nothing and gives the same id. */
   addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
-  /** The replies and edits to make now, oldest first: not made or refused, and not tried so lately that it may have landed. */
+  /** The replies to make now, oldest first: not made or refused, and not tried so lately that it may have landed. */
   toPost(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** A post is about to be made: recorded before it is, so a run cut off there is known to have tried. */
   recordPosting(input: { readonly id: string; readonly thereBefore: ReadonlyArray<string>; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
@@ -70,13 +70,11 @@ export interface ICommentStore {
   recordPosted(input: { readonly id: string; readonly post: string; readonly url: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   /** It never will be made: the service, or the protocol, won't have it. */
   recordRefused(input: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError>;
-  /** The acknowledgement of an approved plan, once it is posted. */
-  acknowledgementOf(key: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /** Whether a post of a source is one this machine made, whatever its text says now. */
   postedHere(input: { readonly source: string; readonly post: string }): boolean;
   /** Whether an event is one to answer. */
   isQueued(key: string): boolean;
-  /** Whether a reply to an event, or the edit of its acknowledgement, has been posted. */
+  /** Whether a reply to an event has been posted. */
   isAnswered(key: string): boolean;
   /** Whether the newest of what was queued in an event's conversation is a rejected plan: they have said nothing since. */
   standsRejected(key: string): boolean;

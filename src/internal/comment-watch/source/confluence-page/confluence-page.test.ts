@@ -109,7 +109,7 @@ test('👀 shows on each queued comment until its reply is recorded, and one nev
   expect([...site.reactions.get('5747802151')!]).toEqual(['1f440']);
 });
 
-test('a reply and its edit go where the page takes them: GraphQL on a draft, REST v2 once published', async () => {
+test('a reply goes where the page takes it: GraphQL on a draft, REST v2 once published', async () => {
   for (const status of ['draft', 'current'] as const) {
     const { site, source } = make();
     site.pages.get(DRAFT)!.status = status;
@@ -120,10 +120,8 @@ test('a reply and its edit go where the page takes them: GraphQL on a draft, RES
     expect(made.mine).toBe(true);
     const thread = await run(() => source.thread(event!));
     expect(thread.at(-1)).toMatchObject({ post: made.post, text: '🤖: Plan is approved, working on it...', mine: true, author: 'this account' });
-    await run(() => source.edit(event!, made.post, '🤖: Done in https://example.invalid/commit'));
-    expect(storageToText(site.comment(made.post)!.storage)).toBe('🤖: Done in https://example.invalid/commit');
     expect(site.requests.filter((r) => r.method !== 'GET').map((r) => (r.path === '/gateway/api/graphql' ? 'graphql' : `${r.method} ${r.path}`)))
-      .toEqual(status === 'draft' ? ['graphql', 'graphql'] : ['POST /wiki/api/v2/inline-comments', `PUT /wiki/api/v2/inline-comments/${made.post}`]);
+      .toEqual(status === 'draft' ? ['graphql'] : ['POST /wiki/api/v2/inline-comments']);
   }
 });
 

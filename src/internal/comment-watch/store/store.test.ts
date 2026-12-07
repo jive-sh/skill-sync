@@ -128,7 +128,7 @@ test('an approval whose acknowledgement was refused is not delivered, and its ta
   expect(run(() => store.toDeliver())).toEqual([]);
 });
 
-test("an event is answered once a reply to it, or the edit of its acknowledgement, is posted: another's reply or an acknowledgement is not", () => {
+test("an event is answered once a reply to it is posted: another's reply or an acknowledgement is not", () => {
   const { store } = setUp();
   take(store, listing('1', 'a', 'b', { ...event('c'), kind: 'plan approved' }));
   const reply = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'words', at: 2 }));
@@ -137,8 +137,8 @@ test("an event is answered once a reply to it, or the edit of its acknowledgemen
   const ack = run(() => store.addPost({ key: 'c', purpose: 'acknowledgement', text: 'ack', at: 3 }));
   run(() => store.recordPosted({ id: ack, post: 'p2', url: 'u', at: 3 }));
   expect(['a', 'b', 'c'].map((key) => store.isAnswered(key))).toEqual([true, false, false]);
-  const edit = run(() => store.addPost({ key: 'c', purpose: 'edit', text: 'done', at: 4 }));
-  run(() => store.recordPosted({ id: edit, post: 'p2', url: 'u', at: 4 }));
+  const done = run(() => store.addPost({ key: 'c', purpose: 'reply', text: 'done', at: 4 }));
+  run(() => store.recordPosted({ id: done, post: 'p3', url: 'u', at: 4 }));
   expect(store.isAnswered('c')).toBe(true);
 });
 
@@ -160,10 +160,10 @@ test('only what is queued takes a post: what was there before, or an agent wrote
 test('the same words are one post however often they are handed over; other words are another', () => {
   const { store } = setUp();
   take(store, listing('1', 'a', 'b'));
-  const add = (key: string, text: string, purpose: 'reply' | 'edit' | 'acknowledgement' = 'reply') => run(() => store.addPost({ key, purpose, text, at: 2 }));
-  expect(new Set([add('a', 'x'), add('a', 'x'), add('a', 'y'), add('b', 'x'), add('a', 'x', 'edit')]).size).toBe(4);
+  const add = (key: string, text: string, purpose: 'reply' | 'acknowledgement' = 'reply') => run(() => store.addPost({ key, purpose, text, at: 2 }));
+  expect(new Set([add('a', 'x'), add('a', 'x'), add('a', 'y'), add('b', 'x')]).size).toBe(3);
   expect(add('a', 'one', 'acknowledgement')).toBe(add('a', 'another', 'acknowledgement'));
-  expect(run(() => store.toPost(10)).length).toBe(4);
+  expect(run(() => store.toPost(10)).length).toBe(3);
 });
 
 test('a post tried a moment ago is not one to make, until its conversation is sure to show it or the service said it would not', () => {
@@ -182,7 +182,7 @@ test('a post tried a moment ago is not one to make, until its conversation is su
   expect(run(() => store.post({ id, now: 201 })).thereBefore).toBeNull();
 });
 
-test('a post is recorded once, a refused one is not made, and an acknowledgement is found by its event', () => {
+test('a post is recorded once, a refused one is not made, and an acknowledgement is never one to make', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'));
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'x', at: 2 }));
@@ -193,11 +193,8 @@ test('a post is recorded once, a refused one is not made, and an acknowledgement
   const refused = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'y', at: 6 }));
   run(() => store.recordRefused({ id: refused, why: 'no' }));
   expect([run(() => store.post({ id: refused, now: 7 })).refused, run(() => store.toPost(1000))]).toEqual(['no', []]);
-  expect(run(() => store.acknowledgementOf('a'))).toEqual(Option.none());
-  const acknowledgement = run(() => store.addPost({ key: 'a', purpose: 'acknowledgement', text: 'z', at: 8 }));
+  run(() => store.addPost({ key: 'a', purpose: 'acknowledgement', text: 'z', at: 8 }));
   expect(run(() => store.toPost(1000))).toEqual([]);
-  run(() => store.recordPosted({ id: acknowledgement, post: 'p3', url: 'u', at: 9 }));
-  expect(run(() => store.acknowledgementOf('a'))).toEqual(Option.some('p3'));
 });
 
 test('words are kept only while they wait: none in the database, and none in a file once they are told or posted', () => {

@@ -188,11 +188,6 @@ export class GoogleDocSource implements ICommentSource {
     return { post: `${commentId}/${post}`, author: 'this account', text, url: this.url(undefined), mine: true };
   }
 
-  *edit(_: Pick<SourceEvent, 'key' | 'ref'>, post: string, text: string): Effect.fn.Return<void, SourceFailure> {
-    const [commentId, postId] = post.split('/');
-    yield* this.batch({ requests: [{ updateCommentPost: { commentId, postId, content: text } }] });
-  }
-
   private *read(): Effect.fn.Return<Doc, SourceFailure> {
     return yield* readDoc(this.api, this.set.document);
   }

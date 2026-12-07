@@ -178,12 +178,6 @@ export class GitHubPullRequestsSource implements ICommentSource {
     return { post: `${ref.thread === null ? 'conversation' : 'line'}:${body.id}`, author: body.user?.login ?? 'this account', text, url: body.html_url, mine: true };
   }
 
-  *edit(event: Pick<SourceEvent, 'key' | 'ref'>, post: string, text: string): Effect.fn.Return<void, SourceFailure> {
-    const ref = yield* this.refOf(event);
-    const [kind, id] = post.split(':');
-    yield* this.api.send({ method: 'PATCH', url: `${ORIGIN}/repos/${ref.repository}/${kind === 'line' ? 'pulls' : 'issues'}/comments/${id}`, body: { body: text } }, Made);
-  }
-
   /** Pull requests read in full, with every comment and review since each was first watched. One GitHub no longer has is left out. */
   private *details(wanted: ReadonlyArray<Omit<Read, 'pull'> & { readonly id: string }>, spent: Spent): Effect.fn.Return<ReadonlyArray<Read>, SourceFailure> {
     const read: Read[] = [];

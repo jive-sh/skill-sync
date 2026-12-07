@@ -1,4 +1,4 @@
-/** POST REPLY: one run a post an agent handed over, in code: its reply in a conversation, or its edit of an acknowledgement (`post-once.ts`). */
+/** POST REPLY: one run a post an agent handed over, in code: its reply in a conversation (`post-once.ts`). */
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Schema } from 'effect';
 import type { ICommentSource } from '../source/interface';

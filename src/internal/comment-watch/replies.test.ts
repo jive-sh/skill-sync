@@ -41,10 +41,10 @@ test('a Doc comment carries its conversation, since whoever answers cannot read 
   expect(text).not.toContain('👍');
 });
 
-test('an approval says to make the change and edit the acknowledgement; a rejection, to do nothing', () => {
+test('an approval says to leave the acknowledgement, make the change and reply; a rejection, to do nothing', () => {
   const approved = message(event({ kind: 'plan approved', text: '🤖: **Plan**\nDo it.' }));
-  expect(approved).toContain(`When it is done, edit the acknowledgement with: skill-sync reply ${'a'.repeat(24)}`);
-  expect(approved).toContain('"🤖: Plan is approved, working on it..." is already posted there');
+  expect(approved).toContain(`When it is done, reply with: skill-sync reply ${'a'.repeat(24)}`);
+  expect(approved).toContain('"🤖: Plan is approved, working on it..." is already posted there. Leave it as it is.');
   const rejected = message(event({ kind: 'plan rejected', text: '🤖: **Plan**\nDo it.' }));
   expect(rejected).toContain('change nothing and post nothing');
   expect(rejected).toContain('Post nothing for this one.');
@@ -155,11 +155,11 @@ test.each([
   expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'reply', text: posted });
 });
 
-test('words for an approved plan edit its acknowledgement, and keep the hidden line it is known by', () => {
+test('words for an approved plan are a reply of their own, without the acknowledgement\'s hidden line', () => {
   const line = acknowledgementLine('REA_1');
   const { give, kept } = setUp({ kind: 'plan approved', acknowledgementLine: line, opening: 'https://example.invalid/plan' });
   const handed = give('Done in https://example.invalid/commit: renamed it.');
-  expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'edit', text: `🤖: https://example.invalid/plan Done in https://example.invalid/commit: renamed it.\n\n${line}` });
+  expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'reply', text: '🤖: https://example.invalid/plan Done in https://example.invalid/commit: renamed it.' });
 });
 
 test.each([

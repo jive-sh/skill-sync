@@ -10,7 +10,7 @@ const item = (event: SourceEvent, i: number): string => {
     `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
     ...(earlier.length === 0 ? [] : ['Its conversation so far:', ...earlier.map((p) => quoted(`${p.author}: ${p.text}`)), 'And now:']),
     quoted(event.text),
-    event.kind === 'plan rejected' ? 'Post nothing for this one.' : `${event.kind === 'plan approved' ? 'When it is done, edit the acknowledgement' : 'Reply'} with: skill-sync reply ${event.key} <file holding your words>`,
+    event.kind === 'plan rejected' ? 'Post nothing for this one.' : `${event.kind === 'plan approved' ? 'When it is done, reply' : 'Reply'} with: skill-sync reply ${event.key} <file holding your words>`,
   ].join('\n');
 };
 
@@ -29,7 +29,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEv
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
     ] : []),
     ...(kinds.has('plan approved') ? [
-      `- plan approved: "${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Make the change your plan describes and push it. Then edit that acknowledgement with the command under the item, so it reads "Done in <commit link>" and one sentence on what changed. Post no other reply.`,
+      `- plan approved: "${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Leave it as it is. Make the change your plan describes and push it. Then reply with the command under the item: "Done in <commit link>" and one sentence on what changed. Post no other reply.`,
     ] : []),
     ...(kinds.has('plan rejected') ? ['- plan rejected: change nothing and post nothing. Their next comment in that conversation is their feedback.'] : []),
     `Write only your words in the file: the command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it was refused. Post nothing there any other way.`,

@@ -428,7 +428,7 @@ for (const { name, make } of PLACES) {
 
   // ------------------------------------------------------------------------------------------------------ plans
 
-  test(`${name}: an approved plan is acknowledged once by code before its thread is told, and the thread edits that into its "Done in"`, async () => {
+  test(`${name}: an approved plan is acknowledged once by code before its thread is told, and the acknowledgement stays beside the thread's "Done in" reply`, async () => {
     const { place, folder, t3, watch } = await approved();
     await find(folder, watch);
     expect([place.holding(ACK).length, t3.woken.length]).toEqual([1, 2]);
@@ -438,11 +438,11 @@ for (const { name, make } of PLACES) {
     for (let i = 0; i < 2; i++) await find(folder, watch);
     expect([place.holding(ACK).length, t3.woken.length]).toEqual([1, 2]);
     expect(await give(watch, key, 'Done in https://example.invalid/commit: renamed it.')).toMatchObject({ posted: expect.any(String) });
-    expect([place.holding(ACK).length, place.holding('Done in').length]).toEqual([0, 1]);
+    expect([place.holding(ACK).length, place.holding('Done in').length]).toEqual([1, 1]);
     expect(place.holding('Done in')[0]).toStartWith('🤖: Done in');
     place.later();
     for (let i = 0; i < 2; i++) await find(folder, watch);
-    expect([place.holding('Done in').length, place.holding(ACK).length, t3.woken.length]).toEqual([1, 0, 2]);
+    expect([place.holding('Done in').length, place.holding(ACK).length, t3.woken.length]).toEqual([1, 1, 2]);
   }, 90_000);
 
   for (const fault of [{ what: 'posted with its answer lost', does: 'lost' as const }, { what: 'not posted', does: 'unreachable' as const }]) {
@@ -643,7 +643,7 @@ test('a rejected plan is told, gets no acknowledgement, and takes no words', asy
   expect(await give(watch, key, 'But I think so.')).toHaveProperty('refused');
 }, 60_000);
 
-test('an acknowledgement with its hidden line is found on GitHub with no record of it here, before and after the edit, in either wording', async () => {
+test('an acknowledgement with its hidden line is found on GitHub with no record of it here, as posted or as an agent of an earlier version edited it, in either wording; the Done in is a reply beside it', async () => {
   for (const { text, wording } of [
     { text: 'Plan is approved, working on it...', wording: (line: string) => line },
     { text: 'Done in https://example.invalid/commit: renamed it.', wording: (line: string) => line },
@@ -664,7 +664,8 @@ test('an acknowledgement with its hidden line is found on GitHub with no record 
     await find(folder, watch);
     expect([place.holding('plan approval').length, t3.woken.length]).toEqual([1, 1]);
     expect(await give(watch, keyOfComment(t3), 'Done in https://example.invalid/2: renamed it.')).toMatchObject({ posted: expect.any(String) });
-    expect(place.holding('plan approval')).toEqual([`🤖: Done in https://example.invalid/2: renamed it.\n\n${line}`]);
+    expect(place.holding('plan approval')).toEqual([`🤖: ${text}\n\n${wording(line)}`]);
+    expect(place.holding('Done in https://example.invalid/2')).toEqual(['🤖: Done in https://example.invalid/2: renamed it.']);
     await stop(watch);
   }
 }, 90_000);

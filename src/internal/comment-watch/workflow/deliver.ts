@@ -1,7 +1,7 @@
 /**
  * DELIVER COMMENTS: one run a target (a pull request's T3 thread, a project's command thread), in code. What was found for it
- * since goes as one message. Where a plan was approved, code first posts the acknowledgement the agent later edits into its
- * "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
+ * since goes as one message. Where a plan was approved, code first posts the acknowledgement, which stays when the agent later
+ * replies with its "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
  * else does; one the place refused is recorded so, and is never delivered.
  *
  * Exactly once: a delivery is recorded with what is in it before T3 is told, and as told after. One cut off between is told

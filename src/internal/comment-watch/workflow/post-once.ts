@@ -3,8 +3,7 @@
  * conversation is the record of what landed: before a post is made, the posts there with the same words are noted, and one
  * that was not there then is it. A try whose answer was lost is not looked for until the conversation is sure to show it.
  *
- * An acknowledgement that ends with a hidden line is known by that line instead, through the agent's edit of it and without
- * any record here.
+ * An acknowledgement that ends with a hidden line is known by that line instead, without any record here.
  */
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Schema } from 'effect';
@@ -31,14 +30,6 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     const bytes = Buffer.byteLength(post.text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return yield* refused(`it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be`);
 
-    if (post.purpose === 'edit') {
-      // Edited again to the same words, it reads the same: there is nothing to find.
-      const acknowledgement = yield* store.acknowledgementOf(post.event.key);
-      if (Option.isNone(acknowledgement)) return yield* refused('the plan has no acknowledgement to edit');
-      yield* source.edit(post.event, acknowledgement.value, post.text);
-      yield* store.recordPosted({ id, post: acknowledgement.value, url: post.event.url, at: now() });
-      return { outcome: 'posted', post: acknowledgement.value, url: post.event.url, why: '' };
-    }
     if (post.mayHaveJustLanded) return held('it was tried a moment ago, and its conversation may not show it yet');
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;

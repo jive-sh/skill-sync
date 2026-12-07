@@ -14,7 +14,7 @@
 export const AGENT_PREFIX = '🤖:';
 /** What a plan's text starts with, after its opening. */
 export const PLAN = '**Plan**';
-/** What code posts, after the opening, where a plan is approved; the agent edits it into its "Done in". */
+/** What code posts, after the opening, where a plan is approved; it stays, and the agent's "Done in" is a reply of its own. */
 export const ACKNOWLEDGEMENT = 'Plan is approved, working on it...';
 /** What code shows on a comment as soon as it is queued, until it is answered: a reaction, or where there is none a reply. */
 export const EYES = '👀';
@@ -27,7 +27,7 @@ const ACKNOWLEDGEMENT_LINE = '<!-- skill-sync comment-watch: plan approval ';
 /** How the daemon that posted the first acknowledgements began the line. */
 const EARLIER_ACKNOWLEDGEMENT_LINE = '<!-- pr-comment-daemon: plan approval ';
 /**
- * The hidden line an acknowledgement on GitHub ends with, before and after the agent's edit: how it is found again, so it is
+ * The hidden line an acknowledgement on GitHub ends with: how it is found again, so it is
  * never posted twice, and how it is told from a plan or an answer.
  */
 export const acknowledgementLine = (approval: string): string => `${ACKNOWLEDGEMENT_LINE}${approval} -->`;

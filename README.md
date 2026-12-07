@@ -227,7 +227,7 @@ daemon never deletes it.
 - **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. On a pull request,
   👍 the plan to approve it, or 👎 it to stop it until your next comment; only your own reactions count. In a Doc or on a
   Confluence page, reply "yes" to approve it; anyone else approves it with "@clanker yes". The daemon then posts "🤖: Plan is approved, working on
-  it...", which the agent edits into "🤖: Done in" and a link when it is done.
+  it...". That comment stays, and the agent posts "🤖: Done in" and a link as a new reply when it is done.
 - **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted: a reaction on a pull
   request or a Confluence comment, and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes

@@ -109,8 +109,6 @@ export interface ICommentSource {
   thread(event: Where): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure>;
   /** Posts one reply in an event's conversation, exactly as given. Never checks for an earlier one: that is Post's. */
   reply(event: Where, text: string): Effect.fn.Return<ThreadPost, SourceFailure>;
-  /** Makes a post of this account's in an event's conversation read as given. */
-  edit(event: Where, post: string, text: string): Effect.fn.Return<void, SourceFailure>;
   /** The most bytes of UTF-8 a post may hold here; none where the service states no limit. */
   readonly maxPostBytes: Option.Option<number>;
 }

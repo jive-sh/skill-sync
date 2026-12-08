@@ -21,9 +21,19 @@ export const googleDocKind: ISourceKind = {
     const keepGoogle = settings.google === undefined && !sources.some(isGoogleDoc) ? googleSignIn(settings) : undefined;
     return { ...settings, sources, ...(keepGoogle === undefined ? {} : { google: keepGoogle }) };
   },
-  watched: (p) => ({ kind: 'google-doc', title: p.name, link: p.link, ...readState(p), subtabs: p.entries.map((e) => ({ path: e.name, link: e.link, ...entryState(p, e) })) }),
+  watched: (p) => {
+    // A covering tab by its path; no id is shown, so one no read has named is only a subtab.
+    const pathOf = (id: string) => p.entries.find((e) => e.id === id)?.name ?? 'a subtab';
+    return {
+      kind: 'google-doc', title: p.name, link: p.link, ...readState(p),
+      subtabs: p.entries.map((e) => ({ path: e.name, link: e.link, coveredBy: e.coveredBy === undefined || e.coveredBy === null ? null : pathOf(e.coveredBy), ...entryState(p, e) })),
+    };
+  },
+  // A covered tab is a line under the listed tab covering it, and names it.
   lines: ({ place, line }) => (place.kind !== 'google-doc' ? [] : [
     line({ depth: 0, name: place.title ?? 'a Google Doc', state: place }),
-    ...place.subtabs.map((t) => line({ depth: 1, name: t.path ?? 'a subtab', state: t })),
+    ...place.subtabs.map((t) => (t.coveredBy === null
+      ? line({ depth: 1, name: t.path ?? 'a subtab', state: t })
+      : line({ depth: 2, name: `${t.path ?? 'a subtab'}, covered by ${t.coveredBy}`, state: t }))),
   ]),
 };

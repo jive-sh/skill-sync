@@ -24,7 +24,7 @@ test('the recorded draft reads as it is: its title, its editor link, and nothing
   const first = await list(source, null);
   expect(first.watched).toEqual([{
     id: SITE, kind: 'confluence', name: 'transcore.jira.com', link: `${SITE}/wiki`, missing: null,
-    entries: [{ id: DRAFT, name: 'Comment loop test (delete me)', link: `${SITE}/wiki/spaces/MKTENG/pages/edit-v2/${DRAFT}?draftShareId=00000000-0000-0000-0000-000000005ae0`, missing: null, pulls: null }],
+    entries: [{ id: DRAFT, name: 'Comment loop test (delete me)', link: `${SITE}/wiki/spaces/MKTENG/pages/edit-v2/${DRAFT}?draftShareId=00000000-0000-0000-0000-000000005ae0`, missing: null, pulls: null, coveredBy: null }],
   }]);
   // Everything there when the page was first watched is from before.
   expect(first.events.every((e) => e.before)).toBe(true);
@@ -131,7 +131,7 @@ test('a page that is not there is named missing, and what it holds once it is th
   site.pages.delete(DRAFT);
   const { source } = make(site);
   const first = await list(source, null);
-  expect(first.watched[0]!.entries).toEqual([{ id: DRAFT, name: null, link: `${SITE}/wiki/pages/viewpage.action?pageId=${DRAFT}`, missing: "the page is not there, or this account can't see it", pulls: null }]);
+  expect(first.watched[0]!.entries).toEqual([{ id: DRAFT, name: null, link: `${SITE}/wiki/pages/viewpage.action?pageId=${DRAFT}`, missing: "the page is not there, or this account can't see it", pulls: null, coveredBy: null }]);
   site.pages.set(DRAFT, page);
   const second = await list(source, first.cursor);
   expect(second.events.length).toBe(2);

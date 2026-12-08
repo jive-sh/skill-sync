@@ -61,6 +61,18 @@ export const tabPaths = (doc: Doc): ReadonlyMap<string, string> => {
 
 export const tabIds = (doc: Doc): ReadonlyArray<string> => everyTab(doc.tabs).map((t) => t.tabProperties.tabId);
 
+/**
+ * Each tab under a listed top-level tab, at any depth, with that top-level tab: a top-level tab covers itself and everything
+ * underneath it. A listed tab that is not top-level covers nothing. In the Doc's order. Pure.
+ */
+export const coveringTabs = (input: { readonly doc: Doc; readonly listed: ReadonlyArray<string> }): ReadonlyMap<string, string> =>
+  new Map(input.doc.tabs.filter((top) => input.listed.includes(top.tabProperties.tabId))
+    .flatMap((top) => everyTab([top]).map((t) => [t.tabProperties.tabId, top.tabProperties.tabId] as const)));
+
+/** The id of the top-level tab a tab is under, or is; none for a tab the Doc doesn't have. Pure. */
+export const topLevelTabOf = (input: { readonly doc: Doc; readonly tab: string }): string | undefined =>
+  input.doc.tabs.find((top) => everyTab([top]).some((t) => t.tabProperties.tabId === input.tab))?.tabProperties.tabId;
+
 /** Each thread's tab: the one holding its anchor now, else the one it was last known on; none for a thread on no tab. Pure. */
 export const threadTabs = (input: { readonly doc: Doc; readonly known: Readonly<Record<string, string>> }): ReadonlyMap<string, string> => {
   const tabOfAnchor = new Map(everyTab(input.doc.tabs).flatMap((t) => Object.keys(t.documentTab?.commentAnchors ?? {}).map((anchor) => [anchor, t.tabProperties.tabId] as const)));

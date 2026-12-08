@@ -90,7 +90,11 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
   };
 };
 
-export const PLACES: ReadonlyArray<{ readonly name: string; readonly make: () => Place }> = [
-  { name: 'a Google Doc', make: docPlace },
-  { name: 'pull requests', make: pullsPlace },
+/**
+ * `fromBefore`: whether what was there before the place was first watched is delivered. A Doc delivers every comment no
+ * agent has replied to; pull requests deliver only what was written after they were first watched.
+ */
+export const PLACES: ReadonlyArray<{ readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }> = [
+  { name: 'a Google Doc', make: docPlace, fromBefore: true },
+  { name: 'pull requests', make: pullsPlace, fromBefore: false },
 ];

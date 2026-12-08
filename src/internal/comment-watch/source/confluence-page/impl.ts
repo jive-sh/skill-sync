@@ -60,7 +60,7 @@ export class ConfluencePageSource implements ICommentSource {
   constructor(private readonly set: ConfluencePageSettings & { readonly tag: string }, deps: { readonly session: ISiteSession }) {
     this.id = `confluence:${set.site}`;
     this.api = new ConfluenceApi({ session: deps.session, site: set.site });
-    this.settings = [this.place(set.pages.map((p) => ({ id: p.page, name: null, link: pageLink({ site: set.site, page: p.page }), missing: null, pulls: null })))];
+    this.settings = [this.place(set.pages.map((p) => ({ id: p.page, name: null, link: pageLink({ site: set.site, page: p.page }), missing: null, pulls: null, coveredBy: null })))];
   }
 
   *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
@@ -71,11 +71,11 @@ export class ConfluencePageSource implements ICommentSource {
     for (const { page } of this.set.pages) {
       const meta = yield* this.pageMeta(page);
       if (Option.isNone(meta)) {
-        entries.push({ id: page, name: null, link: pageLink({ site: this.set.site, page }), missing: NOT_THERE, pulls: null });
+        entries.push({ id: page, name: null, link: pageLink({ site: this.set.site, page }), missing: NOT_THERE, pulls: null, coveredBy: null });
         continue;
       }
       read.push({ page, meta: meta.value, threads: yield* this.threads({ page, meta: meta.value }) });
-      entries.push({ id: page, name: meta.value.title, link: pageWebLink({ site: this.set.site, page: meta.value }), missing: null, pulls: null });
+      entries.push({ id: page, name: meta.value.title, link: pageWebLink({ site: this.set.site, page: meta.value }), missing: null, pulls: null, coveredBy: null });
     }
 
     const events: Listed[] = [];

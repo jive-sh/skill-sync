@@ -178,7 +178,7 @@ const doc: Watching = {
   state: "watching",
   places: [{
     kind: "google-doc", title: "A Doc", link: "https://example.invalid/d", lastRead: "2026-01-05T09:00:00.000Z", failing: null,
-    subtabs: [{ path: "Plans › Questions", link: "https://example.invalid/d?tab=a", lastRead: "2026-01-05T09:00:00.000Z", failing: null }],
+    subtabs: [{ path: "Plans › Questions", link: "https://example.invalid/d?tab=a", lastRead: "2026-01-05T09:00:00.000Z", failing: null, coveredBy: null }],
   }],
 };
 

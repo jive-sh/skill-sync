@@ -9,7 +9,7 @@ import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import type { ISignIn } from '../sign-in';
-import { Doc, postsOf, tabIds, tabPaths, threadTabs, type CommentThread, type Post } from './doc';
+import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
 
 const ORIGIN = 'https://docs.googleapis.com';
 const SERVICE = 'Google Docs';
@@ -32,8 +32,8 @@ const MAX_POST_BYTES = 2048;
 const READS_SHOW_A_POST_AFTER_MS = 60_000;
 
 const Cursor = Schema.fromJsonString(Schema.Struct({
-  /** The tabs already read once: what is on any other was there before. */
-  tabs: Schema.Array(Schema.String),
+  /** The top-level tab each tab read was under, for a tab that is gone from the Doc a while. */
+  covered: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   /** The tab each thread was last on, for a thread whose text, and anchor with it, is deleted. */
   threads: Schema.Record(Schema.String, Schema.String),
 }));
@@ -52,9 +52,10 @@ export class GoogleDocSource implements ICommentSource {
   readonly settings: ReadonlyArray<NamedPlace>;
   readonly maxPostBytes = Option.some(MAX_POST_BYTES);
   private readonly api: HttpApi;
+  /** The listed top-level tabs: each covers itself and every tab underneath it, as the Doc nests them when it is read. */
   private readonly tabs: ReadonlyArray<string>;
-  /** What the last listing read. */
-  private last: { readonly doc: Doc; readonly tabOf: ReadonlyMap<string, string> } | null = null;
+  /** What the last listing read: the Doc, each thread's tab, and the listed top-level tab each tab is under. */
+  private last: { readonly doc: Doc; readonly tabOf: ReadonlyMap<string, string>; readonly covering: ReadonlyMap<string, string> } | null = null;
   /** The threads a 👀 was posted in, for as long as a read may not show it: what this process did, and nothing more. */
   private readonly justShown = new Recent(READS_SHOW_A_POST_AFTER_MS);
   /** Unix milliseconds. */
@@ -64,50 +65,85 @@ export class GoogleDocSource implements ICommentSource {
     this.now = deps.now ?? (() => Date.now());
     this.id = `google-doc:${set.document}`;
     this.tabs = set.tabs.map((t) => t.tab);
-    this.settings = [{ id: set.document, kind: 'google-doc', name: null, link: this.url(undefined), missing: null, entries: this.tabs.map((id) => ({ id, name: null, link: this.url(id), missing: null, pulls: null })) }];
+    this.settings = [{ id: set.document, kind: 'google-doc', name: null, link: this.url(undefined), missing: null, entries: this.tabs.map((id) => ({ id, name: null, link: this.url(id), missing: null, pulls: null, coveredBy: null })) }];
     this.api = googleDocsApi({ ...deps, ...set });
   }
 
+  /**
+   * Every comment and reply for the agent that no agent has replied to yet, on every tab under a listed top-level tab, each
+   * time: whether one is already queued is the store's to know, by its key. One there before the watch was is no different.
+   */
   *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
     const doc = yield* this.read();
-    const was = Option.isNone(cursor) ? { tabs: [], threads: {} } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
-    const missing = this.tabs.filter((t) => !tabIds(doc).includes(t));
+    const was = Option.isNone(cursor) ? { threads: {} } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
+    const present = tabIds(doc);
+    const missing = this.tabs.filter((t) => !present.includes(t));
+    // A listed tab under another is refused: the settings name top-level tabs, and every tab underneath one is watched.
+    const notTopLevel = new Map(this.tabs.flatMap((tab) => {
+      const top = topLevelTabOf({ doc, tab });
+      return top === undefined || top === tab ? [] : [[tab, top] as const];
+    }));
     const paths = tabPaths(doc);
     const title = (tab: string) => [doc.title ?? 'a Google Doc', paths.get(tab) ?? 'a subtab'].join(' › ');
+    // Worked out from the Doc on every read, so a tab made or moved under a listed tab is watched from the read that finds it.
+    // A tab gone from the Doc keeps the top-level tab it had, and a listed tab covers itself, so a thread known to be on it still is.
+    const covering = new Map([
+      ...Object.entries(was.covered ?? {}).filter(([tab, by]) => !present.includes(tab) && this.tabs.includes(by) && !notTopLevel.has(by)),
+      ...missing.map((tab) => [tab, tab] as const),
+      ...coveringTabs({ doc, listed: this.tabs }),
+    ]);
 
     const tabOf = threadTabs({ doc, known: was.threads });
     const events: Listed[] = [];
     for (const thread of doc.comments ?? []) {
       const tab = tabOf.get(thread.commentId);
-      if (tab === undefined || !this.tabs.includes(tab)) continue;
+      const listed = tab === undefined ? undefined : covering.get(tab);
+      if (tab === undefined || listed === undefined) continue;
       const posts = postsOf(thread);
       for (const [i, post] of posts.entries()) {
-        if (!this.isForTheAgent(post)) continue;
+        if (!this.isForTheAgent(post) || this.isReplied(posts, i)) continue;
         const plan = this.planApprovedBy(posts, i);
         const id = `${thread.commentId}/${post.postId}`;
-        events.push({ before: !was.tabs.includes(tab), event: {
+        events.push({ before: false, event: {
           key: keyOf({ of: this.id, id }), post: id, kind: plan === undefined ? 'comment' : 'plan approved', title: title(tab), where: thread.plainTextQuote ?? null,
           text: (plan ?? post).content ?? '', ref: JSON.stringify({ commentId: thread.commentId } satisfies (typeof Ref)['Type']), url: this.url(tab),
-          target: { kind: 'project', id: this.set.tabs.find((t) => t.tab === tab)!.project }, opening: null, acknowledgementLine: null,
+          target: { kind: 'project', id: this.set.tabs.find((t) => t.tab === listed)!.project }, opening: null, acknowledgementLine: null,
           conversation: posts.slice(0, i + 1).filter((p) => !isReceipt(p.content ?? '')).map((p) => ({ author: isAgents(p.content ?? '') ? 'agent' : p.author?.displayName ?? 'someone anonymous', text: p.content ?? '' })),
         } });
       }
     }
-    this.last = { doc, tabOf };
+    this.last = { doc, tabOf, covering };
     const onNoTab = (doc.comments ?? []).filter((c) => !tabOf.has(c.commentId)).length;
+    const refusal = (tab: string): string | null => {
+      if (missing.includes(tab)) return 'the Doc has no such subtab';
+      const top = notTopLevel.get(tab);
+      return top === undefined ? null : `it is not a top-level tab: list the top-level tab it is under, ${paths.get(top) ?? 'a tab'}, and every tab underneath that is watched`;
+    };
     return {
       events,
-      // A tab the Doc doesn't have was not read: what is on it when it is there is from before.
-      cursor: JSON.stringify({ tabs: this.tabs.filter((tab) => !missing.includes(tab) || was.tabs.includes(tab)), threads: Object.fromEntries([...tabOf].filter(([, tab]) => this.tabs.includes(tab))) } satisfies (typeof Cursor)['Type']),
+      cursor: JSON.stringify({
+        covered: Object.fromEntries(covering),
+        threads: Object.fromEntries([...tabOf].filter(([, tab]) => covering.has(tab))),
+      } satisfies (typeof Cursor)['Type']),
       watched: [{
         ...this.settings[0]!, name: doc.title ?? null,
-        entries: this.tabs.map((id) => ({ id, name: paths.get(id) ?? null, link: this.url(id), missing: missing.includes(id) ? 'the Doc has no such subtab' : null, pulls: null })),
+        // Each listed tab, then each tab underneath it.
+        entries: this.tabs.flatMap((id) => [
+          { id, name: paths.get(id) ?? null, link: this.url(id), missing: refusal(id), pulls: null, coveredBy: null },
+          ...[...covering].filter(([tab, by]) => by === id && tab !== id && present.includes(tab)).map(([tab]) => ({ id: tab, name: paths.get(tab) ?? null, link: this.url(tab), missing: null, pulls: null, coveredBy: id })),
+        ]),
       }],
       notes: [
         ...(onNoTab === 0 ? [] : [`${onNoTab} comment${onNoTab === 1 ? ' is' : 's are'} on no tab`]),
         ...(missing.length === 0 ? [] : [`the Doc has no tab ${missing.join(', ')}`]),
+        ...(notTopLevel.size === 0 ? [] : [`not top-level, so not watched: ${[...notTopLevel.keys()].join(', ')}`]),
       ],
     };
+  }
+
+  /** Whether an agent of this account has replied after a post: anything it wrote in the thread after it, but a 👀 or a "...". */
+  private isReplied(posts: ReadonlyArray<Post>, i: number): boolean {
+    return posts.slice(i + 1).some((p) => p.author?.me === true && isAgents(p.content ?? '') && !isReceipt(p.content ?? ''));
   }
 
   /**
@@ -116,7 +152,7 @@ export class GoogleDocSource implements ICommentSource {
    */
   *showReceived({ isQueued, isAnswered }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown> {
     if (this.last === null) return { changed: 0, failed: [] };
-    const { doc, tabOf } = this.last;
+    const { doc, tabOf, covering } = this.last;
     const failed: string[] = [];
     let changed = 0;
     const tried = (what: string, request: Parameters<GoogleDocSource['batch']>[0]) => Effect.map(Effect.result(Effect.gen(() => this.batch(request))), (done) => {
@@ -125,7 +161,7 @@ export class GoogleDocSource implements ICommentSource {
     });
 
     for (const thread of doc.comments ?? []) {
-      if (!this.tabs.includes(tabOf.get(thread.commentId) ?? '')) continue;
+      if (!covering.has(tabOf.get(thread.commentId) ?? '')) continue;
       const posts = postsOf(thread);
       const isMine = (p: Post) => p.author?.me === true;
       // A comment waits from when it is queued until a reply to it is recorded: one to a later comment answers no earlier one.

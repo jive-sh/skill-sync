@@ -296,11 +296,11 @@ test('each repository, its authors and their open pull requests, by the names Gi
     { id: 'some-owner/some-repo', kind: 'github-pull-requests', name: REPO, link: `https://github.com/${REPO}`, missing: null, entries: [
       { id: 'an-author', name: 'An-Author', link: 'https://github.com/An-Author', missing: null, pulls: [
         { title: 'Change 1', number: 1, link: `https://github.com/${REPO}/pull/1` }, { title: 'Second change', number: 3, link: `https://github.com/${REPO}/pull/3` },
-      ] },
-      { id: 'another-author', name: 'Another-Author', link: 'https://github.com/Another-Author', missing: null, pulls: [{ title: 'Change 2', number: 2, link: `https://github.com/${REPO}/pull/2` }] },
+      ], coveredBy: null },
+      { id: 'another-author', name: 'Another-Author', link: 'https://github.com/Another-Author', missing: null, pulls: [{ title: 'Change 2', number: 2, link: `https://github.com/${REPO}/pull/2` }], coveredBy: null },
     ] },
     { id: 'other-owner/other-repo', kind: 'github-pull-requests', name: 'Other-Owner/Other-Repo', link: 'https://github.com/Other-Owner/Other-Repo', missing: null, entries: [
-      { id: 'an-author', name: 'An-Author', link: 'https://github.com/An-Author', missing: null, pulls: [{ title: 'Elsewhere', number: 5, link: 'https://github.com/Other-Owner/Other-Repo/pull/5' }] },
+      { id: 'an-author', name: 'An-Author', link: 'https://github.com/An-Author', missing: null, pulls: [{ title: 'Elsewhere', number: 5, link: 'https://github.com/Other-Owner/Other-Repo/pull/5' }], coveredBy: null },
     ] },
   ]);
 });

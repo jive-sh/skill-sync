@@ -10,7 +10,10 @@ export const TokenCommand = Schema.NonEmptyArray(Name);
 export const GoogleDocSettings = Schema.Struct({
   kind: Schema.Literal('google-doc'),
   document: Name,
-  /** Each watched tab, and the T3 project whose command thread answers what is left on it. */
+  /**
+   * Each watched top-level tab, and the T3 project whose command thread answers what is left on it and on every tab underneath
+   * it, at any depth, as the Doc nests them when it is read. A tab that is not top-level is refused when the Doc is read.
+   */
   tabs: Schema.NonEmptyArray(Schema.Struct({ tab: Name, project: Name })),
   tokenCommand: TokenCommand,
   /** The Google Cloud project the Docs API counts the reads against, for a sign-in that names none. */

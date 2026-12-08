@@ -273,10 +273,13 @@ and the watch commands reload it. Check what is active with `skill-sync watching
 ```
 
 - **`tag`** (optional, `clanker`) is the name that tags the agent on a pull request or in a Doc, without its @.
-- **`document`** and **`tabs`**: open the tab you want watched and copy both from its address,
-  `https://docs.google.com/document/d/<document>/edit?tab=<tab>`. A subtab is named itself, and watching a tab doesn't watch
-  the subtabs under it. Renaming or moving a tab changes nothing here. `project` is the T3 project whose command thread
-  answers what is left there.
+- **`document`** and **`tabs`**: open a top-level tab and copy both from its address,
+  `https://docs.google.com/document/d/<document>/edit?tab=<tab>`. Each entry names a top-level tab, and every tab underneath
+  it, at any depth, is watched, tabs made after the daemon started included: each read works out what is underneath from the
+  Doc itself, so a new subtab is watched from the next read, with nothing to add here and no restart. An entry naming a tab
+  that is not top-level watches nothing, and `skill-sync watching` says which top-level tab to list instead. `project` is
+  the T3 project whose command thread answers what is left on the tab and on every tab underneath it. Renaming or moving a
+  tab changes nothing here.
 - **`tokenCommand`** prints a Google access token for the account the machine reads and posts as. It is run without a shell,
   when a token is needed and again when Google refuses the one it gave. `quotaProject` (optional) is the Google Cloud project
   the Docs API counts the reads against. Removing the last watched Doc keeps its Google sign-in as the machine default
@@ -319,8 +322,10 @@ A key the daemon doesn't know, a place named twice, a file it can't read or no T
 
 ```
 <the Doc's title>  read <when>  <link>
-  <tab> › <subtab>  read <when>  <link>
-  <tab> › <subtab>  failing since <when>: the Doc has no such subtab; last read <when>  <link>
+  <a top-level tab>  read <when>  <link>
+    <a top-level tab> › <a tab underneath>, covered by <a top-level tab>  read <when>  <link>
+  <a top-level tab>  failing since <when>: the Doc has no such subtab; last read <when>  <link>
+  <tab> › <subtab>  failing since <when>: it is not a top-level tab: list the top-level tab it is under, <tab>, and every tab underneath that is watched; never read  <link>
 <owner>/<name>  read <when>  <link>
   <author>  read <when>  <link>
     <an open pull request's title> #<number>  read <when>  <link>
@@ -343,8 +348,11 @@ Google's limit. For an approved plan it edits the acknowledgement. Sent while th
 
 **What it makes sure of:**
 
-- **Each comment once.** Every source is read every 30 seconds and as the daemon starts. What was there when a subtab, or an
-  author in a repository, was first watched is not new. A read that fails (no answer, a limit reached, an expired sign-in)
+- **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
+  comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
+  it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A
+  reply in a thread whose first comment was answered is queued like any other, so a "yes" to a plan always reaches its
+  project. What was there when a pull request author or a Confluence page was first watched is not new. A read that fails (no answer, a limit reached, an expired sign-in)
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
   that closes is read one last time.

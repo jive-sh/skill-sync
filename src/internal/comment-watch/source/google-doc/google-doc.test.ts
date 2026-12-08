@@ -24,6 +24,7 @@ const show = (source: ICommentSource, isQueued: (key: string) => boolean = () =>
   return Effect.runPromise(Effect.gen(() => source.showReceived({ isQueued, isAnswered: (key) => keys.has(key) })));
 };
 const texts = (l: Listing) => l.events.filter((e) => !e.before).map((e) => e.event.text);
+const given = (l: Listing) => l.events.map((e) => ({ text: e.event.text, project: e.event.target.kind === 'project' ? e.event.target.id : null }));
 const on = (doc: FakeGoogleDoc, ...tabs: ReadonlyArray<string>) => {
   const source = new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: tabs.map((tab) => ({ tab, project: `project of ${tab}` })) as never, tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn: new FakeSignIn(), now: () => doc.now });
   sourceDoc.set(source, doc);
@@ -36,11 +37,12 @@ test('a comment is on the tab holding its anchor, however deep that tab is', asy
   const { doc } = docPlace();
   doc.tab('t.1a', { under: 't.1' });
   doc.tab('t.1aa', { under: 't.1a' });
-  const read = reader(on(doc, 't.1aa'));
+  doc.tab('t.2a', { under: 't.2' });
+  const read = reader(on(doc, 't.1'));
   await read();
-  for (const tab of ['t.1', 't.1a', 't.1aa', 't.2']) doc.comment({ tab, text: `on ${tab}` });
-  // Nothing on another tab is given at all, not even as from before.
-  expect((await read()).events.map((e) => e.event.text)).toEqual(['on t.1aa']);
+  for (const tab of ['t.1', 't.1a', 't.1aa', 't.2', 't.2a']) doc.comment({ tab, text: `on ${tab}` });
+  // Nothing on a tab under no listed top-level tab is given at all.
+  expect((await read()).events.map((e) => e.event.text)).toEqual(['on t.1', 'on t.1a', 'on t.1aa']);
 });
 
 test("every comment and reply of theirs counts, tagged or not, once; anyone else's counts only tagged, and an agent's never", async () => {
@@ -51,9 +53,11 @@ test("every comment and reply of theirs counts, tagged or not, once; anyone else
   doc.replyTo(mine, { text: '@clanker and another' });
   doc.replyTo(mine, { text: 'theirs', by: 'A reader' });
   doc.replyTo(mine, { text: 'a reader asks too, @Clanker', by: 'A reader' });
-  doc.replyTo(mine, { text: '🤖: an answer' });
-  doc.replyTo(mine, { text: '🤖: @clanker an answer that names the tag' });
-  doc.replyTo(mine, { text: '🤖: @clanker an agent of a reader', by: 'A reader' });
+  // An agent's posts are never for it; in a thread of their own, they answer nothing above.
+  const agents = doc.comment({ tab: 't.1', text: 'a note', by: 'A reader' });
+  doc.replyTo(agents, { text: '🤖: an answer' });
+  doc.replyTo(agents, { text: '🤖: @clanker an answer that names the tag' });
+  doc.replyTo(agents, { text: '🤖: @clanker an agent of a reader', by: 'A reader' });
   const theirs = doc.comment({ tab: 't.1', text: '@clanker from a reader', by: 'A reader' });
   doc.replyTo(theirs, { text: 'and from the owner' });
   doc.comment({ tab: 't.1', text: '> @clanker quoted by a reader', by: 'A reader' });
@@ -71,23 +75,25 @@ test('an event holds what its answer needs: the Doc and tab, the text it is on, 
   doc.replyTo(t, { text: '🤖: 👀' });
   doc.replyTo(t, { text: 'from a reader', by: 'A reader' });
   doc.replyTo(t, { text: 'another' });
-  expect((await read()).events[1]!.event).toMatchObject({
+  // "a question" has an answer: only "another" waits.
+  expect((await read()).events.map((e) => e.event.text)).toEqual(['another']);
+  expect((await read()).events[0]!.event).toMatchObject({
     kind: 'comment', title: 'A plan › This week', where: 'some words', target: { kind: 'project', id: 'project of t.1' }, url: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1', opening: null,
     conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: an answer' }, { author: 'A reader', text: 'from a reader' }, { author: 'The owner', text: 'another' }],
   });
 });
 
 test.each([
-  { name: 'a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes'], kinds: ['comment', 'plan approved'] },
-  { name: 'a "yes" after a plan with a 👀 between', posts: ['🤖: **Plan**\nDo it.', '🤖: 👀', 'Yes!'], kinds: ['comment', 'plan approved'] },
-  { name: 'a "yes" after a plan with another automation\'s "..." between', posts: ['🤖: **Plan**\nDo it.', '...', 'yes'], kinds: ['comment', 'plan approved'] },
-  { name: 'a "yes" after an answer', posts: ['🤖: Because.', 'yes'], kinds: ['comment', 'comment'] },
+  { name: 'a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes'], kinds: ['plan approved'] },
+  { name: 'a "yes" after a plan with a 👀 between', posts: ['🤖: **Plan**\nDo it.', '🤖: 👀', 'Yes!'], kinds: ['plan approved'] },
+  { name: 'a "yes" after a plan with another automation\'s "..." between', posts: ['🤖: **Plan**\nDo it.', '...', 'yes'], kinds: ['plan approved'] },
+  { name: 'a "yes" after an answer', posts: ['🤖: Because.', 'yes'], kinds: ['comment'] },
   { name: 'a "yes" with no agent before it', posts: ['yes'], kinds: ['comment', 'comment'] },
-  { name: 'more than a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes, but rename it'], kinds: ['comment', 'comment'] },
-  { name: 'a "no" after a plan', posts: ['🤖: **Plan**\nDo it.', 'no'], kinds: ['comment', 'comment'] },
-  { name: 'a second "yes" to one plan', posts: ['🤖: **Plan**\nDo it.', 'yes', 'yes'], kinds: ['comment', 'plan approved', 'comment'] },
-  { name: 'a "yes" after the plan was acknowledged', posts: ['🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'yes'], kinds: ['comment', 'plan approved', 'comment'] },
-  { name: 'a "yes" to the next plan', posts: ['🤖: **Plan**\nDo it.', 'rename it', '🤖: **Plan**\nDo that.', 'yes'], kinds: ['comment', 'comment', 'plan approved'] },
+  { name: 'more than a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes, but rename it'], kinds: ['comment'] },
+  { name: 'a "no" after a plan', posts: ['🤖: **Plan**\nDo it.', 'no'], kinds: ['comment'] },
+  { name: 'a second "yes" to one plan', posts: ['🤖: **Plan**\nDo it.', 'yes', 'yes'], kinds: ['plan approved', 'comment'] },
+  { name: 'a "yes" after the plan was acknowledged', posts: ['🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'yes'], kinds: ['comment'] },
+  { name: 'a "yes" to the next plan', posts: ['🤖: **Plan**\nDo it.', 'rename it', '🤖: **Plan**\nDo that.', 'yes'], kinds: ['plan approved'] },
 ])('$name', async ({ posts, kinds }) => {
   const { doc, source } = docPlace();
   const read = reader(source());
@@ -124,11 +130,11 @@ test("a reply goes in the comment's own thread, and that thread is all a reply i
 });
 
 test.each([
-  { name: "someone else's untagged yes approves nothing", posts: [{ text: 'yes', by: 'A reader' }], kinds: ['comment'] },
-  { name: "someone else's tagged yes approves it", posts: [{ text: '@clanker yes', by: 'A reader' }], kinds: ['comment', 'plan approved'] },
-  { name: 'a tagged yes of theirs approves it', posts: [{ text: '@Clanker, yes!' }], kinds: ['comment', 'plan approved'] },
-  { name: "someone else's tagged yes after it was approved is a comment", posts: [{ text: 'yes' }, { text: '@clanker yes', by: 'A reader' }], kinds: ['comment', 'plan approved', 'comment'] },
-  { name: "someone else's tagged more than a yes is a comment", posts: [{ text: '@clanker yes, but rename it', by: 'A reader' }], kinds: ['comment', 'comment'] },
+  { name: "someone else's untagged yes approves nothing", posts: [{ text: 'yes', by: 'A reader' }], kinds: [] },
+  { name: "someone else's tagged yes approves it", posts: [{ text: '@clanker yes', by: 'A reader' }], kinds: ['plan approved'] },
+  { name: 'a tagged yes of theirs approves it', posts: [{ text: '@Clanker, yes!' }], kinds: ['plan approved'] },
+  { name: "someone else's tagged yes after it was approved is a comment", posts: [{ text: 'yes' }, { text: '@clanker yes', by: 'A reader' }], kinds: ['plan approved', 'comment'] },
+  { name: "someone else's tagged more than a yes is a comment", posts: [{ text: '@clanker yes, but rename it', by: 'A reader' }], kinds: ['comment'] },
 ])('$name', async ({ posts, kinds }) => {
   const { doc, source } = docPlace();
   const read = reader(source());
@@ -160,14 +166,31 @@ test('a reply in a thread whose text was deleted, its anchor with it, is still o
   }
 });
 
-test('a tab named later gives nothing that was on it by then', async () => {
+test('a comment no agent has replied to is given, however long it was there before the watch; one replied to is not', async () => {
   const { doc } = docPlace();
-  doc.comment({ tab: 't.2', text: 'old' });
-  const first = await list(on(doc, 't.1'), null);
-  const read = reader(on(doc, 't.1', 't.2'), first.cursor);
-  expect((await read()).events.map((e) => ({ text: e.event.text, before: e.before }))).toEqual([{ text: 'old', before: true }]);
+  doc.tab('t.1a', { under: 't.1' });
+  doc.comment({ tab: 't.1a', text: 'waiting since before the watch' });
+  const answered = doc.comment({ tab: 't.1a', text: 'answered before the watch' });
+  doc.replyTo(answered, { text: '🤖: an answer' });
+  const shown = doc.comment({ tab: 't.1a', text: 'only a 👀 so far' });
+  doc.replyTo(shown, { text: '🤖: 👀' });
+  // The first read of all: nothing there is from before.
+  expect(given(await list(on(doc, 't.1'), null))).toEqual([
+    { text: 'waiting since before the watch', project: 'project of t.1' },
+    { text: 'only a 👀 so far', project: 'project of t.1' },
+  ]);
 });
 
+test('a reply in a thread whose first comment was answered is given, and a "yes" to its plan is an approval', async () => {
+  const { doc } = docPlace();
+  const t = doc.comment({ tab: 't.1', text: 'make a logo' });
+  doc.replyTo(t, { text: '🤖: **Plan**\nDraw it.' });
+  const read = reader(on(doc, 't.1'));
+  expect(given(await read())).toEqual([]);
+  doc.replyTo(t, { text: 'yes' });
+  const { events } = await read();
+  expect(events.map((e) => ({ kind: e.event.kind, text: e.event.text, project: e.event.target }))).toEqual([{ kind: 'plan approved', text: '🤖: **Plan**\nDraw it.', project: { kind: 'project', id: 'project of t.1' } }]);
+});
 test('a deleted post and a bare resolve hold no words and are not given', async () => {
   const { doc, source } = docPlace();
   const c = doc.comment({ tab: 't.1', text: 'kept' });
@@ -185,15 +208,11 @@ test('a tab the Doc does not have is said to be missing, and holds up no other',
   expect(texts(next)).toEqual(['a question']);
   expect(next.notes).toEqual(['the Doc has no tab t.9']);
   expect(next.watched[0]!.entries.map((e) => ({ name: e.name, missing: e.missing }))).toEqual([{ name: 'Tab t.1', missing: null }, { name: null, missing: 'the Doc has no such subtab' }]);
-  // Once it is there, what it holds by then is from before: it was not read until then.
+  // Once it is there, what it holds is given like anything else no agent has replied to.
   doc.tab('t.9');
   doc.comment({ tab: 't.9', text: 'there when it first was' });
-  const there = await read();
-  expect(there.events.filter((e) => e.event.text === 'there when it first was').map((e) => e.before)).toEqual([true]);
-  doc.comment({ tab: 't.9', text: 'left after' });
-  expect(texts(await read())).toContain('left after');
+  expect(texts(await read())).toContain('there when it first was');
 });
-
 test('a tab that goes and comes back is the same tab: nothing on it is given again, nor left out', async () => {
   const { doc, source } = docPlace();
   const read = reader(source());
@@ -225,13 +244,67 @@ test('each subtab is named by the titles of the tabs it is under and its own, as
   doc.title = 'A plan';
   doc.tabs[0]!.title = 'This week';
   doc.tab('t.1a', { under: 't.1' }).title = 'Questions';
-  const read = reader(on(doc, 't.1a', 't.2'));
+  const read = reader(on(doc, 't.1', 't.2'));
   expect((await read()).watched).toMatchObject([{ name: 'A plan', link: 'https://docs.google.com/document/d/doc-1/edit', entries: [
-    { name: 'This week › Questions', link: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1a', missing: null },
-    { name: 'Tab t.2' },
+    { name: 'This week', link: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1', missing: null, coveredBy: null },
+    { name: 'This week › Questions', link: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1a', missing: null, coveredBy: 't.1' },
+    { name: 'Tab t.2', coveredBy: null },
   ] }]);
   doc.tabs[0]!.title = 'Next week';
-  expect((await read()).watched[0]!.entries[0]!.name).toBe('Next week › Questions');
+  expect((await read()).watched[0]!.entries[1]!.name).toBe('Next week › Questions');
+});
+
+// ------------------------------------------------------------------------------------------- a top-level tab and everything underneath
+
+test('every tab under a listed top-level tab, at any depth, is watched, and its comments go to that tab\'s project', async () => {
+  const { doc } = docPlace();
+  doc.tab('t.1a', { under: 't.1' });
+  doc.tab('t.1aa', { under: 't.1a' });
+  const read = reader(on(doc, 't.1'));
+  await read();
+  for (const tab of ['t.1', 't.1a', 't.1aa']) doc.comment({ tab, text: `on ${tab}` });
+  expect(given(await read())).toEqual(['t.1', 't.1a', 't.1aa'].map((tab) => ({ text: `on ${tab}`, project: 'project of t.1' })));
+});
+
+test('a listed tab that is not top-level is refused, says which to list, and watches nothing', async () => {
+  const { doc } = docPlace();
+  doc.tabs[0]!.title = 'chaine';
+  doc.tab('t.1a', { under: 't.1' });
+  doc.comment({ tab: 't.1a', text: 'on a subtab' });
+  const { events, watched, notes } = await list(on(doc, 't.1a'), null);
+  expect(events).toEqual([]);
+  expect(watched[0]!.entries.map((e) => ({ id: e.id, missing: e.missing }))).toEqual([{ id: 't.1a', missing: 'it is not a top-level tab: list the top-level tab it is under, chaine, and every tab underneath that is watched' }]);
+  expect(notes).toEqual(['not top-level, so not watched: t.1a']);
+});
+
+test('a tab made under a listed tab after the watch started is watched from the next read, on the same source', async () => {
+  const { doc } = docPlace();
+  doc.tab('t.1a', { under: 't.1' });
+  const read = reader(on(doc, 't.1'));
+  await read();
+  // Made, and commented on, between two reads: nothing restarts.
+  doc.tab('t.1ab', { under: 't.1a' });
+  doc.comment({ tab: 't.1ab', text: 'on a new tab' });
+  const next = await read();
+  expect(given(next)).toEqual([{ text: 'on a new tab', project: 'project of t.1' }]);
+  expect(next.watched[0]!.entries.map((e) => ({ id: e.id, coveredBy: e.coveredBy }))).toEqual([
+    { id: 't.1', coveredBy: null }, { id: 't.1a', coveredBy: 't.1' }, { id: 't.1ab', coveredBy: 't.1' },
+  ]);
+});
+
+test('a tab under no listed top-level tab is not watched, nor any tab under it', async () => {
+  const { doc } = docPlace();
+  doc.tab('t.2a', { under: 't.2' });
+  const watching = on(doc, 't.1');
+  const read = reader(watching);
+  await read();
+  doc.tab('t.2b', { under: 't.2' });
+  for (const tab of ['t.2', 't.2a', 't.2b']) doc.comment({ tab, text: `on ${tab}` });
+  const next = await read();
+  expect(next.events).toEqual([]);
+  expect(next.watched[0]!.entries.map((e) => e.id)).toEqual(['t.1']);
+  // So nothing on it shows 👀.
+  expect(await show(watching)).toEqual({ changed: 0, failed: [] });
 });
 
 test('a Doc that comes back without its comments fails the listing', async () => {

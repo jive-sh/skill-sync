@@ -1,7 +1,7 @@
 /**
  * WHAT THE WATCH IS WATCHING, AS ITS OWN READS FOUND IT, for `skill-sync watching`: each place and each settings entry in it by
  * the name its service gives it, with when it was last read and, while that fails, since when and why. Every entry the
- * settings name is listed, one that matches nothing included.
+ * settings name is listed, one that matches nothing included, and so is every entry the last read found one of them covers.
  */
 import { Schema } from 'effect';
 import type { SourceSettings } from './settings';
@@ -16,6 +16,8 @@ export interface NamedEntry {
   readonly missing: string | null;
   /** For an author: their pull requests open now. None for an entry that is no author. */
   readonly pulls: ReadonlyArray<{ readonly title: string; readonly number: number; readonly link: string }> | null;
+  /** For an entry watched because an entry the settings list covers it (a Doc tab nested under a listed tab): that entry's id. */
+  readonly coveredBy: string | null;
 }
 export interface NamedPlace {
   readonly id: string;
@@ -29,7 +31,9 @@ export interface NamedPlace {
 
 const Failing = Schema.NullOr(Schema.Struct({ since: Schema.Finite, reason: Schema.String }));
 const Pulls = Schema.NullOr(Schema.Array(Schema.Struct({ title: Schema.String, number: Schema.Finite, link: Schema.String })));
-const KeptEntry = Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String), link: Schema.String, pulls: Pulls, readAt: Schema.NullOr(Schema.Finite), missing: Failing });
+const KeptEntry = Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String), link: Schema.String, pulls: Pulls, readAt: Schema.NullOr(Schema.Finite), missing: Failing,
+  // Absent in what a version before 0.16.0 kept, which listed only entries the settings name.
+  coveredBy: Schema.optionalKey(Schema.NullOr(Schema.String)) });
 /**
  * A place as the store keeps it between reads. `failing` is the place's own: one read covers all of it. `missing` is an
  * entry's, kept apart, so a sign-in that expires later is not dated from when the entry stopped matching. Unix seconds.
@@ -58,10 +62,13 @@ export const afterRead = (input: { readonly kept: KeptPlace | null; readonly rea
   }),
 });
 
-/** A place as the settings name it now, with what its reads have found: an entry no read has come to yet has none. Pure. */
+/**
+ * A place as the settings name it now, with what its reads have found: an entry no read has come to yet has none, and each
+ * is followed by the entries the last read found it covers. Pure.
+ */
 export const asSet = ({ kept, settings }: { readonly kept: KeptPlace | null; readonly settings: NamedPlace }): KeptPlace => ({
   id: settings.id, kind: settings.kind, name: kept?.name ?? settings.name, link: kept?.link ?? settings.link, readAt: kept?.readAt ?? null, failing: kept?.failing ?? null,
-  entries: settings.entries.map((e) => was(kept, e.id) ?? { ...e, readAt: null, missing: null }),
+  entries: settings.entries.flatMap((e) => [was(kept, e.id) ?? { ...e, readAt: null, missing: null }, ...(kept?.entries ?? []).filter((c) => c.coveredBy === e.id && !settings.entries.some((s) => s.id === c.id))]),
 });
 
 // ------------------------------------------------------------------------------------------- as the command gives it
@@ -76,8 +83,11 @@ export interface WatchedGoogleDoc extends ReadState {
   readonly kind: 'google-doc';
   readonly title: string | null;
   readonly link: string;
-  /** Each watched subtab, by the titles of the tabs it is under and its own. */
-  readonly subtabs: ReadonlyArray<ReadState & { readonly path: string | null; readonly link: string }>;
+  /**
+   * Each watched subtab, by the titles of the tabs it is under and its own. `coveredBy` is, for a tab watched because it is
+   * nested under a listed tab, that listed tab's path; none for a listed tab.
+   */
+  readonly subtabs: ReadonlyArray<ReadState & { readonly path: string | null; readonly link: string; readonly coveredBy: string | null }>;
 }
 export interface WatchedRepository extends ReadState {
   readonly kind: 'github-pull-requests';

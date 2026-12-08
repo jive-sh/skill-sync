@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
+import { keyOf } from '../key';
 import { acknowledgementLine } from '../protocol';
 import { watchDatabase, watchHeld } from '../paths';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
@@ -71,7 +72,7 @@ const give = async (watch: Watch, key: string, text: string): Promise<Replied> =
   try { return await watch.reply({ key, text }); } finally { Date.now = realNow; await idle(watch, 'Post reply'); }
 };
 
-for (const { name, make } of PLACES) {
+for (const { name, make, fromBefore } of PLACES) {
   const setUp = async (options?: { readonly unread?: true }) => {
     const place = make();
     const folder = folderFor();
@@ -100,7 +101,7 @@ for (const { name, make } of PLACES) {
   };
   const ACK = '🤖: Plan is approved, working on it...';
 
-  test(`${name}: each comment of theirs, and anyone's that tags the agent, is delivered once; nothing from before, from elsewhere, or anyone else's untagged is`, async () => {
+  test(`${name}: each comment of theirs, and anyone's that tags the agent, is delivered once; nothing from elsewhere or anyone else's untagged is, and what was there before only where the place delivers it`, async () => {
     const { place, folder, t3, watch } = await setUp({ unread: true });
     place.comment('from before');
     place.later();
@@ -113,11 +114,13 @@ for (const { name, make } of PLACES) {
     place.commentElsewhere('from elsewhere');
     for (let i = 0; i < 3; i++) await find(folder, watch);
     // Told once, not told again and dropped.
-    expect([t3.woken.length, t3.posts.length]).toEqual([1, 1]);
-    expect([t3.keys().length, new Set(t3.keys()).size]).toEqual([3, 3]);
-    expect(t3.woken[0]!.message.indexOf('first')).toBeLessThan(t3.woken[0]!.message.indexOf('second'));
-    expect(t3.woken[0]!.message).toContain('clanker tagged by a reader');
-    for (const other of ['from before', 'untagged by a reader', 'from elsewhere']) expect(t3.woken[0]!.message).not.toContain(other);
+    const told = t3.woken.map((d) => d.message).join('\n');
+    expect(t3.posts.length).toBe(t3.woken.length);
+    expect([t3.keys().length, new Set(t3.keys()).size]).toEqual(fromBefore ? [4, 4] : [3, 3]);
+    expect(told.indexOf('first')).toBeLessThan(told.indexOf('second'));
+    expect(told).toContain('clanker tagged by a reader');
+    expect(told.includes('from before')).toBe(fromBefore);
+    for (const other of ['untagged by a reader', 'from elsewhere']) expect(told).not.toContain(other);
   }, 60_000);
 
   test(`${name}: a restart delivers nothing twice and leaves nothing out`, async () => {
@@ -568,6 +571,63 @@ test('each pull request is told apart, and a Doc goes to its project', async () 
   expect(t3.woken.map((d) => d.target).map((t) => (t.kind === 'project' ? t.id : t.url)).sort()).toEqual(['a-project', 'https://github.com/some-owner/some-repo/pull/1', 'https://github.com/some-owner/some-repo/pull/3']);
 }, 60_000);
 
+test('a Doc comment no agent has replied to is queued once, however long it was there before the watch; one an agent replied to is not', async () => {
+  const place = docPlace();
+  place.comment('waiting since before the watch');
+  place.comment('answered before the watch');
+  place.post('answered before the watch', '🤖: an answer');
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+  for (let i = 0; i < 3; i++) await find(folder, watch);
+  const told = t3.woken.map((d) => d.message).join('\n');
+  expect(told).toContain('waiting since before the watch');
+  expect(told).not.toContain('answered before the watch');
+  // Already queued, it is not queued again on any later pass, nor after a restart.
+  expect(t3.keys().length).toBe(1);
+  await stop(watch);
+  const next = await watchOn({ folder, sources: [place.source()], told: t3 });
+  await find(folder, next);
+  expect(t3.keys().length).toBe(1);
+  expect(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM comments WHERE found = 'queued'")[0]!.n).toBe(1);
+}, 60_000);
+
+test('a "yes" in a Doc thread whose comment was answered before the watch reaches its project, and its answer is posted', async () => {
+  const place = docPlace();
+  place.comment('make a logo');
+  place.post('make a logo', '🤖: **Plan**\nDraw it.');
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+  await find(folder, watch);
+  expect(t3.woken).toEqual([]);
+  place.approve('**Plan**');
+  await find(folder, watch);
+  expect(t3.woken.map((d) => d.target)).toEqual([{ kind: 'project', id: 'a-project' }]);
+  expect(place.holding('🤖: Plan is approved, working on it...').length).toBe(1);
+  // What it was told of, it can answer.
+  expect(await give(watch, keyOfComment(t3), 'Done in https://example.invalid/logo')).toMatchObject({ posted: expect.any(String) });
+  expect(place.holding('Done in https://example.invalid/logo').length).toBe(1);
+}, 60_000);
+
+test('a Doc comment an earlier version kept as from before is looked at again, and queued if no agent has replied to it', async () => {
+  const place = docPlace();
+  const thread = place.doc.comment({ tab: 't.1', text: 'kept as from before' });
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  // As 0.15.0 left it: the comment taken as from before, and never told.
+  await stop(await watchOn({ folder, sources: [place.source()], told: t3 }));
+  const db = new Database(watchDatabase(folder));
+  try {
+    db.query(`INSERT INTO comments (key, source, found, kind, post, target_key, target, ref, url, found_at) VALUES (?, 'google-doc:doc-1', 'before', 'comment', ?, 'project a-project', '{}', '{}', 'https://example.invalid', 1)`)
+      .run(keyOf({ of: 'google-doc:doc-1', id: `${thread.commentId}/${thread.headPost.postId}` }), `${thread.commentId}/${thread.headPost.postId}`);
+  } finally { db.close(); }
+  const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
+  await find(folder, watch);
+  expect(t3.woken.length).toBe(1);
+  expect(t3.woken[0]!.message).toContain('kept as from before');
+}, 60_000);
+
 test('a comment in the second its pull request was first watched is delivered, since which came first is not known', async () => {
   const place = pullsPlace();
   const folder = folderFor();
@@ -691,4 +751,4 @@ test('a platform view draws the watch as a workflow made of its three', async ()
   expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Comment watch']);
 });
 
-test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });
+test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });

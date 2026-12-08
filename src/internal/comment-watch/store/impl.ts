@@ -26,6 +26,8 @@ const SCHEMA = [
     added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
   )`,
   'CREATE INDEX IF NOT EXISTS comment_posts_posted ON comment_posts (posted_post)',
+  // Since 0.16.0 a Doc has no comments from before: one no agent has replied to is queued, so one kept as from before is forgotten.
+  "DELETE FROM comments WHERE found = 'before' AND source LIKE 'google-doc:%'",
 ];
 
 interface EventRow { readonly key: string; readonly source: string; readonly kind: string; readonly post: string; readonly target: string; readonly ref: string; readonly url: string; readonly opening: string | null; readonly acknowledgement_line: string | null }

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { watchedPlace, watchingLines } from './watched';
 import { afterFailure, afterRead, asSet, type NamedPlace, type Watching } from './watching';
 
-const tab = (id: string, name: string | null, missing: string | null = null) => ({ id, name, link: `https://example.invalid/d?tab=${id}`, missing, pulls: null });
+const tab = (id: string, name: string | null, missing: string | null = null) => ({ id, name, link: `https://example.invalid/d?tab=${id}`, missing, pulls: null, coveredBy: null });
 const doc = (...entries: NamedPlace['entries']): NamedPlace => ({ id: 'd', missing: null, kind: 'google-doc', name: 'A Doc', link: 'https://example.invalid/d', entries });
 const settings = (...ids: ReadonlyArray<string>): NamedPlace => ({ ...doc(...ids.map((id) => tab(id, null))), name: null });
 const MISSING = 'the Doc has no such subtab';
@@ -60,9 +60,9 @@ test('a Doc and a repository, a line for each thing watched', () => {
   const repository = afterRead({
     kept: null, at: clock(3), read: {
       id: 'r', missing: null, kind: 'github-pull-requests', name: 'some-owner/some-repo', link: 'https://example.invalid/r', entries: [
-        { id: 'x', name: 'An-Author', link: 'https://example.invalid/x', missing: null, pulls: [{ title: 'A change', number: 7, link: 'https://example.invalid/r/7' }] },
-        { id: 'y', name: 'Another', link: 'https://example.invalid/y', missing: null, pulls: [] },
-        { id: 'z', name: 'nobody', link: 'https://example.invalid/z', missing: 'GitHub has no such account', pulls: [] },
+        { id: 'x', name: 'An-Author', link: 'https://example.invalid/x', missing: null, pulls: [{ title: 'A change', number: 7, link: 'https://example.invalid/r/7' }], coveredBy: null },
+        { id: 'y', name: 'Another', link: 'https://example.invalid/y', missing: null, pulls: [], coveredBy: null },
+        { id: 'z', name: 'nobody', link: 'https://example.invalid/z', missing: 'GitHub has no such account', pulls: [], coveredBy: null },
       ],
     },
   });
@@ -76,6 +76,25 @@ test('a Doc and a repository, a line for each thing watched', () => {
     '  Another (no open pull requests)  read 09:00:03  https://example.invalid/y',
     '  nobody  failing since 09:00:03: GitHub has no such account; never read  https://example.invalid/z',
   ]);
+});
+
+test('each tab a listed tab covers is a line under it that names it, and stays listed through a read that fails', () => {
+  const covered = (id: string, name: string, by: string) => ({ ...tab(id, name), coveredBy: by });
+  const read = afterRead({ kept: null, read: doc(tab('p', 'Proposals'), covered('p1', 'Proposals › Logo', 'p'), covered('p11', 'Proposals › Logo › Colours', 'p'), tab('s', 'Notes')), at: clock(1) });
+  expect(lines({ state: 'watching', places: [watchedPlace(read)] })).toEqual([
+    'A Doc  read 09:00:01  https://example.invalid/d',
+    '  Proposals  read 09:00:01  https://example.invalid/d?tab=p',
+    '    Proposals › Logo, covered by Proposals  read 09:00:01  https://example.invalid/d?tab=p1',
+    '    Proposals › Logo › Colours, covered by Proposals  read 09:00:01  https://example.invalid/d?tab=p11',
+    '  Notes  read 09:00:01  https://example.invalid/d?tab=s',
+  ]);
+  const given = watchedPlace(read);
+  expect(given.kind === 'google-doc' && given.subtabs.map((s) => s.coveredBy)).toEqual([null, 'Proposals', 'Proposals', null]);
+  // As the settings name it, before the next read: what the last read found each listed tab covers is under it still.
+  expect(asSet({ kept: read, settings: settings('p', 's') }).entries.map((e) => e.id)).toEqual(['p', 'p1', 'p11', 's']);
+  expect(afterFailure({ kept: read, settings: settings('p', 's'), at: clock(2), reason: 'it can\'t be reached' }).entries.map((e) => e.id)).toEqual(['p', 'p1', 'p11', 's']);
+  // A covered tab the settings now list is listed once, as its own.
+  expect(asSet({ kept: read, settings: settings('p', 'p1') }).entries.map((e) => e.id)).toEqual(['p', 'p11', 'p1']);
 });
 
 test.each([
@@ -101,8 +120,8 @@ test('a Confluence site, a line for it and one for each page, a draft by its edi
   const site = afterRead({
     kept: null, at: clock(4), read: {
       id: 'https://transcore.jira.com', missing: null, kind: 'confluence', name: 'transcore.jira.com', link: 'https://transcore.jira.com/wiki', entries: [
-        { id: '5747802131', name: 'Comment loop test (delete me)', link: 'https://transcore.jira.com/wiki/spaces/MKTENG/pages/edit-v2/5747802131', missing: null, pulls: null },
-        { id: '42', name: null, link: 'https://transcore.jira.com/wiki/pages/viewpage.action?pageId=42', missing: "the page is not there, or this account can't see it", pulls: null },
+        { id: '5747802131', name: 'Comment loop test (delete me)', link: 'https://transcore.jira.com/wiki/spaces/MKTENG/pages/edit-v2/5747802131', missing: null, pulls: null, coveredBy: null },
+        { id: '42', name: null, link: 'https://transcore.jira.com/wiki/pages/viewpage.action?pageId=42', missing: "the page is not there, or this account can't see it", pulls: null, coveredBy: null },
       ],
     },
   });

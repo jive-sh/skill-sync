@@ -9,7 +9,7 @@ import { SqliteCommentStore } from './impl';
 const A: Target = { kind: 'pull request', url: 'https://example.invalid/pull/1' };
 const B: Target = { kind: 'project', id: 'https://example.invalid/pull/1' };
 const event = (key: string, target: Target = A): SourceEvent => ({ key, kind: 'comment', post: `post ${key}`, target, ref: '{}', url: 'https://example.invalid', title: 'A title', text: `the words of ${key}`, where: null, conversation: null, opening: null, acknowledgementLine: null });
-const place: NamedPlace = { id: 'd', kind: 'google-doc', name: 'A Doc', link: 'https://example.invalid/d', missing: null, entries: [{ id: 't.1', name: 'A tab', link: 'https://example.invalid/d/t.1', missing: null, pulls: null }] };
+const place: NamedPlace = { id: 'd', kind: 'google-doc', name: 'A Doc', link: 'https://example.invalid/d', missing: null, entries: [{ id: 't.1', name: 'A tab', link: 'https://example.invalid/d/t.1', missing: null, pulls: null, coveredBy: null }] };
 const settings: ReadonlyArray<NamedPlace> = [{ ...place, name: null, entries: place.entries.map((e) => ({ ...e, name: null })) }];
 const source = { id: 's', settings };
 const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false })), watched: [place], notes: [] });

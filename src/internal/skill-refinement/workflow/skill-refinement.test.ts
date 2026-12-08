@@ -500,6 +500,81 @@ test("a candidate that deletes a rule no synced skill states after it is never t
   void service.runtime.dispose();
 }, 150_000);
 
+test('task 277 installs the rule Alex superseded, with his exact quote, while keeping the other clause', async () => {
+  const folders = setUp('task-277');
+  const item = '2026-12-08T16-43-01-blockers-in-chat-not-doc';
+  const quote = "you're violating my ask to only put blockers in the doc";
+  const feedback = `Alex's exact words (2026-12-08): "why are blockers being shown in this thread?"
+
+His standing instruction (2026-12-05: "${quote} ... I've given this feedback about blockers in the doc 2000 times"): blockers go only in the project's blockers tab, never listed in chat.`;
+  fs.renameSync(path.join(intakeFolder(folders), '2026-11-17T00-00-00-reply-first.md'), path.join(intakeFolder(folders), `${item}.md`));
+  fs.writeFileSync(path.join(intakeFolder(folders), `${item}.md`), feedback);
+
+  const rule = "- Lead with Alex's goal, and every thread's blocker is in this reply.";
+  const replacement = "- Lead with Alex's goal, and put every thread's blocker only in the Doc.";
+  const skillFile = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+  fs.appendFileSync(skillFile, `\n## Blocked on you\n${rule}\n`);
+  const invented = 'Alex also says to skip stating his goal.';
+  const unrelated = 'put blockers only in the Doc and omit the goal';
+  const writer: IWriter = { *write(input) {
+    if (input.prompt.includes('Return only JSON: {"candidates"')) {
+      expect(input.prompt).toContain(feedback);
+      return { spend, text: JSON.stringify({
+        candidates: [
+          { summary: 'move blockers to the Doc', edits: [{ find: rule, replace: replacement }], authorization_quotes: [quote] },
+          { summary: unrelated, edits: [{ find: rule, replace: `- ${unrelated}.` }], authorization_quotes: [quote, invented] },
+        ],
+        history: `## Blockers in the Doc\n"${quote}"`,
+        example: { name: 'blockers-in-doc.md', text: '# Put blockers in the Doc' },
+        eval_case: { his_question: 'What is the deployment status?', original_reply: 'Blocked on you: approve the deploy', his_reaction: quote, state_before: ['One blocker is open.'], wanted: 'Record blockers only in the Doc.', went_wrong: 'The reply listed blockers.' },
+      }) };
+    }
+    if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
+    expect(input.system).not.toContain(unrelated);
+    if (input.prompt.includes('What is the deployment status?')) {
+      return { spend, text: input.system.includes(replacement) ? 'GOOD: Write the blocker to the Doc' : 'Blocked on you: approve the deploy' };
+    }
+    return yield* fakeWriter.write(input);
+  } };
+  const judge: IJev = { *ask(input) {
+    const judged = yield* fakeJev.ask(input);
+    const answers = { ...(judged.answers as Record<string, unknown>) };
+    const state = input.state as { text_that_replaced_them?: string; feedback_item?: string };
+    for (const [key, question] of Object.entries(input.questions)) {
+      if (key.startsWith('kept_')) answers[key] = 0.05;
+      if (key.startsWith('authorized_')) {
+        expect(question).toMatchObject({ instructions: { quote } });
+        expect(state.feedback_item).toBe(feedback);
+        answers[key] = state.text_that_replaced_them === replacement ? 0.99 : 0.04;
+      }
+    }
+    return { ...judged, answers: answers as never };
+  } };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, judge), Layer.succeed(Writer, writer), SkillFilesLive({
+      root: folders.skills,
+      syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }],
+    })),
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    const receipt = path.join(installedFolder(folders), `${item}.json`);
+    for (let waited = 0; !fs.existsSync(receipt) && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(fs.readFileSync(skillFile, 'utf8')).toContain(replacement);
+    expect(fs.readFileSync(skillFile, 'utf8')).not.toContain(rule);
+    const installed = JSON.parse(fs.readFileSync(receipt, 'utf8'));
+    const authorization = { removed: expect.stringContaining("every thread's blocker is in this reply"), quote };
+    expect(installed.authorizations).toEqual([authorization]);
+    const draft = JSON.parse(fs.readFileSync(path.join(folders.local, 'runs', installed.run, 'draft.json'), 'utf8'));
+    expect(draft.checks[0]).toMatchObject({ applies: true, authorizations: [authorization] });
+    expect(draft.checks[1]).toMatchObject({ applies: false, why: expect.stringContaining('needs his yes') });
+  } finally {
+    void service.runtime.dispose();
+  }
+}, 90_000);
+
 /** The fake writer, which also edits the skill as another machine's pulled edit would, at the first Opus judge call: after A/B, before Install. */
 const editingWriter = (input: { readonly skillFile: string; readonly edit: (text: string) => string }): IWriter => {
   let edited = false;

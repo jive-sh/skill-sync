@@ -24,9 +24,8 @@ export const managedDaemon = ({ home, machine, signal }: {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       return run({
         deployment, token, filesForRun, worker: machine,
-        skillsRoot: config.folders.skills,
         cacheRoot: join(config.folders.local, 'managed-worker'),
-        syncedSkills: live.syncedSkills,
+        skillSync: live.skillSync,
         jev: { apiKey: config.typesafeApiKey, model: config.jevModel },
         writer: {
           claudeCommand: live.claudeCommand, claudeConfigDir: config.claudeConfigDir,

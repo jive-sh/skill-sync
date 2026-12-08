@@ -46,5 +46,5 @@ export const makeFeedbackOutbox = (db: Database) => {
     return true;
   };
 
-  return { enqueue, deliverNext, cutOver, commitLegacy, recordInstallation: (task: string) => { recordInstallation.run(task); }, installedRealFeedback };
+  return { enqueue, deliverNext, cutOver, commitLegacy, isEmpty: () => db.query("SELECT 1 FROM feedback_outbox LIMIT 1").get() === null, recordInstallation: (task: string) => { recordInstallation.run(task); }, installedRealFeedback };
 };

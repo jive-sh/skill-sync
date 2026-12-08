@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { managedDaemon } from './managed-daemon';
 
-test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflow and takes a turn with a fresh Jive grant', async () => {
+test.skipIf(process.platform === 'win32')('the daemon offers every refinement step and requeues parked work through the packaged worker', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
@@ -26,13 +26,45 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     server.once('error', reject);
     server.listen(join(jive, 'jive-daemon.sock'), resolve);
   });
-  const requests: unknown[] = [];
+  const calls: string[] = [];
+  const readFiles: string[] = [];
+  const skillSyncReads: string[] = [];
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[url, init]: Parameters<typeof fetch>) => {
     const body = JSON.parse(String(init?.body));
-    requests.push({
-      url: String(url), rpc: body.path, authorization: new Headers(init?.headers).get('authorization'),
-    });
-    return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
+    calls.push(body.path);
+    expect(new URL(String(url)).origin).toBe('https://fixture.convex.cloud');
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer fixture.work.' + (calls.length + 1));
+    const args = body.args[0];
+    let value: unknown;
+    switch (body.path) {
+      case 'workers:budgets':
+        value = [];
+        break;
+      case 'workers:take':
+        expect(args.steps.map(({ workflow, step }: { workflow: string; step: string }) => workflow + '.' + step).sort()).toEqual([
+          'skillRefinement.ab', 'skillRefinement.calibrate', 'skillRefinement.choose', 'skillRefinement.classify',
+          'skillRefinement.draft', 'skillRefinement.install', 'skillRefinement.judge', 'skillRefinementRetries.requeueDue',
+        ]);
+        value = { workflow: 'skillRefinementRetries', step: 'requeueDue', run: 'retry-run', task: { id: 'retry', fields: {}, files: [], notes: [] } };
+        break;
+      case 'workers:findTasks':
+        expect(args).toMatchObject({ workflow: 'skillRefinementRetries', run: 'retry-run', in: 'skillRefinement' });
+        value = args.at.end === 'noWinner' ? [{
+          taskId: 'parked', workflow: 'skillRefinement', fields: { inputs: 'old-fingerprint' },
+          files: [{ name: 'item.md', ref: 'parked-file' }], notes: [], at: { end: 'noWinner' },
+        }] : [];
+        break;
+      case 'workers:complete':
+        expect(args).toMatchObject({
+          workflow: 'skillRefinementRetries', run: 'retry-run', endState: 'checked',
+          others: [{ workflow: 'skillRefinement', task: 'parked', requeue: { event: 'request' } }],
+        });
+        value = null;
+        break;
+      default:
+        throw new Error('Unexpected worker RPC ' + body.path);
+    }
+    return Response.json({ status: 'success', value, logLines: [] });
   }) as typeof fetch);
   try {
     const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal });
@@ -40,20 +72,38 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     const result = await worker.workOnce({
       deployment: grant.deployment,
       token: grant.workToken,
-      filesForRun: () => { throw new Error('the fixture has no claimed run'); },
+      filesForRun: run => {
+        expect(run).toBe('retry-run');
+        return {
+          read: async ({ ref }) => {
+            readFiles.push(ref);
+            return new TextEncoder().encode('parked feedback');
+          },
+          write: async () => { throw new Error('Requeue Due writes no file'); },
+        };
+      },
       config: {
         folders: { local: home, skills: home }, typesafeApiKey: () => '',
         jevModel: 'fixture-jev', writerModel: 'fixture-claude', claudeConfigDir: home,
         opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
       },
-      live: { claudeCommand: 'unused', syncedSkills: async () => [] },
+      live: {
+        claudeCommand: 'unused', syncedSkills: async () => { throw new Error('the managed worker reads from the service'); },
+        skillSync: async path => {
+          skillSyncReads.push(path);
+          if (path === '/files?since=0') return Response.json({ cursor: 0, files: [] });
+          if (path === '/skills') return Response.json({ skills: [] });
+          throw new Error('Unexpected skill-sync path ' + path);
+        },
+      },
     });
-    expect(result).toEqual({ worked: false, installedTask: undefined });
-    expect(requests).toEqual([
-      { url: 'https://fixture.convex.cloud/api/query', rpc: 'workers:budgets', authorization: 'Bearer fixture.work.2' },
-      { url: 'https://fixture.convex.cloud/api/mutation', rpc: 'workers:take', authorization: 'Bearer fixture.work.3' },
+    expect(result).toEqual({ worked: true, installedTask: undefined });
+    expect(calls).toEqual([
+      'workers:budgets', 'workers:take', ...Array.from({ length: 6 }, () => 'workers:findTasks'), 'workers:complete',
     ]);
-    expect(grants).toEqual(Array.from({ length: 3 }, () => ({
+    expect(readFiles).toEqual(['parked-file']);
+    expect(skillSyncReads).toEqual(['/files?since=0', '/skills']);
+    expect(grants).toEqual(Array.from({ length: 1 + calls.length }, () => ({
       _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
     })));
   } finally {
@@ -74,6 +124,7 @@ test('a fresh skill copy starts its legacy intake when managed grants are unavai
     'import { startSkillRefinement } from ' + service + ';',
     'await startSkillRefinement({',
     "  home: process.env.HOME, claudeCommand: 'unused', syncedSkills: async () => [],",
+    "  skillSync: async () => { throw new Error('the legacy worker does not use the managed service'); },",
     "  managed: { signal: new AbortController().signal, connect: async () => { throw new Error('no grant'); },",
     "    workOnce: async () => { throw new Error('no connection'); } },",
     '  onState: async state => {',

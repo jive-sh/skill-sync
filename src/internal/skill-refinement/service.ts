@@ -198,6 +198,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
 export interface LiveInputs {
   readonly claudeCommand: string;
   readonly syncedSkills: SyncedSkills;
+  readonly skillSync: (path: string, init?: RequestInit) => Promise<Response>;
 }
 
 /** The live modules the workflow's steps call: Jev, the generative model and the synced skills. */
@@ -262,6 +263,7 @@ export const startSkillRefinement = async (input: {
   readonly home: string;
   readonly claudeCommand: string | undefined;
   readonly syncedSkills: SyncedSkills;
+  readonly skillSync: LiveInputs['skillSync'];
   /** Called once the runner is up, and again with why whenever it is waiting or cannot run. */
   readonly onState: (state: SkillRefinementRunner | NotRunning) => void;
   /** Present only when the daemon can acquire purpose-scoped credentials for its configured organization. */
@@ -317,7 +319,7 @@ export const startSkillRefinement = async (input: {
   await service.runtime.runPromise(Effect.void);
   if (input.managed !== undefined && outbox !== undefined && input.claudeCommand !== undefined) {
     const managed = input.managed;
-    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills };
+    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills, skillSync: input.skillSync };
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(5_000); },
@@ -326,11 +328,9 @@ export const startSkillRefinement = async (input: {
         const connection = await managed.connect();
         const sendFeedback = makeManagedIntake({ site: connection.site, token: connection.intakeToken });
         const files = makeManagedWorkerFiles({ site: connection.site, token: connection.workToken });
-        managedOutbox = outbox;
-        if (!outbox.cutOver() && outbox.installedRealFeedback()) {
-          await service.copyDrainedQueue({ managedCompletedRealWork: true, commit: outbox.commitLegacy }).catch(() => {
-            // Existing managed work can proceed while a legacy run finishes or the import is retried.
-          });
+        if (!outbox.cutOver() && outbox.isEmpty()) {
+          // Keep new feedback on the legacy intake until both the work and intake grants are available.
+          managedOutbox = await connection.intakeToken().then(() => outbox, () => undefined);
         }
         return {
           sendFeedback,
@@ -408,7 +408,8 @@ export const startSkillRefinement = async (input: {
     },
     addFeedback: async ({ slug, text }) => {
       const arrived = new Date();
-      const destination = outbox?.cutOver() ? outbox : managedOutbox;
+      // The legacy worker remains the default until the operator separately retires it.
+      const destination = outbox?.cutOver() ? outbox : managedOutbox?.isEmpty() ? managedOutbox : undefined;
       if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
       const item = itemId({ arrived, slug });
       destination.enqueue({ item, text });

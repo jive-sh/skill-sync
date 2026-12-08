@@ -723,6 +723,7 @@ startSkillRefinement({
   managed: managedDaemon({ home: homedir(), machine: settings.machine, signal: new AbortController().signal }),
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   syncedSkills,
+  skillSync: (path, init) => fetchServer(current(), path, { ...init, redirect: "error" }),
   onState: (state) => {
     refinement = state;
     if ("notRunning" in state) console.log(`skill refinement: ${state.notRunning}`);

@@ -438,3 +438,15 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   not on it yet.
 - **Belongs in:** jive-abstract-app-expo's deploy hook (the emulator step), and a workflow on the workflow platform for the
   phone check-in read.
+
+## A release stopped by a platform package the registry is slow to list
+- **By hand:** skill-sync 0.16.0's publish job (jive-sh/skill-sync run 48152422473, 2026-12-08) published all five
+  platform packages; npm acknowledged each, but after 15 minutes the registry still did not list
+  `@jive-sh/skill-sync@0.16.0-latest-linux-x64`, so the deploy step stopped before publishing the base package. An
+  agent polled the registry until it listed and served that package, then re-ran the failed job by hand, which skipped
+  the five already listed with this build's bytes and published the base package.
+- **Should be:** a deploy that, when a platform package it published is still unlisted at the deadline, schedules its
+  own retry of the base publish (the same idempotent step) instead of failing, and fails only when the registry
+  refuses a package or lists one with other bytes.
+- **Belongs in:** jive-abstract-library's deployer (`src/internal/modules/deployer/impl.ts`), with the retry run as a step
+  of the release workflow on the workflow platform.

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_TAG } from './protocol';
 import { ConfluencePageWatchChange, type ConfluencePageSettings } from './source/confluence-page/settings';
-import { GitHubPullRequestsWatchChange, type GitHubPullRequestsSettings } from './source/github-pull-requests/settings';
+import { GitHubPullRequestsWatchChange, repositoryProjects, type GitHubPullRequestsSettings } from './source/github-pull-requests/settings';
 import { GoogleDocWatchChange, GoogleSignIn, type GoogleDocSettings } from './source/google-doc/settings';
 import { KINDS } from './source/kinds';
 
@@ -40,11 +40,13 @@ export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings
   const named = KINDS.flatMap((k) => k.places(sources));
   const twice = named.find((p, i) => named.indexOf(p) !== i);
   if (twice !== undefined) return yield* Effect.fail(`${twice} is named twice`);
+  const projects = repositoryProjects(sources);
+  if ('twice' in projects) return yield* Effect.fail(`${projects.twice} is named for two T3 projects: a repository's pull requests go to one project's Comment Router`);
   return { tag: listed.tag ?? DEFAULT_TAG, sources, ...(listed.google === undefined ? {} : { google: listed.google }) };
 });
 
 /** A change to what is watched, from a watch command: each kind's own. */
-export const WatchChange = Schema.Union([GitHubPullRequestsWatchChange, GoogleDocWatchChange, ...ConfluencePageWatchChange.members]);
+export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members]);
 export type WatchChange = typeof WatchChange.Type;
 
 const SettingsFile = Schema.Record(Schema.String, Schema.Unknown);

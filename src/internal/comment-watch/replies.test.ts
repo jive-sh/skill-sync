@@ -11,7 +11,7 @@ import { acknowledgementLine } from './protocol';
 import { handOver } from './replies';
 import type { SourceEvent } from './source/interface';
 import { SqliteCommentStore } from './store/impl';
-import { readT3Settings, T3 } from './t3';
+import { CommentRouterWebhooks, readT3Settings, T3 } from './t3';
 
 const root = path.join(import.meta.dir, '../../../.synctest', `watch-replies-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -60,30 +60,39 @@ test.each(['title', 'text', 'where', 'conversation'] as const)('no delivery hold
 
 // -------------------------------------------------------------------------------------------------- telling T3
 
-const ROUTER = 'https://t3.example.invalid/hooks/router-secret';
-const PROJECT = 'https://t3.example.invalid/hooks/project-secret';
+const CHAINE_ROUTER = 'https://t3.example.invalid/hooks/chaine-router-secret';
+const OTHER_ROUTER = 'https://t3.example.invalid/hooks/other-router-secret';
+const ROUTERS = { chaine: CHAINE_ROUTER, other: OTHER_ROUTER };
 const t3 = (agents: () => Promise<ReadonlyArray<string>> = async () => ['codex', 'claude']) => {
   const service = new FakeService('https://t3.example.invalid', async () => new Response('ok'));
   // A webhook takes no sign-in of ours.
   service.tokens.add('');
-  return { service, t3: new T3({ settings: { router: ROUTER, projects: { 'a-project': PROJECT } }, client: service.client(), availableAgents: agents }) };
+  const projects = new Map([['some-owner/some-repo', 'chaine'], ['o/elsewhere', 'other']]);
+  return { service, t3: new T3({ transport: new CommentRouterWebhooks({ settings: { commentRouters: ROUTERS }, client: service.client(), availableAgents: agents }), projectOfRepository: (r) => projects.get(r) }) };
 };
 const tell = (to: T3, target: SourceEvent['target']) => Effect.runPromise(Effect.result(Effect.gen(() => to.tell({ id: 'delivery-1', target, message: 'words' }))));
 const told = async (service: FakeService) => ({ url: service.requests[0]!.url, body: await service.requests[0]!.json(), authorization: service.requests[0]!.headers.get('authorization') });
 
-test("a pull request's delivery goes to the router, with the id T3 drops a second one by and the agent that can work", async () => {
+test.each([
+  { name: 'a Google Doc tab', target: { kind: 'project' as const, id: 'chaine' }, url: CHAINE_ROUTER, deliverTo: 'comment router', prUrl: '' },
+  { name: 'a Confluence page', target: { kind: 'project' as const, id: 'other' }, url: OTHER_ROUTER, deliverTo: 'comment router', prUrl: '' },
+  { name: 'a pull request', target: { kind: 'pull request' as const, url: 'https://github.com/Some-Owner/some-repo/pull/7' }, url: CHAINE_ROUTER, deliverTo: 'pull request', prUrl: 'https://github.com/Some-Owner/some-repo/pull/7' },
+  { name: 'a pull request in another project\'s repository', target: { kind: 'pull request' as const, url: 'https://github.com/o/elsewhere/pull/2' }, url: OTHER_ROUTER, deliverTo: 'pull request', prUrl: 'https://github.com/o/elsewhere/pull/2' },
+])('a comment on $name goes to its project\'s Comment Router, which is told where it is for', async ({ target, url, deliverTo, prUrl }) => {
   const { service, t3: to } = t3();
-  await tell(to, { kind: 'pull request', url: 'https://github.com/o/r/pull/1' });
-  expect(await told(service)).toEqual({ url: ROUTER, authorization: null, body: { kind: 'thread-prompt', deliveryId: 'delivery-1', message: 'words', prUrl: 'https://github.com/o/r/pull/1', projectId: '', agent: 'codex' } });
+  expect(Result.isSuccess(await tell(to, target))).toBe(true);
+  const projectId = url === CHAINE_ROUTER ? 'chaine' : 'other';
+  expect(await told(service)).toEqual({ url, authorization: null, body: { kind: 'thread-prompt', deliveryId: 'delivery-1', message: 'words', projectId, deliverTo, prUrl, agent: 'codex' } });
 });
 
 test.each([
-  { name: 'with a webhook of its own goes straight to its command thread', id: 'a-project', url: PROJECT },
-  { name: 'with none goes to the router, by its id', id: 'another', url: ROUTER },
-])("a project's delivery $name", async ({ id, url }) => {
+  { name: 'a project with no Comment Router', target: { kind: 'project' as const, id: 'nowhere' }, why: 'T3 project nowhere has no Comment Router in the settings' },
+  { name: 'a pull request in a repository no watch names', target: { kind: 'pull request' as const, url: 'https://github.com/o/unwatched/pull/1' }, why: 'no watched repository of https://github.com/o/unwatched/pull/1 names a T3 project' },
+])('a comment on $name goes nowhere, is kept, and says why', async ({ target, why }) => {
   const { service, t3: to } = t3();
-  await tell(to, { kind: 'project', id });
-  expect(await told(service)).toMatchObject({ url, body: { prUrl: '', projectId: id } });
+  const got = await tell(to, target);
+  expect(Result.isFailure(got) && got.failure.reason).toBe(why);
+  expect(service.requests).toEqual([]);
 });
 
 test.each([
@@ -91,7 +100,7 @@ test.each([
   { name: 'which can is not known', agents: async () => { throw new Error('no'); } },
 ])('a delivery goes on where $name', async ({ agents }) => {
   const { service, t3: to } = t3(agents);
-  expect(Result.isSuccess(await tell(to, { kind: 'project', id: 'p' }))).toBe(true);
+  expect(Result.isSuccess(await tell(to, { kind: 'project', id: 'chaine' }))).toBe(true);
   expect((await told(service)).body).toMatchObject({ agent: '' });
 });
 
@@ -102,18 +111,18 @@ test.each([
 ])('$name of T3 is tried again, and its reason never holds the address', async ({ does }) => {
   const { service, t3: to } = t3();
   service.faults.push({ on: () => true, does });
-  const got = await tell(to, { kind: 'project', id: 'a-project' });
+  const got = await tell(to, { kind: 'project', id: 'chaine' });
   expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable');
   expect(JSON.stringify(got)).not.toContain('secret');
 });
 
 test.each([
-  { name: 'as it is written', text: JSON.stringify({ router: ROUTER, projects: { p: PROJECT } }), ok: true },
-  { name: 'with no project of its own', text: JSON.stringify({ router: ROUTER }), ok: true },
-  { name: 'with no router', text: '{}', ok: false },
-  { name: 'with a mistyped key', text: JSON.stringify({ router: ROUTER, project: {} }), ok: false },
-  { name: 'with no address', text: JSON.stringify({ router: 'somewhere' }), ok: false },
-  { name: 'that is not JSON', text: ROUTER, ok: false },
+  { name: 'as it is written', text: JSON.stringify({ commentRouters: ROUTERS }), ok: true },
+  { name: 'naming no project', text: JSON.stringify({ commentRouters: {} }), ok: true },
+  { name: 'in the shape before 0.17.0, with a router for everything', text: JSON.stringify({ router: CHAINE_ROUTER, projects: { chaine: CHAINE_ROUTER } }), ok: false },
+  { name: 'with no Comment Routers', text: '{}', ok: false },
+  { name: 'with no address', text: JSON.stringify({ commentRouters: { chaine: 'somewhere' } }), ok: false },
+  { name: 'that is not JSON', text: CHAINE_ROUTER, ok: false },
 ])('the T3 file $name', ({ text, ok }) => {
   fs.mkdirSync(root, { recursive: true });
   const file = path.join(root, 't3.json');
@@ -125,7 +134,7 @@ test.each([
 
 test('no T3 file says what it is for', () => {
   const read = Effect.runSync(Effect.result(readT3Settings(path.join(root, 'none.json'))));
-  expect(Result.isFailure(read) && read.failure).toContain('names no T3 webhook');
+  expect(Result.isFailure(read) && read.failure).toContain('names no Comment Router');
 });
 
 // --------------------------------------------------------------------------------------- what a thread hands back

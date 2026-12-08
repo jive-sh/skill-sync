@@ -239,12 +239,13 @@ test.each([
 test("watch and unwatch send the selected repository-author pair or Doc to the daemon", async () => {
   const changes: unknown[] = [];
   const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
-  expect((await invoke(["watch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Added watch for owner/repo by alice\n");
+  expect((await invoke(["watch", "pr", "owner/repo", "alice", "project-1"], daemon)).stdout).toBe("Added watch for owner/repo by alice, passed on by project project-1\n");
   expect((await invoke(["unwatch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Removed watch for owner/repo by alice\n");
   expect((await invoke(["unwatch", "doc", "doc-id"], daemon)).stdout).toBe("Removed watch for doc-id\n");
-  expect((await invoke(["watch", "pr", "owner/repo", "alice", "extra"], daemon)).exitCode).toBe(2);
+  expect((await invoke(["watch", "pr", "owner/repo", "alice"], daemon)).exitCode).toBe(2);
+  expect((await invoke(["watch", "pr", "owner/repo", "alice", "project-1", "extra"], daemon)).exitCode).toBe(2);
   expect(changes).toEqual([
-    { kind: "pr", action: "watch", repository: "owner/repo", author: "alice" },
+    { kind: "pr", action: "watch", repository: "owner/repo", author: "alice", project: "project-1" },
     { kind: "pr", action: "unwatch", repository: "owner/repo", author: "alice" },
     { kind: "doc", action: "unwatch", document: "doc-id" },
   ]);

@@ -310,7 +310,14 @@ function pullWatch(action: "watch" | "unwatch") {
           ? place.authors.flatMap(({ author }) => author === null ? [] : [author])
           : []);
       },
-      next: (author) => watchCommand({ action, kind: "pr", repository, author }),
+      next: (author) => (action === "unwatch" ? watchCommand({ action, kind: "pr", repository, author }) : Cli.command({
+        description: "the T3 project whose Comment Router passes the repository's pull request comments on: `skill-sync watch pr <owner/name> <author> <T3 project id>`. Watched again with another project, the repository moves to that one",
+        *run({ args }) {
+          const [project] = args;
+          if (project === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch pr <owner/name> <author> <T3 project id>", exitCode: 2 });
+          yield* runWatchChange({ action, kind: "pr", repository, author, project });
+        },
+      })),
     }),
   });
 }
@@ -328,7 +335,7 @@ function watchCommand(change: WatchChange) {
 /** What a watch change names, in the words the command prints. */
 const changeTarget = (change: WatchChange): string => {
   if (change.kind === "doc") return change.document;
-  if (change.kind === "pr") return change.repository + " by " + change.author;
+  if (change.kind === "pr") return change.repository + " by " + change.author + (change.action === "watch" ? ", passed on by project " + change.project : "");
   return "Confluence page " + change.page + (change.site === undefined ? "" : " on " + change.site) + (change.action === "watch" ? ", answered by project " + change.project : "");
 };
 

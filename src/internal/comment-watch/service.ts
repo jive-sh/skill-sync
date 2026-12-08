@@ -28,7 +28,8 @@ import { defineCommentWatch } from './workflow/comment-watch';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
-import { readT3Settings, T3, type ITold } from './t3';
+import { CommentRouterWebhooks, readT3Settings, T3, type ITold } from './t3';
+import { repositoryProjects } from './source/github-pull-requests/settings';
 import { watchedPlace } from './watched';
 import type { Watching } from './watching';
 
@@ -189,7 +190,12 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   const folder = watchFolder(home);
   const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, claudeConfigDir: copy?.accountFolder ?? path.join(home, '.claude'), claudeModel: 'claude-opus-5-5' });
-  const told = new T3({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : agents.available()) });
+  const repositories = repositoryProjects(settings.success.sources);
+  const told = new T3({
+    transport: new CommentRouterWebhooks({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : agents.available()) }),
+    // A repository named for two projects never gets this far: the settings are refused (`decodeSettings`).
+    projectOfRepository: (repository) => ('twice' in repositories ? undefined : repositories.get(repository)),
+  });
   const watch = makeCommentWatch({ folder, sources, told, tag });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {

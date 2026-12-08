@@ -22,7 +22,7 @@ skill-sync list      list the skills that sync, as the server holds them (needs 
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
 skill-sync show <skill> print a synced skill's description and where its copies are on this machine
 skill-sync feedback <slug> <file>  hand one feedback item to this machine's skill refinement workflow
-skill-sync watch pr <owner/repo> <author>    watch new and open pull requests by that author
+skill-sync watch pr <owner/repo> <author> <project>  watch new and open pull requests by that author
 skill-sync unwatch pr <owner/repo> <author>  stop watching that repository and author pair
 skill-sync unwatch doc <document-id>        stop watching the entire Google Doc
 skill-sync watch page <page-link> <project>  watch a Confluence page's comments, a draft included, answered by that T3 project
@@ -233,12 +233,13 @@ daemon never deletes it.
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
 
-**Changing what is watched.** Run `skill-sync watch pr <owner/repo> <author>` to follow current and future pull requests
-by that author in that repository. Run `skill-sync unwatch pr <owner/repo> <author>` to remove just that pair, or
+**Changing what is watched.** Run `skill-sync watch pr <owner/repo> <author> <project>` to follow current and future pull requests
+by that author in that repository. The T3 project ID selects the repository’s Comment Router. Watching the same repository
+with a different project moves all its watched authors to that project. Run `skill-sync unwatch pr <owner/repo> <author>` to remove just that pair, or
 `skill-sync unwatch doc <document-id>` to remove all watched subtabs of a Doc. Use Tab after either PR subcommand for
 watched repositories, and after the repository for its watched authors. Tab after `unwatch doc` offers the IDs of
 watched Docs. Run `skill-sync watch page <page-link> <project>` to watch a Confluence page, with its link copied from the
-address bar of the page or of its editor, and the T3 project whose command thread answers it. The link names the site,
+address bar of the page or of its editor, and the T3 project whose Comment Router answers it. The link names the site,
 so pages on another Confluence site are watched the same way. Watching a page again with another project hands it to that
 project. `skill-sync unwatch page <page-link>` stops watching it, and Tab after `unwatch page` offers the watched pages'
 links. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
@@ -260,7 +261,8 @@ and the watch commands reload it. Check what is active with `skill-sync watching
       {
         "kind": "github-pull-requests",
         "repositories": ["<owner>/<name>"],
-        "authors": ["<a login>"]
+        "authors": ["<a login>"],
+        "project": "<a T3 project's id>"
       },
       {
         "kind": "confluence",
@@ -278,45 +280,51 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   it, at any depth, is watched, tabs made after the daemon started included: each read works out what is underneath from the
   Doc itself, so a new subtab is watched from the next read, with nothing to add here and no restart. An entry naming a tab
   that is not top-level watches nothing, and `skill-sync watching` says which top-level tab to list instead. `project` is
-  the T3 project whose command thread answers what is left on the tab and on every tab underneath it. Renaming or moving a
+  the T3 project whose Comment Router answers what is left on the tab and on every tab underneath it. Renaming or moving a
   tab changes nothing here.
 - **`tokenCommand`** prints a Google access token for the account the machine reads and posts as. It is run without a shell,
   when a token is needed and again when Google refuses the one it gave. `quotaProject` (optional) is the Google Cloud project
   the Docs API counts the reads against. Removing the last watched Doc keeps its Google sign-in as the machine default
   under `commentWatch.google` unless a default is already configured.
-- **`repositories`** and **`authors`**: the open pull requests these people wrote there. GitHub is read and answered as `gh` is
-  signed in (`gh auth token`).
+- **`repositories`**, **`authors`** and **`project`**: the open pull requests these people wrote there, and the T3 project
+  that routes their comments to their PR threads. All watch entries for the same repository must name the same project.
+  GitHub is read and answered as `gh` is signed in (`gh auth token`).
 - **`site`** and **`pages`**: a Confluence site's address, with no path (`https://transcore.jira.com` is DAT's), and each
   watched page's id, the number in its link, which stays the same when a draft is published. `project` is the T3 project
-  whose command thread answers what is left there. Each site is read and answered as you are signed in to it in Google
+  whose Comment Router answers what is left there. Each site is read and answered as you are signed in to it in Google
   Chrome on this Mac, with no API token: every request is a same-origin `fetch` run in a Chrome tab you already have open
   on the site. The daemon uses any tab on the site's address that is not the one shown in its window, so it never changes
   what you are looking at. It never opens a tab or a window and never brings Chrome to the front. This needs macOS, Chrome
   running, and one such tab; without them the site fails to read and `skill-sync watching` says why. On Linux and Windows a
   Confluence site always fails to read, and nothing else stops.
 
-Then say where T3 is told, in `~/.jive/comment-watch-t3.json`. Anyone who has one of these addresses can wake its thread, so
-make the file readable by you alone:
+Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
+`~/.jive/comment-watch-t3.json`. Each URL can wake its thread, so make the file readable by you alone.
 
 ```json
-{ "router": "<a T3 webhook>", "projects": { "<a T3 project's id>": "<a T3 webhook>" } }
+{ "commentRouters": { "<a T3 project's id>": "<webhook bound to its Comment Router>" } }
 ```
 
-A T3 webhook wakes one thread. A project's own, under `projects` (optional), is its command thread's. Everything else goes
-to `router`, the thread that passes a delivery on: to the pull request's thread, starting one where there is none, or to
-the project's command thread. Set the task's replay key to `{{body.deliveryId}}`, which drops a delivery sent again. The body:
+When upgrading from 0.16.x, replace the old `router` and `projects` keys with `commentRouters`. Add a `project` to
+each GitHub watch entry in `~/.jive/skill-sync.json`, then restart the daemon to load the two files.
+
+The daemon selects both the project and the destination. A Doc or Confluence comment is answered in Comment Router.
+A PR comment is passed to the thread for the PR URL, starting that thread on the first delivery. Set the task's filter
+to `body.kind` equals `thread-prompt` and its replay key to `{{body.deliveryId}}` to suppress repeat deliveries.
+The task prompt uses the following fields to carry out the delivery.
 
 | Field | Holds |
 | --- | --- |
 | `kind` | `thread-prompt` |
-| `deliveryId` | the delivery's id, the same each time it is sent |
-| `message` | what to give the answering thread, whole |
+| `deliveryId` | the delivery's ID, the same on every attempt |
+| `message` | the full message to answer or pass to the PR thread |
+| `projectId` | the selected T3 project's ID |
+| `deliverTo` | `comment router` to answer here, or `pull request` to pass to the named PR thread |
 | `prUrl` | the pull request's link, or empty |
-| `projectId` | the T3 project's id, or empty |
-| `agent` | what to start a new thread on, `claude` or `codex`: the first that can work on this machine now, or empty |
+| `agent` | the available agent for starting a PR thread, or empty |
 
-A key the daemon doesn't know, a place named twice, a file it can't read or no T3 webhook leaves nothing watched, and
-`skill-sync watching` says why.
+If a project has no configured webhook or T3 is unavailable, its deliveries stay queued. If the settings file cannot be
+read or names an invalid source, `skill-sync watching` explains why the watch could not start.
 
 **Checking it.** `skill-sync watching` asks the running daemon what it is really watching, whatever the file says now:
 

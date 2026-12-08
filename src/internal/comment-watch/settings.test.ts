@@ -6,7 +6,7 @@ import { changeSettings, changedSettings, decodeSettings, readSettings, type Com
 import { pageOfLink } from './source/confluence-page/settings';
 
 const doc = { kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['print-token', '--for', 'it'] };
-const pulls = { kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: ['an-author'] };
+const pulls = { kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: ['an-author'], project: 'a-project' };
 
 test('a Doc and pull requests, read as written', () => {
   expect(Effect.runSync(decodeSettings({ sources: [{ ...doc, quotaProject: 'a-project' }, pulls] }))).toEqual({ tag: 'clanker', sources: [{ ...doc, quotaProject: 'a-project' }, pulls] } as never);
@@ -28,6 +28,8 @@ test.each([
   { name: 'a tag that is no login', raw: { tag: 'two words', sources: [] } },
   { name: 'an author that is a search', raw: { sources: [{ ...pulls, authors: ['an-author repo:x/y'] }] } },
   { name: 'a Doc with no tab', raw: { sources: [{ ...doc, tabs: [] }] } },
+  { name: 'a PR watch with no project', raw: { sources: [{ kind: pulls.kind, repositories: pulls.repositories, authors: pulls.authors }] } },
+  { name: 'a repository in two projects', raw: { sources: [pulls, { ...pulls, repositories: ['Some-Owner/Some-Repo'], authors: ['another-author'], project: 'other' }] } },
   { name: 'no author', raw: { sources: [{ ...pulls, authors: [] }] } },
   { name: 'a repository with no owner', raw: { sources: [{ ...pulls, repositories: ['some-repo'] }] } },
   { name: 'a repository that is a path', raw: { sources: [{ ...pulls, repositories: ['some-owner/some-repo/../other'] }] } },

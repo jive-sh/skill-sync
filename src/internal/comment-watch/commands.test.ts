@@ -18,9 +18,9 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
   const settings = join(dir, 'skill-sync.json');
   const env = { ...process.env, HOME: home, PATH: join(home, 'bin') + ':' + process.env['PATH'] };
   const original = { endpoint: 'https://example.invalid', machine: 'scratch', exclude: ['keep'] };
-  const oldPairs = { kind: 'github-pull-requests', repositories: ['Owner/One', 'Owner/Two'], authors: ['Alice', 'Bob'] };
+  const oldPairs = { kind: 'github-pull-requests', repositories: ['Owner/One', 'Owner/Two'], authors: ['Alice', 'Bob'], project: 'project-1' };
   writeFileSync(settings, JSON.stringify({ ...original, commentWatch: { tag: 'agent', sources: [docSource, oldPairs] } }), { mode: 0o600 });
-  writeFileSync(join(dir, 'comment-watch-t3.json'), JSON.stringify({ router: 'https://example.invalid/t3' }));
+  writeFileSync(join(dir, 'comment-watch-t3.json'), JSON.stringify({ commentRouters: { 'project-1': 'https://example.invalid/t3' } }));
   writeFileSync(join(home, 'bin', 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   const daemon = Bun.spawn([process.execPath, 'src/daemons/skill-sync-daemon.ts'], { cwd: project, env, stdout: 'ignore', stderr: 'ignore' });
   const cli = async (...args: string[]) => {
@@ -36,7 +36,7 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
     }
     expect(status).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
     const edits = await Promise.all([
-      cli('watch', 'pr', 'owner/three', 'carol'),
+      cli('watch', 'pr', 'owner/three', 'carol', 'project-1'),
       cli('unwatch', 'pr', 'owner/one', 'alice'),
       cli('unwatch', 'doc', 'doc-1'),
     ]);
@@ -45,11 +45,18 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
     expect(await cli('--compgen', 'watch', 'pr', 'Owner/Two', '')).toMatchObject({ code: 0, out: 'Alice\nBob\n' });
     expect(await cli('--compgen', 'unwatch', 'doc', '')).toMatchObject({ code: 0, out: '' });
     expect(await cli('watching', '--json')).toMatchObject({ code: 0, out: expect.stringContaining('owner/three') });
-    expect(await cli('watch', 'pr', 'OWNER/THREE', 'CAROL')).toMatchObject({ code: 0, out: expect.stringContaining('Already configured') });
-    expect(await cli('watch', 'pr', 'bad/repository/name', 'carol')).toMatchObject({ code: 1 });
+    expect(await cli('watch', 'pr', 'OWNER/THREE', 'CAROL', 'project-1')).toMatchObject({ code: 0, out: expect.stringContaining('Already configured') });
+    expect(await cli('watch', 'pr', 'bad/repository/name', 'carol', 'project-1')).toMatchObject({ code: 1 });
     const raw = JSON.parse(readFileSync(settings, 'utf8'));
     expect(raw).toMatchObject({ ...original, commentWatch: { tag: 'agent', google: { tokenCommand: ['/bin/false'] } } });
     expect(raw.commentWatch.sources).toHaveLength(3);
+    expect(await cli('watch', 'pr', 'OWNER/TWO', 'ALICE', 'project-2')).toMatchObject({ code: 0 });
+    const moved = JSON.parse(readFileSync(settings, 'utf8'));
+    expect(moved.commentWatch.sources).toEqual(expect.arrayContaining([
+      { ...oldPairs, repositories: ['Owner/Two'], project: 'project-2' },
+      { ...oldPairs, repositories: ['Owner/One'], authors: ['Bob'] },
+      { ...oldPairs, repositories: ['owner/three'], authors: ['carol'] },
+    ]));
     expect(daemon.exitCode).toBeNull();
   } finally {
     daemon.kill();

@@ -6,7 +6,7 @@ import { decodeSettings } from '../settings';
 import { sourcesOf } from './sources';
 
 const doc = (document: string) => ({ kind: 'google-doc', document, tabs: [{ tab: 't.1', project: 'p' }], tokenCommand: ['print-token', document] });
-const pulls = (author: string) => ({ kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: [author] });
+const pulls = (author: string) => ({ kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: [author], project: 'p' });
 
 test("each Doc is a source signed in by its own command, and every repository and author is one, signed in as gh is", async () => {
   const { github } = pullsPlace();

@@ -28,7 +28,17 @@ export const gitHubPullRequestsKind: ISourceKind = {
     const { repository, author } = change;
     const existing = repositoryAuthors(sources).some((p) => same(p.repository, repository) && same(p.author, author));
     if (change.action === 'watch') {
-      return existing ? settings : { ...settings, sources: [...sources, { kind: 'github-pull-requests', repositories: [repository], authors: [author] }] };
+      const { project } = change;
+      const inRepository = sources.filter(isGitHubPullRequests).filter((s) => s.repositories.some((r) => same(r, repository)));
+      if (existing && inRepository.every((s) => s.project === project)) return settings;
+      // A repository is in one project: watched with another, all of it moves to that one, split from the rest of its entry.
+      const moved = sources.flatMap((s): ReadonlyArray<SourceSettings> => {
+        if (!isGitHubPullRequests(s) || s.project === project || !s.repositories.some((r) => same(r, repository))) return [s];
+        const [first, ...rest] = s.repositories.filter((r) => !same(r, repository));
+        const selected = { ...s, repositories: [s.repositories.find((r) => same(r, repository))!] as const, project };
+        return first === undefined ? [selected] : [{ ...s, repositories: [first, ...rest] }, selected];
+      });
+      return existing ? { ...settings, sources: moved } : { ...settings, sources: [...moved, { kind: 'github-pull-requests', repositories: [repository], authors: [author], project }] };
     }
     if (!existing) return settings;
     // A source is a cross product. Only the selected repository loses the author.

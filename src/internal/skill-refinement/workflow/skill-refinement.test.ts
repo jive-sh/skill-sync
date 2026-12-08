@@ -542,10 +542,12 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
     const state = input.state as { text_that_replaced_them?: string; feedback_item?: string };
     for (const [key, question] of Object.entries(input.questions)) {
       if (key.startsWith('kept_')) answers[key] = 0.05;
-      if (key.startsWith('authorized_')) {
+      else if (key.startsWith('attributed_') || key.startsWith('conflicts_') || key.startsWith('scoped_')) {
         expect(question).toMatchObject({ instructions: { quote } });
         expect(state.feedback_item).toBe(feedback);
-        answers[key] = state.text_that_replaced_them === replacement ? 0.99 : 0.04;
+        if (key.startsWith('attributed_')) answers[key] = 0.57;
+        if (key.startsWith('conflicts_')) answers[key] = 0.97;
+        if (key.startsWith('scoped_')) answers[key] = state.text_that_replaced_them === replacement ? 0.82 : 0.23;
       }
     }
     return { ...judged, answers: answers as never };

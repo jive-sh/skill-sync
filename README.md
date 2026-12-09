@@ -1,7 +1,7 @@
 # @jive-sh/skill-sync
 
 Keeps the skills you choose identical across every Claude, Codex and Grok skills folder on every machine
-you work on.
+you work on, and points Codex at them in its global instructions.
 
 A daemon finds each agent home on the machine (Claude's `~/.claude` and every `~/.claude-<name>`, Grok's
 `~/.grok` and every `~/.grok-<name>` (each a `GROK_HOME`), and Codex's `~/.agents`, counted as soon as
@@ -95,6 +95,21 @@ and survive a reinstall.
 
 A folder that lacks a listed skill gets a copy. Deleting a listed skill in any folder deletes it in every
 folder and takes it off the list; unticking it instead stops syncing and leaves every copy where it is.
+
+## Codex's global instructions
+
+Codex lists each skill's name, description and path in its context, but nothing there tells it to load a skill at the
+start of a session, the way an account's own `CLAUDE.md` does for Claude. So while `~/.agents/skills` syncs, the
+daemon keeps a block of pointers in every Codex account's global instruction file, `AGENTS.md` in its `CODEX_HOME`
+(`~/.codex`, `~/.codex-<name>`), which Codex reads at the start of every session
+([Codex's docs](https://learn.chatgpt.com/docs/agent-configuration/agents-md)). The block names each synced skill
+that is on disk and where its `SKILL.md` is, and says to read one whenever its description says to. It holds no rule:
+what a skill requires is in the skill, and when to load it is in its description.
+
+The block sits between two marker lines, and the daemon rewrites only what is between them, after every sync, so text
+you add to the file outside it stays. Unticking the folder takes the block out, and deletes a file that held nothing
+else. Codex reads `AGENTS.override.md` instead while that file is not empty, so the daemon logs it when one is there.
+skill-sync never writes a Claude account's `CLAUDE.md`.
 
 ## The latest edit wins
 

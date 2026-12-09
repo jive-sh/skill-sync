@@ -18,6 +18,11 @@ export interface AgentTool {
    * yet: a folder that is ticked on the dashboard and missing is created.
    */
   skillsFolders(home: string): string[];
+  /**
+   * The global instruction files, one per account, in which skill-sync keeps pointers to the skills synced into a
+   * skills folder (`global-instructions.ts`). Empty for a tool whose user writes that file themselves.
+   */
+  globalInstructions(home: string): ReadonlyArray<GlobalInstructions>;
   /** This tool's account folders in `home`, as absolute paths. */
   accounts(home: string): string[];
   /**
@@ -28,6 +33,14 @@ export interface AgentTool {
   readAccount(account: string, context: AccountContext): Promise<AccountReading>;
   /** What this machine's sessions of the account used, from the files the tool writes for itself. */
   readLocalUse(account: string, home: string, now: number): LocalUse;
+}
+
+/** One account's global instruction file, read at the start of every session, and the skills folder its pointers name. */
+export interface GlobalInstructions {
+  readonly file: string;
+  readonly skillsFolder: string;
+  /** Files the tool reads instead of `file` while one of them is not empty. */
+  readonly overriddenBy: ReadonlyArray<string>;
 }
 
 /** What reading an account needs: the home it is in, the time, and where a CLI is (`findCommand` outside tests). */

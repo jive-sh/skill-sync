@@ -14,6 +14,7 @@ import { describe, register } from "../internal/folders";
 import { authHeaders, claimSignInRequest, fetchServer, openSignInRequest, TokenOfAnotherMachine, TokenRejected } from "../internal/server";
 import { describeActivity, isQuiet, syncOnce, type Report } from "../internal/sync";
 import { checkSkillToAdd } from "../internal/skill-check";
+import { writeGlobalInstructions } from "../internal/global-instructions";
 import { detectFolders, readUsage } from "../internal/agents";
 import { findCommand } from "../internal/agents/command";
 import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } from "../internal/skill-refinement/service";
@@ -439,6 +440,7 @@ async function runCycle(): Promise<void> {
         report(folder, "attention", `sync failed: ${reason}`);
       }
     }
+    keepGlobalInstructions();
     // A skill created or removed locally changes what the dashboard should list.
     if (registrationStale()) {
       await registerFolders().catch((cause: unknown) => {
@@ -451,6 +453,19 @@ async function runCycle(): Promise<void> {
       cycleQueued = false;
       setTimeout(runCycle, SETTLE_MS);
     }
+  }
+}
+
+/** Points each Codex account's global instructions at the skills now synced, and says when Codex would not read them. */
+function keepGlobalInstructions(): void {
+  try {
+    for (const { file, change, overriddenBy } of writeGlobalInstructions({ synced: prefs })) {
+      if (change === "unchanged") continue;
+      console.log(`${file}: ${change === "written" ? "pointed at the synced skills" : "took out the pointers to the synced skills"}`);
+      for (const override of overriddenBy) console.error(`${file}: Codex does not read it while ${override} is not empty`);
+    }
+  } catch (cause) {
+    console.error(`global instructions: ${cause instanceof Error ? cause.message : String(cause)}`);
   }
 }
 

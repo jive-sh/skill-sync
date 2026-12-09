@@ -14,6 +14,11 @@ import { askJsonRpc, isFile, type RpcResponse } from "./command";
  * skills from `~/.agents/skills`, offered when any Codex account or `~/.agents` exists, because a
  * machine with Codex installed may have no `~/.agents` yet.
  *
+ * Codex lists each skill's name, description and path in its context, but nothing tells it to load one at the start
+ * of a session, so skill-sync keeps pointers to the synced skills in each account's global instruction file,
+ * `AGENTS.md` in its `CODEX_HOME`, which Codex reads unless `AGENTS.override.md` beside it is not empty
+ * (learn.chatgpt.com/docs/agent-configuration/agents-md, "Create global guidance").
+ *
  * - Account: `codex app-server` speaks JSON-RPC over stdio, the protocol Codex's own editors and desktop
  *   app use (openai/codex, codex-rs/app-server-protocol). `account/read` says who is signed in and
  *   `account/rateLimits/read` fetches the account's limits from OpenAI. The `codex` binary is looked for
@@ -28,6 +33,11 @@ export const codex: AgentTool = {
   tool: "codex",
   skillsFolders: (home) =>
     homesNamed(home, "codex").length > 0 || isDirectory(join(home, ".agents")) ? [join(home, ".agents", "skills")] : [],
+  globalInstructions: (home) => homesNamed(home, "codex").map((account) => ({
+    file: join(account, "AGENTS.md"),
+    skillsFolder: join(home, ".agents", "skills"),
+    overriddenBy: [join(account, "AGENTS.override.md")],
+  })),
   accounts: (home) => homesNamed(home, "codex"),
   readAccount: (account, context) => readCodexAccount(account, context),
   readLocalUse: (account, _home, now) => localTokens(account, now),

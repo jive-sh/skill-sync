@@ -30,6 +30,8 @@ import { runCommand } from "./command";
 export const claude: AgentTool = {
   tool: "claude",
   skillsFolders: (home) => homesNamed(home, "claude").map((account) => join(account, "skills")),
+  // Each account's CLAUDE.md is the user's own, written by hand; skill-sync never writes it.
+  globalInstructions: () => [],
   accounts: (home) => homesNamed(home, "claude"),
   readAccount: (account, context) => readClaudeAccount(account, context),
   readLocalUse: (account, home, now) => readClaudeLocalUse(account, home, now),

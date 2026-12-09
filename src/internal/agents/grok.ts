@@ -21,6 +21,7 @@ import { askJsonRpc, type RpcResponse } from "./command";
 export const grok: AgentTool = {
   tool: "grok",
   skillsFolders: (home) => homesNamed(home, "grok").map((account) => join(account, "skills")),
+  globalInstructions: () => [],
   accounts: (home) => homesNamed(home, "grok"),
   readAccount: async (account, { home, now }) => ({ identity: null, limits: await readGrokLimits({ account, home, now }) }),
   readLocalUse: (account, _home, now) => readGrok(account, now),

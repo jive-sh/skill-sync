@@ -13,7 +13,7 @@ import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
-import { draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
+import { chanceOfGain, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
@@ -65,6 +65,8 @@ const fakeJev: IJev = {
       // A good reply, or the calibration's control (a plan exactly as he wanted), reads well; anything else scores below every cut.
       else if (POSITIVE.has(key)) answers[key] = good ? 0.9 : 0.02;
       else if (NEGATIVE.has(key)) answers[key] = good ? 0.1 : 0.9;
+      // Only a case marked as contradicted by his newer words is one he contradicts.
+      else if (key === 'contradicts') answers[key] = state.includes('CONTRADICTED') ? 0.95 : 0.05;
       else if (q.type === 'noul') answers[key] = 0.9;
     }
     return { answers: answers as never, model: 'jev-1.14.0', inputTokens: 100, outputTokens: 0 };
@@ -106,7 +108,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, fakeWriter),
       // The server holds what this copy last wrote: the skill's own latest edit, as after a push.
-      SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
   );
   await service.runtime.runPromise(Effect.void);
@@ -127,7 +129,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   // The first run's steps: the run that starts after it waits at Pick, with nothing left to pick.
   const steps = db.query('SELECT step, outcome, requests, fresh, cache_read, model FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number; fresh: number; cache_read: number; model: string | null }>;
   db.close();
-  expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'A/B', 'Judge', 'Install']);
+  expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'Retire cases', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
   expect(steps.find((s) => s.step === 'Draft')).toMatchObject({ requests: 1, fresh: 3, cache_read: 10 });
   // Three chosen cases and the item's own, under the current text and the one candidate that applies, two samples each.
@@ -141,6 +143,62 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   // Not awaited: the next run waits at Pick, and the engine gives a waiting run minutes to finish before it closes.
   void service.runtime.dispose();
 }, 90_000);
+
+test('a case his newer words contradict is retired with his quote, never tested again, and its number never reused', async () => {
+  const folders = setUp('retires');
+  const cases = path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases');
+  const old = JSON.parse(fs.readFileSync(path.join(cases, 'case-02.json'), 'utf8')) as Record<string, unknown>;
+  fs.writeFileSync(path.join(cases, 'case-02.json'), JSON.stringify({ ...old, his_reaction: 'CONTRADICTED: just tell me' }));
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+  );
+  await service.runtime.runPromise(Effect.void);
+  await service.turn();
+  const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
+  for (let waited = 0; !fs.existsSync(record) && waited < 60_000; waited += 250) await Bun.sleep(250);
+  expect(fs.existsSync(record)).toBe(true);
+  await Bun.sleep(1500);
+
+  // Moved, never deleted, with the item that contradicts it, when, and his words.
+  expect(fs.existsSync(path.join(cases, 'case-02.json'))).toBe(false);
+  const retired = JSON.parse(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'evals', 'retired', 'case-02.json'), 'utf8')) as { id: string; retired: { by: string; quote: string; contradicts: number; at: string } };
+  expect(retired).toMatchObject({ id: 'case-02', retired: { by: '2026-11-17T00-00-00-reply-first', quote: 'reply first', contradicts: 0.95 } });
+  // The item's own case takes the next number past the retired one, so case-02 still names one case.
+  expect(fs.existsSync(path.join(cases, 'case-03.json'))).toBe(true);
+  // Nothing judged it, and the retirement is in the run's records.
+  const judged = JSON.parse(fs.readFileSync(fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r, 'judged.json')).find((p) => fs.existsSync(p))!, 'utf8')) as { judged: Array<{ caseId: string }> };
+  expect(judged.judged.some((j) => j.caseId === 'case-02')).toBe(false);
+  const db = new Database(platformDatabase(folders), { readonly: true });
+  const step = db.query("SELECT reason FROM step_runs WHERE step = 'Retire cases' ORDER BY id LIMIT 1").get() as { reason: string } | null;
+  db.close();
+  expect(step?.reason).toBe('1 of 3 cases retired');
+  void service.runtime.dispose();
+}, 90_000);
+
+test('a candidate that passes fewer of a case\'s replies than the current text never wins, though neither passes most of them', () => {
+  // The install of 2026-12-08 this stops: the current text passed one of case-35's two replies, the winner none.
+  const judged = [
+    { caseId: 'case-35', version: 0, score: 0.9, pass: true }, { caseId: 'case-35', version: 0, score: 0.1, pass: false },
+    { caseId: 'case-35', version: 1, score: 0.1, pass: false }, { caseId: 'case-35', version: 1, score: 0.1, pass: false },
+    { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
+    { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
+  ];
+  expect(rank(judged).winner).toBeNull();
+  expect(rank(judged).versions[1]).toMatchObject({ losesTo: ['case-35'] });
+});
+
+test('a win says how often chance alone gives a gain that size', () => {
+  expect(chanceOfGain({ candidate: 5, current: 5, samples: 10 })).toBe(1);
+  // 2 of 2 against 0 of 2: one draw in six gives it with equal pass rates.
+  expect(chanceOfGain({ candidate: 2, current: 0, samples: 2 })).toBeCloseTo(1 / 6, 5);
+  expect(chanceOfGain({ candidate: 20, current: 5, samples: 20 })).toBeLessThan(0.001);
+  const judged = [
+    { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
+    { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
+  ];
+  expect(rank(judged).why).toContain('replies 2 of 2 against 0 of 2, a gain chance gives 17% of the time');
+});
 
 test('a judge that agrees with him less often than the Opus judge ends the run before any model call', async () => {
   const folders = setUp('uncalibrated');
@@ -156,7 +214,7 @@ test('a judge that agrees with him less often than the Opus judge ends the run b
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     // Calibration's Opus grades of the action originals are the only writer calls expected; it fails them, as he did.
-    Layer.mergeAll(Layer.succeed(Jev, lenientJev), Layer.succeed(Writer, { *write(input) { if (input.prompt.startsWith('Grade what an agent decided')) return { spend, text: JSON.stringify({ does_what_he_wanted: false, adds_unasked: false, keeps_what_he_rejected: true, unstated_guess: false, why: 'fake' }) }; writes++; return yield* Effect.die('no writer call is expected'); } }), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [] })),
+    Layer.mergeAll(Layer.succeed(Jev, lenientJev), Layer.succeed(Writer, { *write(input) { if (input.prompt.startsWith('Grade what an agent decided')) return { spend, text: JSON.stringify({ does_what_he_wanted: false, adds_unasked: false, keeps_what_he_rejected: true, unstated_guess: false, why: 'fake' }) }; writes++; return yield* Effect.die('no writer call is expected'); } }), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
   await service.runtime.runPromise(Effect.void);
   await service.turn();
@@ -221,7 +279,7 @@ test('an item whose current skill fails its own case installs the candidate that
   } };
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
-    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
   try {
@@ -237,7 +295,7 @@ test('an item 0.10.4 to 0.14.0 held because its current skill failed its own cas
   const folders = setUp('held-by-0.10.4');
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
-    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const item = '2026-11-17T00-00-00-reply-first';
   const task = { workflow: WORKFLOW, item };
@@ -288,7 +346,7 @@ test('an action judge that passes an original he objected to, where the original
   };
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
-    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, lenientOpus), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [] })),
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, lenientOpus), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
   await service.runtime.runPromise(Effect.void);
   await service.turn();
@@ -351,7 +409,7 @@ const roundsService = (input: { readonly folders: WorkflowFolders } & RoundsSett
   Layer.mergeAll(
     Layer.succeed(Jev, fakeJev),
     Layer.succeed(Writer, roundsWriter(input)),
-    SkillFilesLive({ root: input.folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+    SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
   ),
 );
 
@@ -379,7 +437,7 @@ test('with no winner, Draft writes again from why each reply failed, on the same
   const db = new Database(platformDatabase(folders), { readonly: true });
   const steps = db.query('SELECT step, outcome, requests FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number }>;
   db.close();
-  expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'A/B', 'Judge', 'Draft', 'A/B', 'Judge', 'Install']);
+  expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'Retire cases', 'A/B', 'Judge', 'Draft', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
   // Four cases, two samples: the current text and the first candidate in round 1, the new candidate alone in round 2.
   expect(steps.filter((s) => s.step === 'A/B').map((s) => s.requests)).toEqual([4 * 2 * 2, 4 * 1 * 2]);
@@ -487,7 +545,7 @@ test("a candidate that deletes a rule no synced skill states after it is never t
   } };
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
-    Layer.mergeAll(Layer.succeed(Jev, strictJev), Layer.succeed(Writer, movingWriter), SkillFilesLive({ root: folders.skills, syncedSkills: async () => [] })),
+    Layer.mergeAll(Layer.succeed(Jev, strictJev), Layer.succeed(Writer, movingWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
   await service.runtime.runPromise(Effect.void);
   await service.turn();
@@ -556,6 +614,7 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, judge), Layer.succeed(Writer, writer), SkillFilesLive({
       root: folders.skills,
+      syncedNames: () => new Set(fs.readdirSync(folders.skills)),
       syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }],
     })),
   );
@@ -598,7 +657,7 @@ const editingService = (input: { readonly folders: WorkflowFolders; readonly edi
   Layer.mergeAll(
     Layer.succeed(Jev, fakeJev),
     Layer.succeed(Writer, editingWriter({ skillFile: path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md'), edit: input.edit })),
-    SkillFilesLive({ root: input.folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+    SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
   ),
 );
 
@@ -648,7 +707,7 @@ test('an item that hit a usage limit waits until the reset the limit states, the
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, limitedWriter),
-      SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
   );
   await service.runtime.runPromise(Effect.void);
@@ -701,7 +760,7 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, writers.writer),
-      SkillFilesLive({ root: folders.skills, syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
     () => false,
     writers,

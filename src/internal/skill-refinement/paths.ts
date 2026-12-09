@@ -85,3 +85,5 @@ export const engineDatabase = (f: WorkflowFolders) => path.join(f.local, 'skill-
 export const textsFolder = (f: WorkflowFolders) => path.join(f.local, 'texts');
 /** The A/B examples every skill change is tested on. */
 export const evalCasesFolder = (f: WorkflowFolders) => path.join(f.skills, 'agentic-collaboration', 'evals', 'cases');
+/** The A/B examples a later item of his contradicted: moved here with who retired them, never deleted, and tested on no more. */
+export const retiredCasesFolder = (f: WorkflowFolders) => path.join(f.skills, 'agentic-collaboration', 'evals', 'retired');

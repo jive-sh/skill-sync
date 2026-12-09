@@ -62,5 +62,7 @@ test('a failure the workflow platform counts as no try is retried as the error a
 test('a failure of the call itself stays a try', () => {
   expect(claudeFailure({ text: 'the prompt is too long', reason: 'claude failed: the prompt is too long' })._tag).toBe('WriterError');
   expect(jevRefused({ status: 422, text: 'questions: too many' })._tag).toBe('JevError');
+  // No credit left is Jev's account, never the item: no try.
+  expect(jevRefused({ status: 402, text: '{"detail":{"error_type":"billing_error"}}' })._tag).toBe('OutsideServiceUnavailable');
   expect(jevRefused({ status: 503, text: '' })._tag).toBe('OutsideServiceUnavailable');
 });

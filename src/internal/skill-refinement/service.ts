@@ -33,7 +33,7 @@ import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machine
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
 import { skillRefinementPlatform } from './platform';
-import { SkillFiles, SkillFilesLive, skillsTextSha, type SyncedSkills } from './skills/skill-text';
+import { SkillFiles, SkillFilesLive, skillsTextSha, type SyncedNames, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from './jev/interface';
 import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
 import { Writer } from '../writer/interface';
@@ -198,13 +198,15 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
 export interface LiveInputs {
   readonly claudeCommand: string;
   readonly syncedSkills: SyncedSkills;
+  /** The synced skills' names as the daemon last heard them, with no request to the server. */
+  readonly syncedNames: SyncedNames;
 }
 
 /** The live modules the workflow's steps call: Jev, the generative model and the synced skills. */
-export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
+export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills' | 'syncedNames'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
   JevLive({ apiKey: config.typesafeApiKey, model: config.jevModel }),
   Layer.succeed(Writer, writers.writer),
-  SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills }),
+  SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills, syncedNames: live.syncedNames }),
 );
 
 /** The window of each workflow's figures, as the platform's dashboard states it. */
@@ -262,6 +264,7 @@ export const startSkillRefinement = async (input: {
   readonly home: string;
   readonly claudeCommand: string | undefined;
   readonly syncedSkills: SyncedSkills;
+  readonly syncedNames: SyncedNames;
   /** Called once the runner is up, and again with why whenever it is waiting or cannot run. */
   readonly onState: (state: SkillRefinementRunner | NotRunning) => void;
   /** Present only when the daemon can acquire purpose-scoped credentials for its configured organization. */
@@ -317,7 +320,7 @@ export const startSkillRefinement = async (input: {
   await service.runtime.runPromise(Effect.void);
   if (input.managed !== undefined && outbox !== undefined && input.claudeCommand !== undefined) {
     const managed = input.managed;
-    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills };
+    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills, syncedNames: input.syncedNames };
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(5_000); },

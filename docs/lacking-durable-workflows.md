@@ -460,3 +460,19 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   a day on course to pass a set share of the limit, naming the queries that grew.
 - **Belongs in:** a workflow on @jive-sh/workflow-platform run by the skill-sync daemon, reading Cloudflare's analytics
   through the Cloudflare connector once it is released.
+
+## Machines' refinement health read by hand
+- **By hand:** on 2026-12-09 an agent read each machine's last report from skill-sync-service's `machine_refinements`
+  table with `wrangler d1 execute` to find why fox's Classify failed every run (Jev refused 255 or more sections) and
+  why panda's Draft failed (Claude signed out, then its usage limit), and read one machine's run files to find that 1
+  of 23 installs scored below the current text. Nothing flags a machine whose step fails on most of its runs.
+- **Should be:** a scheduled step that reads every machine's report, flags a step failing on most of a machine's runs
+  in the last day with its leading recorded reason, and records it for the dashboard.
+- **Belongs in:** skill-sync-service, beside the reports it already stores, as a workflow on @jive-sh/workflow-platform.
+
+## Items whose every candidate deletes a rule only he can remove
+- **By hand:** nothing yet. On 2026-12-09, 9 of one machine's 39 blocked items ended "no candidate applies: it deletes
+  a rule no synced skill states after it, which needs his yes", and no step asks him for that yes, so they stay blocked.
+- **Should be:** a step that turns each such item into one decision for him (the rule, the item's words, the
+  candidate's replacement) in the blockers doc, and requeues the item with his answer as its new input.
+- **Belongs in:** the Skill refinement workflow (`src/internal/skill-refinement/workflow/skill-refinement.ts`).

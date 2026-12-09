@@ -738,6 +738,8 @@ startSkillRefinement({
   managed: managedDaemon({ home: homedir(), machine: settings.machine, signal: new AbortController().signal }),
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   syncedSkills,
+  // The names the server last sent for this machine's folders; every folder syncs the same list.
+  syncedNames: () => (prefs.size === 0 ? null : new Set([...prefs.values()].flatMap((skills) => [...skills]))),
   onState: (state) => {
     refinement = state;
     if ("notRunning" in state) console.log(`skill refinement: ${state.notRunning}`);

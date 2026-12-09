@@ -46,7 +46,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
         jevModel: 'fixture-jev', writerModel: 'fixture-claude', claudeConfigDir: home,
         opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
       },
-      live: { claudeCommand: 'unused', syncedSkills: async () => [] },
+      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null },
     });
     expect(result).toEqual({ worked: false, installedTask: undefined });
     expect(requests).toEqual([

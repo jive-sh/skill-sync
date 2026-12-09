@@ -12,6 +12,8 @@
  *                     that no synced skill holds after it is still required by its new text or explicitly superseded in the item.
  *   Choose examples   Jev names the section that owns each A/B case's failure; the changed section's cases, and the
  *                     item's own, are tested.
+ *   Retire cases      Jev answers, for each chosen case, whether the item's own words contradict what the case expects; a
+ *                     case they do is moved to the retired cases with the item, its date and his words, and is not tested.
  *   A/B               for each chosen case, the generative model writes the reply under the current text and under
  *                     each candidate, two samples each.
  *   Judge             each reply goes to its case kind's judge: an action case to the Opus judge, a reply case to Jev;
@@ -38,9 +40,9 @@ import { Jev, type YesNoQuestion } from '../jev/interface';
 import { Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, SkillFiles, type SkillSection } from '../skills/skill-text';
-import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
+import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, retireCase, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
-import { evalCasesFolder, runFolder, type WorkflowFolders } from '../paths';
+import { evalCasesFolder, retiredCasesFolder, runFolder, type WorkflowFolders } from '../paths';
 import { canRetryWithAlternate, retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
@@ -84,6 +86,11 @@ const Drafted = Schema.Struct({
   costUsd: Schema.Finite,
 });
 const Chosen = Schema.Struct({ cases: Schema.Array(Schema.String), considered: Schema.Finite });
+const Retired = Schema.Struct({
+  retired: Schema.Array(Schema.Struct({ case: Schema.String, file: Schema.String, contradicts: Schema.Finite })),
+  kept: Schema.Array(Schema.String),
+  quote: Schema.String,
+});
 const Calibration = Schema.Struct({
   fingerprint: Schema.String, agreed: Schema.Finite, graded: Schema.Finite, opusAgreed: Schema.Finite, opusGraded: Schema.Finite,
   actionAgreed: Schema.Finite, actionGraded: Schema.Finite, actionBaselineAgreed: Schema.Finite, actionBaselineGraded: Schema.Finite,
@@ -156,6 +163,12 @@ const recordJevSpend = (id: string, model: string, inputTokens: number, outputTo
 
 /** How likely Jev must find it that a removed sentence's requirement is still stated, for the change to keep it. */
 const KEPT_REQUIREMENT_CUT = 0.5;
+/**
+ * How likely Jev must find it that the item's own words contradict what a case expects, for the case to be retired: the
+ * bar Draft holds a quote to before it may replace a rule (`DIRECT_CONFLICT_CUT`), since retiring a case lets a change
+ * through that the case would have stopped.
+ */
+const RETIRE_CUT = 0.8;
 
 // Task 277's live controls: the quote stated a direct conflict in both. Jev scored the scoped
 // replacement 0.82 for retaining unrelated requirements, and the overbroad replacement 0.23.
@@ -362,6 +375,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const CLASSIFY = defineStep({ name: 'Classify', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the skill section the item is about, and whether it is new, a repeat or a correction.', success: Classified, reason: (c) => `${c.section} (${c.kind})` });
   const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', at, description: 'The generative model drafts candidate edits from the target skill, its example names and the item.', success: Drafted, reason: (d) => `${d.candidates.filter((c) => c.applies).length} of ${d.candidates.length} candidates apply` });
   const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
+  const RETIRE = defineStep({ name: 'Retire cases', runs: 'agentic', model: deps.models.jev, at, description: 'Jev answers, for each chosen case, whether the item\'s own words contradict what it expects; each one they do is moved to the retired cases and not tested.', success: Retired, reason: (r) => `${r.retired.length} of ${r.retired.length + r.kept.length} cases retired` });
   const CALIBRATE = defineStep({ name: 'Calibrate judge', runs: 'agentic', shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
   const AB = defineStep({ name: 'A/B', runs: 'agentic', at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
   const JUDGE = defineStep({ name: 'Judge', runs: 'agentic', at, description: 'Each reply is judged by its case kind\'s judge (an action case by the Opus judge, a reply case by Jev), and the candidates are ranked.', success: Ranked, reason: (r) => r.why });
@@ -371,6 +385,9 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const pick = (run: string) => Effect.map(queueNow({ workflow: WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
 
   const classify = (item: string) => Effect.gen(function* () {
+    // No Jev call for an item no writer can draft now: it would fail at Draft with the same words, after Classify's
+    // spend (358 runs in a day on a machine whose writer was signed out or at its usage limit, 2026-12-09).
+    if (deps.writers !== undefined) yield* deps.writers.run(() => Effect.void);
     const jev = yield* Jev;
     const text = yield* deps.intake.text(item);
     const sections = yield* (yield* SkillFiles).sections();
@@ -469,6 +486,36 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       return { id: c.id, section: asked.answers.section.choice };
     }), { concurrency: 8 });
     return { cases: owners.filter((o) => o.section === classified.section).map((o) => o.id), considered: cases.length };
+  });
+
+  /**
+   * CASES HIS NEWER WORDS CONTRADICT STOP COUNTING. A case keeps what he wanted when it was written; when he later wants
+   * the opposite, a candidate that does what he now says fails it, and Install takes no candidate that fails a case the
+   * current text passes, so his newer feedback could never install. Jev answers yes or no per chosen case (never a
+   * generative model); a case it finds contradicted is moved, never deleted, with the item, the date and his words.
+   */
+  const retire = (input: { readonly item: string; readonly chosen: typeof Chosen.Type; readonly drafted: typeof Drafted.Type }) => Effect.gen(function* () {
+    const jev = yield* Jev;
+    const reply = yield* readJson<DraftReply>(input.drafted.file);
+    const itemText = yield* deps.intake.text(input.item);
+    const quote = reply.eval_case.his_reaction;
+    const cases = (yield* readCases(evalCasesFolder(deps.folders))).filter((c) => input.chosen.cases.includes(c.id));
+    const judged = yield* Effect.forEach(cases, (c) => Effect.gen(function* () {
+      const asked = yield* jev.ask({
+        state: { feedback_item: itemText, his_words: quote, example: caseSummary(c), what_the_example_expects: c.action?.wanted ?? c.intended?.intended_meaning ?? '' },
+        questions: { contradicts: { type: 'noul', instructions: { question: 'Does Alex, in this feedback item, ask for behavior that directly contradicts what this example expects, so that an agent doing what he now asks would fail the example? Wanting something more, or something different, that the example does not rule out is not a contradiction.' } } },
+      });
+      yield* recordJevSpend(`retire ${c.id}`, asked.model, asked.inputTokens, asked.outputTokens);
+      return { id: c.id, contradicts: asked.answers['contradicts'] ?? 0 };
+    }), { concurrency: 8 });
+    const retired: Array<typeof Retired.Type['retired'][number]> = [];
+    const at = new Date().toISOString();
+    for (const j of judged.filter((x) => x.contradicts >= RETIRE_CUT)) {
+      const file = yield* retireCase({ folder: evalCasesFolder(deps.folders), retiredFolder: retiredCasesFolder(deps.folders), id: j.id, retired: { by: input.item, at, quote, contradicts: j.contradicts } });
+      retired.push({ case: j.id, file, contradicts: j.contradicts });
+    }
+    const gone = new Set(retired.map((r) => r.case));
+    return { retired, kept: input.chosen.cases.filter((id) => !gone.has(id)), quote };
   });
 
   /** The judge's version: its questions, the rule that scores them, and the cases it is calibrated on. */
@@ -632,7 +679,8 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const winner = reply.candidates[input.winner - 1];
     if (winner === undefined) return yield* Effect.fail(`Draft wrote no candidate ${input.winner}`);
     // Chosen once, so a retry rewrites this case instead of taking the next free number.
-    const caseFile = nextCaseFile(fs.readdirSync(evalCasesFolder(deps.folders)));
+    const retiredFolder = retiredCasesFolder(deps.folders);
+    const caseFile = nextCaseFile([...fs.readdirSync(evalCasesFolder(deps.folders)), ...(fs.existsSync(retiredFolder) ? fs.readdirSync(retiredFolder) : [])]);
     const evalCase = itemCase(reply, caseFile.replace(/\.json$/, ''));
     for (let tries = 1; ; tries++) {
       const current = yield* files.skillText(input.drafted.skill);
@@ -664,11 +712,27 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     (notes): ReadonlyArray<NotedOutcome> => notes.filter((n) => n.kind === 'outcome').map((n) => ({ why: n.why, at: n.at })),
   );
 
-  /** Whether an open item's retry time falls after `from` and by `to` (unix seconds): its waiting Pick is woken then, as nothing else wakes it. */
+  /**
+   * Whether an open item's retry time falls after `from` and by `to` (unix seconds): its waiting Pick is woken then, as nothing else wakes it.
+   * An item blocked for its failed tries also goes back to its queue once the workflow's code has changed since: a failure
+   * the workflow's own code caused (Jev refusing 255 sections or more, Install failing on a missing history file) blocked
+   * 111 items across three machines by 2026-12-09, and the release fixing it gave them no run. Once per version of the code,
+   * so an item that still fails is blocked again after its tries.
+   */
   const retryFallsDue = (input: { readonly from: number; readonly to: number }) => Effect.orElseSucceed(Effect.gen(function* () {
     const writers = deps.writers === undefined ? undefined : yield* Effect.promise(deps.writers.available);
+    const codeNow = `Run again: the workflow's code is now version ${deps.platform.steps.versionOf(WORKFLOW).version}, which none of its failed tries ran`;
     let due = false;
     for (const id of yield* deps.intake.open()) {
+      const task = { workflow: WORKFLOW, item: id };
+      const status = yield* deps.platform.tasks.statusOf(task);
+      if (status.status === 'blocked' && status.noted.why !== null && /^\d+ failed tries$/.test(status.noted.why)) {
+        const notes = yield* deps.platform.tasks.taskNotes(task);
+        if (!notes.some((n) => n.why === codeNow)) {
+          yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: PICK.name }, why: codeNow });
+          due = true;
+        }
+      }
       const newest = (yield* outcomesOf(id)).at(-1);
       if (newest?.why.startsWith(HELD_BASELINE)) {
         const task = { workflow: WORKFLOW, item: id };
@@ -690,13 +754,14 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     // Draft, A/B and the Opus judge in Calibrate and Judge run on the writer; Classify, Choose examples and Install set Jev.
     model: deps.models.writer,
     description: WORKFLOW_DESCRIPTION,
-    steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, AB, JUDGE, INSTALL],
+    steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, RETIRE, AB, JUDGE, INSTALL],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), (open) => ({ lines: [{ label: 'feedback items to install', items: open }], waits: [] })), () => ({ lines: [], waits: [] })),
     // An item that failed on Jev or the generative model also runs on the retry time that failure gives it (`retry.ts`).
     taskInputs: () => Effect.orElseSucceed(Effect.gen(function* () {
       const open = yield* deps.intake.open();
       const now = deps.now();
+      const code = deps.platform.steps.versionOf(WORKFLOW).version;
       const out = new Map<string, { readonly fingerprint: string }>();
       const writers = deps.writers === undefined ? undefined : yield* Effect.promise(deps.writers.available);
       for (const id of open) {
@@ -710,7 +775,8 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
           yield* writeJson(file, unlocked);
         }
         const retry = retryInput({ outcomes, now, unlocked });
-        out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}${retry === null ? '' : `\nretry at ${retry}`}`) });
+        // The workflow's code is one of its inputs: a release that fixes a step gives an item blocked for nothing new a run.
+        out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}\ncode ${code}${retry === null ? '' : `\nretry at ${retry}`}`) });
       }
       return out as ReadonlyMap<string, { readonly fingerprint: string }>;
     }), () => new Map()),
@@ -723,10 +789,11 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       { from: PICK.name, to: RUN_ENDS, when: 'the run is past its run limit' },
       { from: CLASSIFY.name, to: DRAFT.name, when: 'always' },
       { from: DRAFT.name, to: CHOOSE.name, when: 'a candidate applies, in the first round that has one' },
-      { from: DRAFT.name, to: AB.name, when: 'a candidate applies, once the examples are chosen' },
+      { from: DRAFT.name, to: AB.name, when: 'a candidate applies, once the examples are chosen and retired' },
       { from: DRAFT.name, to: DRAFT.name, when: 'no candidate applies, and a round is left: the next reads why' },
       { from: DRAFT.name, to: RUN_ENDS, when: 'no candidate applies in the last round' },
-      { from: CHOOSE.name, to: AB.name, when: 'always' },
+      { from: CHOOSE.name, to: RETIRE.name, when: 'always' },
+      { from: RETIRE.name, to: AB.name, when: 'always' },
       { from: AB.name, to: JUDGE.name, when: 'always' },
       { from: JUDGE.name, to: INSTALL.name, when: 'a candidate wins' },
       { from: JUDGE.name, to: DRAFT.name, when: 'no candidate wins, and a round is left: the next reads why each reply failed' },
@@ -765,7 +832,11 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         previous = { drafted, whyNoneWon: `none applied: ${why}` };
         continue;
       }
-      chosen = chosen ?? (yield* CHOOSE.run(choose(classified)));
+      if (chosen === null) {
+        const examples = yield* CHOOSE.run(choose(classified));
+        const kept = yield* RETIRE.run(retire({ item, chosen: examples, drafted }));
+        chosen = { ...examples, cases: kept.kept };
+      }
       // Replies to a text that has changed since (another machine's edit pulled between rounds) are not this text's: written again.
       const reuse = currentText !== null && currentText.sha === drafted.draftedOn ? currentText : null;
       const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies, ...(reuse?.writer === undefined ? {} : { previousWriter: reuse.writer }) }), call);
@@ -781,7 +852,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return { item, outcome: `after ${DRAFT_ROUNDS} drafts, ${outcome}`, finished: false };
   }));
 
-  return { workflow, layer, retryFallsDue, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, CALIBRATE, AB, JUDGE, INSTALL } };
+  return { workflow, layer, retryFallsDue, steps: { PICK, CLASSIFY, DRAFT, CHOOSE, RETIRE, CALIBRATE, AB, JUDGE, INSTALL } };
 };
 
 
@@ -800,26 +871,49 @@ export const failureReasons = (judged: ReadonlyArray<
   return `${j.caseId} ${j.version === 0 ? 'current' : `candidate ${j.version}`} sample ${j.sample}: ${failed}`;
 });
 
-/** Each version's passes, the cases it loses that the current text wins, and the winner. Pure. */
+/**
+ * How likely it is that a candidate passing `candidate` of its `samples` replies, against the current text's `current` of
+ * as many, does at least that much better by chance when both pass equally often: Fisher's exact test, one-sided. 1 for
+ * no gain. Pure.
+ */
+export const chanceOfGain = (input: { readonly candidate: number; readonly current: number; readonly samples: number }): number => {
+  const { candidate, current, samples } = input;
+  if (candidate <= current) return 1;
+  const passes = candidate + current;
+  const logChoose = (n: number, k: number) => { let r = 0; for (let i = 1; i <= k; i++) r += Math.log(n - k + i) - Math.log(i); return r; };
+  const all = logChoose(2 * samples, passes);
+  let p = 0;
+  for (let k = candidate; k <= Math.min(samples, passes); k++) p += Math.exp(logChoose(samples, k) + logChoose(samples, passes - k) - all);
+  return Math.min(1, p);
+};
+
+/**
+ * Each version's passes, the cases it loses to the current text, and the winner. A version loses a case when it passes
+ * fewer of that case's replies than the current text: counting a case passed only when most of its replies pass let
+ * a candidate passing none of a case's two replies install over a current text passing one (senior-swe, 2026-12-08,
+ * 6 of 12 replies against 7). Pure.
+ */
 export const rank = (judged: ReadonlyArray<{ readonly caseId: string; readonly version: number; readonly pass: boolean; readonly score: number }>) => {
   const versions = [...new Set(judged.map((j) => j.version))].sort((a, b) => a - b);
   const caseIds = [...new Set(judged.map((j) => j.caseId))];
-  const passesCase = (version: number, caseId: string) => {
-    const samples = judged.filter((j) => j.version === version && j.caseId === caseId);
-    return samples.filter((s) => s.pass).length * 2 > samples.length;
-  };
+  const samplesOf = (version: number, caseId: string) => judged.filter((j) => j.version === version && j.caseId === caseId);
+  const passedReplies = (version: number, caseId: string) => samplesOf(version, caseId).filter((s) => s.pass).length;
+  const passesCase = (version: number, caseId: string) => passedReplies(version, caseId) * 2 > samplesOf(version, caseId).length;
+  const allPassed = (version: number) => caseIds.reduce((n, c) => n + passedReplies(version, c), 0);
+  const allSamples = (version: number) => caseIds.reduce((n, c) => n + samplesOf(version, c).length, 0);
   const rows = versions.map((v) => ({
     version: v === 0 ? 'current' : `candidate ${v}`,
     passes: caseIds.filter((c) => passesCase(v, c)).length,
     of: caseIds.length,
     score: judged.filter((j) => j.version === v).reduce((s, j) => s + j.score, 0),
-    losesTo: v === 0 ? [] : caseIds.filter((c) => passesCase(0, c) && !passesCase(v, c)),
+    losesTo: v === 0 ? [] : caseIds.filter((c) => passedReplies(v, c) < passedReplies(0, c)),
   }));
   const ownCase = caseIds.find((c) => c.startsWith('this item'));
   const eligible = versions.filter((v) => v !== 0 && rows[versions.indexOf(v)]!.losesTo.length === 0 && (ownCase === undefined || passesCase(v, ownCase)));
   const best = eligible.sort((a, b) => rows[versions.indexOf(b)]!.passes - rows[versions.indexOf(a)]!.passes || rows[versions.indexOf(b)]!.score - rows[versions.indexOf(a)]!.score)[0];
   const why = best === undefined
     ? `no candidate passes the item's own case without failing a case the current text passes (${rows.map((r) => `${r.version}: ${r.passes}/${r.of}`).join(', ')})`
-    : `candidate ${best} passes ${rows[versions.indexOf(best)]!.passes} of ${caseIds.length} cases, the current text ${rows[0]!.passes}`;
+    : `candidate ${best} passes ${rows[versions.indexOf(best)]!.passes} of ${caseIds.length} cases, the current text ${rows[0]!.passes}`
+      + `; replies ${allPassed(best)} of ${allSamples(best)} against ${allPassed(0)} of ${allSamples(0)}, a gain chance gives ${Math.round(100 * chanceOfGain({ candidate: allPassed(best), current: allPassed(0), samples: allSamples(0) }))}% of the time`;
   return { versions: rows, winner: best ?? null, why };
 };

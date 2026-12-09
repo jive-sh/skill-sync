@@ -34,7 +34,7 @@ const NO_WAIT = { tries: 0, interval: '0 millis' } as const;
 
 const install = (skills: string, list: SyncedSkills, pullWait: PullWait = NO_WAIT) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(function* () {
   return yield* files.install({ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- a new rule\n`, history: '## A new rule', example: { name: 'x.md', text: 'x' }, evalCase: { file: 'case-01.json', json: '{}' } });
-})).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedSkills: list, pullWait })))));
+})).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => new Set(fs.readdirSync(skills)), syncedSkills: list, pullWait })))));
 
 test('an install on a copy that has not pulled the latest synced edit of the skill is refused', async () => {
   const pulledAt = new Date(Date.now() - 120_000);
@@ -42,6 +42,28 @@ test('an install on a copy that has not pulled the latest synced edit of the ski
   const result = await install(skills, listed(new Date(pulledAt.getTime() + 60_000), 'fox'));
   expect(Result.isFailure(result) && result.failure.reason).toContain('has a synced edit from fox');
   expect(fs.readFileSync(path.join(skills, 'jive', 'SKILL.md'), 'utf8')).toBe(TEXT);
+});
+
+test('an install on a skill with no history yet writes its first entry', async () => {
+  const pulledAt = new Date(Date.now() - 120_000);
+  const skills = skillsFolder('no-history', pulledAt);
+  fs.rmSync(path.join(skills, 'jive', 'history.md'));
+  const result = await install(skills, listed(pulledAt, 'rose'));
+  expect(Result.isSuccess(result)).toBe(true);
+  expect(fs.readFileSync(path.join(skills, 'jive', 'history.md'), 'utf8')).toContain('## A new rule');
+});
+
+test('sections hold only the synced skills, never another skill in the same folder', async () => {
+  const skills = skillsFolder('unsynced', new Date());
+  fs.mkdirSync(path.join(skills, 'workplace-skill'), { recursive: true });
+  fs.writeFileSync(path.join(skills, 'workplace-skill', 'SKILL.md'), '---\nname: workplace-skill\n---\n\n## Its own rule\n- x\n');
+  const read = (names: ReadonlySet<string> | null) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(() => files.sections())).pipe(
+    Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => names, syncedSkills: listed(new Date(), 'fox') })),
+  )));
+  const synced = await read(new Set(['jive']));
+  expect(Result.isSuccess(synced) && synced.success.map((s) => s.skill)).toEqual(['jive']);
+  const unknown = await read(null);
+  expect(Result.isFailure(unknown) && unknown.failure.reason).toContain('the synced list is not known yet');
 });
 
 test('an install on a copy that holds the latest synced edit is written', async () => {
@@ -59,7 +81,7 @@ test('a synced edit from another machine that replaced the installed text fails 
   const skills = skillsFolder('overwritten', new Date());
   const since = Date.now() - 1000;
   const check = (sha: string) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(() => files.confirmSynced({ skill: 'jive', since, afterSha: sha }))).pipe(
-    Effect.provide(SkillFilesLive({ root: skills, syncedSkills: listed(new Date(), 'fox') })),
+    Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => new Set(fs.readdirSync(skills)), syncedSkills: listed(new Date(), 'fox') })),
   )));
   const replaced = await check(shaOf('the text the install wrote'));
   expect(Result.isFailure(replaced) && replaced.failure).toMatchObject({ _tag: 'SkillChangedError', reason: expect.stringContaining('an edit from fox replaced it') });

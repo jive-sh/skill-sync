@@ -37,7 +37,32 @@ export const readCases = (folder: string): Effect.Effect<ReadonlyArray<EvalCase>
 
 export const replayable = (c: EvalCase): boolean => (c.kind === 'action' ? c.action !== undefined : c.intended !== undefined);
 
-/** The next free case file name, `case-NN.json`. Pure. */
+/** Why a case stopped counting: the item of his that contradicts it, when, his words, and how sure Jev was. */
+export interface Retirement {
+  readonly by: string;
+  readonly at: string;
+  readonly quote: string;
+  readonly contradicts: number;
+}
+
+/**
+ * Moves case `id` from `folder` to `retiredFolder`, under the same file name, with `retired` beside its own fields: a
+ * retired case is kept, so what it once required can be read back, and no run reads it. Fails for an id no file holds.
+ */
+export const retireCase = (input: { readonly folder: string; readonly retiredFolder: string; readonly id: string; readonly retired: Retirement }): Effect.Effect<string, CasesError> => Effect.try({
+  try: () => {
+    const file = fs.readdirSync(input.folder).filter((f) => f.endsWith('.json')).find((f) => (JSON.parse(fs.readFileSync(path.join(input.folder, f), 'utf8')) as { readonly id?: unknown }).id === input.id);
+    if (file === undefined) throw new Error(`no case file holds ${input.id}`);
+    fs.mkdirSync(input.retiredFolder, { recursive: true });
+    const kept = { ...(JSON.parse(fs.readFileSync(path.join(input.folder, file), 'utf8')) as object), retired: input.retired };
+    fs.writeFileSync(path.join(input.retiredFolder, file), JSON.stringify(kept, null, 1));
+    fs.rmSync(path.join(input.folder, file));
+    return file;
+  },
+  catch: (e) => new CasesError({ reason: `case ${input.id} could not be retired: ${e instanceof Error ? e.message : String(e)}` }),
+});
+
+/** The next free case file name, `case-NN.json`, past the retired ones too, so a number names one case for good. Pure. */
 export const nextCaseFile = (existing: ReadonlyArray<string>): string => {
   const numbers = existing.flatMap((f) => { const m = /^case-(\d+)\.json$/.exec(f); return m === null ? [] : [Number(m[1])]; });
   return `case-${String(Math.max(0, ...numbers) + 1).padStart(2, '0')}.json`;

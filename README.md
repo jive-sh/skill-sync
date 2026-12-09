@@ -200,14 +200,28 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 - **The platform's own workflow beside it:** the daemon also runs workflow-platform's Retention every hour, first 5
   minutes after it starts. It deletes a finished run's step records once they are 7 days old and none of their step's
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.
+- **Which skills it reads:** only those on the synced list, as the server last sent it to the daemon. A skills folder
+  can also hold skills that never sync (a workplace's own); they are never classified into or changed.
+- **Which changes install:** Judge ranks each candidate against the current text, case by case. A candidate that passes
+  fewer of a case's replies than the current text loses that case, and a candidate that loses any case, or fails the
+  item's own case, never installs. Each winner's outcome says how often chance alone gives a gain that size between two
+  texts that pass equally often (Fisher's exact test, one-sided), so a win within noise reads as one.
+- **Cases his newer words contradict:** after Choose examples, Retire cases asks Jev, for each chosen case, whether the
+  item's own words directly contradict what the case expects. A case Jev finds contradicted (0.8 or more) is moved, not
+  deleted, from `agentic-collaboration/evals/cases/` to `agentic-collaboration/evals/retired/`, with `retired`: the item
+  that contradicts it, when, his words and Jev's probability. A retired case is never tested again, and its number is
+  never given to a new case.
 - **When a failed item runs again:** an item whose run ends without an install waits until something it runs on
-  changes (its text, a skill, Draft or the judge). A failure of a service outside it changes none of those, so it carries
+  changes (its text, a skill, Draft or the judge, or the workflow's code). An item blocked after 10 failed tries goes
+  back to its queue once each time the workflow's code changes, so a release that fixes the step it failed on gives it a
+  run. A failure of a service outside it changes none of those, so it carries
   a retry time instead: a Claude usage limit at the reset its message states (an hour on when it states none), any other
   failure of Jev or the generative model an hour on. The daemon checks every minute and runs the item again once that
   time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). A run Claude or Jev could not do at
-  all (a usage or rate limit, an overload, Jev unreachable, a 408, 429 or 5xx from it, or the model unknown to it) fails
+  all (a usage or rate limit, an overload, Jev unreachable, a 402, 408, 429 or 5xx from it, or the model unknown to it) fails
   with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
-  tries; any other failure of either is one.
+  tries; any other failure of either is one. Classify first checks that a writer is available, and fails the same way
+  when none is, so an item no writer can draft spends no Jev call.
 - **Edits made while a run works:** a run takes minutes, and the skill it changes can be edited meanwhile, by hand or
   by another machine's install pulled here. Install applies the winner's exact replacements to the skill's text as it
   is then, so every edit outside the lines the winner replaces is kept, and runs the rule-deletion check again on that

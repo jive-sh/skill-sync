@@ -9,7 +9,8 @@ import { Jev, JevError, type IJev, type JevAnswers, type JevQuestion } from './i
  */
 export const jevRefused = (input: { readonly status: number; readonly text: string }): JevError | OutsideServiceUnavailable => {
   const reason = `HTTP ${input.status}: ${input.text.slice(0, 600)}`;
-  return input.status === 408 || input.status === 429 || input.status >= 500 || /unknown model/i.test(input.text)
+  // 402: the organization has no TypeSafe credit left, which no item caused; counted as tries, it blocked 15 items on 2026-12-02.
+  return input.status === 402 || input.status === 408 || input.status === 429 || input.status >= 500 || /unknown model/i.test(input.text)
     ? new OutsideServiceUnavailable({ service: 'jev', reason })
     : new JevError({ reason });
 };

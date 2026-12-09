@@ -164,7 +164,16 @@ export class SkillFiles extends Context.Service<SkillFiles, ISkillFiles>()('Skil
 const attempt = <A>(what: string, f: () => A) => Effect.try({ try: f, catch: (e) => new SkillFilesError({ reason: `${what}: ${e instanceof Error ? e.message : String(e)}` }) });
 
 class SkillFolder implements ISkillFiles {
-  constructor(private readonly root: string, private readonly syncedSkills: SyncedSkills, private readonly pullWait: PullWait) {}
+  private readonly root: string;
+  private readonly syncedSkills: SyncedSkills;
+  private readonly syncedNames: SyncedNames;
+  private readonly pullWait: PullWait;
+  constructor(input: { readonly root: string; readonly syncedSkills: SyncedSkills; readonly syncedNames: SyncedNames; readonly pullWait: PullWait }) {
+    this.root = input.root;
+    this.syncedSkills = input.syncedSkills;
+    this.syncedNames = input.syncedNames;
+    this.pullWait = input.pullWait;
+  }
 
   private *syncedEdit(skill: string): Effect.fn.Return<SyncedEdit | null, SkillFilesError> {
     const skills = yield* Effect.tryPromise({ try: this.syncedSkills, catch: (e) => new SkillFilesError({ reason: `the synced list could not be read: ${e instanceof Error ? e.message : String(e)}` }) });
@@ -172,8 +181,12 @@ class SkillFolder implements ISkillFiles {
   }
 
   *sections(): Effect.fn.Return<ReadonlyArray<SkillSection>, SkillFilesError> {
+    // Only the synced skills: a folder that also holds a workplace's own skills gave Jev 255 sections or more to choose
+    // among, which it refuses (HTTP 422), so every Classify on that machine failed (2026-12-09).
+    const synced = this.syncedNames();
+    if (synced === null) return yield* Effect.fail(new SkillFilesError({ reason: 'the synced list is not known yet: the daemon has not heard it from the server' }));
     const skills = yield* attempt('the skills folder could not be listed', () =>
-      fs.readdirSync(this.root).filter((d) => !d.startsWith('.') && fs.existsSync(path.join(this.root, d, 'SKILL.md'))).sort());
+      fs.readdirSync(this.root).filter((d) => synced.has(d) && fs.existsSync(path.join(this.root, d, 'SKILL.md'))).sort());
     const out: SkillSection[] = [];
     for (const skill of skills) out.push(...sectionsOf(skill, (yield* this.skillText(skill)).text));
     return out;
@@ -234,7 +247,10 @@ class SkillFolder implements ISkillFiles {
     if (!landed) return yield* Effect.fail(changed());
     yield* attempt('the change could not be written', () => {
       const history = input.history.trim();
-      if (!fs.readFileSync(historyFile, 'utf8').includes(history)) fs.appendFileSync(historyFile, `\n${history}\n`);
+      // A skill with no history yet gets its first entry: reading it first failed every install on such a skill after its
+      // new text had already landed, so the text changed while the run recorded no install (25 times, 2026-12-07 to 09).
+      const recorded = fs.existsSync(historyFile) ? fs.readFileSync(historyFile, 'utf8') : '';
+      if (!recorded.includes(history)) fs.appendFileSync(historyFile, `\n${history}\n`);
       fs.mkdirSync(path.dirname(exampleFile), { recursive: true });
       fs.writeFileSync(exampleFile, input.example.text);
       fs.writeFileSync(caseFile, input.evalCase.json);
@@ -288,5 +304,8 @@ export interface PullWait {
 /** Two minutes: an edit another machine pushes normally reaches this copy within seconds; one still missing after that is left to the item's next run. */
 const PULL_WAIT: PullWait = { tries: 8, interval: '15 seconds' };
 
-export const SkillFilesLive = (input: { readonly root: string; readonly syncedSkills: SyncedSkills; readonly pullWait?: PullWait }) =>
-  Layer.succeed(SkillFiles, new SkillFolder(input.root, input.syncedSkills, input.pullWait ?? PULL_WAIT));
+/** The names of the skills on the synced list as the daemon last heard it from the server; none before it has. */
+export type SyncedNames = () => ReadonlySet<string> | null;
+
+export const SkillFilesLive = (input: { readonly root: string; readonly syncedSkills: SyncedSkills; readonly syncedNames: SyncedNames; readonly pullWait?: PullWait }) =>
+  Layer.succeed(SkillFiles, new SkillFolder({ root: input.root, syncedSkills: input.syncedSkills, syncedNames: input.syncedNames, pullWait: input.pullWait ?? PULL_WAIT }));

@@ -450,3 +450,13 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   refuses a package or lists one with other bytes.
 - **Belongs in:** jive-abstract-library's deployer (`src/internal/modules/deployer/impl.ts`), with the retry run as a step
   of the release workflow on the workflow platform.
+
+## Watching skill-sync-service's D1 reads against the free daily limit
+- **By hand:** on 2026-12-08 the Jive Cloudflare account read 5.6 million D1 rows, over the free plan's 5 million a
+  day, and D1 refused every query until the 00:00 UTC reset, which took skill syncing and the dashboard down. Nothing
+  warned before the limit; an agent then pulled each query's rows read per day from Cloudflare's D1 analytics by hand
+  to find the cause (jive-sh/skill-sync-service 48db48a).
+- **Should be:** a scheduled step that reads the account's D1 rows read per query each hour, records them, and flags
+  a day on course to pass a set share of the limit, naming the queries that grew.
+- **Belongs in:** a workflow on @jive-sh/workflow-platform run by the skill-sync daemon, reading Cloudflare's analytics
+  through the Cloudflare connector once it is released.

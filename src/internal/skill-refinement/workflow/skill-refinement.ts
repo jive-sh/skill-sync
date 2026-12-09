@@ -80,9 +80,14 @@ export interface SkillRefinementDeps {
 
 const Classified = Schema.Struct({ skill: Schema.String, section: Schema.String, sectionConfidence: Schema.Finite, kind: Schema.String, kindConfidence: Schema.Finite, jevModel: Schema.String });
 const ReplacementAuthorization = Schema.Struct({ removed: Schema.String, quote: Schema.String });
+/**
+ * A sentence a candidate deleted without his yes, whole, for Draft's next round: with the quote of his that contradicts
+ * it when Jev found one, whose replacement still dropped a requirement the quote does not cover.
+ */
+const RejectedRule = Schema.Struct({ removed: Schema.String, contradictedBy: Schema.optionalKey(Schema.String) });
 const Drafted = Schema.Struct({
   skill: Schema.String, draftedOn: Schema.String, file: Schema.String,
-  candidates: Schema.Array(Schema.Struct({ summary: Schema.String, applies: Schema.Boolean, why: Schema.String, authorizations: Schema.optionalKey(Schema.Array(ReplacementAuthorization)) })),
+  candidates: Schema.Array(Schema.Struct({ summary: Schema.String, applies: Schema.Boolean, why: Schema.String, authorizations: Schema.optionalKey(Schema.Array(ReplacementAuthorization)), rejected: Schema.optionalKey(Schema.Array(RejectedRule)) })),
   costUsd: Schema.Finite,
 });
 const Chosen = Schema.Struct({ cases: Schema.Array(Schema.String), considered: Schema.Finite });
@@ -219,6 +224,7 @@ const checkCandidate = (input: {
   });
   yield* recordJevSpend('draft kept rules', asked.model, asked.inputTokens, asked.outputTokens);
   const lost: string[] = [];
+  const rejected: Array<typeof RejectedRule.Type> = [];
   const authorizations: Array<typeof ReplacementAuthorization.Type> = [];
   for (const [i, sentence] of removed.entries()) {
     if ((asked.answers[`kept_${i}`] ?? 0) >= KEPT_REQUIREMENT_CUT) continue;
@@ -227,10 +233,15 @@ const checkCandidate = (input: {
       && (asked.answers[`conflicts_${i}_${j}`] ?? 0) >= DIRECT_CONFLICT_CUT
       && (asked.answers[`scoped_${i}_${j}`] ?? 0) >= SCOPED_REPLACEMENT_CUT,
     );
-    if (quote === undefined) lost.push(sentence);
-    else authorizations.push({ removed: sentence, quote });
+    if (quote !== undefined) {
+      authorizations.push({ removed: sentence, quote });
+      continue;
+    }
+    lost.push(sentence);
+    const contradictedBy = quotes.find((_, j) => (asked.answers[`attributed_${j}`] ?? 0) > 0.5 && (asked.answers[`conflicts_${i}_${j}`] ?? 0) >= DIRECT_CONFLICT_CUT);
+    rejected.push(contradictedBy === undefined ? { removed: sentence } : { removed: sentence, contradictedBy });
   }
-  if (lost.length > 0) return { applies: false, why: `it deletes a rule no synced skill states after it, which needs his yes: "${lost[0]}"${lost.length > 1 ? ` and ${lost.length - 1} more` : ''}`, authorizations };
+  if (lost.length > 0) return { applies: false, why: `it deletes a rule no synced skill states after it, which needs his yes: "${lost[0]}"${lost.length > 1 ? ` and ${lost.length - 1} more` : ''}`, authorizations, rejected };
   return { applies: true, why: 'applies', authorizations };
 });
 
@@ -323,18 +334,27 @@ export const draftPrompt = (input: DraftInput): string => [
 ].filter(Boolean).join('\n\n');
 
 /**
+ * Every rule a candidate was refused for deleting, whole, each with what lets the next candidate keep it: with no quote of
+ * his against it, the sentence stays as it is; with one, only what the quote contradicts may change. Pure.
+ */
+const rejectedRules = (rejected: ReadonlyArray<typeof RejectedRule.Type>): string => rejected.length === 0 ? '' : `
+   It was refused for deleting these ${rejected.length} rules, which no synced skill states after it:${rejected.map((r, k) => r.contradictedBy === undefined
+    ? `\n   ${k + 1}. "${r.removed}" No words of his in the item contradict it: keep this sentence as it is.`
+    : `\n   ${k + 1}. "${r.removed}" His words "${r.contradictedBy}" contradict part of it: change only that part, and keep every other requirement of the sentence in the text that replaces it.`).join('')}`;
+
+/**
  * Draft's next prompt in a run whose candidates did not win: the same item and case, the candidates tried, and why each
  * reply failed, for new candidates only; the case stays as the first round wrote it, so a candidate is never measured
  * against an easier one. Pure.
  */
 export const reviseDraftPrompt = (input: DraftInput & {
   readonly evalCase: DraftReply['eval_case'];
-  readonly tried: ReadonlyArray<{ readonly summary: string; readonly why: string }>;
+  readonly tried: ReadonlyArray<{ readonly summary: string; readonly why: string; readonly rejected?: ReadonlyArray<typeof RejectedRule.Type> }>;
   readonly whyNoneWon: string;
 }): string => [
   ...draftContext(input),
   `The A/B case every candidate is tested on, which a winner must pass:\n${JSON.stringify(input.evalCase, null, 1)}`,
-  `The candidates already tried for this item:\n${input.tried.map((t, i) => `${i + 1}. ${t.summary} (${t.why})`).join('\n')}`,
+  `The candidates already tried for this item:\n${input.tried.map((t, i) => `${i + 1}. ${t.summary} (${t.why})${rejectedRules(t.rejected ?? [])}`).join('\n')}`,
   `Why none of them won: ${input.whyNoneWon}`,
   'Each failure above is a judge\'s reason for one reply written under one version of the skill: the current text or a candidate. A failure every version shares comes from text they all keep, which can be a rule other than the one the feedback names.'
     + ` Find the rules in the skill text that produce the failures, and write ${CANDIDATES} new candidate changes that remove them, ${EDITS_ASKED}`,

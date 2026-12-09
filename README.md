@@ -206,6 +206,10 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   fewer of a case's replies than the current text loses that case, and a candidate that loses any case, or fails the
   item's own case, never installs. Each winner's outcome says how often chance alone gives a gain that size between two
   texts that pass equally often (Fisher's exact test, one-sided), so a win within noise reads as one.
+- **Rules a candidate deletes:** a candidate whose change deletes a sentence no synced skill states after it never
+  applies, unless his own words quoted in the item directly contradict it and the replacement keeps the rest. Its draft
+  file records every such sentence whole under `rejected`, with his quote when one contradicts part of it, and the next
+  Draft round is given each of them: keep it as it is, or change only the part his words contradict.
 - **Cases his newer words contradict:** after Choose examples, Retire cases asks Jev, for each chosen case, whether the
   item's own words directly contradict what the case expects. A case Jev finds contradicted (0.8 or more) is moved, not
   deleted, from `agentic-collaboration/evals/cases/` to `agentic-collaboration/evals/retired/`, with `retired`: the item

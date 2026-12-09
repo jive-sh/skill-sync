@@ -553,6 +553,9 @@ test("a candidate that deletes a rule no synced skill states after it is never t
   expect(outcomesOf(folders)[0]).toBe('after 2 drafts, no candidate applies: it deletes a rule no synced skill states after it, which needs his yes: "Reply before any tool call"');
   expect(keptAsked[0]).toContain('Reply before any tool call');
   expect(drafts[1]).toContain('it deletes a rule no synced skill states after it');
+  // The next round sees the deleted rule whole, and that no words of his allow deleting it.
+  expect(drafts[1]).toContain('It was refused for deleting these 1 rules');
+  expect(drafts[1]).toMatch(/1\. "Reply before any tool call[^"]*" No words of his in the item contradict it: keep this sentence as it is\./);
   expect(replies).toBe(0);
   expect(fs.readFileSync(skillFile, 'utf8')).toBe(before);
   void service.runtime.dispose();
@@ -631,6 +634,8 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
     const draft = JSON.parse(fs.readFileSync(path.join(folders.local, 'runs', installed.run, 'draft.json'), 'utf8'));
     expect(draft.checks[0]).toMatchObject({ applies: true, authorizations: [authorization] });
     expect(draft.checks[1]).toMatchObject({ applies: false, why: expect.stringContaining('needs his yes') });
+    // His quote contradicts the rule, but the replacement also dropped the goal: the record says which quote, for the next round.
+    expect(draft.checks[1].rejected).toEqual([{ removed: expect.stringContaining("every thread's blocker is in this reply"), contradictedBy: quote }]);
   } finally {
     void service.runtime.dispose();
   }
@@ -788,3 +793,18 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
     void service.runtime.dispose();
   }
 }, 12_000);
+
+test('a later Draft round sees every rule a candidate was refused for deleting, whole, with what keeps each', () => {
+  const rules = Array.from({ length: 9 }, (_, i) => `Rule ${i + 1} requires the agent to do thing ${i + 1}`);
+  const prompt = reviseDraftPrompt({
+    itemText: 'item', section: 's', sectionConfidence: 1, kind: 'new', notes: '', examples: [], skill: 'agentic-collaboration', skillText: 'text',
+    evalCase: { his_question: 'q', original_reply: 'r', his_reaction: 'x', state_before: [], wanted: 'w', went_wrong: 'g' },
+    tried: [{ summary: 'moves blockers to the doc', why: `it deletes a rule no synced skill states after it, which needs his yes: "${rules[0]}" and 8 more`,
+      rejected: rules.map((removed, i) => (i === 0 ? { removed, contradictedBy: 'only put blockers in the doc' } : { removed })) }],
+    whyNoneWon: 'none applied',
+  });
+  for (const rule of rules) expect(prompt).toContain(`"${rule}"`);
+  expect(prompt).toContain('It was refused for deleting these 9 rules');
+  expect(prompt).toContain('1. "Rule 1 requires the agent to do thing 1" His words "only put blockers in the doc" contradict part of it: change only that part, and keep every other requirement of the sentence in the text that replaces it.');
+  expect(prompt).toContain('9. "Rule 9 requires the agent to do thing 9" No words of his in the item contradict it: keep this sentence as it is.');
+});

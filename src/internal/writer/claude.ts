@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { WriterError, type WriterBackend, type Written } from './interface';
 import { accountAvailability, unavailable } from './selection';
-import { claude } from '../agents/claude';
+import { claude, claudeConfigDirEnv } from '../agents/claude';
 import { homedir } from 'node:os';
 
 /** Claude's own words where it could not do the work: "You've hit your weekly limit · resets 6am (UTC)", a 429, a 529. */
@@ -90,9 +90,10 @@ export const claudeWriter = (config: WriterConfig): WriterBackend => new ClaudeC
  * The service's own environment with the account set, and none of the variables a running Claude Code session gives the
  * processes it starts: a call made from inside a session would otherwise act as part of it.
  */
-const childEnv = (claudeConfigDir: string): Record<string, string> => {
+export const childEnv = (claudeConfigDir: string, home = homedir()): Record<string, string> => {
   const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !k.startsWith('CLAUDE_CODE') && k !== 'CLAUDECODE') env[k] = v;
-  env["CLAUDE_CONFIG_DIR"] = claudeConfigDir;
-  return env;
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined && !k.startsWith('CLAUDE_CODE') && k !== 'CLAUDECODE' && k !== 'CLAUDE_CONFIG_DIR') env[k] = v;
+  }
+  return { ...env, ...claudeConfigDirEnv(claudeConfigDir, home) };
 };

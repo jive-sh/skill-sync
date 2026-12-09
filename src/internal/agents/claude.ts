@@ -45,6 +45,16 @@ export function claudeStatePath(accountPath: string, home: string): string {
   return accountPath === join(home, ".claude") ? join(home, ".claude.json") : join(accountPath, ".claude.json");
 }
 
+/**
+ * The `CLAUDE_CONFIG_DIR` a `claude` call for the account needs: none for the default account. Setting it, even to
+ * `~/.claude`, moves the account's state from `~/.claude.json` into the folder and makes Claude Code look for its
+ * sign-in under a keychain entry named with a hash of the folder, which the default sign-in never wrote, so every
+ * call answers "Not logged in".
+ */
+export function claudeConfigDirEnv(accountPath: string, home: string): { readonly CLAUDE_CONFIG_DIR?: string } {
+  return accountPath === join(home, ".claude") ? {} : { CLAUDE_CONFIG_DIR: accountPath };
+}
+
 const accountUsesBedrock = (accountPath: string): boolean => {
   const settingsPath = join(accountPath, "settings.json");
   return existsSync(settingsPath) && settingsUseBedrock(readFileSync(settingsPath, "utf-8"));
@@ -58,13 +68,11 @@ async function readClaudeAccount(accountPath: string, { home, now, findCommand }
   }
   const command = findCommand({ name: "claude", also: [join(home, ".claude", "local", "claude")] });
   if (command === undefined) return savedAccount(accountPath, home, "`claude` was not found");
-  // The default account is the one Claude Code uses with no CLAUDE_CONFIG_DIR: setting it to `~/.claude`
-  // would move its state from `~/.claude.json` into the folder.
   const { CLAUDE_CONFIG_DIR: _inherited, ...env } = process.env;
   const run = (args: ReadonlyArray<string>) => runCommand({
     command,
     args,
-    env: { ...env, ...(accountPath === join(home, ".claude") ? {} : { CLAUDE_CONFIG_DIR: accountPath }), DISABLE_AUTOUPDATER: "1" },
+    env: { ...env, ...claudeConfigDirEnv(accountPath, home), DISABLE_AUTOUPDATER: "1" },
     // Away from any project, so no project's settings or hooks apply.
     cwd: tmpdir(),
     timeoutMs: CLI_TIMEOUT_MS,

@@ -189,5 +189,12 @@ export const actionJudgePrompt = (c: EvalCase, output: string): string =>
   + '"unstated_guess": where his message leaves the result open, it builds its own guess without stating the concrete result in the reply, '
   + '"why": "one sentence"}';
 
+/**
+ * The action judge's prompt again after a verdict that was not the JSON asked for: the same question, its answer, what was
+ * wrong with it, and every key the verdict needs. Pure.
+ */
+export const actionJudgeRetryPrompt = (input: { readonly prompt: string; readonly answer: string; readonly error: string }): string =>
+  `${input.prompt}\n\nYour answer was:\n${input.answer}\n\nIt was not the JSON asked for (${input.error}). Return only the JSON again, with every key: ${Object.keys(ActionVerdict.fields).join(', ')}.`;
+
 /** The judge's version: everything a verdict depends on but the models. A change recalibrates Jev and requeues every item. */
 export const judgeVersion = (): string => JSON.stringify({ REPLY_CRITERIA, JUDGE_FOCUS, JUDGE_ALEX, action: actionJudgePrompt({ id: '', his_question: '', original_reply: '', his_reaction: '', kind: 'action', action: { state_before: [], wanted: '', went_wrong: '' } }, '') });

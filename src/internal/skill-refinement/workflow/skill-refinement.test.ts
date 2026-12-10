@@ -740,6 +740,108 @@ test('an item that hit a usage limit waits until the reset the limit states, the
   void service.runtime.dispose();
 }, 150_000);
 
+test('an item no writer could take stays held through skill edits until a writer is free, then runs again', async () => {
+  const folders = setUp('held-for-writer');
+  const skillFile = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+  let clock = Date.now() / 1000;
+  const reset = clock + 5 * 3600;
+  let limited = true;
+  const claude: WriterBackend = {
+    tool: 'claude', model: 'claude-opus-5-5',
+    async available() { return limited ? { available: false, retryAt: reset, reason: 'usage limit' } : { available: true }; },
+    *write(input) { return yield* fakeWriter.write(input); },
+  };
+  // The reading is cached for 15 seconds: the test's clock drives it.
+  const writers = selectWriter([claude], () => clock);
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
+    Layer.mergeAll(
+      Layer.succeed(Jev, fakeJev),
+      Layer.succeed(Writer, writers.writer),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }] }),
+    ),
+    () => false,
+    writers,
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(outcomesOf(folders)[0]).toContain('writers unavailable: claude usage limit retry at');
+
+    // Another machine's edit to a synced skill changes what the item runs on, but no writer is free before the reset: it stays held.
+    fs.appendFileSync(skillFile, '\n- An edit pulled from another machine.\n');
+    clock += 60;
+    await service.wakeDueRetries();
+    service.platform.wakes.wakePicksOf(WORKFLOW, 'test');
+    await Bun.sleep(3000);
+    expect(outcomesOf(folders)).toHaveLength(1);
+
+    // Once a writer is free, before the reset too, the edit reaches it and it runs again.
+    limited = false;
+    clock += 60;
+    service.platform.wakes.wakePicksOf(WORKFLOW, 'test');
+    const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
+    for (let waited = 0; !fs.existsSync(record) && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(fs.existsSync(record)).toBe(true);
+  } finally {
+    void service.runtime.dispose();
+  }
+}, 150_000);
+
+/** A service whose Opus action judge leaves "unstated_guess" out of its first `dropped` verdicts in Judge. */
+const droppingJudge = (folders: ReturnType<typeof setUp>, dropped: number) => {
+  const retries: string[] = [];
+  let left = dropped;
+  const writer: IWriter = { *write(input) {
+    const written = yield* fakeWriter.write(input);
+    if (!input.prompt.startsWith('Grade what an agent decided')) return written;
+    if (input.prompt.includes('Your answer was:')) retries.push(input.prompt);
+    // Calibration grades the originals first; only Judge's grades of A/B replies drop the key.
+    if (left > 0 && fs.existsSync(path.join(folders.local, 'runs')) && fs.readdirSync(path.join(folders.local, 'runs')).some((r) => fs.existsSync(path.join(folders.local, 'runs', r, 'replies.json')))) {
+      left--;
+      const { unstated_guess: _, ...rest } = JSON.parse(written.text) as Record<string, unknown>;
+      return { ...written, text: JSON.stringify(rest) };
+    }
+    return written;
+  } };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+  );
+  return { service, retries };
+};
+
+test('an action verdict missing a key goes back to the judge once with what was wrong, and the run goes on', async () => {
+  const folders = setUp('verdict-missing-key');
+  const { service, retries } = droppingJudge(folders, 1);
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(outcomesOf(folders)[0]).toContain('installed in agentic-collaboration');
+    expect(retries).toHaveLength(1);
+    expect(retries[0]).toContain('Missing key');
+    expect(retries[0]).toContain('with every key: does_what_he_wanted, adds_unasked, keeps_what_he_rejected, unstated_guess, why');
+  } finally {
+    void service.runtime.dispose();
+  }
+}, 90_000);
+
+test('an action verdict still missing a key after its one retry fails Judge as before: a missing key never counts as a pass', async () => {
+  const folders = setUp('verdict-missing-key-twice');
+  const { service, retries } = droppingJudge(folders, 2);
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(outcomesOf(folders)[0]).toMatch(/the action judge's verdict on .* was not the JSON asked for: Missing key/);
+    expect(retries).toHaveLength(1);
+  } finally {
+    void service.runtime.dispose();
+  }
+}, 90_000);
+
 test('a Claude limit restarts the comparison on Codex and only a calibrated action judge can finish it', async () => {
   const folders = setUp('alternate-writer');
   const made: Record<string, number> = {};

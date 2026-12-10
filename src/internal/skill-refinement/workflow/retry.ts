@@ -53,6 +53,15 @@ export const retryInput = (input: { readonly outcomes: ReadonlyArray<Outcome>; r
   return heldAt(input.now);
 };
 
+/**
+ * Until when an item whose run ended with `outcome` needs a writer back: the retry time of a failure no writer could
+ * take (a usage limit, or every writer unavailable); 0 for any other outcome. Pure.
+ */
+export const writerHeldUntil = (outcome: Outcome): number => {
+  if (!/hit your .*limit|usage limit|writers unavailable/i.test(outcome.why)) return 0;
+  return retryAt(outcome) ?? 0;
+};
+
 /** Older daemon versions parked items against a single writer. A different available writer can take them now. */
 export const canRetryWithAlternate = (outcome: Outcome, writers: ReadonlyArray<string> | undefined) => {
   if (writers === undefined || !/hit your .*limit|usage limit|rate limit/i.test(outcome.why)) return false;

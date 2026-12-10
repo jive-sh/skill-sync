@@ -40,10 +40,10 @@ import { Jev, type YesNoQuestion } from '../jev/interface';
 import { Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, SkillFiles, type SkillSection } from '../skills/skill-text';
-import { actionJudgePrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, retireCase, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
+import { actionJudgePrompt, actionJudgeRetryPrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, retireCase, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, retiredCasesFolder, runFolder, type WorkflowFolders } from '../paths';
-import { canRetryWithAlternate, retryAt, retryInput, type Outcome as NotedOutcome } from './retry';
+import { canRetryWithAlternate, retryAt, retryInput, writerHeldUntil, type Outcome as NotedOutcome } from './retry';
 
 export const WORKFLOW = 'Skill refinement';
 /** What the workflow does, in a line: its definition's description and the dashboard's top level. */
@@ -541,10 +541,21 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   /** The judge's version: its questions, the rule that scores them, and the cases it is calibrated on. */
   const judgeFingerprint = (cases: ReadonlyArray<typeof EvalCase.Type>, model: string) => shaOf(JSON.stringify({ judge: judgeVersion(), model, cases: cases.map((c) => [c.id, c.original_reply]) }));
 
-  /** The Opus judge's grade of one plan and reply for an action case, its spend on the step's record. */
+  /**
+   * The Opus judge's grade of one plan and reply for an action case, its spend on the step's record. A verdict that is not
+   * the JSON asked for goes back to the judge once with what was wrong: on agenticloud, 2026-12-09, 8 Judge steps failed
+   * on a verdict without "unstated_guess", each discarding its run's A/B replies. A key still missing fails as before;
+   * it is never read as false.
+   */
   const actionGrade = (writer: IWriter, input: { readonly id: string; readonly c: typeof EvalCase.Type; readonly reply: string }) => Effect.gen(function* () {
-    const graded = yield* writeWithSpend(writer, input.id, { system: 'You grade one agent\'s plan and reply. Return only the JSON asked for.', prompt: actionJudgePrompt(input.c, input.reply) });
-    return yield* Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(ActionVerdict))(jsonIn(graded.text)), (e) => `the action judge's verdict on ${input.c.id} was not the JSON asked for: ${e.message}`);
+    const system = 'You grade one agent\'s plan and reply. Return only the JSON asked for.';
+    const prompt = actionJudgePrompt(input.c, input.reply);
+    const decode = (text: string) => Effect.mapError(Schema.decodeUnknownEffect(Schema.fromJsonString(ActionVerdict))(jsonIn(text)), (e) => `the action judge's verdict on ${input.c.id} was not the JSON asked for: ${e.message}`);
+    const graded = yield* writeWithSpend(writer, input.id, { system, prompt });
+    const first = yield* Effect.result(decode(graded.text));
+    if (Result.isSuccess(first)) return first.success;
+    const again = yield* writeWithSpend(writer, `${input.id} again`, { system, prompt: actionJudgeRetryPrompt({ prompt, answer: graded.text, error: first.failure }) });
+    return yield* decode(again.text);
   });
 
   const gradeOriginals = (writer: IWriter, cases: ReadonlyArray<EvalCase>) =>
@@ -795,6 +806,16 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
           yield* writeJson(file, unlocked);
         }
         const retry = retryInput({ outcomes, now, unlocked });
+        // An item no writer could take waits for the reset its failure states while still no writer is free: a skill edit
+        // changes its inputs, but no run can make progress before then. On panda, 2026-12-09, each edit reopened all 69
+        // usage-limited items, 3,324 Classify failures in a day.
+        const held = writers !== undefined && writers.length === 0 && newest !== undefined && writerHeldUntil(newest) > now
+          ? (yield* deps.platform.tasks.statusOf({ workflow: WORKFLOW, item: id })).noted.inputs
+          : null;
+        if (held !== null) {
+          out.set(id, { fingerprint: held });
+          continue;
+        }
         // The workflow's code is one of its inputs: a release that fixes a step gives an item blocked for nothing new a run.
         out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}\ncode ${code}${retry === null ? '' : `\nretry at ${retry}`}`) });
       }

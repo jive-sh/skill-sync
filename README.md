@@ -202,6 +202,8 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.
 - **Which skills it reads:** only those on the synced list, as the server last sent it to the daemon. A skills folder
   can also hold skills that never sync (a workplace's own); they are never classified into or changed.
+- **The action judge's verdicts:** a verdict that is not the JSON asked for (a key left out) goes back to the Opus judge
+  once, with what was wrong and every key it needs; one still wrong fails Judge as before, never read as a pass.
 - **Which changes install:** Judge ranks each candidate against the current text, case by case. A candidate that passes
   fewer of a case's replies than the current text loses that case, and a candidate that loses any case, or fails the
   item's own case, never installs. Each winner's outcome says how often chance alone gives a gain that size between two
@@ -221,7 +223,9 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   run. A failure of a service outside it changes none of those, so it carries
   a retry time instead: a Claude usage limit at the reset its message states (an hour on when it states none), any other
   failure of Jev or the generative model an hour on. The daemon checks every minute and runs the item again once that
-  time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). A run Claude or Jev could not do at
+  time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). An item no writer could take (a usage
+  limit, or every writer unavailable) stays held until that time while still no writer is free, even when a skill it
+  runs on changes; once a writer is free it runs on the change at once. A run Claude or Jev could not do at
   all (a usage or rate limit, an overload, Jev unreachable, a 402, 408, 429 or 5xx from it, or the model unknown to it) fails
   with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
   tries; any other failure of either is one. Classify first checks that a writer is available, and fails the same way

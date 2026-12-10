@@ -495,3 +495,30 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** the organization's deploy calls it after each push that changes the list, and records its answer.
 - **Belongs in:** jive-sh-organization's deploy (an after-deploy function), or jive-abstract-organization's deployer if
   the trust list moves into the abstract.
+
+## Reading back an organization's server after its deploy
+- **By hand:** after each jive-sh-organization deploy on 2026-12-10 (0.10.4 to 0.11.0), an agent read the live server
+  with the deploy key and a scratch script: its connections, every connector mount's `connection:offers`, the npm trust
+  batch, and each installed workflow's `workflows:get` with the package version it came from. The deploy job reports
+  success once its push and registration calls return, so nothing else checks that each one answers.
+- **Should be:** the deploy reads back what it installed, every connector mount and every workflow installed.ts names at
+  the version package.json pins, and fails when one doesn't answer.
+- **Belongs in:** jive-abstract-organization's `jive:cicd:deploy` hook, after it registers the workflows.
+
+## An organization's deploy test runs only by hand
+- **By hand:** jive-sh-organization's deploy test (`bun run test`) pushes the organization to a freshly started local
+  Convex backend and checks what each kind of caller can reach. The organization's audit hook runs only `tsc`, so CI
+  never runs it. On 2026-12-10 agents ran it by hand against backends a scratch script started on 127.0.0.1, because
+  `convex dev` starts its local backend on every interface. That is how a push timing out on a cold backend was found.
+- **Should be:** the audit starts a fresh local backend on 127.0.0.1, runs the deploy test against it and stops it, so
+  such a push fails the build.
+- **Belongs in:** jive-abstract-organization's `jive:cicd:audit` hook, for every organization.
+
+## Removing nested copies of jive-abstract-connector from an organization's lockfile
+- **By hand:** when the connectors moved to a new jive-abstract-connector, bun kept the old version nested under each
+  provider abstract that depends on it by range (96 lines of jive-sh-organization's bun.lock on 2026-12-10), so the
+  server bundled two copies of the abstract. An agent deleted those lines, reinstalled and checked that one copy was
+  left.
+- **Should be:** an organization never ships a second copy: its install or audit finds one and fails or removes it.
+- **Belongs in:** jive-abstract-organization's audit hook and its dependency preparation, which jive-sh/jive's
+  prepare-dependency-lock action runs.

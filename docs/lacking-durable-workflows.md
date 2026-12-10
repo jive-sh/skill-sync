@@ -35,6 +35,14 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** nothing further once every machine is on 0.4.5. No workflow can reach the older versions.
 - **Belongs in:** this list until each machine has upgraded.
 
+## Laptop upgrades for Jive and agenticloud-connect
+- **By hand:** upgrading `@jive-sh/jive` and `@ozyman42/agenticloud-connect` on a laptop requires reaching
+  the machine, running each package's installer, and checking both installed versions.
+- **Should be:** the machine's daemon detects new releases and upgrades both packages locally, without
+  prompting the person using the laptop. It preserves the existing Jive session and T3 pairing.
+- **Belongs in:** the machine's `jive-daemon` in `@jive-sh/jive`, using the shared upgrade machinery in
+  `jive-abstract-library` and the release and install path for each package.
+
 ## Signing agent socket moves between ozy-cli versions
 - **By hand:** after a reboot, git commit signing and GitHub pushes failed because git's `gpg.ssh.program` and
   `~/.ssh/config`'s `IdentityAgent` pointed at the socket path of the globally installed ozy-cli 0.4.9, while

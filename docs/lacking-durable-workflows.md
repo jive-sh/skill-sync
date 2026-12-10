@@ -476,3 +476,22 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** a step that turns each such item into one decision for him (the rule, the item's words, the
   candidate's replacement) in the blockers doc, and requeues the item with his answer as its new input.
 - **Belongs in:** the Skill refinement workflow (`src/internal/skill-refinement/workflow/skill-refinement.ts`).
+
+## Restarting jive-daemon on agentic-workspace after the T3 server restarts
+- **By hand:** on 2026-12-10 at about 06:05 UTC, jive-ssh-sign failed on agentic-workspace with "jive's daemon is not
+  running". Only root's jive-daemon was running. The daemon for /Users/alex, which serves its jive-daemon.sock and
+  signing-agent.sock, had stopped around a T3 server restart, and nothing started it again. The documented fix,
+  `jive upgrade`, can't run as that user, because jive is installed in root's /opt/bun-global. An agent started
+  `/opt/bun-global/node_modules/@jive-sh/jive/bin/jive-daemon` by hand with `setsid` at 06:07.
+- **Should be:** every user who signs with Jive on a machine has jive-daemon registered to start at login and restart on
+  exit (a systemd user unit on Linux), whichever user installed the package.
+- **Belongs in:** `@jive-sh/jive`'s daemon registration (the installer in jive-abstract-library), and the machine setup
+  that installs jive for each user.
+
+## Enrolling npm trust grants after the target list changes
+- **By hand:** jive-sh-organization's `npmTrust:syncApprovedGrants` makes the exact publish grants the trusted-publishing
+  batch needs from `src/convex/npmTrustTargets.json`, but no deploy step calls it. After 0.10.1 changed the list on
+  2026-12-10, an agent ran it with a deploy key (`{"added":21,"packages":33}`), as another agent did on 2026-12-04.
+- **Should be:** the organization's deploy calls it after each push that changes the list, and records its answer.
+- **Belongs in:** jive-sh-organization's deploy (an after-deploy function), or jive-abstract-organization's deployer if
+  the trust list moves into the abstract.

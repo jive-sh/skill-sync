@@ -1,11 +1,15 @@
 import { expect, test } from 'bun:test';
-import { runManagedWorker } from './managed-worker-loop';
+import { Data } from 'effect';
+import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
+
+const unlogged = { onFailing: () => {}, onRecovered: () => {} };
 
 test('an unavailable token pauses the worker and recovery drains feedback and runs steps', async () => {
   const stop = new AbortController();
   const calls: string[] = [];
   let turns = 0;
   await runManagedWorker({
+    ...unlogged,
     signal: stop.signal,
     wait: async () => { calls.push('wait'); },
     connect: async () => {
@@ -22,10 +26,87 @@ test('an unavailable token pauses the worker and recovery drains feedback and ru
   expect(calls).toEqual(['unavailable', 'wait', 'remote', 'work']);
 });
 
+test('a connect failure is reported with its cause once per change: first failure, another reason, recovery', async () => {
+  const stop = new AbortController();
+  const outcomes = ['old daemon', 'old daemon', 'daemon not running', 'connected', 'daemon not running', 'daemon not running'];
+  const reported: string[] = [];
+  let waits = 0;
+  await runManagedWorker({
+    signal: stop.signal,
+    wait: async () => { waits += 1; },
+    connect: async () => {
+      const outcome = outcomes.shift();
+      if (outcomes.length === 0) stop.abort();
+      if (outcome !== 'connected') throw new Error(String(outcome));
+      return { sendFeedback: async () => ({ task: 'remote' }), workOnce: async () => false };
+    },
+    deliverNext: async () => false,
+    onUnavailable: () => {},
+    onFailing: ({ operation, cause }) => { reported.push(`${operation} failing: ${cause}`); },
+    onRecovered: ({ operation, lastFailure }) => { reported.push(`${operation} recovered after: ${lastFailure}`); },
+  });
+  expect(reported).toEqual([
+    'connection failing: old daemon',
+    'connection failing: daemon not running',
+    'connection recovered after: daemon not running',
+    'connection failing: daemon not running',
+  ]);
+  // Every failed connect still waits and retries as before; only the reporting is once per change.
+  expect(waits).toBe(5);
+});
+
+test('feedback and work failures are each reported with their cause once per change, and their recoveries', async () => {
+  const stop = new AbortController();
+  const feedback = ['intake HTTP 500', 'intake HTTP 500', 'no task named', 'ok', 'ok', 'intake HTTP 500'];
+  const work = ['ok', 'take timed out', 'take timed out', 'ok', 'budgets failed', 'ok'];
+  const reported: string[] = [];
+  const unavailable: string[] = [];
+  const outcome = (list: string[]) => {
+    const next = list.shift();
+    if (next !== 'ok') throw new Error(String(next));
+  };
+  await runManagedWorker({
+    signal: stop.signal,
+    wait: async () => {},
+    connect: async () => ({
+      sendFeedback: async () => ({ task: 'remote' }),
+      workOnce: async () => {
+        if (work.length === 1) stop.abort();
+        outcome(work);
+        return false;
+      },
+    }),
+    deliverNext: async () => { outcome(feedback); return true; },
+    onUnavailable: (operation) => { unavailable.push(operation); },
+    onFailing: ({ operation, cause }) => { reported.push(`${operation} failing: ${cause}`); },
+    onRecovered: ({ operation, lastFailure }) => { reported.push(`${operation} recovered after: ${lastFailure}`); },
+  });
+  expect(reported).toEqual([
+    'feedback failing: intake HTTP 500',
+    'work failing: take timed out',
+    'feedback failing: no task named',
+    'feedback recovered after: no task named',
+    'work recovered after: take timed out',
+    'work failing: budgets failed',
+    'feedback failing: intake HTTP 500',
+    'work recovered after: budgets failed',
+  ]);
+  // The existing per-failure signal still fires on every failure.
+  expect(unavailable).toEqual(['feedback', 'feedback', 'work', 'feedback', 'work', 'work', 'feedback']);
+});
+
+test("a failure's wrapped cause is described with it, as the platform's failed call keeps it off its fields", () => {
+  class PlatformCallFailed extends Data.TaggedError('PlatformCallFailed')<{ readonly call: string; readonly cause: unknown }> {}
+  expect(describeManagedFailure(new PlatformCallFailed({ call: 'take', cause: new Error('the managed deployment answered /api/mutation with HTTP 502, not JSON') })))
+    .toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
+  expect(describeManagedFailure(new Error('plain'))).toBe('plain');
+});
+
 test('feedback failure keeps the outbox retryable and does not block existing managed tasks', async () => {
   const stop = new AbortController();
   const calls: string[] = [];
   await runManagedWorker({
+    ...unlogged,
     signal: stop.signal,
     wait: async () => { throw new Error('should already be stopped'); },
     connect: async () => ({

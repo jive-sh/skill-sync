@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { managedDeploymentFetch } from './managed-deployment-fetch';
 import { managedWorkerCredentials } from './managed-worker-credentials';
 import type { runManagedTurn } from 'skill-sync-managed-runtime';
 import type { startSkillRefinement } from './service';
@@ -23,7 +24,7 @@ export const managedDaemon = ({ home, machine, signal }: {
     workOnce: async ({ deployment, token, filesForRun, config, live }: TurnInput) => {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       return run({
-        deployment, token, filesForRun, worker: machine,
+        deployment, token, filesForRun, worker: machine, request: managedDeploymentFetch,
         skillsRoot: config.folders.skills,
         cacheRoot: join(config.folders.local, 'managed-worker'),
         syncedSkills: live.syncedSkills,

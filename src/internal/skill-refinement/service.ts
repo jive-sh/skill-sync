@@ -27,7 +27,7 @@ import { importLegacyFeedback } from './feedback/import-legacy';
 import { makeFeedbackOutbox, type FeedbackToSend } from './feedback/outbox';
 import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedWorkerFiles } from './managed-worker-files';
-import { runManagedWorker } from './managed-worker-loop';
+import { runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { JevLive } from './jev/impl';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
@@ -213,6 +213,14 @@ export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'synce
 const FIGURES_HOURS = 24;
 /** A runner whose heartbeat is older than this is gone, whatever its process does now. */
 const RUNNER_HEARTBEAT_STALE_MS = 60_000;
+/** How long the managed worker waits after a failed connect, and after a turn with nothing to send or work on. */
+const MANAGED_WORKER_WAIT_SECONDS = 5;
+/** Each managed worker operation's log wording: what failed, what the worker does next, and what ends the failure. */
+const MANAGED_WORKER_LOG: Record<ManagedOperation, { readonly failed: string; readonly next: string; readonly recovered: string }> = {
+  connection: { failed: 'could not connect', next: `it tries again in ${MANAGED_WORKER_WAIT_SECONDS} seconds`, recovered: 'connected' },
+  feedback: { failed: 'could not deliver feedback', next: 'the item stays queued on this machine and is sent again on its next turn', recovered: 'delivered feedback' },
+  work: { failed: 'could not take a turn of managed work', next: 'it tries again on its next turn', recovered: 'took a turn of managed work' },
+};
 
 /** The running workflow, as the daemon uses it. */
 export interface SkillRefinementRunner {
@@ -323,7 +331,7 @@ export const startSkillRefinement = async (input: {
     const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills, syncedNames: input.syncedNames };
     void runManagedWorker({
       signal: managed.signal,
-      wait: async () => { await Bun.sleep(5_000); },
+      wait: async () => { await Bun.sleep(MANAGED_WORKER_WAIT_SECONDS * 1000); },
       deliverNext: outbox.deliverNext,
       connect: async () => {
         const connection = await managed.connect();
@@ -346,6 +354,13 @@ export const startSkillRefinement = async (input: {
       },
       onUnavailable: (operation) => {
         if (operation === 'connection') managedOutbox = undefined;
+      },
+      onFailing: ({ operation, cause }) => {
+        const log = MANAGED_WORKER_LOG[operation];
+        console.error(`[skill refinement] the managed worker ${log.failed}: ${cause}; ${log.next}; this failure is logged again only when its reason changes or the worker recovers`);
+      },
+      onRecovered: ({ operation, lastFailure }) => {
+        console.log(`[skill refinement] the managed worker ${MANAGED_WORKER_LOG[operation].recovered} again, after failing: ${lastFailure}`);
       },
     }).catch(() => {
       console.error('skill refinement: the managed worker stopped');

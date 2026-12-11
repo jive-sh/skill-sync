@@ -196,7 +196,16 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files. A confirmed
   managed installation of feedback acknowledged to this machine allows it to drain active local runs and copy the
   pending intake into the managed outbox in one transaction. The original intake files and SQLite history stay on
-  the machine.
+  the machine. Grants need jive-daemon 0.23.0 or later, the first with the worker grant request.
+- **Managed worker failures in the log:** connecting (getting a grant), delivering feedback and taking a turn of managed
+  work each log their failure with its cause: on the first failure, when the reason changes, and once when that
+  operation succeeds again, never on every retry. A failed connect is retried in 5 seconds; undelivered feedback stays
+  queued on the machine and a failed turn is retried, both on the worker's next turn. A cause is jive-daemon's own
+  reason (not running, refused, or a release without the request), or the managed deployment's path and HTTP status
+  with the `code` and `message` of a JSON error, never the deployment's raw answer, which could hold anything. For
+  example: `[skill refinement] the managed worker could not connect: jive-daemon could not read the GetWorkerToken
+  request ("the daemon could not read that request"); jive-daemon before 0.23.0 does not have that request; it tries
+  again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers`.
 - **The platform's own workflow beside it:** the daemon also runs workflow-platform's Retention every hour, first 5
   minutes after it starts. It deletes a finished run's step records once they are 7 days old and none of their step's
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.

@@ -5,11 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { managedDaemon } from './managed-daemon';
+import { describeManagedFailure } from './managed-worker-loop';
 
-test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflow and takes a turn with a fresh Jive grant', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
-  const jive = join(home, '.jive');
-  mkdirSync(jive);
+/** A jive-daemon on `jive`'s socket that grants every worker token request; `grants` holds each request. */
+const startGrantingDaemon = async (jive: string) => {
   const grants: unknown[] = [];
   const server = createServer(socket => {
     createInterface({ input: socket }).once('line', line => {
@@ -26,6 +25,20 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     server.once('error', reject);
     server.listen(join(jive, 'jive-daemon.sock'), resolve);
   });
+  return { grants, server };
+};
+
+const turnConfig = (home: string) => ({
+  folders: { local: home, skills: home }, typesafeApiKey: () => '',
+  jevModel: 'fixture-jev', writerModel: 'fixture-claude', claudeConfigDir: home,
+  opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
+});
+
+test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflow and takes a turn with a fresh Jive grant', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const { grants, server } = await startGrantingDaemon(jive);
   const requests: unknown[] = [];
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[url, init]: Parameters<typeof fetch>) => {
     const body = JSON.parse(String(init?.body));
@@ -41,11 +54,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
       deployment: grant.deployment,
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
-      config: {
-        folders: { local: home, skills: home }, typesafeApiKey: () => '',
-        jevModel: 'fixture-jev', writerModel: 'fixture-claude', claudeConfigDir: home,
-        opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
-      },
+      config: turnConfig(home),
       live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null },
     });
     expect(result).toEqual({ worked: false, installedTask: undefined });
@@ -63,6 +72,32 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     rmdirSync(home);
   }
 });
+
+// The platform retries a failed take for about 5 seconds before the turn fails, hence the longer timeout.
+test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches the log as its path and status, never quoted", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const { server } = await startGrantingDaemon(jive);
+  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (..._request: Parameters<typeof fetch>) =>
+    new Response('<html>upstream proxy page fixture.work.1</html>', { status: 502 })) as typeof fetch);
+  try {
+    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal });
+    const grant = await worker.connect();
+    const failure = await worker.workOnce({
+      deployment: grant.deployment,
+      token: grant.workToken,
+      filesForRun: () => { throw new Error('the fixture has no claimed run'); },
+      config: turnConfig(home),
+      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null },
+    }).then(() => 'the turn succeeded', describeManagedFailure);
+    expect(failure).toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
+  } finally {
+    rpc.mockRestore();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
 
 test('a fresh skill copy starts its legacy intake when managed grants are unavailable', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-fresh-'));
@@ -88,7 +123,11 @@ test('a fresh skill copy starts its legacy intake when managed grants are unavai
   });
   try {
     const error = await new Response(child.stderr).text();
-    expect({ code: await child.exited, error }).toEqual({ code: 0, error: '' });
+    // The daemon's log gets the failed connect once, with its cause and what the worker does next.
+    expect({ code: await child.exited, error }).toEqual({
+      code: 0,
+      error: '[skill refinement] the managed worker could not connect: no grant; it tries again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers\n',
+    });
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;

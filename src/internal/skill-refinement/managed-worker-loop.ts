@@ -1,3 +1,5 @@
+import { describeFailure } from '@jive-sh/workflow-platform';
+import { Option } from 'effect';
 import type { FeedbackToSend } from './feedback/outbox';
 
 type SendFeedback = (item: FeedbackToSend) => Promise<{ readonly task: string }>;
@@ -8,38 +10,76 @@ interface ManagedConnection {
   workOnce(): Promise<boolean>;
 }
 
+export type ManagedOperation = 'connection' | 'feedback' | 'work';
+
+/**
+ * A failure as one line, with each cause it wraps: `describeFailure` leaves out a `cause` kept off an error's fields,
+ * as Effect's tagged errors keep it, and printed the platform's failed call as only `PlatformCallFailed: call=take`.
+ */
+export const describeManagedFailure = (error: unknown): string => {
+  let text = describeFailure(error);
+  let current = error;
+  for (let depth = 0; depth < 5; depth++) {
+    if (current === null || typeof current !== 'object' || !('cause' in current) || current.cause === undefined
+      || Object.prototype.propertyIsEnumerable.call(current, 'cause')) break;
+    current = current.cause;
+    text += `; cause: ${describeFailure(current)}`;
+  }
+  return text;
+};
+
 export const runManagedWorker = async (input: {
   readonly signal: AbortSignal;
   readonly wait: (signal: AbortSignal) => Promise<void>;
   readonly connect: () => Promise<ManagedConnection>;
   readonly deliverNext: (send: SendFeedback) => Promise<boolean>;
-  readonly onUnavailable: (operation: 'connection' | 'feedback' | 'work') => void;
+  readonly onUnavailable: (operation: ManagedOperation) => void;
+  /** Called on an operation's first failure and again only when its reason changes, so a failure repeated every turn reaches the log once. */
+  readonly onFailing: (failure: { readonly operation: ManagedOperation; readonly cause: string }) => void;
+  /** Called on an operation's first success after failures, with the last failure's reason. */
+  readonly onRecovered: (recovery: { readonly operation: ManagedOperation; readonly lastFailure: string }) => void;
 }): Promise<void> => {
+  const lastFailure: Record<ManagedOperation, Option.Option<string>> = { connection: Option.none(), feedback: Option.none(), work: Option.none() };
+  const failed = (operation: ManagedOperation, error: unknown) => {
+    const cause = describeManagedFailure(error);
+    if (!Option.contains(lastFailure[operation], cause)) input.onFailing({ operation, cause });
+    lastFailure[operation] = Option.some(cause);
+    input.onUnavailable(operation);
+  };
+  const succeeded = (operation: ManagedOperation) => {
+    const maybeFailure = lastFailure[operation];
+    if (Option.isSome(maybeFailure)) input.onRecovered({ operation, lastFailure: maybeFailure.value });
+    lastFailure[operation] = Option.none();
+  };
+
   while (!input.signal.aborted) {
     let connection: ManagedConnection;
     try {
       connection = await input.connect();
-    } catch {
-      input.onUnavailable('connection');
+    } catch (error) {
+      failed('connection', error);
       if (!input.signal.aborted) await input.wait(input.signal);
       continue;
     }
+    succeeded('connection');
     if (input.signal.aborted) return;
 
     // Give queued managed work a turn even when an intake item is still waiting for its receipt.
     let sent = false;
     try {
       sent = await input.deliverNext(connection.sendFeedback);
-    } catch {
-      input.onUnavailable('feedback');
+      succeeded('feedback');
+    } catch (error) {
+      failed('feedback', error);
     }
     if (input.signal.aborted) return;
 
     let worked = false;
     try {
       worked = await connection.workOnce();
-    } catch {
-      input.onUnavailable('work');
+      succeeded('work');
+    } catch (error) {
+      failed('work', error);
     }
     if (!input.signal.aborted && !sent && !worked) await input.wait(input.signal);
   }

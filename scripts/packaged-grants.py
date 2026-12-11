@@ -6,12 +6,11 @@ from pathlib import Path
 import sys
 import ssl
 import socket
-import subprocess
 import tempfile
 import time
 
 
-async def verify(home, binary, certificate, key):
+async def verify(home, binary, certificate, key, listener):
     jive = home / ".jive"
     jive.mkdir(mode=0o700)
     (jive / "skill-sync.json").write_text(json.dumps({"endpoint": "http://127.0.0.1:1", "machine": "fixture"}))
@@ -53,14 +52,6 @@ async def verify(home, binary, certificate, key):
         await writer.drain()
         writer.close()
 
-    # Delegate only the privileged bind to system Python, then receive its socket over SCM_RIGHTS.
-    incoming, outgoing = socket.socketpair()
-    with incoming, outgoing:
-        binder = ("import array,socket; s=socket.socket(); s.bind(('127.0.0.1',443)); s.listen(); "
-                  "socket.socket(fileno=0).sendmsg([b's'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[s.fileno()]))])")
-        subprocess.run(["sudo", "-n", sys.executable, "-c", binder], stdin=outgoing, check=True)
-        _, descriptors, _, _ = socket.recv_fds(incoming, 1, 1)
-    listener = socket.socket(fileno=descriptors[0])
     async with await asyncio.start_unix_server(ordinary, path=str(jive / "jive-daemon.sock")), \
             await asyncio.start_server(deployment, sock=listener, ssl=context):
         daemon = await asyncio.create_subprocess_exec(str(binary), env={
@@ -75,15 +66,7 @@ async def verify(home, binary, certificate, key):
             await asyncio.wait_for(reported(b"could not reach jive-daemon"), 30)
             assert not ordinary_connections
             print("Older Jive daemon: grant unavailable, zero ordinary connections.", flush=True)
-            # Delegate only the privileged bind to system Python, then receive its socket over SCM_RIGHTS.
-    incoming, outgoing = socket.socketpair()
-    with incoming, outgoing:
-        binder = ("import array,socket; s=socket.socket(); s.bind(('127.0.0.1',443)); s.listen(); "
-                  "socket.socket(fileno=0).sendmsg([b's'],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[s.fileno()]))])")
-        subprocess.run(["sudo", "-n", sys.executable, "-c", binder], stdin=outgoing, check=True)
-        _, descriptors, _, _ = socket.recv_fds(incoming, 1, 1)
-    listener = socket.socket(fileno=descriptors[0])
-    async with await asyncio.start_unix_server(grant, path=str(jive / "jive-priv.sock")):
+            async with await asyncio.start_unix_server(grant, path=str(jive / "jive-priv.sock")):
                 headers = await asyncio.wait_for(received.get(), 30)
                 assert b"authorization: bearer fixture.work.2" in headers
                 assert [r["request"] for r in requests[:2]] == [
@@ -98,5 +81,13 @@ async def verify(home, binary, certificate, key):
             await daemon.wait()
 
 
-with tempfile.TemporaryDirectory(dir="/tmp") as directory:
-    asyncio.run(verify(Path(directory), Path(sys.argv[1]).resolve(), *sys.argv[2:]))
+# Port 443 is fixed by the client's HTTPS origin check. Drop back to the runner
+# immediately after bind, before opening fixture files or starting the package.
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 443))
+    listener.listen()
+    os.setgroups([])
+    os.setgid(int(os.environ["SUDO_GID"]))
+    os.setuid(int(os.environ["SUDO_UID"]))
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        asyncio.run(verify(Path(directory), Path(sys.argv[1]).resolve(), *sys.argv[2:], listener))

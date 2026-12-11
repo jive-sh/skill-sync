@@ -33,7 +33,7 @@ test("a refused or failed worker grant carries jive-daemon's own reason", () => 
 test.skipIf(process.platform === 'win32')('a jive-daemon without the worker grant request, or none at all, is named as the reason', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-grant-'));
   try {
-    await expect(managedWorkerCredentials(home)).rejects.toThrow(`could not reach jive-daemon: connect ENOENT ${join(home, '.jive', 'jive-daemon.sock')}`);
+    await expect(managedWorkerCredentials(home)).rejects.toThrow(`could not reach jive-daemon: connect ENOENT ${join(home, '.jive', 'jive-priv.sock')}`);
     mkdirSync(join(home, '.jive'));
     // jive-daemon 0.21.0's answer to a request it cannot decode, as GetWorkerToken was to it.
     const server = createServer(socket => {
@@ -43,7 +43,7 @@ test.skipIf(process.platform === 'win32')('a jive-daemon without the worker gran
     });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(join(home, '.jive', 'jive-daemon.sock'), resolve);
+      server.listen(join(home, '.jive', 'jive-priv.sock'), resolve);
     });
     try {
       await expect(managedWorkerCredentials(home)).rejects.toThrow(

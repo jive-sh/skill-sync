@@ -1,0 +1,19 @@
+name: Packaged worker grants
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  grants:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run jive:cicd:build
+      - run: python3 scripts/packaged-grants.py node_modules/@jive-sh/skill-sync-local/bin/skill-sync-daemon
+      - run: bun test src/internal/skill-refinement/managed-worker-credentials.test.ts
+      - run: bun test src/internal/skill-refinement/managed-daemon.test.ts -t 'packaged workflow'

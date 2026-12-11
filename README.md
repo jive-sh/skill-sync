@@ -196,7 +196,9 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files. A confirmed
   managed installation of feedback acknowledged to this machine allows it to drain active local runs and copy the
   pending intake into the managed outbox in one transaction. The original intake files and SQLite history stay on
-  the machine. Grants need jive-daemon 0.23.0 or later, the first with the worker grant request.
+  the machine. Initial grants and renewals use `~/.jive/jive-priv.sock`. Pause managed work for the paired
+  Jive CLI and skill-sync upgrade and restart both daemons before resuming. An older Jive daemon has no
+  privileged socket. An older skill-sync asks on the ordinary socket and the upgraded Jive daemon refuses it.
 - **Managed worker failures in the log:** connecting (getting a grant), delivering feedback and taking a turn of managed
   work each log their failure with its cause: on the first failure, when the reason changes, and once when that
   operation succeeds again, never on every retry. A failed connect is retried in 5 seconds; undelivered feedback stays

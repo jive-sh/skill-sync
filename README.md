@@ -191,7 +191,8 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
-- **Managed worker:** the daemon asks the sibling Jive daemon for short-lived grants for the configured `jive-sh`
+- **Managed worker:** the package ships the `skill-sync` CLI and the `skill-sync-daemon` executable.
+  The daemon loads the managed runtime in its own process and asks the sibling Jive daemon for short-lived grants for the configured `jive-sh`
   deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The worker bundles the
   managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files. A confirmed
   managed installation of feedback acknowledged to this machine allows it to drain active local runs and copy the

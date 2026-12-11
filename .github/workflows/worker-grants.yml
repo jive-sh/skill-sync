@@ -14,6 +14,8 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile --ignore-scripts
       - run: bun run jive:cicd:build
+      - name: Verify built command manifest
+        run: node -e 'require("node:assert/strict").deepEqual(Object.keys(require("./node_modules/@jive-sh/skill-sync-local/package.json").bin).sort(), ["skill-sync", "skill-sync-daemon"])'
       - name: Exercise installed daemon with loopback grant and deployment fixtures
         run: |
           echo '127.0.0.1 grant-fixture.convex.cloud' | sudo tee -a /etc/hosts

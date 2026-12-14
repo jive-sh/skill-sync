@@ -218,16 +218,29 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   can also hold skills that never sync (a workplace's own); they are never classified into or changed.
 - **The action judge's verdicts:** a verdict that is not the JSON asked for (a key left out) goes back to the Opus judge
   once, with what was wrong and every key it needs; one still wrong fails Judge as before, never read as a pass.
+- **What a change may do:** Draft reads every synced skill whole (up to 80,000 words; past that, the item's skill and
+  the rest by description and section headings) with each skill's example file names. A candidate may edit any synced
+  skill, move a rule to its one home in another skill, create a skill (written with `name` and `description`
+  frontmatter and put on the synced list through `skill-sync add`'s own path), delete a skill (its folder goes, which
+  skill-sync deletes on every machine, and its `history.md` is kept under the changed skill's), write, merge or delete
+  example files, and merge an A/B case into another that tests the same behavior (Jev must find them the same, 0.8 or
+  more; the merged case is retired, never deleted). `autonomous-skill-refinement` and `agentic-collaboration` are never
+  deleted. A candidate that deletes a skill or example file another skill still names never applies. The code is in
+  `src/internal/skill-refinement/workflow/change.ts`.
 - **Which changes install:** Judge ranks each candidate against the current text, case by case. A candidate that passes
   fewer of a case's replies than the current text loses that case, and a candidate that loses any case, or fails the
-  item's own case, never installs. Each winner's outcome says how often chance alone gives a gain that size between two
-  texts that pass equally often (Fisher's exact test, one-sided), so a win within noise reads as one.
+  item's own case, never installs. Of the rest, the most passes win, and of candidates equal on passes, the one that
+  leaves the synced skills shortest. Each winner's outcome says how often chance alone gives a gain that size between
+  two texts that pass equally often (Fisher's exact test, one-sided), so a win within noise reads as one. Its outcome
+  names every skill it changed, created or deleted, with their words before and after.
 - **Rules a candidate deletes:** a candidate whose change deletes a sentence no synced skill states after it never
-  applies, unless his own words quoted in the item directly contradict it and the replacement keeps the rest. Its draft
+  applies, unless his own words quoted in the item directly contradict it and the replacement keeps the rest. A rule
+  the same candidate states in another skill, a new one included, is still stated, so a move applies; a deleted
+  skill's every sentence is checked the same way. Its draft
   file records every such sentence whole under `rejected`, with his quote when one contradicts part of it, and the next
   Draft round is given each of them: keep it as it is, or change only the part his words contradict.
-- **Which cases a change is tested on:** Choose examples takes the A/B cases owned by the section the item changes,
-  plus the item's own case. Each case file in `agentic-collaboration/evals/cases/` records its owner under `section`:
+- **Which cases a change is tested on:** Choose examples takes the A/B cases owned by the section the item changes and
+  by every section, in any skill, that a candidate rewrites, plus the item's own case. Each case file in `agentic-collaboration/evals/cases/` records its owner under `section`:
   its skill, its section's label, who placed it there and how sure. Install records where Classify placed the item. A
   case with no `section`, or whose section is no longer in the skills (an edit removed or renamed it), is placed by Jev
   once: first which skill, each listed by its section headings, then which section of that skill, each by its opening.
@@ -252,15 +265,31 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
   tries; any other failure of either is one. Classify first checks that a writer is available, and fails the same way
   when none is, so an item no writer can draft spends no Jev call.
-- **Edits made while a run works:** a run takes minutes, and the skill it changes can be edited meanwhile, by hand or
-  by another machine's install pulled here. Install applies the winner's exact replacements to the skill's text as it
+- **Edits made while a run works:** a run takes minutes, and the skills it changes can be edited meanwhile, by hand or
+  by another machine's install pulled here. Install applies the winner's exact replacements to each skill's text as it
   is then, so every edit outside the lines the winner replaces is kept, and runs the rule-deletion check again on that
   text. It first waits up to two minutes for this copy to pull an edit the server lists but this copy lacks, and writes
-  only if the text is still the one it built on; an edit landing during the write, or another machine's later edit
+  only if every skill it changes still has the text it built on, checked again just before all of them are renamed
+  into place together (a new skill is written and added to the synced list first); an edit landing during the write, or another machine's later edit
   replacing it afterwards, makes it install again on the new text, up to three times. When an edit has changed the
   lines the winner replaces, nothing is installed, and the item's next run drafts on the new text. Still open:
   skill-sync keeps the later of two edits to a file, so a `history.md` entry two machines append within one sync cycle
   loses one of them, and two machines can pick the same A/B case number.
+- **Skill consolidation:** a second workflow, beside Skill refinement on the same engine, reviews every synced skill
+  together, because changes made one item at a time only grow them: on Alex's Mac all 9 installs to 2026-12-14 grew a
+  skill (405 words in all) and none shrank one. One is due after 5 installs on this machine since the last
+  consolidation on any machine, or a day after that one once anything installed here since. Its Review step gives the
+  generative model every synced skill whole, every example file's title, every A/B case's gist and every sentence two
+  skills both state, and lists findings of four kinds: contradictions, overlap (a rule, example or case in more than one
+  place), wordy text and unclear text. Each run takes the first 3, contradictions first, through Draft, Choose cases,
+  A/B, Judge and Install as an item would go, with the same gates, and one more: a candidate must leave the synced skills
+  fewer words, with no file more than the skills it creates. A contradiction is resolved toward his newer dated words
+  in the skills' `history.md`, quoted as the authorization; where they do not settle it, Draft says why and the
+  finding is recorded for him, never decided. A change no A/B case covers (no case is owned by a section it rewrites)
+  is tested by its gates alone, and the shortest candidate installs. Every finding and what became of it (installed,
+  for Alex, not installed and why, or not reached) is written to the run's `findings.json` and to
+  `autonomous-skill-refinement/consolidations/<item>.json`, which syncs, with the synced skills' words before and
+  after. The code is in `src/internal/skill-refinement/workflow/consolidation.ts`.
 - A machine with no copy of the skill, or no `claude` CLI, runs no workflow; the dashboard says which.
 
 ## Comment watch

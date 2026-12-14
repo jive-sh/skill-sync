@@ -190,8 +190,8 @@ test('a candidate that passes fewer of a case\'s replies than the current text n
     { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank(judged).winner).toBeNull();
-  expect(rank(judged).versions[1]).toMatchObject({ losesTo: ['case-35'] });
+  expect(rank({ judged }).winner).toBeNull();
+  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: ['case-35'] });
 });
 
 test('a win says how often chance alone gives a gain that size', () => {
@@ -203,7 +203,7 @@ test('a win says how often chance alone gives a gain that size', () => {
     { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank(judged).why).toContain('replies 2 of 2 against 0 of 2, a gain chance gives 17% of the time');
+  expect(rank({ judged }).why).toContain('replies 2 of 2 against 0 of 2, a gain chance gives 17% of the time');
 });
 
 test('a judge that agrees with him less often than the Opus judge ends the run before any model call', async () => {
@@ -256,8 +256,8 @@ test('a candidate that fails a case the current text passes never wins', () => {
     { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank(judged).winner).toBeNull();
-  expect(rank(judged).versions[1]).toMatchObject({ losesTo: ['case-01'] });
+  expect(rank({ judged }).winner).toBeNull();
+  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: ['case-01'] });
 });
 
 test("a candidate that does not pass the item's own case never wins", () => {
@@ -265,7 +265,7 @@ test("a candidate that does not pass the item's own case never wins", () => {
     { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.2, pass: false },
   ];
-  expect(rank(judged).winner).toBeNull();
+  expect(rank({ judged }).winner).toBeNull();
 });
 
 test("a candidate that passes the item's own case wins although the current skill fails it, which every feedback item's current skill does", () => {
@@ -273,7 +273,7 @@ test("a candidate that passes the item's own case wins although the current skil
     { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank(judged).winner).toBe(1);
+  expect(rank({ judged }).winner).toBe(1);
 });
 
 test('an item whose current skill fails its own case installs the candidate that passes it, in the same run', async () => {
@@ -931,7 +931,7 @@ const chooseOn = async (folders: WorkflowFolders, section: string) => {
     },
   };
   const chosen = await Effect.runPromise(pipe(
-    chooseExamples({ section, casesFolder: path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases') }),
+    chooseExamples({ sections: [section], casesFolder: path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases') }),
     Effect.provideService(Jev, countingJev),
     Effect.provideService(AgentStep, { usage: () => {}, report: () => {}, touched: () => {}, model: 'jev-latest', waiting: () => {} }),
     Effect.provide(SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
@@ -955,7 +955,7 @@ test('Choose examples asks Jev nothing for a case whose recorded section still e
   fs.writeFileSync(skillFile(folders), fs.readFileSync(skillFile(folders), 'utf8').replace(RULE, `${BETTER}\n- Lead with the answer.`).replace('- Test before installing.', '- Test every change before installing it.'));
   const { chosen, asked } = await chooseOn(folders, 'agentic-collaboration § 2. Replies');
   expect(asked).toEqual([]);
-  expect(chosen).toEqual({ cases: ['case-01', 'good-01'], considered: 3, placed: 0 });
+  expect(chosen).toMatchObject({ cases: ['case-01', 'good-01'], considered: 3, placed: 0 });
 });
 
 test("Choose examples asks Jev again for a case whose recorded section was renamed, writes the answer into the case, and asks no other case", async () => {
@@ -967,7 +967,7 @@ test("Choose examples asks Jev again for a case whose recorded section was renam
   const { chosen, asked } = await chooseOn(folders, 'agentic-collaboration § 2. Answers');
   // Two cases, each asked which skill and then which of its sections.
   expect(asked).toEqual(['skill', 'section', 'skill', 'section']);
-  expect(chosen).toEqual({ cases: ['case-01', 'good-01'], considered: 3, placed: 2 });
+  expect(chosen).toMatchObject({ cases: ['case-01', 'good-01'], considered: 3, placed: 2 });
   const recorded = JSON.parse(fs.readFileSync(path.join(casesOf(folders), 'case-01.json'), 'utf8')) as Record<string, unknown>;
   expect(recorded).toMatchObject({ id: 'case-01', his_question: 'status?', section: { skill: 'agentic-collaboration', label: 'agentic-collaboration § 2. Answers', by: 'Choose examples', confidence: 0.25 } });
   // The case file is all that changed: no other file, and nothing half written, is left beside it.
@@ -983,6 +983,160 @@ test('a section one machine placed a case in is read by another machine from the
   fs.cpSync(casesOf(first), casesOf(second), { recursive: true });
   const { chosen, asked } = await chooseOn(second, 'agentic-collaboration § 2. Replies');
   expect(asked).toEqual([]);
-  expect(chosen).toEqual({ cases: placedHere.chosen.cases, considered: 3, placed: 0 });
+  expect(chosen).toMatchObject({ cases: placedHere.chosen.cases, considered: 3, placed: 0 });
   expect(fs.readdirSync(second.local).includes('case-sections')).toBe(false);
+});
+
+/** The synced list as the server would hold it after a push: every skill folder here, last edited when its SKILL.md was. */
+const everySkillListed = (folders: WorkflowFolders) => async () => fs.readdirSync(folders.skills)
+  .filter((d) => fs.existsSync(path.join(folders.skills, d, 'SKILL.md')))
+  .map((name) => ({ name, files: 3, editedAt: fs.statSync(path.join(folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' }));
+
+/** A writer whose Draft writes `candidate` as its one candidate, whose replies all read well, and whose judge is `fakeWriter`'s. */
+const drafting = (candidate: Record<string, unknown>): IWriter => ({ *write(input) {
+  if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
+  if (input.prompt.includes('Return only JSON: {"candidates"')) {
+    return { spend, text: JSON.stringify({
+      candidates: [candidate],
+      history: '## Reply before any tool call\n2026-12-14: "reply first".',
+      example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
+      eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
+    }) };
+  }
+  return { spend, text: 'GOOD reply first' };
+} });
+
+/** Runs the item of `setUp` with `writer` (and `jev`), and gives its outcomes once one is noted. */
+const runItem = async (input: { readonly folders: WorkflowFolders; readonly writer: IWriter; readonly jev?: IJev; readonly added?: string[] }) => {
+  const service = makeService(
+    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, input.jev ?? fakeJev), Layer.succeed(Writer, input.writer), SkillFilesLive({
+      root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: everySkillListed(input.folders),
+      addToSynced: async (skill) => { input.added?.push(skill); },
+    })),
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(input.folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+    return outcomesOf(input.folders);
+  } finally { void service.runtime.dispose(); }
+};
+
+const addSkill = (folders: WorkflowFolders, name: string, body: string) => {
+  fs.mkdirSync(path.join(folders.skills, name), { recursive: true });
+  fs.writeFileSync(path.join(folders.skills, name, 'SKILL.md'), `---\nname: ${name}\ndescription: test skill\n---\n\n${body}`);
+};
+const textOf = (folders: WorkflowFolders, skill: string) => fs.readFileSync(path.join(folders.skills, skill, 'SKILL.md'), 'utf8');
+
+test('a candidate that edits two skills and moves a rule between them installs in each, and the move passes the rule-deletion check', async () => {
+  const folders = setUp('two-skills-and-a-move');
+  const moved = '- Link every claim to its evidence.';
+  addSkill(folders, 'senior-swe', `## Evidence\n${moved}\n- Pin every link to a commit.\n`);
+  // Jev finds no removed rule kept by the text that replaced it: only a rule still stated elsewhere can pass.
+  const kept: string[] = [];
+  const strict: IJev = { *ask(input) {
+    const asked = yield* fakeJev.ask(input);
+    const answers = { ...(asked.answers as Record<string, unknown>) };
+    for (const key of Object.keys(answers)) if (key.startsWith('kept_')) { kept.push(key); answers[key] = 0.05; }
+    return { ...asked, answers: answers as never };
+  } };
+  const outcomes = await runItem({ folders, jev: strict, writer: drafting({
+    summary: 'makes the reply rule prominent and moves the evidence rule to its one home',
+    edits: [
+      { skill: 'agentic-collaboration', find: RULE, replace: BETTER },
+      { skill: 'senior-swe', find: `${moved}\n`, replace: '' },
+      { skill: 'autonomous-skill-refinement', find: '1. Improve the skills.', replace: `1. Improve the skills.\n2. ${moved.slice(2)}` },
+    ],
+  }) });
+  expect(outcomes[0]).toStartWith('installed in ');
+  expect(textOf(folders, 'agentic-collaboration')).toContain(BETTER);
+  expect(textOf(folders, 'senior-swe')).not.toContain(moved);
+  expect(textOf(folders, 'autonomous-skill-refinement')).toContain('2. Link every claim to its evidence.');
+  // Nothing was asked of Jev about the moved rule: the other skill states it after the change.
+  expect(kept).toEqual([]);
+  const record = JSON.parse(fs.readFileSync(path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json'), 'utf8')) as { skills: string[] };
+  expect([...record.skills].sort()).toEqual(['agentic-collaboration', 'autonomous-skill-refinement', 'senior-swe']);
+}, 90_000);
+
+test('a candidate that moves a rule out of a skill without stating it anywhere is still refused', async () => {
+  const folders = setUp('a-move-that-drops-the-rule');
+  addSkill(folders, 'senior-swe', '## Evidence\n- Link every claim to its evidence.\n');
+  const strict: IJev = { *ask(input) {
+    const asked = yield* fakeJev.ask(input);
+    const answers = { ...(asked.answers as Record<string, unknown>) };
+    for (const key of Object.keys(answers)) if (key.startsWith('kept_')) answers[key] = 0.05;
+    return { ...asked, answers: answers as never };
+  } };
+  const outcomes = await runItem({ folders, jev: strict, writer: drafting({
+    summary: 'drops the evidence rule', edits: [{ skill: 'agentic-collaboration', find: RULE, replace: BETTER }, { skill: 'senior-swe', find: '- Link every claim to its evidence.\n', replace: '' }],
+  }) });
+  expect(outcomes[0]).toContain('it deletes a rule no synced skill states after it, which needs his yes: "Link every claim to its evidence"');
+  expect(textOf(folders, 'senior-swe')).toContain('- Link every claim to its evidence.');
+}, 150_000);
+
+test('a candidate that creates a skill writes it with its frontmatter and puts it on the synced list', async () => {
+  const folders = setUp('creates-a-skill');
+  const added: string[] = [];
+  const outcomes = await runItem({ folders, added, writer: drafting({
+    summary: 'gives reply timing its own skill',
+    edits: [{ skill: 'agentic-collaboration', find: RULE, replace: BETTER }],
+    new_skills: [{ name: 'reply-timing', description: 'When to reply: read before any tool call.', body: '## When to reply\n- Reply before the first tool call of a turn.' }],
+  }) });
+  expect(outcomes[0]).toContain('new skill reply-timing');
+  expect(textOf(folders, 'reply-timing')).toBe('---\nname: reply-timing\ndescription: "When to reply: read before any tool call."\n---\n\n## When to reply\n- Reply before the first tool call of a turn.\n');
+  expect(added).toEqual(['reply-timing']);
+}, 90_000);
+
+test('a candidate that deletes a skill whose rules another skill states removes its folder and keeps its history', async () => {
+  const folders = setUp('deletes-a-skill');
+  addSkill(folders, 'old-notes', `## Notes\n${RULE}\n`);
+  fs.writeFileSync(path.join(folders.skills, 'old-notes', 'history.md'), '## Reply first\n2026-10-01: "reply first".\n');
+  const outcomes = await runItem({ folders, writer: drafting({
+    summary: 'deletes old-notes, whose one rule agentic-collaboration states',
+    edits: [{ skill: 'agentic-collaboration', find: RULE, replace: BETTER }],
+    deleted_skills: ['old-notes'],
+  }) });
+  expect(outcomes[0]).toContain('deleting old-notes');
+  expect(fs.existsSync(path.join(folders.skills, 'old-notes'))).toBe(false);
+  expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'history.md'), 'utf8')).toContain('## History of the deleted skill old-notes\n\n## Reply first\n2026-10-01: "reply first".');
+}, 90_000);
+
+test('a candidate that merges two example files into one writes the one and deletes the two', async () => {
+  const folders = setUp('merges-examples');
+  const examples = path.join(folders.skills, 'agentic-collaboration', 'examples');
+  fs.writeFileSync(path.join(examples, 'tool-first-a.md'), '# Ran a tool before replying\nHe said: reply first.\n');
+  fs.writeFileSync(path.join(examples, 'tool-first-b.md'), '# Ran a search before replying\nHe said: reply first.\n');
+  const outcomes = await runItem({ folders, writer: drafting({
+    summary: 'merges the two tool-first examples',
+    edits: [{ skill: 'agentic-collaboration', find: RULE, replace: BETTER }],
+    examples: [
+      { skill: 'agentic-collaboration', name: 'tool-first.md', text: '# Ran a tool or search before replying\nHe said: reply first.\n' },
+      { skill: 'agentic-collaboration', name: 'tool-first-a.md', text: null },
+      { skill: 'agentic-collaboration', name: 'tool-first-b.md', text: null },
+    ],
+  }) });
+  expect(outcomes[0]).toStartWith('installed in ');
+  expect(fs.readdirSync(examples).sort()).toEqual(['tool-call-before-reply.md', 'tool-first.md']);
+}, 90_000);
+
+test('a candidate that deletes what a skill still names is refused', async () => {
+  const folders = setUp('dangling-pointer');
+  addSkill(folders, 'old-notes', `## Notes\n${RULE}\n`);
+  fs.appendFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), '- More in `old-notes`.\n');
+  const outcomes = await runItem({ folders, writer: drafting({
+    summary: 'deletes old-notes but leaves the pointer to it', edits: [{ skill: 'agentic-collaboration', find: RULE, replace: BETTER }], deleted_skills: ['old-notes'],
+  }) });
+  expect(outcomes[0]).toContain('it deletes what a skill still names: agentic-collaboration still names skill old-notes');
+  expect(fs.existsSync(path.join(folders.skills, 'old-notes', 'SKILL.md'))).toBe(true);
+}, 150_000);
+
+test('of candidates that pass the same cases, the one leaving the skills shortest wins', () => {
+  const judged = [
+    { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
+    { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
+    { caseId: 'this item (x)', version: 2, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 2, score: 0.9, pass: true },
+  ];
+  expect(rank({ judged, wordsAfter: new Map([[1, 500], [2, 480]]) }).winner).toBe(2);
+  expect(rank({ judged, wordsAfter: new Map([[1, 470], [2, 480]]) }).winner).toBe(1);
 });

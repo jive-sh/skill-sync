@@ -668,31 +668,33 @@ function list(reply: Reply): void {
 }
 
 /**
- * Puts a skill from this machine on the synced list, for an agent that has just written it. The files are
- * checked here, where they are; the server only adds the name, and every daemon then syncs the skill.
+ * Puts a skill from this machine on the synced list, for an agent that has just written it (`skill-sync add`) or the skill
+ * refinement workflow that has just created it. The files are checked here, where they are; the server only adds the
+ * name, and every daemon then syncs the skill.
  */
-function add(skill: string, reply: Reply): void {
+async function addToSyncedList(skill: string): Promise<{ readonly added: boolean; readonly folders: ReadonlyArray<string>; readonly syncingFolders: ReadonlyArray<string> }> {
   const config = session;
-  if (config === undefined) {
-    reply.send({ type: "error", message: signedOutMessage() });
-    return;
-  }
+  if (config === undefined) throw new Error(signedOutMessage());
   const check = checkSkillToAdd({ skill, folders: detectFolders(), exclude: config.exclude });
-  if (!check.ok) {
-    reply.send({ type: "error", message: check.reason });
-    return;
-  }
-  fetchServer(config, `/skills/${encodeURIComponent(skill)}`, { method: "PUT" })
-    .then(async (response) => {
-      if (!response.ok) throw new Error(`PUT /skills/${skill}: ${response.status} ${await response.text()}`);
-      const { added } = await response.json() as AddSkillResponse;
-      reply.send({
-        type: "added", skill, added, folders: check.folders,
-        syncingFolders: check.folders.filter((folder) => prefs.has(folder)),
-      });
-    })
+  if (!check.ok) throw new SkillRefused(check.reason);
+  const response = await fetchServer(config, `/skills/${encodeURIComponent(skill)}`, { method: "PUT" });
+  if (!response.ok) throw new Error(`PUT /skills/${skill}: ${response.status} ${await response.text()}`);
+  const { added } = await response.json() as AddSkillResponse;
+  return { added, folders: check.folders, syncingFolders: check.folders.filter((folder) => prefs.has(folder)) };
+}
+
+/** A skill `checkSkillToAdd` refused, with its reason as the message. */
+class SkillRefused extends Error {}
+
+function add(skill: string, reply: Reply): void {
+  addToSyncedList(skill)
+    .then((result) => reply.send({ type: "added", skill, ...result, folders: [...result.folders], syncingFolders: [...result.syncingFolders] }))
     .catch((cause: unknown) => {
-      if (endRefusedSession(cause)) {
+      if (cause instanceof SkillRefused) {
+        reply.send({ type: "error", message: cause.message });
+        return;
+      }
+      if (session === undefined || endRefusedSession(cause)) {
         reply.send({ type: "error", message: signedOutMessage() });
         return;
       }
@@ -738,6 +740,7 @@ startSkillRefinement({
   managed: managedDaemon({ home: homedir(), machine: settings.machine, signal: new AbortController().signal }),
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   syncedSkills,
+  addToSynced: async (skill) => { await addToSyncedList(skill); },
   // The names the server last sent for this machine's folders; every folder syncs the same list.
   syncedNames: () => (prefs.size === 0 ? null : new Set([...prefs.values()].flatMap((skills) => [...skills]))),
   onState: (state) => {

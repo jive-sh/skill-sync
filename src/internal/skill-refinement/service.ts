@@ -34,9 +34,10 @@ import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machine
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
 import { skillRefinementPlatform } from './platform';
-import { SkillFiles, SkillFilesLive, skillsTextSha, type SyncedNames, type SyncedSkills } from './skills/skill-text';
+import { SkillFiles, SkillFilesLive, skillsTextSha, type AddToSynced, type SyncedNames, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from './jev/interface';
-import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
+import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './workflow/skill-refinement';
+import { CONSOLIDATE_AFTER_INSTALLS, CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
 import { Writer } from '../writer/interface';
 import { liveWriters } from '../writer/live';
 import { claude } from '../agents/claude';
@@ -64,6 +65,8 @@ export interface ServiceConfig {
   readonly intakes: ReadonlyArray<string>;
   /** The time now, unix seconds, which decides when a failed item runs again (`retry.ts`); a test gives its own clock. */
   readonly now?: () => number;
+  /** Installs on this machine since the last consolidation that make one due (`CONSOLIDATE_AFTER_INSTALLS` when none). */
+  readonly consolidateAfterInstalls?: number;
 }
 
 /**
@@ -74,9 +77,11 @@ const ensureLimits = (folders: WorkflowFolders) => {
   const db = new Database(platformDatabase(folders), { create: true });
   try {
     db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    if (db.query(WORKFLOW_BUDGET_SQL).get(WORKFLOW) === null) {
-      db.query(SET_WORKFLOW_BUDGET_SQL).run(WORKFLOW, 1, Date.now() / 1000);
-      db.query(SET_WORKFLOW_RUNS_SQL).run(WORKFLOW, 1, Date.now() / 1000);
+    for (const workflow of [WORKFLOW, CONSOLIDATION]) {
+      if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) === null) {
+        db.query(SET_WORKFLOW_BUDGET_SQL).run(workflow, 1, Date.now() / 1000);
+        db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
+      }
     }
   } finally {
     db.close();
@@ -98,10 +103,12 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
     jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, writer: config.writerModel, account: config.claudeConfigDir,
   });
-  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models: { jev: config.jevModel, writer: config.writerModel } });
+  const models = { jev: config.jevModel, writer: config.writerModel };
+  const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models });
+  const consolidation = defineSkillConsolidation({ platform, folders, now, afterInstalls: config.consolidateAfterInstalls ?? CONSOLIDATE_AFTER_INSTALLS, configFingerprint, models, parts: maintenance.parts, system: draftSystem });
   const layer = pipe(
-    // The platform's own workflows (Retention) run in the same engine as this one.
-    Layer.mergeAll(maintenance.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
+    // The platform's own workflows (Retention) run in the same engine as these.
+    Layer.mergeAll(maintenance.layer as Layer.Layer<never>, consolidation.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(ClusterWorkflowEngine.layer),
     Layer.provideMerge(SingleRunner.layer({
       runnerStorage: 'sql',
@@ -115,7 +122,9 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   let importing = false;
   let startsInFlight = 0;
 
-  /** One turn: the list read into the task queue, then the runs the limits keep, started and left to the engine. */
+  const readLimits = async (workflow: string) => (await Effect.runPromise(platform.storage.budgets.limitsOf(workflow))) ?? { agents: 0, runs: null };
+
+  /** One turn: each workflow's list read into its task queue, then the runs the limits keep, started and left to the engine. */
   const turn = oneTurnAtATime(async (stillCurrent) => {
     if (importing || legacyCutOver()) return;
     const declared = platform.steps.declaredWorkflows();
@@ -124,14 +133,21 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       const work = await Effect.runPromise(d.pending());
       await Effect.runPromise(platform.tasks.recordListing({ workflow: d.name, work, everyItem: false }));
     }
-    const limits = await Effect.runPromise(platform.storage.budgets.limitsOf(WORKFLOW));
-    const going = await Effect.runPromise(platform.storage.engine.runningRuns(WORKFLOW));
-    const noWork = await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(WORKFLOW));
+    const state = new Map<string, { readonly limits: Awaited<ReturnType<typeof readLimits>>; readonly going: number; readonly noWork: string | null }>();
+    for (const d of declared) {
+      // A consolidation run starts only while one is due: a run waiting at its Pick would hold its run slot for nothing.
+      const idle = d.name === CONSOLIDATION && consolidation.due() === null;
+      state.set(d.name, {
+        limits: await readLimits(d.name),
+        going: await Effect.runPromise(platform.storage.engine.runningRuns(d.name)),
+        noWork: idle ? 'no consolidation is due' : await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(d.name)),
+      });
+    }
     const plans = planRunStarts({
       declared,
-      limitsOf: () => limits ?? { agents: 0, runs: null },
-      runningRuns: () => going,
-      noWork: () => noWork,
+      limitsOf: (workflow) => state.get(workflow)?.limits ?? { agents: 0, runs: null },
+      runningRuns: (workflow) => state.get(workflow)?.going ?? 0,
+      noWork: (workflow) => state.get(workflow)?.noWork ?? null,
     });
     for (const p of plans) {
       for (let i = 0; i < p.start; i++) {
@@ -193,7 +209,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       },
     });
 
-  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue };
+  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, consolidation };
 };
 
 /** What the live modules need beyond the service's configuration: the `claude` CLI, and skill-sync's synced list. */
@@ -202,13 +218,15 @@ export interface LiveInputs {
   readonly syncedSkills: SyncedSkills;
   /** The synced skills' names as the daemon last heard them, with no request to the server. */
   readonly syncedNames: SyncedNames;
+  /** Puts a skill a change creates on the synced list: skill-sync's own `add`. */
+  readonly addToSynced: AddToSynced;
 }
 
 /** The live modules the workflow's steps call: Jev (the writers answering its questions where TypeSafe cannot), the generative model and the synced skills. */
-export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills' | 'syncedNames'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
+export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills' | 'syncedNames' | 'addToSynced'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
   JevLive({ apiKey: config.typesafeApiKey, model: config.jevModel }, writerJev(writers)),
   Layer.succeed(Writer, writers.writer),
-  SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills, syncedNames: live.syncedNames }),
+  SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills, syncedNames: live.syncedNames, addToSynced: live.addToSynced }),
 );
 
 /** The window of each workflow's figures, as the platform's dashboard states it. */
@@ -275,6 +293,7 @@ export const startSkillRefinement = async (input: {
   readonly claudeCommand: string | undefined;
   readonly syncedSkills: SyncedSkills;
   readonly syncedNames: SyncedNames;
+  readonly addToSynced: AddToSynced;
   /** Called once the runner is up, and again with why whenever it is waiting or cannot run. */
   readonly onState: (state: SkillRefinementRunner | NotRunning) => void;
   /** Present only when the daemon can acquire purpose-scoped credentials for its configured organization. */
@@ -330,7 +349,7 @@ export const startSkillRefinement = async (input: {
   await service.runtime.runPromise(Effect.void);
   if (input.managed !== undefined && outbox !== undefined && input.claudeCommand !== undefined) {
     const managed = input.managed;
-    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills, syncedNames: input.syncedNames };
+    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills, syncedNames: input.syncedNames, addToSynced: input.addToSynced };
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(MANAGED_WORKER_WAIT_SECONDS * 1000); },

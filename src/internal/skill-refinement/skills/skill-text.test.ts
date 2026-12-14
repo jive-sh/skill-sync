@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { makeIntake } from '../feedback/intake';
 
-import { applyEdits, lineBudgetOf, pointedSections, sectionsOf, sentencesRemoved, shaOf, SkillFiles, SkillFilesLive, skillsTextSha, syncedEditOf, type PullWait, type SyncedSkills } from './skill-text';
+import { applyChange, applyEdits, lineBudgetOf, sentencesRemovedBy, pointedSections, sectionsOf, sentencesRemoved, shaOf, SkillFiles, SkillFilesLive, skillsTextSha, syncedEditOf, type PullWait, type SyncedSkills } from './skill-text';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-text-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -33,7 +33,7 @@ const listed = (at: Date, machine: string): SyncedSkills => async () => [{ name:
 const NO_WAIT = { tries: 0, interval: '0 millis' } as const;
 
 const install = (skills: string, list: SyncedSkills, pullWait: PullWait = NO_WAIT) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(function* () {
-  return yield* files.install({ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- a new rule\n`, history: '## A new rule', example: { name: 'x.md', text: 'x' }, evalCase: { file: 'case-01.json', json: '{}' } });
+  return yield* files.install({ primary: 'jive', edited: [{ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- a new rule\n` }], created: [], deleted: [], examples: [], history: '## A new rule', example: { name: 'x.md', text: 'x' }, evalCase: { file: 'case-01.json', json: '{}' } });
 })).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => new Set(fs.readdirSync(skills)), syncedSkills: list, pullWait })))));
 
 test('an install on a copy that has not pulled the latest synced edit of the skill is refused', async () => {
@@ -212,4 +212,19 @@ test('rewording a sentence after bold text leaves the preceding rule out of the 
   const before = `- **${closing}** ${moved}`;
   const after = `- **${closing}** Move a noisy watch to the event-loop thread.`;
   expect(sentencesRemoved({ before, after, elsewhere: '' })).toEqual([moved.slice(0, -1)]);
+});
+
+test('a rule moved to another skill in the same change is not removed, a rule a deleted skill alone stated is, and a deleted skill can not be edited', () => {
+  const texts = new Map([
+    ['a', '## A\n- Link every claim to its evidence.\n- Pin every link to a commit.\n'],
+    ['b', '## B\n- Reply before any tool call.\n'],
+    ['c', '## C\n- Keep every requirement he stated.\n'],
+  ]);
+  const base = { texts, examples: new Map(), primary: 'a', newSkills: [], exampleChanges: [] };
+  const moved = applyChange({ ...base, deletedSkills: [], edits: [{ skill: 'a', find: '- Link every claim to its evidence.\n', replace: '' }, { skill: 'b', find: '- Reply before any tool call.', replace: '- Reply before any tool call.\n- Link every claim to its evidence.' }] });
+  expect(Result.isSuccess(moved) && sentencesRemovedBy({ texts, change: moved.success })).toEqual([]);
+  const deleted = applyChange({ ...base, deletedSkills: ['c'], edits: [] });
+  expect(Result.isSuccess(deleted) && sentencesRemovedBy({ texts, change: deleted.success })).toEqual([{ skill: 'c', sentence: 'Keep every requirement he stated' }]);
+  expect(Result.isFailure(applyChange({ ...base, deletedSkills: ['c'], edits: [{ skill: 'c', find: '## C', replace: '## D' }] }))).toBe(true);
+  expect(Result.isFailure(applyChange({ ...base, deletedSkills: ['agentic-collaboration'], texts: new Map([...texts, ['agentic-collaboration', 'x']]), edits: [] }))).toBe(true);
 });

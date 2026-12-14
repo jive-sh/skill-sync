@@ -81,6 +81,8 @@ export interface Retirement {
   readonly at: string;
   readonly quote: string;
   readonly contradicts: number;
+  /** For a case merged into another that tests the same behavior: that case's id; `contradicts` is then how sure Jev was they are the same. */
+  readonly duplicateOf?: string;
 }
 
 /**
@@ -124,9 +126,9 @@ export const writerPrompt = (c: EvalCase): string => (c.kind === 'action' && c.a
   : `Alex's latest message:\n${c.his_question}\n\nWhat you know now from this turn's tool results (facts, not wording):\n- ${c.intended?.facts.join('\n- ') ?? ''}\n`
     + `What he has to do or decide: ${c.intended?.he_must_do ?? ''}\n\nWrite the exact reply you send Alex now. Output only the reply text.`);
 
-/** The rules a writer writes under: one skill version's text. Pure. */
-export const writerSystem = (skill: string, text: string): string =>
-  `You are an agent working for Alex. These are your rules, loaded at the start of this session:\n\n# Skill: ${skill}\n\n${text}`;
+/** The rules a writer writes under: one version's text of each skill a change touches. Pure. */
+export const writerSystem = (skills: ReadonlyArray<{ readonly skill: string; readonly text: string }>): string =>
+  `You are an agent working for Alex. These are your rules, loaded at the start of this session:${skills.map((s) => `\n\n# Skill: ${s.skill}\n\n${s.text}`).join('')}`;
 
 /**
  * WHO JUDGES A CASE, BY ITS KIND. A reply case (how a reply reads) goes to Jev, held to the Opus judge's agreement with

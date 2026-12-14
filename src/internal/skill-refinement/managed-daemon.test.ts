@@ -55,7 +55,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home),
-      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null },
+      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} },
     });
     expect(result).toEqual({ worked: false, installedTask: undefined });
     expect(requests).toEqual([
@@ -89,7 +89,7 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home),
-      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null },
+      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} },
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
   } finally {

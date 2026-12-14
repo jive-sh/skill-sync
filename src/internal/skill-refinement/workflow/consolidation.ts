@@ -12,7 +12,8 @@
  *                     contradictions between rules, overlap (a rule, example or case in more than one place), wordy
  *                     text and unclear text.
  *   Draft change      for each of the first `CHANGES_PER_RUN` findings, contradictions first, candidate changes
- *                     (`change.ts`) that resolve it and leave the synced skills shorter. A contradiction is resolved
+ *                     (`change.ts`) that resolve it and leave the synced skills shorter; any rule may be deleted or
+ *                     merged, since A/B, not a check of kept rules, tests it. A contradiction is resolved
  *                     toward his newer dated words in the skills' history, quoted as the authorization; where his words
  *                     do not settle it, Draft says so and the finding is recorded for him, never decided.
  *   Choose cases      the A/B cases of every section a candidate rewrites.
@@ -130,7 +131,7 @@ export const consolidationDraftPrompt = (input: { readonly finding: Finding; rea
   input.history === '' ? '' : `Alex's dated words for these skills, from their history.md, newest last:\n${input.history}`,
   `Write 2 different candidate changes that resolve the finding, each a change to the synced skills. ${CHANGE_POWERS} ${PREFER_SHORTER}`
     + ' Each must leave the synced skills shorter overall, in words, with no file more than the skills it creates; one that does not is refused.'
-    + ' Keep every requirement: a sentence it takes out must still be required by the text after it, here or in another skill.',
+    + ' Shrinking the skills is the point: a candidate may delete or merge rules, whole skills, example files and A/B cases, with no rule kept only because no other skill states it. It installs only if it fails no A/B case the current text passes.',
   input.finding.kind === 'contradiction'
     ? 'Resolve the contradiction toward his newer words: keep the rule his later dated words ask for, and copy those exact words into authorization_quotes. Where his words above do not settle which rule stands, write no candidate and say why in "for_alex": he decides, not you.'
     : 'Where his words above directly contradict a requirement you replace, copy them into authorization_quotes; otherwise leave it empty.',
@@ -229,7 +230,7 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
       return { ...base, candidates: [], forAlex: reply.for_alex } satisfies DraftedFinding;
     }
     const candidates = yield* Effect.forEach(reply.candidates, (candidate) => Effect.map(
-      checkCandidate({ now, primary, itemText: history, candidate, casesFolder: evalCasesFolder(deps.folders), mustShrink: true }),
+      checkCandidate({ now, primary, itemText: history, candidate, casesFolder: evalCasesFolder(deps.folders), mustShrink: true, mayDeleteRules: true }),
       (checked) => ({ summary: candidate.summary, ...checked }),
     ));
     yield* writeJson(file, { ...reply, ...base, raw: written.text, history: reply.history, historyRead: history, checks: candidates });
@@ -243,7 +244,7 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     const installed = yield* installCandidate({
       primary: input.drafted.skill, historySkill: deletesPrimary ? OWNING_SKILL : input.drafted.skill,
       draftedOn: input.drafted.on ?? {}, candidate: winner, authorizations: input.drafted.candidates[input.winner - 1]?.authorizations ?? [],
-      itemText: reply.historyRead, mustShrink: true, history: reply.history,
+      itemText: reply.historyRead, mustShrink: true, mayDeleteRules: true, history: reply.history,
       cases: { folder: evalCasesFolder(deps.folders), retiredFolder: retiredCasesFolder(deps.folders), by: input.item },
     });
     return installed.record;

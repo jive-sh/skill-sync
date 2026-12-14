@@ -233,8 +233,9 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   leaves the synced skills shortest. Each winner's outcome says how often chance alone gives a gain that size between
   two texts that pass equally often (Fisher's exact test, one-sided), so a win within noise reads as one. Its outcome
   names every skill it changed, created or deleted, with their words before and after.
-- **Rules a candidate deletes:** a candidate whose change deletes a sentence no synced skill states after it never
-  applies, unless his own words quoted in the item directly contradict it and the replacement keeps the rest. A rule
+- **Rules a candidate deletes:** in Skill refinement, a candidate whose change deletes a sentence no synced skill states
+  after it never applies, unless his own words quoted in the item directly contradict it, or ask for it to be removed,
+  and the replacement keeps the rest. Skill consolidation has no such check (below). A rule
   the same candidate states in another skill, a new one included, is still stated, so a move applies; a deleted
   skill's every sentence is checked the same way. Its draft
   file records every such sentence whole under `rejected`, with his quote when one contradicts part of it, and the next
@@ -282,7 +283,10 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   generative model every synced skill whole, every example file's title, every A/B case's gist and every sentence two
   skills both state, and lists findings of four kinds: contradictions, overlap (a rule, example or case in more than one
   place), wordy text and unclear text. Each run takes the first 3, contradictions first, through Draft, Choose cases,
-  A/B, Judge and Install as an item would go, with the same gates, and one more: a candidate must leave the synced skills
+  A/B, Judge and Install as an item would go, with the same gates but one, and one more. It may delete or merge any
+  rule, skill, example file or A/B case, since shrinking the skills is its job: no check refuses it for deleting a rule
+  no skill states after it, and failing no A/B case the current text passes is its test (on 2026-12-14 that check
+  refused every draft of Alex's Mac's first consolidation). And a candidate must leave the synced skills
   fewer words, with no file more than the skills it creates. A contradiction is resolved toward his newer dated words
   in the skills' `history.md`, quoted as the authorization; where they do not settle it, Draft says why and the
   finding is recorded for him, never decided. A change no A/B case covers (no case is owned by a section it rewrites)

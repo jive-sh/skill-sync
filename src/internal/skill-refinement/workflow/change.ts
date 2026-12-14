@@ -3,10 +3,12 @@
  * create a skill, delete one, write, merge or delete example files, and merge an A/B case into another that tests the
  * same behavior: the per-item Draft (`skill-refinement.ts`) for one feedback item, and Skill consolidation
  * (`consolidation.ts`) for a finding of its review of every skill together. Every candidate passes the same gates before
- * A/B: its edits apply; every sentence it takes out that no synced skill states after it is still required by its new
- * text, or directly contradicted by his quoted words; nothing it deletes is still named by a skill; each case it merges
- * tests the same behavior as the one it is merged into. A consolidation's candidate must also leave the synced skills
- * shorter, in words, with no file more but the skills it creates.
+ * A/B: its edits apply; nothing it deletes is still named by a skill; each case it merges tests the same behavior as the
+ * one it is merged into. A consolidation's candidate must also leave the synced skills shorter, in words, with no file
+ * more but the skills it creates, and may delete any rule: shrinking the skills is its job, and A/B is its test. A Skill
+ * refinement candidate may delete a rule no synced skill states after it only when its new text still requires it, or
+ * his quoted words in the item contradict it or ask for it to be removed: a change for one feedback item must not drop
+ * rules the item is not about.
  */
 import { AgentStep } from '@jive-sh/workflow-platform';
 import { Effect, Result, Schema } from 'effect';
@@ -173,7 +175,8 @@ const sizeOf = (input: { readonly now: SkillsNow; readonly change: SkillsChange 
  * THE GATES A CANDIDATE PASSES BEFORE IT IS TESTED (and again at Install on text that changed since Draft). `itemText` is
  * the text a quote of his authorizing a replacement must come from: the feedback item, or for a consolidation the history
  * entries of the skills it touches. With `mustShrink`, a candidate that leaves the synced skills no shorter, or adds a file
- * beyond the skills it creates, is refused.
+ * beyond the skills it creates, is refused. Without `mayDeleteRules`, a candidate that takes out a sentence no synced
+ * skill states after it is refused unless its new text still requires it or a quote of his authorizes the change.
  */
 export const checkCandidate = (input: {
   readonly now: SkillsNow;
@@ -182,6 +185,7 @@ export const checkCandidate = (input: {
   readonly candidate: Candidate;
   readonly casesFolder: string;
   readonly mustShrink: boolean;
+  readonly mayDeleteRules: boolean;
 }) => Effect.gen(function* () {
   const applied = changeOf(input);
   if (Result.isFailure(applied)) return { applies: false, why: applied.failure } satisfies Checked;
@@ -211,7 +215,7 @@ export const checkCandidate = (input: {
     }
   }
 
-  const removed = sentencesRemovedBy({ texts, change }).map((r) => r.sentence);
+  const removed = input.mayDeleteRules ? [] : sentencesRemovedBy({ texts, change }).map((r) => r.sentence);
   if (removed.length === 0) return { applies: true, why: 'applies', ...measured } satisfies Checked;
   const quotes = [...new Set(input.candidate.authorization_quotes ?? [])].filter((quote) => quote.trim() !== '' && input.itemText.includes(quote));
   const questions: Record<string, YesNoQuestion> = {};
@@ -225,7 +229,7 @@ export const checkCandidate = (input: {
     questions[`kept_${i}`] = { type: 'noul', instructions: { question: 'Does the text that replaced them still require what this removed sentence requires?', focus: sentence } };
     for (const [j, quote] of quotes.entries()) {
       questions[`conflicts_${i}_${j}`] = { type: 'noul', instructions: {
-        question: 'Does this quote state a behavioral instruction from Alex that directly contradicts a requirement in the removed sentence? A question, vague complaint, or general approval alone is insufficient.',
+        question: 'Does this quote state a behavioral instruction from Alex that directly contradicts a requirement in the removed sentence, or asks for that requirement to be removed? A question, vague complaint, or general approval alone is insufficient.',
         quote, removed_sentence: sentence,
       } };
       questions[`scoped_${i}_${j}`] = { type: 'noul', instructions: {
@@ -317,6 +321,7 @@ export const installCandidate = (input: {
   readonly authorizations: ReadonlyArray<typeof ReplacementAuthorization.Type>;
   readonly itemText: string;
   readonly mustShrink: boolean;
+  readonly mayDeleteRules: boolean;
   readonly history: string;
   readonly example?: { readonly name: string; readonly text: string } | undefined;
   readonly evalCase?: { readonly file: string; readonly json: string } | undefined;
@@ -331,7 +336,7 @@ export const installCandidate = (input: {
     const touched = [...change.edited.keys(), ...change.deleted];
     const rebased = touched.some((skill) => input.draftedOn[skill] !== now.texts.get(skill)?.sha) || [...change.created.keys()].some((skill) => now.texts.has(skill));
     const checked: Checked = rebased
-      ? yield* checkCandidate({ now, primary: input.primary, itemText: input.itemText, candidate: input.candidate, casesFolder: input.cases.folder, mustShrink: input.mustShrink })
+      ? yield* checkCandidate({ now, primary: input.primary, itemText: input.itemText, candidate: input.candidate, casesFolder: input.cases.folder, mustShrink: input.mustShrink, mayDeleteRules: input.mayDeleteRules })
       : { applies: true, why: 'applies', authorizations: input.authorizations };
     if (!checked.applies) return yield* Effect.fail(`the skills it changes changed since Draft, and the winner no longer applies to it: ${checked.why}`);
     const before = Date.now();

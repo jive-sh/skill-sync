@@ -1,7 +1,7 @@
 /**
  * Skill consolidation on the real engine and platform storage in a scratch folder, with Jev and the generative model
  * faked by the text they are given: its review's findings, the gates that refuse a change growing the skills or failing a
- * case the current text passes, an install that shrinks them, and the findings recorded.
+ * case the current text passes, an install that shrinks them, one that deletes a rule, and the findings recorded.
  */
 import { afterAll, expect, test } from 'bun:test';
 import { Effect, Layer } from 'effect';
@@ -81,10 +81,10 @@ const consolidating = (input: { readonly finding: object; readonly candidate: ob
 const GRADES = { opusJudgeGrades: [{ case: 'case-01', pass: false }, { case: 'case-02', pass: false }, { case: 'good-01', pass: true }], opusActionJudgeGrades: [{ case: 'case-01', pass: false }] };
 
 /** Runs one consolidation and gives its synced record once written. */
-const consolidate = async (input: { readonly folders: WorkflowFolders; readonly writer: IWriter }) => {
+const consolidate = async (input: { readonly folders: WorkflowFolders; readonly writer: IWriter; readonly jev?: IJev }) => {
   const service = makeService(
     { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', ...GRADES, intakes: [intakeFolder(input.folders)], consolidateAfterInstalls: 1 },
-    Layer.mergeAll(Layer.succeed(Jev, jev), Layer.succeed(Writer, input.writer), SkillFilesLive({
+    Layer.mergeAll(Layer.succeed(Jev, input.jev ?? jev), Layer.succeed(Writer, input.writer), SkillFilesLive({
       root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)),
       syncedSkills: async () => fs.readdirSync(input.folders.skills).map((name) => ({ name, files: 3, editedAt: fs.statSync(path.join(input.folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' })),
     })),
@@ -132,6 +132,28 @@ test('a consolidation refuses a shorter change that fails a case the current tex
   } }) });
   expect(record.findings[0]).toMatchObject({ status: 'not installed', why: 'no candidate passes every case the current text passes' });
   expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), 'utf8')).toContain(RULE);
+}, 90_000);
+
+test('a consolidation deletes a rule no skill states after it, with no check of kept rules: A/B is its test', async () => {
+  const folders = setUp('deletes-a-rule');
+  const skillFile = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+  const LINKS = '- Put every link in a footnote, never inline.';
+  fs.appendFileSync(skillFile, `\n## 3. Links\n${LINKS}\n`);
+  // A Jev that finds no deleted rule kept, as on Alex's Mac on 2026-12-14, when every draft was refused for it.
+  const keptAsked: string[] = [];
+  const strictJev: IJev = { *ask(input) {
+    const asked = yield* jev.ask(input);
+    const answers = { ...(asked.answers as Record<string, unknown>) };
+    for (const key of Object.keys(answers)) if (key.startsWith('kept_')) { keptAsked.push(key); answers[key] = 0.05; }
+    return { ...asked, answers: answers as never };
+  } };
+  const record = await consolidate({ folders, jev: strictJev, writer: consolidating({ reviews: [], finding: { ...overlap, kind: 'wordy', what: 'the link rule is not needed', quotes: [LINKS] }, candidate: {
+    summary: 'deletes the link rule', edits: [{ skill: 'agentic-collaboration', find: `\n## 3. Links\n${LINKS}\n`, replace: '' }],
+  } }) });
+  expect(record.findings[0]).toMatchObject({ status: 'installed', why: expect.stringContaining('deletes the link rule') });
+  expect(fs.readFileSync(skillFile, 'utf8')).not.toContain(LINKS);
+  expect(record.wordsAfter).toBeLessThan(record.wordsBefore);
+  expect(keptAsked).toEqual([]);
 }, 90_000);
 
 test('a consolidation is due after enough installs since the last one, or a day after it once anything installed since', () => {

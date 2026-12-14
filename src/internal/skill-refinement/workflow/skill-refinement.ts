@@ -11,7 +11,8 @@
  *                     the item, and writes candidate changes, the item's example and its A/B case. A candidate may edit
  *                     any synced skill, create or delete one, and write, merge or delete example files (`change.ts`). It
  *                     applies when its edits do, nothing it deletes is still named, and every sentence it takes out that
- *                     no synced skill holds after it is still required by its new text or explicitly superseded in the item.
+ *                     no synced skill holds after it is still required by its new text, or explicitly superseded or
+ *                     asked to be removed in the item.
  *   Choose examples   each A/B case records the section that owns its failure (Classify's, for a case a run wrote); the
  *                     changed sections' cases (the item's section, and each one a candidate rewrites), and the item's own,
  *                     are tested. Jev places only a case with no section
@@ -293,7 +294,7 @@ const draftContext = (input: DraftInput): ReadonlyArray<string> => [
 
 const EDITS_ASKED = `each a change to the synced skills. ${CHANGE_POWERS} ${PREFER_SHORTER}`;
 
-const AUTHORIZATION_ASKED = 'Keep every requirement except what Alex’s own words in this item directly contradict. Those words are his yes to replace the conflicting requirement. Replace it everywhere the target skill requires it, preserve the other clauses, and copy the exact authorizing words into authorization_quotes. Use an empty list if the change preserves every requirement. An agent’s paraphrase or general complaint is insufficient.';
+const AUTHORIZATION_ASKED = 'Keep every requirement except what Alex’s own words in this item directly contradict or ask to remove. Those words are his yes to replace or remove that requirement. Replace it everywhere the target skill requires it, preserve the other clauses, and copy the exact authorizing words into authorization_quotes. Use an empty list if the change preserves every requirement. An agent’s paraphrase or general complaint is insufficient.';
 
 /** Draft's first prompt for an item: candidates, the history entry, the example and the item's A/B case. Pure. */
 export const draftPrompt = (input: DraftInput): string => [
@@ -444,7 +445,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const on = shasOf(now);
     const draftRecord = { ...reply, skill: input.classified.skill, draftedOn: target.sha, on, raw: written.text };
     const candidates = yield* Effect.forEach(reply.candidates, (candidate) => Effect.map(
-      checkCandidate({ now, primary: input.classified.skill, itemText: context.itemText, candidate, casesFolder: evalCasesFolder(deps.folders), mustShrink: false }),
+      checkCandidate({ now, primary: input.classified.skill, itemText: context.itemText, candidate, casesFolder: evalCasesFolder(deps.folders), mustShrink: false, mayDeleteRules: false }),
       (checked) => ({ summary: candidate.summary, ...checked }),
     )).pipe(Effect.tapError(() => writeJson(file, draftRecord)));
     yield* writeJson(file, { ...draftRecord, checks: candidates });
@@ -672,7 +673,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       primary: input.drafted.skill, historySkill: deletesPrimary ? OWNING_SKILL : input.drafted.skill,
       draftedOn: input.drafted.on ?? { [input.drafted.skill]: input.drafted.draftedOn },
       candidate: winner, authorizations: input.drafted.candidates[input.winner - 1]?.authorizations ?? [],
-      itemText: yield* deps.intake.text(input.item), mustShrink: false,
+      itemText: yield* deps.intake.text(input.item), mustShrink: false, mayDeleteRules: false,
       history: reply.history, example: reply.example, evalCase: { file: caseFile, json: JSON.stringify(evalCase, null, 1) },
       cases: { folder: evalCasesFolder(deps.folders), retiredFolder, by: input.item },
     }), (why) => (typeof why === 'string' ? why.replace('the winner no longer applies', `the winner, candidate ${input.winner}, no longer applies`) : why));

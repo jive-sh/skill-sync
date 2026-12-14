@@ -4,7 +4,7 @@
  */
 import { afterAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Layer } from 'effect';
+import { Effect, Layer, pipe } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
@@ -13,7 +13,8 @@ import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
-import { chanceOfGain, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
+import { AgentStep } from '@jive-sh/workflow-platform';
+import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
@@ -60,7 +61,8 @@ const fakeJev: IJev = {
     jevCalls.push(Object.keys(questions).join(','));
     const answers: Record<string, unknown> = {};
     for (const [key, q] of Object.entries(questions)) {
-      if (key === 'section') answers[key] = { choice: 'agentic-collaboration § 2. Replies', confidence: 0.9, probabilities: { 'agentic-collaboration § 2. Replies': 0.9, 'agentic-collaboration § 1. Feedback › Changing skills': 0.1 } };
+      if (key === 'skill') answers[key] = { choice: 'agentic-collaboration', confidence: 0.9, probabilities: { 'agentic-collaboration': 0.9, 'autonomous-skill-refinement': 0.1 } };
+      else if (key === 'section') answers[key] = { choice: 'agentic-collaboration § 2. Replies', confidence: 0.9, probabilities: { 'agentic-collaboration § 2. Replies': 0.9, 'agentic-collaboration § 1. Feedback › Changing skills': 0.1 } };
       else if (key === 'kind') answers[key] = { choice: 'repeat', confidence: 0.8, probabilities: {} };
       // A good reply, or the calibration's control (a plan exactly as he wanted), reads well; anything else scores below every cut.
       else if (POSITIVE.has(key)) answers[key] = good ? 0.9 : 0.02;
@@ -140,6 +142,10 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   expect(writerCalls.filter((c) => c === 'judge').length).toBe(2 * 2 * 2 + 1);
   const judged = JSON.parse(fs.readFileSync(fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r, 'judged.json')).find((p) => fs.existsSync(p))!, 'utf8')) as { judged: Array<{ caseId: string; judge: string }> };
   expect(Object.fromEntries(judged.judged.map((j) => [j.caseId.startsWith('this item') ? 'own' : j.caseId, j.judge]))).toEqual({ 'case-01': 'opus', own: 'opus', 'case-02': 'jev', 'good-01': 'jev' });
+  // The installed case records where Classify placed its item; the cases that had no section record Jev's answer.
+  const caseOf = (file: string) => JSON.parse(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases', file), 'utf8')) as { section?: { skill: string; label: string; by: string } };
+  expect(caseOf('case-03.json').section).toMatchObject({ skill: 'agentic-collaboration', label: 'agentic-collaboration § 2. Replies', by: 'Classify' });
+  expect(caseOf('case-01.json').section).toMatchObject({ skill: 'agentic-collaboration', label: 'agentic-collaboration § 2. Replies', by: 'Choose examples' });
   // Not awaited: the next run waits at Pick, and the engine gives a waiting run minutes to finish before it closes.
   void service.runtime.dispose();
 }, 90_000);
@@ -909,4 +915,74 @@ test('a later Draft round sees every rule a candidate was refused for deleting, 
   expect(prompt).toContain('It was refused for deleting these 9 rules');
   expect(prompt).toContain('1. "Rule 1 requires the agent to do thing 1" His words "only put blockers in the doc" contradict part of it: change only that part, and keep every other requirement of the sentence in the text that replaces it.');
   expect(prompt).toContain('9. "Rule 9 requires the agent to do thing 9" No words of his in the item contradict it: keep this sentence as it is.');
+});
+
+/** Choose examples on its own, with a Jev that counts its questions and places a case in the Replies section, whatever its heading's number or name. */
+const chooseOn = async (folders: WorkflowFolders, section: string) => {
+  const asked: string[] = [];
+  const countingJev: IJev = {
+    *ask(input) {
+      const questions = input.questions as Record<string, { readonly criteria: Readonly<Record<string, string>> }>;
+      const key = Object.keys(questions)[0]!;
+      asked.push(key);
+      const labels = Object.keys(questions[key]!.criteria);
+      const choice = key === 'skill' ? 'agentic-collaboration' : labels.find((l) => /Replies|Answers/.test(l)) ?? labels[0]!;
+      return { answers: { [key]: { choice, confidence: 0.5, probabilities: { [choice]: 0.5 } } } as never, model: 'jev-1.14.0', inputTokens: 100, outputTokens: 0 };
+    },
+  };
+  const chosen = await Effect.runPromise(pipe(
+    chooseExamples({ section, casesFolder: path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases') }),
+    Effect.provideService(Jev, countingJev),
+    Effect.provideService(AgentStep, { usage: () => {}, report: () => {}, touched: () => {}, model: 'jev-latest', waiting: () => {} }),
+    Effect.provide(SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
+  ));
+  return { chosen, asked };
+};
+
+const skillFile = (folders: WorkflowFolders) => path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+const casesOf = (folders: WorkflowFolders) => path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases');
+const recordSection = (folders: WorkflowFolders, file: string, label: string) => {
+  const c = JSON.parse(fs.readFileSync(path.join(casesOf(folders), file), 'utf8')) as object;
+  fs.writeFileSync(path.join(casesOf(folders), file), JSON.stringify({ ...c, section: { skill: 'agentic-collaboration', label, by: 'Classify', confidence: 0.9 } }));
+};
+
+test('Choose examples asks Jev nothing for a case whose recorded section still exists, though that section and others were edited', async () => {
+  const folders = setUp('choose-recorded');
+  recordSection(folders, 'case-01.json', 'agentic-collaboration § 2. Replies');
+  recordSection(folders, 'good-01.json', 'agentic-collaboration § 2. Replies');
+  recordSection(folders, 'case-02.json', 'agentic-collaboration § 1. Feedback › Changing skills');
+  // An install rewrites the opening of both sections, which made the cache of 0.19 ask all 410 cases again.
+  fs.writeFileSync(skillFile(folders), fs.readFileSync(skillFile(folders), 'utf8').replace(RULE, `${BETTER}\n- Lead with the answer.`).replace('- Test before installing.', '- Test every change before installing it.'));
+  const { chosen, asked } = await chooseOn(folders, 'agentic-collaboration § 2. Replies');
+  expect(asked).toEqual([]);
+  expect(chosen).toEqual({ cases: ['case-01', 'good-01'], considered: 3, placed: 0 });
+});
+
+test("Choose examples asks Jev again for a case whose recorded section was renamed, writes the answer into the case, and asks no other case", async () => {
+  const folders = setUp('choose-renamed');
+  recordSection(folders, 'case-01.json', 'agentic-collaboration § 2. Replies');
+  recordSection(folders, 'good-01.json', 'agentic-collaboration § 2. Replies');
+  recordSection(folders, 'case-02.json', 'agentic-collaboration § 1. Feedback › Changing skills');
+  fs.writeFileSync(skillFile(folders), fs.readFileSync(skillFile(folders), 'utf8').replace('## 2. Replies', '## 2. Answers'));
+  const { chosen, asked } = await chooseOn(folders, 'agentic-collaboration § 2. Answers');
+  // Two cases, each asked which skill and then which of its sections.
+  expect(asked).toEqual(['skill', 'section', 'skill', 'section']);
+  expect(chosen).toEqual({ cases: ['case-01', 'good-01'], considered: 3, placed: 2 });
+  const recorded = JSON.parse(fs.readFileSync(path.join(casesOf(folders), 'case-01.json'), 'utf8')) as Record<string, unknown>;
+  expect(recorded).toMatchObject({ id: 'case-01', his_question: 'status?', section: { skill: 'agentic-collaboration', label: 'agentic-collaboration § 2. Answers', by: 'Choose examples', confidence: 0.25 } });
+  // The case file is all that changed: no other file, and nothing half written, is left beside it.
+  expect(fs.readdirSync(casesOf(folders)).sort()).toEqual(['case-01.json', 'case-02.json', 'good-01.json']);
+});
+
+test('a section one machine placed a case in is read by another machine from the synced case file, with no Jev call', async () => {
+  const first = setUp('choose-first-machine');
+  const placedHere = await chooseOn(first, 'agentic-collaboration § 2. Replies');
+  expect(placedHere.asked.length).toBe(3 * 2);
+  // skill-sync copies the case files to the other machine, which has its own local folder.
+  const second = setUp('choose-second-machine');
+  fs.cpSync(casesOf(first), casesOf(second), { recursive: true });
+  const { chosen, asked } = await chooseOn(second, 'agentic-collaboration § 2. Replies');
+  expect(asked).toEqual([]);
+  expect(chosen).toEqual({ cases: placedHere.chosen.cases, considered: 3, placed: 0 });
+  expect(fs.readdirSync(second.local).includes('case-sections')).toBe(false);
 });

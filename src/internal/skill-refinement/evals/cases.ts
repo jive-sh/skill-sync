@@ -8,6 +8,19 @@ import { Data, Effect, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 
+/**
+ * The skill section that owns a case: the one holding the rule whose breaking the case shows. Classify places the item a
+ * case is written for, so Install records Classify's section; a case with none, or whose section an edit has since removed
+ * or renamed, is placed once by Choose examples, which writes its answer here. The case file syncs, so every machine reads it.
+ */
+export const CaseSection = Schema.Struct({
+  skill: Schema.String,
+  label: Schema.String,
+  by: Schema.Literals(['Classify', 'Choose examples']),
+  confidence: Schema.Finite,
+});
+export type CaseSection = typeof CaseSection.Type;
+
 export const EvalCase = Schema.Struct({
   id: Schema.String,
   kind: Schema.optionalKey(Schema.Literals(['good', 'action'])),
@@ -16,6 +29,7 @@ export const EvalCase = Schema.Struct({
   his_reaction: Schema.String,
   intended: Schema.optionalKey(Schema.Struct({ facts: Schema.Array(Schema.String), he_must_do: Schema.String, intended_meaning: Schema.String })),
   action: Schema.optionalKey(Schema.Struct({ state_before: Schema.Array(Schema.String), wanted: Schema.String, went_wrong: Schema.String })),
+  section: Schema.optionalKey(CaseSection),
 });
 export type EvalCase = typeof EvalCase.Type;
 
@@ -23,16 +37,40 @@ export class CasesError extends Data.TaggedError('CasesError')<{ readonly reason
 
 const decodeCase = Schema.decodeUnknownEffect(Schema.fromJsonString(EvalCase));
 
-/** Every case that can be replayed: a reply case with its intended meaning, or an action case with its state. */
-export const readCases = (folder: string): Effect.Effect<ReadonlyArray<EvalCase>, CasesError> => Effect.gen(function* () {
+/** One case file of `folder`, decoded. */
+export const readCase = (input: { readonly folder: string; readonly file: string }): Effect.Effect<EvalCase, CasesError> => Effect.gen(function* () {
+  const text = yield* Effect.try({ try: () => fs.readFileSync(path.join(input.folder, input.file), 'utf8'), catch: (e) => new CasesError({ reason: `${input.file} could not be read: ${String(e)}` }) });
+  return yield* Effect.mapError(decodeCase(text), (e) => new CasesError({ reason: `${input.file} is not a case: ${e.message}` }));
+});
+
+/** Every case that can be replayed, with the file that holds it: a reply case with its intended meaning, or an action case with its state. */
+export const readCaseFiles = (folder: string): Effect.Effect<ReadonlyArray<{ readonly file: string; readonly evalCase: EvalCase }>, CasesError> => Effect.gen(function* () {
   const files = yield* Effect.try({ try: () => fs.readdirSync(folder).filter((f) => f.endsWith('.json')).sort(), catch: (e) => new CasesError({ reason: `the cases could not be listed: ${String(e)}` }) });
-  const out: EvalCase[] = [];
-  for (const f of files) {
-    const text = yield* Effect.try({ try: () => fs.readFileSync(path.join(folder, f), 'utf8'), catch: (e) => new CasesError({ reason: `${f} could not be read: ${String(e)}` }) });
-    const c = yield* Effect.mapError(decodeCase(text), (e) => new CasesError({ reason: `${f} is not a case: ${e.message}` }));
-    if (replayable(c)) out.push(c);
+  const out: Array<{ readonly file: string; readonly evalCase: EvalCase }> = [];
+  for (const file of files) {
+    const evalCase = yield* readCase({ folder, file });
+    if (replayable(evalCase)) out.push({ file, evalCase });
   }
   return out;
+});
+
+/** Every case that can be replayed: a reply case with its intended meaning, or an action case with its state. */
+export const readCases = (folder: string): Effect.Effect<ReadonlyArray<EvalCase>, CasesError> =>
+  Effect.map(readCaseFiles(folder), (files) => files.map((f) => f.evalCase));
+
+/**
+ * Writes the section that owns a case into its file, keeping every other field as the file has it. Written beside it under
+ * a name starting with a dot, which neither `readCases` nor skill-sync reads, then renamed over it, so no reader on this
+ * machine or another ever sees half a case.
+ */
+export const recordCaseSection = (input: { readonly folder: string; readonly file: string; readonly section: CaseSection }): Effect.Effect<void, CasesError> => Effect.try({
+  try: () => {
+    const file = path.join(input.folder, input.file);
+    const next = path.join(input.folder, `.${input.file}.writing`);
+    fs.writeFileSync(next, JSON.stringify({ ...(JSON.parse(fs.readFileSync(file, 'utf8')) as object), section: input.section }, null, 1));
+    fs.renameSync(next, file);
+  },
+  catch: (e) => new CasesError({ reason: `case ${input.file}'s section could not be recorded: ${e instanceof Error ? e.message : String(e)}` }),
 });
 
 export const replayable = (c: EvalCase): boolean => (c.kind === 'action' ? c.action !== undefined : c.intended !== undefined);

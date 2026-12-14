@@ -10,8 +10,9 @@
  *                     example names, its rules for changing skills and the item, and writes candidate edits, the item's
  *                     example and its A/B case. A candidate applies when its edits do, and every sentence it takes out
  *                     that no synced skill holds after it is still required by its new text or explicitly superseded in the item.
- *   Choose examples   Jev names the section that owns each A/B case's failure; the changed section's cases, and the
- *                     item's own, are tested.
+ *   Choose examples   each A/B case records the section that owns its failure (Classify's, for a case a run wrote); the
+ *                     changed section's cases, and the item's own, are tested. Jev places only a case with no section
+ *                     recorded, or whose section is gone, and the answer is written into the case file.
  *   Retire cases      Jev answers, for each chosen case, whether the item's own words contradict what the case expects; a
  *                     case they do is moved to the retired cases with the item, its date and his words, and is not tested.
  *   A/B               for each chosen case, the generative model writes the reply under the current text and under
@@ -41,7 +42,7 @@ import { Jev, type YesNoQuestion } from '../jev/interface';
 import { jsonIn, Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, SkillFiles, type SkillSection } from '../skills/skill-text';
-import { actionJudgePrompt, actionJudgeRetryPrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, retireCase, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
+import { actionJudgePrompt, actionJudgeRetryPrompt, actionPasses, ActionVerdict, type CaseSection, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCase, readCaseFiles, readCases, recordCaseSection, REPLY_CRITERIA, retireCase, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, retiredCasesFolder, runFolder, type WorkflowFolders } from '../paths';
 import { canRetryWithAlternate, retryAt, retryInput, writerHeldUntil, type Outcome as NotedOutcome } from './retry';
@@ -91,7 +92,8 @@ const Drafted = Schema.Struct({
   candidates: Schema.Array(Schema.Struct({ summary: Schema.String, applies: Schema.Boolean, why: Schema.String, authorizations: Schema.optionalKey(Schema.Array(ReplacementAuthorization)), rejected: Schema.optionalKey(Schema.Array(RejectedRule)) })),
   costUsd: Schema.Finite,
 });
-const Chosen = Schema.Struct({ cases: Schema.Array(Schema.String), considered: Schema.Finite });
+/** The cases chosen, of how many, and how many of those Jev placed in this run (none recorded before 0.20.0). */
+const Chosen = Schema.Struct({ cases: Schema.Array(Schema.String), considered: Schema.Finite, placed: Schema.optionalKey(Schema.Finite) });
 const Retired = Schema.Struct({
   retired: Schema.Array(Schema.Struct({ case: Schema.String, file: Schema.String, contradicts: Schema.Finite })),
   kept: Schema.Array(Schema.String),
@@ -276,6 +278,58 @@ export const placeBySkill = (input: { readonly probabilities: Readonly<Record<st
 };
 
 /**
+ * WHERE A CASE WITH NO SECTION GOES: Jev names the skill, each listed by its section headings, then the section within it,
+ * each by its opening. One question over every section's opening was about 19,000 tokens a case, and Choose examples asked
+ * it for all 410 cases each time any section's opening changed: 4,880 requests and 92.5M of the day's 93.3M Jev input
+ * tokens on one machine (2026-12-09). The two questions are about 1,200 tokens and 450 to 5,300 (senior-swe's 31
+ * sections). Its spend is on the step's record.
+ */
+const placeCase = (input: { readonly evalCase: EvalCase; readonly sections: ReadonlyArray<SkillSection> }) => Effect.gen(function* () {
+  const jev = yield* Jev;
+  const example = caseSummary(input.evalCase);
+  const skills = [...new Set(input.sections.map((x) => x.skill))];
+  const bySkill = yield* jev.ask({
+    state: { example },
+    questions: { skill: { type: 'choice', instructions: 'Which skill holds the rule whose breaking this example shows? Each skill is listed by its section headings.', criteria: Object.fromEntries(skills.map((skill) => [skill, input.sections.filter((x) => x.skill === skill).map((x) => x.label.slice(skill.length + ' § '.length)).join('; ')])) } },
+  });
+  yield* recordJevSpend(`choose ${input.evalCase.id} skill`, bySkill.model, bySkill.inputTokens, bySkill.outputTokens);
+  const skill = bySkill.answers.skill.choice;
+  const within = input.sections.filter((x) => x.skill === skill);
+  if (within.length === 0) return yield* Effect.fail(`Jev placed case ${input.evalCase.id} in skill ${skill}, which has no sections`);
+  const bySection = yield* jev.ask({
+    state: { example },
+    questions: { section: { type: 'choice', instructions: `Which section of the skill ${skill} holds the rule whose breaking this example shows?`, criteria: sectionCriteria(within) } },
+  });
+  yield* recordJevSpend(`choose ${input.evalCase.id} section`, bySection.model, bySection.inputTokens, bySection.outputTokens);
+  return { skill, label: bySection.answers.section.choice, by: 'Choose examples', confidence: bySkill.answers.skill.confidence * bySection.answers.section.confidence } satisfies CaseSection;
+});
+
+/**
+ * THE EXAMPLES OF THE CHANGED RULE: the cases whose recorded section is the one the item changes (the item's own case is
+ * added by A/B). Asked as "does this rule govern it?", Jev said yes to 51 of 102 cases for one rule (2026-11-16), which
+ * would have cost about $21 of A/B for one item. A case records its section in its own file, which syncs: Install writes
+ * Classify's, and a case with none, or whose section is no longer in the skills (an edit removed or renamed it), is placed
+ * once by Jev (`placeCase`) and its answer written back, so every machine reads it and none asks again. A case whose
+ * section still exists keeps it, however the section's text changes. Before 0.20.0 each machine kept its own answers,
+ * keyed by every section's opening, so any install that touched one asked every case again.
+ */
+export const chooseExamples = (input: { readonly section: string; readonly casesFolder: string }) => Effect.gen(function* () {
+  const sections = yield* (yield* SkillFiles).sections();
+  const labels = new Set(sections.map((x) => x.label));
+  const cases = yield* readCaseFiles(input.casesFolder);
+  const owners = yield* Effect.forEach(cases, ({ file, evalCase }) => Effect.gen(function* () {
+    if (evalCase.section !== undefined && labels.has(evalCase.section.label)) return { id: evalCase.id, section: evalCase.section.label, placed: false };
+    // Another machine's run may have placed it since this one read the cases: its answer arrives in the synced file.
+    const now = yield* readCase({ folder: input.casesFolder, file });
+    if (now.section !== undefined && labels.has(now.section.label)) return { id: evalCase.id, section: now.section.label, placed: false };
+    const section = yield* placeCase({ evalCase: now, sections });
+    yield* recordCaseSection({ folder: input.casesFolder, file, section });
+    return { id: evalCase.id, section: section.label, placed: true };
+  }), { concurrency: 8 });
+  return { cases: owners.filter((o) => o.section === input.section).map((o) => o.id), considered: cases.length, placed: owners.filter((o) => o.placed).length };
+});
+
+/**
  * The skill's line budget, for a skill that states a cap: told to Draft before it writes, since a candidate over the cap
  * is refused after it (every jive item ended "no candidate applies: the skill would have 218 lines, over its own cap of
  * 200", the skill already at 201). Pure.
@@ -394,7 +448,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the intake queue.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o), picked: Option.isSome });
   const CLASSIFY = defineStep({ name: 'Classify', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the skill section the item is about, and whether it is new, a repeat or a correction.', success: Classified, reason: (c) => `${c.section} (${c.kind})` });
   const DRAFT = defineStep({ name: 'Draft', runs: 'agentic', at, description: 'The generative model drafts candidate edits from the target skill, its example names and the item.', success: Drafted, reason: (d) => `${d.candidates.filter((c) => c.applies).length} of ${d.candidates.length} candidates apply` });
-  const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', model: deps.models.jev, at, description: 'Jev names the section that owns each A/B case; the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
+  const CHOOSE = defineStep({ name: 'Choose examples', runs: 'agentic', model: deps.models.jev, at, description: 'Reads the section each A/B case records as its owner (Jev places a case with none, or whose section is gone, and writes it back); the cases the changed section owns are tested.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases${(c.placed ?? 0) === 0 ? '' : `, ${c.placed} placed by Jev`}` });
   const RETIRE = defineStep({ name: 'Retire cases', runs: 'agentic', model: deps.models.jev, at, description: 'Jev answers, for each chosen case, whether the item\'s own words contradict what it expects; each one they do is moved to the retired cases and not tested.', success: Retired, reason: (r) => `${r.retired.length} of ${r.retired.length + r.kept.length} cases retired` });
   const CALIBRATE = defineStep({ name: 'Calibrate judge', runs: 'agentic', shared: true, at, description: 'Once per judge version: Jev grades the original reply cases and the Opus judge the action originals; a judge below its baseline is not used.', success: Calibration, reason: (c) => calibrationLine(c) });
   const AB = defineStep({ name: 'A/B', runs: 'agentic', at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
@@ -483,29 +537,6 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const itemCase = (reply: DraftReply, id: string): typeof EvalCase.Type => ({
     id, kind: 'action', his_question: reply.eval_case.his_question, original_reply: reply.eval_case.original_reply, his_reaction: reply.eval_case.his_reaction,
     action: { state_before: reply.eval_case.state_before, wanted: reply.eval_case.wanted, went_wrong: reply.eval_case.went_wrong },
-  });
-
-  /**
-   * THE EXAMPLES OF THE CHANGED RULE: the cases whose failure Jev places in the section the item changes, asked as Classify
-   * asks (one section of all the skills' sections owns each failure), plus the item's own. Asked as "does this rule
-   * govern it?", Jev said yes to 51 of 102 cases for one rule (2026-11-16), which would have cost about $21 of A/B for
-   * one item. Each case's section is kept per case text and skills version, so it is asked once.
-   */
-  const choose = (classified: typeof Classified.Type) => Effect.gen(function* () {
-    const jev = yield* Jev;
-    const sections = yield* (yield* SkillFiles).sections();
-    const criteria = sectionCriteria(sections);
-    const version = shaOf(JSON.stringify(criteria));
-    const cases = yield* readCases(evalCasesFolder(deps.folders));
-    const owners = yield* Effect.forEach(cases, (c) => Effect.gen(function* () {
-      const file = path.join(deps.folders.local, 'case-sections', `${shaOf(JSON.stringify(c))}-${version}.json`);
-      if (fs.existsSync(file)) return { id: c.id, section: (yield* readJson<{ readonly section: string }>(file)).section };
-      const asked = yield* jev.ask({ state: { example: caseSummary(c) }, questions: { section: { type: 'choice', instructions: 'Which section of the skills holds the rule whose breaking this example shows?', criteria } } });
-      yield* recordJevSpend(`choose ${c.id}`, asked.model, asked.inputTokens, asked.outputTokens);
-      yield* writeJson(file, { case: c.id, section: asked.answers.section.choice, confidence: asked.answers.section.confidence });
-      return { id: c.id, section: asked.answers.section.choice };
-    }), { concurrency: 8 });
-    return { cases: owners.filter((o) => o.section === classified.section).map((o) => o.id), considered: cases.length };
   });
 
   /**
@@ -704,7 +735,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * another machine replacing it afterwards, rebases it again, up to `INSTALL_TRIES` times. A winner whose lines another
    * edit has changed no longer applies, and the item's next run drafts on the new text.
    */
-  const install = (input: { readonly item: string; readonly run: string; readonly drafted: typeof Drafted.Type; readonly winner: number }) => Effect.gen(function* () {
+  const install = (input: { readonly item: string; readonly run: string; readonly classified: typeof Classified.Type; readonly drafted: typeof Drafted.Type; readonly winner: number }) => Effect.gen(function* () {
     const files = yield* SkillFiles;
     const reply = yield* readJson<DraftReply>(input.drafted.file);
     const winner = reply.candidates[input.winner - 1];
@@ -712,7 +743,9 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     // Chosen once, so a retry rewrites this case instead of taking the next free number.
     const retiredFolder = retiredCasesFolder(deps.folders);
     const caseFile = nextCaseFile([...fs.readdirSync(evalCasesFolder(deps.folders)), ...(fs.existsSync(retiredFolder) ? fs.readdirSync(retiredFolder) : [])]);
-    const evalCase = itemCase(reply, caseFile.replace(/\.json$/, ''));
+    // The case records where Classify placed its item, so Choose examples reads its owner on every machine without asking Jev.
+    const section: CaseSection = { skill: input.classified.skill, label: input.classified.section, by: 'Classify', confidence: input.classified.sectionConfidence };
+    const evalCase = { ...itemCase(reply, caseFile.replace(/\.json$/, '')), section };
     for (let tries = 1; ; tries++) {
       const current = yield* files.skillText(input.drafted.skill);
       const rebased = current.sha !== input.drafted.draftedOn;
@@ -874,7 +907,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         continue;
       }
       if (chosen === null) {
-        const examples = yield* CHOOSE.run(choose(classified));
+        const examples = yield* CHOOSE.run(chooseExamples({ section: classified.section, casesFolder: evalCasesFolder(deps.folders) }));
         const kept = yield* RETIRE.run(retire({ item, chosen: examples, drafted }));
         chosen = { ...examples, cases: kept.kept };
       }
@@ -883,7 +916,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const replies: typeof Replies.Type = yield* AB.run(ab({ run, drafted, chosen, item, round, currentTextReplies: reuse === null ? null : reuse.replies, ...(reuse?.writer === undefined ? {} : { previousWriter: reuse.writer }) }), call);
       const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: reuse === null || replies.reused === false ? null : reuse.verdicts }), call);
       if (ranked.winner !== null) {
-        const installed = yield* INSTALL.run(install({ item, run, drafted, winner: ranked.winner }));
+        const installed = yield* INSTALL.run(install({ item, run, classified, drafted, winner: ranked.winner }));
         return { item, outcome: `installed in ${installed.skill} (${installed.wordsBefore} to ${installed.wordsAfter} words)${round === 1 ? '' : `, from draft ${round}`}`, finished: true };
       }
       outcome = `no candidate wins: ${ranked.why}`;

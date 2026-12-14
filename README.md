@@ -226,6 +226,14 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   applies, unless his own words quoted in the item directly contradict it and the replacement keeps the rest. Its draft
   file records every such sentence whole under `rejected`, with his quote when one contradicts part of it, and the next
   Draft round is given each of them: keep it as it is, or change only the part his words contradict.
+- **Which cases a change is tested on:** Choose examples takes the A/B cases owned by the section the item changes,
+  plus the item's own case. Each case file in `agentic-collaboration/evals/cases/` records its owner under `section`:
+  its skill, its section's label, who placed it there and how sure. Install records where Classify placed the item. A
+  case with no `section`, or whose section is no longer in the skills (an edit removed or renamed it), is placed by Jev
+  once: first which skill, each listed by its section headings, then which section of that skill, each by its opening.
+  The answer is written into the case file, which syncs, so no machine asks for that case again. Editing a section's
+  text never re-places its cases; only removing it or renaming its heading does. Choose examples asks Jev nothing for
+  a case that already records a section that still exists, and its step's reason says how many it placed.
 - **Cases his newer words contradict:** after Choose examples, Retire cases asks Jev, for each chosen case, whether the
   item's own words directly contradict what the case expects. A case Jev finds contradicted (0.8 or more) is moved, not
   deleted, from `agentic-collaboration/evals/cases/` to `agentic-collaboration/evals/retired/`, with `retired`: the item

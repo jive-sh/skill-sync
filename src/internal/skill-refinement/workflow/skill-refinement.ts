@@ -30,14 +30,15 @@
  * only as a note for a next run, and an item whose inputs are unchanged gets none.
  *
  * The content rules (what a good change is) live in the `autonomous-skill-refinement` skill around this code; Draft
- * reads them from it each run. Jev classifies and judges; only Draft and A/B, which must write text, call a generative model.
+ * reads them from it each run. Jev classifies and judges; only Draft and A/B, which must write text, call a generative model,
+ * except where TypeSafe cannot answer Jev's questions and a writer answers them instead (`jev/writer.ts`).
  */
 import { AgentStep, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type YesNoQuestion } from '../jev/interface';
-import { Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
+import { jsonIn, Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { applyEdits, lineBudgetOf, pointedSections, sentencesRemoved, shaOf, SkillFiles, type SkillSection } from '../skills/skill-text';
 import { actionJudgePrompt, actionJudgeRetryPrompt, actionPasses, ActionVerdict, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCases, REPLY_CRITERIA, retireCase, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
@@ -129,7 +130,6 @@ type DraftReply = typeof DraftReply.Type;
 /** What a later round of Draft writes: new candidates for the same case. */
 const RevisedCandidates = Schema.Struct({ candidates: DraftReply.fields.candidates });
 
-const jsonIn = (text: string): string => text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
 const writeJson = (file: string, value: unknown) => Effect.sync(() => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value, null, 1)); });
 const readJson = <A>(file: string) => Effect.sync(() => JSON.parse(fs.readFileSync(file, 'utf8')) as A);
 

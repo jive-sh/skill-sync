@@ -29,6 +29,7 @@ import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedWorkerFiles } from './managed-worker-files';
 import { runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { JevLive } from './jev/impl';
+import { writerJev } from './jev/writer';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
@@ -38,6 +39,7 @@ import type { Jev } from './jev/interface';
 import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
 import { Writer } from '../writer/interface';
 import { liveWriters } from '../writer/live';
+import { claude } from '../agents/claude';
 import type { WriterSelection } from '../writer/selection';
 import type { LimitChange, RefinementPageData } from '../wire';
 
@@ -202,9 +204,9 @@ export interface LiveInputs {
   readonly syncedNames: SyncedNames;
 }
 
-/** The live modules the workflow's steps call: Jev, the generative model and the synced skills. */
+/** The live modules the workflow's steps call: Jev (the writers answering its questions where TypeSafe cannot), the generative model and the synced skills. */
 export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills' | 'syncedNames'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
-  JevLive({ apiKey: config.typesafeApiKey, model: config.jevModel }),
+  JevLive({ apiKey: config.typesafeApiKey, model: config.jevModel }, writerJev(writers)),
   Layer.succeed(Writer, writers.writer),
   SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills, syncedNames: live.syncedNames }),
 );
@@ -315,7 +317,7 @@ export const startSkillRefinement = async (input: {
   };
   const writers = liveWriters({
     home: input.home, scratch: runFolder(config.folders, 'writer-scratch'),
-    claudeCommand: input.claudeCommand, claudeConfigDir: config.claudeConfigDir, claudeModel: config.writerModel,
+    claudeCommand: input.claudeCommand, claudeConfigDir: config.claudeConfigDir, otherClaudeConfigDirs: claude.accounts(input.home), claudeModel: config.writerModel,
   });
   if (writers === undefined) return input.onState({ notRunning: 'no generative writer CLI was found on this machine' });
   const service = makeService(config, liveModules(config, input, writers), () => outbox?.cutOver() ?? false, writers);

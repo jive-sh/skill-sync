@@ -22,6 +22,9 @@ export interface Written {
   readonly earlierAttempts?: ReadonlyArray<WriterSpend>;
 }
 
+/** The JSON object in a writer's reply, from its first `{` to its last `}`: a model may wrap it in a code fence or a sentence. Pure. */
+export const jsonIn = (text: string): string => text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
+
 export class WriterError extends Data.TaggedError('WriterError')<{ readonly reason: string }> {}
 
 export interface IWriter {

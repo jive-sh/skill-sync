@@ -7,13 +7,14 @@ import { claudeWriter } from './claude';
 import { meetsActionBar } from '../skill-refinement/workflow/skill-refinement';
 import { canRetryWithAlternate, retryAt, retryInput } from '../skill-refinement/workflow/retry';
 import { codexWriter } from './codex';
-import { selectWriter } from './selection';
+import { liveWriters } from './live';
+import { accountAvailability, selectWriter } from './selection';
 
 const prompt = { system: 'system', prompt: 'reply' };
 const now = Date.parse('2026-12-01T19:00:00Z') / 1000;
 const utc = (s: string) => Date.parse(s) / 1000;
 
-function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed out'; codex?: 'ready' | 'limited' | 'signed out' }) {
+function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed out' | 'full'; codex?: 'ready' | 'limited' | 'signed out' }) {
   const home = mkdtempSync(join(tmpdir(), 'writer-fake-'));
   const scratch = join(home, 'scratch');
   mkdirSync(scratch);
@@ -26,7 +27,7 @@ function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed o
   const claude = options.claude === undefined ? undefined : claudeWriter({
     claudeCommand: writeCommand('claude', `
 if [ "$1" = auth ]; then printf '%s\\n' '${options.claude === 'signed out' ? '{"loggedIn":false}' : '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org"}'}'; exit 0; fi
-if [ "$2" = /usage ]; then printf '%s\\n' 'Current session: 2% used'; exit 0; fi
+if [ "$2" = /usage ]; then printf '%s\\n' '${options.claude === 'full' ? 'Current week (all models): 100% used · resets 6am (UTC)' : 'Current session: 2% used'}'; exit 0; fi
 if [ '${options.claude}' = 'partial' ] && [ "$2" = candidate ]; then
 printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets 6am (UTC)","total_cost_usd":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}'
 exit 0
@@ -98,4 +99,42 @@ test('a parked Claude limit is due on an available alternate with the same retry
   expect(retryInput({ outcomes: [old, { why: 'no candidate wins', at: now + 1 }], now: now + 2, unlocked: [old.at] })).toBe(reset);
   expect(retryAt({ why: 'failed: OutsideServiceUnavailable: service=codex reason=You hit your usage limit. Try again at Dec 3rd, 2026 11:00 PM.', at: now }))
     .toBe(utc('2026-12-03T23:00:00Z'));
+});
+
+test.skipIf(process.platform === 'win32')('a limit /usage reads as used up does not keep Claude from being tried: only its refusal does', async () => {
+  const write = (config: Parameters<typeof fixture>[0]) => Effect.runPromise(Effect.gen(() => fixture(config).writer.write(prompt)));
+  expect((await write({ claude: 'full' })).text).toBe('claude');
+  expect((await write({ claude: 'full', codex: 'ready' })).text).toBe('claude');
+});
+
+test('an account is kept out only when its sign-in cannot be verified', () => {
+  const week = { name: 'weekly', minutes: 7 * 24 * 60, usedPercent: 100, resetsAt: Date.parse('2026-12-15T06:00:00Z') };
+  const full = { state: 'reading' as const, asOf: 0, source: 'account' as const, windows: [week] };
+  expect(accountAvailability({ identity: { id: 'org', email: 'fixture@example.org', plan: 'max' }, limits: full })).toEqual({ available: true });
+  expect(accountAvailability({ identity: null, limits: full })).toEqual({ available: false, reason: 'signed out or sign-in could not be verified' });
+});
+
+test.skipIf(process.platform === 'win32')('a Claude account that refuses passes the call to the machine\'s next Claude account', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'writer-accounts-'));
+  const scratch = join(home, 'scratch');
+  const first = join(home, '.claude-first');
+  const second = join(home, '.claude-second');
+  for (const dir of [scratch, first, second]) mkdirSync(dir);
+  const command = join(home, 'claude');
+  const result = (input: { readonly isError: boolean; readonly result: string }) => JSON.stringify({
+    is_error: input.isError, result: input.result, total_cost_usd: 0.01, usage: { input_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 },
+  });
+  writeFileSync(command, `#!/bin/sh
+if [ "$1" = auth ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org"}'; exit 0; fi
+if [ "$2" = /usage ]; then printf '%s\\n' 'Current session: 2% used'; exit 0; fi
+if [ "$CLAUDE_CONFIG_DIR" = '${first}' ]; then printf '%s\\n' '${result({ isError: true, result: 'You hit your weekly limit · resets 6am (UTC)' })}'; exit 0; fi
+printf '%s\\n' '${result({ isError: false, result: 'second account' })}'
+`);
+  chmodSync(command, 0o700);
+  const writers = liveWriters({ home, scratch, claudeCommand: command, claudeConfigDir: first, otherClaudeConfigDirs: [first, second], claudeModel: 'claude-opus-test' })!;
+  expect(writers.tools.slice(0, 2)).toEqual(['claude', 'claude:.claude-second']);
+  const written = await Effect.runPromise(Effect.gen(() => writers.writer.write(prompt)));
+  expect(written.text).toBe('second account');
+  expect(written.spend.tool).toBe('claude:.claude-second');
+  expect(written.earlierAttempts).toMatchObject([{ tool: 'claude' }]);
 });

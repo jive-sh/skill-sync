@@ -1,0 +1,143 @@
+/**
+ * Jev on TypeSafe first; where TypeSafe cannot answer at all, the writers answer the same questions as JSON, in their
+ * order, and a reply that is not that JSON goes back to its writer once.
+ */
+import { expect, test } from 'bun:test';
+import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
+import { Effect, Layer, pipe } from 'effect';
+import { FetchHttpClient } from 'effect/http';
+import { WriterError, type WriterBackend } from '../../writer/interface';
+import { selectWriter, unavailable } from '../../writer/selection';
+import { JevLive } from './impl';
+import { Jev, type JevQuestion } from './interface';
+import { writerJev } from './writer';
+
+const SPEND = { model: 'test-model', inputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 1, outputTokens: 4, costUsd: 0.01 };
+const QUESTIONS = {
+  kept: { type: 'noul', instructions: 'Is the requirement still stated?' },
+  kind: { type: 'choice', instructions: 'What is this feedback?', criteria: { new: 'no rule covers it', repeat: 'a rule covers it', correction: null } },
+} satisfies Readonly<Record<string, JevQuestion>>;
+const ANSWER = JSON.stringify({ answers: { kept: 0.8, kind: { choice: 'repeat', probabilities: { repeat: 0.7, new: 0.2 } } } });
+const NO_CREDIT = () => new Response('{"detail":"no available TypeSafe API credits"}', { status: 402 });
+
+/** A writer that returns `replies` in turn, or refuses as a usage limit once they run out; it keeps every prompt. */
+const scriptedWriter = (tool: string, replies: ReadonlyArray<string | 'refuse'>) => {
+  const prompts: string[] = [];
+  const backend: WriterBackend = {
+    tool, model: tool + '-model',
+    async available() { return { available: true }; },
+    *write(input) {
+      prompts.push(input.prompt);
+      const reply = replies[prompts.length - 1] ?? 'refuse';
+      if (reply === 'refuse') return yield* Effect.fail(unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...SPEND, tool }));
+      return { text: reply, spend: { ...SPEND, tool } };
+    },
+  };
+  return { backend, prompts };
+};
+
+/** Jev with TypeSafe answering `typesafe` to every request, and `writers` behind it; asks QUESTIONS once. */
+const ask = (input: { readonly typesafe: () => Response; readonly writers: ReadonlyArray<WriterBackend> }) => {
+  const requests: string[] = [];
+  const fetch = async (url: string | URL | Request) => {
+    const target = String(url instanceof Request ? url.url : url);
+    if (!target.startsWith('https://api.typesafe.ai/')) throw new Error(`no test reaches ${target}`);
+    requests.push(target);
+    return input.typesafe();
+  };
+  const layer = pipe(
+    JevLive({ apiKey: () => 'test-key', model: 'jev-latest' }, writerJev(selectWriter(input.writers, () => Date.parse('2026-12-14T16:00:00Z') / 1000))),
+    Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch as typeof globalThis.fetch)),
+  );
+  const asked = pipe(Effect.gen(function* () { return yield* (yield* Jev).ask({ state: { feedback_item: 'text' }, questions: QUESTIONS }); }), Effect.provide(layer));
+  return { asked, requests };
+};
+
+test('TypeSafe out of credit: the writer answers the same questions, marked as the fallback', async () => {
+  const claude = scriptedWriter('claude', [ANSWER]);
+  const { asked, requests } = ask({ typesafe: NO_CREDIT, writers: [claude.backend] });
+  const answered = await Effect.runPromise(asked);
+  expect(requests).toEqual(['https://api.typesafe.ai/v1/systemone']);
+  expect(answered).toEqual({
+    answers: { kept: 0.8, kind: { choice: 'repeat', confidence: 0.7, probabilities: { new: 0.2, repeat: 0.7, correction: 0 } } },
+    model: 'jev fallback: claude (claude-model)',
+    inputTokens: 16, outputTokens: 4,
+  });
+  expect(claude.prompts[0]).toContain('"feedback_item": "text"');
+  expect(claude.prompts[0]).toContain('What is this feedback?');
+});
+
+test('TypeSafe answering: no writer is asked', async () => {
+  const claude = scriptedWriter('claude', [ANSWER]);
+  const typesafe = () => Response.json({
+    model: 'jev-1', usage: { input_tokens: 3, output_tokens: 1 },
+    answers: { kept: { type: 'noul', noul: 0.4 }, kind: { type: 'choice', choice: 'new', confidence: 0.9, probabilities: { new: 0.9, repeat: 0.05, correction: 0.05 } } },
+  });
+  const answered = await Effect.runPromise(ask({ typesafe, writers: [claude.backend] }).asked);
+  expect(answered.model).toBe('jev-1');
+  expect(claude.prompts).toHaveLength(0);
+});
+
+test('a TypeSafe failure that is not an outside one stands: no writer is asked', async () => {
+  const claude = scriptedWriter('claude', [ANSWER]);
+  const failure = await Effect.runPromise(Effect.flip(ask({ typesafe: () => new Response('bad request', { status: 400 }), writers: [claude.backend] }).asked));
+  expect(failure._tag).toBe('JevError');
+  expect(claude.prompts).toHaveLength(0);
+});
+
+test('a reply that is not the JSON asked for goes back to the writer once with what was wrong', async () => {
+  const claude = scriptedWriter('claude', ['{"answers": {"kept": 1.5}}', ANSWER]);
+  const answered = await Effect.runPromise(ask({ typesafe: NO_CREDIT, writers: [claude.backend] }).asked);
+  expect(answered.answers.kept).toBe(0.8);
+  expect(answered.inputTokens).toBe(32);
+  expect(claude.prompts).toHaveLength(2);
+  expect(claude.prompts[1]).toContain('Your answer was:\n{"answers": {"kept": 1.5}}');
+  expect(claude.prompts[1]).toContain('It was not the JSON asked for (');
+});
+
+test.each([
+  { name: 'a choice not among the options', reply: JSON.stringify({ answers: { kept: 0.5, kind: { choice: 'other', probabilities: { new: 1 } } } }) },
+  { name: 'a chosen option with no probability', reply: JSON.stringify({ answers: { kept: 0.5, kind: { choice: 'new', probabilities: { repeat: 1 } } } }) },
+  { name: 'a question left out', reply: JSON.stringify({ answers: { kept: 0.5 } }) },
+  { name: 'no JSON at all', reply: 'I think it is a repeat.' },
+])('$name, twice, fails as JevError after one retry', async ({ reply }) => {
+  const claude = scriptedWriter('claude', [reply, reply, ANSWER]);
+  const codex = scriptedWriter('codex', [ANSWER]);
+  const failure = await Effect.runPromise(Effect.flip(ask({ typesafe: NO_CREDIT, writers: [claude.backend, codex.backend] }).asked));
+  expect(failure._tag).toBe('JevError');
+  expect(claude.prompts).toHaveLength(2);
+  expect(codex.prompts).toHaveLength(0);
+});
+
+test('a writer that refuses passes the questions to the next', async () => {
+  const claude = scriptedWriter('claude', ['refuse']);
+  const codex = scriptedWriter('codex', [ANSWER]);
+  const answered = await Effect.runPromise(ask({ typesafe: NO_CREDIT, writers: [claude.backend, codex.backend] }).asked);
+  expect(answered.model).toBe('jev fallback: codex (codex-model)');
+  expect(claude.prompts).toHaveLength(1);
+});
+
+test('TypeSafe and every writer refusing fails as an outside failure naming each one and the earliest reset', async () => {
+  const claude = scriptedWriter('claude', ['refuse']);
+  const codex = scriptedWriter('codex', ['refuse']);
+  const failure = await Effect.runPromise(Effect.flip(ask({ typesafe: NO_CREDIT, writers: [claude.backend, codex.backend] }).asked));
+  expect(failure).toBeInstanceOf(OutsideServiceUnavailable);
+  expect(failure).toMatchObject({ service: 'jev' });
+  const reason = (failure as OutsideServiceUnavailable).reason;
+  expect(reason).toStartWith('TypeSafe: HTTP 402: {"detail":"no available TypeSafe API credits"} / then writers unavailable: ');
+  expect(reason).toContain('claude You hit your weekly limit');
+  expect(reason).toContain('codex You hit your weekly limit');
+  expect(reason).toContain('retry at 2026-12-15T06:00:00.000Z');
+});
+
+test('a writer failing for another reason fails as JevError, without trying the next', async () => {
+  const broken: WriterBackend = {
+    tool: 'claude', model: 'claude-model',
+    async available() { return { available: true }; },
+    *write() { return yield* Effect.fail(new WriterError({ reason: 'claude exited 1' })); },
+  };
+  const codex = scriptedWriter('codex', [ANSWER]);
+  const failure = await Effect.runPromise(Effect.flip(ask({ typesafe: NO_CREDIT, writers: [broken, codex.backend] }).asked));
+  expect(failure).toMatchObject({ _tag: 'JevError', reason: 'the writer answering for Jev failed: claude exited 1' });
+  expect(codex.prompts).toHaveLength(0);
+});

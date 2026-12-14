@@ -71,7 +71,29 @@ class JevImpl implements IJev {
   }
 }
 
-export const JevLive = (config: JevConfig) => pipe(
-  Layer.effect(Jev, Effect.gen(function* () { return new JevImpl(yield* HttpClient.HttpClient, config); })),
+/**
+ * TypeSafe first; where it cannot answer at all (`OutsideServiceUnavailable`: no credit, as from 2026-12-14, a 408, 429
+ * or 5xx, unreachable, an unknown model), the same questions go to `fallback`. Any other failure of TypeSafe's stands.
+ * Where the fallback cannot answer either, the failure names both reasons.
+ */
+class JevWithFallback implements IJev {
+  constructor(private readonly typesafe: IJev, private readonly fallback: IJev) {}
+
+  *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable> {
+    const { fallback } = this;
+    return yield* Effect.catchTag(Effect.gen(() => this.typesafe.ask(input)), 'OutsideServiceUnavailable', (refused) => Effect.catchTag(
+      Effect.gen(() => fallback.ask(input)),
+      'OutsideServiceUnavailable',
+      (alsoRefused) => Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason: `TypeSafe: ${refused.reason} / then ${alsoRefused.reason}` })),
+    ));
+  }
+}
+
+/** Jev on TypeSafe, with `fallback` answering where TypeSafe cannot (`JevWithFallback`); TypeSafe alone without one. */
+export const JevLive = (config: JevConfig, fallback?: IJev) => pipe(
+  Layer.effect(Jev, Effect.gen(function* () {
+    const typesafe = new JevImpl(yield* HttpClient.HttpClient, config);
+    return fallback === undefined ? typesafe : new JevWithFallback(typesafe, fallback);
+  })),
   Layer.provide(FetchHttpClient.layer),
 );

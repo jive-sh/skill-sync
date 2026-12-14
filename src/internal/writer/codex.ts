@@ -39,7 +39,7 @@ export const codexWriter = ({ home, scratch, command = findCommand({ name: 'code
       const now = Date.now();
       const context = { home, now, findCommand: () => command };
       const reading = await codex.readAccount(account, context);
-      if (reading.identity !== null || reading.limits.state !== 'unknown') return accountAvailability(reading, now);
+      if (reading.identity !== null || reading.limits.state !== 'unknown') return accountAvailability(reading);
       const auth = await runCommand({ command, args: ['login', 'status'], cwd: scratch, env, timeoutMs: 5_000 });
       return auth.status === 0 && auth.failure === undefined
         ? { available: true }

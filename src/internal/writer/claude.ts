@@ -21,6 +21,8 @@ export interface WriterConfig {
   readonly claudeConfigDir: string;
   readonly model: string;
   readonly scratch: string;
+  /** The name its calls and refusals are recorded under: `claude` unless several Claude accounts are tried in turn. */
+  readonly tool?: string;
 }
 
 /** `claude -p --output-format json`'s result, the fields this module reads. */
@@ -38,12 +40,12 @@ const ClaudeResult = Schema.Struct({
 const decodeResult = Schema.decodeUnknownEffect(Schema.fromJsonString(ClaudeResult));
 
 class ClaudeCliWriter implements WriterBackend {
-  readonly tool = 'claude';
+  get tool() { return this.config.tool ?? 'claude'; }
   get model() { return this.config.model; }
 
   async available() {
     const now = Date.now();
-    return accountAvailability(await claude.readAccount(this.config.claudeConfigDir, { home: homedir(), now, findCommand: () => this.config.claudeCommand }), now);
+    return accountAvailability(await claude.readAccount(this.config.claudeConfigDir, { home: homedir(), now, findCommand: () => this.config.claudeCommand }));
   }
   constructor(private readonly config: WriterConfig) {}
 

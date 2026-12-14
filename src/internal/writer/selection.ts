@@ -15,15 +15,15 @@ export const unavailable = (tool: string, reason: string, spend?: WriterSpend) =
 export const spendsOnFailure = (error: unknown): ReadonlyArray<WriterSpend> =>
   error instanceof OutsideServiceUnavailable ? failureSpend.get(error) ?? [] : [];
 
-export function accountAvailability(account: AccountReading, now: number): WriterAvailability {
-  if (account.identity === null && !(account.limits.state === 'none' && account.limits.reason.startsWith('signed in with '))) {
-    return { available: false, reason: 'signed out or sign-in could not be verified' };
-  }
-  const exhausted = account.limits.state === 'reading' ? account.limits.windows
-    .flatMap(window => window.usedPercent >= 100 && window.resetsAt !== null && window.resetsAt > now ? [window.resetsAt / 1000] : []) : [];
-  return exhausted.length === 0 ? { available: true } : {
-    available: false, retryAt: Math.max(...exhausted), reason: 'usage limit',
-  };
+/**
+ * Whether a tool's account may be tried: only a sign-in it cannot verify keeps it out. A limit `/usage` reads as used up
+ * does not: on 2026-12-11 the week read 100% and `claude -p` still answered, so only the call's own refusal blocks a
+ * tool, until the reset that refusal states (`selectWriter`).
+ */
+export function accountAvailability(account: AccountReading): WriterAvailability {
+  return account.identity === null && !(account.limits.state === 'none' && account.limits.reason.startsWith('signed in with '))
+    ? { available: false, reason: 'signed out or sign-in could not be verified' }
+    : { available: true };
 }
 
 export function selectWriter(backends: ReadonlyArray<WriterBackend>, now = () => Date.now() / 1000) {

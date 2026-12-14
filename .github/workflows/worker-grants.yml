@@ -1,0 +1,33 @@
+name: Packaged worker grants
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  grants:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run jive:cicd:build
+      - name: Verify built command manifest
+        run: node -e 'require("node:assert/strict").deepEqual(Object.keys(require("./node_modules/@jive-sh/skill-sync-local/package.json").bin).sort(), ["skill-sync", "skill-sync-daemon"])'
+      - name: Exercise installed daemon with loopback grant and deployment fixtures
+        run: |
+          echo '127.0.0.1 grant-fixture.convex.cloud' | sudo tee -a /etc/hosts
+          cat > "$RUNNER_TEMP/grants.cnf" <<'CERT'
+          [req]
+          distinguished_name=dn
+          [dn]
+          [extensions]
+          basicConstraints=critical,CA:TRUE
+          subjectAltName=DNS:grant-fixture.convex.cloud
+          CERT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=grant-fixture.convex.cloud -config "$RUNNER_TEMP/grants.cnf" -extensions extensions -keyout "$RUNNER_TEMP/grants.key" -out "$RUNNER_TEMP/grants.crt"
+          sudo -n "$(command -v python3)" -I scripts/packaged-grants.py node_modules/@jive-sh/skill-sync-local/bin/skill-sync-daemon "$RUNNER_TEMP/grants.crt" "$RUNNER_TEMP/grants.key"
+      - run: bun test src/internal/skill-refinement/managed-worker-credentials.test.ts
+      - run: bun test src/internal/skill-refinement/managed-daemon.test.ts -t 'packaged workflow'

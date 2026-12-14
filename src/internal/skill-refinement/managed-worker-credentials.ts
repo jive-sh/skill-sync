@@ -36,7 +36,7 @@ export const decodeWorkerGrant = (line: string, requestId: string, purpose: Purp
 
 const requestGrant = (home: string, purpose: Purpose) => new Promise<ReturnType<typeof decodeWorkerGrant>>((resolve, reject) => {
   const requestId = crypto.randomUUID();
-  const socket = createConnection(join(home, '.jive', 'jive-daemon.sock'));
+  const socket = createConnection(join(home, '.jive', 'jive-priv.sock'));
   // The first reason settles the promise; the close that follows every failure changes nothing.
   const fail = (reason: string) => {
     socket.destroy();

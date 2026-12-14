@@ -15,7 +15,7 @@ const startGrantingDaemon = async (jive: string) => {
       const { requestId, request } = JSON.parse(line);
       grants.push(request);
       socket.end(JSON.stringify({ requestId, response: {
-        _tag: 'WorkerToken', organization: 'jive-sh', purpose: 'work',
+        _tag: 'WorkerToken', organization: 'jive-sh', purpose: request.purpose,
         deployment: 'https://fixture.convex.cloud', token: 'fixture.work.' + grants.length,
         expiresAt: Date.now() + 60_000,
       } }) + '\n');
@@ -23,7 +23,7 @@ const startGrantingDaemon = async (jive: string) => {
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(join(jive, 'jive-daemon.sock'), resolve);
+    server.listen(join(jive, 'jive-priv.sock'), resolve);
   });
   return { grants, server };
 };
@@ -62,6 +62,8 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
       { url: 'https://fixture.convex.cloud/api/query', rpc: 'workers:budgets', authorization: 'Bearer fixture.work.2' },
       { url: 'https://fixture.convex.cloud/api/mutation', rpc: 'workers:take', authorization: 'Bearer fixture.work.3' },
     ]);
+    await expect(grant.intakeToken()).resolves.toBe("fixture.work.4");
+    expect(grants.pop()).toEqual({ _tag: "GetWorkerToken", organization: "jive-sh", purpose: "intake" });
     expect(grants).toEqual(Array.from({ length: 3 }, () => ({
       _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
     })));

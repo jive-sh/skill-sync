@@ -466,6 +466,25 @@ The task prompt uses the following fields to carry out the delivery.
 If a project has no configured webhook or T3 is unavailable, its deliveries stay queued. If the settings file cannot be
 read or names an invalid source, `skill-sync watching` explains why the watch could not start.
 
+**Suggesting a Discord thread title.** The agent can still submit a plain Markdown plan. To suggest a title, pass
+a JSON file to the same `skill-sync reply <comment> <file>` command.
+
+```json
+{"text":"**Plan**\n- I will show elapsed time in Discord replies.","threadTitle":"Show elapsed time in Discord replies"}
+```
+
+The parent that reports the worker can also include `threadTitle` in the first running report for an attempt.
+Only the plan text or the usual start acknowledgement appears in the conversation. Leave out the field to keep
+the title. Other sources ignore the suggestion.
+
+After posting, **Comment watch › Review thread title** checks that the proposed name fits
+[Discord’s limit](https://docs.discord.com/developers/resources/channel#modify-channel) of 1–100 characters.
+Jev compares it with the discussion, plan and current title. The bot changes only its own active, unlocked
+thread under the original watched channel and project, and only for a relevant, noticeably clearer title.
+Before each write it reads the thread again. If the name has changed since delivery, including after a lost
+response, it skips the edit. Discord does not document a conditional rename, so a change between the final
+read and the write can still race it. A failed rename leaves posting and implementation independent.
+
 **How Discord work starts and finishes.** Comment watch uses the original plan’s channel and message ID to identify
 one approved change. The bot uses the account ID of the person whose message it answered, or the thread starter for
 a proposal posted directly in a thread. It keeps the IDs of linked updates in the Discord cursor. The webhook
@@ -618,7 +637,7 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
+comments**, **Post reply**, **Review thread title** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/` and `discord-channel/`.
 

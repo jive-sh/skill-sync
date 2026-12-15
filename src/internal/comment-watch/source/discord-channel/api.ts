@@ -106,6 +106,14 @@ export class DiscordApi {
     return yield* this.get(`/channels/${channel}`, Channel);
   }
 
+  /** Each new attempt must first compare the current title with the one delivered. */
+  *renameThread(input: { thread: string; name: string }): Effect.fn.Return<Channel, SourceFailure> {
+    const { body } = yield* this.mapped(this.api.send({
+      method: 'PATCH', url: `${BASE}/channels/${input.thread}`, body: { name: input.name }, retry: false,
+    }, Channel));
+    return body;
+  }
+
   /** Retry only after checking the thread again. A follow-up may arrive during a rate-limit wait. */
   *archive(thread: string): Effect.fn.Return<Channel, SourceFailure> {
     const { body } = yield* this.mapped(this.api.send({

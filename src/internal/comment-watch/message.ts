@@ -15,6 +15,11 @@ const item = (event: SourceEvent, i: number): string => {
     `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
     ...(earlier.length === 0 ? [] : ['Its conversation so far:', ...earlier.map((p) => quoted(`${p.author}: ${p.text}`)), 'And now:']),
     quoted(event.text),
+    ...(event.discordThread === undefined ? [] : [
+      `The Discord thread title is ${JSON.stringify(event.discordThread.name)}. ${event.kind === 'plan approved'
+        ? 'Only the owning parent may optionally include "threadTitle" in the first running Claim report.'
+        : 'For a plan only, you may use a JSON file {"text":"**Plan**\\n- …","threadTitle":"…"} instead of plain text.'} Suggest a short plain title only if it describes this discussion noticeably more clearly. Never rename the thread yourself.`,
+    ] : []),
     ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
       `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. A requester’s 👍 on that update approves the work. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
     ] : []),

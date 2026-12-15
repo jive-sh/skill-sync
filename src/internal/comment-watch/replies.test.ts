@@ -193,6 +193,17 @@ test.each([
   expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'reply', text: posted });
 });
 
+test('a source without thread titles posts just the plan and still checks the reply protocol', () => {
+  const { give, kept, store } = setUp({ kind: 'comment' });
+  const text = '**Plan**\n- I will rename the tab.';
+  const handed = give(JSON.stringify({ text, threadTitle: 'Rename the totals tab' }));
+  expect('id' in handed && kept(handed.id).text).toBe(`🤖: ${text}`);
+  expect(give(text)).toEqual(handed);
+  expect(give(JSON.stringify({ text: '- A normal answer.', threadTitle: 'A title' }))).toHaveProperty('refused');
+  expect(give(JSON.stringify({ text: '**Plan**\nNo bullets.' }))).toHaveProperty('refused');
+  expect(Effect.runSync(Effect.gen(() => store.titles.pending()))).toEqual([]);
+});
+
 test('words for an approved plan are a reply of their own, without the acknowledgement\'s hidden line', () => {
   const line = acknowledgementLine('REA_1');
   const { give, kept } = setUp({ kind: 'plan approved', acknowledgementLine: line, opening: 'https://example.invalid/plan' });

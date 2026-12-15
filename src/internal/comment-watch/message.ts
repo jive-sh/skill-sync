@@ -14,7 +14,10 @@ const item = (event: SourceEvent, i: number): string => {
     `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
     ...(earlier.length === 0 ? [] : ['Its conversation so far:', ...earlier.map((p) => quoted(`${p.author}: ${p.text}`)), 'And now:']),
     quoted(event.text),
-    ...(event.kind === 'reaction' ? ['Reply once, briefly, to the specific message they liked. Use the conversation to interpret the feedback. If that message clearly revises a pending plan, restate the revised plan with the agreed details and wait for explicit approval. Otherwise acknowledge what they liked in context. Do not execute changes or approve any plan on the strength of this reaction.'] : []),
+    ...(event.kind === 'reaction' ? [
+      'Reply once, briefly, to the specific message they liked. Do not execute changes or approve any plan on the strength of this reaction.',
+      `If the liked message clearly revises the plan marked “pending plan” in this conversation, reply with ${PLAN} on its own line and the revised steps in bullets. Include the agreed details and wait for explicit approval. Otherwise acknowledge what they liked in context.`,
+    ] : []),
     event.kind === 'plan rejected' ? 'Post nothing for this one.' : `${event.kind === 'plan approved' ? 'When it is done, reply' : 'Reply'} with: ${replyWith(event.key)}`,
   ].join('\n');
 };
@@ -40,7 +43,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEv
       ? `Replies of yours sent back by skill-sync's comment watch${target.kind === 'pull request' ? ` on ${target.url}` : ''}.`
       : `New comments for you on "${first.title}"${target.kind === 'pull request' ? ` (${target.url})` : ''}, from skill-sync's comment watch.`,
     `Each item is one conversation, and several can go on at once.${onPulls ? " Read the item's whole conversation on GitHub first, with your earlier replies in it." : ''} Then:`,
-    ...(asksForReplies ? [
+    ...(events.some((e) => isOrderKind(e.kind) && e.kind !== 'reaction') ? [
       '- Answer questions directly and concisely. For a test or a request for confirmation, one bullet can be enough.',
       `- For a change, leave the work untouched until approval. Put ${PLAN} on its own line, list the proposed changes in bullets below it and stop. ${onPulls ? 'They react 👍 to approve it or 👎 to reject it' : 'They reply "yes" to approve it'}, and you are told which.`,
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,

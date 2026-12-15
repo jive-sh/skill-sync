@@ -108,7 +108,7 @@ export class DiscordChannelSource implements ICommentSource {
     const take = (reading: Taken) => {
       events.push({ before: false, event: reading.event });
       if (reading.looked !== null) comments.push(reading.looked);
-      // A plan a reply decided is decided: its reactions are read no more.
+      // Reactions can no longer decide a plan that a reply already decided.
       if (reading.decided !== null) {
         decidedBy.set(reading.decided, reading.author);
         for (const [conversation, plan] of plans) if (plan.message === reading.decided) plans.delete(conversation);
@@ -150,7 +150,7 @@ export class DiscordChannelSource implements ICommentSource {
       yield* reactions.read({ channel, parent: channel, through: previous, newer: messages });
       read += messages.length;
       after[channel] = messages.at(-1)?.id ?? previous;
-      // Plans first: a reply among the same messages that decides one takes it off again, so its reactions are not read.
+      // A reply among the same messages can decide a plan before reactions are considered.
       this.notePlans({ plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
       for (const message of messages.filter((m) => isComment({ message: m, bot }))) {
         const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
@@ -161,8 +161,8 @@ export class DiscordChannelSource implements ICommentSource {
       for (const [thread, kept] of Object.entries(was.threads ?? {})) if (kept.parent === channel) threads[thread] = kept;
       for (const thread of own) {
         this.channels.set(thread.id, thread);
-        // A new thread starts at the message it was created on.
-        const from = was.threads?.[thread.id]?.after ?? thread.id;
+        // The old cursor omitted archived threads. On rediscovery, don't turn historical likes into new approvals.
+        const from = was.threads?.[thread.id]?.after ?? (compareSnowflakes(thread.id, previous) < 0 ? previous : thread.id);
         const inThread = yield* this.everyAfter({ channel: thread.id, after: from });
         yield* reactions.read({ channel: thread.id, parent: channel, through: from, newer: inThread });
         read += inThread.length;
@@ -240,7 +240,7 @@ export class DiscordChannelSource implements ICommentSource {
     return {
       events,
       cursor: JSON.stringify({
-        after, threads, reactions: reactions.cursor(),
+        after, threads, reactions: reactions.cursor(stillWatched),
         looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))],
         plans: [...plans.values()].slice(-OPEN_PLANS_MAX),
       } satisfies Cursor),
@@ -290,7 +290,9 @@ export class DiscordChannelSource implements ICommentSource {
     const where = ref.thread ?? ref.channel;
     // A thread not started yet holds no reply.
     const after = started ? yield* this.everyAfter({ channel: where, after: ref.message }) : [];
-    const replies = ref.thread === undefined ? botReplies({ messages: after, to: ref.message, bot }) : botPosts({ messages: after, bot });
+    // A retry of a reaction reply must match the target, even when another reply in this thread has identical words.
+    const replies = ref.thread === undefined || ref.reactor !== undefined
+      ? botReplies({ messages: after, to: ref.message, bot }) : botPosts({ messages: after, bot });
     const link = (message: string) => this.link({ channel, at: where, message });
     return [
       { post: comment.value.id, author: nameOf(comment.value.author), text: textOf({ message: comment.value, bot, tag: this.set.tag }), url: this.link({ channel, at: ref.channel, message: comment.value.id }), mine: comment.value.author.id === bot },
@@ -337,7 +339,12 @@ export class DiscordChannelSource implements ICommentSource {
 
   private *ancestors(message: Message): Effect.fn.Return<ReadonlyArray<BaseMessage>, SourceFailure> {
     const above: BaseMessage[] = [];
-    for (let up: BaseMessage | null = message.referenced_message ?? null; up !== null && above.length < CONVERSATION_DEPTH;) {
+    const reference = message.message_reference?.message_id;
+    let up: BaseMessage | null = message.referenced_message ?? null;
+    if (message.referenced_message === undefined && reference !== undefined && (message.message_reference?.channel_id ?? message.channel_id) === message.channel_id) {
+      up = Option.getOrNull(yield* this.api.message({ channel: message.channel_id, message: reference }));
+    }
+    while (up !== null && above.length < CONVERSATION_DEPTH) {
       above.unshift(up);
       const next = up.message_reference?.message_id;
       up = next === undefined ? null : Option.getOrNull(yield* this.api.message({ channel: message.channel_id, message: next }));
@@ -446,7 +453,8 @@ export class DiscordChannelSource implements ICommentSource {
       if (Option.isSome(earlier) && earlier.value.author.id === bot) context.set(pending, earlier.value);
     }
     const conversation = [...context.values()].sort((a, b) => compareSnowflakes(a.id, b.id)).map((m) => ({
-      author: m.author.id === bot ? m.id === pending ? 'agent (pending plan)' : m.id === message.id ? 'agent (liked message)' : 'agent' : nameOf(m.author),
+      author: m.author.id !== bot ? nameOf(m.author)
+        : m.id === pending ? 'agent (pending plan)' : m.id === message.id ? 'agent (liked message)' : 'agent',
       text: m.content === '' ? UNREADABLE : textOf({ message: m, bot, tag: this.set.tag }),
     }));
     const text = `${nameOf(user)} reacted ${emoji} to this exact message of yours:\n${message.content}`;

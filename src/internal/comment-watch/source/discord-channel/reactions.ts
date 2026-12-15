@@ -6,12 +6,14 @@ import { compareSnowflakes, PAGE, type DiscordApi, type Message, type User } fro
 import { isWritten } from './messages';
 
 const History = Schema.Struct({
+  parent: Schema.String,
   /** The next older page to revisit, independently of the most recent page. */
   before: Schema.optionalKey(Schema.String),
   /** Likes further back have never been observed. Discord gives no time for a reaction. */
   baselineBefore: Schema.optionalKey(Schema.String),
 });
 export const ReactionCursor = Schema.Struct({
+  bot: Schema.String,
   history: Schema.Record(Schema.String, History),
   seen: Schema.Array(Schema.String),
 });
@@ -37,12 +39,13 @@ export class DiscordReactions {
   private readonly targets = new Map<string, Target>();
 
   constructor(private readonly api: DiscordApi, private readonly bot: string, previous?: ReactionCursor) {
-    this.history = { ...previous?.history };
+    this.history = previous?.bot === bot ? { ...previous.history } : {};
     this.seen = new Set(previous?.seen);
   }
 
-  cursor(): ReactionCursor {
-    return { history: this.history, seen: [...this.seen] };
+  cursor(watched: ReadonlySet<string>): ReactionCursor {
+    const history = Object.fromEntries(Object.entries(this.history).filter(([, page]) => watched.has(page.parent)));
+    return { bot: this.bot, history, seen: [...this.seen] };
   }
 
   /** Read new messages immediately. Revisit the last page and rotate through older pages without a history cutoff. */
@@ -55,7 +58,7 @@ export class DiscordReactions {
     const before = previous?.before ?? (recent.length === PAGE ? recent[0]!.id : undefined);
     const older = before === undefined ? [] : yield* this.api.messagesBefore({ channel, before, limit: PAGE });
     const next = older.length === PAGE ? older[0]!.id : undefined;
-    this.history[channel] = next === undefined ? {} : { before: next, ...(baseline === undefined ? {} : { baselineBefore: next }) };
+    this.history[channel] = next === undefined ? { parent } : { parent, before: next, ...(baseline === undefined ? {} : { baselineBefore: next }) };
     for (const message of [...older, ...recent, ...newer]) {
       if (message.author.id !== this.bot || !isWritten(message)) continue;
       if (!message.reactions?.some((r) => r.emoji.name !== null && verdictOfEmoji(r.emoji.name) === 'approved')) continue;

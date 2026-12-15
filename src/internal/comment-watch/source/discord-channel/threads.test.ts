@@ -442,3 +442,32 @@ test('a human after a full page of bot reactions still gets a reply', async () =
   expect(read.events).toHaveLength(1);
   expect(read.events[0]!.event.text).toContain('Sam reacted 👍');
 });
+
+test('rediscovering an old thread cannot approve a historical plan or replay old likes', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const { asked, reply } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'rename it', reply: '🤖: **Plan**\n- I will rename it.' });
+  const answer = discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: - That was the old name.' });
+  for (const message of [reply.post, answer]) discord.react({ message, emoji: '👍', by: ALEX });
+  const after = discord.say({ text: 'later in the parent channel' });
+  const old = JSON.stringify({ after: { [CHANNEL.id]: after }, threads: {}, looking: [] });
+  const rediscovered = await list(sourceOn(discord), old);
+  expect(rediscovered.events).toEqual([]);
+  discord.react({ message: answer, emoji: '👍', by: SAM });
+  const fresh = await list(sourceOn(discord), rediscovered.cursor);
+  expect(fresh.events.map(({ event }) => event.kind)).toEqual(['reaction']);
+  expect(fresh.events[0]!.event.text).toContain('Sam reacted 👍');
+});
+
+test('a retry looks for its own reply on the liked message even if the bot said the same words elsewhere in the thread', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const { asked, reply, cursor } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'what passed?', reply: '🤖: - The build passed.' });
+  discord.react({ message: reply.post, emoji: '👍', by: ALEX });
+  const event = (await list(source, cursor)).events[0]!.event;
+  const words = '🤖: - I am glad it worked.';
+  discord.say({ channel: asked, by: BOT_AUTHOR, text: words });
+  expect((await run(() => source.thread(event))).map((p) => p.post)).toEqual([reply.post]);
+  const made = await run(() => source.reply(event, words));
+  expect((await run(() => sourceOn(discord).thread(event))).map((p) => p.post)).toEqual([reply.post, made.post]);
+});

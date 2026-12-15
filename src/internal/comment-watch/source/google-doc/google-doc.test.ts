@@ -55,7 +55,7 @@ test("every comment and reply of theirs counts, tagged or not, once; anyone else
   doc.replyTo(mine, { text: 'a reader asks too, @Clanker', by: 'A reader' });
   // An agent's posts are never for it; in a thread of their own, they answer nothing above.
   const agents = doc.comment({ tab: 't.1', text: 'a note', by: 'A reader' });
-  doc.replyTo(agents, { text: '🤖: an answer' });
+  doc.replyTo(agents, { text: '🤖: - I received your message.' });
   doc.replyTo(agents, { text: '🤖: @clanker an answer that names the tag' });
   doc.replyTo(agents, { text: '🤖: @clanker an agent of a reader', by: 'A reader' });
   const theirs = doc.comment({ tab: 't.1', text: '@clanker from a reader', by: 'A reader' });
@@ -71,7 +71,7 @@ test('an event holds what its answer needs: the Doc and tab, the text it is on, 
   const read = reader(on(doc, 't.1'));
   await read();
   const t = doc.comment({ tab: 't.1', text: 'a question', quote: 'some words' });
-  doc.replyTo(t, { text: '🤖: an answer' });
+  doc.replyTo(t, { text: '🤖: - I received your message.' });
   doc.replyTo(t, { text: '🤖: 👀' });
   doc.replyTo(t, { text: 'from a reader', by: 'A reader' });
   doc.replyTo(t, { text: 'another' });
@@ -79,21 +79,21 @@ test('an event holds what its answer needs: the Doc and tab, the text it is on, 
   expect((await read()).events.map((e) => e.event.text)).toEqual(['another']);
   expect((await read()).events[0]!.event).toMatchObject({
     kind: 'comment', title: 'A plan › This week', where: 'some words', target: { kind: 'project', id: 'project of t.1' }, url: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1', opening: null,
-    conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: an answer' }, { author: 'A reader', text: 'from a reader' }, { author: 'The owner', text: 'another' }],
+    conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: - I received your message.' }, { author: 'A reader', text: 'from a reader' }, { author: 'The owner', text: 'another' }],
   });
 });
 
 test.each([
-  { name: 'a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes'], kinds: ['plan approved'] },
-  { name: 'a "yes" after a plan with a 👀 between', posts: ['🤖: **Plan**\nDo it.', '🤖: 👀', 'Yes!'], kinds: ['plan approved'] },
-  { name: 'a "yes" after a plan with another automation\'s "..." between', posts: ['🤖: **Plan**\nDo it.', '...', 'yes'], kinds: ['plan approved'] },
-  { name: 'a "yes" after an answer', posts: ['🤖: Because.', 'yes'], kinds: ['comment'] },
+  { name: 'a "yes" after a plan', posts: ['🤖: **Plan**\n- Do it.', 'yes'], kinds: ['plan approved'] },
+  { name: 'a "yes" after a plan with a 👀 between', posts: ['🤖: **Plan**\n- Do it.', '🤖: 👀', 'Yes!'], kinds: ['plan approved'] },
+  { name: 'a "yes" after a plan with another automation\'s "..." between', posts: ['🤖: **Plan**\n- Do it.', '...', 'yes'], kinds: ['plan approved'] },
+  { name: 'a "yes" after an answer', posts: ['🤖: - The test passed.', 'yes'], kinds: ['comment'] },
   { name: 'a "yes" with no agent before it', posts: ['yes'], kinds: ['comment', 'comment'] },
-  { name: 'more than a "yes" after a plan', posts: ['🤖: **Plan**\nDo it.', 'yes, but rename it'], kinds: ['comment'] },
-  { name: 'a "no" after a plan', posts: ['🤖: **Plan**\nDo it.', 'no'], kinds: ['comment'] },
-  { name: 'a second "yes" to one plan', posts: ['🤖: **Plan**\nDo it.', 'yes', 'yes'], kinds: ['plan approved', 'comment'] },
-  { name: 'a "yes" after the plan was acknowledged', posts: ['🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'yes'], kinds: ['comment'] },
-  { name: 'a "yes" to the next plan', posts: ['🤖: **Plan**\nDo it.', 'rename it', '🤖: **Plan**\nDo that.', 'yes'], kinds: ['plan approved'] },
+  { name: 'more than a "yes" after a plan', posts: ['🤖: **Plan**\n- Do it.', 'yes, but rename it'], kinds: ['comment'] },
+  { name: 'a "no" after a plan', posts: ['🤖: **Plan**\n- Do it.', 'no'], kinds: ['comment'] },
+  { name: 'a second "yes" to one plan', posts: ['🤖: **Plan**\n- Do it.', 'yes', 'yes'], kinds: ['plan approved', 'comment'] },
+  { name: 'a "yes" after the plan was acknowledged', posts: ['🤖: **Plan**\n- Do it.', 'yes', '🤖: Plan is approved, working on it...', 'yes'], kinds: ['comment'] },
+  { name: 'a "yes" to the next plan', posts: ['🤖: **Plan**\n- Do it.', 'rename it', '🤖: **Plan**\n- Do that.', 'yes'], kinds: ['plan approved'] },
 ])('$name', async ({ posts, kinds }) => {
   const { doc, source } = docPlace();
   const read = reader(source());
@@ -124,9 +124,9 @@ test("a reply goes in the comment's own thread, and that thread is all a reply i
   const asked = doc.comment({ tab: 't.1', text: 'a question' });
   doc.comment({ tab: 't.1', text: 'another' });
   const [c] = (await read()).events;
-  const made = await reply(s, c!.event, '🤖: Because.');
-  expect(doc.posts(asked)).toEqual(['a question', '🤖: Because.']);
-  expect((await thread(s, c!.event)).map((p) => ({ text: p.text, post: p.post, mine: p.mine }))).toEqual([{ text: 'a question', post: `${asked.commentId}/${asked.headPost.postId}`, mine: true }, { text: '🤖: Because.', post: made.post, mine: true }]);
+  const made = await reply(s, c!.event, '🤖: - The test passed.');
+  expect(doc.posts(asked)).toEqual(['a question', '🤖: - The test passed.']);
+  expect((await thread(s, c!.event)).map((p) => ({ text: p.text, post: p.post, mine: p.mine }))).toEqual([{ text: 'a question', post: `${asked.commentId}/${asked.headPost.postId}`, mine: true }, { text: '🤖: - The test passed.', post: made.post, mine: true }]);
 });
 
 test.each([
@@ -140,7 +140,7 @@ test.each([
   const read = reader(source());
   await read();
   const t = doc.comment({ tab: 't.1', text: 'change this' });
-  doc.replyTo(t, { text: '🤖: **Plan**\nDo it.' });
+  doc.replyTo(t, { text: '🤖: **Plan**\n- Do it.' });
   for (const post of posts) doc.replyTo(t, post);
   expect((await read()).events.map((e) => e.event.kind)).toEqual([...kinds] as never);
 });
@@ -171,7 +171,7 @@ test('a comment no agent has replied to is given, however long it was there befo
   doc.tab('t.1a', { under: 't.1' });
   doc.comment({ tab: 't.1a', text: 'waiting since before the watch' });
   const answered = doc.comment({ tab: 't.1a', text: 'answered before the watch' });
-  doc.replyTo(answered, { text: '🤖: an answer' });
+  doc.replyTo(answered, { text: '🤖: - I received your message.' });
   const shown = doc.comment({ tab: 't.1a', text: 'only a 👀 so far' });
   doc.replyTo(shown, { text: '🤖: 👀' });
   // The first read of all: nothing there is from before.
@@ -184,12 +184,12 @@ test('a comment no agent has replied to is given, however long it was there befo
 test('a reply in a thread whose first comment was answered is given, and a "yes" to its plan is an approval', async () => {
   const { doc } = docPlace();
   const t = doc.comment({ tab: 't.1', text: 'make a logo' });
-  doc.replyTo(t, { text: '🤖: **Plan**\nDraw it.' });
+  doc.replyTo(t, { text: '🤖: **Plan**\n- Draw it.' });
   const read = reader(on(doc, 't.1'));
   expect(given(await read())).toEqual([]);
   doc.replyTo(t, { text: 'yes' });
   const { events } = await read();
-  expect(events.map((e) => ({ kind: e.event.kind, text: e.event.text, project: e.event.target }))).toEqual([{ kind: 'plan approved', text: '🤖: **Plan**\nDraw it.', project: { kind: 'project', id: 'project of t.1' } }]);
+  expect(events.map((e) => ({ kind: e.event.kind, text: e.event.text, project: e.event.target }))).toEqual([{ kind: 'plan approved', text: '🤖: **Plan**\n- Draw it.', project: { kind: 'project', id: 'project of t.1' } }]);
 });
 test('a deleted post and a bare resolve hold no words and are not given', async () => {
   const { doc, source } = docPlace();
@@ -322,7 +322,7 @@ test('a reply Google did not say it saved is not known to be posted', async () =
   doc.comment({ tab: 't.1', text: 'a question' });
   const [c] = (await read()).events;
   doc.faults.push({ on: (r) => r.method === 'POST', does: { answer: () => Response.json({ commentUpdateState: 'ALL_FAILED_UNKNOWN_REASON', replies: [{ addCommentReply: { post: { postId: 'p9' } } }] }) } });
-  const got = await Effect.runPromise(Effect.result(Effect.gen(() => s.reply(c!.event, 'x'))));
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => s.reply(c!.event, '🤖: - The test passed.'))));
   expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable');
 });
 
@@ -351,24 +351,24 @@ test('👀 is one reply in the comment, deleted once a reply to it is recorded; 
   const { doc, t, find, said, answer } = await inThread();
   for (let i = 0; i < 3; i++) await find();
   expect(said()).toEqual(['a question', '🤖: 👀']);
-  doc.replyTo(t, { text: '🤖: Because.' });
+  doc.replyTo(t, { text: '🤖: - The test passed.' });
   answer(0);
   for (let i = 0; i < 3; i++) await find();
-  expect(said()).toEqual(['a question', '🤖: Because.']);
+  expect(said()).toEqual(['a question', '🤖: - The test passed.']);
 });
 
 test.each([
-  { name: 'a comment a reply was recorded for gets none', posts: ['🤖: Because.'], answered: [0], left: ['a question', '🤖: Because.'] },
-  { name: 'an answer with no reply recorded for the comment answers nothing', posts: ['🤖: Because.'], answered: [], left: ['a question', '🤖: Because.', '🤖: 👀'] },
-  { name: 'a reply to a later comment answers no earlier one', posts: ['and this?', '🤖: Because.'], answered: [1], left: ['a question', 'and this?', '🤖: Because.', '🤖: 👀'] },
+  { name: 'a comment a reply was recorded for gets none', posts: ['🤖: - The test passed.'], answered: [0], left: ['a question', '🤖: - The test passed.'] },
+  { name: 'an answer with no reply recorded for the comment answers nothing', posts: ['🤖: - The test passed.'], answered: [], left: ['a question', '🤖: - The test passed.', '🤖: 👀'] },
+  { name: 'a reply to a later comment answers no earlier one', posts: ['and this?', '🤖: - The test passed.'], answered: [1], left: ['a question', 'and this?', '🤖: - The test passed.', '🤖: 👀'] },
   { name: 'a second comment before the answer gets its own', posts: ['🤖: 👀', 'and this?'], answered: [], left: ['a question', '🤖: 👀', 'and this?', '🤖: 👀'] },
   { name: 'one after both shows for both', posts: ['and this?'], answered: [], left: ['a question', 'and this?', '🤖: 👀'] },
   { name: 'one too many is deleted', posts: ['🤖: 👀', '🤖: 👀'], answered: [], left: ['a question', '🤖: 👀'] },
-  { name: 'one left behind by an answer is deleted', posts: ['🤖: 👀', '🤖: Because.'], answered: [0], left: ['a question', '🤖: Because.'] },
-  { name: 'an acknowledgement answers nothing', posts: ['🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'and this?'], answered: [0], left: ['a question', '🤖: **Plan**\nDo it.', 'yes', '🤖: Plan is approved, working on it...', 'and this?', '🤖: 👀'] },
-  { name: 'an approval gets none', posts: ['🤖: **Plan**\nDo it.', 'yes'], answered: [0], left: ['a question', '🤖: **Plan**\nDo it.', 'yes'] },
+  { name: 'one left behind by an answer is deleted', posts: ['🤖: 👀', '🤖: - The test passed.'], answered: [0], left: ['a question', '🤖: - The test passed.'] },
+  { name: 'an acknowledgement answers nothing', posts: ['🤖: **Plan**\n- Do it.', 'yes', '🤖: Plan is approved, working on it...', 'and this?'], answered: [0], left: ['a question', '🤖: **Plan**\n- Do it.', 'yes', '🤖: Plan is approved, working on it...', 'and this?', '🤖: 👀'] },
+  { name: 'an approval gets none', posts: ['🤖: **Plan**\n- Do it.', 'yes'], answered: [0], left: ['a question', '🤖: **Plan**\n- Do it.', 'yes'] },
   { name: 'another automation\'s "..." is no 👀 of ours: it is left, and ours is shown', posts: ['...'], answered: [], left: ['a question', '...', '🤖: 👀'] },
-  { name: 'another automation\'s "..." stays once a reply is recorded', posts: ['...', '🤖: 👀', '🤖: Because.'], answered: [0], left: ['a question', '...', '🤖: Because.'] },
+  { name: 'another automation\'s "..." stays once a reply is recorded', posts: ['...', '🤖: 👀', '🤖: - The test passed.'], answered: [0], left: ['a question', '...', '🤖: - The test passed.'] },
 ])('👀 in a thread: $name', async ({ posts, answered: replied, left }) => {
   const { find, said, answer } = await inThread(...posts);
   for (const i of replied) answer(i);
@@ -389,31 +389,31 @@ test("a reader's 🤖: 👀 shows for nothing of ours, and is left alone", async
   doc.replyTo(t, { text: '🤖: 👀', by: 'A reader' });
   expect(await find()).toEqual({ changed: 1, failed: [] });
   expect(said()).toEqual(['a question', '🤖: 👀', '🤖: 👀']);
-  doc.replyTo(t, { text: '🤖: Because.' });
+  doc.replyTo(t, { text: '🤖: - The test passed.' });
   answer(0);
   expect(await find()).toEqual({ changed: 1, failed: [] });
-  expect(said()).toEqual(['a question', '🤖: 👀', '🤖: Because.']);
+  expect(said()).toEqual(['a question', '🤖: 👀', '🤖: - The test passed.']);
   expect(await find()).toEqual({ changed: 0, failed: [] });
 });
 
 test("a reader's reply that tags the agent gets 👀 until a reply to it is recorded; one that doesn't gets none", async () => {
-  const { doc, t, find, said, answer } = await inThread('🤖: Because.');
+  const { doc, t, find, said, answer } = await inThread('🤖: - The test passed.');
   answer(0);
   doc.replyTo(t, { text: 'a reader not tagging it', by: 'A reader' });
   await find();
-  expect(said()).toEqual(['a question', '🤖: Because.', 'a reader not tagging it']);
+  expect(said()).toEqual(['a question', '🤖: - The test passed.', 'a reader not tagging it']);
   doc.replyTo(t, { text: '@clanker and this?', by: 'A reader' });
   await find();
-  expect(said()).toEqual(['a question', '🤖: Because.', 'a reader not tagging it', '@clanker and this?', '🤖: 👀']);
-  doc.replyTo(t, { text: '🤖: That.' });
+  expect(said()).toEqual(['a question', '🤖: - The test passed.', 'a reader not tagging it', '@clanker and this?', '🤖: 👀']);
+  doc.replyTo(t, { text: '🤖: - That passed too.' });
   answer(3);
   await find();
-  expect(said()).toEqual(['a question', '🤖: Because.', 'a reader not tagging it', '@clanker and this?', '🤖: That.']);
+  expect(said()).toEqual(['a question', '🤖: - The test passed.', 'a reader not tagging it', '@clanker and this?', '🤖: - That passed too.']);
 });
 
 test("a reader's plan is no plan of ours: a yes to it is a reply like any other", async () => {
   const { doc, t, source } = await inThread();
-  doc.replyTo(t, { text: '🤖: **Plan**\nDo it.', by: 'A reader' });
+  doc.replyTo(t, { text: '🤖: **Plan**\n- Do it.', by: 'A reader' });
   doc.replyTo(t, { text: 'yes' });
   const { cursor } = await list(source, null);
   expect((await list(source, cursor)).events.map((e) => e.event.kind)).toEqual(['comment', 'comment']);

@@ -54,18 +54,18 @@ test('a "yes" to a plan approves it, from the reviewer untagged or anyone tagged
   const { site, source } = make();
   const first = await list(source, null);
   site.post({ page: DRAFT, parent: MINUTES, text: '@clanker make it every two minutes' });
-  site.post({ page: DRAFT, parent: MINUTES, text: '🤖: **Plan** Change Section B to say every two minutes.' });
+  site.post({ page: DRAFT, parent: MINUTES, text: '🤖: **Plan**\n- Change Section B to say every two minutes.' });
   const yes = site.post({ page: DRAFT, parent: MINUTES, text: 'yes' });
   const events = fresh(await list(source, first.cursor), first);
-  expect(events.map((e) => [e.kind, e.text])).toEqual([['comment', '@clanker make it every two minutes'], ['plan approved', '🤖: **Plan** Change Section B to say every two minutes.']]);
+  expect(events.map((e) => [e.kind, e.text])).toEqual([['comment', '@clanker make it every two minutes'], ['plan approved', '🤖: **Plan**\n- Change Section B to say every two minutes.']]);
   expect(events[1]!.post).toBe(yes);
 
   const other = make();
   const otherFirst = await list(other.source, null);
-  other.site.post({ page: DRAFT, parent: MINUTES, text: '🤖: **Plan** Something else.' });
+  other.site.post({ page: DRAFT, parent: MINUTES, text: '🤖: **Plan**\n- I will change the timing.' });
   other.site.post({ page: DRAFT, parent: MINUTES, author: SOMEONE, text: 'yes' });
   other.site.post({ page: DRAFT, parent: MINUTES, author: SOMEONE, text: '@clanker yes' });
-  expect(fresh(await list(other.source, otherFirst.cursor), otherFirst).map((e) => [e.kind, e.text])).toEqual([['plan approved', '🤖: **Plan** Something else.']]);
+  expect(fresh(await list(other.source, otherFirst.cursor), otherFirst).map((e) => [e.kind, e.text])).toEqual([['plan approved', '🤖: **Plan**\n- I will change the timing.']]);
 });
 
 test('a resolved thread is never answered', async () => {
@@ -82,8 +82,8 @@ test('footer comments are read and answered like inline ones', async () => {
   const root = site.post({ page: DRAFT, location: 'footer', text: '@clanker summarize this page' });
   const [event] = fresh(await list(source, first.cursor), first);
   expect(event).toMatchObject({ post: root, where: null });
-  const reply = await run(() => source.reply(event!, '🤖: It is a test page.'));
-  expect(site.comment(reply.post)).toMatchObject({ parent: root, storage: '<p>🤖: It is a test page.</p>' });
+  const reply = await run(() => source.reply(event!, '🤖: - It is a test page.'));
+  expect(site.comment(reply.post)).toMatchObject({ parent: root, storage: '<p>🤖: - It is a test page.</p>' });
   // A draft's comments are made through the GraphQL gateway, the way its editor makes them.
   expect(site.requests.at(-1)!.path).toBe('/gateway/api/graphql');
   expect(JSON.stringify(Option.getOrThrow(site.requests.at(-1)!.maybeBody))).toContain('createFooterComment');
@@ -160,7 +160,7 @@ test('off macOS, Chrome is not driven at all and the source says why', async () 
 test.each([
   { name: 'paragraphs and line breaks', text: 'one\ntwo\n\nthree' },
   { name: 'characters storage format escapes', text: 'a < b & c > d' },
-  { name: 'a plan', text: '🤖: **Plan** Change it.\n\nThen say so.' },
+  { name: 'a plan', text: '🤖: **Plan**\n- Change it.\n\n- Then say so.' },
 ])('$name read back as posted', ({ text }) => {
   expect(storageToText(textToStorage(text))).toBe(text);
   expect(textToAdf(text).content.length).toBe(text.split(/\n{2,}/).length);

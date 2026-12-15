@@ -100,8 +100,8 @@ export interface ICommentSource {
   readonly id: string;
   /** Its places and their entries as the settings alone name them, for what no read has come to. */
   readonly settings: ReadonlyArray<NamedPlace>;
-  /** What is there for an agent; none on the first listing, when everything found was there before. */
-  newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure>;
+  /** A source that reads only new messages can also revisit unanswered comments for 👀 after a restart. */
+  newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>): Effect.fn.Return<Listing, SourceFailure>;
   /**
    * Shows 👀 on each queued comment the last listing found, until a reply to that comment is recorded. What shows is worked
    * out from the place itself each time, so nothing here is kept: one that fails is tried again after the next listing, and

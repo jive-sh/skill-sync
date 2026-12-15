@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeService } from '../../fakes/fake-fetch.test';
+import { BOT_PERMISSIONS } from './permissions';
 
 const documented = (file: string): { readonly path: string; readonly json: any; readonly status?: number; readonly headers?: Record<string, string> } =>
   JSON.parse(fs.readFileSync(path.join(import.meta.dir, 'documented', file), 'utf8'));
@@ -19,8 +20,6 @@ export const SAM = { id: '200000000000000002', username: 'sam', global_name: 'Sa
 export const OTHER_BOT = { id: '400000000000000004', username: 'other-bot', global_name: null, bot: true };
 /** The bot's own role in the server, beside @everyone's. */
 export const BOT_ROLE = '500000000000000005';
-/** Everything the watch's bot needs, as its role grants it. */
-const ALL_NEEDED = String((1n << 6n) | (1n << 10n) | (1n << 11n) | (1n << 13n) | (1n << 16n) | (1n << 35n) | (1n << 38n));
 const BOT_USER = { ...BOT, global_name: null, bot: true };
 
 export interface FakeMessage {
@@ -44,7 +43,7 @@ export class FakeDiscord extends FakeService {
   /** A 429 for the next this many requests, as Discord answers one. */
   limited = 0;
   /** What the bot's role allows in the server, as Discord's permission field. */
-  permissions = ALL_NEEDED;
+  permissions = String(BOT_PERMISSIONS);
   /** Whether the bot may read every message's words: the Message Content intent. */
   readsEveryMessage = false;
   private next = 1582300000000000100n;
@@ -170,7 +169,7 @@ export class FakeDiscord extends FakeService {
     if ((m = /^\/messages\/(\d+)$/.exec(rest)) !== null && request.method === 'DELETE') {
       const at = found.messages.findIndex((x) => x.id === m![1]);
       if (at < 0) return json({ message: 'Unknown Message', code: 10008 }, 404);
-      if (found.messages[at]!.type === 18 && !this.allows(1n << 13n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
+      if (found.messages[at]!.author.id !== BOT.id) return json({ message: 'Missing Permissions', code: 50013 }, 403);
       found.messages.splice(at, 1);
       return new Response(null, { status: 204 });
     }

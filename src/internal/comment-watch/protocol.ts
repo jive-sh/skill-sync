@@ -120,17 +120,18 @@ export const isOrder = (input: { readonly text: string; readonly tag: string }):
 export const withoutTag = (input: { readonly text: string; readonly tag: string }): string =>
   input.text.replace(new RegExp(`(?:@|&#0*64;|&#x0*40;|&commat;)+(?=${escaped(input.tag)})`, 'gi'), '');
 
+const withoutAgentPrefix = (text: string): string => text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
+
 /** An agent's words as they are posted: 🤖:, the link to what they answer where the place doesn't thread replies, the words. */
 export const asAgents = (input: { readonly text: string; readonly opening: string | null; readonly tag: string }): string => {
-  const words = input.text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
+  const words = withoutAgentPrefix(input.text);
   return withoutTag({ text: [AGENT_PREFIX, ...(input.opening === null || words.startsWith(input.opening) ? [] : [input.opening]), words].join(' '), tag: input.tag });
 };
 
-/** The most sentences a bullet may hold: a person reviews many replies at once, and links carry the detail. */
 export const SENTENCES_PER_BULLET = 2;
 
 /** A line that starts a bullet: `-`, `*` or `+`, or a number and a dot or bracket. */
-const BULLET = /^\s*(?:[-*+]|\d+[.)])\s+/;
+const BULLET = /^\s*(?:[-*+]|\d+[.)])(?:\s+|$)/;
 
 /** A part of a reply as a reader takes it in: a bullet with the lines that continue it, or a paragraph outside any bullet. */
 export interface ReplyPart {
@@ -138,17 +139,20 @@ export interface ReplyPart {
   readonly bullet: boolean;
 }
 
-/** The parts of a text, in order: each bullet up to a blank line or the next bullet, and each paragraph outside one. Pure. */
+/** A nested bullet starts a new part. Only an indented continuation belongs to the preceding bullet. */
 export const partsOf = (text: string): ReadonlyArray<ReplyPart> => {
   const parts: Array<{ readonly lines: string[]; readonly bullet: boolean }> = [];
   let current: { readonly lines: string[]; readonly bullet: boolean } | null = null;
-  for (const line of text.split('\n')) {
+  for (const line of text.split(/\r\n?|\n/)) {
     if (BULLET.test(line)) parts.push((current = { lines: [line.replace(BULLET, '')], bullet: true }));
     else if (line.trim() === '') current = null;
-    else if (current !== null) current.lines.push(line.trim());
+    else if (line.trimStart().startsWith(PLAN)) {
+      parts.push({ lines: [line.trim()], bullet: false });
+      current = null;
+    } else if (current !== null && (!current.bullet || /^\s/.test(line))) current.lines.push(line.trim());
     else parts.push((current = { lines: [line.trim()], bullet: false }));
   }
-  return parts.map((part) => ({ text: part.lines.join(' '), bullet: part.bullet }));
+  return parts.map((part) => ({ text: part.lines.join(' ').trim(), bullet: part.bullet }));
 };
 
 /** The bullets of a text, each with the lines that continue it, up to a blank line or the next bullet. Pure. */
@@ -161,18 +165,23 @@ export const sentencesIn = (bullet: string): number => {
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
     // A full stop right after a link ends its sentence; it is no part of the link.
     .replace(/<?https?:\/\/\S+?>?(?=[.!?]*(?:[\s)]|$))/g, 'link');
-  return Math.max(1, (prose.match(/[.!?]+(?=\s|$)/g) ?? []).length);
+  // Count the last sentence even when it has no final punctuation.
+  return prose.trim().split(/[.!?]+["'”’)*_~\]]*\s+/u).length;
 };
 
 /** Why a reply is not one the protocol lets an agent post; none where it is. */
 export const replyRefusal = (text: string): string | null => {
-  const words = text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
+  const words = withoutAgentPrefix(text);
   if (words === '') return 'it is empty';
-  const lines = words.split('\n');
-  if (!words.startsWith(PLAN) && lines.some((line) => line.startsWith(PLAN))) return `a plan is a reply of its own, starting ${PLAN}: post the answer first, then the plan`;
-  const long = bulletsOf(words).find((bullet) => sentencesIn(bullet) > SENTENCES_PER_BULLET);
-  return long === undefined ? null
-    : `a bullet holds at most ${SENTENCES_PER_BULLET} sentences, and links what it names instead of describing it; this one holds ${sentencesIn(long)}: "${long.slice(0, 80)}${long.length > 80 ? '…' : ''}"`;
+  const parts = partsOf(words);
+  const body = parts[0]?.text === PLAN && !parts[0].bullet ? parts.slice(1) : parts;
+  if (body.some((part) => !part.bullet && part.text.startsWith(PLAN))) return `post a plan separately, with ${PLAN} alone on the first line and bullets below it`;
+  if (body.length === 0 || body.some((part) => !part.bullet || part.text === '')) return 'write the reply as one or more nonempty bullets, starting each with "- "';
+  for (const { text: bullet } of body) {
+    const count = sentencesIn(bullet);
+    if (count > SENTENCES_PER_BULLET) return `a bullet holds at most ${SENTENCES_PER_BULLET} sentences. This one holds ${count}: "${bullet.slice(0, 80)}${bullet.length > 80 ? '…' : ''}"`;
+  }
+  return null;
 };
 
 /** Two posts' words as a service may have given them back: formatting marks and spacing apart. */

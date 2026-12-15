@@ -318,7 +318,7 @@ export const isDiscordBotToken = (token: string): boolean => /^[A-Za-z0-9._-]{50
 /**
  * What the comment watch's bot needs in a channel, as Discord's permission field (`BOT_PERMISSIONS`): View Channel, Send
  * Messages, Add Reactions for its 👀, Read Message History, Create Public Threads and Send Messages in Threads to answer in a
- * thread, and Manage Messages to remove Discord's notice that it started one.
+ * thread.
  */
 export const DISCORD_BOT_PERMISSIONS = Number(BOT_PERMISSIONS);
 

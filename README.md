@@ -335,8 +335,8 @@ daemon never deletes it.
   the next comment of the conversation, with or without a mention, "yes" to a plan included. A message any bot wrote is
   never for the agent, so no bot, this one included, can set off a reply. Answers are split into messages of Discord's
   2,000 characters where they are longer, and ping no one but, in a thread, the person answered, never @everyone or a role.
-  Where the bot may not start threads in a channel, and in a conversation it answered with Discord replies before 0.27.0,
-  the answer is a Discord reply to the message instead. Discord lets a bot read the words of a message that doesn't mention
+  For older comments and where the bot may not start threads, the bot uses its existing thread on the message if it has
+  one. Otherwise it replies directly to the message. Discord lets a bot read the words of a message that doesn't mention
   it only with its Message Content intent; without it, such a message in the bot's thread is not read, and
   `skill-sync watching` says so.
 - **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. Every place answers
@@ -347,9 +347,9 @@ daemon never deletes it.
   share your account, only your own reactions; in Discord, any person's. A Google Doc shows no reactions to anything that
   reads it (neither the Docs API's comments nor the Drive API's have any reaction field), so there a verdict is a reply.
   The daemon then posts "🤖: Plan is approved, working on
-  it...". That comment stays, and the agent posts "🤖: Done in" and a link as a new reply when it is done.
-- **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted, or once its reply is
-  not posted for good because its drafts kept failing the style guide: a reaction on a pull
+  it...". That comment stays. When the work is done, the agent posts a separate bullet starting with `🤖: - Done in`
+  followed by a commit link and one sentence about what changed.
+- **👀** stays on a comment until the agent posts a reply to it, even if the draft fails the style check. It is a reaction on a pull
   request, a Confluence comment or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
@@ -432,7 +432,7 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
   `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
   bot's name and a link that adds it to a server with what it needs (View Channel, Send Messages, Add Reactions, Read
-  Message History, Create Public Threads, Send Messages in Threads and Manage Messages). Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
+  Message History, Create Public Threads and Send Messages in Threads). Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
   nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
 Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
@@ -492,16 +492,20 @@ so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
 GitHub doesn't thread replies, and takes the tag out, so nothing the watch posts holds it. Run again with the same words, it
 posts nothing more. It refuses, with why, a plan in the same reply as an answer, any words for a rejected plan or for a
 conversation whose newest word from you is a 👎, and words too long to post: a Doc's posts hold 2,048 bytes, which is
-Google's limit. It also refuses a bullet of more than two sentences. For an approved plan it edits the acknowledgement. Sent while the daemon starts, it waits for the watch.
+Google's limit. If you run the command while the daemon starts, it waits for the watch.
 
-**The style guide.** Before a reply is posted, **Comment watch › Post reply › Check style** has Jev (TypeSafe's classifier,
-with a generative agent answering its questions where TypeSafe can't) judge it against the guide every delivery states: as
-short as possible while complete, plain English a reader understands cold, each bullet at most two sentences, and links for
-what it names. Jev is asked of each bullet and paragraph whether the person needs it, whether it reads plainly and whether it
-links what it names, and of the whole reply whether it could be shorter. A reply that fails isn't posted: it goes back to
-drafting, and the thread that wrote it gets the reasons in a delivery of their own, with its draft. After two drafts of a reply
-are sent back, the next one that fails isn't posted, and no later words for that comment are taken. The guide and Jev's
-questions are in `src/internal/comment-watch/style.ts`; the same ones are in `jive-agentic-workflow-comment-answering`.
+**The style guide.** Write one or more bullets with at most two sentences each. Use complete sentences in plain English.
+A category label may introduce nested bullets. Link directly to each specific document, section, file, commit, pull
+request or other artifact you name. Product names and ordinary confirmations do not need links.
+For a plan, put `**Plan**` on its own line above the bullets.
+
+`skill-sync reply` checks the bullet format and sentence count. **Comment watch › Post reply › Check style** checks
+only the English and links in each bullet. Jev, TypeSafe's classifier, answers those questions, with a generative
+agent answering the same questions if TypeSafe is unavailable. The watch sends the first two drafts that fail this check for
+each comment back to the thread that wrote them, with the reasons. After that, `skill-sync reply` reports why a draft failed
+without posting it or asking for another draft. The same words stay refused. To submit a correction, edit the file and run
+`skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
+The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
 **What it makes sure of:**
 
@@ -526,7 +530,8 @@ questions are in `src/internal/comment-watch/style.ts`; the same ones are in `ji
   "..." and one this machine posted whose `🤖:` someone has since edited away.
 - **👀 is worked out again at each read,** with nothing stored, so a restart never shows it twice or leaves it behind. One that
   can't be shown is tried again and holds up nothing. In Discord, where a read gives only new messages, the read keeps
-  which comments to look at again, never what shows on them, until it sees each one's 👀 right.
+  which comments to look at again. On restart the daemon also checks unanswered Discord comments from the queue, even
+  those missing from the last read, without delivering them again.
 - **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on
   open plans. A pull request's comments are read only when it changed. A Confluence page costs more: each read asks for
   the page, its inline and footer comments, and the replies of each thread, one request each. A Discord channel costs one

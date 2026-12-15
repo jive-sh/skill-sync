@@ -36,37 +36,38 @@ test("a delivery holds each comment's link, words, file and line, and the comman
 });
 
 test('a Doc comment carries its conversation, since whoever answers cannot read it', () => {
-  const text = message(event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: 'some words', text: 'and this?', conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: an answer' }, { author: 'The owner', text: 'and this?' }] }));
-  expect(text).toContain('1. comment on some words: https://example.invalid/1\nIts conversation so far:\n> The owner: a question\n> agent: 🤖: an answer\nAnd now:\n> and this?\nReply with:');
+  const text = message(event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: 'some words', text: 'and this?', conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: - The build passed.' }, { author: 'The owner', text: 'and this?' }] }));
+  expect(text).toContain('1. comment on some words: https://example.invalid/1\nIts conversation so far:\n> The owner: a question\n> agent: 🤖: - The build passed.\nAnd now:\n> and this?\nReply with:');
   expect(text).toContain('They reply "yes" to approve it');
   expect(text).not.toContain('👍');
 });
 
 test('an approval says to leave the acknowledgement, make the change and reply; a rejection, to do nothing', () => {
-  const approved = message(event({ kind: 'plan approved', text: '🤖: **Plan**\nDo it.' }));
+  const approved = message(event({ kind: 'plan approved', text: '🤖: **Plan**\n- I will rename it.' }));
   expect(approved).toContain(`When it is done, reply with: skill-sync reply ${'a'.repeat(24)}`);
   expect(approved).toContain('"🤖: Plan is approved, working on it..." is already posted there. Leave it as it is.');
-  const rejected = message(event({ kind: 'plan rejected', text: '🤖: **Plan**\nDo it.' }));
+  const rejected = message(event({ kind: 'plan rejected', text: '🤖: **Plan**\n- I will rename it.' }));
   expect(rejected).toContain('change nothing and post nothing');
   expect(rejected).toContain('Post nothing for this one.');
   expect(rejected).not.toContain('skill-sync reply');
 });
 
 test('a draft sent back says why under its own item, quotes it, and says how to reply again; a delivery of only that says so', () => {
-  const sent = { post: 'p', event: { ...event({}), source: 'pulls' }, draft: '🤖: https://example.invalid/1 - Rename it.\n- The rest stays.', reasons: ['Bullet 2 ("The rest stays."): says what stays unchanged: cut it'] };
+  const sent = { post: 'p', event: { ...event({}), source: 'pulls' }, draft: '🤖: https://example.invalid/1 - Rename it.\n- Test successful.', reasons: ['Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence'] };
   const text = deliveryMessage({ events: [], sentBack: [sent], tag: 'clanker' });
   expect(text).toStartWith('Replies of yours sent back by skill-sync\'s comment watch on https://github.com/some-owner/some-repo/pull/1.');
-  expect(text).toContain(`1. sent back: your reply to https://example.invalid/1 fails the style guide:\n- Bullet 2 ("The rest stays."): says what stays unchanged: cut it\nYour draft:\n> - Rename it.\n> - The rest stays.\nRedraft it and reply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
+  expect(text).toContain(`1. sent back: your reply to https://example.invalid/1 fails the style guide:\n- Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - Test successful.\nRedraft it and reply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
   for (const rule of STYLE_GUIDE) expect(text).toContain(`  - ${rule}`);
-  expect(text).not.toContain('One that asks a question');
+  expect(text).not.toContain('Answer questions directly');
   const both = deliveryMessage({ events: [event({})], sentBack: [sent], tag: 'clanker' });
   expect(both).toContain('New comments for you on "A change"');
   expect(both).toContain('2. sent back: your reply to');
 });
 
-test('the style guide goes with every comment to answer, and not with a verdict on a plan alone', () => {
+test('the style guide goes with answers and approved plans, but not rejections', () => {
   expect(message(event({}))).toContain(STYLE_GUIDE[0]!);
-  expect(message(event({ kind: 'plan rejected', text: '🤖: **Plan**\nDo it.' }))).not.toContain(STYLE_GUIDE[0]!);
+  expect(message(event({ kind: 'plan approved', text: '🤖: **Plan**\n- I will rename it.' }))).toContain(STYLE_GUIDE[0]!);
+  expect(message(event({ kind: 'plan rejected', text: '🤖: **Plan**\n- I will rename it.' }))).not.toContain(STYLE_GUIDE[0]!);
 });
 
 test.each(['title', 'text', 'where', 'conversation'] as const)('no delivery holds the bare tag, wherever it comes from: %p', (field) => {
@@ -172,10 +173,10 @@ const setUp = (over: Partial<SourceEvent>) => {
 };
 
 test.each([
-  { name: 'in a line thread', over: {}, text: 'Because @clanker.', posted: '🤖: Because clanker.' },
-  { name: 'in the conversation, with the link to what it answers', over: { kind: 'comment' as const, opening: 'https://example.invalid/1' }, text: 'Because.', posted: '🤖: https://example.invalid/1 Because.' },
-  { name: 'a plan', over: {}, text: '**Plan**\nRename it.', posted: '🤖: **Plan**\nRename it.' },
-  { name: 'that starts with 🤖: already', over: {}, text: '🤖: Because.', posted: '🤖: Because.' },
+  { name: 'in a line thread', over: {}, text: '- I am @clanker.', posted: '🤖: - I am clanker.' },
+  { name: 'in the conversation, with the link to what it answers', over: { kind: 'comment' as const, opening: 'https://example.invalid/1' }, text: '- It failed.', posted: '🤖: https://example.invalid/1 - It failed.' },
+  { name: 'a plan', over: {}, text: '**Plan**\n- Rename it.', posted: '🤖: **Plan**\n- Rename it.' },
+  { name: 'that starts with 🤖: already', over: {}, text: '🤖: - It failed.', posted: '🤖: - It failed.' },
 ])('a reply $name is posted as an agent posts', ({ over, text, posted }) => {
   const { give, kept } = setUp(over);
   const handed = give(text);
@@ -185,15 +186,17 @@ test.each([
 test('words for an approved plan are a reply of their own, without the acknowledgement\'s hidden line', () => {
   const line = acknowledgementLine('REA_1');
   const { give, kept } = setUp({ kind: 'plan approved', acknowledgementLine: line, opening: 'https://example.invalid/plan' });
-  const handed = give('Done in https://example.invalid/commit: renamed it.');
-  expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'reply', text: '🤖: https://example.invalid/plan Done in https://example.invalid/commit: renamed it.' });
+  const handed = give('- Done in https://example.invalid/commit. I renamed it.');
+  expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'reply', text: '🤖: https://example.invalid/plan - Done in https://example.invalid/commit. I renamed it.' });
 });
 
 test.each([
-  { name: 'for a rejected plan', over: { kind: 'plan rejected' as const }, text: 'But I think so.' },
-  { name: 'that mix an answer and a plan', over: {}, text: 'Because.\n\n**Plan**\nRename it.' },
+  { name: 'for a rejected plan', over: { kind: 'plan rejected' as const }, text: '- But I think so.' },
+  { name: 'outside bullets', over: {}, text: 'The test passed.' },
+  { name: 'with three sentences in a nested bullet', over: {}, text: '- Tests\n  - It failed. I fixed it. It passed.' },
+  { name: 'that mix an answer and a plan', over: {}, text: '- It failed.\n\n**Plan**\n- Rename it.' },
   { name: 'that are none', over: {}, text: ' \n' },
-  { name: 'too long for a Doc', over: { target: { kind: 'project' as const, id: 'p' } }, text: 'é'.repeat(1022) },
+  { name: 'too long for a Doc', over: { target: { kind: 'project' as const, id: 'p' } }, text: `- ${'é'.repeat(1022)}.` },
 ])('words $name are refused, with nothing kept to post', ({ over, text }) => {
   const { store, give } = setUp(over);
   expect('refused' in give(text)).toBe(true);
@@ -206,40 +209,45 @@ test("after a 👎 no words go into that conversation until they write there aga
   const take = (e: SourceEvent, at: number) => Effect.runSync(Effect.gen(() => store.take({ source, listing: { events: [{ event: e, before: false }], cursor: String(at), watched: [], notes: [] }, classify: () => 'queued', at })));
   take(there('d'.repeat(24), 'plan approved'), 2);
   take(there('b'.repeat(24), 'plan rejected'), 3);
-  const rejected = give('Because.');
+  const rejected = give('- It failed.');
   expect(rejected).toEqual({ refused: 'the plan was rejected: change nothing and post nothing until their next comment there' });
-  expect(give('Done in https://example.invalid/commit.', 'd'.repeat(24))).toHaveProperty('id');
+  expect(give('- Done in https://example.invalid/commit. I renamed it.', 'd'.repeat(24))).toHaveProperty('id');
   take(there('c'.repeat(24), 'line comment'), 4);
-  expect(give('Because.')).toHaveProperty('id');
+  expect(give('- It failed.')).toHaveProperty('id');
   // The 👎 itself takes none, whatever they write after it.
-  expect(give('But I think so.', 'b'.repeat(24))).toHaveProperty('refused');
+  expect(give('- But I think so.', 'b'.repeat(24))).toHaveProperty('refused');
 });
 
 test('words for a comment this machine was not told of are refused', () => {
   const { give } = setUp({});
-  expect('refused' in give('Because.', 'f'.repeat(24))).toBe(true);
+  expect('refused' in give('- It failed.', 'f'.repeat(24))).toBe(true);
 });
 
 test('the longest words a Doc takes are taken', () => {
   const { give, kept } = setUp({ target: { kind: 'project', id: 'p' } });
-  const handed = give('x'.repeat(2048 - Buffer.byteLength('🤖: ')));
+  const handed = give(`- ${'x'.repeat(2048 - Buffer.byteLength('🤖: - .'))}.`);
   expect('id' in handed && Buffer.byteLength(kept(handed.id).text)).toBe(2048);
   expect(Option.isNone(kept('id' in handed ? handed.id : '').posted)).toBe(true);
 });
 
-test('once a reply to a comment was not posted for its style, no later words for that comment are taken', () => {
-  const { store, give } = setUp({});
-  const handed = give('Because.');
+test('a final style refusal stands for the same words and leaves a correction to be checked', () => {
+  const { store, give, kept } = setUp({});
+  const handed = give('- It failed.');
   if (!('id' in handed)) throw new Error('not handed over');
-  Effect.runSync(Effect.gen(() => store.recordStyle({ id: handed.id, style: { verdict: 'not posted', reasons: ['sent back twice'] }, at: 3 })));
-  expect(give('Because, plainly.')).toEqual({ refused: 'its drafts were sent back 2 times and the next failed the style guide too: nothing more is posted for this comment' });
+  Effect.runSync(Effect.gen(() => store.recordStyle({ id: handed.id, style: { verdict: 'not posted', reasons: ['sent back twice', 'too vague'] }, at: 3 })));
+  expect(give('🤖: - It failed.\n')).toEqual({ refused: 'sent back twice; too vague' });
+  expect(give('- One. Two. Three.')).toEqual({ refused: expect.stringContaining('a bullet holds at most 2 sentences') });
+  const correction = give('- The build failed.');
+  if ('refused' in correction) throw new Error(correction.refused);
+  expect(kept(correction.id)).toMatchObject({ text: '🤖: - The build failed.', style: null, refused: null });
+  expect(Effect.runSync(Effect.gen(() => store.toPost(Infinity)))).toEqual([correction.id]);
 });
 
 test('words sent back are refused at once if handed over again, with why', () => {
   const { store, give } = setUp({});
-  const handed = give('Because.');
+  const handed = give('- It failed.');
   if (!('id' in handed)) throw new Error('not handed over');
   Effect.runSync(Effect.gen(() => store.recordStyle({ id: handed.id, style: { verdict: 'sent back', reasons: ['too long'] }, at: 3 })));
-  expect(give('Because.')).toEqual({ refused: 'these words were sent back to drafting already: too long' });
-  expect(give('Because, plainly.')).toHaveProperty('id');
+  expect(give('- It failed.')).toEqual({ refused: 'these words were sent back to drafting already: too long' });
+  expect(give('- The build failed.')).toHaveProperty('id');
 });

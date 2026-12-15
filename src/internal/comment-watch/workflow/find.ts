@@ -33,7 +33,7 @@ export const defineFind = (deps: {
 
   /** One source read and taken, and 👀 shown for what it holds. */
   const readSource = (source: ICommentSource) => Effect.gen(function* () {
-    const listing = yield* source.newSince(yield* deps.store.cursorOf(source.id));
+    const listing = yield* source.newSince(yield* deps.store.cursorOf(source.id), () => deps.store.unansweredComments(source.id));
     const taken = yield* deps.store.take({ source: source.id, listing, classify: classify({ source, store: deps.store }), at: deps.now() });
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({

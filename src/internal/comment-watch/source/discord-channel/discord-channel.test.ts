@@ -70,13 +70,13 @@ test('what is in a channel when it is first watched is not new, and the next rea
 test('a reply that pings the bot is a comment, one that does not ping it is none, and a bot never is', async () => {
   const { discord, source } = make();
   const first = await list(source, null);
-  const answer = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: It is green.' });
+  const answer = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: - It is green.' });
   const pinged = discord.say({ by: SAM, text: 'and the tests?', replyTo: answer });
   discord.say({ by: SAM, text: 'thanks', replyTo: answer, ping: false });
   discord.say({ by: OTHER_BOT, text: `<@${BOT.id}> echo`, replyTo: answer });
   const [event, ...rest] = (await list(source, first.cursor)).events.map((e) => e.event);
   expect(rest).toEqual([]);
-  expect(event).toMatchObject({ post: pinged, kind: 'comment', text: 'and the tests?', conversation: [{ author: 'agent', text: '🤖: It is green.' }, { author: 'Sam', text: 'and the tests?' }] });
+  expect(event).toMatchObject({ post: pinged, kind: 'comment', text: 'and the tests?', conversation: [{ author: 'agent', text: '🤖: - It is green.' }, { author: 'Sam', text: 'and the tests?' }] });
 });
 
 test("a conversation reads up its chain of replies, and says so of a message the bot can't read", async () => {
@@ -84,7 +84,7 @@ test("a conversation reads up its chain of replies, and says so of a message the
   const first = await list(source, null);
   const said = discord.say({ by: SAM, text: 'the deploy failed' });
   const asked = discord.say({ text: `<@${BOT.id}> why?`, replyTo: said, ping: false });
-  const answer = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: The token expired.' });
+  const answer = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: - The token expired.' });
   discord.message(answer)!.message_reference = { message_id: asked };
   discord.say({ text: 'which one?', replyTo: answer });
   const events = (await list(source, first.cursor)).events.map((e) => e.event);
@@ -96,14 +96,14 @@ test('a "yes" in reply to the bot\'s plan approves that plan; a "yes" to anythin
   const { discord, source } = make();
   const first = await list(source, null);
   const asked = discord.say({ text: `<@${BOT.id}> rename the channel` });
-  const plan = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: **Plan** Rename #agents to #bots.' });
+  const plan = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: **Plan**\n- Rename #agents to #bots.' });
   discord.message(plan)!.message_reference = { message_id: asked };
   const yes = discord.say({ text: 'yes', replyTo: plan });
   const other = discord.say({ text: `<@${BOT.id}> yes` });
   const events = (await list(source, first.cursor)).events.map((e) => e.event);
   expect(events.map((e) => ({ post: e.post, kind: e.kind, text: e.text }))).toEqual([
     { post: asked, kind: 'comment', text: '@clanker rename the channel' },
-    { post: yes, kind: 'plan approved', text: '🤖: **Plan** Rename #agents to #bots.' },
+    { post: yes, kind: 'plan approved', text: '🤖: **Plan**\n- Rename #agents to #bots.' },
     { post: other, kind: 'comment', text: '@clanker yes' },
   ]);
 });
@@ -116,7 +116,7 @@ test("where the bot can't start threads, a reply is a Discord reply to the comme
   const first = await list(source, null);
   const asked = discord.say({ text: `<@${BOT.id}> write it all out` });
   const [event] = (await list(source, first.cursor)).events.map((e) => e.event);
-  const words = `🤖: ${'a line of the answer @everyone\n'.repeat(100)}the end`;
+  const words = `🤖: ${'- I did not ping @everyone.\n'.repeat(100)}- I finished.`;
   const made = await run(() => source.reply(event!, words));
   const posted = discord.botMessages();
   expect(posted.length).toBe(2);
@@ -127,7 +127,7 @@ test("where the bot can't start threads, a reply is a Discord reply to the comme
   expect(thread.map((p) => ({ post: p.post, mine: p.mine }))).toEqual([{ post: asked, mine: false }, { post: posted[0]!.id, mine: true }]);
   // What post-once compares to find a post an earlier try made.
   expect(sameWords(thread[1]!.text, words)).toBe(true);
-  const plan = await run(() => source.reply(event!, '🤖: **Plan** Do it.'));
+  const plan = await run(() => source.reply(event!, '🤖: **Plan**\n- Do it.'));
   expect((await run(() => source.thread(event!))).map((p) => p.post)).toEqual([asked, posted[0]!.id, plan.post]);
 });
 
@@ -137,7 +137,7 @@ test('a reply to a message that is gone is refused, and posts nothing', async ()
   const asked = discord.say({ text: `<@${BOT.id}> hello` });
   const [event] = (await list(source, first.cursor)).events.map((e) => e.event);
   discord.channels.get(CHANNEL.id)!.messages.splice(discord.channels.get(CHANNEL.id)!.messages.findIndex((m) => m.id === asked), 1);
-  const got = await tried(() => source.reply(event!, '🤖: hi'));
+  const got = await tried(() => source.reply(event!, '🤖: - I received your message.'));
   expect(Result.isFailure(got) && got.failure._tag).toBe('Refused');
   expect(discord.botMessages()).toEqual([]);
   const thread = await tried(() => source.thread(event!));

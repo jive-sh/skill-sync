@@ -13,6 +13,7 @@ import { FakeT3 } from '../../fakes/fake-t3.test';
 import { keyOf } from '../../key';
 import { deliveryMessage } from '../../message';
 import { watchDatabase } from '../../paths';
+import { handOver } from '../../replies';
 import { makeCommentWatch } from '../../service';
 import { SENDS_BACK } from '../../style';
 import { watchedPlace } from '../../watched';
@@ -71,10 +72,10 @@ const stepRecords = (folder: string, step: string) => (rows(folder, "SELECT 1 FR
 const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, async () => await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow)) === 0);
 
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
-const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch')) => {
+const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => Date.now() / 1000) => {
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG });
+  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -97,6 +98,81 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
 };
 
 // ------------------------------------------------------------------------------------------------------------- tests
+
+const messageTime = Date.parse('2026-12-15T10:00:00Z') / 1000;
+const footer = '**Read**: 3s\n**Agentic**: 12s\n**Total**: 18s';
+
+test('a plan uses its redraft dispatch and the original receipt, with no timing in the draft or style check', async () => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  jev.fragmentsIn.add('All green.');
+  let seconds = 3;
+  const now = () => messageTime + seconds;
+  const { watch, told, find, reply } = await watching(discord, jev, scratch('redraft'), now);
+  const asked = discord.say({ text: `<@${BOT.id}> rename it` });
+  await find();
+  await until('the first dispatch', () => told.keys().length === 1);
+  await idle(watch, 'Deliver comments');
+  const key = told.keys()[0]!;
+  seconds = 5;
+  const draft = '**Plan**\n- All green.';
+  expect(await reply(key, draft)).toHaveProperty('refused');
+  seconds = 7;
+  await watch.deliver();
+  await until('the redraft dispatch', () => told.woken.length === 2);
+  await idle(watch, 'Deliver comments');
+  expect(told.woken[1]!.message).not.toContain('**Read**');
+  seconds = 19;
+  const plan = '**Plan**\n- I will rename it.';
+  // Time spent starting the thread belongs to Total, outside Agentic.
+  discord.faults.push({ on: (r) => {
+    if (r.method === 'POST' && r.url.endsWith('/threads')) seconds = 21;
+    return false;
+  }, does: 'unreachable' });
+  expect(await reply(key, plan)).toHaveProperty('posted');
+  expect(jev.asked).toEqual([draft, plan]);
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe(`🤖: ${plan}\n\n${footer}`);
+  discord.react({ message: discord.posted[0]!.id, by: ALEX, emoji: '👍' });
+  await find();
+  await until('the approval', () => told.woken.length === 3);
+  expect(told.woken[2]!.message).toContain('plan approved');
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe('🤖: Plan is approved, working on it...');
+}, 60_000);
+
+test.each(['lost', 'unreachable'] as const)('a split reply stays identical after a restart when the last response is %s', async (fault) => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  let seconds = 3;
+  const now = () => messageTime + seconds;
+  const folder = scratch('retry');
+  const { watch, source, told, find } = await watching(discord, jev, folder, now);
+  const asked = discord.say({ text: `<@${BOT.id}> write it out` });
+  await find();
+  await until('dispatch', () => told.keys().length === 1);
+  await idle(watch, 'Deliver comments');
+  const key = told.keys()[0]!;
+  const text = `- I wrote ${'x'.repeat(1970)}.`;
+  seconds = 15;
+  const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
+  expect(result).toHaveProperty('id');
+  seconds = 21;
+  discord.faults.push({ on: async (r) => r.method === 'POST' && (await r.text()).includes('**Total**'), does: fault });
+  await watch.post();
+  await until('the failed post', () => stepRecords(folder, 'Post').length > 0);
+  await idle(watch, 'Post reply');
+  expect(discord.posted).toHaveLength(fault === 'lost' ? 2 : 1);
+  open.splice(open.indexOf(watch), 1);
+  await watch.stop();
+  seconds += 90;
+  const restarted = await watching(discord, jev, folder, now);
+  const made = await restarted.reply(key, text);
+  expect(made).toHaveProperty('posted');
+  expect(await restarted.reply(key, text)).toEqual(made);
+  const parts = discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content);
+  expect(parts).toHaveLength(fault === 'lost' ? 2 : 3);
+  expect(parts.slice(-2).join('\n').trim()).toBe(`🤖: ${text}\n\n${footer}`);
+  expect(jev.asked).toEqual([text]);
+}, 60_000);
 
 test('a message that mentions the bot gets a public thread started on it by the bot, and the reply is posted inside it', async () => {
   const discord = new FakeDiscord();

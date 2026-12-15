@@ -48,6 +48,8 @@ const decodePosts = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(
 /** An approval whose acknowledgement was refused is never delivered: the agent could not say it is working on it. */
 const DELIVERABLE = `NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)`;
 
+const ANSWERED = `SELECT key FROM comment_posts WHERE purpose <> 'acknowledgement' AND posted_post IS NOT NULL`;
+
 /** The drafts sent back and in no delivery yet, `c` their events, `p` their posts and `s` their verdicts: a FROM clause and its WHERE. */
 const SENT_BACK_UNTOLD = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOIN comments c ON c.key = p.key WHERE s.verdict = 'sent back' AND s.delivery IS NULL`;
 
@@ -93,7 +95,6 @@ export class SqliteCommentStore implements ICommentStore {
       sentBackTold: db.query<{ id: string }, [string]>('SELECT id FROM comment_post_styles WHERE delivery = ?'),
       addStyle: db.query<null, [string, string, string, number]>('INSERT INTO comment_post_styles (id, verdict, reasons, checked_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
       sentBackCount: db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM comment_post_styles s JOIN comment_posts p ON p.id = s.id WHERE p.key = ? AND s.verdict = 'sent back'`),
-      failedStyle: db.query<{ id: string }, [string]>(`SELECT s.id FROM comment_post_styles s JOIN comment_posts p ON p.id = s.id WHERE p.key = ? AND s.verdict = 'not posted' LIMIT 1`),
       undelivered: db.query<{ key: string; source: string }, [string]>(`SELECT key, source FROM comments c WHERE target_key = ? AND found = 'queued' AND delivery IS NULL AND ${DELIVERABLE} ORDER BY found_at, rowid`),
       inDelivery: db.query<{ key: string }, [string, string]>(`UPDATE comments SET delivery = ? WHERE key = ? AND found = 'queued' AND delivery IS NULL RETURNING key`),
       prepare: db.query<null, [string, string, string, number]>('INSERT INTO comment_deliveries (id, target_key, target, prepared_at) VALUES (?, ?, ?, ?)'),
@@ -111,7 +112,8 @@ export class SqliteCommentStore implements ICommentStore {
       posted: db.query<null, [number, string, string, string]>('UPDATE comment_posts SET posted_at = ?, posted_post = ?, posted_url = ? WHERE id = ? AND posted_at IS NULL'),
       refused: db.query<null, [string, string]>('UPDATE comment_posts SET refused = ? WHERE id = ? AND posted_at IS NULL'),
       postedHere: db.query<{ id: string }, [string, string]>('SELECT p.id FROM comment_posts p JOIN comments c ON c.key = p.key WHERE c.source = ? AND p.posted_post = ?'),
-      answered: db.query<{ id: string }, [string]>(`SELECT id FROM comment_posts WHERE key = ? AND purpose <> 'acknowledgement' AND posted_post IS NOT NULL LIMIT 1`),
+      answered: db.query<{ key: string }, [string]>(`${ANSWERED} AND key = ? LIMIT 1`),
+      unanswered: db.query<{ ref: string }, [string]>(`SELECT ref FROM comments WHERE source = ? AND found = 'queued' AND kind = 'comment' AND key NOT IN (${ANSWERED})`),
       newestThere: db.query<{ kind: string }, [string]>(
         `SELECT n.kind FROM comments e JOIN comments n ON n.source = e.source AND n.ref = e.ref AND n.found = 'queued' WHERE e.key = ? ORDER BY n.rowid DESC LIMIT 1`),
     };
@@ -277,10 +279,6 @@ export class SqliteCommentStore implements ICommentStore {
     return (yield* this.attempt('count the drafts sent back', () => this.sql.sentBackCount.get(key)))?.n ?? 0;
   }
 
-  failedStyle(key: string): boolean {
-    return this.sql.failedStyle.get(key) !== null;
-  }
-
   *recordRefused({ id, why }: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record a refusal', () => {
       this.sql.refused.run(why, id);
@@ -297,7 +295,11 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   isAnswered(key: string): boolean {
-    return this.sql.answered.get(key) !== null || this.failedStyle(key);
+    return this.sql.answered.get(key) !== null;
+  }
+
+  unansweredComments(source: string): ReadonlyArray<Pick<SourceEvent, 'ref'>> {
+    return this.sql.unanswered.all(source);
   }
 
   standsRejected(key: string): boolean {

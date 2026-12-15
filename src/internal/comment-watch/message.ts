@@ -40,17 +40,17 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEv
       : `New comments for you on "${first.title}"${target.kind === 'pull request' ? ` (${target.url})` : ''}, from skill-sync's comment watch.`,
     `Each item is one conversation, and several can go on at once.${onPulls ? " Read the item's whole conversation on GitHub first, with your earlier replies in it." : ''} Then:`,
     ...(asksForReplies ? [
-      '- One that asks a question: reply with the answer.',
-      `- One that asks for a change: don't make it yet. Reply with your plan, starting ${PLAN}, and stop. ${onPulls ? 'They react 👍 to approve it or 👎 to reject it' : 'They reply "yes" to approve it'}, and you are told which.`,
+      '- Answer questions directly and concisely. For a test or a request for confirmation, one bullet can be enough.',
+      `- For a change, leave the work untouched until approval. Put ${PLAN} on its own line, list the proposed changes in bullets below it and stop. ${onPulls ? 'They react 👍 to approve it or 👎 to reject it' : 'They reply "yes" to approve it'}, and you are told which.`,
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
     ] : []),
     ...(kinds.has('plan approved') ? [
-      `- plan approved: "${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Leave it as it is. Make the change your plan describes and push it. Then reply with the command under the item: "Done in <commit link>" and one sentence on what changed. Post no other reply.`,
+      `- plan approved: "${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Leave it as it is. Make the change your plan describes and push it. Then reply once with the command under the item. Start the bullet with "- Done in <commit link>." and add one complete sentence about what changed in the same bullet.`,
     ] : []),
     ...(kinds.has('plan rejected') ? ['- plan rejected: change nothing and post nothing. Their next comment in that conversation is their feedback.'] : []),
-    ...(sentBack.length > 0 ? ['- sent back: a draft of yours fails the style guide, for the reasons under it. Redraft it and reply again.'] : []),
-    ...(asksForReplies || sentBack.length > 0 ? [
-      `- Every reply is checked against this style guide before it is posted: they review hundreds at once. One that fails is sent back to you with why, and after ${SENDS_BACK} drafts of a reply are sent back, the next that fails is not posted.`,
+    ...(sentBack.length > 0 ? ['- For each draft sent back, fix the issues listed with it. Keep the answer, necessary details and direct links. Preserve any plan heading or "Done in" prefix.'] : []),
+    ...(asksForReplies || kinds.has('plan approved') || sentBack.length > 0 ? [
+      `- Follow this style guide. The first ${SENDS_BACK} drafts that fail for a comment come back with reasons. Later drafts that fail are refused without another automatic revision.`,
       ...STYLE_GUIDE.map((rule) => `  - ${rule}`),
     ] : []),
     `Write only your words in the file: the command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,

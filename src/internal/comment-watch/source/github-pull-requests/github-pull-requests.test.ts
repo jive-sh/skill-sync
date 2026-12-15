@@ -27,7 +27,7 @@ const setUp = async () => {
   place.github.asked.length = 0;
   return { ...place, source, read, names: () => place.github.asked.map((a) => a.name) };
 };
-const PLAN = '🤖: **Plan**\nDo it.';
+const PLAN = '🤖: **Plan**\n- Do it.';
 
 test("tagged comments, whoever wrote them, on the watched authors' open pull requests alone", async () => {
   const { github, pull, read } = await setUp();
@@ -122,7 +122,7 @@ test('a 👍 taken back and given again is the same verdict, with the same hidde
 });
 
 test.each([
-  { name: 'an answer', text: '🤖: Because.' },
+  { name: 'an answer', text: '🤖: - The test passed.' },
   { name: "a person's plan", text: PLAN.slice('🤖: '.length) },
   { name: 'an acknowledgement', text: `🤖: Plan is approved, working on it...\n\n${acknowledgementLine('x')}` },
 ])('a 👍 on $name is no verdict', async ({ text }) => {
@@ -390,7 +390,7 @@ test('a reply recorded for a later comment in a thread takes no 👀 off an earl
   const { events } = await read();
   await show(source);
   github.now += 60;
-  github.note({ on: pull, text: '🤖: Both.', kind: 'line', thread: first.id });
+  github.note({ on: pull, text: '🤖: - Both tests passed.', kind: 'line', thread: first.id });
   await read();
   await show(source, new Set([events.find((e) => e.event.text === '@clanker and this?')!.event.key]));
   expect([github.eyes(first), github.eyes(later)]).toEqual([1, 0]);
@@ -398,10 +398,10 @@ test('a reply recorded for a later comment in a thread takes no 👀 off an earl
 
 test.each([
   { name: 'a later reply of theirs', text: 'Never mind', by: ACCOUNT, thread: true },
-  { name: "someone else's 🤖: reply", text: '🤖: Because.', by: 'a-reader', thread: true },
-  { name: 'an agent reply in another thread', text: '🤖: That.', by: ACCOUNT, thread: false },
+  { name: "someone else's 🤖: reply", text: '🤖: - The test passed.', by: 'a-reader', thread: true },
+  { name: 'an agent reply in another thread', text: '🤖: - That passed too.', by: ACCOUNT, thread: false },
   { name: 'an acknowledgement', text: `🤖: Done in abc.\n\n${acknowledgementLine('x')}`, by: ACCOUNT, thread: true },
-  { name: 'an agent reply in its own thread, with no reply recorded for it', text: '🤖: Because.', by: ACCOUNT, thread: true },
+  { name: 'an agent reply in its own thread, with no reply recorded for it', text: '🤖: - The test passed.', by: ACCOUNT, thread: true },
 ])('$name answers nothing: 👀 stays', async ({ text, by, thread }) => {
   const { github, pull, read, source } = await setUp();
   const o = github.note({ on: pull, text: '@clanker why?', kind: 'line' });
@@ -504,7 +504,7 @@ test('a reply in a line thread goes to its first comment, and in the conversatio
   github.note({ on: pull, text: '@clanker in its thread', kind: 'line', thread: top.id });
   github.note({ on: pull, text: '@clanker in the conversation' });
   const { events } = await read();
-  for (const { event } of events) await Effect.runPromise(Effect.gen(() => source.reply(event, `to ${event.kind}`)));
-  expect(github.notes.filter((n) => n.body.startsWith('to ')).map((n) => ({ body: n.body, thread: n.thread })).sort((a, b) => a.body.localeCompare(b.body))).toEqual([{ body: 'to comment', thread: undefined }, { body: 'to line comment', thread: top.id }]);
-  for (const { event } of events) expect((await Effect.runPromise(Effect.gen(() => source.thread(event)))).some((p) => p.text === `to ${event.kind}` && p.mine)).toBe(true);
+  for (const { event } of events) await Effect.runPromise(Effect.gen(() => source.reply(event, `🤖: - I answered the ${event.kind}.`)));
+  expect(github.notes.filter((n) => n.body.startsWith('🤖: - I answered')).map((n) => ({ body: n.body, thread: n.thread })).sort((a, b) => a.body.localeCompare(b.body))).toEqual([{ body: '🤖: - I answered the comment.', thread: undefined }, { body: '🤖: - I answered the line comment.', thread: top.id }]);
+  for (const { event } of events) expect((await Effect.runPromise(Effect.gen(() => source.thread(event)))).some((p) => p.text === `🤖: - I answered the ${event.kind}.` && p.mine)).toBe(true);
 });

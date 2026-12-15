@@ -7,6 +7,7 @@ import { Database } from 'bun:sqlite';
 import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
+import { discordInviteLink } from '../../../wire';
 import { FakeJev } from '../../fakes/fake-jev.test';
 import { FakeT3 } from '../../fakes/fake-t3.test';
 import { keyOf } from '../../key';
@@ -69,8 +70,7 @@ const stepRecords = (folder: string, step: string) => (rows(folder, "SELECT 1 FR
 const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, async () => await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow)) === 0);
 
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
-const watching = async (discord: FakeDiscord, jev = new FakeJev()) => {
-  const folder = scratch('watch');
+const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch')) => {
   const source = sourceOn(discord);
   const watch = makeCommentWatch({ folder, sources: [source], told: new FakeT3(), jev, tag: TAG });
   open.push(watch);
@@ -100,10 +100,10 @@ test('a message that mentions the bot gets a public thread started on it by the 
   const discord = new FakeDiscord();
   const source = sourceOn(discord);
   const first = await list(source, null);
-  const { asked, reply } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: It is green.' });
+  const { asked, reply } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: - It is green.' });
   expect(discord.channels.get(asked)!.channel).toMatchObject({ id: asked, type: 11, parent_id: CHANNEL.id, owner_id: BOT.id, name: 'is the build green?' });
   const inThread = discord.messagesIn(asked).filter((m) => m.type === 0);
-  expect(inThread.map((m) => ({ author: m.author.id, content: m.content, reference: m.message_reference }))).toEqual([{ author: BOT.id, content: '🤖: It is green.', reference: undefined }]);
+  expect(inThread.map((m) => ({ author: m.author.id, content: m.content, reference: m.message_reference }))).toEqual([{ author: BOT.id, content: '🤖: - It is green.', reference: undefined }]);
   expect(reply).toMatchObject({ post: inThread[0]!.id, url: `https://discord.com/channels/${GUILD}/${asked}/${inThread[0]!.id}`, mine: true });
   // Nothing of the bot's in the channel itself but Discord's notice of the thread.
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.author.id === BOT.id).map((m) => m.type)).toEqual([THREAD_CREATED]);
@@ -114,41 +114,51 @@ test("Post reply's Remove notices step deletes Discord's notice in the channel t
   const { folder, find, reply } = await watching(discord);
   const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
   await find();
-  expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), 'It is green.')).toMatchObject({ posted: expect.any(String) });
-  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: It is green.']);
+  expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
+  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: - It is green.']);
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.type === THREAD_CREATED)).toEqual([]);
   expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: '1 removed' }]);
 }, 30_000);
 
-test("without Manage Messages the reply is still posted, Discord's notice stays, and `watching` says why", async () => {
+test("a 403 deleting the bot's notice is recorded without failing the reply", async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
-  without(discord, DISCORD_PERMISSION.MANAGE_MESSAGES);
+  discord.faults.push({ on: (r) => r.method === 'DELETE', does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
   const { folder, source, watch, find, reply } = await watching(discord);
   const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
   await find();
-  expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), 'It is green.')).toMatchObject({ posted: expect.any(String) });
-  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: It is green.']);
+  expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
+  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: - It is green.']);
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.type === THREAD_CREATED).length).toBe(1);
-  expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: "0 removed; the bot can't remove Discord's notice that it started a thread: it needs Manage Messages in the channel" }]);
+  expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: expect.stringContaining('0 removed; HTTP 403') }]);
   const [place] = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace) as ReadonlyArray<WatchedDiscordChannel>;
   expect(place!.failing).toBeNull();
-  expect(place!.threads?.failing?.reason).toBe("Discord's notice that the bot started a thread stays in the channel: the bot needs Manage Messages to remove it");
+  expect(place!.threads?.failing).toBeNull();
 }, 30_000);
+
+test("a notice for the same thread by another author is never deleted", async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const { event } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'test', reply: '🤖: - The test passed.' });
+  const notice = discord.messagesIn(CHANNEL.id).find((m) => m.type === THREAD_CREATED)!;
+  notice.author = OTHER_BOT;
+  expect(await run(() => source.removeNotices(event))).toEqual({ removed: 0, failed: [] });
+  expect(discord.requests.some((r) => r.method === 'DELETE')).toBe(false);
+});
 
 test("a person's later message in the bot's thread is the conversation's next comment, with no mention needed; a bot's message never is", async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const source = sourceOn(discord);
   const first = await list(source, null);
-  const { asked, cursor } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: It is green.' });
+  const { asked, cursor } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: - It is green.' });
   const followUp = discord.say({ channel: asked, by: SAM, text: 'and the tests?' });
   discord.say({ channel: asked, by: OTHER_BOT, text: `<@${BOT.id}> echo` });
-  discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: Something of its own.' });
+  discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: - I received your message.' });
   const events = (await list(source, cursor)).events.map((e) => e.event);
   expect(events.map((e) => ({ post: e.post, kind: e.kind, text: e.text, title: e.title, conversation: e.conversation }))).toEqual([{
     post: followUp, kind: 'comment', text: 'and the tests?', title: '#agents › is the build green?',
-    conversation: [{ author: 'Alex', text: '@clanker is the build green?' }, { author: 'agent', text: '🤖: It is green.' }, { author: 'Sam', text: 'and the tests?' }],
+    conversation: [{ author: 'Alex', text: '@clanker is the build green?' }, { author: 'agent', text: '🤖: - It is green.' }, { author: 'Sam', text: 'and the tests?' }],
   }]);
 });
 
@@ -159,7 +169,7 @@ test('in the thread, a "yes" or a 👍 on the bot\'s plan approves it, and a �
   let cursor = (await list(source, null)).cursor;
   const plans: Array<{ readonly thread: string; readonly plan: string }> = [];
   for (const text of ['rename the channel', 'archive the channel', 'delete the channel']) {
-    const answer = await answered({ discord, source, cursor, text, reply: `🤖: **Plan** ${text[0]!.toUpperCase()}${text.slice(1)}.` });
+    const answer = await answered({ discord, source, cursor, text, reply: `🤖: **Plan**\n- ${text[0]!.toUpperCase()}${text.slice(1)}.` });
     cursor = answer.cursor;
     plans.push({ thread: answer.asked, plan: answer.reply.post });
   }
@@ -173,29 +183,71 @@ test('in the thread, a "yes" or a 👍 on the bot\'s plan approves it, and a �
   const events = (await list(source, read.cursor)).events.map((e) => e.event);
   const verdicts = events.map((e) => ({ post: e.post, kind: e.kind, text: e.text, ref: JSON.parse(e.ref) }));
   expect(verdicts.sort((a, b) => a.text.localeCompare(b.text))).toEqual([
-    { post: `${archived.plan}/approved`, kind: 'plan approved', text: '🤖: **Plan** Archive the channel.', ref: { channel: archived.thread, message: archived.plan, thread: archived.thread } },
-    { post: `${deleted.plan}/rejected`, kind: 'plan rejected', text: '🤖: **Plan** Delete the channel.', ref: { channel: deleted.thread, message: deleted.plan, thread: deleted.thread } },
-    { post: yes, kind: 'plan approved', text: '🤖: **Plan** Rename the channel.', ref: { channel: renamed.thread, message: yes, thread: renamed.thread } },
+    { post: `${archived.plan}/approved`, kind: 'plan approved', text: '🤖: **Plan**\n- Archive the channel.', ref: { channel: archived.thread, message: archived.plan, thread: archived.thread } },
+    { post: `${deleted.plan}/rejected`, kind: 'plan rejected', text: '🤖: **Plan**\n- Delete the channel.', ref: { channel: deleted.thread, message: deleted.plan, thread: deleted.thread } },
+    { post: yes, kind: 'plan approved', text: '🤖: **Plan**\n- Rename the channel.', ref: { channel: renamed.thread, message: yes, thread: renamed.thread } },
   ]);
 });
 
-test("the bot's 👀 comes off once the reply is posted, and also once the reply is refused for style", async () => {
+test("a restart restores 👀 after a style refusal dropped from Discord's cursor and a reply in the existing thread clears it", async () => {
   const discord = new FakeDiscord();
+  without(discord, DISCORD_PERMISSION.CREATE_PUBLIC_THREADS);
   const jev = new FakeJev();
-  const UNCHANGED = 'The rest stays as it is.';
-  jev.unchangedIn.add(UNCHANGED);
-  const { find, reply } = await watching(discord, jev);
+  const fragment = 'Test successful.';
+  jev.fragmentsIn.add(fragment);
+  const { folder, source, watch, find, reply } = await watching(discord, jev);
   const posted = discord.say({ text: `<@${BOT.id}> is the build green?` });
-  const refused = discord.say({ text: `<@${BOT.id}> rename the channel` });
+  const refused = discord.say({ text: `<@${BOT.id}> test` });
   await find();
   expect([...discord.message(posted)!.bot_reactions, ...discord.message(refused)!.bot_reactions]).toEqual(['👀', '👀']);
-  expect(await reply(commentKey({ channel: CHANNEL.id, message: posted }), 'It is green.')).toMatchObject({ posted: expect.any(String) });
+  expect(await reply(commentKey({ channel: CHANNEL.id, message: posted }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
   const refusedKey = commentKey({ channel: CHANNEL.id, message: refused });
-  for (let draft = 1; draft <= SENDS_BACK; draft++) expect(await reply(refusedKey, `- Rename it, draft ${draft}.\n- ${UNCHANGED}`)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
-  expect(await reply(refusedKey, `- Rename it today.\n- ${UNCHANGED}`)).toEqual({ refused: expect.stringContaining('still fails the style guide') });
+  for (let draft = 1; draft <= SENDS_BACK; draft++) expect(await reply(refusedKey, `- I received message ${draft}.\n- ${fragment}`)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+  expect(await reply(refusedKey, `- I received your message.\n- ${fragment}`)).toEqual({ refused: expect.stringContaining('still fails the style guide') });
   await find();
-  expect([[...discord.message(posted)!.bot_reactions], [...discord.message(refused)!.bot_reactions]]).toEqual([[], []]);
+  expect([...discord.message(posted)!.bot_reactions]).toEqual([]);
+  expect([...discord.message(refused)!.bot_reactions]).toEqual(['👀']);
+
+  // Replay 0.27.0's answer to showReceived. The following listing drops the message from the saved cursor.
+  await run(() => source.showReceived({ isQueued: (key) => watch.store.isQueued(key), isAnswered: () => true }));
+  await find();
+  expect([...discord.message(refused)!.bot_reactions]).toEqual([]);
+  expect(JSON.parse(Option.getOrThrow(await run(() => watch.store.cursorOf(source.id)))).looking).toEqual([]);
+  open.splice(open.indexOf(watch), 1);
+  await watch.stop();
+
+  discord.permissions = new URL(discordInviteLink(BOT.id)).searchParams.get('permissions')!;
+  expect(discord.permissions).toBe('309237713984');
+  discord.channels.set(refused, { channel: { id: refused, type: 11, guild_id: GUILD, parent_id: CHANNEL.id, owner_id: BOT.id, name: 'test' }, messages: [] });
+  const restarted = await watching(discord, jev, folder);
+  expect([...discord.message(refused)!.bot_reactions]).toEqual(['👀']);
+  expect([...discord.message(posted)!.bot_reactions]).toEqual([]);
+  expect(stepRecords(folder, 'Find').at(-1)!.reason).toStartWith('0 queued');
+  const event = Option.getOrThrow(await run(() => restarted.watch.store.event(refusedKey)));
+  expect(JSON.parse(event.ref)).toEqual({ channel: CHANNEL.id, message: refused });
+  expect(restarted.watch.store.isAnswered(refusedKey)).toBe(false);
+  expect(await restarted.reply(refusedKey, '- It works.')).toMatchObject({ posted: expect.stringContaining(`/${refused}/`) });
+  expect(restarted.watch.store.isAnswered(refusedKey)).toBe(true);
+  expect((await run(() => restarted.source.thread(event))).map((p) => p.text)).toEqual(['@clanker test', '🤖: - It works.']);
+  await restarted.find();
+  expect([...discord.message(refused)!.bot_reactions]).toEqual([]);
 }, 30_000);
+
+test.each([
+  { name: 'another owner', owner: OTHER_BOT.id, parent: CHANNEL.id },
+  { name: 'another parent', owner: BOT.id, parent: '42' },
+])('a legacy reference ignores a thread with $name', async ({ owner, parent }) => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const message = discord.say({ text: `<@${BOT.id}> test` });
+  discord.channels.set(message, { channel: { id: message, type: 11, parent_id: parent, owner_id: owner }, messages: [] });
+  discord.say({ channel: message, by: BOT_AUTHOR, text: '🤖: - I replied elsewhere.' });
+  const ref = { channel: CHANNEL.id, message };
+  const event = { key: commentKey(ref), ref: JSON.stringify(ref) };
+  await run(() => source.reply(event, '🤖: - I replied here.'));
+  expect(discord.messagesIn(CHANNEL.id).at(-1)!.message_reference?.message_id).toBe(message);
+  expect((await run(() => source.thread(event))).map((p) => p.text)).toEqual(['@clanker test', '🤖: - I replied here.']);
+});
 
 test('without thread permissions the bot answers with a Discord reply to the message, and `watching` says so', async () => {
   const discord = new FakeDiscord();
@@ -203,7 +255,7 @@ test('without thread permissions the bot answers with a Discord reply to the mes
   const source = sourceOn(discord);
   const first = await list(source, null);
   expect(asWatching(first).threads?.failing?.reason).toBe("the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it");
-  const { asked, event, reply } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: It is green.' });
+  const { asked, event, reply } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: - It is green.' });
   expect(JSON.parse(event.ref)).toEqual({ channel: CHANNEL.id, message: asked });
   expect(discord.channels.has(asked)).toBe(false);
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.author.id === BOT.id).map((m) => ({ id: m.id, type: m.type, reference: m.message_reference?.message_id }))).toEqual([{ id: reply.post, type: 19, reference: asked }]);
@@ -221,7 +273,7 @@ test("refs are {channel, message, thread?}, and the bot's threads are the active
   thread({ id: '900000000000000009', parent: UNWATCHED, owner: BOT.id });
   const source = sourceOn(discord);
   const first = await list(source, null);
-  const { asked, event, cursor } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: It is green.' });
+  const { asked, event, cursor } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: - It is green.' });
   expect(JSON.parse(event.ref)).toEqual({ channel: CHANNEL.id, message: asked, thread: asked });
   const inBots = discord.say({ channel: asked, by: SAM, text: 'and the tests?' });
   for (const other of ['800000000000000008', '900000000000000009']) discord.say({ channel: other, by: SAM, text: `<@${BOT.id}> not for the bot here` });

@@ -96,19 +96,16 @@ export interface ICommentStore {
   recordStyle(input: { readonly id: string; readonly style: Style; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   /** How many drafts of replies to an event Check style has sent back. */
   sentBackCount(key: string): Effect.fn.Return<number, WatchStoreError>;
-  /** Whether a reply to an event was not posted because its drafts kept failing the style guide: nothing more is posted there. */
-  failedStyle(key: string): boolean;
   /** It never will be made: the service, or the protocol, won't have it. */
   recordRefused(input: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError>;
   /** Whether a post of a source is one this machine made, whatever its text says now. */
   postedHere(input: { readonly source: string; readonly post: string }): boolean;
   /** Whether an event is one to answer. */
   isQueued(key: string): boolean;
-  /**
-   * Whether an event is done with: a reply to it has been posted, or none ever will be, since its drafts kept failing the
-   * style guide. Until then its 👀 shows.
-   */
+  /** Whether a reply to an event has been posted. */
   isAnswered(key: string): boolean;
+  /** Queued comments with no posted reply, including those already delivered. */
+  unansweredComments(source: string): ReadonlyArray<Pick<SourceEvent, 'ref'>>;
   /** Whether the newest of what was queued in an event's conversation is a rejected plan: they have said nothing since. */
   standsRejected(key: string): boolean;
 }

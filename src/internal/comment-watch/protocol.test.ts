@@ -96,12 +96,14 @@ test.each([
 
 test('what is posted starts with 🤖: once, and the link where replies are not threaded', () => {
   const link = 'https://example.invalid/1';
-  expect(asAgents({ text: 'Because.', opening: null, tag: TAG })).toBe('🤖: Because.');
-  expect(asAgents({ text: '🤖: Because.', opening: null, tag: TAG })).toBe('🤖: Because.');
-  expect(asAgents({ text: '\n🤖: 🤖: Because.\n', opening: null, tag: TAG })).toBe('🤖: Because.');
-  expect(asAgents({ text: 'Because.', opening: link, tag: TAG })).toBe(`🤖: ${link} Because.`);
-  expect(asAgents({ text: `🤖: ${link} Because.`, opening: link, tag: TAG })).toBe(`🤖: ${link} Because.`);
-  for (const text of ['Because.', '**Plan**\nDo it.']) expect(isAgents(asAgents({ text, opening: link, tag: TAG }))).toBe(true);
+  const answer = '- The test passed.';
+  expect(asAgents({ text: answer, opening: null, tag: TAG })).toBe(`🤖: ${answer}`);
+  expect(asAgents({ text: `🤖: ${answer}`, opening: null, tag: TAG })).toBe(`🤖: ${answer}`);
+  expect(asAgents({ text: `\n🤖: 🤖: ${answer}\n`, opening: null, tag: TAG })).toBe(`🤖: ${answer}`);
+  expect(asAgents({ text: answer, opening: link, tag: TAG })).toBe(`🤖: ${link} ${answer}`);
+  expect(asAgents({ text: `🤖: ${link} ${answer}`, opening: link, tag: TAG })).toBe(`🤖: ${link} ${answer}`);
+  expect(asAgents({ text: ACKNOWLEDGEMENT, opening: link, tag: TAG })).toBe(`🤖: ${link} Plan is approved, working on it...`);
+  for (const text of [answer, '**Plan**\n- Do it.']) expect(isAgents(asAgents({ text, opening: link, tag: TAG }))).toBe(true);
 });
 
 test.each([
@@ -157,21 +159,43 @@ test.each([
 });
 
 test.each([
-  { name: 'an answer', text: 'Because.', refused: false },
-  { name: 'a plan', text: '**Plan**\nDo it.\n**Plan** b', refused: false },
-  { name: 'a plan that starts with the prefix', text: '🤖: **Plan**\nDo it.', refused: false },
-  { name: 'a plan in an answer', text: 'Because.\n\n**Plan**\nDo it.', refused: true },
+  { name: 'a short confirmation', text: '- The test passed.', refused: false },
+  { name: 'an answer that starts with the prefix', text: '🤖: - The test passed.', refused: false },
+  { name: 'a plan that starts with the prefix', text: '🤖: **Plan**\r\n\r\n- I will run the test.', refused: false },
+  { name: 'a plan in an answer', text: '- It failed.\n\n**Plan**\n- I will fix it.', refused: true },
+  { name: 'a plan heading alone', text: '**Plan**', refused: true },
+  { name: 'an inline plan', text: '**Plan** - I will fix it.', refused: true },
+  { name: 'a plan with an introduction', text: '**Plan**\nHere are the changes.\n- I will fix it.', refused: true },
+  { name: 'a second plan heading', text: '**Plan**\n- I will fix it.\n  **Plan**\n- I will run it.', refused: true },
   { name: 'nothing', text: '  \n', refused: true },
   { name: 'nothing but the prefix', text: '🤖: ', refused: true },
+  { name: 'an empty bullet', text: '- The test passed.\n  - ', refused: true },
+  { name: 'an empty category', text: '-\n  - The test passed.', refused: true },
+  { name: 'a bare confirmation', text: 'The test passed.', refused: true },
+  { name: 'prose before a list', text: 'Here is the result.\n- The test passed.', refused: true },
+  { name: 'prose after a list', text: '- The test passed.\nThat is all.', refused: true },
+  { name: 'a paragraph between bullets', text: '- It passed.\n\nThis is why.\n\n- I fixed it.', refused: true },
   { name: 'a plan of two-sentence bullets', text: '**Plan**\n1. Make the titles bullets. Nest each line under its title.\n2. Delete the empty bullet.', refused: false },
   { name: 'a plan with a three-sentence bullet', text: '**Plan**\n1. Make the titles bullets. Nest each line. Bold nothing.\n2. Delete it.', refused: true },
   { name: 'a bullet whose third sentence runs onto the next line', text: '- One. Two.\n  Three.', refused: true },
   { name: 'a bullet whose links and code hold dots', text: '- See [the tab](https://docs.google.com/a.b?x=1.2) and `a.b.c`. Point https://example.com/x.y at it.', refused: false },
-  { name: 'prose of many sentences outside bullets', text: 'One. Two. Three. Four.', refused: false },
+  { name: 'prose of many sentences outside bullets', text: 'One. Two. Three. Four.', refused: true },
+  { name: 'a third sentence in bold', text: '- **It failed.** I fixed it. It passed.', refused: true },
+  { name: 'a third sentence without final punctuation', text: '- It failed. I fixed it. It passed', refused: true },
   { name: 'a bullet whose first sentence ends in a bare link', text: '- See https://example.com/a. Then this. And that.', refused: true },
   { name: 'a bullet whose first sentence ends in a link in angle brackets', text: '- Open <https://example.com/a>. Then this. And that.', refused: true },
 ])('$name is refused: $refused', ({ text, refused }) => {
   expect(replyRefusal(text) !== null).toBe(refused);
+});
+
+test('nested categories and their bullets each have their own two-sentence limit', () => {
+  const text = '**Plan**\n- **Tests**\n  * Discord\n    + I will send a message.\n      I will check the reply.\n  1) I will run the build. I will report the result.\n- I will publish it.';
+  expect(replyRefusal(text)).toBeNull();
+  expect(replyRefusal(text.replace('- **Tests**', '**Tests**'))).toContain('bullets');
+  expect(replyRefusal(text.replace('**Plan**\n', '**Plan** '))).toContain('alone on the first line');
+  expect(bulletsOf(text)).toEqual(['**Tests**', 'Discord', 'I will send a message. I will check the reply.', 'I will run the build. I will report the result.', 'I will publish it.']);
+  expect(replyRefusal(text.replace('check the reply.', 'check the reply. I will send another.'))).toContain('at most 2 sentences');
+  expect(replyRefusal(text.replace('**Tests**', 'It failed. I fixed it. It passed.'))).toContain('at most 2 sentences');
 });
 
 test('words are the same however they were formatted', () => {
@@ -185,12 +209,13 @@ test('keys differ for ids that differ only in case, or in where they are', () =>
 });
 
 test('a reply is read as its bullets, each with the lines that continue it, and its paragraphs outside them', () => {
-  expect(partsOf('**Plan**\n1. One.\n  Two.\n- Three.\n\nAfter, over\ntwo lines.\n\n- Four.')).toEqual([
-    { text: '**Plan**', bullet: false },
-    { text: 'One. Two.', bullet: true },
-    { text: 'Three.', bullet: true },
-    { text: 'After, over two lines.', bullet: false },
-    { text: 'Four.', bullet: true },
+  expect(partsOf('**Plan**\n1. One.\n  Two.\n- Three.\n  - Details.\n\nAfter, over\ntwo lines.\n\n- Four.')).toEqual([
+    { text: '**Plan**', bullet: false, hasNestedBullets: false },
+    { text: 'One. Two.', bullet: true, hasNestedBullets: false },
+    { text: 'Three.', bullet: true, hasNestedBullets: true },
+    { text: 'Details.', bullet: true, hasNestedBullets: false },
+    { text: 'After, over two lines.', bullet: false, hasNestedBullets: false },
+    { text: 'Four.', bullet: true, hasNestedBullets: false },
   ]);
-  expect(bulletsOf('Before.\n- One.\nmore\n\nAfter.')).toEqual(['One. more']);
+  expect(bulletsOf('Before.\n- One.\n  more\n\nAfter.')).toEqual(['One. more']);
 });

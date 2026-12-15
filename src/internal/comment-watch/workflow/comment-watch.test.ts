@@ -64,6 +64,8 @@ const deliver = async (watch: Watch) => { await idle(watch, 'Deliver comments');
 const post = async (watch: Watch) => { await watch.post(); await idle(watch, 'Post reply'); };
 const lastFind = (folder: string) => rows<{ outcome: string; reason: string }>(folder, "SELECT outcome, reason FROM step_runs WHERE step = 'Find' AND outcome IS NOT NULL ORDER BY id DESC LIMIT 1")[0]!;
 const keyOfComment = (t3: FakeT3) => t3.keys().at(-1)!;
+const ANSWER = '- I can read messages in this channel.';
+const RENAME_PLAN = '**Plan**\n- I will rename the tab.';
 /** Hands words over without waiting for them to be posted. */
 const give = async (watch: Watch, key: string, text: string): Promise<Replied> => {
   const realNow = Date.now;
@@ -95,7 +97,7 @@ for (const { name, make, fromBefore } of PLACES) {
   /** A plan posted for a comment, and approved. */
   const approved = async () => {
     const up = await asked('change this');
-    expect(await give(up.watch, up.key, '**Plan**\nRename it.')).toMatchObject({ posted: expect.any(String) });
+    expect(await give(up.watch, up.key, RENAME_PLAN)).toMatchObject({ posted: expect.any(String) });
     up.place.later();
     await find(up.folder, up.watch);
     up.place.approve('**Plan**');
@@ -151,10 +153,10 @@ for (const { name, make, fromBefore } of PLACES) {
     await find(folder, next);
     expect(place.eyes('a question')).toBe(1);
     place.later();
-    expect(await give(next, keyOfComment(t3), 'Because.')).toMatchObject({ posted: expect.any(String) });
+    expect(await give(next, keyOfComment(t3), ANSWER)).toMatchObject({ posted: expect.any(String) });
     place.later();
     await find(folder, next);
-    expect([place.eyes('a question'), place.holding('Because.').length]).toEqual([0, 1]);
+    expect([place.eyes('a question'), place.holding(ANSWER).length]).toEqual([0, 1]);
     await find(folder, next);
     expect(place.eyes('a question')).toBe(0);
   }, 90_000);
@@ -165,10 +167,10 @@ for (const { name, make, fromBefore } of PLACES) {
     await find(folder, watch);
     expect([t3.woken.length, place.eyes('a question from a reader')]).toEqual([1, 1]);
     place.later();
-    expect(await give(watch, keyOfComment(t3), 'Because.')).toMatchObject({ posted: expect.any(String) });
+    expect(await give(watch, keyOfComment(t3), ANSWER)).toMatchObject({ posted: expect.any(String) });
     place.later();
     await find(folder, watch);
-    expect([place.eyes('a question from a reader'), place.holding('Because.').length]).toEqual([0, 1]);
+    expect([place.eyes('a question from a reader'), place.holding(ANSWER).length]).toEqual([0, 1]);
   }, 60_000);
 
   test(`${name}: an answer that never comes leaves 👀 showing`, async () => {
@@ -222,8 +224,8 @@ for (const { name, make, fromBefore } of PLACES) {
 
   test(`${name}: what it posts itself is never delivered, even with its 🤖: edited away and the tag edited in`, async () => {
     const { place, folder, t3, watch, key } = await asked();
-    await give(watch, key, 'an answer');
-    place.rewrite('an answer', '@clanker an answer, reworded by a person');
+    await give(watch, key, ANSWER);
+    place.rewrite(ANSWER, '@clanker an answer, reworded by a person');
     place.later();
     await find(folder, watch);
     await find(folder, watch);
@@ -232,9 +234,9 @@ for (const { name, make, fromBefore } of PLACES) {
 
   test(`${name}: nothing posted or delivered holds the bare tag`, async () => {
     const { place, watch, t3, key } = await asked('ask @clanker and @CLANKER, `@clanker`');
-    await give(watch, key, 'I am @clanker and @Clanker, `@clanker`, > @clanker');
+    await give(watch, key, '- I am @clanker and @Clanker, `@clanker`, > @clanker');
     for (const text of [...place.holding('🤖:'), ...t3.woken.map((d) => d.message)]) expect(text.toLowerCase()).not.toContain('@clanker');
-    expect(place.holding('🤖: I am clanker').length).toBe(1);
+    expect(place.holding('🤖: - I am clanker').length).toBe(1);
   }, 60_000);
 
   for (const fault of [
@@ -324,13 +326,13 @@ for (const { name, make, fromBefore } of PLACES) {
 
   test(`${name}: a reply is posted once however often it is handed over, and another is another`, async () => {
     const { place, watch, key, restart, folder } = await asked();
-    const first = await give(watch, key, 'an answer');
+    const first = await give(watch, key, ANSWER);
     expect(first).toMatchObject({ posted: expect.any(String) });
-    expect(await give(watch, key, 'an answer')).toEqual(first);
+    expect(await give(watch, key, ANSWER)).toEqual(first);
     const next = await restart();
-    expect(await give(next, key, 'an answer')).toEqual(first);
-    expect(place.holding('🤖: an answer').length).toBe(1);
-    expect(await give(next, key, '**Plan**\nRename it.')).toMatchObject({ posted: expect.any(String) });
+    expect(await give(next, key, ANSWER)).toEqual(first);
+    expect(place.holding(`🤖: ${ANSWER}`).length).toBe(1);
+    expect(await give(next, key, RENAME_PLAN)).toMatchObject({ posted: expect.any(String) });
     expect(place.holding('**Plan**').length).toBe(1);
     expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
   }, 60_000);
@@ -343,16 +345,16 @@ for (const { name, make, fromBefore } of PLACES) {
     test(`${name}: a post is retried without posting twice when ${fault.what}`, async () => {
       const { place, folder, watch, key } = await asked();
       place.service.faults.push({ on: place.isReply, does: fault.does });
-      expect(await give(watch, key, 'an answer')).toHaveProperty('waiting');
-      expect(place.holding('an answer').length).toBe(fault.landed);
+      expect(await give(watch, key, ANSWER)).toHaveProperty('waiting');
+      expect(place.holding(ANSWER).length).toBe(fault.landed);
       // The run after it starts at once, and must not go by a conversation that may not show the post yet.
       const requests = place.service.requests.length;
       await post(watch);
       expect(place.service.requests.length).toBe(requests);
       ahead += 61;
       for (let i = 0; i < 3; i++) await post(watch);
-      expect(place.holding('an answer').length).toBe(1);
-      expect(await give(watch, key, 'an answer')).toMatchObject({ posted: expect.any(String) });
+      expect(place.holding(ANSWER).length).toBe(1);
+      expect(await give(watch, key, ANSWER)).toMatchObject({ posted: expect.any(String) });
       // A service that could not is no try of the reply.
       expect(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM task_notes WHERE kind = 'outcome' AND why LIKE 'failed: OutsideServiceUnavailable%'")[0]!.n).toBe(1);
     }, 60_000);
@@ -361,31 +363,31 @@ for (const { name, make, fromBefore } of PLACES) {
   test(`${name}: a post whose answer was lost is found after a restart, and not while its conversation may not show it`, async () => {
     const { place, watch, key, restart } = await asked();
     place.service.faults.push({ on: place.isReply, does: 'lost' });
-    await give(watch, key, 'an answer');
+    await give(watch, key, ANSWER);
     const next = await restart();
     await post(next);
-    expect(place.holding('an answer').length).toBe(1);
+    expect(place.holding(ANSWER).length).toBe(1);
     ahead += 61;
     await post(next);
-    expect(place.holding('an answer').length).toBe(1);
-    expect(await give(next, key, 'an answer')).toMatchObject({ posted: expect.any(String) });
+    expect(place.holding(ANSWER).length).toBe(1);
+    expect(await give(next, key, ANSWER)).toMatchObject({ posted: expect.any(String) });
   }, 60_000);
 
   test(`${name}: the same words already there before it are not taken for it`, async () => {
     const { place, watch, key } = await asked();
-    place.post('a question', '🤖: an answer');
-    await give(watch, key, 'an answer');
-    expect(place.holding('🤖: an answer').length).toBe(2);
+    place.post('a question', `🤖: ${ANSWER}`);
+    await give(watch, key, ANSWER);
+    expect(place.holding(`🤖: ${ANSWER}`).length).toBe(2);
   }, 60_000);
 
   test(`${name}: the same words already there before it are not taken for it, when it never arrived`, async () => {
     const { place, watch, key } = await asked();
-    place.post('a question', '🤖: an answer');
+    place.post('a question', `🤖: ${ANSWER}`);
     place.service.faults.push({ on: place.isReply, does: 'unreachable' });
-    await give(watch, key, 'an answer');
+    await give(watch, key, ANSWER);
     ahead += 61;
     await post(watch);
-    expect(place.holding('🤖: an answer').length).toBe(2);
+    expect(place.holding(`🤖: ${ANSWER}`).length).toBe(2);
   }, 60_000);
 
   test(`${name}: the same words of another comment's reply are not taken for it`, async () => {
@@ -396,11 +398,11 @@ for (const { name, make, fromBefore } of PLACES) {
     const other = keyOfComment(t3);
     expect(other).not.toBe(key);
     place.service.faults.push({ on: place.isReply, does: 'unreachable' });
-    await give(watch, key, 'an answer');
-    await give(watch, other, 'an answer');
+    await give(watch, key, ANSWER);
+    await give(watch, other, ANSWER);
     ahead += 61;
     for (let i = 0; i < 3; i++) await post(watch);
-    expect(place.holding('🤖: an answer').length).toBe(2);
+    expect(place.holding(`🤖: ${ANSWER}`).length).toBe(2);
   }, 60_000);
 
   test(`${name}: a reply is looked for through the whole conversation, however long`, async () => {
@@ -408,72 +410,86 @@ for (const { name, make, fromBefore } of PLACES) {
     if ('github' in place) (place as ReturnType<typeof pullsPlace>).github.pageSize = 3;
     for (let i = 0; i < 10; i++) place.post('a question', `chatter ${i}`);
     place.service.faults.push({ on: place.isReply, does: 'lost' });
-    await give(watch, key, 'an answer');
+    await give(watch, key, ANSWER);
     for (let i = 10; i < 20; i++) place.post('a question', `chatter ${i}`);
     ahead += 61;
     await post(watch);
-    expect(place.holding('an answer').length).toBe(1);
+    expect(place.holding(ANSWER).length).toBe(1);
   }, 60_000);
 
   test(`${name}: two posts at once post once`, async () => {
     const { place, watch, key } = await asked();
-    await Promise.all([watch.reply({ key, text: 'an answer' }), watch.reply({ key, text: 'an answer' }), watch.post()]);
-    expect(place.holding('an answer').length).toBe(1);
+    await Promise.all([watch.reply({ key, text: ANSWER }), watch.reply({ key, text: ANSWER }), watch.post()]);
+    expect(place.holding(ANSWER).length).toBe(1);
   }, 60_000);
 
   test(`${name}: a reply the service will not take is refused with why, and never tried again`, async () => {
     const { place, watch, key } = await asked();
     place.service.faults.push({ on: place.isReply, does: { answer: () => new Response('not allowed', { status: 403 }) } });
-    const refused = await give(watch, key, 'an answer');
+    const refused = await give(watch, key, ANSWER);
     expect(refused).toHaveProperty('refused');
     ahead += 61;
     await post(watch);
-    expect(await give(watch, key, 'an answer')).toEqual(refused);
-    expect(place.holding('an answer')).toEqual([]);
+    expect(await give(watch, key, ANSWER)).toEqual(refused);
+    expect(place.holding(ANSWER)).toEqual([]);
   }, 60_000);
 
   // ------------------------------------------------------------------------------------------------------ style
 
-  const UNCHANGED = 'The rest stays as it is.';
+  const FRAGMENT = 'Test successful.';
   const styles = (folder: string) => rows<{ verdict: string }>(folder, 'SELECT verdict FROM comment_post_styles ORDER BY rowid').map((r) => r.verdict);
 
   test(`${name}: a reply that fails the style guide is sent back to its thread with why, and its redraft that passes is posted`, async () => {
     const { place, folder, t3, jev, watch, key } = await asked();
-    jev.unchangedIn.add(UNCHANGED);
-    const draft = `- Rename it.\n- ${UNCHANGED}`;
+    jev.fragmentsIn.add(FRAGMENT);
+    const draft = `- Rename it.\n- ${FRAGMENT}`;
     expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
     expect(place.holding('Rename it')).toEqual([]);
     await deliver(watch);
     const told = t3.woken.at(-1)!.message;
-    expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${UNCHANGED}"): says what stays unchanged: cut it\nYour draft:\n> - Rename it.\n> - ${UNCHANGED}\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
-    expect(told).toContain('Each bullet at most 2 sentences.');
+    expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - ${FRAGMENT}\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
+    expect(told).toContain('Use at most 2 sentences per bullet.');
     // Its words are kept only until its thread is told.
     expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
     expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('these words were sent back to drafting already: Bullet 2') });
-    expect(await give(watch, key, '- Rename it.')).toMatchObject({ posted: expect.any(String) });
+    const correction = '- Rename it.\n- The Discord test passed.';
+    expect(await give(watch, key, correction)).toMatchObject({ posted: expect.any(String) });
     expect(place.holding('Rename it.').length).toBe(1);
     expect(styles(folder)).toEqual(['sent back', 'passes']);
-    expect(jev.asked).toEqual([draft, '- Rename it.']);
+    expect(jev.asked).toEqual([draft, correction]);
   }, 60_000);
 
-  test(`${name}: after ${SENDS_BACK} drafts are sent back, a third that fails is not posted, nor is anything after it`, async () => {
+  test(`${name}: after ${SENDS_BACK} send-backs, only an explicitly submitted correction that passes is posted`, async () => {
     const { place, folder, t3, jev, watch, key } = await asked();
-    jev.unchangedIn.add(UNCHANGED);
-    for (const change of ['Rename it.', 'Rename it now.']) expect(await give(watch, key, `- ${change}\n- ${UNCHANGED}`)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
-    const third = await give(watch, key, `- Rename it today.\n- ${UNCHANGED}`);
-    expect(third).toEqual({ refused: `${SENDS_BACK} drafts were sent back already, and this one still fails the style guide; Bullet 2 ("${UNCHANGED}"): says what stays unchanged: cut it` });
-    expect(await give(watch, key, '- Rename it.')).toEqual({ refused: expect.stringContaining('nothing more is posted for this comment') });
+    jev.fragmentsIn.add(FRAGMENT);
+    const drafts = ['Rename it.', 'Rename it now.'].map((change) => `- ${change}\n- ${FRAGMENT}`);
+    for (const draft of drafts) expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+    const failed = `- Rename it today.\n- ${FRAGMENT}`;
+    const third = await give(watch, key, failed);
+    expect(third).toEqual({ refused: `${SENDS_BACK} drafts were sent back already, and this one still fails the style guide; Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence` });
     await deliver(watch);
-    expect(t3.woken.map((d) => d.message).join('\n').match(/fails the style guide:\n/g)?.length).toBe(SENDS_BACK);
+    await post(watch);
+    expect(await give(watch, key, failed)).toEqual(third);
     expect(place.holding('Rename it')).toEqual([]);
     expect(styles(folder)).toEqual(['sent back', 'sent back', 'not posted']);
     expect(rows<{ blocked: string }>(folder, "SELECT why AS blocked FROM task_notes WHERE kind = 'blocked'").map((r) => r.blocked)).toEqual([expect.stringContaining('still fails the style guide')]);
+    const stillWrong = `- Rename it tomorrow.\n- ${FRAGMENT}`;
+    expect(await give(watch, key, stillWrong)).toEqual(third);
+    await deliver(watch);
+    expect(t3.woken.map((d) => d.message).join('\n').match(/fails the style guide:\n/g)?.length).toBe(SENDS_BACK);
+    const correction = '- Rename it.';
+    const posted = await give(watch, key, correction);
+    expect(posted).toMatchObject({ posted: expect.any(String) });
+    expect(await give(watch, key, correction)).toEqual(posted);
+    expect(place.holding('Rename it')).toEqual([`🤖: ${correction}`]);
+    expect(jev.asked).toEqual([...drafts, failed, stillWrong, correction]);
+    expect(styles(folder)).toEqual(['sent back', 'sent back', 'not posted', 'not posted', 'passes']);
   }, 60_000);
 
   // ------------------------------------------------------------------------------------------------------ plans
 
   test(`${name}: an approved plan is acknowledged once by code before its thread is told, and the acknowledgement stays beside the thread's "Done in" reply`, async () => {
-    const { place, folder, t3, watch } = await approved();
+    const { place, folder, t3, watch, jev } = await approved();
     await find(folder, watch);
     expect([place.holding(ACK).length, t3.woken.length]).toEqual([1, 2]);
     expect(t3.woken[1]!.message).toContain('plan approved');
@@ -481,9 +497,11 @@ for (const { name, make, fromBefore } of PLACES) {
     place.later();
     for (let i = 0; i < 2; i++) await find(folder, watch);
     expect([place.holding(ACK).length, t3.woken.length]).toEqual([1, 2]);
-    expect(await give(watch, key, 'Done in https://example.invalid/commit: renamed it.')).toMatchObject({ posted: expect.any(String) });
+    const done = '- Done in https://example.invalid/commit. I renamed the tab.';
+    expect(await give(watch, key, done)).toMatchObject({ posted: expect.any(String) });
+    expect(jev.asked).toEqual([RENAME_PLAN, done]);
     expect([place.holding(ACK).length, place.holding('Done in').length]).toEqual([1, 1]);
-    expect(place.holding('Done in')[0]).toStartWith('🤖: Done in');
+    expect(place.holding('Done in')[0]).toStartWith('🤖: - Done in');
     place.later();
     for (let i = 0; i < 2; i++) await find(folder, watch);
     expect([place.holding('Done in').length, place.holding(ACK).length, t3.woken.length]).toEqual([1, 1, 2]);
@@ -524,7 +542,7 @@ for (const { name, make, fromBefore } of PLACES) {
 
   test(`${name}: a reply after a plan is a comment like any other, and approves nothing`, async () => {
     const { place, folder, t3, watch, key } = await asked('change this');
-    await give(watch, key, '**Plan**\nRename it.');
+    await give(watch, key, RENAME_PLAN);
     place.later();
     place.reply('change this', 'yes, but rename it differently');
     await find(folder, watch);
@@ -647,7 +665,7 @@ test('a "yes" in a Doc thread whose comment was answered before the watch reache
   expect(t3.woken.map((d) => d.target)).toEqual([{ kind: 'project', id: 'a-project' }]);
   expect(place.holding('🤖: Plan is approved, working on it...').length).toBe(1);
   // What it was told of, it can answer.
-  expect(await give(watch, keyOfComment(t3), 'Done in https://example.invalid/logo')).toMatchObject({ posted: expect.any(String) });
+  expect(await give(watch, keyOfComment(t3), '- Done in https://example.invalid/logo. I added the logo.')).toMatchObject({ posted: expect.any(String) });
   expect(place.holding('Done in https://example.invalid/logo').length).toBe(1);
 }, 60_000);
 
@@ -688,7 +706,7 @@ test('a 👍 taken back and given again, or given after a 👎 and taken back, i
   place.later();
   place.comment('change this');
   await find(folder, watch);
-  await give(watch, keyOfComment(t3), '**Plan**\nRename it.');
+  await give(watch, keyOfComment(t3), RENAME_PLAN);
   place.later();
   await find(folder, watch);
   const plan = place.github.notes.find((n) => n.body.includes('**Plan**'))!;
@@ -733,7 +751,7 @@ test('a rejected plan is told, gets no acknowledgement, and takes no words', asy
   place.later();
   place.comment('change this');
   await find(folder, watch);
-  await give(watch, keyOfComment(t3), '**Plan**\nRename it.');
+  await give(watch, keyOfComment(t3), RENAME_PLAN);
   place.later();
   await find(folder, watch);
   place.github.react(place.github.notes.find((n) => n.body.includes('**Plan**'))!, 'THUMBS_DOWN');
@@ -741,7 +759,7 @@ test('a rejected plan is told, gets no acknowledgement, and takes no words', asy
   expect(t3.woken[1]!.message).toContain('plan rejected');
   expect(place.holding('Plan is approved')).toEqual([]);
   const { key } = rows<{ key: string }>(folder, "SELECT key FROM comments WHERE kind = 'plan rejected'")[0]!;
-  expect(await give(watch, key, 'But I think so.')).toHaveProperty('refused');
+  expect(await give(watch, key, '- But I think so.')).toHaveProperty('refused');
 }, 60_000);
 
 test('an acknowledgement with its hidden line is found on GitHub with no record of it here, as posted or as an agent of an earlier version edited it, in either wording; the Done in is a reply beside it', async () => {
@@ -764,9 +782,9 @@ test('an acknowledgement with its hidden line is found on GitHub with no record 
     place.github.note({ on: place.pull, text: `🤖: ${text}\n\n${wording(line)}`, kind: 'line', thread: plan.id });
     await find(folder, watch);
     expect([place.holding('plan approval').length, t3.woken.length]).toEqual([1, 1]);
-    expect(await give(watch, keyOfComment(t3), 'Done in https://example.invalid/2: renamed it.')).toMatchObject({ posted: expect.any(String) });
+    expect(await give(watch, keyOfComment(t3), '- Done in https://example.invalid/2. I renamed the tab.')).toMatchObject({ posted: expect.any(String) });
     expect(place.holding('plan approval')).toEqual([`🤖: ${text}\n\n${wording(line)}`]);
-    expect(place.holding('Done in https://example.invalid/2')).toEqual(['🤖: Done in https://example.invalid/2: renamed it.']);
+    expect(place.holding('Done in https://example.invalid/2')).toEqual(['🤖: - Done in https://example.invalid/2. I renamed the tab.']);
     await stop(watch);
   }
 }, 90_000);
@@ -782,8 +800,8 @@ test("a Doc's comment ids that differ only in case are two comments", async () =
   for (const t of place.doc.threads) t.headPost.postId = 'p';
   await find(folder, watch);
   expect(new Set(t3.keys()).size).toBe(2);
-  for (const [i, key] of t3.keys().entries()) await give(watch, key, `answer ${i}`);
-  expect(place.holding('🤖: answer').length).toBe(2);
+  for (const [i, key] of t3.keys().entries()) await give(watch, key, `- This is answer ${i}.`);
+  expect(place.holding('🤖: - This is answer').length).toBe(2);
 }, 60_000);
 
 test('a platform view draws the watch as a workflow made of its three', async () => {

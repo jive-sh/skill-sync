@@ -5,8 +5,8 @@
  *
  * A message in a channel that mentions the bot starts a conversation: the bot answers it in a public thread it starts on that
  * message, and from then on every message a person writes in that thread is the next comment of the conversation, mention or
- * not (`messages.ts`). Where the bot may not start threads in a channel, and in a conversation it answered before 0.27.0 with
- * Discord replies, it answers with a Discord reply to the message instead. Which posts are verdicts on a plan is decided by
+ * not (`messages.ts`). For a comment saved without a thread, the bot uses its own existing thread on that message or
+ * answers with a Discord reply to the message. Which posts are verdicts on a plan is decided by
  * `verdicts.ts`, the same for every place; the 👍 and 👎 on the newest plan of each conversation are read until one decides it.
  *
  * 👀 is the bot's reaction, worked out from each comment as Discord gives it at the read, so nothing about it is kept but which
@@ -25,8 +25,8 @@ import { discordLink, type DiscordChannelSettings } from './settings';
 
 /** How far back a comment's conversation is read for the agent. */
 const CONVERSATION_DEPTH = 10;
-/** Comments whose 👀 is looked at again, and plans whose reactions are read: the newest this many. */
-const LOOKED_AT_MAX = 100;
+/** Plans whose reactions are read: the newest this many. */
+const OPEN_PLANS_MAX = 100;
 const NOT_THERE = "the channel is not there, or the bot isn't in it";
 const NOT_ALLOWED = "the bot can't read this channel: it needs View Channel and Read Message History there";
 const UNREADABLE = "(the bot can't read this message: it doesn't mention the bot)";
@@ -56,7 +56,7 @@ const Ref = Schema.fromJsonString(Schema.Struct({
   /** Where the comment, or the plan, is. */
   channel: Schema.String,
   message: Schema.String,
-  /** The thread its conversation is in, started on `message` where that is in the channel; absent where replies are Discord replies to it. */
+  /** Absent on older comments and where the bot could not start threads. */
   thread: Schema.optionalKey(Schema.String),
 }));
 type Ref = (typeof Ref)['Type'];
@@ -81,12 +81,13 @@ export class DiscordChannelSource implements ICommentSource {
   private last: ReadonlyArray<Looked> = [];
   /** Comments whose 👀 was right when last shown, so the next listing looks at them no more. */
   private readonly settled = new Set<string>();
+  private restored = false;
 
   constructor(private readonly set: { readonly channels: ReadonlyArray<DiscordChannelSettings>; readonly tag: string }, private readonly api: DiscordApi) {
     this.settings = set.channels.map((c) => this.place({ channel: c.channel, found: null, missing: null, threads: null }));
   }
 
-  *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => []): Effect.fn.Return<Listing, SourceFailure> {
     const was: Cursor = Option.isNone(cursor) ? { after: {}, looking: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const bot = yield* this.bot();
     const application = yield* this.api.application();
@@ -173,19 +174,33 @@ export class DiscordChannelSource implements ICommentSource {
       if (decided.value.length > 0) plans.delete(conversation);
     }
 
-    // Comments found earlier are read again for their 👀, until it was seen right; one gone from its channel is looked at no more.
+    // 0.27.0 dropped unanswered comments after a style refusal. Restore their references without replaying deliveries.
+    const pending = new Map(was.looking.map((w) => [w.message, w]));
+    if (!this.restored) for (const event of unanswered()) {
+      const ref = yield* this.refOf(event);
+      if (pending.has(ref.message)) continue;
+      if (ref.thread !== ref.channel) pending.set(ref.message, { channel: ref.channel, message: ref.message });
+      else {
+        // An archived thread may no longer be in the cursor or the active threads.
+        const thread = yield* this.channelOf(ref.channel);
+        if ('channel' in thread && thread.channel.owner_id === bot && thread.channel.parent_id) {
+          pending.set(ref.message, { channel: ref.channel, message: ref.message, parent: thread.channel.parent_id });
+        }
+      }
+    }
+    // Keep checking each comment until its reply is posted and 👀 is gone.
     // One in a channel that could not be read now is kept for a read that can.
     const listed = new Set(comments.map((c) => c.message.id));
     const earlier: Looked[] = [];
     const unread: Array<typeof Waiting.Type> = [];
-    for (const waiting of was.looking) {
+    for (const waiting of pending.values()) {
       const parent = waiting.parent ?? waiting.channel;
       if (listed.has(waiting.message) || this.settled.has(waiting.message) || !stillWatched.has(parent)) continue;
       if (missing.includes(parent)) { unread.push(waiting); continue; }
       const again = yield* this.api.message(waiting);
       if (Option.isSome(again)) earlier.push({ key: this.keyOf(waiting), message: again.value, parent });
     }
-    const looking = [...earlier, ...comments].slice(-LOOKED_AT_MAX);
+    const looking = [...earlier, ...comments];
     this.last = looking;
     this.settled.clear();
     const readChannels = this.set.channels.length - missing.length;
@@ -193,8 +208,8 @@ export class DiscordChannelSource implements ICommentSource {
       events,
       cursor: JSON.stringify({
         after, threads,
-        looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))].slice(-LOOKED_AT_MAX),
-        plans: [...plans.values()].slice(-LOOKED_AT_MAX),
+        looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))],
+        plans: [...plans.values()].slice(-OPEN_PLANS_MAX),
       } satisfies Cursor),
       watched,
       notes: [
@@ -210,6 +225,8 @@ export class DiscordChannelSource implements ICommentSource {
    * never queued here is left alone: only the bot's own reaction is ever changed.
    */
   *showReceived({ isQueued, isAnswered }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown> {
+    // Find has now committed the restored cursor.
+    this.restored = true;
     const failed: string[] = [];
     let changed = 0;
     for (const { key, message } of this.last) {
@@ -232,14 +249,13 @@ export class DiscordChannelSource implements ICommentSource {
 
   /** The comment, then each reply of the bot's after it in its conversation, every part of one as one post. */
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
-    const ref = yield* this.refOf(event);
+    const { ref, started } = yield* this.conversation(event);
     const bot = yield* this.bot();
     const comment = yield* this.api.message(ref);
     if (Option.isNone(comment)) return yield* Effect.fail(this.gone(ref));
     const channel = yield* this.channelOrFail(ref.channel);
     const where = ref.thread ?? ref.channel;
     // A thread not started yet holds no reply.
-    const started = ref.thread === undefined || ref.thread === ref.channel || Option.isSome(yield* this.api.findChannel(ref.thread));
     const after = started ? yield* this.everyAfter({ channel: where, after: ref.message }) : [];
     const replies = ref.thread === undefined ? botReplies({ messages: after, to: ref.message, bot }) : botPosts({ messages: after, bot });
     const link = (message: string) => this.link({ channel, at: where, message });
@@ -254,11 +270,11 @@ export class DiscordChannelSource implements ICommentSource {
    * the comment first where it is in the channel, or as Discord replies to it where its conversation has no thread.
    */
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
-    const ref = yield* this.refOf(event);
+    const { ref, started } = yield* this.conversation(event);
     const channel = yield* this.channelOrFail(ref.channel);
     const thread = ref.thread;
     const startsIt = thread !== undefined && thread !== ref.channel;
-    if (startsIt) yield* this.threadOn({ ...ref, thread });
+    if (startsIt && !started) yield* this.threadOn({ ...ref, thread });
     let first: Message | null = null;
     for (const content of splitForDiscord(text)) {
       // In the thread started on it, a reply needs no reference: the thread is the conversation.
@@ -271,16 +287,17 @@ export class DiscordChannelSource implements ICommentSource {
 
   /** Deletes Discord's notice in the channel that the bot started the comment's thread, where there is one. */
   *removeNotices(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<Removed, SourceFailure> {
-    const ref = yield* this.refOf(event);
+    const { ref } = yield* this.conversation(event);
     if (ref.thread === undefined || ref.thread === ref.channel) return { removed: 0, failed: [] };
+    const bot = yield* this.bot();
     // The notice comes right after the message the thread is started on, whose id the thread has.
     const after = yield* this.api.messages({ channel: ref.channel, after: Option.some(ref.thread) });
     const failed: string[] = [];
     let removed = 0;
-    for (const notice of after.filter((m) => m.type === THREAD_CREATED && m.message_reference?.channel_id === ref.thread)) {
+    for (const notice of after.filter((m) => m.type === THREAD_CREATED && m.author.id === bot && m.message_reference?.channel_id === ref.thread)) {
       const done = yield* Effect.result(Effect.gen(() => this.api.remove({ channel: ref.channel, message: notice.id })));
       if (Result.isSuccess(done)) removed += 1;
-      else failed.push(done.failure._tag === 'Refused' && done.failure.status === 403 ? "the bot can't remove Discord's notice that it started a thread: it needs Manage Messages in the channel" : done.failure.reason);
+      else failed.push(done.failure.reason);
     }
     return { removed, failed };
   }
@@ -385,9 +402,20 @@ export class DiscordChannelSource implements ICommentSource {
     }));
   }
 
+  /** A legacy reference can predate a thread the bot started on that message. Never start one for such a reference. */
+  private *conversation(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<{ readonly ref: Ref; readonly started: boolean }, SourceFailure> {
+    const ref = yield* this.refOf(event);
+    if (ref.thread === ref.channel) return { ref, started: true };
+    if (ref.thread !== undefined) return { ref, started: Option.isSome(yield* this.api.findChannel(ref.thread)) };
+    const found = yield* this.channelOf(ref.message);
+    if ('channel' in found && found.channel.parent_id === ref.channel && found.channel.owner_id === (yield* this.bot())) {
+      return { ref: { ...ref, thread: ref.message }, started: true };
+    }
+    return { ref, started: true };
+  }
+
   /** The comment's thread, started on it where there is none yet. */
   private *threadOn(ref: Ref & { readonly thread: string }): Effect.fn.Return<void, SourceFailure> {
-    if (Option.isSome(yield* this.api.findChannel(ref.thread))) return;
     const comment = yield* this.api.message(ref);
     if (Option.isNone(comment)) return yield* Effect.fail(this.gone(ref));
     const bot = yield* this.bot();
@@ -396,18 +424,16 @@ export class DiscordChannelSource implements ICommentSource {
     if (Result.isFailure(started) && Option.isNone(yield* this.api.findChannel(ref.thread))) return yield* Effect.fail(started.failure);
   }
 
-  /** What the bot may do in a channel: start threads and answer in them, remove Discord's notice of one, read every message there. */
+  /** What the bot may do in a channel: start threads and answer in them, read every message there. */
   private abilities(input: { readonly channel: Channel; readonly server: Server | null; readonly bot: string; readonly application: { readonly id: string; readonly flags?: number } }): Abilities {
     const { channel, server, bot, application } = input;
     const permissions = server === null || channel.guild_id === undefined ? 0n
       : channelPermissions({ guild: channel.guild_id, member: { id: bot, roles: server.member }, roles: server.roles, overwrites: channel.permission_overwrites ?? [] });
     const startsThreads = holds({ permissions, needed: DISCORD_PERMISSION.CREATE_PUBLIC_THREADS | DISCORD_PERMISSION.SEND_MESSAGES_IN_THREADS });
     const readsAll = ((application.flags ?? 0) & (MESSAGE_CONTENT.everywhere | MESSAGE_CONTENT.limited)) !== 0;
-    const missing = startsThreads ? [
-      ...(holds({ permissions, needed: DISCORD_PERMISSION.MANAGE_MESSAGES }) ? [] : ["Discord's notice that the bot started a thread stays in the channel: the bot needs Manage Messages to remove it"]),
-      ...(readsAll ? [] : [`a message in the bot's threads is read only where it mentions the bot: turn on Message Content Intent at https://discord.com/developers/applications/${application.id}/bot`]),
-    ] : ["the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it"];
-    return { startsThreads, missing: missing.length === 0 ? null : missing.join('; ') };
+    const missing = !startsThreads ? "the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it"
+      : readsAll ? null : `a message in the bot's threads is read only where it mentions the bot: turn on Message Content Intent at https://discord.com/developers/applications/${application.id}/bot`;
+    return { startsThreads, missing };
   }
 
   /** Every message after one, oldest first, a page at a time. */

@@ -14,8 +14,8 @@ import { DiscordApi } from './discord-channel/api';
 import { ALEX, BOT, CHANNEL, FakeDiscord, OTHER_BOT } from './discord-channel/fake-discord.test';
 import { DiscordChannelSource } from './discord-channel/impl';
 
-const PLAN = '🤖: **Plan**\nDo it.';
-const OTHER_PLAN = '🤖: **Plan**\nDo that.';
+const PLAN = '🤖: **Plan**\n- Do it.';
+const OTHER_PLAN = '🤖: **Plan**\n- Do that.';
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
 const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
 /** Reads a place again and again, as Find does. */
@@ -45,13 +45,13 @@ test("a Confluence page: the account's untagged 👎 in reply rejects the plan a
   await read();
   // The recorded threads whose first posts ask for a change, and ask a question.
   const [fox, minutes] = ['5748031525', '5747638275'];
-  site.post({ page: DRAFT, parent: minutes, text: '🤖: **Plan** Say every two minutes.' });
+  site.post({ page: DRAFT, parent: minutes, text: '🤖: **Plan**\n- Say every two minutes.' });
   site.post({ page: DRAFT, parent: minutes, text: '👎🏻' });
-  const plan = site.post({ page: DRAFT, parent: fox, text: '🤖: **Plan** Make it a red fox.' });
+  const plan = site.post({ page: DRAFT, parent: fox, text: '🤖: **Plan**\n- Make it a red fox.' });
   // Its 👍, beside the 👀 it shows on what it has seen.
   site.reactions.set(plan, new Set(['1f44d', '1f440']));
   expect(verdicts(await read()).sort((a, b) => a.kind.localeCompare(b.kind))).toEqual([
-    { kind: 'plan approved', text: '🤖: **Plan** Make it a red fox.' }, { kind: 'plan rejected', text: '🤖: **Plan** Say every two minutes.' },
+    { kind: 'plan approved', text: '🤖: **Plan**\n- Make it a red fox.' }, { kind: 'plan rejected', text: '🤖: **Plan**\n- Say every two minutes.' },
   ]);
 });
 

@@ -213,16 +213,21 @@ test("watching with no daemon says so, exits 1, and starts none", async () => {
   expect(started).toBe(0);
 });
 
-const words = `${import.meta.dir}/../../package.json`;
-
 test.each([
   { name: "posted", replied: { posted: "https://example.invalid/1" }, says: { stdout: "Posted: https://example.invalid/1\n", stderr: "", exitCode: 0 } },
   { name: "still waiting", replied: { waiting: "it is kept" }, says: { stdout: "Not posted yet: it is kept.\n", stderr: "", exitCode: 0 } },
   { name: "refused", replied: { refused: "the plan was rejected" }, says: { stdout: "", stderr: "not posted: the plan was rejected\n", exitCode: 1 } },
 ])("reply hands the file's words to the daemon, and says when they are $name", async ({ replied, says }) => {
   const handed: Array<{ readonly key: string; readonly text: string }> = [];
-  expect(await invoke(["reply", "a1", words], fakeDaemon({ *reply(input) { handed.push(input); return replied; } }))).toEqual(says);
-  expect(handed).toEqual([{ key: "a1", text: await Bun.file(words).text() }]);
+  const file = `${import.meta.dir}/../../.synctest/reply-${crypto.randomUUID()}.md`;
+  const text = "- **Discord**\n  - I received your message.\n  - The test passed.\n";
+  await Bun.write(file, text);
+  try {
+    expect(await invoke(["reply", "a1", file], fakeDaemon({ *reply(input) { handed.push(input); return replied; } }))).toEqual(says);
+    expect(handed).toEqual([{ key: "a1", text }]);
+  } finally {
+    await Bun.file(file).delete();
+  }
 });
 
 test.each([

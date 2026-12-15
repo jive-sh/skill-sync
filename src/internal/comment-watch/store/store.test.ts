@@ -235,24 +235,23 @@ test("a reply sent back leaves the posts to make, waits for its target's next de
   expect(run(() => store.toDeliver())).toEqual([]);
 });
 
-test('a reply that passes stays to be posted; one not posted is refused with why, and so is every later reply to its comment', () => {
+test('a style refusal leaves the comment unanswered until a reply is posted', () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a'));
   const passes = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'passes', at: 2 }));
   run(() => store.recordStyle({ id: passes, style: { verdict: 'passes', reasons: [] }, at: 3 }));
   expect(run(() => store.toPost(1000))).toEqual([passes]);
   expect(run(() => store.post({ id: passes, now: 4 }))).toMatchObject({ text: 'passes', style: { verdict: 'passes', reasons: [] } });
-  expect(store.failedStyle('a')).toBe(false);
   expect(store.isAnswered('a')).toBe(false);
   const fails3 = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fails', at: 5 }));
   run(() => store.recordStyle({ id: fails3, style: { verdict: 'not posted', reasons: ['sent back twice', 'too long'] }, at: 6 }));
   expect(run(() => store.post({ id: fails3, now: 7 }))).toMatchObject({ refused: 'sent back twice; too long', style: { verdict: 'not posted' } });
-  expect(store.failedStyle('a')).toBe(true);
-  // Nothing will be posted for it: its 👀 comes off.
-  expect(store.isAnswered('a')).toBe(true);
+  expect(store.isAnswered('a')).toBe(false);
   expect(run(() => store.sentBackCount('a'))).toBe(0);
   expect([...files.keys()].filter((name) => name.startsWith('post-'))).toEqual([`post-${passes}.md`]);
   // A verdict, once recorded, stands.
   run(() => store.recordStyle({ id: passes, style: { verdict: 'sent back', reasons: ['x'] }, at: 8 }));
   expect(run(() => store.post({ id: passes, now: 9 })).style).toEqual({ verdict: 'passes', reasons: [] });
+  run(() => store.recordPosted({ id: passes, post: 'reply', url: 'u', at: 10 }));
+  expect(store.isAnswered('a')).toBe(true);
 });

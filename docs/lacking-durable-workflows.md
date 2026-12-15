@@ -525,3 +525,11 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** an organization never ships a second copy: its install or audit finds one and fails or removes it.
 - **Belongs in:** jive-abstract-organization's audit hook and its dependency preparation, which jive-sh/jive's
   prepare-dependency-lock action runs.
+
+## Turning on the Discord bot's Message Content intent
+- **By hand:** on 2026-12-15 an agent turned on the comment watch bot's limited Message Content intent with one
+  `PATCH /applications/@me` (flags 0 to 524288), so a person's message in the bot's thread is read without a mention.
+  Until then `skill-sync watching` said the bot could not read those.
+- **Should be:** the Discord source turns the intent on itself, through the same API and the bot's own token, the
+  first time a read finds it off, and records that it did.
+- **Belongs in:** skill-sync's Discord comment source (`src/internal/comment-watch/source/discord-channel/`).

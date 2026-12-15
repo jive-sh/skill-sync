@@ -479,7 +479,6 @@ read or names an invalid source, `skill-sync watching` explains why the watch co
 Confluence at <site>  read <when>  <link>
   <a page's title>  read <when>  <link>
 Discord #<channel>  read <when>  <link>
-  replies in threads  read <when>  <link>
   replies in threads  failing since <when>: the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it; last read <when>  <link>
 Discord channel <id>  failing since <when>: Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in <file>; never read  <link>
 ```

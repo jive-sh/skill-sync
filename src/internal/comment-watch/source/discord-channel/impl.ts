@@ -135,11 +135,12 @@ export class DiscordChannelSource implements ICommentSource {
       const messages = yield* this.everyAfter({ channel, after: previous });
       read += messages.length;
       after[channel] = messages.at(-1)?.id ?? previous;
+      // Plans first: a reply among the same messages that decides one takes it off again, so its reactions are not read.
+      this.notePlans({ plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
       for (const message of messages.filter((m) => isComment({ message: m, bot }))) {
         const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
         if (Option.isSome(taken)) take(taken.value);
       }
-      this.notePlans({ plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
 
       for (const thread of own) {
         this.channels.set(thread.id, thread);
@@ -148,6 +149,7 @@ export class DiscordChannelSource implements ICommentSource {
         const inThread = yield* this.everyAfter({ channel: thread.id, after: from });
         read += inThread.length;
         threads[thread.id] = { parent: channel, after: inThread.at(-1)?.id ?? from };
+        this.notePlans({ plans, messages: inThread, bot, parent: channel, conversationOf: () => thread.id });
         for (const message of inThread.filter(isPersons)) {
           if (!isReadable({ message, bot })) {
             unreadable += 1;
@@ -156,7 +158,6 @@ export class DiscordChannelSource implements ICommentSource {
           const taken = yield* this.threadComment({ message, thread, channel: found.channel, project, bot });
           if (Option.isSome(taken)) take(taken.value);
         }
-        this.notePlans({ plans, messages: inThread, bot, parent: channel, conversationOf: () => thread.id });
       }
     }
 

@@ -30,10 +30,11 @@ export const discordChannelKind: ISourceKind = {
   },
   watched: (p) => {
     const threads = p.entries.find((e) => e.id === 'threads');
-    return { kind: 'discord-channel', channel: p.id, name: p.name, link: p.link, ...readState(p), threads: threads === undefined ? readState(p) : entryState(p, threads) };
+    return { kind: 'discord-channel', channel: p.id, name: p.name, link: p.link, ...readState(p), threads: threads === undefined ? null : entryState(p, threads) };
   },
   lines: ({ place, line }) => (place.kind !== 'discord-channel' ? [] : [
     line({ depth: 0, name: `Discord ${place.name ?? `channel ${place.channel}`}`, state: place }),
-    line({ depth: 1, name: 'replies in threads', state: { ...place.threads, link: place.link } }),
+    // Said only while the bot misses something it needs to answer in threads.
+    ...(place.threads === null || place.threads.failing === null || place.failing !== null ? [] : [line({ depth: 1, name: 'replies in threads', state: { ...place.threads, link: place.link } })]),
   ]),
 };

@@ -133,7 +133,7 @@ test("without Manage Messages the reply is still posted, Discord's notice stays,
   expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: "0 removed; the bot can't remove Discord's notice that it started a thread: it needs Manage Messages in the channel" }]);
   const [place] = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace) as ReadonlyArray<WatchedDiscordChannel>;
   expect(place!.failing).toBeNull();
-  expect(place!.threads.failing?.reason).toBe("Discord's notice that the bot started a thread stays in the channel: the bot needs Manage Messages to remove it");
+  expect(place!.threads?.failing?.reason).toBe("Discord's notice that the bot started a thread stays in the channel: the bot needs Manage Messages to remove it");
 }, 30_000);
 
 test("a person's later message in the bot's thread is the conversation's next comment, with no mention needed; a bot's message never is", async () => {
@@ -202,7 +202,7 @@ test('without thread permissions the bot answers with a Discord reply to the mes
   without(discord, DISCORD_PERMISSION.CREATE_PUBLIC_THREADS);
   const source = sourceOn(discord);
   const first = await list(source, null);
-  expect(asWatching(first).threads.failing?.reason).toBe("the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it");
+  expect(asWatching(first).threads?.failing?.reason).toBe("the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it");
   const { asked, event, reply } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: It is green.' });
   expect(JSON.parse(event.ref)).toEqual({ channel: CHANNEL.id, message: asked });
   expect(discord.channels.has(asked)).toBe(false);

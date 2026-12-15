@@ -116,7 +116,7 @@ export interface ThreadActivity {
   readonly reply: string | null;
   readonly completion: string | null;
   readonly marked: number | null;
-  readonly completed: number | null;
+  readonly purpose: string | null;
 }
 
 export interface ICommentSource {

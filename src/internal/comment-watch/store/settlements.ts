@@ -42,9 +42,10 @@ export class SqliteSettlements implements ISettlements {
       // The original question has the parent channel as its channel and the starter message as its thread.
       thread: db.query<ThreadActivity, [string]>(`WITH receipts AS (${receipts})
         SELECT c.kind, c.post AS event, json_extract(c.ref, '$.message') AS message, p.posted_post AS reply,
-          r.post AS completion, r.marked_at AS marked, r.posted_at AS completed
+          r.post AS completion, r.marked_at AS marked, p.purpose
         FROM comments c LEFT JOIN receipts r ON r.work_id = c.key
-        LEFT JOIN comment_posts p ON p.key = c.key AND p.posted_post IS NOT NULL
+        LEFT JOIN comment_posts p ON p.key = c.key AND p.refused IS NULL AND NOT EXISTS
+          (SELECT 1 FROM comment_post_styles style WHERE style.id = p.id AND style.verdict <> 'passes')
         WHERE c.source = 'discord' AND c.found = 'queued' AND json_extract(c.ref, '$.thread') = ?`),
     };
   }

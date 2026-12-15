@@ -1,7 +1,7 @@
 import { isPlan } from '../../protocol';
 import type { ThreadActivity } from '../interface';
-import type { BaseMessage } from './api';
-import { isWritten } from './messages';
+import { compareSnowflakes, type BaseMessage } from './api';
+import { isWritten, postsOf, wordsOf } from './messages';
 
 export const checked = (message: BaseMessage): boolean =>
   message.reactions?.some((r) => r.me && r.emoji.id == null && r.emoji.name === '✅') === true;
@@ -28,15 +28,24 @@ export const threadComplete = (input: {
     const original = byId.get(id);
     if (!original || original.author.id !== bot || !isPlan(original.content) || !checked(original)) return false;
   }
-  const events = new Set(activity.map((a) => a.event));
-  const replies = new Set(activity.map((a) => a.reply));
+  const events = new Map(activity.map((a) => [a.event, a]));
+  const replies = new Map(activity.map((a) => [a.reply, a]));
+  const start = approvals.filter((a) => a.purpose === 'acknowledgement').map((a) => a.reply!).sort(compareSnowflakes)[0];
+  if (!start || approvals.some((a) => byId.get(a.completion!)?.message_reference?.message_id !== a.message)) return false;
   for (const message of messages) {
     if (message.channel_id !== thread) return false;
     if (message.type === 21 && message.message_reference?.message_id === thread) continue;
     if (!isWritten(message)) return false;
-    if (message.author.id !== bot) {
-      if (!events.has(message.id)) return false;
-    } else if (isPlan(message.content) ? !plans.has(message.id) : !replies.has(message.id)) return false;
+  }
+  for (const post of postsOf({ messages, bot })) {
+    const id = post.first.id;
+    if (post.byBot && isPlan(wordsOf(post))) {
+      if (!plans.has(id)) return false;
+      continue;
+    }
+    const known = post.byBot ? replies.get(id) : events.get(id);
+    // A later request can have a conversational reply while the actual work is still outstanding.
+    if (!known || (compareSnowflakes(id, start) > 0 && known.kind !== 'plan approved')) return false;
   }
   return true;
 };

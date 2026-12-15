@@ -585,9 +585,11 @@ export class DiscordChannelSource implements ICommentSource {
     const metadata = latest.thread_metadata;
     const last = messages.at(-1)!;
     if (metadata?.archived) return 'already archived';
+    // Use the post's Discord time, not the later time a lost receipt was recovered on this machine.
+    const postedAt = Number(BigInt(last.id) >> 22n) + Date.UTC(2015, 0, 1);
     if (!metadata || metadata.locked || latest.parent_id !== channel.parent_id || latest.last_message_id !== last.id ||
         metadata.archive_timestamp !== channel.thread_metadata?.archive_timestamp ||
-        !activity.some((a) => a.completion === last.id && a.completed !== null && Date.parse(metadata.archive_timestamp) <= a.completed * 1000)) {
+        !(Date.parse(metadata.archive_timestamp) <= postedAt)) {
       return 'left open after the thread changed';
     }
     const closed = yield* this.api.archive(thread);

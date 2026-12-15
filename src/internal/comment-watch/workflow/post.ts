@@ -1,34 +1,71 @@
-/** POST REPLY: one run a post an agent handed over, in code: its reply in a conversation (`post-once.ts`). */
+/**
+ * POST REPLY: one run a post an agent handed over. Check style has Jev judge the reply against the style guide (`style.ts`);
+ * one that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
+ * draft. After `SENDS_BACK` drafts of a reply are sent back, the next that fails is not posted, with why. A reply that
+ * passes is posted, in code, in its comment's conversation (`post-once.ts`).
+ */
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, Schema } from 'effect';
+import { Effect, Option, pipe, Schema } from 'effect';
+import type { IJev } from '../../jev/interface';
+import { afterOpening } from '../protocol';
 import type { ICommentSource } from '../source/interface';
-import type { ICommentStore } from '../store/interface';
+import type { ICommentStore, Style } from '../store/interface';
+import { judgeStyle, SENDS_BACK } from '../style';
 import { Made, postOnce } from './post-once';
 
 export const POST_WORKFLOW = 'Post reply';
 
 const PostOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean, blocked: Schema.NullOr(Schema.String) });
+const Checked = Schema.Struct({
+  verdict: Schema.Literals(['passes', 'sent back', 'not posted']),
+  reasons: Schema.Array(Schema.String),
+  /** What decided it: the model that answered, or an earlier run's record. */
+  by: Schema.String,
+});
 
 export const definePost = (deps: {
   readonly platform: WorkflowPlatform<never>;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly store: ICommentStore;
+  readonly jev: IJev;
   /** A post could not be made now: it rests until the next turn, so a service that is down is not asked again at once. */
   readonly rests: (post: string) => void;
   /** Unix seconds. */
   readonly now: () => number;
 }) => {
   const { defineStep, defineWorkflow, queueNow } = deps.platform.steps;
+  const { store, now } = deps;
   const at = import.meta.path;
 
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of posts to make.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
+  const CHECK = defineStep({
+    name: 'Check style', runs: 'classification', at,
+    description: `Jev judges the reply against the style guide. One that fails goes back to drafting with why; after ${SENDS_BACK} drafts are sent back, the next that fails is not posted.`,
+    success: Checked, reason: (c) => [c.verdict, ...c.reasons].join('; '),
+  });
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
 
   const pick = (run: string) => Effect.map(queueNow({ workflow: POST_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
 
+  /** Judges a reply once: a verdict recorded before stands, and one posted or refused already is not judged. */
+  const check = (id: string) => Effect.gen(function* () {
+    const post = yield* store.post({ id, now: now() });
+    if (post.style !== null) return { ...post.style, by: 'its earlier check' };
+    if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
+    const judged = yield* pipe(
+      judgeStyle({ jev: deps.jev, words: afterOpening(post.text) }),
+      Effect.catchTag('JevError', (e) => Effect.fail(`Jev could not judge it: ${e.reason}`)),
+    );
+    const style: Style = judged.failures.length === 0 ? { verdict: 'passes', reasons: [] }
+      : (yield* store.sentBackCount(post.event.key)) >= SENDS_BACK ? { verdict: 'not posted', reasons: [`${SENDS_BACK} drafts were sent back already, and this one still fails the style guide`, ...judged.failures] }
+      : { verdict: 'sent back', reasons: judged.failures };
+    yield* store.recordStyle({ id, style, at: now() });
+    return { ...style, by: `${judged.model}, ${judged.inputTokens} tokens in and ${judged.outputTokens} out` };
+  });
+
   const workflow = defineWorkflow<typeof PostOutcome.Type>({
-    at, item: 'post', finishedWord: 'posted', description: "Makes each post an agent hands over, once, in its comment's conversation.",
-    steps: () => [PICK, POST],
+    at, item: 'post', finishedWord: 'posted', description: "Checks each reply an agent hands over against the style guide, sends one that fails back to drafting, and makes each that passes, once, in its comment's conversation.",
+    steps: () => [PICK, CHECK, POST],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'posts to make', items: yield* deps.store.toPost(deps.now()) }], waits: [] };
@@ -36,8 +73,10 @@ export const definePost = (deps: {
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished, ...(o.blocked === null ? {} : { blocked: o.blocked }) }]),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'a post is handed over' },
-      { from: PICK.name, to: POST.name, when: 'a post picked' },
+      { from: PICK.name, to: CHECK.name, when: 'a post picked' },
       { from: PICK.name, to: RUN_ENDS, when: 'none left to make' },
+      { from: CHECK.name, to: POST.name, when: 'it passes the style guide' },
+      { from: CHECK.name, to: RUN_ENDS, when: `it fails: sent back to drafting, which Deliver comments tells its thread; after ${SENDS_BACK} sends back, not posted` },
       { from: POST.name, to: RUN_ENDS, when: 'always' },
       { from: A_STEP_FAILS, to: RUN_ENDS, when: 'a step fails' },
     ],
@@ -47,7 +86,11 @@ export const definePost = (deps: {
     const { run } = payload as { readonly run: string };
     const picked = yield* PICK.run(pick(run));
     if (Option.isNone(picked)) return { item: null, outcome: 'nothing to post', finished: false, blocked: null };
-    const made = yield* Effect.tapCause(POST.run(postOnce(deps)(picked.value)), () => Effect.sync(() => deps.rests(picked.value)));
+    const orRest = <A, E, R>(step: Effect.Effect<A, E, R>) => Effect.tapCause(step, () => Effect.sync(() => deps.rests(picked.value)));
+    const checked = yield* orRest(CHECK.run(check(picked.value)));
+    if (checked.verdict === 'sent back') return { item: picked.value, outcome: `sent back: ${checked.reasons.join('; ')}`, finished: false, blocked: null };
+    if (checked.verdict === 'not posted') return { item: picked.value, outcome: `not posted: ${checked.reasons.join('; ')}`, finished: false, blocked: checked.reasons.join('; ') };
+    const made = yield* orRest(POST.run(postOnce(deps)(picked.value)));
     const finished = made.outcome === 'posted' || made.outcome === 'already there';
     return { item: picked.value, outcome: `${made.outcome}${made.why === '' ? '' : `: ${made.why}`}`, finished, blocked: made.outcome === 'refused' ? made.why : null };
   }));

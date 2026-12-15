@@ -9,6 +9,7 @@ import { heldIn } from './held';
 import { deliveryMessage } from './message';
 import { acknowledgementLine } from './protocol';
 import { handOver } from './replies';
+import { STYLE_GUIDE } from './style';
 import type { SourceEvent } from './source/interface';
 import { SqliteCommentStore } from './store/impl';
 import { CommentRouterWebhooks, readT3Settings, T3 } from './t3';
@@ -23,7 +24,7 @@ const event = (over: Partial<SourceEvent>): SourceEvent => ({
 
 // -------------------------------------------------------------------------------------------- what a thread is told
 
-const message = (...events: ReadonlyArray<SourceEvent>) => deliveryMessage({ events, tag: 'clanker' });
+const message = (...events: ReadonlyArray<SourceEvent>) => deliveryMessage({ events, sentBack: [], tag: 'clanker' });
 
 test("a delivery holds each comment's link, words, file and line, and the command that replies there", () => {
   const text = message(event({}), event({ key: 'b'.repeat(24), kind: 'comment', url: 'https://example.invalid/2', text: 'and @Clanker this\nover lines', where: null }));
@@ -49,6 +50,23 @@ test('an approval says to leave the acknowledgement, make the change and reply; 
   expect(rejected).toContain('change nothing and post nothing');
   expect(rejected).toContain('Post nothing for this one.');
   expect(rejected).not.toContain('skill-sync reply');
+});
+
+test('a draft sent back says why under its own item, quotes it, and says how to reply again; a delivery of only that says so', () => {
+  const sent = { post: 'p', event: { ...event({}), source: 'pulls' }, draft: '🤖: https://example.invalid/1 - Rename it.\n- The rest stays.', reasons: ['Bullet 2 ("The rest stays."): says what stays unchanged: cut it'] };
+  const text = deliveryMessage({ events: [], sentBack: [sent], tag: 'clanker' });
+  expect(text).toStartWith('Replies of yours sent back by skill-sync\'s comment watch on https://github.com/some-owner/some-repo/pull/1.');
+  expect(text).toContain(`1. sent back: your reply to https://example.invalid/1 fails the style guide:\n- Bullet 2 ("The rest stays."): says what stays unchanged: cut it\nYour draft:\n> - Rename it.\n> - The rest stays.\nRedraft it and reply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
+  for (const rule of STYLE_GUIDE) expect(text).toContain(`  - ${rule}`);
+  expect(text).not.toContain('One that asks a question');
+  const both = deliveryMessage({ events: [event({})], sentBack: [sent], tag: 'clanker' });
+  expect(both).toContain('New comments for you on "A change"');
+  expect(both).toContain('2. sent back: your reply to');
+});
+
+test('the style guide goes with every comment to answer, and not with a verdict on a plan alone', () => {
+  expect(message(event({}))).toContain(STYLE_GUIDE[0]!);
+  expect(message(event({ kind: 'plan rejected', text: '🤖: **Plan**\nDo it.' }))).not.toContain(STYLE_GUIDE[0]!);
 });
 
 test.each(['title', 'text', 'where', 'conversation'] as const)('no delivery holds the bare tag, wherever it comes from: %p', (field) => {
@@ -207,4 +225,21 @@ test('the longest words a Doc takes are taken', () => {
   const handed = give('x'.repeat(2048 - Buffer.byteLength('🤖: ')));
   expect('id' in handed && Buffer.byteLength(kept(handed.id).text)).toBe(2048);
   expect(Option.isNone(kept('id' in handed ? handed.id : '').posted)).toBe(true);
+});
+
+test('once a reply to a comment was not posted for its style, no later words for that comment are taken', () => {
+  const { store, give } = setUp({});
+  const handed = give('Because.');
+  if (!('id' in handed)) throw new Error('not handed over');
+  Effect.runSync(Effect.gen(() => store.recordStyle({ id: handed.id, style: { verdict: 'not posted', reasons: ['sent back twice'] }, at: 3 })));
+  expect(give('Because, plainly.')).toEqual({ refused: 'its drafts were sent back 2 times and the next failed the style guide too: nothing more is posted for this comment' });
+});
+
+test('words sent back are refused at once if handed over again, with why', () => {
+  const { store, give } = setUp({});
+  const handed = give('Because.');
+  if (!('id' in handed)) throw new Error('not handed over');
+  Effect.runSync(Effect.gen(() => store.recordStyle({ id: handed.id, style: { verdict: 'sent back', reasons: ['too long'] }, at: 3 })));
+  expect(give('Because.')).toEqual({ refused: 'these words were sent back to drafting already: too long' });
+  expect(give('Because, plainly.')).toHaveProperty('id');
 });

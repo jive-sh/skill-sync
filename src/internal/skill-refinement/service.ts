@@ -28,14 +28,14 @@ import { makeFeedbackOutbox, type FeedbackToSend } from './feedback/outbox';
 import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedWorkerFiles } from './managed-worker-files';
 import { runManagedWorker, type ManagedOperation } from './managed-worker-loop';
-import { JevLive } from './jev/impl';
-import { writerJev } from './jev/writer';
+import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
+import { writerJev } from '../jev/writer';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
 import { skillRefinementPlatform } from './platform';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type AddToSynced, type SyncedNames, type SyncedSkills } from './skills/skill-text';
-import type { Jev } from './jev/interface';
+import type { Jev } from '../jev/interface';
 import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './workflow/skill-refinement';
 import { CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
 import { Writer } from '../writer/interface';
@@ -324,8 +324,8 @@ export const startSkillRefinement = async (input: {
   }
   const config: ServiceConfig = {
     folders: copy.folders,
-    typesafeApiKey: () => process.env["TYPESAFE_API_KEY"] ?? (fs.existsSync(copy.jevKeyFile) ? fs.readFileSync(copy.jevKeyFile, 'utf8').trim() : ''),
-    jevModel: 'jev-latest',
+    typesafeApiKey: typesafeApiKeyFrom(copy.jevKeyFile),
+    jevModel: JEV_MODEL,
     claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] ?? copy.accountFolder,
     writerModel: 'claude-opus-5-5',
     opusJudgeGrades: OPUS_JUDGE_ORIGINAL.grades,

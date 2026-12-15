@@ -1,6 +1,7 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Layer, pipe, Schema } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
+import fs from 'node:fs';
 import { Jev, JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
 
 /**
@@ -27,6 +28,13 @@ const SystemOneResponse = Schema.Struct({
   answers: Schema.Record(Schema.String, Answer),
   usage: Schema.Struct({ input_tokens: Schema.Finite, output_tokens: Schema.Finite }),
 });
+
+/** The model alias every workflow here asks. */
+export const JEV_MODEL = 'jev-latest';
+
+/** TypeSafe's API key, read at each call: `TYPESAFE_API_KEY`, else the file the console's key was saved in; empty while neither holds one. */
+export const typesafeApiKeyFrom = (keyFile: string | null) => (): string =>
+  process.env['TYPESAFE_API_KEY'] ?? (keyFile !== null && fs.existsSync(keyFile) ? fs.readFileSync(keyFile, 'utf8').trim() : '');
 
 /** Where Jev is reached and as whom: the API key the TypeSafe console issued, and the model alias to ask. */
 export interface JevConfig {

@@ -12,6 +12,9 @@ import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe } from 'e
 import { ClusterWorkflowEngine, RunnerAddress, SingleRunner } from 'effect/cluster';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
+import { Jev, type IJev } from '../jev/interface';
+import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
+import { writerJev } from '../jev/writer';
 import { liveWriters } from '../writer/live';
 import { locateSkillCopy } from '../skill-refinement/paths';
 import { heldIn } from './held';
@@ -57,16 +60,18 @@ const ensureLimits = (folder: string) => {
   }
 };
 
-/** The watch on one folder and its sources; a test gives sources over fakes. */
+/** The watch on one folder and its sources; a test gives sources and Jev over fakes. */
 export const makeCommentWatch = (input: {
   readonly folder: string;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly told: ITold;
+  /** What judges each reply against the style guide. */
+  readonly jev: IJev;
   readonly tag: string;
   /** Unix seconds; a test gives its own clock. */
   readonly now?: () => number;
 }) => {
-  const { folder, sources, told, tag } = input;
+  const { folder, sources, told, jev, tag } = input;
   const platform = commentWatchPlatform(folder);
   ensureLimits(folder);
   const database = new Database(watchDatabase(folder));
@@ -83,7 +88,7 @@ export const makeCommentWatch = (input: {
   const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
   /** What could not be done a moment ago, and when: it is tried again once a turn, not as soon as its run ends. */
   const resting = new Recent(REST_SECONDS);
-  const watch = defineCommentWatch({ platform, sources, store, told, tag, now, rests: (item) => { resting.mark({ item, now: now() }); }, onQueued: () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); } });
+  const watch = defineCommentWatch({ platform, sources, store, jev, told, tag, now, rests: (item) => { resting.mark({ item, now: now() }); }, onQueued: () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); } });
   const runtime = ManagedRuntime.make(pipe(
     // The platform's own workflows (Retention) run in the same engine.
     Layer.mergeAll(watch.layer, platform.system.layer as Layer.Layer<never>),
@@ -124,8 +129,10 @@ export const makeCommentWatch = (input: {
       await post();
       const made = await Effect.runPromise(Effect.gen(() => store.post({ id: handed.id, now: now() })));
       if (made.refused !== null) return { refused: made.refused };
+      // Why it was sent back reaches the thread one way only: the delivery Deliver comments makes of it.
+      if (made.style?.verdict === 'sent back') return { refused: 'it fails the style guide and is sent back to drafting: why comes in a message of its own, which you redraft from' };
       if (Option.isSome(made.posted)) return { posted: made.posted.value.url };
-      if (Date.now() > until) return { waiting: 'it is kept, and is posted as soon as it can be' };
+      if (Date.now() > until) return { waiting: 'it is kept, and is posted once it passes the style check and can be; one sent back to drafting comes back to you in a message of its own' };
       await Bun.sleep(250);
     }
   };
@@ -196,7 +203,9 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
     // A repository named for two projects never gets this far: the settings are refused (`decodeSettings`).
     projectOfRepository: (repository) => ('twice' in repositories ? undefined : repositories.get(repository)),
   });
-  const watch = makeCommentWatch({ folder, sources, told, tag });
+  // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
+  const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
+  const watch = makeCommentWatch({ folder, sources, told, jev, tag });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {
     await watch.runtime.runPromise(Effect.void);

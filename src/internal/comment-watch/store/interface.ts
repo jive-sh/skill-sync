@@ -31,6 +31,25 @@ export interface Post {
   readonly thereBefore: ReadonlyArray<string> | null;
   readonly posted: Option.Option<{ readonly post: string; readonly url: string }>;
   readonly refused: string | null;
+  /** What Check style decided of it; none before it is checked. */
+  readonly style: Style | null;
+}
+
+/** What Check style decided of a reply: it may be posted, it goes back to drafting, or, sent back too often, it is not posted. */
+export type StyleVerdict = 'passes' | 'sent back' | 'not posted';
+export interface Style {
+  readonly verdict: StyleVerdict;
+  /** Why it fails the style guide; none where it passes. */
+  readonly reasons: ReadonlyArray<string>;
+}
+
+/** A draft Check style sent back, for the thread that drafted it to be told. */
+export interface SentBack {
+  readonly post: string;
+  readonly event: KnownEvent;
+  /** The agent's words as posted, 🤖: and any opening included. */
+  readonly draft: string;
+  readonly reasons: ReadonlyArray<string>;
 }
 
 type Taken = Pick<ICommentSource, 'id' | 'settings'>;
@@ -48,12 +67,14 @@ export interface ICommentStore {
   watched(source: Taken): Effect.fn.Return<ReadonlyArray<KeptPlace>, WatchStoreError>;
   event(key: string): Effect.fn.Return<Option.Option<KnownEvent>, WatchStoreError>;
 
-  /** The targets with something to deliver, oldest first, each by a key of its own; as `undelivered` has it. */
+  /** The targets with something to deliver, oldest first, each by a key of its own; as `undelivered` and `sentBack` have it. */
   toDeliver(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** A target's queued events in no delivery yet, oldest first, with the source each is from. An approval whose acknowledgement was refused is in none. */
   undelivered(target: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError>;
-  /** Puts events in one delivery, which is theirs from then on, whole or not at all. */
-  prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError>;
+  /** A target's drafts sent back and in no delivery yet, oldest first. */
+  sentBack(target: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError>;
+  /** Puts events and sent-back drafts in one delivery, which is theirs from then on, whole or not at all. */
+  prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError>;
   /** A target's delivery that was prepared and has not been told, however often it was tried. */
   untold(target: string): Effect.fn.Return<Option.Option<Delivery>, WatchStoreError>;
   recordTold(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
@@ -68,6 +89,15 @@ export interface ICommentStore {
   /** It was not made: the service answered that it would not. */
   recordNotPosted(id: string): Effect.fn.Return<void, WatchStoreError>;
   recordPosted(input: { readonly id: string; readonly post: string; readonly url: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
+  /**
+   * Records what Check style decided of a reply, once. One sent back leaves the posts to make and waits to be delivered;
+   * one not posted is refused with why.
+   */
+  recordStyle(input: { readonly id: string; readonly style: Style; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
+  /** How many drafts of replies to an event Check style has sent back. */
+  sentBackCount(key: string): Effect.fn.Return<number, WatchStoreError>;
+  /** Whether a reply to an event was not posted because its drafts kept failing the style guide: nothing more is posted there. */
+  failedStyle(key: string): boolean;
   /** It never will be made: the service, or the protocol, won't have it. */
   recordRefused(input: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError>;
   /** Whether a post of a source is one this machine made, whatever its text says now. */

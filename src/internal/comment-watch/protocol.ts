@@ -41,7 +41,7 @@ export const isAcknowledgement = (text: string): boolean =>
 export const isAgents = (text: string): boolean => text.trimStart().startsWith(AGENT_PREFIX) || text.trim() === SEEN_ELSEWHERE;
 
 /** An agent's words, without the 🤖: and, where it opens with one, the link to what it answers. */
-const afterOpening = (text: string): string => {
+export const afterOpening = (text: string): string => {
   const words = text.trimStart().slice(AGENT_PREFIX.length).trimStart();
   return text.trimStart().startsWith(AGENT_PREFIX) ? (words.startsWith('https://') ? words.replace(/^\S+\s*/, '') : words) : '';
 };
@@ -132,24 +132,35 @@ export const SENTENCES_PER_BULLET = 2;
 /** A line that starts a bullet: `-`, `*` or `+`, or a number and a dot or bracket. */
 const BULLET = /^\s*(?:[-*+]|\d+[.)])\s+/;
 
-/** The bullets of a text, each with the lines that continue it, up to a blank line or the next bullet. Pure. */
-export const bulletsOf = (text: string): ReadonlyArray<string> => {
-  const bullets: string[] = [];
-  let current: string[] | null = null;
+/** A part of a reply as a reader takes it in: a bullet with the lines that continue it, or a paragraph outside any bullet. */
+export interface ReplyPart {
+  readonly text: string;
+  readonly bullet: boolean;
+}
+
+/** The parts of a text, in order: each bullet up to a blank line or the next bullet, and each paragraph outside one. Pure. */
+export const partsOf = (text: string): ReadonlyArray<ReplyPart> => {
+  const parts: Array<{ readonly lines: string[]; readonly bullet: boolean }> = [];
+  let current: { readonly lines: string[]; readonly bullet: boolean } | null = null;
   for (const line of text.split('\n')) {
-    if (BULLET.test(line)) bullets.push((current = [line.replace(BULLET, '')]).join(' '));
+    if (BULLET.test(line)) parts.push((current = { lines: [line.replace(BULLET, '')], bullet: true }));
     else if (line.trim() === '') current = null;
-    else if (current !== null) { current.push(line.trim()); bullets[bullets.length - 1] = current.join(' '); }
+    else if (current !== null) current.lines.push(line.trim());
+    else parts.push((current = { lines: [line.trim()], bullet: false }));
   }
-  return bullets;
+  return parts.map((part) => ({ text: part.lines.join(' '), bullet: part.bullet }));
 };
+
+/** The bullets of a text, each with the lines that continue it, up to a blank line or the next bullet. Pure. */
+export const bulletsOf = (text: string): ReadonlyArray<string> => partsOf(text).filter((part) => part.bullet).map((part) => part.text);
 
 /** Sentences in a bullet: the full stops, question and exclamation marks that end one, outside links and code. Pure. */
 export const sentencesIn = (bullet: string): number => {
   const prose = bullet
     .replace(/`[^`]*`/g, 'code')
     .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/<?https?:\/\/\S+?>?(?=[\s)]|$)/g, 'link');
+    // A full stop right after a link ends its sentence; it is no part of the link.
+    .replace(/<?https?:\/\/\S+?>?(?=[.!?]*(?:[\s)]|$))/g, 'link');
   return Math.max(1, (prose.match(/[.!?]+(?=\s|$)/g) ?? []).length);
 };
 

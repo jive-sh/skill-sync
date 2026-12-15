@@ -7,7 +7,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { Effect, Layer } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Jev, type IJev } from '../jev/interface';
+import { Jev, type IJev } from '../../jev/interface';
 import { Writer, type IWriter } from '../writer/interface';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, type WorkflowFolders } from '../paths';

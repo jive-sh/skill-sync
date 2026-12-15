@@ -7,7 +7,7 @@ import { Database } from 'bun:sqlite';
 import { Effect, Layer, pipe } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Jev, type IJev } from '../jev/interface';
+import { Jev, type IJev } from '../../jev/interface';
 import { Writer, WriterError, type IWriter, type WriterBackend } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';

@@ -5,7 +5,7 @@ import { keyOf } from '../key';
 import { SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
-import { THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type Found, type ICommentStore, type KnownEvent, type Post, type Purpose } from './interface';
+import { THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type Found, type ICommentStore, type KnownEvent, type Post, type Purpose, type SentBack, type Style, type StyleVerdict } from './interface';
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_sources (
@@ -26,12 +26,18 @@ const SCHEMA = [
     added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
   )`,
   'CREATE INDEX IF NOT EXISTS comment_posts_posted ON comment_posts (posted_post)',
+  // What Check style decided of each reply, beside it: `reasons` a JSON array; `delivery`, for one sent back, the delivery that told its drafting thread.
+  `CREATE TABLE IF NOT EXISTS comment_post_styles (
+    id TEXT PRIMARY KEY REFERENCES comment_posts (id), verdict TEXT NOT NULL CHECK (verdict IN ('passes', 'sent back', 'not posted')),
+    reasons TEXT NOT NULL, checked_at REAL NOT NULL, delivery TEXT
+  )`,
   // Since 0.16.0 a Doc has no comments from before: one no agent has replied to is queued, so one kept as from before is forgotten.
   "DELETE FROM comments WHERE found = 'before' AND source LIKE 'google-doc:%'",
 ];
 
 interface EventRow { readonly key: string; readonly source: string; readonly kind: string; readonly post: string; readonly target: string; readonly ref: string; readonly url: string; readonly opening: string | null; readonly acknowledgement_line: string | null }
-interface PostRow extends EventRow { readonly purpose: string; readonly posting_at: number | null; readonly there_before: string | null; readonly posted_post: string | null; readonly posted_url: string | null; readonly refused: string | null }
+interface PostRow extends EventRow { readonly purpose: string; readonly posting_at: number | null; readonly there_before: string | null; readonly posted_post: string | null; readonly posted_url: string | null; readonly refused: string | null; readonly verdict: string | null; readonly reasons: string | null }
+interface SentBackRow extends EventRow { readonly post_id: string; readonly reasons: string }
 interface DeliveryRow { readonly id: string; readonly target: string }
 
 const decodeKept = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(KeptPlace)));
@@ -41,6 +47,9 @@ const decodePosts = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(
 
 /** An approval whose acknowledgement was refused is never delivered: the agent could not say it is working on it. */
 const DELIVERABLE = `NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)`;
+
+/** The drafts sent back and in no delivery yet, `c` their events, `p` their posts and `s` their verdicts: a FROM clause and its WHERE. */
+const SENT_BACK_UNTOLD = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOIN comments c ON c.key = p.key WHERE s.verdict = 'sent back' AND s.delivery IS NULL`;
 
 /** A target's key: the same for the same one, whatever order its parts are in. */
 const targetKey = (t: Target) => keyOf({ of: t.kind, id: t.kind === 'project' ? t.id : t.url });
@@ -77,7 +86,14 @@ export class SqliteCommentStore implements ICommentStore {
         `SELECT target_key, MIN(at) AS first FROM (
            SELECT target_key, found_at AS at FROM comments c WHERE found = 'queued' AND delivery IS NULL AND ${DELIVERABLE}
            UNION ALL SELECT target_key, prepared_at AS at FROM comment_deliveries WHERE told_at IS NULL
+           UNION ALL SELECT c.target_key, s.checked_at AS at FROM ${SENT_BACK_UNTOLD}
          ) GROUP BY target_key ORDER BY first`),
+      sentBack: db.query<SentBackRow, [string]>(`SELECT ${of}, p.id AS post_id, s.reasons FROM ${SENT_BACK_UNTOLD} AND c.target_key = ? ORDER BY s.checked_at, s.rowid`),
+      sentBackInDelivery: db.query<{ id: string }, [string, string]>(`UPDATE comment_post_styles SET delivery = ? WHERE id = ? AND verdict = 'sent back' AND delivery IS NULL RETURNING id`),
+      sentBackTold: db.query<{ id: string }, [string]>('SELECT id FROM comment_post_styles WHERE delivery = ?'),
+      addStyle: db.query<null, [string, string, string, number]>('INSERT INTO comment_post_styles (id, verdict, reasons, checked_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
+      sentBackCount: db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM comment_post_styles s JOIN comment_posts p ON p.id = s.id WHERE p.key = ? AND s.verdict = 'sent back'`),
+      failedStyle: db.query<{ id: string }, [string]>(`SELECT s.id FROM comment_post_styles s JOIN comment_posts p ON p.id = s.id WHERE p.key = ? AND s.verdict = 'not posted' LIMIT 1`),
       undelivered: db.query<{ key: string; source: string }, [string]>(`SELECT key, source FROM comments c WHERE target_key = ? AND found = 'queued' AND delivery IS NULL AND ${DELIVERABLE} ORDER BY found_at, rowid`),
       inDelivery: db.query<{ key: string }, [string, string]>(`UPDATE comments SET delivery = ? WHERE key = ? AND found = 'queued' AND delivery IS NULL RETURNING key`),
       prepare: db.query<null, [string, string, string, number]>('INSERT INTO comment_deliveries (id, target_key, target, prepared_at) VALUES (?, ?, ?, ?)'),
@@ -86,10 +102,12 @@ export class SqliteCommentStore implements ICommentStore {
       told: db.query<null, [number, string]>('UPDATE comment_deliveries SET told_at = ? WHERE id = ? AND told_at IS NULL'),
       keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?'),
       addPost: db.query<null, [string, string, string, number]>('INSERT INTO comment_posts (id, key, purpose, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
-      post: db.query<PostRow, [string]>(`SELECT ${of}, p.purpose, p.posting_at, p.there_before, p.posted_post, p.posted_url, p.refused FROM comment_posts p JOIN comments c ON c.key = p.key WHERE p.id = ?`),
+      post: db.query<PostRow, [string]>(`SELECT ${of}, p.purpose, p.posting_at, p.there_before, p.posted_post, p.posted_url, p.refused, s.verdict, s.reasons FROM comment_posts p JOIN comments c ON c.key = p.key LEFT JOIN comment_post_styles s ON s.id = p.id WHERE p.id = ?`),
       posting: db.query<null, [number, string, string]>('UPDATE comment_posts SET posting_at = ?, there_before = COALESCE(there_before, ?) WHERE id = ?'),
       notPosted: db.query<null, [string]>('UPDATE comment_posts SET posting_at = NULL, there_before = NULL WHERE id = ?'),
-      toPost: db.query<{ id: string }, [number]>(`SELECT id FROM comment_posts WHERE purpose <> 'acknowledgement' AND posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?) ORDER BY added_at, rowid`),
+      toPost: db.query<{ id: string }, [number]>(
+        `SELECT id FROM comment_posts p WHERE purpose <> 'acknowledgement' AND posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?)
+         AND NOT EXISTS (SELECT 1 FROM comment_post_styles s WHERE s.id = p.id AND s.verdict <> 'passes') ORDER BY added_at, rowid`),
       posted: db.query<null, [number, string, string, string]>('UPDATE comment_posts SET posted_at = ?, posted_post = ?, posted_url = ? WHERE id = ? AND posted_at IS NULL'),
       refused: db.query<null, [string, string]>('UPDATE comment_posts SET refused = ? WHERE id = ? AND posted_at IS NULL'),
       postedHere: db.query<{ id: string }, [string, string]>('SELECT p.id FROM comment_posts p JOIN comments c ON c.key = p.key WHERE c.source = ? AND p.posted_post = ?'),
@@ -155,14 +173,21 @@ export class SqliteCommentStore implements ICommentStore {
     return yield* this.attempt('read what to deliver', () => this.sql.undelivered.all(target).map((r) => ({ source: r.source, event: decodeEvent(this.held.read(heldEvent(r.key))) })));
   }
 
-  *prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError> {
-    const { target, events, message, at } = input;
-    const id = keyOf({ of: targetKey(target), id: [...events].sort().join('\n') });
+  *sentBack(target: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError> {
+    return yield* this.attempt('read the drafts sent back', () => this.sql.sentBack.all(target).map((r) => ({
+      post: r.post_id, event: known(r), draft: this.held.read(heldPost(r.post_id)), reasons: decodePosts(r.reasons),
+    })));
+  }
+
+  *prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError> {
+    const { target, events, sentBack, message, at } = input;
+    const id = keyOf({ of: targetKey(target), id: [...events, ...sentBack].sort().join('\n') });
     return yield* this.attempt('prepare a delivery', () => {
       this.held.write({ name: heldMessage(id), text: message });
       try {
         return this.db.transaction(() => {
           for (const key of events) if (this.sql.inDelivery.get(id, key) === null) throw new Error(`${key} is in a delivery already`);
+          for (const post of sentBack) if (this.sql.sentBackInDelivery.get(id, post) === null) throw new Error(`the draft ${post} is in a delivery already`);
           this.sql.prepare.run(id, targetKey(target), JSON.stringify(target), at);
           return { id, target, message };
         }).immediate();
@@ -186,6 +211,7 @@ export class SqliteCommentStore implements ICommentStore {
       this.sql.told.run(at, id);
       // It is told: their words are kept no longer.
       for (const { key } of this.sql.keysTold.all(id)) this.held.remove(heldEvent(key));
+      for (const { id: post } of this.sql.sentBackTold.all(id)) this.held.remove(heldPost(post));
       this.held.remove(heldMessage(id));
     });
   }
@@ -206,13 +232,15 @@ export class SqliteCommentStore implements ICommentStore {
     return yield* this.attempt('read a post', () => {
       const row = this.sql.post.get(id);
       if (row === null) throw new Error(`there is no post ${id}`);
-      const done = row.posted_post !== null || row.refused !== null;
+      // A draft sent back is never posted, and its words are kept only until its thread is told.
+      const done = row.posted_post !== null || row.refused !== null || row.verdict === 'sent back';
       return {
         id, event: known(row), purpose: row.purpose as Purpose, text: done ? '' : this.held.read(heldPost(id)),
         mayHaveJustLanded: row.posting_at !== null && row.posting_at > now - THREAD_SHOWS_A_POST_AFTER_SECONDS,
         thereBefore: row.there_before === null ? null : decodePosts(row.there_before),
         posted: row.posted_post === null ? Option.none() : Option.some({ post: row.posted_post, url: row.posted_url ?? '' }),
         refused: row.refused,
+        style: row.verdict === null ? null : { verdict: row.verdict as StyleVerdict, reasons: decodePosts(row.reasons ?? '[]') },
       };
     });
   }
@@ -234,6 +262,23 @@ export class SqliteCommentStore implements ICommentStore {
       this.sql.posted.run(input.at, input.post, input.url, input.id);
       this.held.remove(heldPost(input.id));
     });
+  }
+
+  *recordStyle({ id, style, at }: { readonly id: string; readonly style: Style; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt('record a style verdict', () => this.db.transaction(() => {
+      this.sql.addStyle.run(id, style.verdict, JSON.stringify(style.reasons), at);
+      if (style.verdict !== 'not posted') return;
+      this.sql.refused.run(style.reasons.join('; '), id);
+      this.held.remove(heldPost(id));
+    }).immediate());
+  }
+
+  *sentBackCount(key: string): Effect.fn.Return<number, WatchStoreError> {
+    return (yield* this.attempt('count the drafts sent back', () => this.sql.sentBackCount.get(key)))?.n ?? 0;
+  }
+
+  failedStyle(key: string): boolean {
+    return this.sql.failedStyle.get(key) !== null;
   }
 
   *recordRefused({ id, why }: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError> {

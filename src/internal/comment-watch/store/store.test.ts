@@ -87,7 +87,7 @@ test('each target has its own, and one delivery of what it has not been told', (
   const [a, b] = run(() => store.toDeliver());
   expect(run(() => store.undelivered(a!)).map((u) => u.event.key)).toEqual(['a', 'c']);
   expect(run(() => store.undelivered(b!)).map((u) => u.event.key)).toEqual(['b']);
-  const delivery = run(() => store.prepare({ target: A, events: ['a', 'c'], message: 'words', at: 2 }));
+  const delivery = run(() => store.prepare({ target: A, events: ['a', 'c'], sentBack: [], message: 'words', at: 2 }));
   expect(run(() => store.undelivered(a!))).toEqual([]);
   expect(run(() => store.untold(a!))).toEqual(Option.some(delivery));
   take(store, listing('2', event('d')), 3);
@@ -100,19 +100,19 @@ test('each target has its own, and one delivery of what it has not been told', (
 test('an event is in one delivery: preparing it again is refused, with nothing else in it taken', () => {
   const { store } = setUp();
   take(store, listing('1', 'a', 'b'));
-  run(() => store.prepare({ target: A, events: ['a'], message: 'x', at: 2 }));
-  expect(fails(() => store.prepare({ target: A, events: ['b', 'a'], message: 'y', at: 3 }))).toBe(true);
+  run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'x', at: 2 }));
+  expect(fails(() => store.prepare({ target: A, events: ['b', 'a'], sentBack: [], message: 'y', at: 3 }))).toBe(true);
   expect(run(() => store.undelivered(run(() => store.toDeliver())[0]!)).map((u) => u.event.key)).toEqual(['b']);
 });
 
 test('a prepare that loses its race leaves no words of its own behind; the delivery it lost to keeps its own', () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a', 'b'));
-  run(() => store.prepare({ target: A, events: ['a'], message: 'x', at: 2 }));
-  expect(fails(() => store.prepare({ target: A, events: ['b', 'a'], message: 'y', at: 3 }))).toBe(true);
+  run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'x', at: 2 }));
+  expect(fails(() => store.prepare({ target: A, events: ['b', 'a'], sentBack: [], message: 'y', at: 3 }))).toBe(true);
   expect([...files.keys()].filter((name) => name.startsWith('delivery-')).map((name) => files.get(name))).toEqual(['x']);
   // The same again loses too, and the words of the one it is keep.
-  expect(fails(() => store.prepare({ target: A, events: ['a'], message: 'x', at: 4 }))).toBe(true);
+  expect(fails(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'x', at: 4 }))).toBe(true);
   expect([...files.keys()].filter((name) => name.startsWith('delivery-')).map((name) => files.get(name))).toEqual(['x']);
 });
 
@@ -123,7 +123,7 @@ test('an approval whose acknowledgement was refused is not delivered, and its ta
   run(() => store.addPost({ key: 'approved too', purpose: 'acknowledgement', text: 'ack', at: 2 }));
   run(() => store.recordRefused({ id: refused, why: 'the plan is gone' }));
   expect(keysOf(store)).toEqual(['approved too']);
-  run(() => store.prepare({ target: A, events: ['approved too'], message: 'x', at: 3 }));
+  run(() => store.prepare({ target: A, events: ['approved too'], sentBack: [], message: 'x', at: 3 }));
   run(() => store.recordTold({ id: Option.getOrThrow(run(() => store.untold(run(() => store.toDeliver())[0]!))).id, at: 4 }));
   expect(run(() => store.toDeliver())).toEqual([]);
 });
@@ -201,7 +201,7 @@ test('words are kept only while they wait: none in the database, and none in a f
   const { store, db, files } = setUp();
   take(store, listing('1', 'a'));
   const [target] = run(() => store.toDeliver());
-  const delivery = run(() => store.prepare({ target: A, events: ['a'], message: 'the words of a message', at: 2 }));
+  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'the words of a message', at: 2 }));
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'the words of a reply', at: 3 }));
   expect(files.size).toBe(3);
   for (const { name } of db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as ReadonlyArray<{ name: string }>) expect(JSON.stringify(db.query(`SELECT * FROM ${name}`).all())).not.toContain('the words of');
@@ -212,4 +212,44 @@ test('words are kept only while they wait: none in the database, and none in a f
   // The same words handed over again find what was posted, with nothing kept of them.
   expect(run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'the words of a reply', at: 6 }))).toBe(id);
   expect([...files.keys()]).toEqual([]);
+});
+
+test("a reply sent back leaves the posts to make, waits for its target's next delivery with its words and why, and its words go once that is told", () => {
+  const { store, files } = setUp();
+  take(store, listing('1', 'a'));
+  const told = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'm', at: 2 }));
+  run(() => store.recordTold({ id: told.id, at: 3 }));
+  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: a draft', at: 4 }));
+  run(() => store.recordStyle({ id, style: { verdict: 'sent back', reasons: ['too long'] }, at: 5 }));
+  expect(run(() => store.toPost(1000))).toEqual([]);
+  expect(run(() => store.post({ id, now: 6 }))).toMatchObject({ text: '', style: { verdict: 'sent back', reasons: ['too long'] }, refused: null });
+  expect(run(() => store.sentBackCount('a'))).toBe(1);
+  const [target] = run(() => store.toDeliver());
+  expect(run(() => store.sentBack(target!))).toMatchObject([{ post: id, event: { key: 'a' }, draft: '🤖: a draft', reasons: ['too long'] }]);
+  const delivery = run(() => store.prepare({ target: A, events: [], sentBack: [id], message: 'sent back', at: 6 }));
+  expect(run(() => store.sentBack(target!))).toEqual([]);
+  // In one delivery, it is in no other.
+  expect(fails(() => store.prepare({ target: A, events: [], sentBack: [id], message: 'again', at: 7 }))).toBe(true);
+  run(() => store.recordTold({ id: delivery.id, at: 8 }));
+  expect([...files.keys()]).toEqual([]);
+  expect(run(() => store.toDeliver())).toEqual([]);
+});
+
+test('a reply that passes stays to be posted; one not posted is refused with why, and so is every later reply to its comment', () => {
+  const { store, files } = setUp();
+  take(store, listing('1', 'a'));
+  const passes = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'passes', at: 2 }));
+  run(() => store.recordStyle({ id: passes, style: { verdict: 'passes', reasons: [] }, at: 3 }));
+  expect(run(() => store.toPost(1000))).toEqual([passes]);
+  expect(run(() => store.post({ id: passes, now: 4 }))).toMatchObject({ text: 'passes', style: { verdict: 'passes', reasons: [] } });
+  expect(store.failedStyle('a')).toBe(false);
+  const fails3 = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fails', at: 5 }));
+  run(() => store.recordStyle({ id: fails3, style: { verdict: 'not posted', reasons: ['sent back twice', 'too long'] }, at: 6 }));
+  expect(run(() => store.post({ id: fails3, now: 7 }))).toMatchObject({ refused: 'sent back twice; too long', style: { verdict: 'not posted' } });
+  expect(store.failedStyle('a')).toBe(true);
+  expect(run(() => store.sentBackCount('a'))).toBe(0);
+  expect([...files.keys()].filter((name) => name.startsWith('post-'))).toEqual([`post-${passes}.md`]);
+  // A verdict, once recorded, stands.
+  run(() => store.recordStyle({ id: passes, style: { verdict: 'sent back', reasons: ['x'] }, at: 8 }));
+  expect(run(() => store.post({ id: passes, now: 9 })).style).toEqual({ verdict: 'passes', reasons: [] });
 });

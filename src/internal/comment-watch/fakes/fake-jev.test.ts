@@ -1,0 +1,24 @@
+/** Jev as Check style asks it: every question answered with its first option (a pass), except where a test says a part fails. */
+import { Effect } from 'effect';
+import type { ChoiceAnswer, IJev, JevAnswers, JevError, JevQuestion } from '../../jev/interface';
+import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
+
+export class FakeJev implements IJev {
+  /** Every reply it was asked about, oldest first. */
+  readonly asked: string[] = [];
+  /** Words that, in a part, make Jev find the part says what stays unchanged. */
+  readonly unchangedIn = new Set<string>();
+
+  *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable> {
+    this.asked.push((input.state as { readonly reply: string }).reply);
+    const answers: Record<string, ChoiceAnswer> = {};
+    for (const [key, question] of Object.entries(input.questions)) {
+      if (question.type !== 'choice') continue;
+      const labels = Object.keys(question.criteria);
+      const fails = key.startsWith('need_') && [...this.unchangedIn].some((words) => question.instructions.includes(words));
+      const choice = fails ? 'unchanged' : labels[0]!;
+      answers[key] = { choice, confidence: 0.9, probabilities: Object.fromEntries(labels.map((label) => [label, label === choice ? 0.9 : 0.1 / (labels.length - 1)])) };
+    }
+    return yield* Effect.succeed({ answers: answers as JevAnswers<Q>['answers'], model: 'fake-jev', inputTokens: 1, outputTokens: 1 });
+  }
+}

@@ -1,6 +1,7 @@
-/** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be posted once. */
+/** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
 import { Effect, Option } from 'effect';
 import { asAgents, replyRefusal } from './protocol';
+import { SENDS_BACK } from './style';
 import type { ICommentSource } from './source/interface';
 import type { ICommentStore, WatchStoreError } from './store/interface';
 
@@ -16,6 +17,7 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const approved = event.kind === 'plan approved';
     // The "Done in" of a plan they approved is still its own; any other reply waits for what they say after a 👎.
     if (event.kind === 'plan rejected' || (!approved && store.standsRejected(event.key))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
+    if (store.failedStyle(event.key)) return { refused: `its drafts were sent back ${SENDS_BACK} times and the next failed the style guide too: nothing more is posted for this comment` };
     const why = replyRefusal(input.text);
     if (why !== null) return { refused: why };
     const text = asAgents({ text: input.text, opening: event.opening, tag });
@@ -23,5 +25,9 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     if (source === undefined) return { refused: `this machine no longer watches ${event.url}` };
     const bytes = Buffer.byteLength(text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return { refused: `it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be` };
-    return { id: yield* store.addPost({ key: event.key, purpose: 'reply', text, at: now() }) };
+    const id = yield* store.addPost({ key: event.key, purpose: 'reply', text, at: now() });
+    // The same words again are the same post, whose verdict stands.
+    const kept = yield* store.post({ id, now: now() });
+    if (kept.style !== null && kept.style.verdict === 'sent back') return { refused: `these words were sent back to drafting already: ${kept.style.reasons.join('; ')}` };
+    return { id };
   });

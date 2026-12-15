@@ -4,7 +4,7 @@
  */
 import { expect, test } from 'bun:test';
 import { describeFailure, isOutsideFailure } from '@jive-sh/workflow-platform';
-import { jevRefused } from '../jev/impl';
+import { jevRefused } from '../../jev/impl';
 import { claudeFailure } from '../writer/impl';
 import { RETRY_AFTER_SECONDS, retryAt, retryInput } from './retry';
 

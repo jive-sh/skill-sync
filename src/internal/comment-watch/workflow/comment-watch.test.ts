@@ -7,11 +7,13 @@ import { Database } from 'bun:sqlite';
 import { Effect } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
+import { FakeJev } from '../fakes/fake-jev.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
 import { keyOf } from '../key';
 import { acknowledgementLine } from '../protocol';
 import { watchDatabase, watchHeld } from '../paths';
+import { SENDS_BACK } from '../style';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
 import type { ICommentSource } from '../source/interface';
 import { watchedPlace } from '../watched';
@@ -29,8 +31,8 @@ afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 let folders = 0;
 const folderFor = () => { folders += 1; return path.join(root, String(folders)); };
-const watchOn = async (input: { readonly folder: string; readonly sources: ReadonlyArray<ICommentSource>; readonly told: FakeT3 }): Promise<Watch> => {
-  const watch = makeCommentWatch({ ...input, tag: TAG, now: () => Date.now() / 1000 + ahead });
+const watchOn = async (input: { readonly folder: string; readonly sources: ReadonlyArray<ICommentSource>; readonly told: FakeT3; readonly jev?: FakeJev }): Promise<Watch> => {
+  const watch = makeCommentWatch({ ...input, jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   return watch;
@@ -77,10 +79,11 @@ for (const { name, make, fromBefore } of PLACES) {
     const place = make();
     const folder = folderFor();
     const t3 = new FakeT3();
-    const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
-    const restart = async (from: Watch = watch) => { await stop(from); return watchOn({ folder, sources: [place.source()], told: t3 }); };
+    const jev = new FakeJev();
+    const watch = await watchOn({ folder, sources: [place.source()], told: t3, jev });
+    const restart = async (from: Watch = watch) => { await stop(from); return watchOn({ folder, sources: [place.source()], told: t3, jev }); };
     if (options?.unread !== true) { await find(folder, watch); place.later(); }
-    return { place, folder, t3, watch, restart };
+    return { place, folder, t3, jev, watch, restart };
   };
   /** A question asked, delivered and not answered. */
   const asked = async (text = 'a question') => {
@@ -427,6 +430,44 @@ for (const { name, make, fromBefore } of PLACES) {
     await post(watch);
     expect(await give(watch, key, 'an answer')).toEqual(refused);
     expect(place.holding('an answer')).toEqual([]);
+  }, 60_000);
+
+  // ------------------------------------------------------------------------------------------------------ style
+
+  const UNCHANGED = 'The rest stays as it is.';
+  const styles = (folder: string) => rows<{ verdict: string }>(folder, 'SELECT verdict FROM comment_post_styles ORDER BY rowid').map((r) => r.verdict);
+
+  test(`${name}: a reply that fails the style guide is sent back to its thread with why, and its redraft that passes is posted`, async () => {
+    const { place, folder, t3, jev, watch, key } = await asked();
+    jev.unchangedIn.add(UNCHANGED);
+    const draft = `- Rename it.\n- ${UNCHANGED}`;
+    expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+    expect(place.holding('Rename it')).toEqual([]);
+    await deliver(watch);
+    const told = t3.woken.at(-1)!.message;
+    expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${UNCHANGED}"): says what stays unchanged: cut it\nYour draft:\n> - Rename it.\n> - ${UNCHANGED}\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
+    expect(told).toContain('Each bullet at most 2 sentences.');
+    // Its words are kept only until its thread is told.
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
+    expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('these words were sent back to drafting already: Bullet 2') });
+    expect(await give(watch, key, '- Rename it.')).toMatchObject({ posted: expect.any(String) });
+    expect(place.holding('Rename it.').length).toBe(1);
+    expect(styles(folder)).toEqual(['sent back', 'passes']);
+    expect(jev.asked).toEqual([draft, '- Rename it.']);
+  }, 60_000);
+
+  test(`${name}: after ${SENDS_BACK} drafts are sent back, a third that fails is not posted, nor is anything after it`, async () => {
+    const { place, folder, t3, jev, watch, key } = await asked();
+    jev.unchangedIn.add(UNCHANGED);
+    for (const change of ['Rename it.', 'Rename it now.']) expect(await give(watch, key, `- ${change}\n- ${UNCHANGED}`)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+    const third = await give(watch, key, `- Rename it today.\n- ${UNCHANGED}`);
+    expect(third).toEqual({ refused: `${SENDS_BACK} drafts were sent back already, and this one still fails the style guide; Bullet 2 ("${UNCHANGED}"): says what stays unchanged: cut it` });
+    expect(await give(watch, key, '- Rename it.')).toEqual({ refused: expect.stringContaining('nothing more is posted for this comment') });
+    await deliver(watch);
+    expect(t3.woken.map((d) => d.message).join('\n').match(/fails the style guide:\n/g)?.length).toBe(SENDS_BACK);
+    expect(place.holding('Rename it')).toEqual([]);
+    expect(styles(folder)).toEqual(['sent back', 'sent back', 'not posted']);
+    expect(rows<{ blocked: string }>(folder, "SELECT why AS blocked FROM task_notes WHERE kind = 'blocked'").map((r) => r.blocked)).toEqual([expect.stringContaining('still fails the style guide')]);
   }, 60_000);
 
   // ------------------------------------------------------------------------------------------------------ plans

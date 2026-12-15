@@ -479,7 +479,16 @@ so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
 GitHub doesn't thread replies, and takes the tag out, so nothing the watch posts holds it. Run again with the same words, it
 posts nothing more. It refuses, with why, a plan in the same reply as an answer, any words for a rejected plan or for a
 conversation whose newest word from you is a 👎, and words too long to post: a Doc's posts hold 2,048 bytes, which is
-Google's limit. For an approved plan it edits the acknowledgement. Sent while the daemon starts, it waits for the watch.
+Google's limit. It also refuses a bullet of more than two sentences. For an approved plan it edits the acknowledgement. Sent while the daemon starts, it waits for the watch.
+
+**The style guide.** Before a reply is posted, **Comment watch › Post reply › Check style** has Jev (TypeSafe's classifier,
+with a generative agent answering its questions where TypeSafe can't) judge it against the guide every delivery states: as
+short as possible while complete, plain English a reader understands cold, each bullet at most two sentences, and links for
+what it names. Jev is asked of each bullet and paragraph whether the person needs it, whether it reads plainly and whether it
+links what it names, and of the whole reply whether it could be shorter. A reply that fails isn't posted: it goes back to
+drafting, and the thread that wrote it gets the reasons in a delivery of their own, with its draft. After two drafts of a reply
+are sent back, the next one that fails isn't posted, and no later words for that comment are taken. The guide and Jev's
+questions are in `src/internal/comment-watch/style.ts`; the same ones are in `jive-agentic-workflow-comment-answering`.
 
 **What it makes sure of:**
 

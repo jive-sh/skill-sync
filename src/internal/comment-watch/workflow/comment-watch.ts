@@ -1,6 +1,7 @@
-/** COMMENT WATCH: the workflow made of finding the comments left for an agent, delivering them to whoever answers, and posting what is handed back. */
+/** COMMENT WATCH: the workflow made of finding the comments left for an agent, delivering them to whoever answers, and checking what is handed back against the style guide and posting it. */
 import type { WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Layer, Schema } from 'effect';
+import type { IJev } from '../../jev/interface';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
 import type { ITold } from '../t3';
@@ -14,6 +15,7 @@ export const defineCommentWatch = (deps: {
   readonly platform: WorkflowPlatform<never>;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly store: ICommentStore;
+  readonly jev: IJev;
   readonly told: ITold;
   readonly tag: string;
   readonly rests: (item: string) => void;

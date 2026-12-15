@@ -1,7 +1,7 @@
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Result, Schema, SchemaIssue } from 'effect';
-import { jsonIn, type WriterBackend, type WriterSpend } from '../../writer/interface';
-import { spendsOnFailure, type WriterSelection } from '../../writer/selection';
+import { jsonIn, type WriterBackend, type WriterSpend } from '../writer/interface';
+import { spendsOnFailure, type WriterSelection } from '../writer/selection';
 import { JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
 
 /**

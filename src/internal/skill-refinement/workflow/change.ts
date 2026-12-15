@@ -12,7 +12,7 @@
  */
 import { AgentStep } from '@jive-sh/workflow-platform';
 import { Effect, Result, Schema } from 'effect';
-import { Jev, type YesNoQuestion } from '../jev/interface';
+import { Jev, type YesNoQuestion } from '../../jev/interface';
 import { caseSummary, readCases, retireCase } from '../evals/cases';
 import {
   applyChange, danglingPointers, outlineOf, sectionsChangedBy, sentencesRemovedBy, shaOf, SkillFiles, textsAfter, totalWords, words,

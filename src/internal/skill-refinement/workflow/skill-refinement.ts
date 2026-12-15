@@ -42,7 +42,7 @@ import { AgentStep, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } 
 import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Jev } from '../jev/interface';
+import { Jev } from '../../jev/interface';
 import { jsonIn, Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
 import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
 import { lineBudgetOf, pointedSections, shaOf, SkillFiles, type SkillSection } from '../skills/skill-text';

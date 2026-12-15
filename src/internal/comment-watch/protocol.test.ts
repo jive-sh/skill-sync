@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, isYes, replyRefusal, sameWords, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, isYes, bulletsOf, partsOf, replyRefusal, sameWords, withoutTag } from './protocol';
 
 const TAG = 'clanker';
 
@@ -168,6 +168,8 @@ test.each([
   { name: 'a bullet whose third sentence runs onto the next line', text: '- One. Two.\n  Three.', refused: true },
   { name: 'a bullet whose links and code hold dots', text: '- See [the tab](https://docs.google.com/a.b?x=1.2) and `a.b.c`. Point https://example.com/x.y at it.', refused: false },
   { name: 'prose of many sentences outside bullets', text: 'One. Two. Three. Four.', refused: false },
+  { name: 'a bullet whose first sentence ends in a bare link', text: '- See https://example.com/a. Then this. And that.', refused: true },
+  { name: 'a bullet whose first sentence ends in a link in angle brackets', text: '- Open <https://example.com/a>. Then this. And that.', refused: true },
 ])('$name is refused: $refused', ({ text, refused }) => {
   expect(replyRefusal(text) !== null).toBe(refused);
 });
@@ -180,4 +182,15 @@ test('words are the same however they were formatted', () => {
 test('keys differ for ids that differ only in case, or in where they are', () => {
   const keys = [{ of: 'p', id: 'AbC' }, { of: 'p', id: 'aBc' }, { of: 'q', id: 'AbC' }, { of: 'p\nA', id: 'bC' }].map(keyOf);
   expect(new Set(keys.map((k) => k.toLowerCase())).size).toBe(4);
+});
+
+test('a reply is read as its bullets, each with the lines that continue it, and its paragraphs outside them', () => {
+  expect(partsOf('**Plan**\n1. One.\n  Two.\n- Three.\n\nAfter, over\ntwo lines.\n\n- Four.')).toEqual([
+    { text: '**Plan**', bullet: false },
+    { text: 'One. Two.', bullet: true },
+    { text: 'Three.', bullet: true },
+    { text: 'After, over two lines.', bullet: false },
+    { text: 'Four.', bullet: true },
+  ]);
+  expect(bulletsOf('Before.\n- One.\nmore\n\nAfter.')).toEqual(['One. more']);
 });

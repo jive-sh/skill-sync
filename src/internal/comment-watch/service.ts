@@ -1,6 +1,6 @@
 /**
  * THE COMMENT WATCH'S RUNNER: hosts its workflows' engine inside the skill-sync daemon, on a machine whose settings name
- * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts. Deliver and Post
+ * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts. Deliver, Post and Settle
  * run while something waits in their queues: one run of each at a time, the next as the last ends.
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';

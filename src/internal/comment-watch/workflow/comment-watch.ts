@@ -1,4 +1,4 @@
-/** COMMENT WATCH: the workflow made of finding the comments left for an agent, delivering them to whoever answers, and checking what is handed back against the style guide and posting it. */
+/** COMMENT WATCH: the workflow made of finding the comments left for an agent, delivering them to whoever answers, checking and posting replies, and settling verified plans. */
 import type { WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Layer, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';

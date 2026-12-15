@@ -531,6 +531,16 @@ The guide and Jev's questions are in [the reply style rules](src/internal/commen
   with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is
   refused, with why. A Discord answer split into several messages is read back whole; one cut off part way through is
   posted again whole, after the parts that landed.
+- **A checkmark means the work was verified.** **Comment watch › Settle plan** reads only verified receipts from
+  `comment_completions`. After the completion reply lands, the bot adds ✅ to the original plan. The approval,
+  conversation and replies stay intact. A start message or an ordinary reply saying “done” cannot trigger this.
+- **Discord Close Thread.** The bot [archives](https://docs.discord.com/developers/topics/threads#permissions)
+  its own unlocked public thread only after every approved plan has a recorded checkmark and a verified reply
+  is the latest message. It leaves channels, other owners’ threads and conversations with new or unfinished work
+  alone. It never locks or deletes a thread. The creator can archive with Send Messages in Threads.
+  If Discord refuses a write or the connection drops, the workflow records the failure and retries from the
+  last recorded action, including after a restart. It checks the live thread again before each archive request.
+  Discord offers no atomic check of the last message and archive operation, so a message can race that final request.
 - **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
   "..." and one this machine posted whose `🤖:` someone has since edited away.
 - **👀 is worked out again at each read,** with nothing stored, so a restart never shows it twice or leaves it behind. One that
@@ -552,7 +562,7 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments** and **Post reply**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
+comments**, **Post reply** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/` and `discord-channel/`.
 

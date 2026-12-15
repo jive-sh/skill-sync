@@ -339,6 +339,11 @@ daemon never deletes it.
   one. Otherwise it replies directly to the message. Discord lets a bot read the words of a message that doesn't mention
   it only with its Message Content intent; without it, such a message in the bot's thread is not read, and
   `skill-sync watching` says so.
+- **React 👍 to any of the bot’s messages in a watched Discord channel or its threads.** The agent replies to the
+  message you liked, using its conversation for context. If the message revises a pending plan, the agent states
+  the revised plan and waits for approval. A like on an answer, acknowledgement or older plan never authorizes work.
+  Each person gets one response per message, even if they remove and add the reaction again or change its skin tone.
+  Only a reaction on the current explicit plan can decide it.
 - **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. Every place answers
   to the same verdicts, decided by one rule (`src/internal/comment-watch/verdicts.ts`): 👍 on the newest plan approves it
   and 👎 rejects it, stopping it until your next comment; a reply of "yes" or 👍 (any skin tone, alone or beside the tag)
@@ -534,8 +539,11 @@ The guide and Jev's questions are in [the reply style rules](src/internal/commen
   those missing from the last read, without delivering them again.
 - **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on
   open plans. A pull request's comments are read only when it changed. A Confluence page costs more: each read asks for
-  the page, its inline and footer comments, and the replies of each thread, one request each. A Discord channel costs one
-  request for the channel and one for each 100 new messages, and one for each comment whose 👀 is still to change.
+  the page, its inline and footer comments, and the replies of each thread, one request each. In Discord the watch
+  reads new messages, checks unanswered comments and open plans, and revisits the latest 100 messages and one older
+  page per channel and active bot thread each turn. It asks Discord who reacted, including when the count stays the same.
+  Discord does not date reactions. On first watch or upgrade, the first scan of each historical page records existing
+  likes without answering them. New likes on older pages can take a full pass through the history to reach the agent.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
   posted, the workflow engine's own, and, until each is told or posted, its words.
 

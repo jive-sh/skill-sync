@@ -18,7 +18,7 @@ const WRITTEN = new Set([0, 19]);
 /** Discord's notice in a channel that a thread was started on a message there. */
 export const THREAD_CREATED = 18;
 
-const isWritten = (message: BaseMessage): boolean => WRITTEN.has(message.type);
+export const isWritten = (message: BaseMessage): boolean => WRITTEN.has(message.type);
 const mentionsBot = (input: { readonly message: BaseMessage; readonly bot: string }): boolean => input.message.mentions.some((u) => u.id === input.bot);
 
 /** Whether a person, not a bot, wrote a message. */

@@ -102,6 +102,9 @@ export class SqliteCommentStore implements ICommentStore {
       untold: db.query<DeliveryRow, [string]>('SELECT id, target FROM comment_deliveries WHERE target_key = ? AND told_at IS NULL ORDER BY prepared_at LIMIT 1'),
       told: db.query<null, [number, string]>('UPDATE comment_deliveries SET told_at = ? WHERE id = ? AND told_at IS NULL'),
       keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?'),
+      reactionReply: db.query<{ id: string }, [string]>(
+        `SELECT p.id FROM comment_posts p LEFT JOIN comment_post_styles s ON p.id = s.id
+         WHERE p.key = ? AND p.purpose = 'reply' AND p.refused IS NULL AND (s.verdict IS NULL OR s.verdict = 'passes') LIMIT 1`),
       addPost: db.query<null, [string, string, string, number]>('INSERT INTO comment_posts (id, key, purpose, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
       post: db.query<PostRow, [string]>(`SELECT ${of}, p.purpose, p.posting_at, p.there_before, p.posted_post, p.posted_url, p.refused, s.verdict, s.reasons FROM comment_posts p JOIN comments c ON c.key = p.key LEFT JOIN comment_post_styles s ON s.id = p.id WHERE p.id = ?`),
       posting: db.query<null, [number, string, string]>('UPDATE comment_posts SET posting_at = ?, there_before = COALESCE(there_before, ?) WHERE id = ?'),
@@ -222,7 +225,13 @@ export class SqliteCommentStore implements ICommentStore {
     // One acknowledgement to an approval; a reply by its words.
     const id = keyOf({ of: key, id: purpose === 'acknowledgement' ? purpose : `${purpose}\n${text}` });
     return yield* this.attempt('keep a post to be made', () => {
-      if (this.sql.event.get(key) === null) throw new Error(`${key} is no comment in the queue`);
+      const event = this.sql.event.get(key);
+      if (event === null) throw new Error(`${key} is no comment in the queue`);
+      // A like gets one answer, even when a retry rephrases it. A failed style check still permits a new draft.
+      if (event.kind === 'reaction') {
+        const existing = this.sql.reactionReply.get(key);
+        if (existing !== null) return existing.id;
+      }
       const was = this.sql.post.get(id);
       if (was === null) this.held.write({ name: heldPost(id), text });
       this.sql.addPost.run(id, key, purpose, at);

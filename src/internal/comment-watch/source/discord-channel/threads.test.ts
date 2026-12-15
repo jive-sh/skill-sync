@@ -11,6 +11,7 @@ import { discordInviteLink } from '../../../wire';
 import { FakeJev } from '../../fakes/fake-jev.test';
 import { FakeT3 } from '../../fakes/fake-t3.test';
 import { keyOf } from '../../key';
+import { deliveryMessage } from '../../message';
 import { watchDatabase } from '../../paths';
 import { makeCommentWatch } from '../../service';
 import { SENDS_BACK } from '../../style';
@@ -72,7 +73,8 @@ const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, asy
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
 const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch')) => {
   const source = sourceOn(discord);
-  const watch = makeCommentWatch({ folder, sources: [source], told: new FakeT3(), jev, tag: TAG });
+  const told = new FakeT3();
+  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -91,7 +93,7 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
     return replied;
   };
   await find();
-  return { folder, source, watch, find, reply };
+  return { folder, source, watch, find, reply, told };
 };
 
 // ------------------------------------------------------------------------------------------------------------- tests
@@ -282,4 +284,161 @@ test("refs are {channel, message, thread?}, and the bot's threads are the active
   expect(discord.requests.slice(requests).some((r) => r.method === 'GET' && new URL(r.url).pathname === `/api/v10/guilds/${GUILD}/threads/active`)).toBe(true);
   expect(listing.events.map((e) => JSON.parse(e.event.ref))).toEqual([{ channel: asked, message: inBots, thread: asked }]);
   expect(Object.keys(JSON.parse(listing.cursor).threads)).toEqual([asked]);
+});
+
+test('a like on a revision reaches the agent with the original plan and exact target, and only the explicit plan can authorize work', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const source = sourceOn(discord);
+  const plan = '🤖: **Plan**\n- I will show the timings in seconds.';
+  const { asked, reply, cursor } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'show the timings', reply: plan });
+  const request = 'Please put the unit next to the number.';
+  discord.say({ channel: asked, text: request });
+  const revision = '🤖: - I’ll put the ‘s’ directly after each number and keep one metric per line.';
+  const target = discord.say({ channel: asked, by: BOT_AUTHOR, text: revision });
+  discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: - The build is green.' });
+  const read = await list(source, cursor);
+  discord.react({ message: target, emoji: '👍🏽', by: ALEX });
+  const restarted = sourceOn(discord);
+  const liked = await list(restarted, read.cursor);
+  expect(liked.events).toHaveLength(1);
+  const event = liked.events[0]!.event;
+  expect(event).toMatchObject({ kind: 'reaction', url: `https://discord.com/channels/${GUILD}/${asked}/${target}`, target: { kind: 'project', id: PROJECT } });
+  expect(event.text).toContain(revision);
+  expect(event.text).toContain('Alex');
+  const delivery = deliveryMessage({ events: [event], tag: TAG, sentBack: [] });
+  for (const words of [plan, request, revision, 'pending plan', 'Do not execute']) expect(delivery).toContain(words);
+  expect(delivery).not.toContain('Make the change');
+  expect(JSON.parse(liked.cursor).plans.map((p: { message: string }) => p.message)).toEqual([reply.post]);
+  expect((await list(sourceOn(discord), liked.cursor)).events).toEqual([]);
+  await run(() => restarted.reply(event, '🤖: - I will keep those units in the revised plan.'));
+  expect(discord.messagesIn(asked).at(-1)!.message_reference?.message_id).toBe(target);
+  discord.react({ message: reply.post, emoji: '👍', by: ALEX });
+  const approved = await list(restarted, liked.cursor);
+  expect(approved.events.map(({ event }) => event.kind)).toEqual(['plan approved']);
+  expect((await list(sourceOn(discord), approved.cursor)).events).toEqual([]);
+});
+
+test('a reaction on an older channel reply is for its author and target once, even after pagination, failed reads and restarts', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const first = await list(source, null);
+  const question = discord.say({ text: `<@${BOT.id}> is it green?` });
+  const target = discord.say({ by: BOT_AUTHOR, replyTo: question, text: '🤖: - The build is green.' });
+  const other = discord.say({ by: OTHER_BOT, text: '🤖: - The build is red.' });
+  const notice = discord.say({ by: BOT_AUTHOR, text: 'A notice' });
+  discord.message(notice)!.type = THREAD_CREATED;
+  for (let i = 0; i < 215; i++) discord.say({ text: 'unrelated' });
+  let cursor = (await list(source, first.cursor)).cursor;
+  for (const message of [question, target, other, notice]) discord.react({ message, emoji: '👍', by: ALEX });
+  discord.react({ message: target, emoji: '👎', by: SAM });
+  discord.react({ message: target, emoji: '👍', by: OTHER_BOT });
+  discord.message(target)!.bot_reactions.add('👍');
+  const readThroughHistory = async () => {
+    const found = [];
+    for (let i = 0; i < 4; i++) {
+      const next = await list(sourceOn(discord), cursor);
+      cursor = next.cursor;
+      found.push(...next.events.map(({ event }) => event));
+    }
+    return found;
+  };
+  discord.faults.push({ on: (r) => r.url.includes(`/${target}/reactions/`), does: 'unreachable' });
+  await expect(readThroughHistory()).rejects.toThrow();
+  const events = await readThroughHistory();
+  expect(events.map((e) => e.kind)).toEqual(['reaction']);
+  expect(events[0]!.conversation?.[0]?.text).toContain('is it green?');
+  expect(events[0]!.text).toContain('The build is green.');
+  expect(JSON.stringify(events)).not.toContain('unrelated');
+  discord.message(target)!.reactions_by!.delete('👍');
+  expect(await readThroughHistory()).toEqual([]);
+  discord.react({ message: target, emoji: '👍🏻', by: ALEX });
+  discord.react({ message: target, emoji: '👍', by: SAM });
+  const second = await readThroughHistory();
+  expect(second).toHaveLength(1);
+  expect(second[0]!.text).toContain('Sam');
+  expect(second[0]!.key).not.toBe(events[0]!.key);
+});
+
+test('first watch and an older cursor baseline past likes but still see new people on the same messages', async () => {
+  const discord = new FakeDiscord();
+  const target = discord.say({ by: BOT_AUTHOR, text: '🤖: - I can see this.' });
+  discord.react({ message: target, emoji: '👍', by: SAM });
+  const first = await list(sourceOn(discord), null);
+  expect(first.events).toEqual([]);
+  const old = JSON.stringify({ after: { [CHANNEL.id]: target }, looking: [] });
+  const upgraded = await list(sourceOn(discord), old);
+  expect(upgraded.events).toEqual([]);
+  discord.message(target)!.reactions_by!.delete('👍');
+  discord.react({ message: target, emoji: '👍', by: ALEX });
+  for (const cursor of [first.cursor, upgraded.cursor]) {
+    const read = await list(sourceOn(discord), cursor);
+    expect(read.events).toHaveLength(1);
+    expect(read.events[0]!.event.text).toContain('Alex');
+  }
+});
+
+test('a like gets one reviewed answer even after a failed draft, a reworded retry and a daemon restart', async () => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  jev.fragmentsIn.add('All green.');
+  const { watch, folder, told, find, reply } = await watching(discord, jev);
+  const target = discord.say({ by: BOT_AUTHOR, text: '🤖: - The build passed.' });
+  discord.react({ message: target, emoji: '👍', by: SAM });
+  await find();
+  await until('a reaction delivery', () => told.keys().length > 0);
+  await idle(watch, 'Deliver comments');
+  expect(told.woken).toHaveLength(1);
+  expect(told.woken[0]!.message).toContain('The build passed.');
+  expect(told.woken[0]!.message).toContain('Sam reacted 👍');
+  expect(discord.posted).toEqual([]);
+  const key = told.keys()[0]!;
+  expect(await reply(key, '- All green.')).toMatchObject({ refused: expect.stringContaining('sent back') });
+  const made = await reply(key, '- I am glad the build passed.');
+  expect(made).toMatchObject({ posted: expect.any(String) });
+  expect(await reply(key, '- I see the build passed.')).toEqual(made);
+  expect(discord.posted).toHaveLength(1);
+  expect(discord.message(discord.posted[0]!.id)!.message_reference?.message_id).toBe(target);
+  open.splice(open.indexOf(watch), 1);
+  await watch.stop();
+  const restarted = await watching(discord, jev, folder);
+  expect(await restarted.reply(key, '- The build passed.')).toEqual(made);
+  expect(discord.posted).toHaveLength(1);
+  expect(discord.message(target)!.bot_reactions.size).toBe(0);
+  expect(rows(folder, 'SELECT kind FROM comments')).toEqual([{ kind: 'reaction' }]);
+}, 30_000);
+
+test('the approval gets its usual acknowledgement and a like on that acknowledgement cannot approve another plan', async () => {
+  const discord = new FakeDiscord();
+  const { watch, told, find } = await watching(discord);
+  const question = discord.say({ text: 'What is next?' });
+  const plan = discord.say({ by: BOT_AUTHOR, replyTo: question, text: '🤖: **Plan**\n- I will rename the channel.' });
+  discord.react({ message: plan, emoji: '👍', by: SAM });
+  await find();
+  await until('approval', () => told.woken.length === 1);
+  await idle(watch, 'Deliver comments');
+  const acknowledgement = discord.message(discord.posted[0]!.id)!;
+  expect(acknowledgement.content).toBe('🤖: Plan is approved, working on it...');
+  expect(acknowledgement.message_reference?.message_id).toBe(plan);
+  discord.say({ by: BOT_AUTHOR, replyTo: question, text: '🤖: **Plan**\n- I will delete the channel.' });
+  discord.react({ message: acknowledgement.id, emoji: '👍', by: ALEX });
+  await find();
+  await until('feedback', () => told.woken.length === 2);
+  await idle(watch, 'Deliver comments');
+  expect(told.woken[1]!.message).toContain('Alex reacted 👍');
+  expect(told.woken[1]!.message).not.toContain('delete the channel');
+  expect(told.woken[1]!.message).not.toContain('Make the change');
+  expect(discord.posted).toHaveLength(1);
+}, 30_000);
+
+test('a human after a full page of bot reactions still gets a reply', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const first = await list(source, null);
+  const target = discord.say({ by: BOT_AUTHOR, text: '🤖: - The test passed.' });
+  for (let i = 1; i <= 100; i++) discord.react({ message: target, emoji: '👍', by: { ...OTHER_BOT, id: String(i) } });
+  discord.react({ message: target, emoji: '👍', by: SAM });
+  const read = await list(source, first.cursor);
+  expect(read.events).toHaveLength(1);
+  expect(read.events[0]!.event.text).toContain('Sam reacted 👍');
 });

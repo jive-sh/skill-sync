@@ -177,7 +177,9 @@ export class FakeDiscord extends FakeService {
       const message = found.messages.find((x) => x.id === m![1]);
       if (message === undefined) return json({ message: 'Unknown Message', code: 10008 }, 404);
       const emoji = decodeURIComponent(m[2]!);
-      return json([...(message.bot_reactions.has(emoji) ? [BOT_USER] : []), ...(message.reactions_by?.get(emoji) ?? [])]);
+      const users = [...(message.bot_reactions.has(emoji) ? [BOT_USER] : []), ...(message.reactions_by?.get(emoji) ?? [])];
+      const after = BigInt(url.searchParams.get('after') ?? '0');
+      return json(users.filter((u) => BigInt(u.id) > after).sort((a, b) => Number(BigInt(a.id) - BigInt(b.id))).slice(0, Number(url.searchParams.get('limit') ?? '25')));
     }
     if (request.method === 'POST' && rest === '/messages') {
       if (found.channel.type === 11 && !this.allows(1n << 38n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);

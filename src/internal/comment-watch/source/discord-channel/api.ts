@@ -35,7 +35,9 @@ const MessageFields = {
   mentions: Schema.Array(User),
   /** What a reply replies to; on Discord's notice that a thread was started, `channel_id` is that thread. */
   message_reference: Schema.optionalKey(Schema.Struct({ message_id: Schema.optionalKey(Schema.String), channel_id: Schema.optionalKey(Schema.String) })),
-  reactions: Schema.optionalKey(Schema.Array(Schema.Struct({ count: Schema.optionalKey(Schema.Finite), me: Schema.Boolean, emoji: Schema.Struct({ name: Schema.NullOr(Schema.String) }) }))),
+  reactions: Schema.optionalKey(Schema.Array(Schema.Struct({ count: Schema.optionalKey(Schema.Finite), me: Schema.Boolean,
+    count_details: Schema.optionalKey(Schema.Struct({ normal: Schema.Finite, burst: Schema.Finite })),
+    emoji: Schema.Struct({ id: Schema.optionalKey(Schema.NullOr(Schema.String)), name: Schema.NullOr(Schema.String) }) }))),
 };
 /** A message as a listing gives it, with the one it replies to where Discord includes it. */
 export const Message = Schema.Struct({ ...MessageFields, referenced_message: Schema.optionalKey(Schema.NullOr(Schema.Struct(MessageFields))) });
@@ -145,9 +147,18 @@ export class DiscordApi {
     );
   }
 
-  /** Who reacted to a message with an emoji, the first `PAGE` of them. */
-  *reactors(input: { readonly channel: string; readonly message: string; readonly emoji: string }): Effect.fn.Return<ReadonlyArray<User>, SourceFailure> {
-    return yield* this.get(`/channels/${input.channel}/messages/${input.message}/reactions/${encodeURIComponent(input.emoji)}?limit=${PAGE}`, Schema.Array(User));
+  /** Discord lists normal and super reactions separately, a page of account IDs at a time. */
+  *reactors(input: { readonly channel: string; readonly message: string; readonly emoji: string; readonly burst: boolean }): Effect.fn.Return<ReadonlyArray<User>, SourceFailure> {
+    const path = `/channels/${input.channel}/messages/${input.message}/reactions/${encodeURIComponent(input.emoji)}?limit=${PAGE}&type=${input.burst ? 1 : 0}`;
+    const users: User[] = [];
+    for (;;) {
+      const last = users.at(-1);
+      const page = yield* this.found(last === undefined ? path : `${path}&after=${last.id}`, Schema.Array(User));
+      // The target or emoji disappeared between reading the message and asking who reacted.
+      if (Option.isNone(page)) return [];
+      users.push(...page.value);
+      if (page.value.length < PAGE) return users;
+    }
   }
 
   private *found<A>(path: string, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Option.Option<A>, SourceFailure> {

@@ -14,6 +14,7 @@ const item = (event: SourceEvent, i: number): string => {
     `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
     ...(earlier.length === 0 ? [] : ['Its conversation so far:', ...earlier.map((p) => quoted(`${p.author}: ${p.text}`)), 'And now:']),
     quoted(event.text),
+    ...(event.kind === 'reaction' ? ['Reply once, briefly, to the specific message they liked. Use the conversation to interpret the feedback. If that message clearly revises a pending plan, restate the revised plan with the agreed details and wait for explicit approval. Otherwise acknowledge what they liked in context. Do not execute changes or approve any plan on the strength of this reaction.'] : []),
     event.kind === 'plan rejected' ? 'Post nothing for this one.' : `${event.kind === 'plan approved' ? 'When it is done, reply' : 'Reply'} with: ${replyWith(event.key)}`,
   ].join('\n');
 };

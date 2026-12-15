@@ -12,7 +12,7 @@ export const Target = Schema.Union([
 ]);
 export type Target = typeof Target.Type;
 
-export const EventKind = Schema.Literals(['comment', 'review', 'line comment', 'plan approved', 'plan rejected']);
+export const EventKind = Schema.Literals(['comment', 'review', 'line comment', 'reaction', 'plan approved', 'plan rejected']);
 export type EventKind = typeof EventKind.Type;
 /** Whether an event is something to answer, and not a verdict on a plan. */
 export const isOrderKind = (kind: EventKind): boolean => kind !== 'plan approved' && kind !== 'plan rejected';

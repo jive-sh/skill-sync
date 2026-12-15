@@ -63,11 +63,16 @@ export interface Listing {
   readonly notes: ReadonlyArray<string>;
 }
 
-export interface ThreadPost {
+export interface ReplyPart {
   readonly post: string;
-  readonly author: string;
   readonly text: string;
   readonly url: string;
+}
+
+export interface ThreadPost extends ReplyPart {
+  readonly author: string;
+  /** Individually addressable messages, where the service splits a reply. */
+  readonly parts?: ReadonlyArray<ReplyPart>;
   /** The account this machine is signed in as wrote it: a person's or their agent's. */
   readonly mine: boolean;
 }
@@ -98,7 +103,10 @@ export interface ReceiptTiming {
   readonly record: (read: CommentRead) => Effect.fn.Return<void, WatchStoreError>;
 }
 
-export type SendReply = (reply: { readonly text: string; readonly footer: string }) => Effect.fn.Return<ThreadPost, SourceFailure>;
+export interface PreparedReply {
+  parts(reply: { readonly text: string; readonly footer: string }): ReadonlyArray<string>;
+  send(content: string): Effect.fn.Return<ThreadPost, SourceFailure>;
+}
 
 /** How many of the service's own notices were removed, and why each that was not could not be. */
 export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
@@ -121,7 +129,7 @@ export interface ICommentSource {
   /** Posts one reply in an event's conversation, exactly as given. Never checks for an earlier one: that is Post's. */
   reply(event: Where, text: string): Effect.fn.Return<ThreadPost, SourceFailure>;
   /** Where replies carry timings, resolve the destination before the workflow samples the send time. */
-  prepareTimedReply?(event: Where): Effect.fn.Return<SendReply, SourceFailure>;
+  prepareTimedReply?(event: Where): Effect.fn.Return<PreparedReply, SourceFailure>;
   /**
    * Removes what the service posted on its own about the replies in an event's conversation: on Discord, its notice in the
    * channel that the bot started a thread. Nothing where the service posts none. Removing what is gone already is no failure.

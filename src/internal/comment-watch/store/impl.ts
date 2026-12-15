@@ -5,7 +5,7 @@ import { keyOf } from '../key';
 import { SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
-import { THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict } from './interface';
+import { THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict } from './interface';
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_sources (
@@ -40,6 +40,10 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_reply_times (
     id TEXT PRIMARY KEY REFERENCES comment_posts (id), delivery TEXT NOT NULL REFERENCES comment_dispatches (delivery),
     read_key TEXT REFERENCES comment_reads (key), sending_at REAL NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS comment_reply_parts (
+    id TEXT NOT NULL REFERENCES comment_reply_times (id), part INTEGER NOT NULL, post TEXT NOT NULL UNIQUE, url TEXT NOT NULL,
+    PRIMARY KEY (id, part)
   )`,
   // Since 0.16.0 a Doc has no comments from before: one no agent has replied to is queued, so one kept as from before is forgotten.
   "DELETE FROM comments WHERE found = 'before' AND source LIKE 'google-doc:%'",
@@ -86,6 +90,8 @@ export class SqliteCommentStore implements ICommentStore {
     this.sql = {
       read: db.query<null, [string, number, number]>('INSERT INTO comment_reads (key, message_at, eyes_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
       dispatch: db.query<null, [string, number]>('INSERT INTO comment_dispatches (delivery, dispatched_at) VALUES (?, ?) ON CONFLICT (delivery) DO NOTHING'),
+      confirmed: db.query<PartReceipt, [string]>('SELECT post, url FROM comment_reply_parts WHERE id = ? ORDER BY part'),
+      confirm: db.query<null, [string, number, string, string]>('INSERT INTO comment_reply_parts (id, part, post, url) VALUES (?, ?, ?, ?)'),
       // The last dispatch for this comment before the draft arrived may be a request to redraft.
       // A post already tried by an older daemon must still match its original, untimed words.
       freezeTiming: db.query<null, [number, string]>(`
@@ -149,7 +155,9 @@ export class SqliteCommentStore implements ICommentStore {
          AND NOT EXISTS (SELECT 1 FROM comment_post_styles s WHERE s.id = p.id AND s.verdict <> 'passes') ORDER BY added_at, rowid`),
       posted: db.query<null, [number, string, string, string]>('UPDATE comment_posts SET posted_at = ?, posted_post = ?, posted_url = ? WHERE id = ? AND posted_at IS NULL'),
       refused: db.query<null, [string, string]>('UPDATE comment_posts SET refused = ? WHERE id = ? AND posted_at IS NULL'),
-      postedHere: db.query<{ id: string }, [string, string]>('SELECT p.id FROM comment_posts p JOIN comments c ON c.key = p.key WHERE c.source = ? AND p.posted_post = ?'),
+      postedHere: db.query<{ id: string }, [string, string]>(`
+        SELECT p.id FROM comment_posts p JOIN comments c ON c.key = p.key
+        WHERE c.source = ?1 AND (p.posted_post = ?2 OR p.id IN (SELECT id FROM comment_reply_parts WHERE post = ?2))`),
       answered: db.query<{ key: string }, [string]>(`${ANSWERED} AND key = ? LIMIT 1`),
       unanswered: db.query<{ ref: string }, [string]>(`SELECT ref FROM comments WHERE source = ? AND found = 'queued' AND kind = 'comment' AND key NOT IN (${ANSWERED})`),
       newestThere: db.query<{ kind: string }, [string]>(
@@ -185,6 +193,14 @@ export class SqliteCommentStore implements ICommentStore {
 
   *recordDispatch({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record the dispatch to T3', () => this.sql.dispatch.run(id, at));
+  }
+
+  *confirmedParts(id: string): Effect.fn.Return<ReadonlyArray<PartReceipt>, WatchStoreError> {
+    return yield* this.attempt('read confirmed reply parts', () => this.sql.confirmed.all(id));
+  }
+
+  *recordPart({ id, part, receipt }: { readonly id: string; readonly part: number; readonly receipt: PartReceipt }): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt('record a confirmed reply part', () => this.sql.confirm.run(id, part, receipt.post, receipt.url));
   }
 
   *replyTiming({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError> {

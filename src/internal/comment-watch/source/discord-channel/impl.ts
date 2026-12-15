@@ -17,10 +17,11 @@ import { EYES } from '../../protocol';
 import type { WatchStoreError } from '../../store/interface';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reading, type Role } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type SendReply, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
+import { replyParts } from './reply-parts';
 import { channelPermissions, DISCORD_PERMISSION, holds } from './permissions';
 import { discordLink, type DiscordChannelSettings } from './settings';
 
@@ -302,7 +303,10 @@ export class DiscordChannelSource implements ICommentSource {
     const link = (message: string) => this.link({ channel, at: where, message });
     return [
       { post: comment.value.id, author: nameOf(comment.value.author), text: textOf({ message: comment.value, bot, tag: this.set.tag }), url: this.link({ channel, at: ref.channel, message: comment.value.id }), mine: comment.value.author.id === bot },
-      ...replies.map((r) => ({ post: r.first, author: 'the bot', text: r.text, url: link(r.first), mine: true })),
+      ...replies.map((r) => ({
+        post: r.first, author: 'the bot', text: r.text, url: link(r.first), mine: true,
+        parts: r.parts.map((m) => ({ post: m.id, text: m.content, url: link(m.id) })),
+      })),
     ];
   }
 
@@ -311,11 +315,17 @@ export class DiscordChannelSource implements ICommentSource {
    * the comment first where it is in the channel, or as Discord replies to it where its conversation has no thread.
    */
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
-    const send = yield* this.prepareTimedReply(event);
-    return yield* send({ text, footer: '' });
+    const prepared = yield* this.prepareTimedReply(event);
+    let first: ThreadPost | null = null;
+    for (const content of splitForDiscord(text)) {
+      const made = yield* prepared.send(content);
+      if (first === null) first = made;
+    }
+    if (first === null) return yield* Effect.fail(new Refused({ service: 'Discord', reason: 'the reply holds no words', status: null, plain: 'the reply holds no words' }));
+    return { ...first, text };
   }
 
-  *prepareTimedReply(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<SendReply, SourceFailure> {
+  *prepareTimedReply(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<PreparedReply, SourceFailure> {
     const { ref, started } = yield* this.conversation(event);
     const channel = yield* this.channelOrFail(ref.channel);
     const thread = ref.thread;
@@ -323,14 +333,12 @@ export class DiscordChannelSource implements ICommentSource {
     if (startsIt && !started) yield* this.threadOn({ ...ref, thread });
     const post = (content: string) => startsIt ? this.api.post({ channel: thread, content }) : this.api.reply({ channel: thread ?? ref.channel, to: ref.message, content });
     const link = (message: string) => this.link({ channel, at: thread ?? ref.channel, message });
-    return function* ({ text, footer }) {
-      let first: Message | null = null;
-      for (const content of splitForDiscord(text, footer)) {
+    return {
+      parts: replyParts,
+      *send(content) {
         const made = yield* post(content);
-        if (first === null) first = made;
-      }
-      if (first === null) return yield* Effect.fail(new Refused({ service: 'Discord', reason: 'the reply holds no words', status: null, plain: 'the reply holds no words' }));
-      return { post: first.id, author: 'the bot', text: text + footer, url: link(first.id), mine: true };
+        return { post: made.id, author: 'the bot', text: content, url: link(made.id), mine: true };
+      },
     };
   }
 

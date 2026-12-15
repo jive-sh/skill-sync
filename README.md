@@ -549,8 +549,9 @@ Discord unchanged.
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
   with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is
-  refused, with why. A Discord answer split into several messages is read back whole; one cut off part way through is
-  posted again whole, after the parts that landed.
+  refused, with why. For a timed Discord reply that spans messages, the watch saves each message ID before sending the
+  next part. After an interruption it checks for the first unconfirmed part, ignores identical messages from before the
+  attempt and sends only the missing parts. The reply link still points to the first message.
 - **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
   "..." and one this machine posted whose `🤖:` someone has since edited away.
 - **The watch checks 👀 at each read.** It uses the current reactions and replies to decide whether to show it. One that

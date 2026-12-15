@@ -34,6 +34,12 @@ export interface ReplyTiming {
   readonly sendingAt: number;
 }
 
+/** One confirmed message of a split reply. Its words stay only in the held draft. */
+export interface PartReceipt {
+  readonly post: string;
+  readonly url: string;
+}
+
 export interface Post {
   readonly id: string;
   readonly event: KnownEvent;
@@ -100,6 +106,8 @@ export interface ICommentStore {
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;
+  confirmedParts(id: string): Effect.fn.Return<ReadonlyArray<PartReceipt>, WatchStoreError>;
+  recordPart(input: { readonly id: string; readonly part: number; readonly receipt: PartReceipt }): Effect.fn.Return<void, WatchStoreError>;
   /** The replies to make now, oldest first: not made or refused, and not tried so lately that it may have landed. */
   toPost(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** A post is about to be made: recorded before it is, so a run cut off there is known to have tried. */

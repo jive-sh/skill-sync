@@ -54,7 +54,7 @@ export const textOf = (input: { readonly message: BaseMessage; readonly bot: str
 export const nameOf = (user: BaseMessage['author']): string => user.global_name ?? user.username;
 
 /** Text in parts Discord takes, split at a line break, else a space, else anywhere but inside a character. */
-export const splitForDiscord = (text: string, footer = ''): ReadonlyArray<string> => {
+export const splitForDiscord = (text: string): ReadonlyArray<string> => {
   const parts: string[] = [];
   let rest = text;
   while (rest.length > MAX_MESSAGE_LENGTH) {
@@ -68,10 +68,7 @@ export const splitForDiscord = (text: string, footer = ''): ReadonlyArray<string
     parts.push(rest.slice(0, cut));
     rest = rest.slice(cut).replace(/^[\n ]/, '');
   }
-  // Keep the three timing lines together, even when the last message has room for only some of them.
-  if (rest.length + footer.length > MAX_MESSAGE_LENGTH) parts.push(rest, footer.trimStart());
-  else parts.push(rest + footer);
-  return parts.filter((part) => part.trim() !== '');
+  return [...parts, rest].filter((part) => part.trim() !== '');
 }
 
 /** One post of a conversation: a person's message, or a reply of the bot's with every message it was split into. */
@@ -104,11 +101,12 @@ export const wordsOf = (post: ConversationPost): string => post.parts.map((m) =>
 export interface BotPost {
   readonly first: string;
   readonly text: string;
+  readonly parts: ReadonlyArray<BaseMessage>;
 }
 
 /** The bot's replies among messages, oldest first. */
 export const botPosts = (input: { readonly messages: ReadonlyArray<BaseMessage>; readonly bot: string }): ReadonlyArray<BotPost> =>
-  postsOf(input).filter((p) => p.byBot).map((p) => ({ first: p.first.id, text: wordsOf(p) }));
+  postsOf(input).filter((p) => p.byBot).map((p) => ({ first: p.first.id, text: wordsOf(p), parts: p.parts }));
 
 /** The bot's Discord replies to a message, from its messages after it, oldest first, every part of one as one reply. */
 export const botReplies = (input: { readonly messages: ReadonlyArray<BaseMessage>; readonly to: string; readonly bot: string }): ReadonlyArray<BotPost> =>

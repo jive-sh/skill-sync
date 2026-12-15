@@ -2,6 +2,8 @@ import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
 import { keyOf } from '../key';
+import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
+import { recoveryMessage, type Worker, type WorkerReport } from '../source/discord-channel/worker';
 import { SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
@@ -31,6 +33,19 @@ const SCHEMA = [
     id TEXT PRIMARY KEY REFERENCES comment_posts (id), verdict TEXT NOT NULL CHECK (verdict IN ('passes', 'sent back', 'not posted')),
     reasons TEXT NOT NULL, checked_at REAL NOT NULL, delivery TEXT
   )`,
+  `CREATE TABLE IF NOT EXISTS discord_attempts (
+    key TEXT NOT NULL REFERENCES comments (key), attempt INTEGER NOT NULL, owner TEXT NOT NULL,
+    task TEXT NOT NULL UNIQUE, node TEXT NOT NULL, provider TEXT NOT NULL, thread TEXT NOT NULL, run TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL, claimed_at REAL, reported_at REAL NOT NULL, commit_url TEXT, evidence TEXT, verified_post TEXT REFERENCES comment_posts (id),
+    PRIMARY KEY (key, attempt)
+  )`,
+  // The exact verified draft must have landed. A start, failed draft or webhook has no completion receipt.
+  `CREATE VIEW IF NOT EXISTS comment_completions AS
+    SELECT c.key AS work_id, c.source, c.ref, a.run AS run_id, a.commit_url, a.evidence,
+           p.posted_post AS post, p.posted_url AS url, p.posted_at
+    FROM discord_attempts a JOIN comments c ON c.key = a.key
+    JOIN comment_posts p ON p.key = a.key AND p.id = a.verified_post
+    WHERE a.state = 'completed' AND p.purpose = 'reply' AND p.posted_post IS NOT NULL`,
   // Since 0.16.0 a Doc has no comments from before: one no agent has replied to is queued, so one kept as from before is forgotten.
   "DELETE FROM comments WHERE found = 'before' AND source LIKE 'google-doc:%'",
 ];
@@ -102,6 +117,19 @@ export class SqliteCommentStore implements ICommentStore {
       untold: db.query<DeliveryRow, [string]>('SELECT id, target FROM comment_deliveries WHERE target_key = ? AND told_at IS NULL ORDER BY prepared_at LIMIT 1'),
       told: db.query<null, [number, string]>('UPDATE comment_deliveries SET told_at = ? WHERE id = ? AND told_at IS NULL'),
       keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?'),
+      worker: db.query<Worker, [string]>('SELECT * FROM discord_attempts WHERE key = ? ORDER BY attempt DESC LIMIT 1'),
+      bound: db.query<{ key: string }, [string, string, string, string]>(
+        'SELECT key FROM discord_attempts WHERE (thread = ? AND key <> ?) OR task = ? OR run = ? LIMIT 1'),
+      started: db.query<{ posted_post: string | null }, [string]>(
+        "SELECT posted_post FROM comment_posts WHERE key = ? AND purpose = 'acknowledgement'"),
+      assigned: db.query<{ key: string }, [string]>(
+        "SELECT key FROM comments WHERE key = ? AND source = 'discord' AND kind = 'plan approved' AND delivery IS NOT NULL"),
+      report: db.query<null, [string, number, string, string, string, string, string, string, string, number | null, number]>(
+        `INSERT INTO discord_attempts (key, attempt, owner, task, node, provider, thread, run, state, claimed_at, reported_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key, attempt) DO UPDATE SET
+         state = excluded.state, claimed_at = COALESCE(claimed_at, excluded.claimed_at), reported_at = excluded.reported_at`),
+      verified: db.query<null, [string, string, string, string, number]>(
+        'UPDATE discord_attempts SET commit_url = ?, evidence = ?, verified_post = ? WHERE key = ? AND attempt = ?'),
       reactionReply: db.query<{ id: string }, [string]>(
         `SELECT p.id FROM comment_posts p LEFT JOIN comment_post_styles s ON p.id = s.id
          WHERE p.key = ? AND p.purpose = 'reply' AND p.refused IS NULL AND (s.verdict IS NULL OR s.verdict = 'passes') LIMIT 1`),
@@ -110,7 +138,8 @@ export class SqliteCommentStore implements ICommentStore {
       posting: db.query<null, [number, string, string]>('UPDATE comment_posts SET posting_at = ?, there_before = COALESCE(there_before, ?) WHERE id = ?'),
       notPosted: db.query<null, [string]>('UPDATE comment_posts SET posting_at = NULL, there_before = NULL WHERE id = ?'),
       toPost: db.query<{ id: string }, [number]>(
-        `SELECT id FROM comment_posts p WHERE purpose <> 'acknowledgement' AND posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?)
+        `SELECT id FROM comment_posts p WHERE (purpose <> 'acknowledgement' OR EXISTS
+          (SELECT 1 FROM discord_attempts a WHERE a.key = p.key AND a.claimed_at IS NOT NULL)) AND posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?)
          AND NOT EXISTS (SELECT 1 FROM comment_post_styles s WHERE s.id = p.id AND s.verdict <> 'passes') ORDER BY added_at, rowid`),
       posted: db.query<null, [number, string, string, string]>('UPDATE comment_posts SET posted_at = ?, posted_post = ?, posted_url = ? WHERE id = ? AND posted_at IS NULL'),
       refused: db.query<null, [string, string]>('UPDATE comment_posts SET refused = ? WHERE id = ? AND posted_at IS NULL'),
@@ -221,22 +250,69 @@ export class SqliteCommentStore implements ICommentStore {
     });
   }
 
-  *addPost({ key, purpose, text, at }: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError> {
-    // One acknowledgement to an approval; a reply by its words.
-    const id = keyOf({ of: key, id: purpose === 'acknowledgement' ? purpose : `${purpose}\n${text}` });
-    return yield* this.attempt('keep a post to be made', () => {
+  *reportWorker({ key, report, tag, at }: { readonly key: string; readonly report: WorkerReport; readonly tag: string; readonly at: number }) {
+    return yield* this.attempt('record the Discord worker', () => this.db.transaction(() => {
+      const { worker, verified } = report;
       const event = this.sql.event.get(key);
-      if (event === null) throw new Error(`${key} is no comment in the queue`);
-      // A like gets one answer, even when a retry rephrases it. A failed style check still permits a new draft.
+      if (!event || !this.sql.assigned.get(key)) return { refused: 'this approval has no delivery' };
+      const previous = this.sql.worker.get(key);
+      const same = previous?.attempt === worker.attempt;
+      if (same) {
+        if (previous.task !== worker.task || previous.run !== worker.run || previous.owner !== worker.owner ||
+            previous.thread !== worker.thread || previous.provider !== worker.provider || previous.node !== worker.node) {
+          return { refused: 'another worker owns this attempt' };
+        }
+        if (['failed', 'cancelled', 'interrupted', 'completed'].includes(previous.state) && previous.state !== worker.state) {
+          return { refused: 'this attempt already ended' };
+        }
+        if (previous.state === 'failed') return { waiting: 'recovery was already requested' };
+      } else {
+        const next = previous === null ? worker.attempt === 1
+          : previous.state === 'failed' && previous.attempt + 1 === worker.attempt && previous.owner === worker.owner && previous.thread === worker.thread;
+        if (!next || this.sql.bound.get(worker.thread, key, worker.task, worker.run)) return { refused: 'stale or conflicting work assignment' };
+      }
+      if (verified && (!same || !this.sql.started.get(key)?.posted_post)) return { refused: 'report the running worker and confirm the start before completion' };
+      this.sql.report.run(key, worker.attempt, worker.owner, worker.task, worker.node, worker.provider, worker.thread, worker.run,
+        worker.state, worker.state === 'running' ? at : null, at);
+      if (worker.state === 'failed') {
+        // A recovery is a new operation, retried under one delivery ID even after a lost webhook response.
+        const delivery = keyOf({ of: key, id: worker.run });
+        const message = recoveryMessage({ key, url: event.url, worker, delivery });
+        this.held.write({ name: heldMessage(delivery), text: message });
+        this.sql.prepare.run(delivery, targetKey(decodeTarget(event.target)), event.target, at);
+        return { waiting: 'recovery was queued for the owning thread' };
+      }
+      if (worker.state === 'running') {
+        const text = asAgents({ text: ACKNOWLEDGEMENT, opening: null, tag });
+        return { id: this.keepPost({ key, purpose: 'acknowledgement', text, at }) };
+      }
+      if (!verified) return { waiting: `the worker is ${worker.state} without verified completion` };
+      const existing = this.sql.reactionReply.get(key);
+      if (existing) return { id: existing.id };
+      const text = asAgents({ text: verified.words, opening: null, tag });
+      const id = this.keepPost({ key, purpose: 'reply', text, at });
+      this.sql.verified.run(verified.commit, verified.evidence, id, key, worker.attempt);
+      return { id };
+    }).immediate());
+  }
+
+  *addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError> {
+    return yield* this.attempt('keep a post to be made', () => this.db.transaction(() => {
+      const event = this.sql.event.get(input.key);
+      if (event === null) throw new Error(`${input.key} is no comment in the queue`);
       if (event.kind === 'reaction') {
-        const existing = this.sql.reactionReply.get(key);
+        const existing = this.sql.reactionReply.get(input.key);
         if (existing !== null) return existing.id;
       }
-      const was = this.sql.post.get(id);
-      if (was === null) this.held.write({ name: heldPost(id), text });
-      this.sql.addPost.run(id, key, purpose, at);
-      return id;
-    });
+      return this.keepPost(input);
+    }).immediate());
+  }
+
+  private keepPost({ key, purpose, text, at }: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): string {
+    const id = keyOf({ of: key, id: purpose === 'acknowledgement' ? purpose : `${purpose}\n${text}` });
+    if (this.sql.post.get(id) === null) this.held.write({ name: heldPost(id), text });
+    this.sql.addPost.run(id, key, purpose, at);
+    return id;
   }
 
   *post({ id, now }: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError> {

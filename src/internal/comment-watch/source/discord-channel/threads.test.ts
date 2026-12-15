@@ -187,7 +187,7 @@ test('in the thread, a "yes" or a 👍 on the bot\'s plan approves it, and a �
   expect(verdicts.sort((a, b) => a.text.localeCompare(b.text))).toEqual([
     { post: `${archived.plan}/approved`, kind: 'plan approved', text: '🤖: **Plan**\n- Archive the channel.', ref: { channel: archived.thread, message: archived.plan, thread: archived.thread } },
     { post: `${deleted.plan}/rejected`, kind: 'plan rejected', text: '🤖: **Plan**\n- Delete the channel.', ref: { channel: deleted.thread, message: deleted.plan, thread: deleted.thread } },
-    { post: yes, kind: 'plan approved', text: '🤖: **Plan**\n- Rename the channel.', ref: { channel: renamed.thread, message: yes, thread: renamed.thread } },
+    { post: yes, kind: 'plan approved', text: '🤖: **Plan**\n- Rename the channel.', ref: { channel: renamed.thread, message: renamed.plan, thread: renamed.thread } },
   ]);
 });
 
@@ -415,13 +415,13 @@ test('an agent claims the approval before the acknowledgement and a like on it c
   const { watch, told, find } = await watching(discord);
   const question = discord.say({ text: 'What is next?' });
   const plan = discord.say({ by: BOT_AUTHOR, replyTo: question, text: '🤖: **Plan**\n- I will rename the channel.' });
-  discord.react({ message: plan, emoji: '👍', by: SAM });
+  discord.react({ message: plan, emoji: '👍', by: ALEX });
   await find();
   await until('approval', () => told.woken.length === 1);
   await idle(watch, 'Deliver comments');
   expect(discord.posted).toEqual([]);
   expect(told.woken[0]!.message).not.toContain('already posted there');
-  expect(await watch.reply({ key: told.keys()[0]!, text: 'Claim worker-1' })).toHaveProperty('posted');
+  expect(await watch.reply({ key: told.keys()[0]!, text: workerStatus() })).toHaveProperty('posted');
   const acknowledgement = discord.message(discord.posted[0]!.id)!;
   expect(acknowledgement.content).toBe('🤖: Plan is approved, working on it...');
   expect(acknowledgement.message_reference?.message_id).toBe(plan);
@@ -477,11 +477,35 @@ test('a retry looks for its own reply on the liked message even if the bot said 
   expect((await run(() => sourceOn(discord).thread(event))).map((p) => p.post)).toEqual([reply.post, made.post]);
 });
 
-const completion = (summary: string) => [
-  'Verified worker-1',
+const workerStatus = (input: {
+  readonly attempt?: number; readonly status?: string; readonly run?: string; readonly verified?: string;
+  readonly blocked?: boolean; readonly children?: boolean; readonly thread?: string;
+} = {}) => {
+  const attempt = input.attempt ?? 1;
+  const status = input.status ?? 'running';
+  const run = input.run ?? `run-${attempt}`;
+  const thread = input.thread ?? 'worker-thread';
+  const terminal = ['completed', 'failed', 'cancelled', 'interrupted'].includes(status);
+  return JSON.stringify({
+    attempt, verified: input.verified,
+    task: {
+      taskId: `task-${attempt}`, childNodeId: 'worker', childThreadId: thread, childRunId: run, providerInstanceId: 'provider',
+      status, workState: input.children ? 'waiting_for_children' : terminal ? 'result_available' : 'working',
+      hasPendingQuestion: input.blocked ?? false, pendingApproval: null, hasPendingChildRuns: input.children ?? false,
+      latestTerminalRunId: terminal ? run : null,
+    },
+    thread: {
+      threadId: thread, parentThreadId: 'owner', projectId: PROJECT, providerInstanceId: 'provider', status,
+      latestRunId: run, activeRunId: terminal ? null : run, pendingRequestCount: input.blocked ? 1 : 0, archived: false, settled: false,
+    },
+  });
+};
+const evidence = (summary: string) => [
   `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. ${summary}`,
   '- The [acceptance tests](https://github.com/example/project/actions/runs/123) passed.',
 ].join('\n');
+
+const completion = (summary: string, attempt = 1) => workerStatus({ status: 'completed', verified: evidence(summary), attempt });
 
 test('one requester approves a plan, addendum, example and correction once through the real reply path', async () => {
   const discord = new FakeDiscord();
@@ -530,24 +554,29 @@ test('one requester approves a plan, addendum, example and correction once throu
   expect(discord.posted).toHaveLength(4);
   const done = completion('I added the suffix.');
   expect(await second.reply(approval, done)).toHaveProperty('refused');
-  const claim = await second.reply(approval, 'Claim worker-1');
+  const claim = await second.reply(approval, workerStatus());
   expect(claim).toHaveProperty('posted');
-  expect(await second.reply(approval, 'Claim worker-1')).toEqual(claim);
-  expect(await second.reply(approval, 'Claim worker-2')).toHaveProperty('refused');
-  for (const bad of ['- Done.', done.replace('Verified', 'Failed'), done.replace('worker-1', 'worker-2'), done.split('\n').slice(0, 2).join('\n')]) {
+  expect(await second.reply(approval, workerStatus())).toEqual(claim);
+  expect(await second.reply(approval, workerStatus({ run: 'other' }))).toHaveProperty('refused');
+  for (const bad of ['- Done.', workerStatus({ status: 'failed', verified: evidence('I changed it.') }), completion('I changed it.', 2), workerStatus({ status: 'completed', verified: evidence('I changed it.').split('\n')[0]! })]) {
     expect(await second.reply(approval, bad)).toHaveProperty('refused');
   }
   expect(second.watch.store.isAnswered(approval)).toBe(false);
+  expect(rows(first.folder, 'SELECT * FROM comment_completions')).toEqual([]);
   expect(discord.posted).toHaveLength(5);
   jev.fragmentsIn.add('Suffix added.');
   expect(await second.reply(approval, completion('Suffix added.'))).toEqual({ refused: expect.stringContaining('sent back') });
   await second.watch.deliver();
   await until('redraft', () => second.told.woken.length === 2);
-  expect(second.told.woken.at(-1)!.message).toContain('Verified');
+  expect(second.told.woken.at(-1)!.message).toContain('verified');
   const result = await second.reply(approval, done);
   expect(result).toHaveProperty('posted');
   expect(await second.reply(approval, completion('I changed the suffix.'))).toEqual(result);
   expect(second.watch.store.isAnswered(approval)).toBe(true);
+  expect(rows(first.folder, 'SELECT * FROM comment_completions')).toMatchObject([{
+    work_id: approval, source: 'discord', run_id: 'run-1', post: discord.posted.at(-1)!.id,
+    evidence: 'https://github.com/example/project/actions/runs/123',
+  }]);
   for (const message of [planId, addendum]) discord.react({ message, emoji: '👍', by: ALEX });
   await second.find();
   expect(rows(first.folder, "SELECT kind FROM comments WHERE kind <> 'comment'")).toEqual([{ kind: 'plan approved' }]);
@@ -556,3 +585,54 @@ test('one requester approves a plan, addendum, example and correction once throu
   ]);
   expect(discord.posted.slice(4).every(({ id }) => discord.message(id)!.message_reference?.message_id === planId)).toBe(true);
 }, 90_000);
+
+test('only a confirmed failure resumes the same child once and fences late reports across a restart', async () => {
+  const discord = new FakeDiscord();
+  const first = await watching(discord);
+  const request = discord.say({ text: 'Please change it.' });
+  const plan = discord.say({ by: BOT_AUTHOR, replyTo: request, text: '🤖: **Plan**\n- I will change it.' });
+  discord.react({ message: plan, emoji: '👍', by: ALEX });
+  await first.find();
+  await until('approval', () => first.told.woken.length === 1);
+  await idle(first.watch, 'Deliver comments');
+  const key = first.told.keys()[0]!;
+  const claim = await first.reply(key, workerStatus());
+  expect(claim).toHaveProperty('posted');
+  for (const status of [
+    workerStatus({ status: 'waiting', blocked: true }), workerStatus({ status: 'failed', children: true }),
+    workerStatus({ status: 'failed', blocked: true }), workerStatus({ status: 'completed', children: true }),
+  ]) {
+    expect(await first.reply(key, status)).toHaveProperty('waiting');
+    expect(await run(() => first.watch.store.toDeliver())).toEqual([]);
+  }
+  expect(await first.reply(key, workerStatus())).toEqual(claim);
+  expect(await first.reply(key, workerStatus({ attempt: 2 }))).toHaveProperty('refused');
+  const failed = workerStatus({ status: 'failed' });
+  expect(await first.reply(key, failed)).toHaveProperty('waiting');
+  expect(await first.reply(key, failed)).toHaveProperty('waiting');
+  first.told.faults.push('lost');
+  await first.watch.deliver();
+  await until('resume', () => first.told.woken.length === 2);
+  await idle(first.watch, 'Deliver comments');
+  const recovery = first.told.woken[1]!;
+  for (const text of ['owner', 'task-1', 'run-1', 'worker-thread', 't3_thread_send', recovery.id, key]) expect(recovery.message).toContain(text);
+  open.splice(open.indexOf(first.watch), 1);
+  await first.watch.stop();
+  const second = await watching(discord, new FakeJev(), first.folder);
+  await second.watch.deliver();
+  await until('resume replay', () => second.told.posts.length > 0);
+  await idle(second.watch, 'Deliver comments');
+  expect(second.told.posts).toEqual([recovery]);
+  expect(await second.reply(key, workerStatus({ attempt: 2, thread: 'elsewhere' }))).toHaveProperty('refused');
+  expect(await second.reply(key, workerStatus({ attempt: 2 }))).toEqual(claim);
+  expect(await second.reply(key, completion('I changed it.'))).toHaveProperty('refused');
+  expect(await second.reply(key, failed)).toHaveProperty('refused');
+  expect(await second.reply(key, workerStatus({ attempt: 2, status: 'completed' }))).toHaveProperty('waiting');
+  expect(rows(first.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  expect(await second.reply(key, completion('I changed it.', 2))).toHaveProperty('posted');
+  expect(rows(first.folder, 'SELECT run, state FROM discord_attempts ORDER BY attempt')).toEqual([
+    { run: 'run-1', state: 'failed' }, { run: 'run-2', state: 'completed' },
+  ]);
+  expect(rows(first.folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: 'run-2' }]);
+  expect(discord.posted).toHaveLength(2);
+}, 60_000);

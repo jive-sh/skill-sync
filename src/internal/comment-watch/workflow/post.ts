@@ -57,6 +57,7 @@ export const definePost = (deps: {
   /** Judges a reply once: a verdict recorded before stands, and one posted or refused already is not judged. */
   const check = (id: string) => Effect.gen(function* () {
     const post = yield* store.post({ id, now: now() });
+    if (post.purpose === 'acknowledgement') return { verdict: 'passes' as const, reasons: [], by: 'fixed start message' };
     if (post.style !== null) return { ...post.style, by: 'its earlier check' };
     if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
     const judged = yield* pipe(

@@ -72,13 +72,15 @@ export class DiscordReactions {
     return yield* this.people({ ...input, baseline: false, plan: true });
   }
 
-  /** A plan already decided by a reply must not get a second answer for the same person's simultaneous like. */
-  *remaining(decided: ReadonlyMap<string, string>): Effect.fn.Return<ReadonlyArray<HumanReaction>, SourceFailure> {
+  /** Later likes from the same requester on the same work are already accounted for. */
+  decided(input: { readonly messages: ReadonlyArray<string>; readonly requester: string }): void {
+    for (const message of input.messages) this.seen.add(`${message}/${input.requester}`);
+  }
+
+  *remaining(): Effect.fn.Return<ReadonlyArray<HumanReaction>, SourceFailure> {
     const likes: HumanReaction[] = [];
     for (const target of this.targets.values()) {
-      for (const like of yield* this.people({ ...target, plan: false })) {
-        if (decided.get(target.message.id) !== like.user.id) likes.push(like);
-      }
+      likes.push(...(yield* this.people({ ...target, plan: false })));
     }
     return likes;
   }

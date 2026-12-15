@@ -1,6 +1,7 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
 import type { ICommentSource, Listed, Listing, SourceEvent, Target } from '../source/interface';
+import type { WorkerReport } from '../source/discord-channel/worker';
 import type { Delivery } from '../t3';
 import type { KeptPlace } from '../watching';
 
@@ -79,6 +80,9 @@ export interface ICommentStore {
   untold(target: string): Effect.fn.Return<Option.Option<Delivery>, WatchStoreError>;
   recordTold(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 
+  /** Fence worker callbacks and save their post or recovery delivery in the same transaction. */
+  reportWorker(input: { readonly key: string; readonly report: WorkerReport; readonly tag: string; readonly at: number }):
+    Effect.fn.Return<{ readonly id: string } | { readonly refused: string } | { readonly waiting: string }, WatchStoreError>;
   /** Keeps a post to be made. The same again changes nothing and gives the same id. */
   addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;

@@ -35,6 +35,8 @@ export const SourceEvent = Schema.Struct({
   text: Schema.String,
   /** The file and line, or the text the comment is on. */
   where: Schema.NullOr(Schema.String),
+  /** A Discord proposal can explicitly refer back to this pending plan. */
+  discordPlan: Schema.optionalKey(Schema.String),
   /** The conversation so far, where whoever answers cannot read it themselves. */
   conversation: Schema.NullOr(Schema.Array(Schema.Struct({ author: Schema.String, text: Schema.String }))),
   /** The link a reply opens with, where the place doesn't thread replies. */

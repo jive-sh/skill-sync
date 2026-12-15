@@ -123,7 +123,7 @@ export const makeCommentWatch = (input: {
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
   const reply = async (words: { readonly key: string; readonly text: string }): Promise<Replied> => {
     const handed = await Effect.runPromise(handOver({ store, sources, tag, now })(words));
-    if ('refused' in handed) return handed;
+    if (!('id' in handed)) return handed;
     const until = Date.now() + REPLY_WAIT_MS;
     for (;;) {
       await post();

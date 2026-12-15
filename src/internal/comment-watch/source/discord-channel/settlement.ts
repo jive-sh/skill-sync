@@ -2,6 +2,7 @@ import { isPlan } from '../../protocol';
 import type { ThreadActivity } from '../interface';
 import { compareSnowflakes, type BaseMessage } from './api';
 import { isWritten, postsOf, wordsOf } from './messages';
+import { proposalBody, proposalPrefix } from './approval';
 
 export const checked = (message: BaseMessage): boolean =>
   message.reactions?.some((r) => r.me && r.emoji.id == null && r.emoji.name === '✅') === true;
@@ -39,13 +40,14 @@ export const threadComplete = (input: {
   }
   for (const post of postsOf({ messages, bot })) {
     const id = post.first.id;
+    if (post.byBot && plans.has(id)) continue;
     if (post.byBot && isPlan(wordsOf(post))) {
-      if (!plans.has(id)) return false;
-      continue;
+      const body = proposalBody(wordsOf(post));
+      if (!approvals.some((a) => body.startsWith(proposalPrefix(a.url)))) return false;
     }
     const known = post.byBot ? replies.get(id) : events.get(id);
     // A later request can have a conversational reply while the actual work is still outstanding.
-    if (!known || (compareSnowflakes(id, start) > 0 && known.kind !== 'plan approved')) return false;
+    if (!known || (compareSnowflakes(id, start) > 0 && known.kind !== 'plan approved' && !plans.has(known.reply!))) return false;
   }
   return true;
 };

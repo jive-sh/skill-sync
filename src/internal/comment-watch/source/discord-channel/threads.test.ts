@@ -685,18 +685,18 @@ test('one requester approves a plan, addendum, example and correction once throu
   const posted = await first.reply(key, plan);
   if (!('posted' in posted)) throw new Error('plan missing');
   const planId = discord.posted[0]!.id;
-  const revise = async (question: string, proposal: string) => {
+  const revise = async (question: string, proposal: string, heading = '') => {
     const message = discord.say({ channel: thread, text: question });
     await first.find();
     const target = commentKey({ channel: thread, message });
     await until('a follow-up delivery', () => first.told.keys().includes(target));
     expect(first.told.woken.at(-1)!.message).toContain(posted.posted);
-    expect(await first.reply(target, `- For [this plan](${posted.posted}), ${proposal}`)).toHaveProperty('posted');
+    expect(await first.reply(target, `${heading}- For [this plan](${posted.posted}), ${proposal}`)).toHaveProperty('posted');
     return discord.posted.at(-1)!.id;
   };
   const addendum = await revise('Which unit?', 'I propose seconds.');
   const example = await revise('Show an example.', 'I would show “3 seconds”.');
-  const correction = await revise('Use a suffix.', 'I will show “3s”.');
+  const correction = await revise('Use a suffix.', 'I will show “3s”.', '**Plan**\n');
   await first.find();
   await idle(first.watch, 'Deliver comments');
   first.told.faults.push('lost');
@@ -750,6 +750,10 @@ test('one requester approves a plan, addendum, example and correction once throu
     '🤖: Plan is approved, working on it...', expect.stringContaining('acceptance tests'),
   ]);
   expect(discord.posted.slice(4).every(({ id }) => discord.message(id)!.message_reference?.message_id === planId)).toBe(true);
+  await settle(second);
+  expect(discord.message(planId)!.bot_reactions.has('✅')).toBe(true);
+  for (const update of [addendum, example, correction]) expect(discord.message(update)!.bot_reactions.has('✅')).toBe(false);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(true);
 }, 90_000);
 
 test('only a confirmed failure resumes the same child once and fences late reports across a restart', async () => {

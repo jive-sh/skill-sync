@@ -41,7 +41,7 @@ export class SqliteSettlements implements ISettlements {
         'UPDATE comment_settlements SET finished_at = ?, outcome = ? WHERE work_id = ? AND post = ? AND finished_at IS NULL'),
       // The original question has the parent channel as its channel and the starter message as its thread.
       thread: db.query<ThreadActivity, [string]>(`WITH receipts AS (${receipts})
-        SELECT c.kind, c.post AS event, json_extract(c.ref, '$.message') AS message, p.posted_post AS reply,
+        SELECT c.kind, c.url, c.post AS event, json_extract(c.ref, '$.message') AS message, p.posted_post AS reply,
           r.post AS completion, r.marked_at AS marked, p.purpose
         FROM comments c LEFT JOIN receipts r ON r.work_id = c.key
         LEFT JOIN comment_posts p ON p.key = c.key AND p.refused IS NULL AND NOT EXISTS

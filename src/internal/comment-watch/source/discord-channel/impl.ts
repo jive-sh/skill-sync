@@ -14,18 +14,19 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
-import type { ICommentStore, WatchStoreError } from '../../store/interface';
-import { checked, threadComplete } from './settlement';
 import { afterOpening, EYES, isPlan, isReceipt } from '../../protocol';
 import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type CompletedPlan, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
-import { proposalPrefix } from './approval';
+import { proposalBody, proposalPrefix } from './approval';
 import { channelPermissions, DISCORD_PERMISSION, holds } from './permissions';
 import { discordLink, Snowflake, type DiscordChannelSettings } from './settings';
+import type * as Store from '../../store/interface';
+import type { CompletedPlan } from '../interface';
+import { checked, threadComplete } from './settlement';
 
 /** How far back a comment's conversation is read for the agent. */
 const CONVERSATION_DEPTH = 10;
@@ -442,7 +443,7 @@ export class DiscordChannelSource implements ICommentSource {
       const conversation = input.conversationOf(post.first);
       const words = wordsOf(post);
       // The author names the exact proposal. Proximity, a shared display name or the word “example” is insufficient.
-      const update = afterOpening(words).replace(/^\*\*Plan\*\*\r?\n/, '');
+      const update = proposalBody(words);
       const root = [...input.plans.values()].find((p) => p.channel === post.first.channel_id &&
         update.startsWith(proposalPrefix(this.link({ channel: input.channel, at: p.channel, message: p.message }))));
       if (root !== undefined) {
@@ -572,7 +573,7 @@ export class DiscordChannelSource implements ICommentSource {
     yield* this.api.react({ ...ref, emoji: '✅', reacted: true });
   }
 
-  *closePlanThread({ plan, store }: { plan: CompletedPlan; store: ICommentStore }): Effect.fn.Return<string, SourceFailure | WatchStoreError> {
+  *closePlanThread({ plan, store }: { plan: CompletedPlan; store: Store.ICommentStore }): Effect.fn.Return<string, SourceFailure | Store.WatchStoreError> {
     const { ref, channel, bot } = yield* this.planTarget(plan);
     const thread = ref.thread;
     if (!thread) return 'marked in channel';

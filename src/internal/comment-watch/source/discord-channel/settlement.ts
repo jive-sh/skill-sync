@@ -31,23 +31,30 @@ export const threadComplete = (input: {
   }
   const events = new Map(activity.map((a) => [a.event, a]));
   const replies = new Map(activity.map((a) => [a.reply, a]));
-  const start = approvals.filter((a) => a.purpose === 'acknowledgement').map((a) => a.reply!).sort(compareSnowflakes)[0];
-  if (!start || approvals.some((a) => byId.get(a.completion!)?.message_reference?.message_id !== a.message)) return false;
+  const starts = approvals.filter((a) => a.purpose === 'acknowledgement');
+  const firstPlan = [...plans].sort(compareSnowflakes)[0]!;
+  if (approvals.some((a) => byId.get(a.completion!)?.message_reference?.message_id !== a.message)) return false;
   for (const message of messages) {
     if (message.channel_id !== thread) return false;
     if (message.type === 21 && message.message_reference?.message_id === thread) continue;
     if (!isWritten(message)) return false;
   }
-  for (const post of postsOf({ messages, bot })) {
+  const posts = postsOf({ messages, bot });
+  const related = new Set(plans);
+  for (const post of posts) {
+    if (!post.byBot || plans.has(post.first.id)) continue;
+    const words = wordsOf(post);
+    const body = proposalBody(words);
+    if (starts.some((a) => compareSnowflakes(post.first.id, a.reply!) < 0 && body.startsWith(proposalPrefix(a.url)))) {
+      related.add(post.first.id);
+    } else if (isPlan(words)) return false;
+  }
+  for (const post of posts) {
     const id = post.first.id;
     if (post.byBot && plans.has(id)) continue;
-    if (post.byBot && isPlan(wordsOf(post))) {
-      const body = proposalBody(wordsOf(post));
-      if (!approvals.some((a) => body.startsWith(proposalPrefix(a.url)))) return false;
-    }
     const known = post.byBot ? replies.get(id) : events.get(id);
-    // A later request can have a conversational reply while the actual work is still outstanding.
-    if (!known || (compareSnowflakes(id, start) > 0 && known.kind !== 'plan approved' && !plans.has(known.reply!))) return false;
+    // Unrelated work can arrive and get a conversational reply even before the first worker claims its plan.
+    if (!known || (compareSnowflakes(id, firstPlan) > 0 && known.kind !== 'plan approved' && !related.has(known.reply!))) return false;
   }
   return true;
 };

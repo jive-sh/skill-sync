@@ -603,7 +603,7 @@ Discord unchanged.
 - **A checkmark means the work was verified.** **Comment watch › Settle plan** reads only verified receipts from
   `comment_completions`. After the completion reply lands, the bot adds ✅ to the original plan. The approval,
   conversation and replies stay intact. A start message or an ordinary reply saying “done” cannot trigger this.
-- **Discord Close Thread.** The bot [archives](https://docs.discord.com/developers/topics/threads#permissions)
+- **Discord Close Thread.** The bot [archives](https://docs.discord.com/developers/topics/threads#editing--deleting-threads)
   its own unlocked public thread only after every approved plan has a recorded checkmark and a verified reply
   is the latest message. It leaves channels, other owners’ threads and conversations with new or unfinished work
   alone. It never locks or deletes a thread. The creator can archive with Send Messages in Threads.

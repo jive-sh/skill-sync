@@ -600,11 +600,12 @@ export class DiscordChannelSource implements ICommentSource {
     if (channel.thread_metadata?.archived) return 'already archived';
     if (channel.thread_metadata?.locked) return 'left locked thread alone';
     const messages = yield* this.everyAfter({ channel: thread, after: thread });
-    const activity = yield* store.settlements.discordThread(thread);
-    if (!threadComplete({ messages, activity, bot, thread, plan: ref.message })) return 'left open for other work';
     // Likes do not change last_message_id. Check even those outside the rotating history window without advancing it.
     const cursor = yield* store.cursorOf(this.id);
     if (Option.isNone(cursor)) return 'left open without a watch cursor';
+    // Find commits events with its cursor. Read events second so a newly seen like cannot escape both checks.
+    const activity = yield* store.settlements.discordThread(thread);
+    if (!threadComplete({ messages, activity, bot, thread, plan: ref.message })) return 'left open for other work';
     const was = yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const reactions = new DiscordReactions(this.api, bot, was.reactions);
     yield* reactions.read({ channel: thread, parent: channel.parent_id!, through: '0', newer: messages });
@@ -615,10 +616,9 @@ export class DiscordChannelSource implements ICommentSource {
     const last = messages.at(-1)!;
     if (metadata?.archived) return 'already archived';
     // Use the post's Discord time, not the later time a lost receipt was recovered on this machine.
-    const postedAt = Number(BigInt(last.id) >> 22n) + Date.UTC(2015, 0, 1);
     if (!metadata || metadata.locked || latest.parent_id !== channel.parent_id || latest.last_message_id !== last.id ||
         metadata.archive_timestamp !== channel.thread_metadata?.archive_timestamp ||
-        !(Date.parse(metadata.archive_timestamp) <= postedAt)) {
+        !last.timestamp || !(Date.parse(metadata.archive_timestamp) <= Date.parse(last.timestamp))) {
       return 'left open after the thread changed';
     }
     const closed = yield* this.api.archive(thread);

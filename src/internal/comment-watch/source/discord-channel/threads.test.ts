@@ -680,7 +680,7 @@ test('a channel plan can be marked but a channel, another owner, an unrelated pa
   expect(discord.requests.filter((r) => r.method !== 'GET').map((r) => r.method)).toEqual(['PUT']);
 }, 30_000);
 
-const approvedThread = async () => {
+const approvedThread = async (input: { otherRequestBeforeClaim?: boolean } = {}) => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const current = await watching(discord);
@@ -693,6 +693,13 @@ const approvedThread = async () => {
   const approval = commentKey({ channel: thread, message: `${plan}/approved` });
   await until('approval', () => current.told.keys().includes(approval));
   await idle(current.watch, 'Deliver comments');
+  if (input.otherRequestBeforeClaim) {
+    const message = discord.say({ channel: thread, text: 'Please change the date as well.' });
+    await current.find();
+    const key = commentKey({ channel: thread, message });
+    await until('another request', () => current.told.keys().includes(key));
+    expect(await current.reply(key, '- I will look at the date.')).toHaveProperty('posted');
+  }
   expect(await current.reply(approval, workerStatus())).toHaveProperty('posted');
   return { discord, current, thread, plan, approval };
 };
@@ -764,6 +771,26 @@ test('a lost mark, refused archive and lost archive recover across restarts with
   expect(discord.posted).toHaveLength(3);
 }, 90_000);
 
+test('a follow-up during a rate limit stops the archive retry, including after a restart', async () => {
+  const { discord, current, thread, approval } = await approvedThread();
+  await current.reply(approval, completion('I showed elapsed time.'));
+  const closing = (r: Request) => r.method === 'PATCH';
+  discord.faults.push({ on: closing, does: { answer: () => {
+    discord.say({ channel: thread, text: 'Wait, I have a new request.' });
+    return Response.json({ message: 'Slow down' }, { status: 429, headers: { 'retry-after': '0' } });
+  } } });
+  await settle(current);
+  expect(stepRecords(current.folder, 'Check thread').at(-1)?.reason).toContain('429');
+  expect(await run(() => current.watch.store.settlements.pending())).toEqual([approval]);
+  open.splice(open.indexOf(current.watch), 1);
+  await current.watch.stop();
+  const restarted = await watching(discord, new FakeJev(), current.folder);
+  await settle(restarted);
+  expect(await run(() => restarted.watch.store.settlements.pending())).toEqual([]);
+  expect(discord.requests.filter(closing)).toHaveLength(1);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
+}, 60_000);
+
 test('two approved plans can finish in reverse order and the first completion cannot close over the other', async () => {
   const { discord, current, thread, plan, approval } = await approvedThread();
   const next = discord.say({ by: BOT_AUTHOR, channel: thread, text: '🤖: **Plan**\n- I will show the unit.' });
@@ -785,14 +812,15 @@ test('two approved plans can finish in reverse order and the first completion ca
   expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(true);
 }, 60_000);
 
-test.each(['new question', 'other plan', 'new like', 'locked', 'newest changed', 'reopened'])('keeps a thread open for %s', async (change) => {
-  const { discord, current, thread, plan, approval } = await approvedThread();
+test.each(['new question', 'answered request before claim', 'other plan', 'new like', 'locked', 'newest changed', 'reopened', 'missing time'])('keeps a thread open for %s', async (change) => {
+  const { discord, current, thread, plan, approval } = await approvedThread({ otherRequestBeforeClaim: change === 'answered request before claim' });
   if (change === 'new question') discord.say({ channel: thread, text: 'Can you change the date too?' });
   if (change === 'other plan') discord.say({ channel: thread, by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will change the date.' });
   if (change === 'new like') discord.react({ message: plan, emoji: '👍', by: SAM });
   await current.reply(approval, completion('I showed elapsed time.'));
   const metadata = discord.channels.get(thread)!.channel.thread_metadata;
   if (change === 'locked') metadata.locked = true;
+  if (change === 'missing time') delete discord.message(discord.posted.at(-1)!.id)!.timestamp;
   if (change === 'reopened') metadata.archive_timestamp = '2099-01-01T00:00:00Z';
   if (change === 'newest changed') {
     let checkedHistory = false;

@@ -168,7 +168,7 @@ export class FakeDiscord extends FakeService {
       const body = await request.json() as { name: string; auto_archive_duration?: number };
       const thread = {
         id: message.id, type: 11, guild_id: GUILD, parent_id: channelId, owner_id: BOT.id, name: body.name, last_message_id: null, message_count: 0, member_count: 1,
-        rate_limit_per_user: 0, flags: 0, thread_metadata: { archived: false, auto_archive_duration: body.auto_archive_duration ?? 1440, archive_timestamp: '2026-12-15T07:35:17.712Z', locked: false },
+        rate_limit_per_user: 0, flags: 0, thread_metadata: { archived: false, auto_archive_duration: body.auto_archive_duration ?? 1440, archive_timestamp: '2026-12-15T10:00:00.000000+00:00', locked: false },
       };
       this.channels.set(thread.id, { channel: thread, messages: [] });
       // Discord writes, in the bot's name, the thread's starter message, and its notice in the channel that the thread was started.

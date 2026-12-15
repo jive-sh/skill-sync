@@ -1,5 +1,5 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, and the command that replies there. Pure. */
-import { ACKNOWLEDGEMENT, AGENT_PREFIX, PLAN, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, AGENT_PREFIX, PLAN, SENTENCES_PER_BULLET, withoutTag } from './protocol';
 import { isOrderKind, type SourceEvent } from './source/interface';
 
 const quoted = (text: string) => (text.trim() === '' ? '> (no text)' : text.trim().split('\n').map((line) => `> ${line}`).join('\n'));
@@ -27,6 +27,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEv
       '- One that asks a question: reply with the answer.',
       `- One that asks for a change: don't make it yet. Reply with your plan, starting ${PLAN}, and stop. ${onPulls ? 'They react 👍 to approve it or 👎 to reject it' : 'They reply "yes" to approve it'}, and you are told which.`,
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
+      `- Keep it short: they review many replies at once. Write each bullet in at most ${SENTENCES_PER_BULLET} sentences, and link what it names (a heading, a file, a commit) instead of describing it. Say only what changes, never what stays as it is.`,
     ] : []),
     ...(kinds.has('plan approved') ? [
       `- plan approved: "${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Leave it as it is. Make the change your plan describes and push it. Then reply with the command under the item: "Done in <commit link>" and one sentence on what changed. Post no other reply.`,

@@ -126,12 +126,42 @@ export const asAgents = (input: { readonly text: string; readonly opening: strin
   return withoutTag({ text: [AGENT_PREFIX, ...(input.opening === null || words.startsWith(input.opening) ? [] : [input.opening]), words].join(' '), tag: input.tag });
 };
 
+/** The most sentences a bullet may hold: a person reviews many replies at once, and links carry the detail. */
+export const SENTENCES_PER_BULLET = 2;
+
+/** A line that starts a bullet: `-`, `*` or `+`, or a number and a dot or bracket. */
+const BULLET = /^\s*(?:[-*+]|\d+[.)])\s+/;
+
+/** The bullets of a text, each with the lines that continue it, up to a blank line or the next bullet. Pure. */
+export const bulletsOf = (text: string): ReadonlyArray<string> => {
+  const bullets: string[] = [];
+  let current: string[] | null = null;
+  for (const line of text.split('\n')) {
+    if (BULLET.test(line)) bullets.push((current = [line.replace(BULLET, '')]).join(' '));
+    else if (line.trim() === '') current = null;
+    else if (current !== null) { current.push(line.trim()); bullets[bullets.length - 1] = current.join(' '); }
+  }
+  return bullets;
+};
+
+/** Sentences in a bullet: the full stops, question and exclamation marks that end one, outside links and code. Pure. */
+export const sentencesIn = (bullet: string): number => {
+  const prose = bullet
+    .replace(/`[^`]*`/g, 'code')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/<?https?:\/\/\S+?>?(?=[\s)]|$)/g, 'link');
+  return Math.max(1, (prose.match(/[.!?]+(?=\s|$)/g) ?? []).length);
+};
+
 /** Why a reply is not one the protocol lets an agent post; none where it is. */
 export const replyRefusal = (text: string): string | null => {
   const words = text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
   if (words === '') return 'it is empty';
   const lines = words.split('\n');
-  return !words.startsWith(PLAN) && lines.some((line) => line.startsWith(PLAN)) ? `a plan is a reply of its own, starting ${PLAN}: post the answer first, then the plan` : null;
+  if (!words.startsWith(PLAN) && lines.some((line) => line.startsWith(PLAN))) return `a plan is a reply of its own, starting ${PLAN}: post the answer first, then the plan`;
+  const long = bulletsOf(words).find((bullet) => sentencesIn(bullet) > SENTENCES_PER_BULLET);
+  return long === undefined ? null
+    : `a bullet holds at most ${SENTENCES_PER_BULLET} sentences, and links what it names instead of describing it; this one holds ${sentencesIn(long)}: "${long.slice(0, 80)}${long.length > 80 ? '…' : ''}"`;
 };
 
 /** Two posts' words as a service may have given them back: formatting marks and spacing apart. */

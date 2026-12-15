@@ -163,6 +163,11 @@ test.each([
   { name: 'a plan in an answer', text: 'Because.\n\n**Plan**\nDo it.', refused: true },
   { name: 'nothing', text: '  \n', refused: true },
   { name: 'nothing but the prefix', text: '🤖: ', refused: true },
+  { name: 'a plan of two-sentence bullets', text: '**Plan**\n1. Make the titles bullets. Nest each line under its title.\n2. Delete the empty bullet.', refused: false },
+  { name: 'a plan with a three-sentence bullet', text: '**Plan**\n1. Make the titles bullets. Nest each line. Bold nothing.\n2. Delete it.', refused: true },
+  { name: 'a bullet whose third sentence runs onto the next line', text: '- One. Two.\n  Three.', refused: true },
+  { name: 'a bullet whose links and code hold dots', text: '- See [the tab](https://docs.google.com/a.b?x=1.2) and `a.b.c`. Point https://example.com/x.y at it.', refused: false },
+  { name: 'prose of many sentences outside bullets', text: 'One. Two. Three. Four.', refused: false },
 ])('$name is refused: $refused', ({ text, refused }) => {
   expect(replyRefusal(text) !== null).toBe(refused);
 });

@@ -1,0 +1,240 @@
+import { afterAll, expect, test } from 'bun:test';
+import { Effect, Option, Result } from 'effect';
+import fs from 'node:fs';
+import path from 'node:path';
+import { keyOf } from '../../key';
+import { sameWords } from '../../protocol';
+import type { Listing } from '../interface';
+import { DiscordApi } from './api';
+import { discordBotOf, saveBotToken } from './bot';
+import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from './fake-discord.test';
+import { DiscordChannelSource } from './impl';
+import { MAX_MESSAGE_LENGTH, splitForDiscord } from './messages';
+
+const PROJECT = 'a-project';
+const TOKEN = 'bot-token';
+const root = path.join(import.meta.dir, '../../../../../.synctest', `discord-${Date.now().toString(36)}`);
+afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
+
+/** A token file holding `token`, or none. */
+const tokenFile = (token: string | null) => {
+  fs.mkdirSync(root, { recursive: true });
+  const file = path.join(root, `token-${Math.random().toString(36).slice(2)}`);
+  if (token !== null) fs.writeFileSync(file, token + '\n', { mode: 0o600 });
+  return file;
+};
+const make = (input: { readonly discord?: FakeDiscord; readonly token?: string | null; readonly channels?: ReadonlyArray<string> } = {}) => {
+  const discord = input.discord ?? new FakeDiscord();
+  const file = tokenFile(input.token === undefined ? TOKEN : input.token);
+  const api = new DiscordApi({ client: discord.client(), tokenFile: file });
+  const source = new DiscordChannelSource({ channels: (input.channels ?? [CHANNEL.id]).map((channel) => ({ kind: 'discord-channel', channel, project: PROJECT })), tag: 'clanker' }, api);
+  return { discord, source, file };
+};
+const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
+const tried = <A, E>(effect: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.result(Effect.gen(effect)));
+const list = (source: DiscordChannelSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
+/** The cursor of a channel read up to the message just before the documented page. */
+const beforeThePage = JSON.stringify({ after: { [CHANNEL.id]: '1582300000000000000' }, looking: [] });
+const link = (message: string) => `https://discord.com/channels/${GUILD}/${CHANNEL.id}/${message}`;
+
+test("the documented page: only someone's message that mentions the bot is a comment, with each mention as a name", async () => {
+  const { source } = make({ discord: FakeDiscord.documented() });
+  const listing = await list(source, beforeThePage);
+  // Not the join, not the message the bot can't read, not the other bot's mention.
+  expect(listing.events.map((e) => e.event)).toEqual([{
+    key: keyOf({ of: 'discord', id: `${CHANNEL.id}/1582300000000000002` }), post: '1582300000000000002', kind: 'comment', title: '#agents', where: null,
+    text: '@clanker what does @Sam need for the release?', ref: JSON.stringify({ channel: CHANNEL.id, message: '1582300000000000002' }), url: link('1582300000000000002'),
+    target: { kind: 'project', id: PROJECT }, opening: null, acknowledgementLine: null,
+    conversation: [{ author: 'Alex', text: '@clanker what does @Sam need for the release?' }],
+  }]);
+  expect(listing.events.every((e) => !e.before)).toBe(true);
+  expect(listing.watched).toEqual([{ id: CHANNEL.id, kind: 'discord-channel', name: '#agents', link: `https://discord.com/channels/${GUILD}/${CHANNEL.id}`, missing: null, entries: [] }]);
+  expect(JSON.parse(listing.cursor).after).toEqual({ [CHANNEL.id]: '1582300000000000004' });
+});
+
+test('what is in a channel when it is first watched is not new, and the next read gives only what came after', async () => {
+  const { discord, source } = make({ discord: FakeDiscord.documented() });
+  const first = await list(source, null);
+  expect(first.events).toEqual([]);
+  const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
+  discord.say({ text: 'lunch?' });
+  const second = await list(source, first.cursor);
+  expect(second.events.map((e) => e.event.post)).toEqual([asked]);
+  expect((await list(source, second.cursor)).events).toEqual([]);
+});
+
+test('a reply that pings the bot is a comment, one that does not ping it is none, and a bot never is', async () => {
+  const { discord, source } = make();
+  const first = await list(source, null);
+  const answer = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: It is green.' });
+  const pinged = discord.say({ by: SAM, text: 'and the tests?', replyTo: answer });
+  discord.say({ by: SAM, text: 'thanks', replyTo: answer, ping: false });
+  discord.say({ by: OTHER_BOT, text: `<@${BOT.id}> echo`, replyTo: answer });
+  const [event, ...rest] = (await list(source, first.cursor)).events.map((e) => e.event);
+  expect(rest).toEqual([]);
+  expect(event).toMatchObject({ post: pinged, kind: 'comment', text: 'and the tests?', conversation: [{ author: 'agent', text: '🤖: It is green.' }, { author: 'Sam', text: 'and the tests?' }] });
+});
+
+test("a conversation reads up its chain of replies, and says so of a message the bot can't read", async () => {
+  const { discord, source } = make();
+  const first = await list(source, null);
+  const said = discord.say({ by: SAM, text: 'the deploy failed' });
+  const asked = discord.say({ text: `<@${BOT.id}> why?`, replyTo: said, ping: false });
+  const answer = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: The token expired.' });
+  discord.message(answer)!.message_reference = { message_id: asked };
+  discord.say({ text: 'which one?', replyTo: answer });
+  const events = (await list(source, first.cursor)).events.map((e) => e.event);
+  expect(events.map((e) => e.conversation!.map((p) => p.author))).toEqual([['Sam', 'Alex'], ['Sam', 'Alex', 'agent', 'Alex']]);
+  expect(events[0]!.conversation![0]!.text).toBe("(the bot can't read this message: it doesn't mention the bot)");
+});
+
+test('a "yes" in reply to the bot\'s plan approves that plan; a "yes" to anything else is a comment', async () => {
+  const { discord, source } = make();
+  const first = await list(source, null);
+  const asked = discord.say({ text: `<@${BOT.id}> rename the channel` });
+  const plan = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: **Plan** Rename #agents to #bots.' });
+  discord.message(plan)!.message_reference = { message_id: asked };
+  const yes = discord.say({ text: 'yes', replyTo: plan });
+  const other = discord.say({ text: `<@${BOT.id}> yes` });
+  const events = (await list(source, first.cursor)).events.map((e) => e.event);
+  expect(events.map((e) => ({ post: e.post, kind: e.kind, text: e.text }))).toEqual([
+    { post: asked, kind: 'comment', text: '@clanker rename the channel' },
+    { post: yes, kind: 'plan approved', text: '🤖: **Plan** Rename #agents to #bots.' },
+    { post: other, kind: 'comment', text: '@clanker yes' },
+  ]);
+});
+
+test('a reply is a Discord reply to the comment that pings no one else, split to Discord\'s length, and reads back as one post', async () => {
+  const { discord, source } = make();
+  const first = await list(source, null);
+  const asked = discord.say({ text: `<@${BOT.id}> write it all out` });
+  const [event] = (await list(source, first.cursor)).events.map((e) => e.event);
+  const words = `🤖: ${'a line of the answer @everyone\n'.repeat(100)}the end`;
+  const made = await run(() => source.reply(event!, words));
+  const posted = discord.botMessages();
+  expect(posted.length).toBe(2);
+  expect(posted.every((m) => m.message_reference?.message_id === asked && m.content.length <= MAX_MESSAGE_LENGTH)).toBe(true);
+  expect(discord.posted.every((p) => JSON.stringify((p.body as { allowed_mentions: unknown }).allowed_mentions) === '{"parse":[],"replied_user":true}')).toBe(true);
+  expect(made).toMatchObject({ post: posted[0]!.id, url: link(posted[0]!.id), mine: true });
+  const thread = await run(() => source.thread(event!));
+  expect(thread.map((p) => ({ post: p.post, mine: p.mine }))).toEqual([{ post: asked, mine: false }, { post: posted[0]!.id, mine: true }]);
+  // What post-once compares to find a post an earlier try made.
+  expect(sameWords(thread[1]!.text, words)).toBe(true);
+  const plan = await run(() => source.reply(event!, '🤖: **Plan** Do it.'));
+  expect((await run(() => source.thread(event!))).map((p) => p.post)).toEqual([asked, posted[0]!.id, plan.post]);
+});
+
+test('a reply to a message that is gone is refused, and posts nothing', async () => {
+  const { discord, source } = make();
+  const first = await list(source, null);
+  const asked = discord.say({ text: `<@${BOT.id}> hello` });
+  const [event] = (await list(source, first.cursor)).events.map((e) => e.event);
+  discord.channels.get(CHANNEL.id)!.messages.splice(discord.channels.get(CHANNEL.id)!.messages.findIndex((m) => m.id === asked), 1);
+  const got = await tried(() => source.reply(event!, '🤖: hi'));
+  expect(Result.isFailure(got) && got.failure._tag).toBe('Refused');
+  expect(discord.botMessages()).toEqual([]);
+  const thread = await tried(() => source.thread(event!));
+  expect(Result.isFailure(thread) && thread.failure.plain).toBe('the message is no longer in the channel');
+});
+
+test('👀 shows on each queued comment until its reply is recorded, through a restart, and never on one not queued here', async () => {
+  const { discord, source, file } = make();
+  const first = await list(source, null);
+  const asked = discord.say({ text: `<@${BOT.id}> one` });
+  const before = discord.say({ text: `<@${BOT.id}> not queued` });
+  const second = await list(source, first.cursor);
+  const key = keyOf({ of: 'discord', id: `${CHANNEL.id}/${asked}` });
+  const queued = new Set([key]);
+  const answered = new Set<string>();
+  const show = (s: DiscordChannelSource) => run(() => s.showReceived({ isQueued: (k) => queued.has(k), isAnswered: (k) => answered.has(k) }));
+  expect(await show(source)).toEqual({ changed: 1, failed: [] });
+  expect([...discord.message(asked)!.bot_reactions]).toEqual(['👀']);
+  expect([...discord.message(before)!.bot_reactions]).toEqual([]);
+  // A restarted daemon: a new source, from the cursor the store kept.
+  const restarted = new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id, project: PROJECT }], tag: 'clanker' }, new DiscordApi({ client: discord.client(), tokenFile: file }));
+  const third = await list(restarted, second.cursor);
+  expect(await show(restarted)).toEqual({ changed: 0, failed: [] });
+  answered.add(key);
+  const fourth = await list(restarted, third.cursor);
+  expect(await show(restarted)).toEqual({ changed: 1, failed: [] });
+  expect([...discord.message(asked)!.bot_reactions]).toEqual([]);
+  // Seen right, it is looked at no more.
+  const fifth = await list(restarted, fourth.cursor);
+  expect(JSON.parse(fifth.cursor).looking).toEqual([]);
+});
+
+test('a channel the bot may not read, or is not in, says why, and the others are read', async () => {
+  const discord = new FakeDiscord();
+  discord.channels.set('42', { channel: { ...CHANNEL, id: '42', name: 'secret' }, messages: [] });
+  discord.forbidden.add('42');
+  const { source } = make({ discord, channels: [CHANNEL.id, '42', '43'] });
+  const first = await list(source, null);
+  expect(first.watched.map((p) => [p.id, p.missing])).toEqual([
+    [CHANNEL.id, null],
+    ['42', "the bot can't read this channel: it needs View Channel and Read Message History there"],
+    ['43', "the channel is not there, or the bot isn't in it"],
+  ]);
+  discord.forbidden.delete('42');
+  discord.say({ channel: '42', text: `<@${BOT.id}> from before the bot could read it` });
+  // Readable at last: what is there is from before.
+  const second = await list(source, first.cursor);
+  expect(second.events).toEqual([]);
+  discord.say({ channel: '42', text: `<@${BOT.id}> now` });
+  expect((await list(source, second.cursor)).events.map((e) => e.event.title)).toEqual(['#secret']);
+});
+
+test('more messages than one listing gives are all read', async () => {
+  const { discord, source } = make();
+  const first = await list(source, null);
+  for (let i = 0; i < 250; i++) discord.say({ text: i % 50 === 0 ? `<@${BOT.id}> number ${i}` : `chatter ${i}` });
+  expect((await list(source, first.cursor)).events.map((e) => e.event.text)).toEqual([0, 50, 100, 150, 200].map((i) => `@clanker number ${i}`));
+});
+
+test("a limit reached is waited out as Discord's answer says, and read again", async () => {
+  const { discord, source } = make();
+  const first = await list(source, null);
+  discord.say({ text: `<@${BOT.id}> hi` });
+  discord.limited = 2;
+  expect((await list(source, first.cursor)).events.length).toBe(1);
+});
+
+test('no token says where to set one, and a token Discord refuses says to set a new one', async () => {
+  const none = await tried(() => make({ token: null }).source.newSince(Option.none()));
+  expect(Result.isFailure(none) && none.failure).toMatchObject({ _tag: 'SignInExpired' });
+  expect(Result.isFailure(none) && none.failure.plain).toStartWith('Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in ');
+  const { source, file } = make({ token: 'a-token-discord-refuses' });
+  const refused = await tried(() => source.newSince(Option.none()));
+  expect(Result.isFailure(refused) && refused.failure.plain).toBe(`Discord refused the bot token in ${file}: set a new one on the skill-sync dashboard`);
+});
+
+test('the bot the dashboard shows: none, who Discord says it is, or why Discord refuses it', async () => {
+  const discord = new FakeDiscord();
+  const of = (file: string) => run(() => discordBotOf({ client: discord.client(), tokenFile: file }));
+  expect(await of(path.join(root, 'no-such-token'))).toEqual({ state: 'none' });
+  expect(await of(tokenFile(TOKEN))).toEqual({ state: 'valid', name: 'Jive', applicationId: '1535369508280078396' });
+  expect((await of(tokenFile('refused'))).state).toBe('invalid');
+});
+
+test('a token from the dashboard is kept readable by its user alone, and what is no token is refused', () => {
+  const file = path.join(root, 'kept', 'comment-watch-discord-token');
+  // Shaped to pass the check, not as a real token is: push protection refuses one that looks real.
+  const token = `not-a-real-bot-token.${'x'.repeat(50)}`;
+  Effect.runSync(saveBotToken({ file, token: `  ${token}\n` }));
+  expect(fs.readFileSync(file, 'utf8')).toBe(token + '\n');
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  for (const junk of ['', 'short', `${token} and more`, `${token}\nsecond line`]) expect(Result.isFailure(Effect.runSync(Effect.result(saveBotToken({ file, token: junk }))))).toBe(true);
+  expect(fs.readFileSync(file, 'utf8')).toBe(token + '\n');
+});
+
+test.each([
+  { name: 'short text', text: 'hello', parts: ['hello'] },
+  { name: 'at a line break', text: `${'a'.repeat(1500)}\n${'b'.repeat(1000)}`, parts: ['a'.repeat(1500), 'b'.repeat(1000)] },
+  { name: 'at a space', text: `${'a'.repeat(1999)} ${'b'.repeat(10)}`, parts: ['a'.repeat(1999), 'b'.repeat(10)] },
+  { name: 'anywhere, but never inside a character', text: `${'a'.repeat(1999)}😀${'b'.repeat(10)}`, parts: ['a'.repeat(1999), `😀${'b'.repeat(10)}`] },
+])('split for Discord: $name', ({ text, parts }) => {
+  expect(splitForDiscord(text)).toEqual(parts);
+});
+
+test('every name used is one the documented page holds', () => {
+  expect([ALEX.id, SAM.id]).toEqual(['100000000000000001', '200000000000000002']);
+});

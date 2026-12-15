@@ -65,7 +65,7 @@ export class GitHubPullRequestsSource implements ICommentSource {
     this.repositories = distinct(set.pairs.map((p) => p.repository));
     this.authors = distinct(set.pairs.map((p) => p.author));
     this.settings = this.repositories.map((r) => this.place({ repository: r, name: r, link: `https://github.com/${r}`, missing: null, entry: (a) => ({ id: a.toLowerCase(), name: a, link: `https://github.com/${a}`, missing: null, pulls: [], coveredBy: null }) }));
-    this.api = new HttpApi({ service: SERVICE, origin: ORIGIN, headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2026-03-10', 'user-agent': 'comment-watch' }, ...deps });
+    this.api = new HttpApi({ service: SERVICE, origin: ORIGIN, scheme: 'Bearer', headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2026-03-10', 'user-agent': 'comment-watch' }, ...deps });
   }
 
   *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {

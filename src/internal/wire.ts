@@ -298,13 +298,39 @@ export type DaemonMessage =
   /** Every account on the machine, sent on connecting and whenever a number changes. The hub drops entries in the shape daemons before 0.5.0 sent. */
   | { readonly type: "usage"; readonly accounts: ReadonlyArray<AccountUsage> }
   /** The machine's skill refinement workflow, sent on connecting and whenever what the dashboard draws changes. */
-  | { readonly type: "refinement"; readonly refinement: Refinement };
+  | { readonly type: "refinement"; readonly refinement: Refinement }
+  /** The Discord bot the comment watch reads and answers as, sent on connecting and after the dashboard sets its token. */
+  | { readonly type: "discordBot"; readonly bot: DiscordBot };
+
+/**
+ * The machine's Discord bot, as Discord says it is now: none set, the bot its token belongs to (with the application id an
+ * invite link names), or why Discord refuses it. Never the token.
+ */
+export type DiscordBot =
+  | { readonly state: "none" }
+  | { readonly state: "valid"; readonly name: string; readonly applicationId: string }
+  | { readonly state: "invalid"; readonly reason: string };
+
+/** Whether text has the shape of a Discord bot token: what the dashboard sends and the daemon keeps. */
+export const isDiscordBotToken = (token: string): boolean => /^[A-Za-z0-9._-]{50,200}$/.test(token);
+
+/**
+ * What the comment watch's bot needs in a channel: View Channel (1 << 10), Send Messages (1 << 11), Add Reactions (1 << 6)
+ * for its 👀, and Read Message History (1 << 16), as Discord's permission bits.
+ */
+export const DISCORD_BOT_PERMISSIONS = (1 << 10) | (1 << 11) | (1 << 6) | (1 << 16);
+
+/** The link that adds a bot to a Discord server with what the watch needs; the person picks the server. */
+export const discordInviteLink = (applicationId: string): string =>
+  `https://discord.com/oauth2/authorize?client_id=${encodeURIComponent(applicationId)}&scope=bot&permissions=${DISCORD_BOT_PERMISSIONS}`;
 
 /** Hub → daemon. `prefs` replaces what syncs; `changed` means another write landed on the server; `setLimit` comes from the dashboard. */
 export type HubToDaemon =
   | { readonly type: "prefs"; readonly folders: ReadonlyArray<FolderPrefs> }
   | { readonly type: "changed" }
-  | ({ readonly type: "setLimit" } & LimitChange);
+  | ({ readonly type: "setLimit" } & LimitChange)
+  /** A Discord bot token from the dashboard: the daemon keeps it with its other credentials, checks it, and reports `discordBot`. */
+  | { readonly type: "setDiscordBotToken"; readonly token: string };
 
 /** Which of a workflow's two limits a dashboard control sets: how many runs it keeps going, or how many may be on an agent at once. */
 export type LimitName = "runs" | "agents";
@@ -374,6 +400,8 @@ export interface MachineView {
   readonly daemonVersion: string | null;
   readonly lastSeen: number | null;
   readonly folders: ReadonlyArray<FolderView>;
+  /** Its daemon's Discord bot as it last reported it; null while offline, or when the daemon is too old to say. */
+  readonly discordBot: DiscordBot | null;
 }
 
 /** A skill on the synced list, as the server holds it: the version every enabled folder converges on. */
@@ -441,4 +469,13 @@ export type DashboardMessage =
   /** An empty name restores the machine name. */
   | { readonly type: "renameMachine"; readonly machine: string; readonly name: string }
   /** A limit of a machine's workflow, passed to that machine's daemon. */
-  | ({ readonly type: "setLimit"; readonly machine: string } & LimitChange);
+  | ({ readonly type: "setLimit"; readonly machine: string } & LimitChange)
+  /** A Discord bot token for one machine, passed to its daemon and kept nowhere on the way. */
+  | { readonly type: "setDiscordBotToken"; readonly machine: string; readonly token: string };
+
+/** Hub → the dashboard that sent a token: it reached no daemon, and nothing kept it. */
+export interface DiscordBotTokenNotDelivered {
+  readonly type: "discordBotTokenNotDelivered";
+  readonly machine: string;
+  readonly reason: string;
+}

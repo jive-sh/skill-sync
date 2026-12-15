@@ -10,6 +10,7 @@ import { DaemonControl, type DaemonError, type IDaemonControl } from "./daemon-c
 import type { WatchChange } from "./comment-watch/settings";
 import type { ListedSkill } from "./wire";
 import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
+import { channelOfLink } from "./comment-watch/source/discord-channel/settings";
 import { watchingLines } from "./comment-watch/watched";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 
@@ -148,6 +149,16 @@ export const skillSync = Cli.make("skill-sync", {
         yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page, project });
       },
     }),
+    channel: Cli.command({
+      description: "watch a Discord channel for messages that mention this machine's bot: `skill-sync watch channel <channel link or id> <T3 project id>`. The project's command thread answers them. Watched again with another project, that project answers from then on",
+      *run({ args }) {
+        const [link, project] = args;
+        if (link === undefined || project === undefined || args.length > 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch channel <channel link or id> <T3 project id>", exitCode: 2 });
+        const channel = channelOfLink(link);
+        if (channel._tag === "None") return yield* new Cli.CliError({ message: `${link} is not a Discord channel link or id: copy it with Copy Link on the channel`, exitCode: 2 });
+        yield* runWatchChange({ action: "watch", kind: "channel", channel: channel.value, project });
+      },
+    }),
   },
 
   unwatch: {
@@ -178,10 +189,23 @@ export const skillSync = Cli.make("skill-sync", {
           : Cli.command({ description: "not a page", *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
       },
     }),
+    channel: Cli.choose({
+      description: "stop watching a Discord channel, by its link or its id",
+      *choices() {
+        const places = yield* placesForTab;
+        return places.flatMap((place) => (place.kind === "discord-channel" ? [place.channel] : []));
+      },
+      next: (link) => {
+        const channel = channelOfLink(link);
+        return channel._tag === "Some"
+          ? watchCommand({ action: "unwatch", kind: "channel", channel: channel.value })
+          : Cli.command({ description: "not a channel", *run() { return yield* new Cli.CliError({ message: `${link} is neither a Discord channel link nor a channel id`, exitCode: 2 }); } });
+      },
+    }),
   },
 
   watching: Cli.command({
-    description: "list the Google Docs subtabs, GitHub pull requests and Confluence pages this machine's daemon is watching for comments, and when each was last read",
+    description: "list the Google Docs subtabs, GitHub pull requests, Confluence pages and Discord channels this machine's daemon is watching for comments, and when each was last read",
     flags: { json: Cli.flag.boolean({ description: "print the same as JSON" }) },
     *run({ flags }) {
       // Never starts a daemon: one just started would show what it is about to read, not what was being watched.
@@ -340,6 +364,7 @@ function watchCommand(change: WatchChange) {
 /** What a watch change names, in the words the command prints. */
 const changeTarget = (change: WatchChange): string => {
   if (change.kind === "doc") return change.document;
+  if (change.kind === "channel") return "Discord channel " + change.channel + (change.action === "watch" ? ", answered by project " + change.project : "");
   if (change.kind === "pr") return change.repository + " by " + change.author + (change.action === "watch" ? ", passed on by project " + change.project : "");
   return "Confluence page " + change.page + (change.site === undefined ? "" : " on " + change.site) + (change.action === "watch" ? ", answered by project " + change.project : "");
 };

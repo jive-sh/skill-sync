@@ -7,6 +7,16 @@ import type { ISignIn } from './sign-in';
 const CALL_LIMIT = '30 seconds';
 /** Answers kept to ask the service only whether they changed: the newest this many. */
 const ANSWERS_KEPT = 500;
+/** A 429 that says to wait no longer than this is waited out and asked again, this many times at most; a longer one fails. */
+const LIMIT_WAIT_MAX_SECONDS = 30;
+const LIMIT_WAITS_MAX = 3;
+
+/** The seconds a 429 says to wait, by its `retry-after` header in seconds; none where it names no wait this waits out. Pure. */
+export const limitWaitSeconds = (input: { readonly status: number; readonly headers: Readonly<Record<string, string | undefined>> }): number | undefined => {
+  if (input.status !== 429) return undefined;
+  const seconds = Number(input.headers['retry-after']);
+  return Number.isFinite(seconds) && seconds >= 0 && seconds <= LIMIT_WAIT_MAX_SECONDS ? seconds : undefined;
+};
 
 /** Google's words for a limit reached, which it answers with 403; GitHub's are in its headers, or say "rate limit". */
 const LIMIT_WORDS = /rate ?limit|quota|userRateLimitExceeded|dailyLimitExceeded|RESOURCE_EXHAUSTED/i;
@@ -34,6 +44,8 @@ export class HttpApi {
     readonly service: string;
     /** The only origin the token is ever sent to. */
     readonly origin: string;
+    /** How the token is sent in `authorization`: an OAuth token as `Bearer`, a Discord bot's as `Bot`. */
+    readonly scheme: 'Bearer' | 'Bot';
     readonly headers: Readonly<Record<string, string>>;
     readonly client: HttpClient.HttpClient;
     readonly signIn: ISignIn;
@@ -59,22 +71,37 @@ export class HttpApi {
     return yield* this.decoded({ json: yield* this.jsonOf(response), headers: response.headers }, schema);
   }
 
-  /** Sends it signed in. A token the service refuses is asked for again once: it can run out while it is kept. */
+  /** A request whose answer says nothing but that it was done, such as adding or taking off a reaction. */
+  *act(call: { readonly method: 'PUT' | 'DELETE'; readonly url: string }): Effect.fn.Return<void, SourceFailure> {
+    yield* this.request(HttpClientRequest.make(call.method)(call.url));
+  }
+
+  /**
+   * Sends it signed in. A token the service refuses is asked for again once: it can run out while it is kept. A limit reached
+   * whose answer says how soon to ask again is waited out, so a service that bans callers who ask again too soon never does.
+   */
   private *request(request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<HttpClientResponse.HttpClientResponse, SourceFailure> {
-    const { service, origin, headers, client, signIn } = this.input;
+    const { service, origin, scheme, headers, client, signIn } = this.input;
     if (new URL(request.url).origin !== origin) return yield* Effect.fail(new Refused({ service, reason: `${new URL(request.url).origin} is not ${origin}, the one place its sign-in is for`, status: null, plain: `${service} pointed somewhere else` }));
-    for (const fresh of [false, true]) {
+    let fresh = false;
+    for (let waits = 0; ;) {
       const token = yield* signIn.token({ fresh });
       const response = yield* pipe(
-        client.execute(pipe(request, HttpClientRequest.bearerToken(token), HttpClientRequest.setHeaders(headers))),
+        client.execute(pipe(request, HttpClientRequest.setHeader('authorization', `${scheme} ${token}`), HttpClientRequest.setHeaders(headers))),
         Effect.mapError((e) => new ServiceUnavailable({ service, reason: e.message, plain: `${service} can't be reached` })),
         Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service, reason: `no answer within ${CALL_LIMIT}`, plain: `${service} didn't answer` })) }),
       );
       if ((response.status >= 200 && response.status < 300) || response.status === 304) return response;
+      const wait = limitWaitSeconds(response);
+      if (wait !== undefined && waits < LIMIT_WAITS_MAX) {
+        waits += 1;
+        yield* Effect.sleep(`${Math.ceil(wait * 1000)} millis`);
+        continue;
+      }
       const failure = failureOf({ service, status: response.status, headers: response.headers, text: yield* Effect.orElseSucceed(response.text, () => '') });
       if (failure._tag !== 'SignInExpired' || fresh) return yield* Effect.fail(failure);
+      fresh = true;
     }
-    return yield* Effect.die('unreachable: the second try returns or fails');
   }
 
   /** The answer's JSON. A body that ends early says nothing about the request: for a post, it may have landed. */

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { changeSettings, changedSettings, decodeSettings, readSettings, type CommentWatchSettings } from './settings';
 import { pageOfLink } from './source/confluence-page/settings';
+import { channelOfLink } from './source/discord-channel/settings';
 
 const doc = { kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['print-token', '--for', 'it'] };
 const pulls = { kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: ['an-author'], project: 'a-project' };
@@ -15,7 +16,7 @@ test('a Doc and pull requests, read as written', () => {
 
 test('what is wrong is said of the source it is wrong with', () => {
   const why = (raw: unknown) => { const r = Effect.runSync(Effect.result(decodeSettings(raw))); return Result.isFailure(r) ? r.failure : ''; };
-  expect(why({ sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence");
+  expect(why({ sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence, discord-channel");
   expect(why({ sources: [doc, { ...pulls, author: 'x' }] })).toStartWith('source 2 (github-pull-requests): ');
 });
 
@@ -125,5 +126,63 @@ describe('watching and unwatching a Confluence page', () => {
     expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'page', site: SITE, page: '1', project: 'p' }))).toBe(false);
     expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ endpoint: 'https://example.invalid', commentWatch: { tag: 'robin', sources: [doc, { kind: 'confluence', site: SITE, pages: [{ page: '1', project: 'p' }] }] } });
     expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'page', site: SITE + '/wiki', page: '1', project: 'p' }))))).toBe(true);
+  });
+});
+
+const channel = { kind: 'discord-channel', channel: '1582289554248048710', project: 'a-project' };
+
+test('a Discord channel, read as written, beside the other kinds', () => {
+  expect(Effect.runSync(decodeSettings({ sources: [doc, pulls, pages, channel] })).sources).toEqual([doc, pulls, pages, channel] as never);
+});
+
+test.each([
+  { name: 'a channel that is no id', raw: { sources: [{ ...channel, channel: '#agents' }] } },
+  { name: 'a channel with no project', raw: { sources: [{ kind: channel.kind, channel: channel.channel }] } },
+  { name: 'a mistyped key', raw: { sources: [{ ...channel, guild: '849540881090347008' }] } },
+  { name: 'a token in the settings', raw: { sources: [{ ...channel, token: 'a-token' }] } },
+  { name: 'a channel named twice', raw: { sources: [channel, { ...channel, project: 'another' }] } },
+])('Discord settings refuse $name', ({ raw }) => {
+  expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings(raw))))).toBe(true);
+});
+
+test.each([
+  { name: 'a channel link', link: 'https://discord.com/channels/849540881090347008/1582289554248048710' },
+  { name: 'a message link', link: 'https://discord.com/channels/849540881090347008/1582289554248048710/1582300000000000002' },
+  { name: 'a direct message link', link: 'https://discord.com/channels/@me/1582289554248048710' },
+  { name: 'a link from the PTB client', link: 'https://ptb.discord.com/channels/849540881090347008/1582289554248048710' },
+  { name: 'a bare id', link: '1582289554248048710' },
+])('the channel in $name', ({ link }) => {
+  expect(channelOfLink(link)).toEqual(Option.some('1582289554248048710'));
+});
+
+test.each([
+  { name: 'a server link', link: 'https://discord.com/channels/849540881090347008' },
+  { name: 'another site', link: 'https://discord.example.com/channels/1/2' },
+  { name: 'an http link', link: 'http://discord.com/channels/1/2' },
+  { name: 'a channel name', link: '#agents' },
+])('$name is no channel', ({ link }) => {
+  expect(channelOfLink(link)).toEqual(Option.none());
+});
+
+describe('watching and unwatching a Discord channel', () => {
+  const none: CommentWatchSettings = { tag: 'clanker', sources: [doc] as never };
+  test('watching adds it, the same again changes nothing, and another project takes it over', () => {
+    const one = changedSettings(none, { action: 'watch', kind: 'channel', channel: '1', project: 'p' });
+    expect(one.sources).toEqual([doc, { kind: 'discord-channel', channel: '1', project: 'p' }] as never);
+    expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1', project: 'p' })).toBe(one);
+    expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1', project: 'q' }).sources).toEqual([doc, { kind: 'discord-channel', channel: '1', project: 'q' }] as never);
+  });
+  test('unwatching takes it out, and one not watched changes nothing', () => {
+    const two = changedSettings(changedSettings(none, { action: 'watch', kind: 'channel', channel: '1', project: 'p' }), { action: 'watch', kind: 'channel', channel: '2', project: 'p' });
+    expect(changedSettings(two, { action: 'unwatch', kind: 'channel', channel: '1' }).sources).toEqual([doc, { kind: 'discord-channel', channel: '2', project: 'p' }] as never);
+    expect(changedSettings(two, { action: 'unwatch', kind: 'channel', channel: '3' })).toBe(two);
+  });
+  test('a watch change is saved in the file, beside what is there', () => {
+    fs.mkdirSync(root, { recursive: true });
+    const file = path.join(root, 'channels.json');
+    fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', commentWatch: { sources: [doc] } }), { mode: 0o600 });
+    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'channel', channel: '1582289554248048710', project: 'p' }))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch.sources).toEqual([doc, { kind: 'discord-channel', channel: '1582289554248048710', project: 'p' }]);
+    expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'channel', channel: 'general', project: 'p' }))))).toBe(true);
   });
 });

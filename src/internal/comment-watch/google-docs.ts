@@ -31,7 +31,7 @@ export class GoogleDocs {
 
   *list(): Effect.fn.Return<ReadonlyArray<DriveDoc>, string, HttpClient.HttpClient> {
     const { client, signIn, quotaProject } = yield* this.connection();
-    const api = new HttpApi({ client, signIn, service: 'Google Drive', origin: DRIVE, headers: quotaProject === undefined ? {} : { 'x-goog-user-project': quotaProject } });
+    const api = new HttpApi({ client, signIn, service: 'Google Drive', origin: DRIVE, scheme: 'Bearer', headers: quotaProject === undefined ? {} : { 'x-goog-user-project': quotaProject } });
     const query = new URLSearchParams({
       q: "mimeType = 'application/vnd.google-apps.document' and trashed = false",
       pageSize: '100',

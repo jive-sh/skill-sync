@@ -1,0 +1,8 @@
+{
+  "path": "/api/v10/oauth2/applications/@me",
+  "json": {
+    "id": "1535369508280078396", "name": "Jive", "icon": null, "description": "", "bot_public": true,
+    "bot_require_code_grant": false, "verify_key": "0000000000000000000000000000000000000000000000000000000000000000",
+    "flags": 0, "bot": { "id": "1535369508280078396", "username": "Jive", "discriminator": "0", "bot": true }
+  }
+}

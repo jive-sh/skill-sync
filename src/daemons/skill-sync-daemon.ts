@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { autoUpgrade, exitWhenUninstalled } from "jive-abstract-library";
 import { Effect } from "effect";
-import { FetchHttpClient, type HttpClient } from "effect/http";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import { name, version } from "../../package.json";
 import {
   CONFIG_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken, stateFor,
@@ -22,6 +22,8 @@ import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { changeSettings, type WatchChange } from "../internal/comment-watch/settings";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
+import { discordBotOf, saveBotToken } from "../internal/comment-watch/source/discord-channel/bot";
+import { botTokenFile } from "../internal/comment-watch/source/discord-channel/settings";
 import {
   DAEMON_VERSION_HEADER, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
   type ListSkillsResponse, type Refinement,
@@ -189,6 +191,7 @@ function connect(): void {
     reportUsage();
     reportedRefinement = "";
     void reportRefinement();
+    void reportDiscordBot().catch((cause) => console.error(`discord: the bot could not be checked: ${describeError(cause)}`));
   };
   ws.onmessage = (event) => {
     const data = String(event.data);
@@ -200,6 +203,7 @@ function connect(): void {
     if (message.type === "prefs") applyPrefs(message.folders);
     if (message.type === "changed") void runCycle();
     if (message.type === "setLimit") setRefinementLimit(message);
+    if (message.type === "setDiscordBotToken") setDiscordBotToken(message.token);
   };
   ws.onclose = () => {
     if (socket === ws) socket = undefined;
@@ -373,16 +377,19 @@ async function useWatch<A>(use: (watch: CommentWatch) => Promise<A>): Promise<A>
   }
 }
 
+/** Stops the running watch once what it is doing is done, and starts it again on what the settings and credentials say now. */
+async function restartWatch(previous: CommentWatch): Promise<void> {
+  await Promise.allSettled(activeWatchRequests);
+  await previous.stop?.();
+  currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
+}
+
 function changeWatch(change: WatchChange, reply: Reply): void {
   const edit = edited.then(async () => {
     const previous = await currentWatch;
     const changed = await Effect.runPromise(changeSettings(CONFIG_PATH, change));
     // A repeat also retries a reload that previously failed.
-    if (changed || previous.notWatching !== null) {
-      await Promise.allSettled(activeWatchRequests);
-      await previous.stop?.();
-      currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
-    }
+    if (changed || previous.notWatching !== null) await restartWatch(previous);
     const state = await currentWatch;
     const unavailable = state.notWatching !== null && (await state.watching()).state === "not watching" ? state.notWatching : null;
     reply.send({ type: "watchChanged", changed, unavailable });
@@ -390,6 +397,32 @@ function changeWatch(change: WatchChange, reply: Reply): void {
   edited = edit.catch((cause) => {
     reply.send({ type: "error", message: describeError(cause) });
   });
+}
+
+const discordTokenFile = botTokenFile(watchOptions.home);
+
+/** Tells the hub who the kept Discord bot token belongs to, as Discord says now; never the token. */
+async function reportDiscordBot(): Promise<void> {
+  const bot = await Effect.runPromise(Effect.provide(
+    Effect.gen(function* () { return yield* discordBotOf({ client: yield* HttpClient.HttpClient, tokenFile: discordTokenFile }); }),
+    FetchHttpClient.layer,
+  ));
+  if (bot.state === "invalid") console.error(`discord: the kept bot token does not work: ${bot.reason}`);
+  socket?.send(JSON.stringify({ type: "discordBot", bot } satisfies DaemonMessage));
+}
+
+/** A Discord bot token from the dashboard: kept beside the other credentials, checked, and read by a restarted comment watch. */
+function setDiscordBotToken(token: string): void {
+  const saved = Effect.runSync(Effect.result(saveBotToken({ file: discordTokenFile, token })));
+  if (saved._tag === "Failure") {
+    console.error(`discord: the bot token from the dashboard was not kept: ${saved.failure}`);
+    socket?.send(JSON.stringify({ type: "discordBot", bot: { state: "invalid", reason: saved.failure } } satisfies DaemonMessage));
+    return;
+  }
+  console.log(`discord: kept the bot token from the dashboard in ${discordTokenFile}`);
+  void reportDiscordBot().catch((cause) => console.error(`discord: the bot could not be checked: ${describeError(cause)}`));
+  // The watch reads which bot it is as it starts.
+  edited = edited.then(async () => restartWatch(await currentWatch)).catch((cause) => console.error(`discord: the comment watch did not restart: ${describeError(cause)}`));
 }
 
 /** What it is watching, for the CLI and its completion. */

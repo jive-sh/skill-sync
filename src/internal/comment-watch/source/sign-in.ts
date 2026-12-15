@@ -1,5 +1,6 @@
-/** The signed-in account of one source: its access token, from the command its settings name, kept a few minutes. */
-import { Effect } from 'effect';
+/** The signed-in account of one source: its token, from the command its settings name, kept a few minutes, or from a file of its own. */
+import { Effect, Result } from 'effect';
+import fs from 'node:fs';
 import { findCommand, runCommand } from '../../agents/command';
 import { SignInExpired } from './interface';
 
@@ -41,5 +42,20 @@ export class CommandSignIn implements ISignIn {
     }
     this.kept = { token, at: Date.now() };
     return token;
+  }
+}
+
+/**
+ * A token kept in a file of its own on this machine, such as a Discord bot's, which no command prints: read on every request,
+ * so a token written there is used from the next one, and never kept here.
+ */
+export class FileSignIn implements ISignIn {
+  constructor(private readonly input: { readonly service: string; readonly file: string; readonly missing: string }) {}
+
+  *token(): Effect.fn.Return<string, SignInExpired> {
+    const { service, file, missing } = this.input;
+    const read = yield* Effect.result(Effect.try(() => fs.readFileSync(file, 'utf8').trim()));
+    if (Result.isFailure(read) || read.success === '') return yield* Effect.fail(new SignInExpired({ service, reason: `${file} holds no token`, plain: missing }));
+    return read.success;
   }
 }

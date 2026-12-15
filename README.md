@@ -27,6 +27,8 @@ skill-sync unwatch pr <owner/repo> <author>  stop watching that repository and a
 skill-sync unwatch doc <document-id>        stop watching the entire Google Doc
 skill-sync watch page <page-link> <project>  watch a Confluence page's comments, a draft included, answered by that T3 project
 skill-sync unwatch page <page-link>          stop watching that Confluence page (or give its ID to stop on every site)
+skill-sync watch channel <channel-link> <project>  watch a Discord channel for messages that mention this machine's bot, answered by that T3 project
+skill-sync unwatch channel <channel-link>    stop watching that Discord channel (its link or its ID)
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
 skill-sync upgrade   upgrade with the package manager that installed it
@@ -308,7 +310,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 
 ## Comment watch
 
-Leave a comment on a pull request, in a Google Doc or on a Confluence page, and an agent answers it there. On a machine whose settings name
+Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord channel, and an agent answers it there. On a machine whose settings name
 somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it once to the T3 thread that
 answers it, and posts the thread's answer once. A machine whose settings name nothing runs none of this and makes no files for it.
 
@@ -326,12 +328,17 @@ daemon never deletes it.
 - **On a Confluence page,** only a comment that tags the agent is for it, yours included, since a page is where you talk
   to colleagues too. A post starting with 🤖, with or without the colon, is an agent's: that is how
   `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
+- **In a Discord channel,** a message is for the agent when it mentions the machine's bot: an @mention of the bot, or a
+  reply to one of its messages that pings it. Those are the only messages Discord lets a bot read without its privileged
+  Message Content intent, so the bot never needs it. A message any bot wrote is never for the agent, so no bot in the channel,
+  this one included, can set off a reply. The agent's answer is a Discord reply to the message, as the bot, split into
+  messages of Discord's 2,000 characters where it is longer, and it pings only the person it answers, never @everyone or a role.
 - **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. On a pull request,
-  👍 the plan to approve it, or 👎 it to stop it until your next comment; only your own reactions count. In a Doc or on a
-  Confluence page, reply "yes" to approve it; anyone else approves it with "@clanker yes". The daemon then posts "🤖: Plan is approved, working on
+  👍 the plan to approve it, or 👎 it to stop it until your next comment; only your own reactions count. In a Doc, on a
+  Confluence page or in Discord (a reply to the plan that pings the bot), reply "yes" to approve it; anyone else approves it with "@clanker yes". The daemon then posts "🤖: Plan is approved, working on
   it...". That comment stays, and the agent posts "🤖: Done in" and a link as a new reply when it is done.
 - **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted: a reaction on a pull
-  request or a Confluence comment, and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
+  request, a Confluence comment or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
 
@@ -344,7 +351,9 @@ watched Docs. Run `skill-sync watch page <page-link> <project>` to watch a Confl
 address bar of the page or of its editor, and the T3 project whose Comment Router answers it. The link names the site,
 so pages on another Confluence site are watched the same way. Watching a page again with another project hands it to that
 project. `skill-sync unwatch page <page-link>` stops watching it, and Tab after `unwatch page` offers the watched pages'
-links. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
+links. Run `skill-sync watch channel <channel-link> <project>` to watch a Discord channel, with the link Copy Link gives
+on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-link>` to stop; Tab after `unwatch channel`
+offers the watched channels. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
 
 **Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
 and the watch commands reload it. Check what is active with `skill-sync watching` (below):
@@ -370,6 +379,11 @@ and the watch commands reload it. Check what is active with `skill-sync watching
         "kind": "confluence",
         "site": "https://transcore.jira.com",
         "pages": [{ "page": "<a page's id>", "project": "<a T3 project's id>" }]
+      },
+      {
+        "kind": "discord-channel",
+        "channel": "<a channel's id>",
+        "project": "<a T3 project's id>"
       }
     ]
   }
@@ -399,6 +413,15 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   what you are looking at. It never opens a tab or a window and never brings Chrome to the front. This needs macOS, Chrome
   running, and one such tab; without them the site fails to read and `skill-sync watching` says why. On Linux and Windows a
   Confluence site always fails to read, and nothing else stops.
+
+- **`channel`** and **`project`**: a Discord channel's ID, the last number in its link, and the T3 project whose Comment
+  Router answers what is left there. Every channel is read and answered as the machine's Discord bot. Its token is never in
+  the settings: set it on the [skill-sync dashboard](https://skill-sync.jive.sh/) in the machine's **Discord bot** field,
+  which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
+  `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
+  bot's name and a link that adds it to a server with what it needs (View Channel, Send Messages, Add Reactions and Read
+  Message History). Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
+  nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
 Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
 `~/.jive/comment-watch-t3.json`. Each URL can wake its thread, so make the file readable by you alone.
@@ -443,6 +466,8 @@ read or names an invalid source, `skill-sync watching` explains why the watch co
   <author>  failing since <when>: GitHub has no such account; never read  <link>
 Confluence at <site>  read <when>  <link>
   <a page's title>  read <when>  <link>
+Discord #<channel>  read <when>  <link>
+Discord channel <id>  failing since <when>: Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in <file>; never read  <link>
 ```
 
 Every name is the one Google or GitHub gave at the last good read, and every line says when that was and, while its reads
@@ -462,7 +487,8 @@ Google's limit. For an approved plan it edits the acknowledgement. Sent while th
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A
   reply in a thread whose first comment was answered is queued like any other, so a "yes" to a plan always reaches its
-  project. What was there when a pull request author or a Confluence page was first watched is not new. A read that fails (no answer, a limit reached, an expired sign-in)
+  project. What was there when a pull request author, a Confluence page or a Discord channel was first watched is not new: a channel
+  is read from the newest message it held then. A read that fails (no answer, a limit reached, an expired sign-in)
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
   that closes is read one last time.
@@ -472,14 +498,17 @@ Google's limit. For an approved plan it edits the acknowledgement. Sent while th
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
   with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is
-  refused, with why.
+  refused, with why. A Discord answer split into several messages is read back whole; one cut off part way through is
+  posted again whole, after the parts that landed.
 - **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
   "..." and one this machine posted whose `🤖:` someone has since edited away.
 - **👀 is worked out again at each read,** with nothing stored, so a restart never shows it twice or leaves it behind. One that
-  can't be shown is tried again and holds up nothing.
+  can't be shown is tried again and holds up nothing. In Discord, where a read gives only new messages, the read keeps
+  which comments to look at again, never what shows on them, until it sees each one's 👀 right.
 - **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on
   open plans. A pull request's comments are read only when it changed. A Confluence page costs more: each read asks for
-  the page, its inline and footer comments, and the replies of each thread, one request each.
+  the page, its inline and footer comments, and the replies of each thread, one request each. A Discord channel costs one
+  request for the channel and one for each 100 new messages, and one for each comment whose 👀 is still to change.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
   posted, the workflow engine's own, and, until each is told or posted, its words.
 
@@ -490,7 +519,7 @@ checks the other.
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
 comments** and **Post reply**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
-`source/kinds.ts`: `google-doc/`, `github-pull-requests/` and `confluence-page/`.
+`source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/` and `discord-channel/`.
 
 ## Configuration
 

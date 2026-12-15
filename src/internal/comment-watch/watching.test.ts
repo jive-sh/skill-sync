@@ -132,3 +132,11 @@ test('a Confluence site, a line for it and one for each page, a draft by its edi
   ]);
   expect(JSON.stringify(watchedPlace(site))).not.toContain('"5747802131"');
 });
+
+test('a Discord channel is one line, by its name once read, and says why while it fails', () => {
+  const settings: NamedPlace = { id: '42', kind: 'discord-channel', name: null, link: 'https://discord.com/channels/@me/42', missing: null, entries: [] };
+  const failed = afterFailure({ kept: null, settings, at: clock(1), reason: 'Discord has no bot token on this machine' });
+  expect(lines({ state: 'watching', places: [watchedPlace(failed)] })).toEqual([`Discord channel 42  failing since 09:00:01: Discord has no bot token on this machine; never read  https://discord.com/channels/@me/42`]);
+  const read = afterRead({ kept: failed, read: { ...settings, name: '#agents', link: 'https://discord.com/channels/1/42' }, at: clock(2) });
+  expect(lines({ state: 'watching', places: [watchedPlace(read)] })).toEqual(['Discord #agents  read 09:00:02  https://discord.com/channels/1/42']);
+});

@@ -103,7 +103,15 @@ export interface WatchedConfluenceSite extends ReadState {
   /** Each watched page, by its title; a draft's link opens it in the editor. */
   readonly pages: ReadonlyArray<ReadState & { readonly title: string | null; readonly link: string }>;
 }
-export type WatchedPlace = WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite;
+export interface WatchedDiscordChannel extends ReadState {
+  readonly kind: 'discord-channel';
+  /** The channel's id. */
+  readonly channel: string;
+  /** `#<name>`, as the last read found it. */
+  readonly name: string | null;
+  readonly link: string;
+}
+export type WatchedPlace = WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel;
 /** What the running daemon watches, or why it watches nothing. */
 export type Watching =
   | { readonly state: 'watching'; readonly places: ReadonlyArray<WatchedPlace> }

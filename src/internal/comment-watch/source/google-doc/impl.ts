@@ -15,7 +15,7 @@ const ORIGIN = 'https://docs.googleapis.com';
 const SERVICE = 'Google Docs';
 
 export const googleDocsApi = (input: { readonly client: HttpClient.HttpClient; readonly signIn: ISignIn; readonly quotaProject?: string }) =>
-  new HttpApi({ service: SERVICE, origin: ORIGIN, headers: input.quotaProject === undefined ? {} : { 'x-goog-user-project': input.quotaProject }, ...input });
+  new HttpApi({ service: SERVICE, origin: ORIGIN, scheme: 'Bearer', headers: input.quotaProject === undefined ? {} : { 'x-goog-user-project': input.quotaProject }, ...input });
 
 export function* readDoc(api: HttpApi, document: string): Effect.fn.Return<Doc, SourceFailure> {
   const query = new URLSearchParams({ includeTabsContent: 'true', commentsViewMode: 'COMMENTS_VIEW_MODE_INCLUDED', suggestionsViewMode: 'SUGGESTIONS_INLINE' });

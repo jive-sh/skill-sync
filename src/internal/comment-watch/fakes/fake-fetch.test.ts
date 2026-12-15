@@ -29,7 +29,7 @@ export class FakeService {
     const fault = i < 0 ? undefined : this.faults.splice(i, 1)[0]!;
     if (fault?.does === 'unreachable') throw new TypeError('fetch failed');
     if (fault !== undefined && typeof fault.does === 'object') return fault.does.answer();
-    if (!this.tokens.has((request.headers.get('authorization') ?? '').replace('Bearer ', ''))) return Response.json({ error: { code: 401, message: 'Invalid Credentials' } }, { status: 401 });
+    if (!this.tokens.has((request.headers.get('authorization') ?? '').replace(/^(?:Bearer|Bot) /, ''))) return Response.json({ error: { code: 401, message: 'Invalid Credentials' } }, { status: 401 });
     const answer = await this.handle(request);
     if (fault?.does === 'lost') throw new TypeError('the connection was closed');
     return answer;

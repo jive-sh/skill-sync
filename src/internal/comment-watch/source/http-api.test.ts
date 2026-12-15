@@ -1,14 +1,14 @@
 import { expect, test } from 'bun:test';
 import { Effect, Result, Schema } from 'effect';
 import { FakeService, FakeSignIn } from '../fakes/fake-fetch.test';
-import { failureOf, HttpApi } from './http-api';
+import { failureOf, HttpApi, limitWaitSeconds } from './http-api';
 
 const ORIGIN = 'https://api.example.invalid';
 const Body = Schema.Struct({ ok: Schema.Boolean });
 const setUp = () => {
   const service = new FakeService(ORIGIN, async () => Response.json({ ok: true }));
   const signIn = new FakeSignIn();
-  return { service, signIn, api: new HttpApi({ service: 'a service', origin: ORIGIN, headers: {}, client: service.client(), signIn }) };
+  return { service, signIn, api: new HttpApi({ service: 'a service', origin: ORIGIN, scheme: 'Bearer', headers: {}, client: service.client(), signIn }) };
 };
 const failureOfCall = (api: HttpApi, url = `${ORIGIN}/x`) => Result.match(Effect.runSync(Effect.result(Effect.gen(() => api.get(url, Body)))), { onFailure: (e) => e._tag, onSuccess: () => 'succeeded' });
 const get = (api: HttpApi, url = `${ORIGIN}/x`) => Effect.runPromise(Effect.result(Effect.gen(() => api.get(url, Body))));
@@ -50,4 +50,30 @@ test('an answer of another shape, or no answer, is a service that cannot now', a
   const { service, api } = setUp();
   service.faults.push({ on: () => true, does: { answer: () => Response.json({ ok: 'yes' }) } }, { on: () => true, does: { answer: () => new Response('<html>') } }, { on: () => true, does: 'unreachable' });
   for (let i = 0; i < 3; i++) { const got = await get(api); expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable'); }
+});
+
+test('a limit reached whose answer says to wait a moment is waited out and asked again; a longer wait fails at once', async () => {
+  const { service, api } = setUp();
+  const limited = (seconds: string) => ({ on: () => true, does: { answer: () => Response.json({ retry_after: 0.01 }, { status: 429, headers: { 'retry-after': seconds } }) } });
+  service.faults.push(limited('0.01'), limited('0.01'));
+  expect(Result.isSuccess(await get(api))).toBe(true);
+  expect(service.requests.length).toBe(3);
+  service.faults.push(limited('3600'));
+  const long = await get(api);
+  expect(Result.isFailure(long) && long.failure._tag).toBe('ServiceUnavailable');
+  expect(service.requests.length).toBe(4);
+  service.faults.push(limited('0'), limited('0'), limited('0'), limited('0'));
+  const often = await get(api);
+  expect(Result.isFailure(often) && often.failure._tag).toBe('ServiceUnavailable');
+});
+
+test.each([
+  { name: 'seconds', status: 429, headers: { 'retry-after': '2' }, wait: 2 },
+  { name: 'a fraction', status: 429, headers: { 'retry-after': '0.5' }, wait: 0.5 },
+  { name: 'longer than is waited', status: 429, headers: { 'retry-after': '31' }, wait: undefined },
+  { name: 'a date', status: 429, headers: { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }, wait: undefined },
+  { name: 'no header', status: 429, headers: {}, wait: undefined },
+  { name: 'no limit', status: 503, headers: { 'retry-after': '2' }, wait: undefined },
+])('the wait a 429 names: $name', ({ status, headers, wait }) => {
+  expect(limitWaitSeconds({ status, headers })).toBe(wait);
 });

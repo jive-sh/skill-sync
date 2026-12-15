@@ -1,0 +1,36 @@
+{
+  "path": "/api/v10/channels/1582289554248048710/messages?after=1582300000000000000&limit=100",
+  "json": [
+    {
+      "id": "1582300000000000004", "channel_id": "1582289554248048710", "type": 7, "content": "",
+      "author": { "id": "300000000000000003", "username": "newcomer", "global_name": "New Comer", "discriminator": "0", "avatar": null },
+      "attachments": [], "embeds": [], "mentions": [], "mention_roles": [], "mention_everyone": false, "pinned": false, "tts": false,
+      "timestamp": "2026-12-15T10:04:00.000000+00:00", "edited_timestamp": null, "flags": 0, "components": []
+    },
+    {
+      "id": "1582300000000000003", "channel_id": "1582289554248048710", "type": 0, "content": "<@1535369508280078396> deploy status?",
+      "author": { "id": "400000000000000004", "username": "other-bot", "global_name": null, "discriminator": "0", "avatar": null, "bot": true },
+      "attachments": [], "embeds": [], "mentions": [{ "id": "1535369508280078396", "username": "Jive", "global_name": null, "discriminator": "0", "avatar": null, "bot": true }],
+      "mention_roles": [], "mention_everyone": false, "pinned": false, "tts": false,
+      "timestamp": "2026-12-15T10:03:00.000000+00:00", "edited_timestamp": null, "flags": 0, "components": []
+    },
+    {
+      "id": "1582300000000000002", "channel_id": "1582289554248048710", "type": 0,
+      "content": "<@1535369508280078396> what does <@!200000000000000002> need for the release?",
+      "author": { "id": "100000000000000001", "username": "ozyman42", "global_name": "Alex", "discriminator": "0", "avatar": null },
+      "attachments": [], "embeds": [],
+      "mentions": [
+        { "id": "1535369508280078396", "username": "Jive", "global_name": null, "discriminator": "0", "avatar": null, "bot": true },
+        { "id": "200000000000000002", "username": "sam", "global_name": "Sam", "discriminator": "0", "avatar": null }
+      ],
+      "mention_roles": [], "mention_everyone": false, "pinned": false, "tts": false,
+      "timestamp": "2026-12-15T10:02:00.000000+00:00", "edited_timestamp": null, "flags": 0, "components": []
+    },
+    {
+      "id": "1582300000000000001", "channel_id": "1582289554248048710", "type": 0, "content": "",
+      "author": { "id": "200000000000000002", "username": "sam", "global_name": "Sam", "discriminator": "0", "avatar": null },
+      "attachments": [], "embeds": [], "mentions": [], "mention_roles": [], "mention_everyone": false, "pinned": false, "tts": false,
+      "timestamp": "2026-12-15T10:01:00.000000+00:00", "edited_timestamp": null, "flags": 0, "components": []
+    }
+  ]
+}

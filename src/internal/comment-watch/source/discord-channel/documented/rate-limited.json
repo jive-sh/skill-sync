@@ -1,0 +1,6 @@
+{
+  "path": "/api/v10/channels/1582289554248048710/messages",
+  "status": 429,
+  "headers": { "retry-after": "1", "x-ratelimit-scope": "user", "x-ratelimit-bucket": "80c17d2f203122d936070c88c8d10f33" },
+  "json": { "message": "You are being rate limited.", "retry_after": 0.529, "global": false }
+}

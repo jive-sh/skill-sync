@@ -92,6 +92,9 @@ type Where = Pick<SourceEvent, 'key' | 'ref'>;
 /** What changed of the 👀 shown, and why each that did not could not. */
 export interface Shown { readonly changed: number; readonly failed: ReadonlyArray<string> }
 
+/** How many of the service's own notices were removed, and why each that was not could not be. */
+export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
+
 export interface ICommentSource {
   /** Names it in the store and in records: the same for as long as the settings name any of its places. */
   readonly id: string;
@@ -109,6 +112,11 @@ export interface ICommentSource {
   thread(event: Where): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure>;
   /** Posts one reply in an event's conversation, exactly as given. Never checks for an earlier one: that is Post's. */
   reply(event: Where, text: string): Effect.fn.Return<ThreadPost, SourceFailure>;
+  /**
+   * Removes what the service posted on its own about the replies in an event's conversation: on Discord, its notice in the
+   * channel that the bot started a thread. Nothing where the service posts none. Removing what is gone already is no failure.
+   */
+  removeNotices(event: Where): Effect.fn.Return<Removed, SourceFailure>;
   /** The most bytes of UTF-8 a post may hold here; none where the service states no limit. */
   readonly maxPostBytes: Option.Option<number>;
 }

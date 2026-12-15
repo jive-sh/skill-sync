@@ -1,6 +1,6 @@
 /** DISCORD CHANNELS AS A KIND OF PLACE: its settings entries, its source, its watch changes and how `skill-sync watching` shows it. */
 import { Effect, Schema, SchemaIssue } from 'effect';
-import { readState } from '../../watching';
+import { entryState, readState } from '../../watching';
 import type { ISourceKind } from '../kind';
 import { DiscordApi } from './api';
 import { DiscordChannelSource } from './impl';
@@ -28,6 +28,12 @@ export const discordChannelKind: ISourceKind = {
     // Watched already: from now on it is answered by the project named now.
     return { ...settings, sources: current === undefined ? [...sources, entry] : sources.map((s) => (s === current ? entry : s)) };
   },
-  watched: (p) => ({ kind: 'discord-channel', channel: p.id, name: p.name, link: p.link, ...readState(p) }),
-  lines: ({ place, line }) => (place.kind !== 'discord-channel' ? [] : [line({ depth: 0, name: `Discord ${place.name ?? `channel ${place.channel}`}`, state: place })]),
+  watched: (p) => {
+    const threads = p.entries.find((e) => e.id === 'threads');
+    return { kind: 'discord-channel', channel: p.id, name: p.name, link: p.link, ...readState(p), threads: threads === undefined ? readState(p) : entryState(p, threads) };
+  },
+  lines: ({ place, line }) => (place.kind !== 'discord-channel' ? [] : [
+    line({ depth: 0, name: `Discord ${place.name ?? `channel ${place.channel}`}`, state: place }),
+    line({ depth: 1, name: 'replies in threads', state: { ...place.threads, link: place.link } }),
+  ]),
 };

@@ -2,19 +2,21 @@
  * POST REPLY: one run a post an agent handed over. Check style has Jev judge the reply against the style guide (`style.ts`);
  * one that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
  * draft. After `SENDS_BACK` drafts of a reply are sent back, the next that fails is not posted, with why. A reply that
- * passes is posted, in code, in its comment's conversation (`post-once.ts`).
+ * passes is posted, in code, in its comment's conversation (`post-once.ts`). Then what the service posted on its own about it
+ * is removed: on Discord, its notice in the channel that the bot started a thread for the conversation.
  */
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
 import { afterOpening } from '../protocol';
-import type { ICommentSource } from '../source/interface';
+import type { ICommentSource, SourceFailure } from '../source/interface';
 import type { ICommentStore, Style } from '../store/interface';
 import { judgeStyle, SENDS_BACK } from '../style';
 import { Made, postOnce } from './post-once';
 
 export const POST_WORKFLOW = 'Post reply';
 
+const NoticesRemoved = Schema.Struct({ removed: Schema.Finite, failed: Schema.Array(Schema.String) });
 const PostOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean, blocked: Schema.NullOr(Schema.String) });
 const Checked = Schema.Struct({
   verdict: Schema.Literals(['passes', 'sent back', 'not posted']),
@@ -44,6 +46,11 @@ export const definePost = (deps: {
     success: Checked, reason: (c) => [c.verdict, ...c.reasons].join('; '),
   });
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
+  const NOTICES = defineStep({
+    name: 'Remove notices', runs: 'deterministic', at,
+    description: "Removes what the place's service posted on its own about the post: on Discord, its notice in the channel that the bot started a thread.",
+    success: NoticesRemoved, reason: (r) => [`${r.removed} removed`, ...r.failed].join('; '),
+  });
 
   const pick = (run: string) => Effect.map(queueNow({ workflow: POST_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
 
@@ -63,9 +70,18 @@ export const definePost = (deps: {
     return { ...style, by: `${judged.model}, ${judged.inputTokens} tokens in and ${judged.outputTokens} out` };
   });
 
+  /** Removes the service's own notices about a post just made; one it could not remove is said why, and holds nothing up. */
+  const removeNotices = (id: string) => Effect.gen(function* () {
+    const post = yield* store.post({ id, now: now() });
+    const source = deps.sources.find((s) => s.id === post.event.source);
+    if (source === undefined) return { removed: 0, failed: [] };
+    const couldNot = (e: SourceFailure) => Effect.succeed({ removed: 0, failed: [e.plain] });
+    return yield* Effect.catchTags(Effect.gen(() => source.removeNotices(post.event)), { Refused: couldNot, SignInExpired: couldNot, ServiceUnavailable: couldNot });
+  });
+
   const workflow = defineWorkflow<typeof PostOutcome.Type>({
     at, item: 'post', finishedWord: 'posted', description: "Checks each reply an agent hands over against the style guide, sends one that fails back to drafting, and makes each that passes, once, in its comment's conversation.",
-    steps: () => [PICK, CHECK, POST],
+    steps: () => [PICK, CHECK, POST, NOTICES],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'posts to make', items: yield* deps.store.toPost(deps.now()) }], waits: [] };
@@ -77,7 +93,9 @@ export const definePost = (deps: {
       { from: PICK.name, to: RUN_ENDS, when: 'none left to make' },
       { from: CHECK.name, to: POST.name, when: 'it passes the style guide' },
       { from: CHECK.name, to: RUN_ENDS, when: `it fails: sent back to drafting, which Deliver comments tells its thread; after ${SENDS_BACK} sends back, not posted` },
-      { from: POST.name, to: RUN_ENDS, when: 'always' },
+      { from: POST.name, to: NOTICES.name, when: 'it is posted, or was already' },
+      { from: POST.name, to: RUN_ENDS, when: 'it was refused' },
+      { from: NOTICES.name, to: RUN_ENDS, when: 'always' },
       { from: A_STEP_FAILS, to: RUN_ENDS, when: 'a step fails' },
     ],
   })(POST_WORKFLOW, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: PostOutcome, error: Schema.String });
@@ -92,6 +110,7 @@ export const definePost = (deps: {
     if (checked.verdict === 'not posted') return { item: picked.value, outcome: `not posted: ${checked.reasons.join('; ')}`, finished: false, blocked: checked.reasons.join('; ') };
     const made = yield* orRest(POST.run(postOnce(deps)(picked.value)));
     const finished = made.outcome === 'posted' || made.outcome === 'already there';
+    if (finished) yield* NOTICES.run(removeNotices(picked.value));
     return { item: picked.value, outcome: `${made.outcome}${made.why === '' ? '' : `: ${made.why}`}`, finished, blocked: made.outcome === 'refused' ? made.why : null };
   }));
 

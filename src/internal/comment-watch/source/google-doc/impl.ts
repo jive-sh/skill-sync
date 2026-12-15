@@ -2,12 +2,13 @@
 import { Effect, Option, Result, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
 import { keyOf } from '../../key';
-import { EYES_REPLY, isAgents, isEyes, isOrder, isPlan, isReceipt, isYes } from '../../protocol';
+import { EYES_REPLY, isAgents, isEyes, isOrder, isReceipt } from '../../protocol';
+import { readConversation, VERDICT_KIND, type Reading } from '../../verdicts';
 import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import type { ISignIn } from '../sign-in';
 import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
 
@@ -100,12 +101,15 @@ export class GoogleDocSource implements ICommentSource {
       const listed = tab === undefined ? undefined : covering.get(tab);
       if (tab === undefined || listed === undefined) continue;
       const posts = postsOf(thread);
-      for (const [i, post] of posts.entries()) {
-        if (!this.isForTheAgent(post) || this.isReplied(posts, i)) continue;
-        const plan = this.planApprovedBy(posts, i);
+      for (const reading of this.readingsOf(posts)) {
+        // Google's APIs show no reactions on comments, so every verdict here is a reply.
+        if (reading.kind === 'reaction verdict') continue;
+        const { post, i } = reading.post;
+        if (this.isReplied(posts, i)) continue;
+        const plan = reading.kind === 'reply verdict' ? reading.plan.post : undefined;
         const id = `${thread.commentId}/${post.postId}`;
         events.push({ before: false, event: {
-          key: keyOf({ of: this.id, id }), post: id, kind: plan === undefined ? 'comment' : 'plan approved', title: title(tab), where: thread.plainTextQuote ?? null,
+          key: keyOf({ of: this.id, id }), post: id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment', title: title(tab), where: thread.plainTextQuote ?? null,
           text: (plan ?? post).content ?? '', ref: JSON.stringify({ commentId: thread.commentId } satisfies (typeof Ref)['Type']), url: this.url(tab),
           target: { kind: 'project', id: this.set.tabs.find((t) => t.tab === listed)!.project }, opening: null, acknowledgementLine: null,
           conversation: posts.slice(0, i + 1).filter((p) => !isReceipt(p.content ?? '')).map((p) => ({ author: isAgents(p.content ?? '') ? 'agent' : p.author?.displayName ?? 'someone anonymous', text: p.content ?? '' })),
@@ -165,9 +169,10 @@ export class GoogleDocSource implements ICommentSource {
       const posts = postsOf(thread);
       const isMine = (p: Post) => p.author?.me === true;
       // A comment waits from when it is queued until a reply to it is recorded: one to a later comment answers no earlier one.
-      const waiting = posts.flatMap((p, i) => {
-        const key = keyOf({ of: this.id, id: `${thread.commentId}/${p.postId}` });
-        return this.isForTheAgent(p) && isQueued(key) && !isAnswered(key) && !this.isApproval(posts, i) ? [i] : [];
+      const waiting = this.readingsOf(posts).flatMap((reading) => {
+        if (reading.kind !== 'comment') return [];
+        const key = keyOf({ of: this.id, id: `${thread.commentId}/${reading.post.post.postId}` });
+        return isQueued(key) && !isAnswered(key) ? [reading.post.i] : [];
       });
       const eyes = posts.flatMap((p, i) => (isMine(p) && isEyes(p.content ?? '') ? [i] : []));
       // The first after each comment that waits is the one that shows for it; any other is one too many, or is done.
@@ -182,30 +187,19 @@ export class GoogleDocSource implements ICommentSource {
     return { changed, failed };
   }
 
-  /** Whether a post approves the plan above it. */
-  private isApproval(posts: ReadonlyArray<Post>, i: number): boolean {
-    return this.planApprovedBy(posts, i) !== undefined;
-  }
-
   /**
-   * Whether a post is for the agent: any of this account's, or anyone's that tags it. What an agent wrote, from this account
-   * or another, never is.
+   * What each post of a thread asks (`verdicts.ts`). This account's posts are the person's but for what an agent wrote;
+   * anyone else's is for the agent where it tags it. What an agent wrote from another account is no one's.
    */
-  private isForTheAgent(post: Post): boolean {
-    const text = post.content ?? '';
-    return post.author?.me === true ? !isAgents(text) : isOrder({ text, tag: this.set.tag });
-  }
-
-  /** Whether a post for the agent says "yes". */
-  private saysYes(post: Post): boolean {
-    return this.isForTheAgent(post) && isYes({ text: post.content ?? '', tag: this.set.tag });
-  }
-
-  /** The plan a "yes" for the agent approves: the last an agent said before it, past any receipt, and not approved before. */
-  private planApprovedBy(posts: ReadonlyArray<Post>, i: number): Post | undefined {
-    if (!this.saysYes(posts[i]!)) return undefined;
-    const said = posts.slice(0, i).findLast((p) => p.author?.me === true && isAgents(p.content ?? '') && !isReceipt(p.content ?? ''));
-    return said !== undefined && isPlan(said.content ?? '') && !posts.slice(posts.indexOf(said), i).some((p) => this.saysYes(p)) ? said : undefined;
+  private readingsOf(posts: ReadonlyArray<Post>): ReadonlyArray<Reading<{ readonly post: Post; readonly i: number }>> {
+    return readConversation({
+      tag: this.set.tag,
+      posts: posts.map((post, i) => {
+        const text = post.content ?? '';
+        const role = post.author?.me === true ? (isAgents(text) ? 'agent' : 'order') : isOrder({ text, tag: this.set.tag }) ? 'order' : 'other';
+        return { post: { post, i }, role, text, reactions: [] };
+      }),
+    });
   }
 
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
@@ -214,6 +208,11 @@ export class GoogleDocSource implements ICommentSource {
     const thread = (doc.comments ?? []).find((t) => t.commentId === commentId);
     if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
     return postsOf(thread).map((p) => this.threadPost({ thread, post: p }));
+  }
+
+  /** Google posts nothing of its own when a comment is answered. */
+  *removeNotices(): Effect.fn.Return<Removed, SourceFailure> {
+    return { removed: 0, failed: [] };
   }
 
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {

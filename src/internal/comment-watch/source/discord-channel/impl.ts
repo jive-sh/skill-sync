@@ -1,35 +1,72 @@
 /**
  * THE WATCHED DISCORD CHANNELS AS ONE SOURCE OF COMMENTS, read and answered as this machine's bot (`api.ts`). Each read asks
- * each channel for the messages after the newest it read last; what was there when a channel was first watched is not new.
- * A comment is a message that mentions the bot (`messages.ts`), and its reply is a Discord reply to it. 👀 is the bot's
- * reaction, worked out from each comment as Discord gives it at the read, so nothing about it is kept but which comments to
- * look at again.
+ * each channel, and each thread the bot started in it, for the messages after the newest it read last; what was there when a
+ * channel was first watched is not new.
+ *
+ * A message in a channel that mentions the bot starts a conversation: the bot answers it in a public thread it starts on that
+ * message, and from then on every message a person writes in that thread is the next comment of the conversation, mention or
+ * not (`messages.ts`). Where the bot may not start threads in a channel, and in a conversation it answered before 0.27.0 with
+ * Discord replies, it answers with a Discord reply to the message instead. Which posts are verdicts on a plan is decided by
+ * `verdicts.ts`, the same for every place; the 👍 and 👎 on the newest plan of each conversation are read until one decides it.
+ *
+ * 👀 is the bot's reaction, worked out from each comment as Discord gives it at the read, so nothing about it is kept but which
+ * comments to look at again.
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
-import { EYES, isPlan, isYes } from '../../protocol';
+import { EYES } from '../../protocol';
+import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Reading, type Role } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type ICommentSource, type Listed, type Listing, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
-import { compareSnowflakes, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
-import { botReplies, isComment, nameOf, splitForDiscord, textOf } from './messages';
+import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
+import { botPosts, botReplies, isComment, isPersons, isReadable, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
+import { channelPermissions, DISCORD_PERMISSION, holds } from './permissions';
 import { discordLink, type DiscordChannelSettings } from './settings';
 
-/** How far up a chain of replies a comment's conversation is read. */
+/** How far back a comment's conversation is read for the agent. */
 const CONVERSATION_DEPTH = 10;
-/** Comments whose 👀 is looked at again: the newest this many. */
+/** Comments whose 👀 is looked at again, and plans whose reactions are read: the newest this many. */
 const LOOKED_AT_MAX = 100;
 const NOT_THERE = "the channel is not there, or the bot isn't in it";
 const NOT_ALLOWED = "the bot can't read this channel: it needs View Channel and Read Message History there";
 const UNREADABLE = "(the bot can't read this message: it doesn't mention the bot)";
+/** The entry `skill-sync watching` shows under each channel for how the bot answers there. */
+const THREADS_ENTRY = 'threads';
 
+const Waiting = Schema.Struct({
+  channel: Schema.String,
+  message: Schema.String,
+  /** The watched channel a thread is in; absent for a message in the watched channel itself, as before 0.27.0. */
+  parent: Schema.optionalKey(Schema.String),
+});
+/** The newest plan of a conversation, whose 👍 and 👎 are read until one decides it. */
+const OpenPlan = Schema.Struct({ channel: Schema.String, message: Schema.String, parent: Schema.String, conversation: Schema.String });
+type OpenPlan = typeof OpenPlan.Type;
 const Cursor = Schema.fromJsonString(Schema.Struct({
-  /** The newest message read in each channel: what is after it is new. */
+  /** The newest message read in each watched channel: what is after it is new. */
   after: Schema.Record(Schema.String, Schema.String),
+  /** The newest message read in each thread the bot started, with the channel it is in. */
+  threads: Schema.optionalKey(Schema.Record(Schema.String, Schema.Struct({ parent: Schema.String, after: Schema.String }))),
   /** Comments found earlier whose 👀 may still have to change, until a read sees it right. */
-  looking: Schema.Array(Schema.Struct({ channel: Schema.String, message: Schema.String })),
+  looking: Schema.Array(Waiting),
+  plans: Schema.optionalKey(Schema.Array(OpenPlan)),
 }));
 type Cursor = (typeof Cursor)['Type'];
-const Ref = Schema.fromJsonString(Schema.Struct({ channel: Schema.String, message: Schema.String }));
+const Ref = Schema.fromJsonString(Schema.Struct({
+  /** Where the comment, or the plan, is. */
+  channel: Schema.String,
+  message: Schema.String,
+  /** The thread its conversation is in, started on `message` where that is in the channel; absent where replies are Discord replies to it. */
+  thread: Schema.optionalKey(Schema.String),
+}));
+type Ref = (typeof Ref)['Type'];
+
+/** A comment the listing looked at, for its 👀. */
+interface Looked { readonly key: string; readonly message: BaseMessage; readonly parent: string }
+/** What a server tells of the bot: its roles, every role's permissions, and the threads not archived. */
+interface Server { readonly member: ReadonlyArray<string>; readonly roles: ReadonlyArray<{ readonly id: string; readonly permissions: string }>; readonly threads: ReadonlyArray<Channel> }
+/** What the bot may do in a channel, and what `skill-sync watching` says of what it may not. */
+interface Abilities { readonly startsThreads: boolean; readonly missing: string | null }
 
 export class DiscordChannelSource implements ICommentSource {
   readonly id = 'discord';
@@ -38,73 +75,130 @@ export class DiscordChannelSource implements ICommentSource {
   readonly maxPostBytes = Option.none<number>();
   /** The bot's account id: who the comments mention, and whose posts are mine. */
   private maybeBot: string | null = null;
-  /** The channels as the last read found them. */
+  /** The channels and threads as the last read found them. */
   private readonly channels = new Map<string, Channel>();
   /** The comments the last listing looked at, with their reactions as it read them. */
-  private last: ReadonlyArray<{ readonly key: string; readonly message: BaseMessage }> = [];
+  private last: ReadonlyArray<Looked> = [];
   /** Comments whose 👀 was right when last shown, so the next listing looks at them no more. */
   private readonly settled = new Set<string>();
 
   constructor(private readonly set: { readonly channels: ReadonlyArray<DiscordChannelSettings>; readonly tag: string }, private readonly api: DiscordApi) {
-    this.settings = set.channels.map((c) => this.place({ channel: c.channel, found: null, missing: null }));
+    this.settings = set.channels.map((c) => this.place({ channel: c.channel, found: null, missing: null, threads: null }));
   }
 
   *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
     const was: Cursor = Option.isNone(cursor) ? { after: {}, looking: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const bot = yield* this.bot();
+    const application = yield* this.api.application();
     const after: Record<string, string> = {};
+    const threads: Record<string, { readonly parent: string; readonly after: string }> = {};
+    const plans = new Map((was.plans ?? []).map((p) => [p.conversation, p]));
+    const servers = new Map<string, Server>();
     const watched: NamedPlace[] = [];
     const events: Listed[] = [];
-    const comments: Array<{ readonly key: string; readonly message: BaseMessage }> = [];
+    const comments: Looked[] = [];
     let read = 0;
+    let unreadable = 0;
+    const take = (reading: Taken) => {
+      events.push({ before: false, event: reading.event });
+      if (reading.looked !== null) comments.push(reading.looked);
+      // A plan a reply decided is decided: its reactions are read no more.
+      if (reading.decided !== null) for (const [conversation, plan] of plans) if (plan.message === reading.decided) plans.delete(conversation);
+    };
 
     for (const { channel, project } of this.set.channels) {
       const found = yield* this.channelOf(channel);
       if ('missing' in found) {
         if (was.after[channel] !== undefined) after[channel] = was.after[channel];
-        watched.push(this.place({ channel, found: null, missing: found.missing }));
+        for (const [thread, kept] of Object.entries(was.threads ?? {})) if (kept.parent === channel) threads[thread] = kept;
+        watched.push(this.place({ channel, found: null, missing: found.missing, threads: null }));
         continue;
       }
-      watched.push(this.place({ channel, found: found.channel, missing: null }));
+      const guild = found.channel.guild_id;
+      let server: Server | null = guild === undefined ? null : servers.get(guild) ?? null;
+      if (guild !== undefined && server === null) {
+        server = { ...(yield* this.api.rolesInServer({ guild, bot })), threads: yield* this.api.activeThreads(guild) };
+        servers.set(guild, server);
+      }
+      const can = this.abilities({ channel: found.channel, server, bot, application });
+      watched.push(this.place({ channel, found: found.channel, missing: null, threads: can.missing }));
+      // Threads the bot started on messages in this channel: the conversations it answers there.
+      const own = (server?.threads ?? []).filter((t) => t.parent_id === channel && t.owner_id === bot);
       const previous = was.after[channel];
       if (previous === undefined) {
         // Everything there now was there before the channel was first watched.
         const [newest] = yield* this.api.messages({ channel, after: Option.none() });
         after[channel] = newest?.id ?? '0';
+        for (const t of own) threads[t.id] = { parent: channel, after: t.last_message_id ?? t.id };
         continue;
       }
       const messages = yield* this.everyAfter({ channel, after: previous });
       read += messages.length;
       after[channel] = messages.at(-1)?.id ?? previous;
       for (const message of messages.filter((m) => isComment({ message: m, bot }))) {
-        const key = this.keyOf({ channel, message: message.id });
-        comments.push({ key, message });
-        events.push({ before: false, event: yield* this.eventOf({ message, channel: found.channel, project, key, bot }) });
+        const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
+        if (Option.isSome(taken)) take(taken.value);
       }
+      this.notePlans({ plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
+
+      for (const thread of own) {
+        this.channels.set(thread.id, thread);
+        // One the bot started since the last read, or one a message brought back from archived: everything in it is read.
+        const from = was.threads?.[thread.id]?.after ?? thread.id;
+        const inThread = yield* this.everyAfter({ channel: thread.id, after: from });
+        read += inThread.length;
+        threads[thread.id] = { parent: channel, after: inThread.at(-1)?.id ?? from };
+        for (const message of inThread.filter(isPersons)) {
+          if (!isReadable({ message, bot })) {
+            unreadable += 1;
+            continue;
+          }
+          const taken = yield* this.threadComment({ message, thread, channel: found.channel, project, bot });
+          if (Option.isSome(taken)) take(taken.value);
+        }
+        this.notePlans({ plans, messages: inThread, bot, parent: channel, conversationOf: () => thread.id });
+      }
+    }
+
+    // The newest plan of each conversation: a person's 👍 or 👎 on it decides it. One gone, or in a channel no longer watched, is read no more.
+    const missing = watched.filter((p) => p.missing !== null).map((p) => p.id);
+    const stillWatched = new Set(this.set.channels.map((c) => c.channel));
+    for (const [conversation, plan] of plans) {
+      if (!stillWatched.has(plan.parent)) { plans.delete(conversation); continue; }
+      if (missing.includes(plan.parent)) continue;
+      const decided = yield* this.reactionVerdicts({ plan, project: this.set.channels.find((c) => c.channel === plan.parent)!.project, bot });
+      if (Option.isNone(decided)) { plans.delete(conversation); continue; }
+      for (const event of decided.value) events.push({ before: false, event });
+      if (decided.value.length > 0) plans.delete(conversation);
     }
 
     // Comments found earlier are read again for their 👀, until it was seen right; one gone from its channel is looked at no more.
     // One in a channel that could not be read now is kept for a read that can.
     const listed = new Set(comments.map((c) => c.message.id));
-    const missing = watched.filter((p) => p.missing !== null).map((p) => p.id);
-    const stillWatched = new Set(this.set.channels.map((c) => c.channel));
-    const earlier: Array<{ readonly key: string; readonly message: BaseMessage }> = [];
-    const unread: Cursor['looking'][number][] = [];
-    for (const { channel, message } of was.looking) {
-      if (listed.has(message) || this.settled.has(message) || !stillWatched.has(channel)) continue;
-      if (missing.includes(channel)) { unread.push({ channel, message }); continue; }
-      const again = yield* this.api.message({ channel, message });
-      if (Option.isSome(again)) earlier.push({ key: this.keyOf({ channel, message }), message: again.value });
+    const earlier: Looked[] = [];
+    const unread: Array<typeof Waiting.Type> = [];
+    for (const waiting of was.looking) {
+      const parent = waiting.parent ?? waiting.channel;
+      if (listed.has(waiting.message) || this.settled.has(waiting.message) || !stillWatched.has(parent)) continue;
+      if (missing.includes(parent)) { unread.push(waiting); continue; }
+      const again = yield* this.api.message(waiting);
+      if (Option.isSome(again)) earlier.push({ key: this.keyOf(waiting), message: again.value, parent });
     }
     const looking = [...earlier, ...comments].slice(-LOOKED_AT_MAX);
     this.last = looking;
     this.settled.clear();
+    const readChannels = this.set.channels.length - missing.length;
     return {
       events,
-      cursor: JSON.stringify({ after, looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id }))].slice(-LOOKED_AT_MAX) } satisfies Cursor),
+      cursor: JSON.stringify({
+        after, threads,
+        looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))].slice(-LOOKED_AT_MAX),
+        plans: [...plans.values()].slice(-LOOKED_AT_MAX),
+      } satisfies Cursor),
       watched,
       notes: [
-        `${this.set.channels.length - missing.length} channel${this.set.channels.length - missing.length === 1 ? '' : 's'} read, ${read} new message${read === 1 ? '' : 's'}, ${events.length} for the bot`,
+        `${readChannels} channel${readChannels === 1 ? '' : 's'} and ${Object.keys(threads).length} thread${Object.keys(threads).length === 1 ? '' : 's'} read, ${read} new message${read === 1 ? '' : 's'}, ${events.length} for the bot`,
+        ...(unreadable === 0 ? [] : [`${unreadable} message${unreadable === 1 ? '' : 's'} in the bot's threads it can't read without the Message Content intent`]),
         ...(missing.length === 0 ? [] : [`not read: channel ${missing.join(', ')}`]),
       ],
     };
@@ -135,54 +229,184 @@ export class DiscordChannelSource implements ICommentSource {
     return { changed, failed };
   }
 
-  /** The comment, then each reply of the bot's to it, every part of one as one post. */
+  /** The comment, then each reply of the bot's after it in its conversation, every part of one as one post. */
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
     const ref = yield* this.refOf(event);
     const bot = yield* this.bot();
     const comment = yield* this.api.message(ref);
-    if (Option.isNone(comment)) return yield* Effect.fail(new Refused({ service: 'Discord', reason: `message ${ref.message} is no longer in channel ${ref.channel}`, status: 404, plain: 'the message is no longer in the channel' }));
+    if (Option.isNone(comment)) return yield* Effect.fail(this.gone(ref));
     const channel = yield* this.channelOrFail(ref.channel);
-    const replies = botReplies({ messages: yield* this.everyAfter({ channel: ref.channel, after: ref.message }), to: ref.message, bot });
+    const where = ref.thread ?? ref.channel;
+    // A thread not started yet holds no reply.
+    const started = ref.thread === undefined || ref.thread === ref.channel || Option.isSome(yield* this.api.findChannel(ref.thread));
+    const after = started ? yield* this.everyAfter({ channel: where, after: ref.message }) : [];
+    const replies = ref.thread === undefined ? botReplies({ messages: after, to: ref.message, bot }) : botPosts({ messages: after, bot });
+    const link = (message: string) => this.link({ channel, at: where, message });
     return [
-      { post: comment.value.id, author: nameOf(comment.value.author), text: textOf({ message: comment.value, bot, tag: this.set.tag }), url: this.link({ channel, message: comment.value.id }), mine: comment.value.author.id === bot },
-      ...replies.map((r) => ({ post: r.first, author: 'the bot', text: r.text, url: this.link({ channel, message: r.first }), mine: true })),
+      { post: comment.value.id, author: nameOf(comment.value.author), text: textOf({ message: comment.value, bot, tag: this.set.tag }), url: this.link({ channel, at: ref.channel, message: comment.value.id }), mine: comment.value.author.id === bot },
+      ...replies.map((r) => ({ post: r.first, author: 'the bot', text: r.text, url: link(r.first), mine: true })),
     ];
   }
 
-  /** Posts the words as a reply to the comment, in as many messages as Discord's length needs, each a reply to it. */
+  /**
+   * Posts the words in the comment's conversation, in as many messages as Discord's length needs: in its thread, started on
+   * the comment first where it is in the channel, or as Discord replies to it where its conversation has no thread.
+   */
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
     const ref = yield* this.refOf(event);
     const channel = yield* this.channelOrFail(ref.channel);
-    const parts = splitForDiscord(text);
+    const thread = ref.thread;
+    const startsIt = thread !== undefined && thread !== ref.channel;
+    if (startsIt) yield* this.threadOn({ ...ref, thread });
     let first: Message | null = null;
-    for (const content of parts) {
-      const made = yield* this.api.reply({ channel: ref.channel, to: ref.message, content });
+    for (const content of splitForDiscord(text)) {
+      // In the thread started on it, a reply needs no reference: the thread is the conversation.
+      const made = startsIt ? yield* this.api.post({ channel: thread, content }) : yield* this.api.reply({ channel: thread ?? ref.channel, to: ref.message, content });
       if (first === null) first = made;
     }
     if (first === null) return yield* Effect.fail(new Refused({ service: 'Discord', reason: 'the reply holds no words', status: null, plain: 'the reply holds no words' }));
-    return { post: first.id, author: 'the bot', text, url: this.link({ channel, message: first.id }), mine: true };
+    return { post: first.id, author: 'the bot', text, url: this.link({ channel, at: thread ?? ref.channel, message: first.id }), mine: true };
   }
 
-  /** What a comment is, with the chain of replies it ends, read up as far as `CONVERSATION_DEPTH`. */
-  private *eventOf(input: { readonly message: Message; readonly channel: Channel; readonly project: string; readonly key: string; readonly bot: string }): Effect.fn.Return<SourceEvent, SourceFailure> {
-    const { message, channel, project, key, bot } = input;
-    const said = (m: BaseMessage) => ({ author: m.author.id === bot ? 'agent' : nameOf(m.author), text: m.content === '' ? UNREADABLE : textOf({ message: m, bot, tag: this.set.tag }) });
+  /** Deletes Discord's notice in the channel that the bot started the comment's thread, where there is one. */
+  *removeNotices(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<Removed, SourceFailure> {
+    const ref = yield* this.refOf(event);
+    if (ref.thread === undefined || ref.thread === ref.channel) return { removed: 0, failed: [] };
+    // The notice comes right after the message the thread is started on, whose id the thread has.
+    const after = yield* this.api.messages({ channel: ref.channel, after: Option.some(ref.thread) });
+    const failed: string[] = [];
+    let removed = 0;
+    for (const notice of after.filter((m) => m.type === THREAD_CREATED && m.message_reference?.channel_id === ref.thread)) {
+      const done = yield* Effect.result(Effect.gen(() => this.api.remove({ channel: ref.channel, message: notice.id })));
+      if (Result.isSuccess(done)) removed += 1;
+      else failed.push(done.failure._tag === 'Refused' && done.failure.status === 403 ? "the bot can't remove Discord's notice that it started a thread: it needs Manage Messages in the channel" : done.failure.reason);
+    }
+    return { removed, failed };
+  }
+
+  /** What a message in the channel that mentions the bot asks, with the chain of replies it ends, read up as far as `CONVERSATION_DEPTH`. */
+  private *channelComment(input: { readonly message: Message; readonly channel: Channel; readonly project: string; readonly bot: string; readonly startsThreads: boolean }): Effect.fn.Return<Option.Option<Taken>, SourceFailure> {
+    const { message, channel, bot } = input;
     const above: BaseMessage[] = [];
     for (let up: BaseMessage | null = message.referenced_message ?? null; up !== null && above.length < CONVERSATION_DEPTH;) {
       above.unshift(up);
       const next = up.message_reference?.message_id;
       up = next === undefined ? null : Option.getOrNull(yield* this.api.message({ channel: channel.id, message: next }));
     }
-    const text = textOf({ message, bot, tag: this.set.tag });
-    const repliedTo = message.referenced_message ?? null;
-    // A "yes" in reply to the bot's plan approves that plan.
-    const plan = repliedTo !== null && repliedTo.author.id === bot && isPlan(repliedTo.content) && isYes({ text, tag: this.set.tag }) ? repliedTo : null;
-    return {
-      key, post: message.id, kind: plan === null ? 'comment' : 'plan approved', title: this.titleOf(channel), where: null,
-      text: plan === null ? text : plan.content, ref: JSON.stringify({ channel: channel.id, message: message.id } satisfies (typeof Ref)['Type']),
-      url: this.link({ channel, message: message.id }), target: { kind: 'project', id: project }, opening: null, acknowledgementLine: null,
-      conversation: [...above, message].map(said),
-    };
+    // A chain of Discord replies is read as it is, one message a post.
+    const posts = [...above, message].map((m): ConversationPost => ({ first: m, parts: [m], byBot: m.author.id === bot }));
+    // A reply to the bot goes on a conversation it answered with Discord replies, before 0.27.0: it goes on there.
+    const inReplies = message.referenced_message?.author.id === bot || !input.startsThreads;
+    const ref: Ref = inReplies ? { channel: channel.id, message: message.id } : { channel: channel.id, message: message.id, thread: message.id };
+    return this.taken({ posts, message, bot, ref, channel, at: channel.id, project: input.project, roleOf: (m) => (isComment({ message: m, bot }) ? 'order' : 'other') });
+  }
+
+  /** What a person's message in a thread the bot started asks, with the message the thread is on and the thread before it. */
+  private *threadComment(input: { readonly message: Message; readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string }): Effect.fn.Return<Option.Option<Taken>, SourceFailure> {
+    const { message, thread, channel, bot } = input;
+    const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
+    const before = yield* this.api.messagesBefore({ channel: thread.id, before: message.id, limit: PAGE });
+    const posts = postsOf({ messages: [...Option.toArray(starter), ...before, message], bot });
+    return this.taken({
+      posts, message, bot, ref: { channel: thread.id, message: message.id, thread: thread.id }, channel, at: thread.id, project: input.project,
+      title: `${this.titleOf(channel)} › ${thread.name ?? 'a thread'}`,
+      // In the bot's thread, everything a person writes is for the agent.
+      roleOf: (m) => (isPersons(m) && isReadable({ message: m, bot }) ? 'order' : 'other'),
+    });
+  }
+
+  /** The event a message is, as `verdicts.ts` reads its conversation; none where it asks nothing. */
+  private taken(input: {
+    readonly posts: ReadonlyArray<ConversationPost>; readonly message: BaseMessage; readonly bot: string; readonly ref: Ref; readonly channel: Channel;
+    readonly at: string; readonly project: string; readonly title?: string; readonly roleOf: (message: BaseMessage) => Role;
+  }): Option.Option<Taken> {
+    const { posts, message, bot } = input;
+    const words = (p: ConversationPost) => (p.byBot ? wordsOf(p) : p.first.content === '' ? UNREADABLE : textOf({ message: p.first, bot, tag: this.set.tag }));
+    const said = posts.map((post) => ({ post, role: post.byBot ? 'agent' as const : input.roleOf(post.first), text: words(post), reactions: [] }));
+    const reading = readConversation({ posts: said, tag: this.set.tag })
+      .find((r): r is Exclude<Reading<ConversationPost>, { readonly kind: 'reaction verdict' }> => r.kind !== 'reaction verdict' && r.post.first.id === message.id);
+    if (reading === undefined) return Option.none();
+    const key = this.keyOf({ channel: message.channel_id, message: message.id });
+    const verdict = reading.kind === 'reply verdict' ? reading : null;
+    return Option.some({
+      event: {
+        key, post: message.id, kind: verdict === null ? 'comment' : VERDICT_KIND[verdict.verdict], title: input.title ?? this.titleOf(input.channel), where: null,
+        text: verdict === null ? words(reading.post) : wordsOf(verdict.plan), ref: JSON.stringify(input.ref satisfies Ref),
+        url: this.link({ channel: input.channel, at: input.at, message: message.id }), target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
+        conversation: posts.slice(-CONVERSATION_DEPTH).map((p) => ({ author: p.byBot ? 'agent' : nameOf(p.first.author), text: words(p) })),
+      },
+      // A verdict is acknowledged with a reply of its own: no 👀.
+      looked: verdict === null ? { key, message, parent: input.channel.id } : null,
+      decided: verdict === null ? null : verdict.plan.first.id,
+    });
+  }
+
+  /** Notes the newest plan of each conversation the bot posted one in, among new messages. */
+  private notePlans(input: { readonly plans: Map<string, OpenPlan>; readonly messages: ReadonlyArray<BaseMessage>; readonly bot: string; readonly parent: string; readonly conversationOf: (first: BaseMessage) => string | null }): void {
+    for (const post of postsOf({ messages: input.messages, bot: input.bot })) {
+      if (!post.byBot) continue;
+      const conversation = input.conversationOf(post.first);
+      // Whether it is a plan is the shared rule's to say.
+      if (conversation !== null && newestPlan([{ post, role: 'agent', text: wordsOf(post) }]) !== undefined) {
+        input.plans.set(conversation, { channel: post.first.channel_id, message: post.first.id, parent: input.parent, conversation });
+      }
+    }
+  }
+
+  /** What the people's 👍 and 👎 on a plan decide; none where the plan is gone. */
+  private *reactionVerdicts(input: { readonly plan: OpenPlan; readonly project: string; readonly bot: string }): Effect.fn.Return<Option.Option<ReadonlyArray<SourceEvent>>, SourceFailure> {
+    const { plan, bot } = input;
+    const message = yield* this.api.message(plan);
+    if (Option.isNone(message)) return Option.none();
+    const reactions: Reaction[] = [];
+    for (const r of message.value.reactions ?? []) {
+      // Only a verdict's emoji someone besides the bot left needs asking who.
+      if (r.emoji.name === null || verdictOfEmoji(r.emoji.name) === null || (r.count ?? 0) <= (r.me ? 1 : 0)) continue;
+      for (const user of yield* this.api.reactors({ channel: plan.channel, message: plan.message, emoji: r.emoji.name })) reactions.push({ emoji: r.emoji.name, byBot: user.bot === true || user.id === bot });
+    }
+    if (reactions.length === 0) return Option.some([]);
+    // Its words with every part it was split into.
+    const following = yield* this.api.messages({ channel: plan.channel, after: Option.some(plan.message) });
+    const post = postsOf({ messages: [message.value, ...following], bot })[0]!;
+    const readings = readConversation({ posts: [{ post, role: 'agent', text: wordsOf(post), reactions }], tag: this.set.tag });
+    const channel = yield* this.channelOrFail(plan.parent);
+    const inThread = plan.channel !== plan.parent;
+    return Option.some(readings.flatMap((reading): ReadonlyArray<SourceEvent> => {
+      if (reading.kind !== 'reaction verdict') return [];
+      // Taken back and given again, it is the same verdict on the same plan.
+      const id = `${plan.message}/${reading.verdict}`;
+      return [{
+        key: this.keyOf({ channel: plan.channel, message: id }), post: id, kind: VERDICT_KIND[reading.verdict], title: this.titleOf(channel), where: null, text: wordsOf(post),
+        ref: JSON.stringify((inThread ? { channel: plan.channel, message: plan.message, thread: plan.channel } : { channel: plan.channel, message: plan.message }) satisfies Ref),
+        url: this.link({ channel, at: plan.channel, message: plan.message }), target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
+        conversation: [{ author: 'agent', text: wordsOf(post) }],
+      }];
+    }));
+  }
+
+  /** The comment's thread, started on it where there is none yet. */
+  private *threadOn(ref: Ref & { readonly thread: string }): Effect.fn.Return<void, SourceFailure> {
+    if (Option.isSome(yield* this.api.findChannel(ref.thread))) return;
+    const comment = yield* this.api.message(ref);
+    if (Option.isNone(comment)) return yield* Effect.fail(this.gone(ref));
+    const bot = yield* this.bot();
+    const started = yield* Effect.result(Effect.gen(() => this.api.startThread({ channel: ref.channel, message: ref.message, name: threadNameOf({ text: textOf({ message: comment.value, bot, tag: this.set.tag }), tag: this.set.tag }) })));
+    // Started by an earlier try whose answer was lost, it is there.
+    if (Result.isFailure(started) && Option.isNone(yield* this.api.findChannel(ref.thread))) return yield* Effect.fail(started.failure);
+  }
+
+  /** What the bot may do in a channel: start threads and answer in them, remove Discord's notice of one, read every message there. */
+  private abilities(input: { readonly channel: Channel; readonly server: Server | null; readonly bot: string; readonly application: { readonly id: string; readonly flags?: number } }): Abilities {
+    const { channel, server, bot, application } = input;
+    const permissions = server === null || channel.guild_id === undefined ? 0n
+      : channelPermissions({ guild: channel.guild_id, member: { id: bot, roles: server.member }, roles: server.roles, overwrites: channel.permission_overwrites ?? [] });
+    const startsThreads = holds({ permissions, needed: DISCORD_PERMISSION.CREATE_PUBLIC_THREADS | DISCORD_PERMISSION.SEND_MESSAGES_IN_THREADS });
+    const readsAll = ((application.flags ?? 0) & (MESSAGE_CONTENT.everywhere | MESSAGE_CONTENT.limited)) !== 0;
+    const missing = startsThreads ? [
+      ...(holds({ permissions, needed: DISCORD_PERMISSION.MANAGE_MESSAGES }) ? [] : ["Discord's notice that the bot started a thread stays in the channel: the bot needs Manage Messages to remove it"]),
+      ...(readsAll ? [] : [`a message in the bot's threads is read only where it mentions the bot: turn on Message Content Intent at https://discord.com/developers/applications/${application.id}/bot`]),
+    ] : ["the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it"];
+    return { startsThreads, missing: missing.length === 0 ? null : missing.join('; ') };
   }
 
   /** Every message after one, oldest first, a page at a time. */
@@ -226,7 +450,11 @@ export class DiscordChannelSource implements ICommentSource {
     return me.id;
   }
 
-  private *refOf(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<(typeof Ref)['Type']> {
+  private gone(ref: Ref): Refused {
+    return new Refused({ service: 'Discord', reason: `message ${ref.message} is no longer in channel ${ref.channel}`, status: 404, plain: 'the message is no longer in the channel' });
+  }
+
+  private *refOf(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<Ref> {
     return yield* Effect.orDie(Schema.decodeUnknownEffect(Ref)(event.ref));
   }
 
@@ -238,15 +466,27 @@ export class DiscordChannelSource implements ICommentSource {
     return channel.name === undefined || channel.name === null ? 'a Discord channel' : `#${channel.name}`;
   }
 
-  private link(input: { readonly channel: Channel; readonly message?: string }): string {
-    return discordLink({ guild: Option.fromNullishOr(input.channel.guild_id), channel: input.channel.id, ...(input.message === undefined ? {} : { message: input.message }) });
+  /** The link to a channel, or a message in it or in one of its threads (`at`); a thread is in its channel's server. */
+  private link(input: { readonly channel: Channel; readonly at?: string; readonly message?: string }): string {
+    return discordLink({ guild: Option.fromNullishOr(input.channel.guild_id), channel: input.at ?? input.channel.id, ...(input.message === undefined ? {} : { message: input.message }) });
   }
 
-  private place(input: { readonly channel: string; readonly found: Channel | null; readonly missing: string | null }): NamedPlace {
+  private place(input: { readonly channel: string; readonly found: Channel | null; readonly missing: string | null; readonly threads: string | null }): NamedPlace {
     const { channel, found, missing } = input;
+    const link = found === null ? discordLink({ guild: Option.none(), channel }) : this.link({ channel: found });
     return {
-      id: channel, kind: 'discord-channel', name: found === null ? null : this.titleOf(found), missing, entries: [],
-      link: found === null ? discordLink({ guild: Option.none(), channel }) : this.link({ channel: found }),
+      id: channel, kind: 'discord-channel', name: found === null ? null : this.titleOf(found), missing, link,
+      // How the bot answers there: in threads, unless something it needs is missing, which this says.
+      entries: [{ id: THREADS_ENTRY, name: 'replies in threads', link, missing: input.threads, pulls: null, coveredBy: null }],
     };
   }
+}
+
+/** What one message asks, and what it settles. */
+interface Taken {
+  readonly event: SourceEvent;
+  /** A comment, looked at for its 👀; none for a verdict. */
+  readonly looked: Looked | null;
+  /** The plan a reply decided, by its first message's id. */
+  readonly decided: string | null;
 }

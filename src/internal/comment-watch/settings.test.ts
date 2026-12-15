@@ -5,6 +5,7 @@ import path from 'node:path';
 import { changeSettings, changedSettings, decodeSettings, readSettings, type CommentWatchSettings } from './settings';
 import { pageOfLink } from './source/confluence-page/settings';
 import { channelOfLink } from './source/discord-channel/settings';
+import { isSlackChannel } from './source/slack-channel/settings';
 
 const doc = { kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['print-token', '--for', 'it'] };
 const pulls = { kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: ['an-author'], project: 'a-project' };
@@ -191,12 +192,12 @@ test('Slack watches are unique, move between projects, reject inline tokens and 
   const slack = { kind: 'slack-channel', channel: 'C123', project: 'p' } as const;
   const original = Effect.runSync(decodeSettings({ sources: [channel] }));
   const added = changedSettings(original, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' });
-  const watched = added.sources.at(-1)!;
+  const watched = added.sources.find(isSlackChannel)!;
   expect(watched).toMatchObject(slack);
   expect(watched).toHaveProperty('watchId');
   expect(changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' })).toBe(added);
   const moved = changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'q' });
-  expect(moved.sources.at(-1)).toEqual({ ...watched, project: 'q' });
+  expect(moved.sources.find(isSlackChannel)).toEqual({ ...watched, project: 'q' });
   expect(changedSettings(moved, { action: 'unwatch', kind: 'slack', channel: 'C123' })).toEqual(original);
   for (const sources of [[slack, slack], [{ ...slack, token: 'secret' }], [{ ...slack, channel: 'D123' }]]) {
     expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings({ sources }))))).toBe(true);

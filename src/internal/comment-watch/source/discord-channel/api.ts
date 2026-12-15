@@ -33,8 +33,9 @@ const MessageFields = {
   /** 0 a message, 19 a reply; any other is a notice Discord writes (a join, a pin). */
   type: Schema.Finite,
   mentions: Schema.Array(User),
-  message_reference: Schema.optionalKey(Schema.Struct({ message_id: Schema.optionalKey(Schema.String) })),
-  reactions: Schema.optionalKey(Schema.Array(Schema.Struct({ me: Schema.Boolean, emoji: Schema.Struct({ name: Schema.NullOr(Schema.String) }) }))),
+  /** What a reply replies to; on Discord's notice that a thread was started, `channel_id` is that thread. */
+  message_reference: Schema.optionalKey(Schema.Struct({ message_id: Schema.optionalKey(Schema.String), channel_id: Schema.optionalKey(Schema.String) })),
+  reactions: Schema.optionalKey(Schema.Array(Schema.Struct({ count: Schema.optionalKey(Schema.Finite), me: Schema.Boolean, emoji: Schema.Struct({ name: Schema.NullOr(Schema.String) }) }))),
 };
 /** A message as a listing gives it, with the one it replies to where Discord includes it. */
 export const Message = Schema.Struct({ ...MessageFields, referenced_message: Schema.optionalKey(Schema.NullOr(Schema.Struct(MessageFields))) });
@@ -46,10 +47,26 @@ export const Channel = Schema.Struct({
   type: Schema.Finite,
   name: Schema.optionalKey(Schema.NullOr(Schema.String)),
   guild_id: Schema.optionalKey(Schema.String),
+  /** A thread's: who started it, and the channel it is in. */
+  owner_id: Schema.optionalKey(Schema.String),
+  parent_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  last_message_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  permission_overwrites: Schema.optionalKey(Schema.Array(Schema.Struct({ id: Schema.String, type: Schema.Finite, allow: Schema.String, deny: Schema.String }))),
 });
 export type Channel = typeof Channel.Type;
 
-const Application = Schema.Struct({ id: Schema.String, name: Schema.String });
+const Application = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  /** Its public flags: whether it may read every message's words is among them (`MESSAGE_CONTENT`). */
+  flags: Schema.optionalKey(Schema.Finite),
+});
+/** The flags that let a bot read the words of messages that don't mention it: for 100 servers or more, and for fewer. */
+export const MESSAGE_CONTENT = { everywhere: 1 << 18, limited: 1 << 19 } as const;
+
+const Member = Schema.Struct({ roles: Schema.Array(Schema.String) });
+const Role = Schema.Struct({ id: Schema.String, permissions: Schema.String });
+const ActiveThreads = Schema.Struct({ threads: Schema.Array(Channel) });
 
 /** What `skill-sync watching` says of a bot token Discord refuses: where a new one is set. */
 const refusedToken = (file: string) => `${SERVICE} refused the bot token in ${file}: set a new one on the skill-sync dashboard`;
@@ -80,11 +97,63 @@ export class DiscordApi {
     return yield* this.get(`/channels/${channel}`, Channel);
   }
 
+  /** A channel or thread; none where it is not there. A thread started from a message has that message's id. */
+  *findChannel(channel: string): Effect.fn.Return<Option.Option<Channel>, SourceFailure> {
+    return yield* this.found(`/channels/${channel}`, Channel);
+  }
+
   /** One message; none where it is gone. */
   *message(input: { readonly channel: string; readonly message: string }): Effect.fn.Return<Option.Option<Message>, SourceFailure> {
+    return yield* this.found(`/channels/${input.channel}/messages/${input.message}`, Message);
+  }
+
+  /** The `limit` messages before one, oldest first. */
+  *messagesBefore(input: { readonly channel: string; readonly before: string; readonly limit: number }): Effect.fn.Return<ReadonlyArray<Message>, SourceFailure> {
+    const page = yield* this.get(`/channels/${input.channel}/messages?before=${input.before}&limit=${Math.min(input.limit, PAGE)}`, Schema.Array(Message));
+    return [...page].sort((a, b) => compareSnowflakes(a.id, b.id));
+  }
+
+  /** The bot's roles in a server, and what each of the server's roles allows: what it may do in a channel follows from them. */
+  *rolesInServer(input: { readonly guild: string; readonly bot: string }): Effect.fn.Return<{ readonly member: ReadonlyArray<string>; readonly roles: ReadonlyArray<typeof Role.Type> }, SourceFailure> {
+    const member = yield* this.get(`/guilds/${input.guild}/members/${input.bot}`, Member);
+    return { member: member.roles, roles: yield* this.get(`/guilds/${input.guild}/roles`, Schema.Array(Role)) };
+  }
+
+  /** Every thread in a server that is not archived: one gets a message, and is not archived again until it goes quiet. */
+  *activeThreads(guild: string): Effect.fn.Return<ReadonlyArray<Channel>, SourceFailure> {
+    return (yield* this.get(`/guilds/${guild}/threads/active`, ActiveThreads)).threads;
+  }
+
+  /** Starts a public thread on a message; the thread has the message's id. */
+  *startThread(input: { readonly channel: string; readonly message: string; readonly name: string }): Effect.fn.Return<Channel, SourceFailure> {
+    // Seven days, the longest: a thread stays listed under its channel for as long as a conversation in it may go on.
+    const { body } = yield* this.mapped(this.api.send({ method: 'POST', url: `${BASE}/channels/${input.channel}/messages/${input.message}/threads`, body: { name: input.name, auto_archive_duration: 10080 } }, Channel));
+    return body;
+  }
+
+  /** Posts a message that replies to none, pinging no one. */
+  *post(input: { readonly channel: string; readonly content: string }): Effect.fn.Return<Message, SourceFailure> {
+    const { body } = yield* this.mapped(this.api.send({ method: 'POST', url: `${BASE}/channels/${input.channel}/messages`, body: { content: input.content, allowed_mentions: { parse: [] } } }, Message));
+    return body;
+  }
+
+  /** Deletes a message; one already gone is no failure. */
+  *remove(input: { readonly channel: string; readonly message: string }): Effect.fn.Return<void, SourceFailure> {
+    yield* pipe(
+      Effect.gen(() => this.mapped(this.api.act({ method: 'DELETE', url: `${BASE}/channels/${input.channel}/messages/${input.message}` }))),
+      Effect.catchTag('Refused', (e) => (e.status === 404 ? Effect.void : Effect.fail(e))),
+    );
+  }
+
+  /** Who reacted to a message with an emoji, the first `PAGE` of them. */
+  *reactors(input: { readonly channel: string; readonly message: string; readonly emoji: string }): Effect.fn.Return<ReadonlyArray<User>, SourceFailure> {
+    return yield* this.get(`/channels/${input.channel}/messages/${input.message}/reactions/${encodeURIComponent(input.emoji)}?limit=${PAGE}`, Schema.Array(User));
+  }
+
+  private *found<A>(path: string, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Option.Option<A>, SourceFailure> {
     return yield* pipe(
-      Effect.map(Effect.gen(() => this.get(`/channels/${input.channel}/messages/${input.message}`, Message)), Option.some),
-      Effect.catchTag('Refused', (e) => (e.status === 404 ? Effect.succeed(Option.none<Message>()) : Effect.fail(e))),
+      Effect.map(Effect.gen(() => this.get(path, schema)), Option.some),
+      Effect.catchTag('Refused', (e) => (e.status === 404 ? Effect.succeed(Option.none<A>()) : Effect.fail(e))),
     );
   }
 

@@ -104,7 +104,10 @@ export interface ICommentStore {
   postedHere(input: { readonly source: string; readonly post: string }): boolean;
   /** Whether an event is one to answer. */
   isQueued(key: string): boolean;
-  /** Whether a reply to an event has been posted. */
+  /**
+   * Whether an event is done with: a reply to it has been posted, or none ever will be, since its drafts kept failing the
+   * style guide. Until then its 👀 shows.
+   */
   isAnswered(key: string): boolean;
   /** Whether the newest of what was queued in an event's conversation is a rejected plan: they have said nothing since. */
   standsRejected(key: string): boolean;

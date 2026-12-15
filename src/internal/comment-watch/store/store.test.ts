@@ -243,10 +243,13 @@ test('a reply that passes stays to be posted; one not posted is refused with why
   expect(run(() => store.toPost(1000))).toEqual([passes]);
   expect(run(() => store.post({ id: passes, now: 4 }))).toMatchObject({ text: 'passes', style: { verdict: 'passes', reasons: [] } });
   expect(store.failedStyle('a')).toBe(false);
+  expect(store.isAnswered('a')).toBe(false);
   const fails3 = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fails', at: 5 }));
   run(() => store.recordStyle({ id: fails3, style: { verdict: 'not posted', reasons: ['sent back twice', 'too long'] }, at: 6 }));
   expect(run(() => store.post({ id: fails3, now: 7 }))).toMatchObject({ refused: 'sent back twice; too long', style: { verdict: 'not posted' } });
   expect(store.failedStyle('a')).toBe(true);
+  // Nothing will be posted for it: its 👀 comes off.
+  expect(store.isAnswered('a')).toBe(true);
   expect(run(() => store.sentBackCount('a'))).toBe(0);
   expect([...files.keys()].filter((name) => name.startsWith('post-'))).toEqual([`post-${passes}.md`]);
   // A verdict, once recorded, stands.

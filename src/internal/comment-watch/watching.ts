@@ -110,6 +110,8 @@ export interface WatchedDiscordChannel extends ReadState {
   /** `#<name>`, as the last read found it. */
   readonly name: string | null;
   readonly link: string;
+  /** How the bot answers there: in threads, or, while it misses something it needs for that, why not (as `failing`); none before a read says. */
+  readonly threads: ReadState | null;
 }
 export type WatchedPlace = WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel;
 /** What the running daemon watches, or why it watches nothing. */

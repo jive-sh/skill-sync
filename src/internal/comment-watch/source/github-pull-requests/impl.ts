@@ -7,7 +7,7 @@ import type { HttpClient } from 'effect/http';
 import type { RepositoryAuthor } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import type { ISignIn } from '../sign-in';
 import { readConversations, updated, type Conversations, type PullRef } from './conversations';
 import * as q from './queries';
@@ -170,6 +170,11 @@ export class GitHubPullRequestsSource implements ICommentSource {
     if (ref.thread === null) return (yield* this.every(`${ORIGIN}/repos/${ref.repository}/issues/${ref.pull}/comments?per_page=${PER_PAGE}`, Made)).map(post('conversation'));
     const lines = yield* this.every(`${ORIGIN}/repos/${ref.repository}/pulls/${ref.pull}/comments?per_page=${PER_PAGE}`, Line);
     return lines.filter((c) => String(c.id) === ref.thread || String(c.in_reply_to_id) === ref.thread).map(post('line'));
+  }
+
+  /** GitHub posts nothing of its own in a conversation when a comment is answered. */
+  *removeNotices(): Effect.fn.Return<Removed, SourceFailure> {
+    return { removed: 0, failed: [] };
   }
 
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {

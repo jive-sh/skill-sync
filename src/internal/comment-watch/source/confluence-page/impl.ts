@@ -8,9 +8,10 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
-import { isAgents, isPlan, isReceipt, isTagged, isYes } from '../../protocol';
+import { isAgents, isTagged } from '../../protocol';
+import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type ICommentSource, type Listed, type Listing, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { ConfluenceApi, SERVICE } from './api';
 import { Comment, CommentList, isDraft, PageMeta, pageWebLink, threadOf, type PagePost, type PageThread } from './page';
 import type { ISiteSession } from './session';
@@ -19,6 +20,9 @@ import { textToAdf, textToStorage } from './storage-text';
 
 /** 👀 as Confluence names an emoji: its code point in hex. */
 const EYES_EMOJI = '1f440';
+/** An emoji as Confluence names a standard one, its code points in hex joined by hyphens, as the emoji itself; a custom one's id as it is. Pure. */
+const emojiOf = (emojiId: string): string =>
+  /^[0-9a-f]{1,6}(?:-[0-9a-f]{1,6})*$/i.test(emojiId) ? String.fromCodePoint(...emojiId.split('-').map((hex) => Number.parseInt(hex, 16)).filter((c) => c <= 0x10ffff)) : emojiId;
 /** The most a v2 listing gives at once. */
 const LIMIT = 250;
 /** Reactions asked for in one GraphQL query. */
@@ -81,17 +85,35 @@ export class ConfluencePageSource implements ICommentSource {
     const events: Listed[] = [];
     for (const { page, meta, threads } of read) {
       const project = this.set.pages.find((p) => p.page === page)!.project;
-      for (const thread of threads) {
-        if (thread.resolved) continue;
-        for (const [i, post] of thread.posts.entries()) {
-          if (!this.isCandidate({ post, me })) continue;
-          const plan = this.planApprovedBy({ posts: thread.posts, i, me });
-          const id = `${page}/${post.id}`;
+      const open = threads.filter((t) => !t.resolved);
+      // Only the newest plan's reactions can decide anything (`verdicts.ts`).
+      const plans = open.flatMap((thread) => {
+        const plan = newestPlan(this.said({ posts: thread.posts, me }));
+        return plan === undefined ? [] : [plan.id];
+      });
+      const reactions = plans.length === 0 ? new Map<string, ReadonlyArray<Reaction>>() : yield* this.verdictReactionsOn({ page, posts: plans });
+      for (const thread of open) {
+        const common = {
+          title: meta.title, where: thread.where, ref: JSON.stringify({ page, root: thread.root, location: thread.location } satisfies (typeof Ref)['Type']),
+          target: { kind: 'project' as const, id: project }, opening: null, acknowledgementLine: null,
+        };
+        const said = this.said({ posts: thread.posts, me }).map((s) => ({ ...s, reactions: reactions.get(s.post.id) ?? [] }));
+        for (const reading of readConversation({ posts: said, tag: this.set.tag })) {
+          if (reading.kind === 'reaction verdict') {
+            const { plan } = reading;
+            // Taken back and given again, it is the same verdict on the same plan.
+            const id = `${plan.id}/${reading.verdict}`;
+            events.push({ before: !was.pages.includes(page), event: {
+              ...common, key: keyOf({ of: this.id, id: `${page}/${id}` }), post: id, kind: VERDICT_KIND[reading.verdict], text: plan.text, url: plan.link,
+              conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(plan) + 1), me }),
+            } });
+            continue;
+          }
+          const { post } = reading;
+          const plan = reading.kind === 'reply verdict' ? reading.plan : undefined;
           events.push({ before: !was.pages.includes(page), event: {
-            key: keyOf({ of: this.id, id }), post: post.id, kind: plan === undefined ? 'comment' : 'plan approved', title: meta.title, where: thread.where,
-            text: (plan ?? post).text, ref: JSON.stringify({ page, root: thread.root, location: thread.location } satisfies (typeof Ref)['Type']), url: post.link,
-            target: { kind: 'project', id: project }, opening: null, acknowledgementLine: null,
-            conversation: yield* this.conversation({ posts: thread.posts.slice(0, i + 1), me }),
+            ...common, key: keyOf({ of: this.id, id: `${page}/${post.id}` }), post: post.id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment',
+            text: (plan ?? post).text, url: post.link, conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(post) + 1), me }),
           } });
         }
       }
@@ -121,8 +143,9 @@ export class ConfluencePageSource implements ICommentSource {
     const failed: string[] = [];
     let changed = 0;
     for (const { page, threads } of this.last.pages) {
-      const looked = threads.filter((t) => !t.resolved).flatMap((thread) => thread.posts.flatMap((post, i) => {
-        if (!this.isCandidate({ post, me }) || this.planApprovedBy({ posts: thread.posts, i, me }) !== undefined) return [];
+      const looked = threads.filter((t) => !t.resolved).flatMap((thread) => readConversation({ posts: this.said({ posts: thread.posts, me }), tag: this.set.tag }).flatMap((reading) => {
+        if (reading.kind !== 'comment') return [];
+        const { post } = reading;
         const key = keyOf({ of: this.id, id: `${page}/${post.id}` });
         const wanted = isQueued(key) && !isAnswered(key);
         return wanted || isAnswered(key) ? [{ post, wanted }] : [];
@@ -149,6 +172,11 @@ export class ConfluencePageSource implements ICommentSource {
     return thread.posts.map((p) => ({ post: p.id, author: p.authorId === me ? 'this account' : this.names.get(p.authorId) ?? 'someone', text: p.text, url: p.link, mine: p.authorId === me }));
   }
 
+  /** Confluence posts nothing of its own when a comment is answered. */
+  *removeNotices(): Effect.fn.Return<Removed, SourceFailure> {
+    return { removed: 0, failed: [] };
+  }
+
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
     const ref = yield* this.refOf(event);
     const meta = yield* this.existingPage(ref.page);
@@ -157,25 +185,25 @@ export class ConfluencePageSource implements ICommentSource {
     return { post: id, author: 'this account', text, url: `${link}${link.includes('?') ? '&' : '?'}focusedCommentId=${id}`, mine: true };
   }
 
-  /** Whether a post is for the agent: one that tags it, or a "yes" of this account's to a plan. An agent's never is. */
-  private isCandidate(input: { readonly post: PagePost; readonly me: string }): boolean {
-    const { text } = input.post;
-    if (isAgentsHere(text)) return false;
-    return isTagged({ text, tag: this.set.tag }) || this.saysYes(input);
+  /**
+   * Who wrote each post of a thread, for `verdicts.ts`: an agent of this account; anyone, for the agent, where it tags it; this
+   * account's own untagged words count only as a verdict; what an agent of another account wrote is no one's.
+   */
+  private said(input: { readonly posts: ReadonlyArray<PagePost>; readonly me: string }): ReadonlyArray<Said<PagePost>> {
+    return input.posts.map((post) => {
+      const mine = post.authorId === input.me;
+      const role = isAgentsHere(post.text) ? (mine ? 'agent' : 'other') : isTagged({ text: post.text, tag: this.set.tag }) ? 'order' : mine ? 'verdict only' : 'other';
+      return { post, role, text: post.text, reactions: [] };
+    });
   }
 
-  /** A "yes" for the agent: this account's, or anyone's that tags it. */
-  private saysYes(input: { readonly post: PagePost; readonly me: string }): boolean {
-    const { text, authorId } = input.post;
-    return !isAgentsHere(text) && isYes({ text, tag: this.set.tag }) && (authorId === input.me || isTagged({ text, tag: this.set.tag }));
-  }
-
-  /** The plan a "yes" approves: the last an agent of this account said before it, past any receipt, and not approved before. */
-  private planApprovedBy(input: { readonly posts: ReadonlyArray<PagePost>; readonly i: number; readonly me: string }): PagePost | undefined {
-    const { posts, i, me } = input;
-    if (!this.saysYes({ post: posts[i]!, me })) return undefined;
-    const said = posts.slice(0, i).findLast((p) => p.authorId === me && isAgentsHere(p.text) && !isReceipt(p.text));
-    return said !== undefined && isPlan(said.text) && !posts.slice(posts.indexOf(said), i).some((p) => this.saysYes({ post: p, me })) ? said : undefined;
+  /**
+   * The 👍 and 👎 the session account left on each of a page's comments. `reactionsSummary` says only whether that account
+   * reacted, which is whose verdict counts here: the person and their agents share it.
+   */
+  private *verdictReactionsOn(input: { readonly page: string; readonly posts: ReadonlyArray<string> }): Effect.fn.Return<ReadonlyMap<string, ReadonlyArray<Reaction>>, SourceFailure> {
+    const summaries = yield* this.reactionsOn(input);
+    return new Map([...summaries].map(([post, summary]) => [post, summary.filter((r) => r.reacted).map((r) => ({ emoji: emojiOf(r.emojiId), byBot: false }))]));
   }
 
   private *conversation(input: { readonly posts: ReadonlyArray<PagePost>; readonly me: string }): Effect.fn.Return<ReadonlyArray<{ readonly author: string; readonly text: string }>> {
@@ -276,20 +304,24 @@ export class ConfluencePageSource implements ICommentSource {
 
   /** Which of a page's comments show the session account's 👀 now. */
   private *eyesOn(input: { readonly page: string; readonly posts: ReadonlyArray<string> }): Effect.fn.Return<ReadonlySet<string>, SourceFailure> {
+    const summaries = yield* this.reactionsOn(input);
+    return new Set([...summaries].filter(([, summary]) => summary.some((r) => r.emojiId === EYES_EMOJI && r.reacted)).map(([post]) => post));
+  }
+
+  /** Each emoji on each of a page's comments, and whether the session account is one who reacted with it. */
+  private *reactionsOn(input: { readonly page: string; readonly posts: ReadonlyArray<string> }): Effect.fn.Return<ReadonlyMap<string, ReadonlyArray<{ readonly emojiId: string; readonly reacted: boolean }>>, SourceFailure> {
     const cloudId = yield* this.cloudId();
-    const shown = new Set<string>();
+    const summaries = new Map<string, ReadonlyArray<{ readonly emojiId: string; readonly reacted: boolean }>>();
     for (let at = 0; at < input.posts.length; at += REACTIONS_A_QUERY) {
       const chunk = input.posts.slice(at, at + REACTIONS_A_QUERY);
       const data = yield* this.api.graphql({
-        query: `query Eyes($cloudId: ID!, $page: ID!) { ${chunk.map((id, i) => `c${i}: reactionsSummary(cloudId: $cloudId, containerId: $page, containerType: "page", contentId: ${JSON.stringify(id)}, contentType: "comment") { reactionsSummaryForEmoji { emojiId reacted } }`).join(' ')} }`,
+        query: `query Reactions($cloudId: ID!, $page: ID!) { ${chunk.map((id, i) => `c${i}: reactionsSummary(cloudId: $cloudId, containerId: $page, containerType: "page", contentId: ${JSON.stringify(id)}, contentType: "comment") { reactionsSummaryForEmoji { emojiId reacted } }`).join(' ')} }`,
         variables: { cloudId, page: input.page },
         data: Reactions,
       });
-      chunk.forEach((id, i) => {
-        if (data[`c${i}`]?.reactionsSummaryForEmoji.some((r) => r.emojiId === EYES_EMOJI && r.reacted) === true) shown.add(id);
-      });
+      chunk.forEach((id, i) => summaries.set(id, data[`c${i}`]?.reactionsSummaryForEmoji ?? []));
     }
-    return shown;
+    return summaries;
   }
 
   /** Adds or takes off the session account's 👀 on a comment; adding one already there changes nothing. */

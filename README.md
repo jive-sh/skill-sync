@@ -328,16 +328,28 @@ daemon never deletes it.
 - **On a Confluence page,** only a comment that tags the agent is for it, yours included, since a page is where you talk
   to colleagues too. A post starting with 🤖, with or without the colon, is an agent's: that is how
   `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
-- **In a Discord channel,** a message is for the agent when it mentions the machine's bot: an @mention of the bot, or a
-  reply to one of its messages that pings it. Those are the only messages Discord lets a bot read without its privileged
-  Message Content intent, so the bot never needs it. A message any bot wrote is never for the agent, so no bot in the channel,
-  this one included, can set off a reply. The agent's answer is a Discord reply to the message, as the bot, split into
-  messages of Discord's 2,000 characters where it is longer, and it pings only the person it answers, never @everyone or a role.
-- **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. On a pull request,
-  👍 the plan to approve it, or 👎 it to stop it until your next comment; only your own reactions count. In a Doc, on a
-  Confluence page or in Discord (a reply to the plan that pings the bot), reply "yes" to approve it; anyone else approves it with "@clanker yes". The daemon then posts "🤖: Plan is approved, working on
+- **In a Discord channel,** a message that mentions the machine's bot (an @mention of the bot, or a reply to one of its
+  messages that pings it) starts a conversation. The bot starts a public thread on that message, named from its first
+  words, and the agent's answers go in that thread; Discord's notice in the channel that the bot started a thread is then
+  removed (the Post reply workflow's **Remove notices** step). From then on every message a person writes in that thread is
+  the next comment of the conversation, with or without a mention, "yes" to a plan included. A message any bot wrote is
+  never for the agent, so no bot, this one included, can set off a reply. Answers are split into messages of Discord's
+  2,000 characters where they are longer, and ping no one but, in a thread, the person answered, never @everyone or a role.
+  Where the bot may not start threads in a channel, and in a conversation it answered with Discord replies before 0.27.0,
+  the answer is a Discord reply to the message instead. Discord lets a bot read the words of a message that doesn't mention
+  it only with its Message Content intent; without it, such a message in the bot's thread is not read, and
+  `skill-sync watching` says so.
+- **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. Every place answers
+  to the same verdicts, decided by one rule (`src/internal/comment-watch/verdicts.ts`): 👍 on the newest plan approves it
+  and 👎 rejects it, stopping it until your next comment; a reply of "yes" or 👍 (any skin tone, alone or beside the tag)
+  approves the plan right above it, and a reply of 👎 rejects it. A bot's reaction never counts, nor any other emoji, 👀
+  included. Who counts follows from who may comment: on a pull request and a Confluence page, where you and the agents
+  share your account, only your own reactions; in Discord, any person's. A Google Doc shows no reactions to anything that
+  reads it (neither the Docs API's comments nor the Drive API's have any reaction field), so there a verdict is a reply.
+  The daemon then posts "🤖: Plan is approved, working on
   it...". That comment stays, and the agent posts "🤖: Done in" and a link as a new reply when it is done.
-- **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted: a reaction on a pull
+- **👀** shows as soon as a comment is found, and goes once the agent's reply to that comment is posted, or once its reply is
+  not posted for good because its drafts kept failing the style guide: a reaction on a pull
   request, a Confluence comment or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
@@ -419,8 +431,8 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   the settings: set it on the [skill-sync dashboard](https://skill-sync.jive.sh/) in the machine's **Discord bot** field,
   which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
   `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
-  bot's name and a link that adds it to a server with what it needs (View Channel, Send Messages, Add Reactions and Read
-  Message History). Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
+  bot's name and a link that adds it to a server with what it needs (View Channel, Send Messages, Add Reactions, Read
+  Message History, Create Public Threads, Send Messages in Threads and Manage Messages). Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
   nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
 Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
@@ -467,6 +479,7 @@ read or names an invalid source, `skill-sync watching` explains why the watch co
 Confluence at <site>  read <when>  <link>
   <a page's title>  read <when>  <link>
 Discord #<channel>  read <when>  <link>
+  replies in threads  failing since <when>: the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it; last read <when>  <link>
 Discord channel <id>  failing since <when>: Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in <file>; never read  <link>
 ```
 

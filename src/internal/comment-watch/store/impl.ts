@@ -297,7 +297,7 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   isAnswered(key: string): boolean {
-    return this.sql.answered.get(key) !== null;
+    return this.sql.answered.get(key) !== null || this.failedStyle(key);
   }
 
   standsRejected(key: string): boolean {

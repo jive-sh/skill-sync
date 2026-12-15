@@ -1,0 +1,271 @@
+/** The one rule every place decides plan verdicts by: a person's 👍, 👎 or "yes", as a reply or as a reaction on the newest plan. */
+import { expect, test } from 'bun:test';
+import { newestPlan, readConversation, verdictOfEmoji, verdictOfText, type Reaction, type Reading, type Role, type Said } from './verdicts';
+
+const TAG = 'clanker';
+const PLAN = '🤖: **Plan**\nDo it.';
+const TONES = [
+  { tone: 'no skin tone', modifier: '' },
+  { tone: 'light', modifier: '\u{1F3FB}' },
+  { tone: 'medium-light', modifier: '\u{1F3FC}' },
+  { tone: 'medium', modifier: '\u{1F3FD}' },
+  { tone: 'medium-dark', modifier: '\u{1F3FE}' },
+  { tone: 'dark', modifier: '\u{1F3FF}' },
+  { tone: 'the variation selector', modifier: '\u{FE0F}' },
+];
+
+const by = (role: Role) => (input: { readonly post: string; readonly text: string; readonly reactions?: ReadonlyArray<Reaction> }): Said<string> => ({ role, reactions: [], ...input });
+const agent = by('agent');
+const person = by('order');
+const verdictOnly = by('verdict only');
+const other = by('other');
+const fromPerson = (emoji: string): Reaction => ({ emoji, byBot: false });
+const fromBot = (emoji: string): Reaction => ({ emoji, byBot: true });
+const read = (posts: ReadonlyArray<Said<string>>) => readConversation({ posts, tag: TAG });
+
+test.each(TONES.flatMap(({ tone, modifier }) => [
+  { name: `👍 with ${tone}`, emoji: `👍${modifier}`, verdict: 'approved' },
+  { name: `👎 with ${tone}`, emoji: `👎${modifier}`, verdict: 'rejected' },
+]))('$name is a verdict', ({ emoji, verdict }) => {
+  expect(verdictOfEmoji(emoji)).toBe(verdict as never);
+});
+
+test.each([
+  { name: '👀', emoji: '👀' },
+  { name: '❤️', emoji: '❤️' },
+  { name: '👌', emoji: '👌' },
+  { name: '✅', emoji: '✅' },
+  { name: 'GitHub\'s "+1"', emoji: '+1' },
+  { name: 'two 👍', emoji: '👍👍' },
+  { name: '👍 and 👎', emoji: '👍👎' },
+  { name: 'nothing', emoji: '' },
+])('$name is no verdict', ({ emoji }) => {
+  expect(verdictOfEmoji(emoji)).toBeNull();
+});
+
+test.each([
+  { name: '"yes"', text: 'yes', verdict: 'approved' },
+  { name: '"Yes!"', text: 'Yes!', verdict: 'approved' },
+  { name: '"YES."', text: 'YES.', verdict: 'approved' },
+  { name: '"yes" in whitespace', text: '  yes \n', verdict: 'approved' },
+  { name: '"yes" after the tag', text: '@clanker yes', verdict: 'approved' },
+  { name: '"yes" after the tag and a comma', text: '@Clanker, yes!', verdict: 'approved' },
+  { name: '"yes" after the tag and a colon', text: '@clanker: yes', verdict: 'approved' },
+  ...TONES.flatMap(({ tone, modifier }) => [
+    { name: `👍 with ${tone}`, text: `👍${modifier}`, verdict: 'approved' },
+    { name: `👎 with ${tone}`, text: `👎${modifier}`, verdict: 'rejected' },
+    { name: `👍 with ${tone} after the tag`, text: `@clanker 👍${modifier}`, verdict: 'approved' },
+    { name: `👎 with ${tone} before the tag`, text: `👎${modifier} @clanker`, verdict: 'rejected' },
+  ]),
+  { name: '👍 in whitespace', text: ' \t👍\n ', verdict: 'approved' },
+  { name: '👎 in whitespace', text: '\n👎  ', verdict: 'rejected' },
+  { name: '👍 after the tag in capitals and a comma', text: '@CLANKER, 👍', verdict: 'approved' },
+  { name: '👎 after the tag and a colon', text: '@clanker: 👎', verdict: 'rejected' },
+  { name: '👍 between whitespace and the tag', text: '  @clanker   👍🏽  ', verdict: 'approved' },
+])('a reply of $name is a verdict', ({ text, verdict }) => {
+  expect(verdictOfText({ text, tag: TAG })).toBe(verdict as never);
+});
+
+test.each([
+  { name: '"no"', text: 'no' },
+  { name: 'more than a "yes"', text: 'yes, but rename it' },
+  { name: '"yes please"', text: 'yes please' },
+  { name: '"ok"', text: 'ok' },
+  { name: 'a 👍 with words after it', text: '👍 looks good' },
+  { name: 'a 👍 with words before it', text: 'looks good 👍' },
+  { name: 'words, the tag and a 👍', text: 'thanks @clanker 👍' },
+  { name: 'two 👍', text: '👍👍' },
+  { name: '👍 and 👎', text: '👍 👎' },
+  { name: 'another emoji', text: '👀' },
+  { name: '❤️', text: '❤️' },
+  { name: 'a 👍 tagging someone else', text: '@sam 👍' },
+  { name: 'a 👍 after a longer name', text: '@clankers 👍' },
+  { name: 'the tag alone', text: '@clanker' },
+  { name: 'nothing', text: '' },
+])('a reply of $name is no verdict', ({ text }) => {
+  expect(verdictOfText({ text, tag: TAG })).toBeNull();
+});
+
+test('a tag holding what a pattern would read as syntax is matched as written', () => {
+  expect(verdictOfText({ text: '@c.l+ 👍', tag: 'c.l+' })).toBe('approved');
+  expect(verdictOfText({ text: '@c.l+ yes', tag: 'c.l+' })).toBe('approved');
+  expect(verdictOfText({ text: '@cxl 👍', tag: 'c.l+' })).toBeNull();
+  expect(verdictOfText({ text: '@cllll 👍', tag: 'c.l+' })).toBeNull();
+});
+
+test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly readings: ReadonlyArray<Reading<string>> }>([
+  { name: 'a post for the agent is a comment', posts: [person({ post: 'asked', text: '@clanker rename it' })], readings: [{ kind: 'comment', post: 'asked' }] },
+  {
+    name: 'a 👍 after a plan approves it',
+    posts: [person({ post: 'asked', text: 'rename it' }), agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: '👍' })],
+    readings: [{ kind: 'comment', post: 'asked' }, { kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a 👎 with a skin tone after a plan rejects it',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: '👎🏽' })],
+    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a "yes" after a plan approves it',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'Yes!' })],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a tagged 👍 after a plan approves it',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: '@clanker 👍🏿' })],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: "a 👍 past the agent's 👀 decides the plan above it",
+    posts: [agent({ post: 'plan', text: PLAN }), agent({ post: 'eyes', text: '🤖: 👀' }), person({ post: 'verdict', text: '👍' })],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a 👎 past another automation\'s "..." decides the plan above it',
+    posts: [agent({ post: 'plan', text: PLAN }), agent({ post: 'seen', text: '...' }), person({ post: 'verdict', text: '👎' })],
+    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a 👍 after a comment of theirs still decides the plan, the agent\'s last post',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'asked', text: 'and rename it' }), person({ post: 'verdict', text: '👍' })],
+    readings: [{ kind: 'comment', post: 'asked' }, { kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a plan further down an answer is a plan',
+    posts: [agent({ post: 'plan', text: '🤖: It is there because of X.\n\n**Plan**\nMove it.' }), person({ post: 'verdict', text: '👍' })],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a 👍 after an answer that is no plan is a comment',
+    posts: [agent({ post: 'answer', text: '🤖: Because.' }), person({ post: 'thumb', text: '👍' })],
+    readings: [{ kind: 'comment', post: 'thumb' }],
+  },
+  {
+    name: 'a 👍 with no agent post above it is a comment',
+    posts: [person({ post: 'thumb', text: '👍' })],
+    readings: [{ kind: 'comment', post: 'thumb' }],
+  },
+  {
+    name: 'a 👍 after an acknowledgement is a comment',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'yes' }), agent({ post: 'ack', text: '🤖: Plan is approved, working on it...' }), person({ post: 'thumb', text: '👍' })],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }, { kind: 'comment', post: 'thumb' }],
+  },
+  {
+    name: 'a second verdict on one plan is a comment',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'no', text: '👎' }), person({ post: 'yes', text: '👍' })],
+    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'no', plan: 'plan' }, { kind: 'comment', post: 'yes' }],
+  },
+  {
+    name: 'a verdict on the next plan decides that plan',
+    posts: [
+      agent({ post: 'first plan', text: PLAN }), person({ post: 'no', text: '👎' }), agent({ post: 'next plan', text: '🤖: **Plan**\nDo that.' }), person({ post: 'yes', text: '👍🏻' }),
+    ],
+    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'no', plan: 'first plan' }, { kind: 'reply verdict', verdict: 'approved', post: 'yes', plan: 'next plan' }],
+  },
+  {
+    name: "a 👍 of the account's own, untagged, where only its verdicts count, approves it",
+    posts: [agent({ post: 'plan', text: PLAN }), verdictOnly({ post: 'verdict', text: '👍' })],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'words that are no verdict, where only verdicts count, are nothing',
+    posts: [agent({ post: 'plan', text: PLAN }), verdictOnly({ post: 'words', text: 'a note to myself' })],
+    readings: [],
+  },
+  {
+    name: 'a verdict with no plan above it, where only verdicts count, is nothing',
+    posts: [verdictOnly({ post: 'thumb', text: '👍' })],
+    readings: [],
+  },
+  {
+    name: "someone's 👍 that is not for the agent is nothing",
+    posts: [agent({ post: 'plan', text: PLAN }), other({ post: 'thumb', text: '👍' }), other({ post: 'tagged', text: '@clanker 👍' })],
+    readings: [],
+  },
+  {
+    name: "an agent's own 👍 is nothing",
+    posts: [agent({ post: 'plan', text: PLAN }), agent({ post: 'thumb', text: '🤖: 👍' })],
+    readings: [],
+  },
+  {
+    name: "another account's agent's plan is no plan: a 👍 after it is a comment",
+    posts: [other({ post: 'theirs', text: PLAN }), person({ post: 'thumb', text: '👍' })],
+    readings: [{ kind: 'comment', post: 'thumb' }],
+  },
+])('$name', ({ posts, readings }) => {
+  expect(read(posts)).toEqual(readings);
+});
+
+test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly readings: ReadonlyArray<Reading<string>> }>([
+  { name: "a person's 👍 on the newest plan approves it", posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👍')] })], readings: [{ kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }] },
+  { name: "a person's 👎 on the newest plan rejects it", posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👎')] })], readings: [{ kind: 'reaction verdict', verdict: 'rejected', plan: 'plan' }] },
+  ...TONES.map(({ tone, modifier }) => ({
+    name: `a 👍 with ${tone} approves it`, posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson(`👍${modifier}`)] })], readings: [{ kind: 'reaction verdict' as const, verdict: 'approved' as const, plan: 'plan' }],
+  })),
+  {
+    name: 'a 👍 and a 👎 on it are both given, approval first',
+    posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👎'), fromPerson('👍🏾')] })],
+    readings: [{ kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }, { kind: 'reaction verdict', verdict: 'rejected', plan: 'plan' }],
+  },
+  {
+    name: "two people's 👍 are one approval",
+    posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👍'), fromPerson('👍🏽')] })],
+    readings: [{ kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }],
+  },
+  { name: "a bot's 👍 and 👎 are nothing", posts: [agent({ post: 'plan', text: PLAN, reactions: [fromBot('👍'), fromBot('👎🏻')] })], readings: [] },
+  { name: "the agent's own 👀 is nothing", posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👀'), fromBot('👀')] })], readings: [] },
+  { name: 'any other emoji is nothing', posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('❤️'), fromPerson('✅'), fromPerson('👌')] })], readings: [] },
+  {
+    name: "a bot's 👎 beside a person's 👍 leaves the approval alone",
+    posts: [agent({ post: 'plan', text: PLAN, reactions: [fromBot('👎'), fromPerson('👍')] })],
+    readings: [{ kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }],
+  },
+  {
+    name: 'a 👍 on an older plan is nothing',
+    posts: [agent({ post: 'old plan', text: PLAN, reactions: [fromPerson('👍')] }), person({ post: 'asked', text: 'rename it too' }), agent({ post: 'plan', text: '🤖: **Plan**\nDo that.' })],
+    readings: [{ kind: 'comment', post: 'asked' }],
+  },
+  {
+    name: 'a 👍 on the newest plan counts past an answer after it',
+    posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👍')] }), agent({ post: 'answer', text: '🤖: Because.' })],
+    readings: [{ kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }],
+  },
+  {
+    name: 'a 👍 on a plan a reply decided is nothing',
+    posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👍')] }), person({ post: 'verdict', text: '👎' })],
+    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'verdict', plan: 'plan' }],
+  },
+  {
+    name: 'a reply deciding an older plan leaves a 👍 on the newest to count',
+    posts: [agent({ post: 'old plan', text: PLAN }), person({ post: 'verdict', text: '👎' }), agent({ post: 'plan', text: '🤖: **Plan**\nDo that.', reactions: [fromPerson('👍')] })],
+    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'verdict', plan: 'old plan' }, { kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }],
+  },
+  {
+    name: 'a reaction verdict comes after every reply',
+    posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👍')] }), person({ post: 'asked', text: '@clanker and this' })],
+    readings: [{ kind: 'comment', post: 'asked' }, { kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }],
+  },
+  { name: "a 👍 on a person's comment is nothing more than the comment", posts: [person({ post: 'asked', text: '@clanker rename it', reactions: [fromPerson('👍')] })], readings: [{ kind: 'comment', post: 'asked' }] },
+  { name: 'a 👍 on an answer that is no plan is nothing', posts: [agent({ post: 'answer', text: '🤖: Because.', reactions: [fromPerson('👍')] })], readings: [] },
+  { name: 'a 👍 on an acknowledgement is nothing', posts: [agent({ post: 'ack', text: '🤖: Plan is approved, working on it...', reactions: [fromPerson('👍')] })], readings: [] },
+  { name: "a 👍 on another account's agent's plan is nothing", posts: [other({ post: 'theirs', text: PLAN, reactions: [fromPerson('👍')] })], readings: [] },
+])('$name', ({ posts, readings }) => {
+  expect(read(posts)).toEqual(readings);
+});
+
+test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly plan: string | undefined }>([
+  {
+    name: "the agent's newest plan, past later answers",
+    posts: [agent({ post: 'first', text: PLAN }), person({ post: 'asked', text: 'and that' }), agent({ post: 'second', text: '🤖: **Plan**\nDo that.' }), agent({ post: 'answer', text: '🤖: Because.' })],
+    plan: 'second',
+  },
+  {
+    name: "no acknowledgement, nor a plan of anyone else's",
+    posts: [agent({ post: 'plan', text: PLAN }), other({ post: 'theirs', text: PLAN }), person({ post: 'mine', text: PLAN }), agent({ post: 'ack', text: '🤖: Plan is approved, working on it...' })],
+    plan: 'plan',
+  },
+  { name: 'none where the agent posted no plan', posts: [person({ post: 'asked', text: '@clanker why?' }), agent({ post: 'answer', text: '🤖: Because.' })], plan: undefined },
+  { name: 'none in an empty conversation', posts: [], plan: undefined },
+])('the newest plan is $name', ({ posts, plan }) => {
+  expect(newestPlan(posts)).toBe(plan);
+});

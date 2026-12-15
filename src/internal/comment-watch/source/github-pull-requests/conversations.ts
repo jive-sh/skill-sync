@@ -1,10 +1,15 @@
 /**
- * WHAT THE OPEN PULL REQUESTS SAY NOW: each comment for the agent, each verdict on a plan, which comments show this account's
- * 👀, and which plans wait. Worked out from what GitHub shows every time, with nothing kept of it, so it is never out
- * of step with what the person sees. Pure.
+ * WHAT THE OPEN PULL REQUESTS SAY NOW: each comment for the agent, each verdict on a plan (`verdicts.ts` decides which), which
+ * comments show this account's 👀, and which plans wait. Worked out from what GitHub shows every time, with nothing kept of
+ * it, so it is never out of step with what the person sees. Pure.
+ *
+ * Each pull request's own conversation, its comments and reviews, is one conversation, and each review thread is another.
+ * The person and their agents share the account, so its 🤖: posts are the agent's, a post that tags the agent is for it
+ * whoever wrote it, and only the account's own reactions are a verdict: anyone else's carries no tag to say it is for the agent.
  */
 import { keyOf } from '../../key';
-import { acknowledgementLine, isOrder, isPlan } from '../../protocol';
+import { acknowledgementLine, isAgents, isOrder, isPlan } from '../../protocol';
+import { readConversation, VERDICT_KIND, type Said, verdictOfEmoji } from '../../verdicts';
 import type { SourceEvent } from '../interface';
 import type { IssueComment, PullRequest, Review, ReviewComment } from './queries';
 
@@ -16,10 +21,8 @@ export interface PullRef {
   readonly thread: string | null;
 }
 
-/** Each verdict, and the word it is known by beside its plan's id: a plan approved twice is approved once. */
-const VERDICTS: Readonly<Record<string, { readonly kind: 'plan approved' | 'plan rejected'; readonly word: string }>> = {
-  THUMBS_UP: { kind: 'plan approved', word: 'approved' }, THUMBS_DOWN: { kind: 'plan rejected', word: 'rejected' },
-};
+/** The emoji each of GitHub's reactions is. */
+const EMOJI: Readonly<Record<string, string>> = { THUMBS_UP: '👍', THUMBS_DOWN: '👎' };
 
 export interface Conversations {
   readonly events: ReadonlyArray<SourceEvent>;
@@ -30,6 +33,19 @@ export interface Conversations {
 }
 
 const at = (time: string) => Date.parse(time);
+
+/** A post of a conversation, as GitHub gives it. */
+interface Entry {
+  readonly kind: 'comment' | 'review' | 'line comment';
+  readonly id: string;
+  readonly post: string;
+  readonly url: string;
+  readonly body: string;
+  readonly time: string;
+  readonly author: IssueComment['author'];
+  readonly groups: IssueComment['reactionGroups'];
+  readonly reactions: IssueComment['reactions']['nodes'];
+}
 
 /** What a pull request says. `since` is when it was first watched: what was written earlier was there before. */
 export const readConversations = (input: {
@@ -49,52 +65,62 @@ export const readConversations = (input: {
     const rootOf = (c: ReviewComment) => String(c.replyTo?.fullDatabaseId ?? c.fullDatabaseId);
     const common = { target: { kind: 'pull request' as const, url: pull.url }, title: pull.title, conversation: null };
     const refOf = (thread: string | null) => JSON.stringify({ repository, pull: pull.number, thread } satisfies PullRef);
+    /** The account's own verdict reactions on a post since the pull request was first watched. */
+    const verdictReactions = (e: Entry) => e.reactions.filter((r) => isMe(r.user) && EMOJI[r.content] !== undefined && at(r.createdAt) >= at(since));
 
-    const addOrder = (c: {
-      readonly kind: 'comment' | 'review' | 'line comment'; readonly id: string; readonly post: string; readonly url: string; readonly body: string; readonly time: string;
-      readonly author: IssueComment['author']; readonly groups: IssueComment['reactionGroups']; readonly thread: string | null; readonly where: string | null;
-    }) => {
-      // Whoever wrote it: the tag is what makes it an order.
-      if (at(c.time) < at(since) || !isOrder({ text: c.body, tag: input.tag })) return;
-      events.push({ at: at(c.time), event: {
-        ...common, key: keyOf({ of: 'github', id: c.id }), kind: c.kind, post: c.post, ref: refOf(c.thread), url: c.url, text: c.body, where: c.where,
-        // GitHub threads line comments alone: a reply to any other is a comment of its own that links what it answers.
-        opening: c.thread === null ? c.url : null, acknowledgementLine: null,
-      } });
-      eyes.push({ subject: c.id, key: keyOf({ of: 'github', id: c.id }), shown: (c.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
-    };
-    const addVerdicts = (c: IssueComment | ReviewComment, thread: string | null, where: string | null) => {
-      if (!isMe(c.author) || !isPlan(c.body)) return;
-      let decided = false;
-      for (const reaction of c.reactions.nodes) {
-        const verdict = VERDICTS[reaction.content];
-        if (verdict === undefined || !isMe(reaction.user)) continue;
-        decided = true;
-        if (at(reaction.createdAt) < at(since)) continue;
-        // Taken back and given again, it is the same verdict on the same plan: it is known by those, not by the reaction.
-        const id = `${c.id}/${verdict.word}`;
-        events.push({ at: at(reaction.createdAt), event: {
-          ...common, key: keyOf({ of: 'github', id }), kind: verdict.kind, post: `verdict:${id}`, ref: refOf(thread), url: c.url, text: c.body, where,
-          opening: thread === null ? c.url : null, acknowledgementLine: verdict.kind === 'plan approved' ? acknowledgementLine(id) : null,
+    const read = (conversation: { readonly entries: ReadonlyArray<Entry>; readonly thread: string | null; readonly where: (e: Entry) => string | null }) => {
+      const { entries, thread, where } = conversation;
+      // GitHub threads line comments alone: a reply to any other is a comment of its own that links what it answers.
+      const opening = (e: Entry) => (thread === null ? e.url : null);
+      const said: ReadonlyArray<Said<Entry>> = entries.map((e) => ({
+        post: e, text: e.body, role: isMe(e.author) && isAgents(e.body) ? 'agent' : isOrder({ text: e.body, tag: input.tag }) ? 'order' : 'other',
+        reactions: verdictReactions(e).map((r) => ({ emoji: EMOJI[r.content]!, byBot: false })),
+      }));
+      for (const reading of readConversation({ posts: said, tag: input.tag })) {
+        if (reading.kind === 'reaction verdict') {
+          const { plan, verdict } = reading;
+          // Taken back and given again, it is the same verdict on the same plan: it is known by those, not by the reaction.
+          const id = `${plan.id}/${verdict}`;
+          const given = verdictReactions(plan).filter((r) => verdictOfEmoji(EMOJI[r.content]!) === verdict).map((r) => at(r.createdAt));
+          events.push({ at: Math.max(...given), event: {
+            ...common, key: keyOf({ of: 'github', id }), kind: VERDICT_KIND[verdict], post: `verdict:${id}`, ref: refOf(thread), url: plan.url, text: plan.body, where: where(plan),
+            opening: opening(plan), acknowledgementLine: verdict === 'approved' ? acknowledgementLine(id) : null,
+          } });
+          continue;
+        }
+        const { post } = reading;
+        if (at(post.time) < at(since)) continue;
+        if (reading.kind === 'reply verdict') {
+          events.push({ at: at(post.time), event: {
+            ...common, key: keyOf({ of: 'github', id: post.id }), kind: VERDICT_KIND[reading.verdict], post: post.post, ref: refOf(thread), url: post.url, text: reading.plan.body, where: where(post),
+            opening: opening(post), acknowledgementLine: reading.verdict === 'approved' ? acknowledgementLine(post.id) : null,
+          } });
+          continue;
+        }
+        events.push({ at: at(post.time), event: {
+          ...common, key: keyOf({ of: 'github', id: post.id }), kind: post.kind, post: post.post, ref: refOf(thread), url: post.url, text: post.body, where: where(post),
+          opening: opening(post), acknowledgementLine: null,
         } });
+        eyes.push({ subject: post.id, key: keyOf({ of: 'github', id: post.id }), shown: (post.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
       }
-      if (!decided && at(c.createdAt) >= at(since)) openPlans.push(c.id);
+      // Every plan of the account's without a verdict of its own yet is read again each poll, for one given later.
+      for (const e of entries) {
+        if (isMe(e.author) && isPlan(e.body) && !e.reactions.some((r) => isMe(r.user) && EMOJI[r.content] !== undefined) && at(e.time) >= at(since)) openPlans.push(e.id);
+      }
     };
 
-    for (const c of pull.comments.nodes) {
-      addOrder({ kind: 'comment', id: c.id, post: `conversation:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, thread: null, where: null });
-      addVerdicts(c, null, null);
-    }
-    for (const r of reviews) {
-      addOrder({ kind: 'review', id: r.id, post: `review:${r.id}`, url: r.url, body: r.body, time: r.submittedAt, author: r.author, groups: r.reactionGroups, thread: null, where: null });
-    }
-    for (const c of lines) {
-      const line = c.line ?? c.originalLine;
-      const where = `${c.path}${line === null ? '' : ` line ${line}`}`;
-      addOrder({
-        kind: 'line comment', id: c.id, post: `line:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, thread: rootOf(c), where,
-      });
-      addVerdicts(c, rootOf(c), where);
+    const comment = (c: IssueComment): Entry => ({ kind: 'comment', id: c.id, post: `conversation:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, reactions: c.reactions.nodes });
+    const review = (r: Review & { readonly submittedAt: string }): Entry => ({ kind: 'review', id: r.id, post: `review:${r.id}`, url: r.url, body: r.body, time: r.submittedAt, author: r.author, groups: r.reactionGroups, reactions: [] });
+    const line = (c: ReviewComment): Entry => ({ kind: 'line comment', id: c.id, post: `line:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, reactions: c.reactions.nodes });
+    const byTime = (a: Entry, b: Entry) => at(a.time) - at(b.time);
+
+    read({ entries: [...pull.comments.nodes.map(comment), ...reviews.map(review)].sort(byTime), thread: null, where: () => null });
+    const whereOf = new Map(lines.map((c) => {
+      const number = c.line ?? c.originalLine;
+      return [c.id, `${c.path}${number === null ? '' : ` line ${number}`}`] as const;
+    }));
+    for (const root of new Set(lines.map(rootOf))) {
+      read({ entries: lines.filter((c) => rootOf(c) === root).map(line).sort(byTime), thread: root, where: (e) => whereOf.get(e.id) ?? null });
     }
   }
   return { events: events.sort((a, b) => a.at - b.at).map((e) => e.event), eyes, openPlans };

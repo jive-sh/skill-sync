@@ -333,8 +333,10 @@ daemon never deletes it.
   words, and the agent's answers go in that thread; Discord's notice in the channel that the bot started a thread is then
   removed (the Post reply workflow's **Remove notices** step). From then on every message a person writes in that thread is
   the next comment of the conversation, with or without a mention, "yes" to a plan included. A message any bot wrote is
-  never for the agent, so no bot, this one included, can set off a reply. Answers are split into messages of Discord's
-  2,000 characters where they are longer, and ping no one but, in a thread, the person answered, never @everyone or a role.
+  never for the agent, so no bot, this one included, can set off a reply. The bot splits long answers into messages of
+  up to 2,000 characters. It keeps each Markdown link or bare URL together if it fits in one message. Links stay
+  clickable without preview cards in every part. A direct reply can ping only the person it answers. The first
+  answer in a new thread pings no one.
   For older comments and where the bot may not start threads, the bot uses its existing thread on the message if it has
   one. Otherwise it replies directly to the message. Discord lets a bot read the words of a message that doesn't mention
   it only with its Message Content intent; without it, such a message in the bot's thread is not read, and
@@ -344,7 +346,7 @@ daemon never deletes it.
   reactions on the latest plan count. Google Docs requires a reply because the Docs and Drive APIs omit reactions.
   The daemon acknowledges an approval before delivery on these services. The agent reports the result separately.
 - **On Discord, the requester can approve a proposal or a linked update with 👍.** An example, correction or addendum
-  beginning with “For [this plan](…),” links to the pending plan. Approval covers that plan and its linked updates in
+  beginning with `For [this plan](…),` links to the pending plan. Approval covers that plan and its linked updates in
   order. Further likes by the requester on those messages count toward the same work, even after a restart.
   A new standalone plan replaces the earlier one. A rejection takes precedence over a simultaneous like.
 - **Other Discord likes are feedback.** A like on an answer, an acknowledgement, an unlinked example or an older plan
@@ -545,6 +547,26 @@ without posting it or asking for another draft. The same words stay refused. To 
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
+**Discord reply times.** Keep timing out of replies, plans and verified completion reports. After the draft passes the style check, Comment watch adds
+three lines to the end of the Discord reply. It rounds each duration to the nearest second.
+
+```
+**Read**: 3s
+**Agentic**: 12s
+**Total**: 18s
+```
+
+- **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
+  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment.
+- **Agentic** runs from the first attempt to send this draft's request to T3 until the agent hands over the draft.
+  A request to redraft starts a new Agentic interval.
+- **Total** runs from when the watch first queues the tag to just before it sends the reply. It includes redrafts,
+  style checks and the time to start a thread.
+
+The watch saves the times before the first send and uses the same lines to recognize the reply after a retry or
+restart. It leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside
+Discord unchanged.
+
 **What it makes sure of:**
 
 - **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
@@ -562,11 +584,12 @@ The guide and Jev's questions are in [the reply style rules](src/internal/commen
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
   with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is
-  refused, with why. A Discord answer split into several messages is read back whole; one cut off part way through is
-  posted again whole, after the parts that landed.
+  refused, with why. For a timed Discord reply that spans messages, the watch saves each message ID before sending the
+  next part. After an interruption it checks for the first unconfirmed part, ignores identical messages from before the
+  attempt and sends only the missing parts. The reply link still points to the first message.
 - **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
   "..." and one this machine posted whose `🤖:` someone has since edited away.
-- **👀 is worked out again at each read,** with nothing stored, so a restart never shows it twice or leaves it behind. One that
+- **The watch checks 👀 at each read.** It uses the current reactions and replies to decide whether to show it. One that
   can't be shown is tried again and holds up nothing. In Discord, where a read gives only new messages, the read keeps
   which comments to look at again. On restart the daemon also checks unanswered Discord comments from the queue, even
   those missing from the last read, without delivering them again.

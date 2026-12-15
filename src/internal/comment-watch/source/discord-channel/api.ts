@@ -15,6 +15,7 @@ import { version } from '../../../../../package.json';
 export const SERVICE = 'Discord';
 const ORIGIN = 'https://discord.com';
 const BASE = `${ORIGIN}/api/v10`;
+const SUPPRESS_EMBEDS = 1 << 2;
 /** The most messages one listing gives. */
 export const PAGE = 100;
 
@@ -29,6 +30,7 @@ export type User = typeof User.Type;
 const MessageFields = {
   id: Schema.String,
   channel_id: Schema.String,
+  timestamp: Schema.optionalKey(Schema.NullOr(Schema.String)),
   author: User,
   /** Empty where the bot may not read it: one that neither mentions it nor is its own, without the Message Content intent. */
   content: Schema.String,
@@ -148,7 +150,10 @@ export class DiscordApi {
 
   /** Posts a message that replies to none, pinging no one. */
   *post(input: { readonly channel: string; readonly content: string }): Effect.fn.Return<Message, SourceFailure> {
-    const { body } = yield* this.mapped(this.api.send({ method: 'POST', url: `${BASE}/channels/${input.channel}/messages`, body: { content: input.content, allowed_mentions: { parse: [] } } }, Message));
+    const { body } = yield* this.mapped(this.api.send({
+      method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
+      body: { content: input.content, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [] } },
+    }, Message));
     return body;
   }
 
@@ -195,7 +200,7 @@ export class DiscordApi {
     const nonce = lifecycle ? { nonce: keyOf({ of: input.to, id: input.content }), enforce_nonce: true } : {};
     const { body } = yield* this.mapped(this.api.send({
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
-      body: { ...nonce, content: input.content, message_reference: { message_id: input.to, fail_if_not_exists: true }, allowed_mentions: { parse: [], replied_user: true } },
+      body: { ...nonce, content: input.content, flags: SUPPRESS_EMBEDS, message_reference: { message_id: input.to, fail_if_not_exists: true }, allowed_mentions: { parse: [], replied_user: true } },
     }, Message));
     return body;
   }

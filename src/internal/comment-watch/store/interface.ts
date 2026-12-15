@@ -21,6 +21,26 @@ export type KnownEvent = Pick<SourceEvent, 'key' | 'kind' | 'post' | 'target' | 
 
 /** A post an agent hands over: a reply in a conversation, or the acknowledgement of an approved plan. */
 export type Purpose = 'reply' | 'acknowledgement';
+export interface CommentRead {
+  readonly key: string;
+  readonly messageAt: number;
+  readonly eyesAt: number;
+}
+
+export interface ReplyTiming {
+  readonly maybeRead: Option.Option<CommentRead>;
+  readonly dispatchedAt: number;
+  readonly repliedAt: number;
+  readonly receivedAt: number;
+  readonly sendingAt: number;
+}
+
+/** One confirmed message of a split reply. Its words stay only in the held draft. */
+export interface PartReceipt {
+  readonly post: string;
+  readonly url: string;
+}
+
 export interface Post {
   readonly id: string;
   readonly event: KnownEvent;
@@ -72,6 +92,7 @@ export interface ICommentStore {
    * or not at all. Gives the events it queued.
    */
   take(input: { readonly source: string; readonly listing: Listing; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  recordRead(read: CommentRead): Effect.fn.Return<void, WatchStoreError>;
   /** A source's listing failed: `why` for a record, `plain` for a person. Gives whether it had been working until now. */
   listingFailed(input: { readonly source: Taken; readonly why: string; readonly plain: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
   /** A source's places as its reads have found them; every entry its settings name is in one. */
@@ -88,6 +109,7 @@ export interface ICommentStore {
   prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError>;
   /** A target's delivery that was prepared and has not been told, however often it was tried. */
   untold(target: string): Effect.fn.Return<Option.Option<Delivery>, WatchStoreError>;
+  recordDispatch(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   recordTold(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 
   /** Fence worker callbacks and save their post or recovery delivery in the same transaction. */
@@ -96,6 +118,10 @@ export interface ICommentStore {
   /** Keeps a post to be made. The same again changes nothing and gives the same id. */
   addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
+  /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
+  replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;
+  confirmedParts(id: string): Effect.fn.Return<ReadonlyArray<PartReceipt>, WatchStoreError>;
+  recordPart(input: { readonly id: string; readonly part: number; readonly receipt: PartReceipt }): Effect.fn.Return<void, WatchStoreError>;
   /** The replies to make now, oldest first: not made or refused, and not tried so lately that it may have landed. */
   toPost(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** A post is about to be made: recorded before it is, so a run cut off there is known to have tried. */

@@ -333,8 +333,10 @@ daemon never deletes it.
   words, and the agent's answers go in that thread; Discord's notice in the channel that the bot started a thread is then
   removed (the Post reply workflow's **Remove notices** step). From then on every message a person writes in that thread is
   the next comment of the conversation, with or without a mention, "yes" to a plan included. A message any bot wrote is
-  never for the agent, so no bot, this one included, can set off a reply. Answers are split into messages of Discord's
-  2,000 characters where they are longer, and ping no one but, in a thread, the person answered, never @everyone or a role.
+  never for the agent, so no bot, this one included, can set off a reply. The bot splits long answers into messages of
+  up to 2,000 characters. It keeps each Markdown link or bare URL together if it fits in one message. Links stay
+  clickable without preview cards in every part. A direct reply can ping only the person it answers. The first
+  answer in a new thread pings no one.
   For older comments and where the bot may not start threads, the bot uses its existing thread on the message if it has
   one. Otherwise it replies directly to the message. Discord lets a bot read the words of a message that doesn't mention
   it only with its Message Content intent; without it, such a message in the bot's thread is not read, and

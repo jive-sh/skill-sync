@@ -238,7 +238,7 @@ test('a final style refusal stands for the same words and leaves a correction to
   expect(give('🤖: - It failed.\n')).toEqual({ refused: 'sent back twice; too vague' });
   expect(give('- One. Two. Three.')).toEqual({ refused: expect.stringContaining('a bullet holds at most 2 sentences') });
   const correction = give('- The build failed.');
-  if ('refused' in correction) throw new Error(correction.refused);
+  if (!('id' in correction)) throw new Error('the corrected draft was not queued');
   expect(kept(correction.id)).toMatchObject({ text: '🤖: - The build failed.', style: null, refused: null });
   expect(Effect.runSync(Effect.gen(() => store.toPost(Infinity)))).toEqual([correction.id]);
 });

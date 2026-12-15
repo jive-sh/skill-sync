@@ -51,6 +51,9 @@ export const Channel = Schema.Struct({
   guild_id: Schema.optionalKey(Schema.String),
   /** A thread's: who started it, and the channel it is in. */
   owner_id: Schema.optionalKey(Schema.String),
+  thread_metadata: Schema.optionalKey(Schema.Struct({
+    archived: Schema.Boolean, locked: Schema.Boolean, archive_timestamp: Schema.String,
+  })),
   parent_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
   last_message_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
   permission_overwrites: Schema.optionalKey(Schema.Array(Schema.Struct({ id: Schema.String, type: Schema.Finite, allow: Schema.String, deny: Schema.String }))),
@@ -97,6 +100,14 @@ export class DiscordApi {
 
   *channel(channel: string): Effect.fn.Return<Channel, SourceFailure> {
     return yield* this.get(`/channels/${channel}`, Channel);
+  }
+
+  /** Retry only after checking the thread again. A follow-up may arrive during a rate-limit wait. */
+  *archive(thread: string): Effect.fn.Return<Channel, SourceFailure> {
+    const { body } = yield* this.mapped(this.api.send({
+      method: 'PATCH', url: `${BASE}/channels/${thread}`, body: { archived: true }, retry: false,
+    }, Channel));
+    return body;
   }
 
   /** A channel or thread; none where it is not there. A thread started from a message has that message's id. */

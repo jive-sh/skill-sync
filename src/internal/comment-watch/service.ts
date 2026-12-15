@@ -31,6 +31,7 @@ import { defineCommentWatch } from './workflow/comment-watch';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
+import { SETTLE_WORKFLOW } from './workflow/settle';
 import { CommentRouterWebhooks, readT3Settings, T3, type ITold } from './t3';
 import { repositoryProjects } from './source/github-pull-requests/settings';
 import { watchedPlace } from './watched';
@@ -54,7 +55,7 @@ const ensureLimits = (folder: string) => {
   const db = new Database(watchDatabase(folder), { create: true });
   try {
     db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW]) if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) === null) db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
+    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW]) if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) === null) db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
   } finally {
     db.close();
   }
@@ -119,6 +120,7 @@ export const makeCommentWatch = (input: {
   }, TURN_LIMIT_MS);
   const deliver = keepGoing(DELIVER_WORKFLOW, 'targets to tell', () => Effect.gen(() => store.toDeliver()));
   const post = keepGoing(POST_WORKFLOW, 'posts to make', () => Effect.gen(() => store.toPost(now())));
+  const settle = keepGoing(SETTLE_WORKFLOW, 'completed plans', () => Effect.gen(() => store.settlements.pending()));
 
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
   const reply = async (words: { readonly key: string; readonly text: string }): Promise<Replied> => {
@@ -139,6 +141,7 @@ export const makeCommentWatch = (input: {
 
   return {
     platform, store, runtime, reply,
+    settle: () => whileRunning(settle),
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
       stopped = true;
@@ -217,6 +220,7 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   const waiting = () => {
     void watch.deliver().catch(said('what was found could not be delivered'));
     void watch.post().catch(said('what was handed over could not be posted'));
+    void watch.settle().catch(said('a completed plan could not be settled'));
   };
   const turn = () => {
     void watch.find().catch(said('a read did not start'));

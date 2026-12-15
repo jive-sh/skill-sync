@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
+import { SqliteSettlements } from './settlements';
 import { keyOf } from '../key';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import { recoveryMessage, type Worker, type WorkerReport } from '../source/discord-channel/worker';
@@ -78,11 +79,13 @@ const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
 export class SqliteCommentStore implements ICommentStore {
+  readonly settlements: SqliteSettlements;
   private readonly sql;
 
   constructor(private readonly db: Database, private readonly held: IHeld) {
     db.run('PRAGMA busy_timeout = 5000');
     for (const statement of SCHEMA) db.run(statement);
+    this.settlements = new SqliteSettlements(db);
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
     this.sql = {
       cursor: db.query<{ cursor: string | null }, [string]>('SELECT cursor FROM comment_sources WHERE source = ?'),

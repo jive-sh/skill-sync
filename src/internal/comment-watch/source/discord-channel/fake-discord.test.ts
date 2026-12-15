@@ -127,7 +127,7 @@ export class FakeDiscord extends FakeService {
         { id: BOT_ROLE, name: 'Jive', permissions: this.permissions, position: 1, color: 0, hoist: false, managed: true, mentionable: false, flags: 0 },
       ]);
       // Threads are ordered by id, newest first, as Discord gives them.
-      if (m[2] === 'threads/active') return json({ threads: [...this.channels.values()].map((c) => c.channel).filter((c) => c.type === 11).reverse(), members: [] });
+      if (m[2] === 'threads/active') return json({ threads: [...this.channels.values()].map((c) => c.channel).filter((c) => c.type === 11 && !c.thread_metadata?.archived).reverse(), members: [] });
       return notFound;
     }
     if ((m = /^\/api\/v10\/channels\/(\d+)(.*)$/.exec(p)) === null) return notFound;
@@ -136,7 +136,15 @@ export class FakeDiscord extends FakeService {
     if (found === undefined) return notFound;
     if (this.forbidden.has(channelId)) return json({ message: 'Missing Access', code: 50001 }, 403);
     const rest = m[2]!;
-    if (request.method === 'GET' && rest === '') return json(found.channel);
+    if (request.method === 'GET' && rest === '') return json(found.channel.type === 11
+      ? { ...found.channel, last_message_id: found.messages.at(-1)?.id ?? null } : found.channel);
+    if (request.method === 'PATCH' && rest === '') {
+      if (found.channel.type !== 11 || found.channel.owner_id !== BOT.id || found.channel.thread_metadata.locked ||
+          !this.allows(1n << 38n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
+      if (JSON.stringify(await request.json()) !== '{"archived":true}') return json({ message: 'Unexpected edit' }, 400);
+      found.channel.thread_metadata.archived = true;
+      return json(found.channel);
+    }
     if (request.method === 'GET' && rest === '/messages') {
       const limit = Number(url.searchParams.get('limit') ?? '50');
       const after = url.searchParams.get('after');

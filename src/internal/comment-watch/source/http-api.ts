@@ -66,8 +66,8 @@ export class HttpApi {
     return yield* this.decoded({ json, headers: response.headers }, schema);
   }
 
-  *send<A>(call: { readonly method: 'POST' | 'PATCH'; readonly url: string; readonly body: unknown }, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
-    const response = yield* this.request(HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.make(call.method)(call.url), call.body));
+  *send<A>(call: { readonly method: 'POST' | 'PATCH'; readonly url: string; readonly body: unknown; readonly retry?: boolean }, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
+    const response = yield* this.request(HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.make(call.method)(call.url), call.body), call.retry);
     return yield* this.decoded({ json: yield* this.jsonOf(response), headers: response.headers }, schema);
   }
 
@@ -80,7 +80,7 @@ export class HttpApi {
    * Sends it signed in. A token the service refuses is asked for again once: it can run out while it is kept. A limit reached
    * whose answer says how soon to ask again is waited out, so a service that bans callers who ask again too soon never does.
    */
-  private *request(request: HttpClientRequest.HttpClientRequest): Effect.fn.Return<HttpClientResponse.HttpClientResponse, SourceFailure> {
+  private *request(request: HttpClientRequest.HttpClientRequest, retry = true): Effect.fn.Return<HttpClientResponse.HttpClientResponse, SourceFailure> {
     const { service, origin, scheme, headers, client, signIn } = this.input;
     if (new URL(request.url).origin !== origin) return yield* Effect.fail(new Refused({ service, reason: `${new URL(request.url).origin} is not ${origin}, the one place its sign-in is for`, status: null, plain: `${service} pointed somewhere else` }));
     let fresh = false;
@@ -93,13 +93,13 @@ export class HttpApi {
       );
       if ((response.status >= 200 && response.status < 300) || response.status === 304) return response;
       const wait = limitWaitSeconds(response);
-      if (wait !== undefined && waits < LIMIT_WAITS_MAX) {
+      if (retry && wait !== undefined && waits < LIMIT_WAITS_MAX) {
         waits += 1;
         yield* Effect.sleep(`${Math.ceil(wait * 1000)} millis`);
         continue;
       }
       const failure = failureOf({ service, status: response.status, headers: response.headers, text: yield* Effect.orElseSucceed(response.text, () => '') });
-      if (failure._tag !== 'SignInExpired' || fresh) return yield* Effect.fail(failure);
+      if (!retry || failure._tag !== 'SignInExpired' || fresh) return yield* Effect.fail(failure);
       fresh = true;
     }
   }

@@ -4,6 +4,7 @@
  */
 import { Data, Schema, type Effect, type Option } from 'effect';
 import type { NamedPlace } from '../watching';
+import type { ICommentStore, WatchStoreError } from '../store/interface';
 
 /** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
 export const Target = Schema.Union([
@@ -97,7 +98,32 @@ export interface Shown { readonly changed: number; readonly failed: ReadonlyArra
 /** How many of the service's own notices were removed, and why each that was not could not be. */
 export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
 
+/** A verified implementation and the receipt for its exact completion reply. */
+export interface CompletedPlan {
+  readonly key: string;
+  readonly source: string;
+  readonly target: Target;
+  readonly ref: string;
+  readonly post: string;
+  readonly marked: boolean;
+}
+
+/** One queued event and its posted replies, including any verified completion. */
+export interface ThreadActivity {
+  readonly kind: EventKind;
+  readonly event: string;
+  readonly message: string;
+  readonly reply: string | null;
+  readonly completion: string | null;
+  readonly marked: number | null;
+  readonly completed: number | null;
+}
+
 export interface ICommentSource {
+  /** Ensure the bot's checkmark is on this plan. */
+  markPlan?(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure>;
+  /** Recheck current ownership, history and outstanding work before archiving. */
+  closePlanThread?(input: { plan: CompletedPlan; store: ICommentStore }): Effect.fn.Return<string, SourceFailure | WatchStoreError>;
   /** Names it in the store and in records: the same for as long as the settings name any of its places. */
   readonly id: string;
   /** Its places and their entries as the settings alone name them, for what no read has come to. */

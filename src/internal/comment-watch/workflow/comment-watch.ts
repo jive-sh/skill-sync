@@ -8,6 +8,7 @@ import type { ITold } from '../t3';
 import { defineDeliver, DELIVER_WORKFLOW } from './deliver';
 import { defineFind, FIND_WORKFLOW } from './find';
 import { definePost, POST_WORKFLOW } from './post';
+import { defineSettle, SETTLE_WORKFLOW } from './settle';
 
 export const COMMENT_WATCH = 'Comment watch';
 
@@ -25,12 +26,13 @@ export const defineCommentWatch = (deps: {
   const find = defineFind(deps);
   const deliver = defineDeliver(deps);
   const post = definePost(deps);
+  const settle = defineSettle(deps);
   const { defineWorkflow, defineWorkflowStep, graphOfFeeds } = deps.platform.steps;
-  const parts = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW].map((name) => defineWorkflowStep(name));
+  const parts = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW].map((name) => defineWorkflowStep(name));
   defineWorkflow({
     at: import.meta.path, item: null, description: 'Finds the comments left for an agent in the places this machine watches, has them answered in T3, and posts the answers.',
     steps: () => parts,
     graph: () => graphOfFeeds(parts.map((p) => p.name)),
   })(COMMENT_WATCH, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
-  return { layer: Layer.mergeAll(find.layer as Layer.Layer<never>, deliver.layer as Layer.Layer<never>, post.layer as Layer.Layer<never>) };
+  return { layer: Layer.mergeAll(find.layer as Layer.Layer<never>, deliver.layer as Layer.Layer<never>, post.layer as Layer.Layer<never>, settle.layer as Layer.Layer<never>) };
 };

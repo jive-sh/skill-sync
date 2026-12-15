@@ -1,6 +1,6 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
-import type { ICommentSource, Listed, Listing, SourceEvent, Target } from '../source/interface';
+import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, Target, ThreadActivity } from '../source/interface';
 import type { WorkerReport } from '../source/discord-channel/worker';
 import type { Delivery } from '../t3';
 import type { KeptPlace } from '../watching';
@@ -55,7 +55,16 @@ export interface SentBack {
 
 type Taken = Pick<ICommentSource, 'id' | 'settings'>;
 
+export interface ISettlements {
+  pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  get(key: string): Effect.fn.Return<Option.Option<CompletedPlan>, WatchStoreError>;
+  marked(input: { plan: CompletedPlan; at: number }): Effect.fn.Return<void, WatchStoreError>;
+  finish(input: { plan: CompletedPlan; at: number; outcome: string }): Effect.fn.Return<void, WatchStoreError>;
+  discordThread(thread: string): Effect.fn.Return<ReadonlyArray<ThreadActivity>, WatchStoreError>;
+}
+
 export interface ICommentStore {
+  readonly settlements: ISettlements;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once

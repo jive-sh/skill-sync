@@ -14,6 +14,9 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
+import type { ICommentStore, WatchStoreError } from '../../store/interface';
+import type { CompletedPlan } from '../interface';
+import { checked, threadComplete } from './settlement';
 import { afterOpening, EYES, isPlan } from '../../protocol';
 import { readConversation, VERDICT_KIND, verdictOfEmoji, type Reading, type Role } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
@@ -23,7 +26,7 @@ import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, name
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
 import { proposalPrefix } from './approval';
 import { channelPermissions, DISCORD_PERMISSION, holds } from './permissions';
-import { discordLink, type DiscordChannelSettings } from './settings';
+import { discordLink, Snowflake, type DiscordChannelSettings } from './settings';
 
 /** How far back a comment's conversation is read for the agent. */
 const CONVERSATION_DEPTH = 10;
@@ -525,6 +528,73 @@ export class DiscordChannelSource implements ICommentSource {
         { author: 'agent', text: original },
       ],
     });
+  }
+
+  private *planTarget(plan: CompletedPlan): Effect.fn.Return<{ channel: Channel; ref: Ref; bot: string }, SourceFailure> {
+    const decoded = Schema.decodeUnknownOption(Ref)(plan.ref);
+    const refused = new Refused({ service: 'Discord', reason: 'the original plan is outside this watch', status: null, plain: 'the plan target changed' });
+    const id = Schema.is(Snowflake);
+    if (Option.isNone(decoded)) return yield* Effect.fail(refused);
+    const ref = decoded.value;
+    if (!id(ref.channel) || !id(ref.message) || !id(plan.post) || ref.reactor !== undefined ||
+        (ref.thread !== undefined && ref.thread !== ref.channel)) return yield* Effect.fail(refused);
+    const channel = yield* this.api.channel(ref.channel);
+    const bot = yield* this.bot();
+    const parent = ref.thread === undefined ? channel.id : channel.parent_id;
+    if (channel.id !== ref.channel || !this.set.channels.some((c) => c.channel === parent && plan.target.kind === 'project' && c.project === plan.target.id) ||
+        (ref.thread === undefined ? channel.type !== 0 : channel.type !== 11 || channel.owner_id !== bot || !channel.thread_metadata)) {
+      return yield* Effect.fail(refused);
+    }
+    return { channel, ref, bot };
+  }
+
+  *markPlan(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure> {
+    const { ref, bot, channel } = yield* this.planTarget(plan);
+    const original = yield* this.api.message(ref);
+    const reply = yield* this.api.message({ channel: ref.channel, message: plan.post });
+    if (Option.isNone(original) || Option.isNone(reply) || original.value.id !== ref.message || original.value.channel_id !== ref.channel ||
+        original.value.author.id !== bot || !isPlan(original.value.content) || reply.value.id !== plan.post ||
+        reply.value.channel_id !== ref.channel || reply.value.author.id !== bot || reply.value.message_reference?.message_id !== ref.message) {
+      return yield* Effect.fail(this.gone(ref));
+    }
+    if (checked(original.value)) return;
+    if (channel.thread_metadata?.archived) return yield* Effect.fail(new Refused({
+      service: 'Discord', reason: 'the thread is already archived', plain: 'cannot add a checkmark to an archived thread', status: null,
+    }));
+    yield* this.api.react({ ...ref, emoji: '✅', reacted: true });
+  }
+
+  *closePlanThread({ plan, store }: { plan: CompletedPlan; store: ICommentStore }): Effect.fn.Return<string, SourceFailure | WatchStoreError> {
+    const { ref, channel, bot } = yield* this.planTarget(plan);
+    const thread = ref.thread;
+    if (!thread) return 'marked in channel';
+    if (channel.thread_metadata?.archived) return 'already archived';
+    if (channel.thread_metadata?.locked) return 'left locked thread alone';
+    const messages = yield* this.everyAfter({ channel: thread, after: thread });
+    const activity = yield* store.settlements.discordThread(thread);
+    if (!threadComplete({ messages, activity, bot, thread, plan: ref.message })) return 'left open for other work';
+    // Likes do not change last_message_id. Check even those outside the rotating history window without advancing it.
+    const cursor = yield* store.cursorOf(this.id);
+    if (Option.isNone(cursor)) return 'left open without a watch cursor';
+    const was = yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
+    const reactions = new DiscordReactions(this.api, bot, was.reactions);
+    yield* reactions.read({ channel: thread, parent: channel.parent_id!, through: '0', newer: messages });
+    if ((yield* reactions.remaining()).length > 0) return 'left open for new feedback';
+    // Discord has no conditional archive. Check fresh metadata immediately before every PATCH, including retries.
+    const latest = (yield* this.planTarget(plan)).channel;
+    const metadata = latest.thread_metadata;
+    const last = messages.at(-1)!;
+    if (metadata?.archived) return 'already archived';
+    if (!metadata || metadata.locked || latest.parent_id !== channel.parent_id || latest.last_message_id !== last.id ||
+        metadata.archive_timestamp !== channel.thread_metadata?.archive_timestamp ||
+        !activity.some((a) => a.completion === last.id && a.completed !== null && Date.parse(metadata.archive_timestamp) <= a.completed * 1000)) {
+      return 'left open after the thread changed';
+    }
+    const closed = yield* this.api.archive(thread);
+    if (closed.id !== thread || closed.thread_metadata?.archived !== true) return yield* Effect.fail(new Refused({
+      service: 'Discord', reason: 'archive was not confirmed', plain: 'the thread may still be open', status: null,
+    }));
+    return 'archived';
   }
 
   /** A legacy reference can predate a thread the bot started on that message. Never start one for such a reference. */

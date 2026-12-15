@@ -566,32 +566,33 @@ export class DiscordChannelSource implements ICommentSource {
     });
   }
 
-  private *titleTarget(title: ThreadTitle): Effect.fn.Return<Option.Option<string>, SourceFailure> {
+  private *titleTarget(title: ThreadTitle): Effect.fn.Return<Option.Option<{ ref: Ref; name: string }>, SourceFailure> {
     const { original, target, suggestion } = title;
     const { thread, parent, guild, bot, nameHash } = original;
     const id = Schema.is(Snowflake);
-    const maybeName = titleSuggestion(suggestion);
-    if (![thread, parent, guild, bot, title.post].every((value) => id(value)) || thread === parent ||
-        !Option.contains(maybeName, suggestion) || target.kind !== 'project' ||
-        !this.set.channels.some((c) => c.channel === parent && c.project === target.id) ||
-        (yield* this.bot()) !== bot) return Option.none();
-    const latest = yield* this.api.channel(thread);
-    if (latest.id !== thread || latest.type !== 11 || latest.owner_id !== bot || latest.guild_id !== guild ||
-        latest.parent_id !== parent || !latest.thread_metadata || latest.thread_metadata.archived || latest.thread_metadata.locked ||
-        !latest.name || keyOf({ of: thread, id: latest.name }) !== nameHash || titleWords(latest.name) === titleWords(suggestion)) return Option.none();
-    return Option.some(latest.name);
-  }
-
-  *threadTitleContext(title: ThreadTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure> {
-    const { thread, parent, bot } = title.original;
     const maybeRef = Schema.decodeUnknownOption(Ref)(title.ref);
     if (Option.isNone(maybeRef)) return Option.none();
     const ref = maybeRef.value;
     const starter = ref.channel === parent && ref.message === thread && !title.claim;
-    if (ref.thread !== thread || ref.reactor !== undefined || !Schema.is(Snowflake)(ref.message) ||
-        (!starter && ref.channel !== thread)) return Option.none();
+    if (ref.thread !== thread || ref.reactor !== undefined || !id(ref.message) || (!starter && ref.channel !== thread)) return Option.none();
+    const maybeName = titleSuggestion(suggestion);
+    if (![thread, parent, guild, bot, title.post].every((value) => id(value)) || thread === parent ||
+        !Option.contains(maybeName, suggestion) || target.kind !== 'project' ||
+        !this.set.channels.some((c) => c.channel === parent && c.project === target.id) ||
+        (yield* this.api.me()).id !== bot) return Option.none();
+    const latest = yield* this.api.channel(thread);
+    if (latest.id !== thread || latest.type !== 11 || latest.owner_id !== bot || latest.guild_id !== guild ||
+        latest.parent_id !== parent || !latest.thread_metadata || latest.thread_metadata.archived || latest.thread_metadata.locked ||
+        !latest.name || keyOf({ of: thread, id: latest.name }) !== nameHash || titleWords(latest.name) === titleWords(suggestion)) return Option.none();
+    return Option.some({ ref, name: latest.name });
+  }
+
+  *threadTitleContext(title: ThreadTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure> {
+    const { thread, parent, bot } = title.original;
     const maybeCurrent = yield* this.titleTarget(title);
     if (Option.isNone(maybeCurrent)) return Option.none();
+    const { ref, name } = maybeCurrent.value;
+    const starter = ref.channel === parent;
     const original = yield* this.api.message(ref);
     const receipt = yield* this.api.message({ channel: thread, message: title.post });
     if (Option.isNone(original) || original.value.id !== ref.message || original.value.channel_id !== ref.channel ||
@@ -605,7 +606,7 @@ export class DiscordChannelSource implements ICommentSource {
     if (Option.isNone(root) || root.value.id !== thread || root.value.channel_id !== parent || !isPersons(root.value)) return Option.none();
     const before = yield* this.api.messagesBefore({ channel: thread, before: title.post, limit: CONVERSATION_DEPTH });
     const discussion = [root.value, ...before.filter((m) => m.channel_id === thread && isWritten(m))].map((m) => m.content).filter(Boolean);
-    return Option.some({ current: maybeCurrent.value, plan: plan.content, discussion });
+    return Option.some({ current: name, plan: plan.content, discussion });
   }
 
   *renameThread(title: ThreadTitle): Effect.fn.Return<string, SourceFailure> {

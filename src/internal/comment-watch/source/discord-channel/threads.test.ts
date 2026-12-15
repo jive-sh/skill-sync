@@ -766,6 +766,27 @@ test('a structured plan and the original owner’s running claim can improve the
   expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
 }, 60_000);
 
+test('a later plan in the same thread wins over a delayed retry of the first suggestion', async () => {
+  const { discord, current, thread } = await titlePlan();
+  discord.faults.push({ on: patch, does: 'unreachable' });
+  await review(current);
+  const message = discord.say({ channel: thread, text: 'Please include time spent reading.' });
+  await current.find();
+  const key = commentKey({ channel: thread, message });
+  await until('follow-up', () => current.told.keys().includes(key));
+  const threadTitle = 'Report reading and reply times on Discord';
+  expect(await current.reply(key, JSON.stringify({ text: '**Plan**\n- I will include reading time.', threadTitle }))).toHaveProperty('posted');
+  await review(current);
+  expect(discord.channels.get(thread)!.channel.name).toBe(threadTitle);
+  open.splice(open.indexOf(current.watch), 1);
+  await current.watch.stop();
+  const restarted = await watching(discord, new FakeJev(), current.folder);
+  await review(restarted, 'Check title');
+  expect(discord.channels.get(thread)!.channel.name).toBe(threadTitle);
+  expect(discord.requests.filter(patch)).toHaveLength(2);
+  expect(await run(() => restarted.watch.store.titles.pending())).toEqual([]);
+}, 60_000);
+
 test('a recovery claim can suggest a title on the same acknowledgement without replaying an earlier attempt', async () => {
   const { current, approval, discord, thread } = await approvedThread({ threadTitle: 'Old title' });
   expect(await current.reply(approval, workerStatus({ status: 'failed' }))).toHaveProperty('waiting');
@@ -839,7 +860,12 @@ test('only the original watched, bot-owned public thread is eligible', async () 
     { ref: JSON.stringify({ channel: CHANNEL.id, message: thread }) },
     { target: { kind: 'project' as const, id: 'another-project' } },
     { suggestion: 'CAN WE SHOW how long this took!' },
-  ]) expect(Option.isNone(await run(() => current.source.threadTitleContext({ ...title, ...change })))).toBe(true);
+  ]) {
+    expect(Option.isNone(await run(() => current.source.threadTitleContext({ ...title, ...change })))).toBe(true);
+    await run(() => current.source.renameThread({ ...title, ...change }));
+  }
+  discord.faults.push({ on: (request) => request.url.endsWith('/users/@me'), does: { answer: () => Response.json(OTHER_BOT) } });
+  await run(() => current.source.renameThread(title));
   expect(discord.requests.filter(patch)).toHaveLength(0);
 }, 60_000);
 

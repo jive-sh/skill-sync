@@ -367,6 +367,10 @@ export const startSkillRefinement = async (input: {
           workOnce: async () => {
             const result = await managed.workOnce({ deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config, live });
             if (result.installedTask !== undefined) outbox.recordInstallation(result.installedTask);
+            // An idle turn logs nothing; a step taken from the organization is the worker's only sign in the log that it works.
+            if (result.worked) {
+              console.log(`[skill refinement] the managed worker took a step of managed work and reported it${result.installedTask === undefined ? '' : `; it installed task ${result.installedTask}`}`);
+            }
             return result.worked;
           },
         };

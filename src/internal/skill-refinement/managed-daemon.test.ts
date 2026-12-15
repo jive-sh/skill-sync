@@ -175,3 +175,42 @@ test('a fresh skill copy starts its legacy intake when managed grants are unavai
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('a managed turn that takes a step says so in the log, and an idle turn says nothing', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-turn-'));
+  const skill = join(home, '.claude', 'skills', 'autonomous-skill-refinement');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), 'Fixture skill');
+  const service = JSON.stringify(join(import.meta.dir, 'service.ts'));
+  const child = Bun.spawn([process.execPath, '-e', [
+    'import { startSkillRefinement } from ' + service + ';',
+    "const turns = [{ worked: false }, { worked: true }, { worked: true, installedTask: 'task-1' }];",
+    'await startSkillRefinement({',
+    "  home: process.env.HOME, claudeCommand: 'unused', syncedSkills: async () => [],",
+    '  managed: { signal: new AbortController().signal,',
+    "    connect: async () => ({ deployment: new URL('https://fixture.convex.cloud/'), site: new URL('https://fixture.convex.site'),",
+    "      workToken: async () => 'fixture', intakeToken: async () => 'fixture' }),",
+    '    workOnce: async () => {',
+    '      const turn = turns.shift();',
+    '      if (turn === undefined) process.exit(0);',
+    '      return { worked: turn.worked, installedTask: turn.installedTask };',
+    '    } },',
+    "  onState: state => { if ('notRunning' in state) throw new Error(state.notRunning); },",
+    '});',
+  ].join('\n')], {
+    env: { HOME: home, TYPESAFE_API_KEY: '' },
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
+  });
+  try {
+    const output = await new Response(child.stdout).text();
+    expect(await child.exited).toBe(0);
+    expect(output.split('\n').filter((line) => line.includes('the managed worker'))).toEqual([
+      '[skill refinement] the managed worker took a step of managed work and reported it',
+      '[skill refinement] the managed worker took a step of managed work and reported it; it installed task task-1',
+    ]);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);

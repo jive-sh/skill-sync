@@ -215,6 +215,9 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   example: `[skill refinement] the managed worker could not connect: jive-daemon could not read the GetWorkerToken
   request ("the daemon could not read that request"); jive-daemon before 0.23.0 does not have that request; it tries
   again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers`.
+  A refusal from the organization's server also names its tag and message, which a production Convex deployment
+  sends only in the error's data. Each turn that takes a step logs `[skill refinement] the managed worker took a step of
+  managed work and reported it`, with the task it installed when it installed one; an idle turn logs nothing.
 - **The platform's own workflow beside it:** the daemon also runs workflow-platform's Retention every hour, first 5
   minutes after it starts. It deletes a finished run's step records once they are 7 days old and none of their step's
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.

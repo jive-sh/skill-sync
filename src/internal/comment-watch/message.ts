@@ -1,6 +1,7 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, the style guide, each draft sent back, and the command that replies there. Pure. */
 import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, PLAN, withoutTag } from './protocol';
-import { assignment, proposalPrefix } from './source/discord-channel/approval';
+import { proposalPrefix } from './source/discord-channel/approval';
+import { assignment, isWorkerSource, type WorkerSource } from './worker';
 import { isOrderKind, type SourceEvent } from './source/interface';
 import type { SentBack } from './store/interface';
 import { SENDS_BACK, STYLE_GUIDE } from './style';
@@ -9,7 +10,9 @@ const quoted = (text: string) => (text.trim() === '' ? '> (no text)' : text.trim
 
 const replyWith = (key: string) => `skill-sync reply ${key} <file holding your words>`;
 
-const item = (event: SourceEvent, i: number): string => {
+export type DeliveryEvent = SourceEvent & { readonly workerSource?: WorkerSource };
+
+const item = (event: DeliveryEvent, i: number): string => {
   const earlier = (event.conversation ?? []).slice(0, -1);
   return [
     `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
@@ -18,13 +21,13 @@ const item = (event: SourceEvent, i: number): string => {
     ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
       `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. A requester’s 👍 on that update approves the work. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
     ] : []),
-    ...(event.kind === 'plan approved' && event.discordPlan !== undefined ? [assignment(event.key)] : []),
+    ...(event.workerSource === undefined ? [] : [assignment({ key: event.key, source: event.workerSource })]),
     ...(event.kind === 'reaction' ? [
       'Reply once, briefly, to the specific message they liked. Do not execute changes or approve any plan on the strength of this reaction.',
       'Acknowledge what they liked in context. If approval is ambiguous, ask whether the requester wants the pending change made and wait for explicit approval. Point them to the exact pending plan for a 👍, without posting a replacement plan.',
       ...(event.discordPlan === undefined ? [] : [`The pending plan is ${event.discordPlan}.`]),
     ] : []),
-    event.kind === 'plan approved' && event.discordPlan !== undefined ? `Report only with: ${replyWith(event.key)}` :
+    event.workerSource !== undefined ? `Report only with: ${replyWith(event.key)}` :
     event.kind === 'plan rejected' ? 'Post nothing for this one.' : `${event.kind === 'plan approved' ? 'When it is done, reply' : 'Reply'} with: ${replyWith(event.key)}`,
   ].join('\n');
 };
@@ -34,7 +37,7 @@ const sentBackItem = (sent: SentBack, i: number): string => [
   ...sent.reasons.map((reason) => `- ${reason}`),
   'Your draft:',
   quoted(afterOpening(sent.draft)),
-  ...(sent.event.source === 'discord' && sent.event.kind === 'plan approved' ? [
+  ...(isWorkerSource(sent.event.source) && sent.event.kind === 'plan approved' ? [
     ...(sent.owner === undefined ? [] : [`Return this draft to the owning topical thread ${sent.owner}.`]),
     'Redraft only the verified bullets. Preserve the evidence and resubmit the same worker report with the corrected verified field. Do not repeat the work or start.',
   ] : []),
@@ -42,7 +45,7 @@ const sentBackItem = (sent: SentBack, i: number): string => [
 ].join('\n');
 
 /** One target's message for what was found for it and the drafts sent back to it, oldest first. It never holds the bare tag. */
-export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEvent>; readonly sentBack: ReadonlyArray<SentBack>; readonly tag: string }): string => {
+export const deliveryMessage = (input: { readonly events: ReadonlyArray<DeliveryEvent>; readonly sentBack: ReadonlyArray<SentBack>; readonly tag: string }): string => {
   const { events, sentBack, tag } = input;
   const [first] = events;
   const target = first?.target ?? sentBack[0]!.event.target;
@@ -59,7 +62,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEv
       `- For a change, leave the work untouched until approval. Put ${PLAN} on its own line, list the proposed changes in bullets below it and stop. ${onPulls ? 'They react 👍 to approve it or 👎 to reject it' : 'They reply "yes" to approve it'}, and you are told which.`,
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
     ] : []),
-    ...(events.some((e) => e.kind === 'plan approved' && e.discordPlan === undefined) ? [
+    ...(events.some((e) => e.kind === 'plan approved' && e.workerSource === undefined) ? [
       `- plan approved: "${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Leave it as it is. Make the change your plan describes and push it. Then reply once with the command under the item. Start the bullet with "- Done in <commit link>." and add one complete sentence about what changed in the same bullet.`,
     ] : []),
     ...(kinds.has('plan rejected') ? ['- plan rejected: change nothing and post nothing. Their next comment in that conversation is their feedback.'] : []),
@@ -68,7 +71,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEv
       `- Follow this style guide. The first ${SENDS_BACK} drafts that fail for a comment come back with reasons. Later drafts that fail are refused without another automatic revision.`,
       ...STYLE_GUIDE.map((rule) => `  - ${rule}`),
     ] : []),
-    ...(events.some((e) => e.kind === 'plan approved' && e.discordPlan !== undefined) ? ['Use JSON for Discord worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
+    ...(events.some((e) => e.workerSource !== undefined) ? ['Use JSON for worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
     `Write only your words in the file: the command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,
     '',
     ...events.map(item),

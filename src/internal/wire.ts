@@ -301,7 +301,20 @@ export type DaemonMessage =
   /** The machine's skill refinement workflow, sent on connecting and whenever what the dashboard draws changes. */
   | { readonly type: "refinement"; readonly refinement: Refinement }
   /** The Discord bot the comment watch reads and answers as, sent on connecting and after the dashboard sets its token. */
-  | { readonly type: "discordBot"; readonly bot: DiscordBot };
+  | { readonly type: "discordBot"; readonly bot: DiscordBot }
+  | { readonly type: "slackBot"; readonly bot: SlackBot };
+
+/** Both credentials are replaced together. Only SlackBot may appear in a snapshot. */
+export interface SlackTokens { readonly botToken: string; readonly userToken: string }
+export type SlackBot =
+  | { readonly state: "none" }
+  | { readonly state: "valid"; readonly name: string; readonly teamId: string }
+  | { readonly state: "invalid"; readonly reason: string };
+
+export const isSlackTokens = (value: unknown): value is SlackTokens =>
+  typeof value === "object" && value !== null
+  && "botToken" in value && typeof value.botToken === "string" && /^xoxb-[A-Za-z0-9_-]{20,500}$/.test(value.botToken)
+  && "userToken" in value && typeof value.userToken === "string" && /^xoxp-[A-Za-z0-9_-]{20,500}$/.test(value.userToken);
 
 /**
  * The machine's Discord bot, as Discord says it is now: none set, the bot its token belongs to (with the application id an
@@ -332,7 +345,8 @@ export type HubToDaemon =
   | { readonly type: "changed" }
   | ({ readonly type: "setLimit" } & LimitChange)
   /** A Discord bot token from the dashboard: the daemon keeps it with its other credentials, checks it, and reports `discordBot`. */
-  | { readonly type: "setDiscordBotToken"; readonly token: string };
+  | { readonly type: "setDiscordBotToken"; readonly token: string }
+  | ({ readonly type: "setSlackTokens" } & SlackTokens);
 
 /** Which of a workflow's two limits a dashboard control sets: how many runs it keeps going, or how many may be on an agent at once. */
 export type LimitName = "runs" | "agents";
@@ -404,6 +418,7 @@ export interface MachineView {
   readonly folders: ReadonlyArray<FolderView>;
   /** Its daemon's Discord bot as it last reported it; null while offline, or when the daemon is too old to say. */
   readonly discordBot: DiscordBot | null;
+  readonly slackBot?: SlackBot | null;
 }
 
 /** A skill on the synced list, as the server holds it: the version every enabled folder converges on. */
@@ -473,7 +488,14 @@ export type DashboardMessage =
   /** A limit of a machine's workflow, passed to that machine's daemon. */
   | ({ readonly type: "setLimit"; readonly machine: string } & LimitChange)
   /** A Discord bot token for one machine, passed to its daemon and kept nowhere on the way. */
-  | { readonly type: "setDiscordBotToken"; readonly machine: string; readonly token: string };
+  | { readonly type: "setDiscordBotToken"; readonly machine: string; readonly token: string }
+  | ({ readonly type: "setSlackTokens"; readonly machine: string } & SlackTokens);
+
+export interface SlackTokensNotDelivered {
+  readonly type: "slackTokensNotDelivered";
+  readonly machine: string;
+  readonly reason: string;
+}
 
 /** Hub → the dashboard that sent a token: it reached no daemon, and nothing kept it. */
 export interface DiscordBotTokenNotDelivered {

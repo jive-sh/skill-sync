@@ -29,6 +29,8 @@ skill-sync watch page <page-link> <project>  watch a Confluence page's comments,
 skill-sync unwatch page <page-link>          stop watching that Confluence page (or give its ID to stop on every site)
 skill-sync watch channel <channel-link> <project>  watch a Discord channel for messages that mention this machine's bot, answered by that T3 project
 skill-sync unwatch channel <channel-link>    stop watching that Discord channel (its link or its ID)
+skill-sync watch slack <channel-link> <project>  watch a Slack channel for bot mentions and followups in their threads
+skill-sync unwatch slack <channel-link>      stop watching that Slack channel (its link or its ID)
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
 skill-sync upgrade   upgrade with the package manager that installed it
@@ -310,7 +312,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 
 ## Comment watch
 
-Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord channel, and an agent answers it there. On a machine whose settings name
+Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
 somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it once to the T3 thread that
 answers it, and posts the thread's answer once. A machine whose settings name nothing runs none of this and makes no files for it.
 
@@ -341,6 +343,11 @@ daemon never deletes it.
   one. Otherwise it replies directly to the message. Discord lets a bot read the words of a message that doesn't mention
   it only with its Message Content intent; without it, such a message in the bot's thread is not read, and
   `skill-sync watching` says so.
+- **In a Slack channel,** mention the bot in a new message or in a thread. The bot answers in that thread.
+  Anyone in the thread can follow up without tagging it again. The bot ignores earlier messages when the watch
+  starts and ignores bots. A person can approve the newest plan with 👍 or reject it with 👎. A typed verdict
+  takes precedence over a reaction in the same read. **Comment watch › Settle plan** adds ✅ to the approved
+  plan after the verified completion reply lands. The thread stays open for follow-ups.
 - **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A reply of “yes” or 👍
   approves the plan immediately above it. A 👎 rejects it. On pull requests and Confluence pages, only your own
   reactions on the latest plan count. Google Docs requires a reply because the Docs and Drive APIs omit reactions.
@@ -353,7 +360,7 @@ daemon never deletes it.
   does not authorize work. The agent acknowledges the specific message and asks for clarification if the intent is
   unclear. Display names do not establish identity. Bot reactions never count.
 - **👀** stays on a comment until the agent posts a reply to it, even if the draft fails the style check. It is a reaction on a pull
-  request, a Confluence comment or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
+  request, a Confluence comment, a Slack message or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
 
@@ -369,6 +376,43 @@ project. `skill-sync unwatch page <page-link>` stops watching it, and Tab after 
 links. Run `skill-sync watch channel <channel-link> <project>` to watch a Discord channel, with the link Copy Link gives
 on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-link>` to stop; Tab after `unwatch channel`
 offers the watched channels. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
+
+**Connecting Slack.** Each machine watches one Slack workspace. Use an internal app in that workspace.
+Anyone who can write in a watched channel can ask the project's agents to do work and approve plans there.
+Choose channels and a T3 project with that access in mind.
+
+1. Open [Slack apps](https://api.slack.com/apps). In **OAuth & Permissions**, grant the bot
+   [`chat:write`](https://docs.slack.dev/reference/methods/chat.postMessage/),
+   [`reactions:read`](https://docs.slack.dev/reference/methods/reactions.get/),
+   [`reactions:write`](https://docs.slack.dev/reference/methods/reactions.add/) and
+   [`users:read`](https://docs.slack.dev/reference/methods/users.info/) to identify bots that post or react.
+   For public channels, add `channels:read` and `channels:history` to the bot and `channels:history` to the user.
+   For private channels, use `groups:read` and `groups:history` for the bot and `groups:history` for the user.
+   The bot reads [channel details](https://docs.slack.dev/reference/methods/conversations.info/) and
+   [history](https://docs.slack.dev/reference/methods/conversations.history/). The daemon uses the user token
+   for [thread history](https://docs.slack.dev/reference/methods/conversations.replies/). Only the bot posts.
+2. Install or reinstall the app. Invite the bot to the channel and ensure the user can read it.
+   A user token with public history access can read all public channels in that workspace. The watch queries
+   only configured channels. It needs no event subscription or public callback.
+3. On dashboards with Slack support, open **Skills & computers** and enter the bot token
+   (`xoxb-`) and user token (`xoxp-`) together under **Slack bot** for the online machine. Select **Set**.
+   The hub forwards the pair to the daemon without storing it. The daemon replaces
+   `~/.jive/comment-watch-slack-tokens` atomically with a private file (mode `0600`), checks both identities
+   with [`auth.test`](https://docs.slack.dev/reference/methods/auth.test/) and reloads the watch.
+   The dashboard shows the bot and workspace ID or a reason the check failed. For local setup, a private JSON
+   file at the same path takes the fields `botToken` and `userToken`. Restart the daemon after replacing it
+   manually. Keep both tokens out of watch settings, shell arguments and synced folders.
+4. Run `skill-sync watch slack C123ABC <project>`, then `skill-sync watching`. A copied Slack channel or
+   message link also works. Watching the channel again with another T3 project redirects new messages.
+   Use `skill-sync unwatch slack C123ABC` to stop. Tab after `unwatch slack` lists watched channel IDs.
+
+Slack's [rate limits](https://docs.slack.dev/apis/web-api/rate-limits/) apply per workspace and method.
+Internal and Marketplace-approved apps get Tier 3 for history and replies (50 or more requests per minute).
+Affected unlisted installs get one request per minute and 15 messages per page. This polling watch targets Tier 3.
+It spaces requests, respects HTTP 429 `Retry-After` and checks changed threads plus eight tracked threads
+per channel in rotation on each turn. It also checks older history one page per turn for new mentions in older threads.
+Busy channels and old threads can take multiple turns. Slack can omit some [reactor IDs](https://docs.slack.dev/reference/methods/reactions.get/).
+Only a verified person's reaction counts. A typed verdict works even when Slack omits that person's ID.
 
 **Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
 and the watch commands reload it. Check what is active with `skill-sync watching` (below):
@@ -394,6 +438,11 @@ and the watch commands reload it. Check what is active with `skill-sync watching
         "kind": "confluence",
         "site": "https://transcore.jira.com",
         "pages": [{ "page": "<a page's id>", "project": "<a T3 project's id>" }]
+      },
+      {
+        "kind": "slack-channel",
+        "channel": "C123ABC",
+        "project": "<a T3 project's id>"
       },
       {
         "kind": "discord-channel",
@@ -466,7 +515,7 @@ The task prompt uses the following fields to carry out the delivery.
 If a project has no configured webhook or T3 is unavailable, its deliveries stay queued. If the settings file cannot be
 read or names an invalid source, `skill-sync watching` explains why the watch could not start.
 
-**How Discord work starts and finishes.** Comment watch uses the original plan’s channel and message ID to identify
+**How Discord and Slack work starts and finishes.** On Discord, Comment watch uses the original plan’s channel and message ID to identify
 one approved change. The bot uses the account ID of the person whose message it answered, or the thread starter for
 a proposal posted directly in a thread. It keeps the IDs of linked updates in the Discord cursor. The webhook
 includes the exact Markdown opening to use when proposing an update. An unlinked reply stays ordinary conversation.
@@ -487,7 +536,7 @@ There is no historical replay or inference from the topic of an older answer.
 4. **Verify the result.** After checking the completed worker’s actual changes and passing checks, the parent adds a
    `verified` string to the report. Use two bullets separated by a newline, replacing the placeholders below.
    For a style correction, change the wording in the same report. The daemon posts the result separately from the
-   start and records completion only after Discord returns the post or the daemon finds it on retry.
+   start and records completion only after the service returns the post or the daemon finds it on retry.
 
 ```text
 - Done in https://github.com/OWNER/REPO/commit/FULL_SHA. I changed the date format.
@@ -501,7 +550,8 @@ or an interrupt request cannot safely authorize another worker.
 
 The read-only SQLite view `comment_completions` joins the work ID, source and original reference to the verified run,
 commit, evidence and exact posted reply. For Discord, `ref` contains the channel, original plan message and optional
-thread. No row appears for a claim, an unchecked result, a rejected draft or an unconfirmed post.
+thread. For Slack, it identifies the workspace, bot, channel, thread root and original plan message.
+No row appears for a claim, an unchecked result, a rejected draft or an unconfirmed post.
 
 **Checking it.** `skill-sync watching` asks the running daemon what it is really watching, whatever the file says now:
 
@@ -518,6 +568,7 @@ thread. No row appears for a claim, an unchecked result, a rejected draft or an 
   <author>  failing since <when>: GitHub has no such account; never read  <link>
 Confluence at <site>  read <when>  <link>
   <a page's title>  read <when>  <link>
+Slack #<channel>  read <when>  <link>
 Discord #<channel>  read <when>  <link>
   replies in threads  failing since <when>: the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it; last read <when>  <link>
 Discord channel <id>  failing since <when>: Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in <file>; never read  <link>
@@ -573,13 +624,13 @@ Discord unchanged.
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A
   reply in a thread whose first comment was answered is queued like any other, so a "yes" to a plan always reaches its
-  project. What was there when a pull request author, a Confluence page or a Discord channel was first watched is not new: a channel
+  project. What was there when a pull request author, a Confluence page or a Discord or Slack channel was first watched is not new: a channel
   is read from the newest message it held then. A read that fails (no answer, a limit reached, an expired sign-in)
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
   that closes is read one last time.
 - **Each delivery once.** A delivery is recorded before T3 is told, and sent again under the same id until T3 takes it. An
-  approved Discord plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
+  approved Discord or Slack plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
   before delivery. A 👍 taken back and given again is the same approval.
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
@@ -590,8 +641,8 @@ Discord unchanged.
 - **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
   "..." and one this machine posted whose `🤖:` someone has since edited away.
 - **The watch checks 👀 at each read.** It uses the current reactions and replies to decide whether to show it. One that
-  can't be shown is tried again and holds up nothing. In Discord, where a read gives only new messages, the read keeps
-  which comments to look at again. On restart the daemon also checks unanswered Discord comments from the queue, even
+  can't be shown is tried again and holds up nothing. In Discord and Slack, where a read gives only new messages, the read keeps
+  which comments to look at again. On restart the daemon also checks unanswered Discord and Slack comments from the queue, even
   those missing from the last read, without delivering them again.
 - **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on
   open plans. A pull request's comments are read only when it changed. A Confluence page costs more: each read asks for
@@ -620,7 +671,7 @@ checks the other.
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
 comments**, **Post reply** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
-`source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/` and `discord-channel/`.
+`source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 
 ## Configuration
 

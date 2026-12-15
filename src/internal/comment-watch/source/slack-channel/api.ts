@@ -1,0 +1,214 @@
+/** Slack Web API. Channel discovery and all writes use the bot. Only conversations.replies uses the user's history access. */
+import { Effect, Option, Schema, pipe } from 'effect';
+import type { HttpClient } from 'effect/http';
+import { HttpApi } from '../http-api';
+import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../interface';
+import { readSlackTokens } from './credentials';
+import { ChannelId } from './settings';
+
+const ORIGIN = 'https://slack.com';
+const Failure = Schema.Struct({ ok: Schema.Literal(false), error: Schema.String });
+const Success = { ok: Schema.Literal(true) };
+const Identity = Schema.Struct({
+  ...Success, user_id: Schema.String, team_id: Schema.String, user: Schema.String, url: Schema.String,
+  bot_id: Schema.optionalKey(Schema.String),
+});
+const Info = Schema.Struct({ ...Success, channel: Schema.Struct({
+  id: ChannelId, name: Schema.String, is_member: Schema.Boolean, is_archived: Schema.optionalKey(Schema.Boolean),
+  is_mpim: Schema.optionalKey(Schema.Boolean), is_im: Schema.optionalKey(Schema.Boolean),
+}) });
+export const Timestamp = Schema.String.check(Schema.isPattern(/^\d+\.\d+$/));
+const Reactions = Schema.Array(Schema.Struct({ name: Schema.String, users: Schema.Array(Schema.String) }));
+const Block = Schema.Struct({ type: Schema.String, text: Schema.Struct({ type: Schema.String, text: Schema.String }) });
+const Message = Schema.Struct({
+  ts: Timestamp, thread_ts: Schema.optionalKey(Timestamp), latest_reply: Schema.optionalKey(Timestamp),
+  user: Schema.optionalKey(Schema.String), bot_id: Schema.optionalKey(Schema.String), app_id: Schema.optionalKey(Schema.String),
+  subtype: Schema.optionalKey(Schema.String), text: Schema.optionalKey(Schema.String),
+  blocks: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+});
+export type Message = typeof Message.Type;
+const Page = Schema.Struct({
+  ...Success, messages: Schema.Array(Message), has_more: Schema.optionalKey(Schema.Boolean),
+  response_metadata: Schema.optionalKey(Schema.Struct({ next_cursor: Schema.optionalKey(Schema.String) })),
+});
+const ReactionList = Schema.Struct({ ...Success, message: Schema.Struct({ reactions: Schema.optionalKey(Reactions) }) });
+const User = Schema.Struct({ ...Success, user: Schema.Struct({ is_bot: Schema.Boolean, is_app_user: Schema.optionalKey(Schema.Boolean) }) });
+const Posted = Schema.Struct({ ...Success, channel: ChannelId, ts: Timestamp });
+
+export interface Bot { readonly id: string; readonly botId: string; readonly team: string; readonly name: string; readonly origin: string }
+export interface Location { readonly channel: string; readonly message: string }
+const refused = (reason: string, status: number | null = null) => new Refused({ service: 'Slack', reason, plain: reason, status });
+const unavailable = (reason: string) => new ServiceUnavailable({ service: 'Slack', reason, plain: reason });
+const expired = (reason: string) => new SignInExpired({ service: 'Slack', reason, plain: reason });
+
+/** Only recognized Slack error codes can reach the queue, logs or dashboard. Never retain an HTTP body. */
+const failure = (method: string, code: string): SourceFailure => {
+  if (['invalid_auth', 'not_authed', 'account_inactive', 'token_revoked', 'token_expired', 'token_not_enabled', 'org_login_required'].includes(code)) {
+    return expired('Slack refused a token. Set both tokens again on the skill-sync dashboard');
+  }
+  if (['missing_scope', 'not_allowed_token_type', 'no_permission', 'access_denied'].includes(code)) {
+    return expired(`Slack denied ${method}. Check the ${method === 'conversations.replies' ? 'user token history scope and channel membership' : 'bot scopes and channel membership'}`);
+  }
+  if (method === 'users.info' && code === 'user_not_found') return refused('Slack cannot identify this account', 404);
+  if (code === 'thread_not_found' || code === 'message_not_found') return refused('Slack no longer has this message', 404);
+  if (code === 'channel_not_found' || code === 'not_in_channel') return refused(`Slack cannot read this channel with ${method}. Invite the bot and the user to the channel`, 403);
+  if (['is_archived', 'restricted_action', 'msg_too_long', 'no_text', 'invalid_blocks', 'cannot_reply_to_message'].includes(code)) return refused(`Slack refused ${method} (${code})`);
+  return unavailable(`Slack could not complete ${method}`);
+};
+
+/** Plain-text blocks preserve the original emoji and links for the shared plan and lost-response checks. */
+export const postedText = (message: Message): string => {
+  const blocks = message.blocks?.map((block) => Schema.decodeUnknownOption(Block)(block)) ?? [];
+  if (blocks.length > 0 && blocks.every((b) => Option.isSome(b) && b.value.type === 'section' && b.value.text.type === 'plain_text')) {
+    return blocks.flatMap(Option.toArray).map((b) => b.text.text).join('');
+  }
+  return (message.text ?? '').replace(/^:robot(?:_face)?:/, '🤖').replace(/<((?:https?:\/\/)[^>|]+)>/g, '$1')
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+};
+
+interface Call<A> {
+  readonly method: string;
+  readonly schema: Schema.Codec<A, unknown>;
+  readonly query?: Record<string, string>;
+  readonly body?: object;
+  readonly asUser?: boolean;
+}
+
+export class SlackApi {
+  private readonly limited = new Map<string, number>();
+  private readonly next = new Map<string, number>();
+  private readonly people = new Map<string, boolean>();
+  private signedIn: { bot: HttpApi; user: HttpApi; identity: Bot } | undefined;
+
+  constructor(private readonly input: { readonly client: HttpClient.HttpClient; readonly tokenFile: string; readonly now?: () => number }) {}
+
+  *identity(): Effect.fn.Return<Bot, SourceFailure> {
+    if (this.signedIn) return this.signedIn.identity;
+    const tokens = yield* readSlackTokens(this.input.tokenFile);
+    const http = (token: string) => new HttpApi({
+      service: 'Slack', origin: ORIGIN, scheme: 'Bearer', headers: {}, client: this.input.client,
+      signIn: { *token() { return token; } },
+      limitedUntil: ({ url, until }) => this.limited.set(new URL(url).pathname, until),
+    });
+    const bot = http(tokens.botToken);
+    const user = http(tokens.userToken);
+    const auth = { method: 'auth.test', body: {}, schema: Identity };
+    const me = yield* this.request({ ...auth, api: bot });
+    const reader = yield* this.request({ ...auth, api: user });
+    const url = URL.parse(me.url);
+    if (!me.bot_id || reader.bot_id || reader.team_id !== me.team_id || !url || url.protocol !== 'https:' || !url.hostname.endsWith('.slack.com')) {
+      return yield* Effect.fail(expired('Slack needs a bot and a user in the same workspace'));
+    }
+    const identity = { id: me.user_id, botId: me.bot_id, team: me.team_id, name: me.user, origin: url.origin };
+    this.signedIn = { bot, user, identity };
+    return identity;
+  }
+
+  *channel(channel: string): Effect.fn.Return<string, SourceFailure> {
+    const info = (yield* this.call({ method: 'conversations.info', query: { channel }, schema: Info })).channel;
+    if (info.id !== channel || info.is_im || info.is_mpim || !info.is_member || info.is_archived) {
+      return yield* Effect.fail(refused('Invite the Slack bot to an active public or private channel', 403));
+    }
+    return '#' + info.name;
+  }
+
+  /** Newest first. A time boundary across polls avoids persisting short-lived Slack pagination cursors. */
+  *history(input: { channel: string; latest?: string }): Effect.fn.Return<typeof Page.Type, SourceFailure> {
+    const page = yield* this.call({ method: 'conversations.history', query: { ...input, limit: '100' }, schema: Page });
+    if (!page.messages.length && (page.has_more || page.response_metadata?.next_cursor)) {
+      return yield* Effect.fail(unavailable('Slack returned an incomplete channel history'));
+    }
+    return page;
+  }
+
+  *thread(input: { channel: string; root: string }): Effect.fn.Return<ReadonlyArray<Message>, SourceFailure> {
+    const messages = new Map<string, Message>();
+    const seen = new Set<string>();
+    let cursor = '';
+    do {
+      const page = yield* this.call({ method: 'conversations.replies', asUser: true, schema: Page,
+        query: { channel: input.channel, ts: input.root, limit: '100', ...(cursor ? { cursor } : {}) } });
+      for (const message of page.messages) messages.set(message.ts, message);
+      cursor = page.response_metadata?.next_cursor ?? '';
+      if (seen.has(cursor) || (!cursor && page.has_more)) return yield* Effect.fail(unavailable('Slack returned an incomplete thread'));
+      seen.add(cursor);
+    } while (cursor);
+    if (!messages.has(input.root)) return yield* Effect.fail(unavailable('Slack did not return the parent message'));
+    return [...messages.values()].sort((a, b) => a.ts.localeCompare(b.ts));
+  }
+
+  *reactions(at: Location): Effect.fn.Return<typeof Reactions.Type, SourceFailure> {
+    const result = yield* this.call({ method: 'reactions.get', query: { channel: at.channel, timestamp: at.message, full: 'true' }, schema: ReactionList });
+    return result.message.reactions ?? [];
+  }
+
+  *person(user: string): Effect.fn.Return<boolean, SourceFailure> {
+    if (user === 'USLACKBOT' || !/^[UW][A-Z0-9]+$/.test(user)) return false;
+    const known = this.people.get(user);
+    if (known !== undefined) return known;
+    const human = yield* pipe(
+      Effect.gen(() => this.call({ method: 'users.info', query: { user }, schema: User })),
+      Effect.map((found) => !found.user.is_bot && !found.user.is_app_user),
+      Effect.catchTag('Refused', (e) => e.status === 404 ? Effect.succeed(false) : Effect.fail(e)),
+    );
+    this.people.set(user, human);
+    return human;
+  }
+
+  *markPlan(input: Location): Effect.fn.Return<void, SourceFailure> {
+    yield* this.call({ method: 'reactions.add', schema: Schema.Struct(Success),
+      body: { channel: input.channel, timestamp: input.message, name: 'white_check_mark' } });
+  }
+
+  *eyes(input: Location & { show: boolean }): Effect.fn.Return<void, SourceFailure> {
+    yield* this.call({ method: input.show ? 'reactions.add' : 'reactions.remove', schema: Schema.Struct(Success),
+      body: { channel: input.channel, timestamp: input.message, name: 'eyes' } });
+  }
+
+  *post(input: { channel: string; root: string; text: string }): Effect.fn.Return<string, SourceFailure> {
+    const chars = Array.from(input.text);
+    if (chars.length > 40_000) return yield* Effect.fail(refused('Slack truncates replies over 40,000 characters'));
+    const blocks = [];
+    for (let i = 0; i < chars.length; i += 3000) {
+      blocks.push({ type: 'section', text: { type: 'plain_text', emoji: false, text: chars.slice(i, i + 3000).join('') } });
+    }
+    const sent = yield* this.call({ method: 'chat.postMessage', schema: Posted, body: {
+      channel: input.channel, thread_ts: input.root, text: input.text, blocks, mrkdwn: false, parse: 'none',
+      reply_broadcast: false, unfurl_links: false, unfurl_media: false,
+    } });
+    if (sent.channel !== input.channel) return yield* Effect.fail(unavailable('Slack returned a different channel for the reply'));
+    return sent.ts;
+  }
+
+  private *call<A>(input: Call<A>): Effect.fn.Return<A, SourceFailure> {
+    yield* this.identity();
+    return yield* this.request({ ...input, api: input.asUser ? this.signedIn!.user : this.signedIn!.bot });
+  }
+
+  private *request<A>({ api, method, body, query, schema }: Call<A> & { api: HttpApi }): Effect.fn.Return<A, SourceFailure> {
+    const path = '/api/' + method;
+    const url = ORIGIN + path;
+    // One installation per daemon. Pace Tier 3 reads and channel posts, even when Find and Post overlap.
+    const now = this.input.now ?? Date.now;
+    const spacing = method === 'auth.test' ? 0 : method === 'reactions.remove' ? 3000 : 1200;
+    const slot = Math.max(this.next.get(path) ?? 0, now());
+    this.next.set(path, slot + spacing);
+    const delay = slot - now();
+    if (delay > 0) yield* Effect.sleep(`${delay} millis`);
+    if ((this.limited.get(path) ?? 0) > Date.now()) return yield* Effect.fail(unavailable(`Slack rate limited ${method}. Waiting for Retry-After`));
+    const result = Schema.Union([Failure, schema]);
+    const answer = yield* pipe(
+      Effect.gen(() => body === undefined ? api.get(url + '?' + new URLSearchParams(query), result) : api.send({ method: 'POST', url, body }, result)),
+      Effect.mapError((e) => e._tag === 'SignInExpired' ? expired('Slack refused a token. Check both tokens on the dashboard')
+        : e._tag === 'Refused' ? refused(`Slack refused ${method}`, e.status) : unavailable(`Slack could not complete ${method}`)),
+    );
+    const data = answer.body;
+    if (Schema.is(Failure)(data)) {
+      if ((method === 'reactions.add' && data.error === 'already_reacted') || (method === 'reactions.remove' && data.error === 'no_reaction')) {
+        return yield* Effect.orDie(Schema.decodeUnknownEffect(schema)({ ok: true }));
+      }
+      return yield* Effect.fail(failure(method, data.error));
+    }
+    return data;
+  }
+}

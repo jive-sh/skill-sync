@@ -278,3 +278,16 @@ test("Tab uses the running watch's repository and author pairs and Doc IDs", asy
   }
   expect((await invoke(["--compgen", "unwatch", "doc", "doc"], daemon)).stdout).toBe("doc-id\n");
 });
+
+test("watch and unwatch slack send the channel ID and project to the daemon", async () => {
+  const changes: unknown[] = [];
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  expect((await invoke(["watch", "slack", "https://workspace.slack.com/archives/C123", "project"], daemon)).stdout)
+    .toBe("Added watch for Slack channel C123, answered by project project\n");
+  expect((await invoke(["unwatch", "slack", "C123"], daemon)).stdout).toBe("Removed watch for Slack channel C123\n");
+  expect((await invoke(["watch", "slack", "D123", "project"], daemon)).exitCode).toBe(2);
+  expect(changes).toEqual([
+    { action: "watch", kind: "slack", channel: "C123", project: "project" },
+    { action: "unwatch", kind: "slack", channel: "C123" },
+  ]);
+});

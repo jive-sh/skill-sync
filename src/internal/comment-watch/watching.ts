@@ -113,7 +113,13 @@ export interface WatchedDiscordChannel extends ReadState {
   /** How the bot answers there: in threads, or, while it misses something it needs for that, why not (as `failing`); none before a read says. */
   readonly threads: ReadState | null;
 }
-export type WatchedPlace = WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel;
+export interface WatchedSlackChannel extends ReadState {
+  readonly kind: 'slack-channel';
+  readonly channel: string;
+  readonly name: string | null;
+  readonly link: string;
+}
+export type WatchedPlace = WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
 /** What the running daemon watches, or why it watches nothing. */
 export type Watching =
   | { readonly state: 'watching'; readonly places: ReadonlyArray<WatchedPlace> }

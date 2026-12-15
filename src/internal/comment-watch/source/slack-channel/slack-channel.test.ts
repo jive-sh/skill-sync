@@ -1,0 +1,186 @@
+import { afterAll, expect, test } from 'bun:test';
+import { Effect, Option, Result } from 'effect';
+import fs from 'node:fs';
+import path from 'node:path';
+import { watchedPlace, watchingLines } from '../../watched';
+import { afterRead } from '../../watching';
+import { slackBotOf } from './bot';
+import { readSlackTokens, saveSlackTokens } from './credentials';
+import { CHANNEL, FakeSlack, MENTION, tokens } from './fake-slack.test';
+import { slackChannelOfLink } from './settings';
+
+const root = path.join(import.meta.dir, '../../../../../.synctest', 'slack-' + crypto.randomUUID());
+afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
+const run = <A, E>(effect: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(effect));
+const setup = () => {
+  const slack = new FakeSlack();
+  const file = path.join(root, crypto.randomUUID());
+  let source = slack.source(file);
+  let cursor = Option.none<string>();
+  const read = async () => {
+    const listing = await run(() => source.newSince(cursor));
+    cursor = Option.some(listing.cursor);
+    return listing.events.map((l) => l.event);
+  };
+  return { slack, source, read, restart: () => { source = slack.source(file); } };
+};
+
+test('Slack accepts copied channel links, message links, web client URLs and bare public or private channel IDs', () => {
+  for (const link of [CHANNEL, 'https://workspace.slack.com/archives/C123ABC', 'https://workspace.slack.com/archives/C123ABC/p1234?thread_ts=1', 'https://app.slack.com/client/TTEAM/C123ABC']) {
+    expect(slackChannelOfLink(link)).toEqual(Option.some(CHANNEL));
+  }
+  expect(slackChannelOfLink('G123')).toEqual(Option.some('G123'));
+  for (const link of ['D123', '123', '#agents', 'http://a.slack.com/archives/C1', 'https://a.slack.com.example.com/archives/C1']) {
+    expect(slackChannelOfLink(link)).toEqual(Option.none());
+  }
+});
+
+test('a private atomic token pair stays out of reports, and the two identities must belong to one workspace', async () => {
+  const file = path.join(root, crypto.randomUUID());
+  const slack = new FakeSlack();
+  const check = () => run(() => slackBotOf({ client: slack.client(), tokenFile: file }));
+  expect(await check()).toEqual({ state: 'none' });
+  Effect.runSync(saveSlackTokens({ file, tokens }));
+  expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  expect(await check()).toEqual({ state: 'valid', name: 'watch', teamId: 'TONE' });
+  const invalid = Effect.runSync(Effect.result(saveSlackTokens({ file, tokens: { ...tokens, userToken: tokens.botToken } })));
+  expect(Result.isFailure(invalid)).toBe(true);
+  expect(Effect.runSync(readSlackTokens(file))).toEqual(tokens);
+  slack.readerTeam = 'TOTHER';
+  expect(await check()).toMatchObject({ state: 'invalid' });
+  fs.chmodSync(file, 0o644);
+  expect(Result.isFailure(Effect.runSync(Effect.result(readSlackTokens(file))))).toBe(true);
+  expect(JSON.stringify(await check())).not.toContain('xox');
+});
+
+test('Slack watches a channel from its first read, paginates, answers the root and resumes the thread without another tag', async () => {
+  const { slack, source, read, restart } = setup();
+  slack.say({ text: MENTION + ' old' });
+  expect(await read()).toEqual([]);
+  const root = slack.say({ text: MENTION + ' build?' });
+  slack.say({ text: 'not tagged' });
+  slack.say({ text: MENTION, bot_id: 'BOTHER' });
+  slack.say({ text: MENTION, subtype: 'channel_join' });
+  const events = await read();
+  expect(events).toHaveLength(1);
+  const event = events[0]!;
+  expect(event).toMatchObject({ kind: 'comment', text: '@clanker build?', target: { kind: 'project', id: 'project' } });
+  const text = '🤖: - It passed. https://example.com/?a=1&b=2';
+  const posted = await run(() => source.reply(event, text));
+  expect(slack.posts[0]).toMatchObject({ channel: CHANNEL, thread_ts: root, reply_broadcast: false, text });
+  restart();
+  slack.say({ text: 'ignored', thread_ts: root, bot_id: 'BOTHER' });
+  slack.say({ text: 'ignored', thread_ts: root, user: 'UROBOT' });
+  slack.say({ text: 'And the tests?', thread_ts: root });
+  const followups = await read();
+  expect(followups.map((e) => e.text)).toEqual(['And the tests?']);
+  expect(followups[0]!.conversation?.map((p) => p.text)).toEqual(['@clanker build?', text, 'And the tests?']);
+  expect((await run(() => source.thread(event))).find((p) => p.mine)).toMatchObject({ post: posted.post, text });
+  await run(() => source.reply(followups[0]!, '🤖: - The tests passed.'));
+  expect(slack.posts[1]!.thread_ts).toBe(root);
+  expect(await read()).toEqual([]);
+});
+
+test('a new mention inside an existing thread includes earlier context without delivering it', async () => {
+  const { slack, read } = setup();
+  const root = slack.say({ text: 'earlier' });
+  await read();
+  slack.say({ text: 'not for the agent', thread_ts: root });
+  slack.say({ text: MENTION + ' why?', thread_ts: root });
+  expect((await read()).map((e) => e.text)).toEqual(['@clanker why?']);
+});
+
+const plan = '🤖: **Plan**\n- I will rename the tab.';
+test.each([
+  { text: 'yes', kind: 'plan approved' }, { text: MENTION + ' :+1::skin-tone-3:', kind: 'plan approved' },
+  { text: ':thumbsdown:', kind: 'plan rejected' }, { text: '👎🏽', kind: 'plan rejected' },
+])('a $text reply takes precedence over reactions on a Slack plan', async ({ text, kind }) => {
+  const { slack, source, read } = setup();
+  await read();
+  const root = slack.say({ text: MENTION + ' rename' });
+  const event = (await read())[0]!;
+  await run(() => source.reply(event, plan));
+  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  slack.say({ thread_ts: root, text });
+  expect((await read()).map((e) => ({ kind: e.kind, text: e.text }))).toEqual([{ kind, text: plan }]);
+  expect(await read()).toEqual([]);
+});
+
+test.each([{ name: '+1::skin-tone-4', kind: 'plan approved' }, { name: '-1', kind: 'plan rejected' }])('only a person reacting $name on the newest plan decides it, once', async ({ name, kind }) => {
+  const { slack, source, read, restart } = setup();
+  await read();
+  slack.say({ text: MENTION + ' rename' });
+  const event = (await read())[0]!;
+  await run(() => source.reply(event, plan));
+  slack.reactors({ ts: slack.messages.at(-1)!.ts, name }).add('UPERSON');
+  const newest = plan + ' Again.';
+  await run(() => source.reply(event, newest));
+  const reactors = slack.reactors({ ts: slack.messages.at(-1)!.ts, name });
+  reactors.add('UROBOT').add('UAGENT');
+  expect(await read()).toEqual([]);
+  reactors.add('UPERSON');
+  expect((await read()).map((e) => ({ kind: e.kind, text: e.text }))).toEqual([{ kind, text: newest }]);
+  restart();
+  expect(await read()).toEqual([]);
+});
+
+test('Slack reports a channel by name, and retries a failed thread read without dropping the mention', async () => {
+  const { slack, source, read } = setup();
+  const listing = await run(() => source.newSince(Option.none()));
+  const place = watchedPlace(afterRead({ kept: null, read: listing.watched[0]!, at: 1 }));
+  expect(watchingLines({ state: 'watching', places: [place] }, () => 'now')).toEqual(['Slack #agents  read now  https://workspace.slack.com/archives/C123ABC']);
+  await read();
+  slack.say({ text: MENTION + ' retry' });
+  slack.faults.push({ on: (r) => r.url.includes('conversations.replies'), does: { answer: () => Response.json({ ok: false, error: 'missing_scope' }) } });
+  const denied = await run(() => source.newSince(Option.some(listing.cursor)));
+  expect(denied.watched[0]!.missing).toContain('user token history scope');
+  expect(denied.cursor).toBe(listing.cursor);
+  expect((await read()).map((e) => e.text)).toEqual(['@clanker retry']);
+});
+
+test('a long Retry-After prevents early retries and the failure never includes a response body', async () => {
+  const { slack, source } = setup();
+  slack.faults.push({ on: (r) => r.url.includes('conversations.history'), does: { answer: () => new Response(tokens.userToken, { status: 429, headers: { 'Retry-After': '90' } }) } });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await Effect.runPromise(Effect.result(Effect.gen(() => source.newSince(Option.none()))));
+    expect(Result.isFailure(result) && result.failure._tag).toBe('ServiceUnavailable');
+    expect(JSON.stringify(result)).not.toContain(tokens.userToken);
+  }
+  expect(slack.requests.filter((r) => r.url.includes('conversations.history'))).toHaveLength(1);
+});
+
+test('an older page is revisited even when no new top-level message appears', async () => {
+  const { slack, read } = setup();
+  const root = slack.say({ text: 'old parent' });
+  slack.say({ text: 'later' });
+  slack.say({ text: 'latest' });
+  await read();
+  await read();
+  slack.say({ thread_ts: root, text: MENTION + ' in an old thread' });
+  expect((await read()).map((e) => e.text)).toEqual(['@clanker in an old thread']);
+});
+
+test.each(['yes', 'reaction'])('a verified %s approval marks only the specific Slack plan and keeps its thread open', async (approval) => {
+  const { slack, source, read } = setup();
+  await read();
+  const root = slack.say({ text: MENTION + ' rename' });
+  const event = (await read())[0]!;
+  await run(() => source.reply(event, plan));
+  const original = slack.messages.at(-1)!.ts;
+  if (approval === 'yes') slack.say({ text: 'yes', thread_ts: root });
+  else slack.reactors({ ts: original, name: '+1' }).add('UPERSON');
+  const decision = (await read())[0]!;
+  expect(decision.kind).toBe('plan approved');
+  const receipt = await run(() => source.reply(decision, '🤖: - I renamed the tab.'));
+  await run(() => source.reply(event, plan + ' Again.'));
+  const completed = { ...decision, post: receipt.post, source: source.id, marked: false };
+  await run(() => source.markPlan(completed));
+  await run(() => source.markPlan(completed));
+  const writes = slack.requests.filter((r) => r.url.endsWith('/reactions.add'));
+  expect(writes).toHaveLength(1);
+  expect(await writes[0]!.json()).toEqual({ channel: CHANNEL, timestamp: original, name: 'white_check_mark' });
+  expect(slack.posts).toHaveLength(3);
+  expect(slack.requests.some((r) => r.url.includes('archive'))).toBe(false);
+  const missing = await Effect.runPromise(Effect.result(Effect.gen(() => source.markPlan({ ...completed, post: 'other' }))));
+  expect(Result.isFailure(missing)).toBe(true);
+});

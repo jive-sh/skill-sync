@@ -1,0 +1,273 @@
+/** Slack shares Find, Deliver and Post with the other comment sources. Only Slack's history and message format live here. */
+import { Effect, Option, Result, Schema } from 'effect';
+import { keyOf } from '../../key';
+import { isPlan } from '../../protocol';
+import { newestPlan, readConversation, VERDICT_KIND, type Reaction } from '../../verdicts';
+import type { NamedPlace } from '../../watching';
+import { Refused, ServiceUnavailable, type CompletedPlan, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
+import { conversation, emojiOf, humanMessage, mentions, mine } from './messages';
+import { ChannelId, type SlackChannelSettings } from './settings';
+
+const Reference = Schema.Struct({ team: Schema.String, bot: Schema.String, project: Schema.NonEmptyString, channel: ChannelId, root: Timestamp, message: Timestamp });
+const Ref = Schema.fromJsonString(Reference);
+type Ref = typeof Ref.Type;
+const Thread = Schema.Struct({ root: Timestamp, start: Timestamp, after: Timestamp, decided: Schema.optionalKey(Timestamp) });
+type Thread = typeof Thread.Type;
+const Channel = Schema.Struct({
+  after: Schema.String, since: Schema.String, older: Schema.optionalKey(Timestamp), threads: Schema.Array(Thread),
+  looking: Schema.Array(Reference), inspected: Schema.Record(Schema.String, Timestamp),
+});
+type Channel = typeof Channel.Type;
+const Cursor = Schema.fromJsonString(Schema.Struct({ team: Schema.String, bot: Schema.String, channels: Schema.Record(Schema.String, Channel) }));
+type Cursor = typeof Cursor.Type;
+const postId = (ref: Ref) => `${ref.team}/${ref.channel}/${ref.message}`;
+const key = (ref: Ref) => keyOf({ of: 'slack', id: postId(ref) });
+const link = (input: { bot: Bot; channel: string; message?: string }) =>
+  `${input.bot.origin}/archives/${input.channel}${input.message ? '/p' + input.message.replace('.', '') : ''}`;
+const place = (input: { channel: string; bot?: Bot; name?: string; missing?: string }): NamedPlace => ({
+  id: input.channel, kind: 'slack-channel', name: input.name ?? null, missing: input.missing ?? null, entries: [],
+  link: input.bot ? link({ bot: input.bot, channel: input.channel }) : 'https://slack.com/app_redirect?channel=' + input.channel,
+});
+const more = (page: { has_more?: boolean; response_metadata?: { next_cursor?: string } }) => !!(page.has_more || page.response_metadata?.next_cursor);
+const THREADS_PER_TURN = 8;
+
+export class SlackChannelSource implements ICommentSource {
+  readonly id = 'slack';
+  readonly settings: ReadonlyArray<NamedPlace>;
+  // Slack counts characters, not bytes. SlackApi.post enforces that limit.
+  readonly maxPostBytes = Option.none<number>();
+  private last: ReadonlyArray<Ref> = [];
+  private readonly settled = new Set<string>();
+  private readonly api: SlackApi;
+
+  constructor(private readonly input: { channels: ReadonlyArray<SlackChannelSettings>; tag: string; api: SlackApi }) {
+    this.api = input.api;
+    this.settings = input.channels.map(({ channel }) => place({ channel }));
+  }
+
+  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => []): Effect.fn.Return<Listing, SourceFailure> {
+    const bot = yield* this.api.identity();
+    const was = Option.isSome(cursor) ? yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value)) : undefined;
+    const previous = was?.team === bot.team && was.bot === bot.id ? was.channels : {};
+    const channels: Record<string, Channel> = {};
+    const watched: NamedPlace[] = [];
+    const events: Listed[] = [];
+    const looking: Ref[] = [];
+    const pending = unanswered().flatMap((event) => Option.toArray(Schema.decodeUnknownOption(Ref)(event.ref)))
+      .filter((ref) => ref.team === bot.team && ref.bot === bot.id);
+    for (const settings of this.input.channels) {
+      const { channel } = settings;
+      const before = previous[channel];
+      const read = yield* Effect.result(Effect.gen(() => this.readChannel({ settings, bot, before, pending })));
+      if (Result.isFailure(read)) {
+        if (read.failure._tag === 'ServiceUnavailable') return yield* Effect.fail(read.failure);
+        if (before) channels[channel] = before;
+        watched.push(place({ channel, bot, missing: read.failure.plain }));
+        continue;
+      }
+      const { state, name, found } = read.success;
+      channels[channel] = state;
+      watched.push(place({ channel, bot, name }));
+      events.push(...found);
+      looking.push(...state.looking);
+    }
+    this.last = looking;
+    this.settled.clear();
+    return {
+      watched, events, cursor: JSON.stringify({ team: bot.team, bot: bot.id, channels } satisfies Cursor),
+      notes: [`${watched.filter((p) => !p.missing).length} Slack channels read, ${events.length} new comments and verdicts`],
+    };
+  }
+
+  private *readChannel(input: {
+    settings: SlackChannelSettings; bot: Bot; before: Channel | undefined; pending: ReadonlyArray<Ref>;
+  }): Effect.fn.Return<{ state: Channel; name: string; found: Listed[] }, SourceFailure> {
+    const { settings, bot, before } = input;
+    const { channel, project } = settings;
+    const name = yield* this.api.channel(channel);
+    const since = (Date.now() / 1000).toFixed(6);
+    let page = yield* this.api.history({ channel });
+    const after = page.messages[0]?.ts ?? before?.after ?? '0';
+    if (!before) {
+      return { name, found: [], state: { after, since, threads: [], looking: [], inspected: {} } };
+    }
+
+    // Catch up all new roots, then revisit one older page per turn for first mentions inside existing threads.
+    // Slack does not put ordinary thread replies in conversations.history.
+    const history = [...page.messages];
+    while (more(page) && page.messages.at(-1)!.ts > before.after) {
+      const latest = page.messages.at(-1)!.ts;
+      page = yield* this.api.history({ channel, latest });
+      if (page.messages.length && page.messages[0]!.ts >= latest) return yield* Effect.fail(new ServiceUnavailable({
+        service: 'Slack', reason: 'Slack history did not advance', plain: 'Slack returned an incomplete channel history',
+      }));
+      history.push(...page.messages);
+    }
+    if (more(page) && before.older && before.older <= history.at(-1)!.ts) {
+      page = yield* this.api.history({ channel, latest: before.older });
+      history.push(...page.messages);
+    }
+    const older = more(page) ? page.messages.at(-1)?.ts : undefined;
+    const threads = new Map(before.threads.map((t) => [t.root, t]));
+    const inspected = { ...before.inspected };
+    const waiting = new Map([...before.looking, ...input.pending].filter((r) => r.channel === channel && !this.settled.has(key(r))).map((r) => [r.message, r]));
+    const read = new Map<string, string>();
+    for (const m of history.reverse()) {
+      const root = m.thread_ts ?? m.ts;
+      const tracked = threads.get(root);
+      if (tracked) {
+        if (m.latest_reply && m.latest_reply > tracked.after) read.set(root, tracked.after);
+        continue;
+      }
+      if (m.ts > before.after && mentions({ message: m, bot })) read.set(root, root === m.ts ? '0' : before.since);
+      else if (m.latest_reply && m.latest_reply > (inspected[root] ?? before.since) && !read.has(root)) read.set(root, inspected[root] ?? before.since);
+    }
+    // Keep a fair rotation. A long-lived channel need not read every completed conversation on every turn.
+    for (const t of before.threads.slice(0, THREADS_PER_TURN)) read.set(t.root, t.after);
+    const found: Listed[] = [];
+    for (const [root, from] of read) {
+      const previous = threads.get(root);
+      const result = yield* Effect.result(Effect.gen(() => this.api.thread({ channel, root })));
+      threads.delete(root);
+      if (Result.isFailure(result)) {
+        if (result.failure._tag === 'Refused' && result.failure.status === 404) continue;
+        return yield* Effect.fail(result.failure);
+      }
+      // A Slack app can have a user ID. Verify authors before treating their words as orders or verdicts.
+      const messages: Message[] = [];
+      for (const message of result.success) {
+        if (mine({ message, bot }) || (humanMessage(message) && (yield* this.api.person(message.user!)))) messages.push(message);
+      }
+      const { start, posts } = conversation({ messages, bot, tag: this.input.tag, start: Option.fromNullishOr(previous?.start), after: from });
+      const last = result.success.at(-1)!.ts;
+      if (Option.isNone(start)) { inspected[root] = last; continue; }
+      delete inspected[root];
+      let decided = previous?.decided;
+      const plan = newestPlan(posts);
+      const tag = this.input.tag;
+      const readings = [...readConversation({ posts, tag })];
+      // A typed decision takes precedence over a reaction in the same read.
+      if (plan && plan.ts >= start.value && plan.ts !== decided && !readings.some((r) => r.kind === 'reply verdict' && r.plan === plan)) {
+        const reactions = yield* this.verdictReactions({ channel, plan, bot });
+        if (reactions.length) readings.push(...readConversation({ tag, posts: posts.map((s) => s.post === plan ? { ...s, reactions } : s) })
+          .filter((r) => r.kind === 'reaction verdict'));
+      }
+      for (const reading of readings) {
+        const reaction = reading.kind === 'reaction verdict';
+        const message = reaction ? reading.plan : reading.post;
+        if (!reaction && message.ts <= from) continue;
+        if (reading.kind !== 'comment') {
+          if (reading.plan.ts < start.value || reading.plan.ts === previous?.decided) continue;
+          if (reading.plan === plan) decided = reading.plan.ts;
+        }
+        // A typed approval and a reaction on the same plan must produce one worker assignment.
+        const approved = reading.kind !== 'comment' && reading.verdict === 'approved';
+        const ref = { team: bot.team, bot: bot.id, project, channel, root, message: approved ? reading.plan.ts : message.ts };
+        const post = postId(ref) + (approved || reaction ? '/' + reading.verdict : '');
+        const until = reaction ? posts.length : posts.findIndex((s) => s.post === message) + 1;
+        const event: SourceEvent = {
+          key: keyOf({ of: this.id, id: post }), post, ref: JSON.stringify(ref), title: name,
+          target: { kind: 'project', id: project }, url: link({ bot, channel, message: ref.message }),
+          kind: reading.kind === 'comment' ? 'comment' : VERDICT_KIND[reading.verdict],
+          text: reading.kind === 'comment' ? posts[until - 1]!.text : postedText(reading.plan),
+          where: null, opening: null, acknowledgementLine: null,
+          conversation: posts.slice(Math.max(0, until - 10), until).map((s) => ({ author: s.role === 'agent' ? 'agent' : s.post.user!, text: s.text })),
+        };
+        found.push({ before: false, event });
+        if (reading.kind === 'comment') waiting.set(message.ts, ref);
+      }
+      threads.set(root, { root, after: last, start: start.value, ...(decided ? { decided } : {}) });
+    }
+    return { name, found, state: {
+      after: after > before.after ? after : before.after, since: before.since, ...(older ? { older } : {}),
+      threads: [...threads.values()], looking: [...waiting.values()], inspected,
+    } };
+  }
+
+  private *verdictReactions(input: { channel: string; plan: Message; bot: Bot }): Effect.fn.Return<Reaction[], SourceFailure> {
+    const reactions: Reaction[] = [];
+    for (const r of yield* this.api.reactions({ channel: input.channel, message: input.plan.ts })) {
+      const emoji = emojiOf(r.name);
+      if (!emoji) continue;
+      for (const user of r.users) {
+        if (user !== input.bot.id && (yield* this.api.person(user))) {
+          reactions.push({ emoji, byBot: false });
+          break;
+        }
+      }
+    }
+    return reactions;
+  }
+
+  *showReceived({ isQueued, isAnswered }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown> {
+    const failed: string[] = [];
+    let changed = 0;
+    const api = this.api;
+    for (const ref of this.last) {
+      const id = key(ref);
+      if (!isQueued(id)) continue;
+      const show = !isAnswered(id);
+      const done = yield* Effect.result(Effect.gen(function* () {
+        const bot = yield* api.identity();
+        // reactions.get always includes the account making the request when that account reacted.
+        const shown = (yield* api.reactions(ref)).some((r) => r.name === 'eyes' && r.users.includes(bot.id));
+        if (show === shown) return false;
+        yield* api.eyes({ ...ref, show });
+        return true;
+      }));
+      if (Result.isFailure(done)) {
+        if (done.failure._tag === 'Refused' && done.failure.status === 404) this.settled.add(id);
+        else failed.push('👀: ' + done.failure.plain);
+      } else {
+        if (done.success) changed++;
+        if (!show) this.settled.add(id);
+      }
+    }
+    return { changed, failed };
+  }
+
+  private *where(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<{ bot: Bot; ref: Ref }, SourceFailure> {
+    const ref = yield* Effect.orDie(Schema.decodeUnknownEffect(Ref)(event.ref));
+    const bot = yield* this.api.identity();
+    if (ref.team !== bot.team || ref.bot !== bot.id || !this.input.channels.some((c) => c.channel === ref.channel && c.project === ref.project)) {
+      return yield* Effect.fail(new Refused({ service: 'Slack', status: null, reason: 'Slack watch changed', plain: 'this bot no longer watches this channel' }));
+    }
+    return { bot, ref };
+  }
+
+  *thread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
+    const { bot, ref } = yield* this.where(event);
+    const messages = yield* this.api.thread(ref);
+    if (!messages.some((m) => m.ts === ref.message)) return yield* Effect.fail(new Refused({
+      service: 'Slack', status: 404, reason: 'message deleted', plain: 'the Slack message is gone',
+    }));
+    return messages.filter((message) => message.ts >= ref.message).map((message) => ({
+      post: postId({ ...ref, message: message.ts }), author: message.user ?? 'bot', text: postedText(message),
+      url: link({ bot, channel: ref.channel, message: message.ts }), mine: mine({ bot, message }),
+    }));
+  }
+
+  *reply(event: Pick<SourceEvent, 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
+    const { bot, ref } = yield* this.where(event);
+    const message = yield* this.api.post({ channel: ref.channel, root: ref.root, text });
+    return { post: postId({ ...ref, message }), author: bot.name, text, mine: true, url: link({ bot, channel: ref.channel, message }) };
+  }
+
+  *markPlan(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure> {
+    const { bot, ref } = yield* this.where(plan);
+    const messages = yield* this.api.thread(ref);
+    const original = messages.find((m) => m.ts === ref.message);
+    const reply = messages.find((m) => postId({ ...ref, message: m.ts }) === plan.post);
+    if (plan.source !== this.id || plan.target.kind !== 'project' || plan.target.id !== ref.project ||
+        !original || original.thread_ts !== ref.root || !mine({ bot, message: original }) || !isPlan(postedText(original)) ||
+        !reply || reply.thread_ts !== ref.root || reply.ts <= ref.message || !mine({ bot, message: reply })) {
+      return yield* Effect.fail(new Refused({ service: 'Slack', status: null, reason: 'plan or completion changed', plain: 'cannot confirm the Slack plan and reply' }));
+    }
+    if (!(yield* this.api.reactions(ref)).some((r) => r.name === 'white_check_mark' && r.users.includes(bot.id))) {
+      yield* this.api.markPlan(ref);
+    }
+  }
+
+  *removeNotices(): Effect.fn.Return<Removed> { return { removed: 0, failed: [] }; }
+}

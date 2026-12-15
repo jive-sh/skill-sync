@@ -1,0 +1,48 @@
+import { Option } from 'effect';
+import { isAgents, ownWords } from '../../protocol';
+import { verdictOfEmoji, type Said } from '../../verdicts';
+import { postedText, type Bot, type Message } from './api';
+
+export const mine = (input: { message: Message; bot: Bot }) =>
+  input.message.user === input.bot.id || input.message.bot_id === input.bot.botId;
+
+/** A join, edit, deletion, webhook or bot post never starts a conversation. */
+export const humanMessage = (m: Message) => !!m.user && m.user !== 'USLACKBOT' && !m.bot_id && !m.app_id &&
+  (!m.subtype || ['thread_broadcast', 'file_share', 'me_message'].includes(m.subtype)) && !!m.text?.trim() && !isAgents(m.text.replace(/^:robot(?:_face)?:/, '🤖'));
+
+const mention = (bot: Bot) => new RegExp(`<@${bot.id}(?:\\|[^>]+)?>`, 'g');
+export const mentions = (input: { message: Message; bot: Bot }) =>
+  humanMessage(input.message) && !mine(input) && mention(input.bot).test(ownWords(input.message.text ?? ''));
+
+/** Slack returns emoji as names, including a double colon before skin-tone modifiers in reactions. */
+export const emojiOf = (name: string) => {
+  const base = name.replace(/::skin-tone-[2-6]$/, '');
+  if (base === '+1' || base === 'thumbsup') return '👍';
+  if (base === '-1' || base === 'thumbsdown') return '👎';
+  return verdictOfEmoji(name) === null ? '' : name;
+};
+
+export const wordsOf = (input: { message: Message; bot: Bot; tag: string }) =>
+  (input.message.text ?? '').replace(mention(input.bot), '@' + input.tag)
+    .replace(/:(\+1|-1|thumbsup|thumbsdown):(?::skin-tone-[2-6]:)?/g, (_, name: string) => emojiOf(name))
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
+
+/** Include earlier posts for context, but only people writing from the first mention onward give orders. */
+export const conversation = (input: {
+  messages: ReadonlyArray<Message>; bot: Bot; tag: string; start: Option.Option<string>; after: string;
+}) => {
+  const { bot, tag, after } = input;
+  let start = input.start;
+  const posts: Said<Message>[] = [];
+  for (const message of input.messages) {
+    const agent = mine({ message, bot });
+    if (!agent && !humanMessage(message)) continue;
+    if (Option.isNone(start) && message.ts > after && mentions({ message, bot })) start = Option.some(message.ts);
+    posts.push({
+      post: message, reactions: [],
+      role: agent ? 'agent' : Option.isSome(start) && message.ts >= start.value ? 'order' : 'other',
+      text: agent ? postedText(message) : wordsOf({ message, bot, tag }),
+    });
+  }
+  return { start, posts };
+};

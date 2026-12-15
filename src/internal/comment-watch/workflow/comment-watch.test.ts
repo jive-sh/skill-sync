@@ -12,10 +12,12 @@ import { FakeT3 } from '../fakes/fake-t3.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
 import { keyOf } from '../key';
 import { acknowledgementLine } from '../protocol';
+import { handOver } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
 import { SENDS_BACK } from '../style';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
 import type { ICommentSource } from '../source/interface';
+import { FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `comment-watch-${Date.now().toString(36)}`);
@@ -811,3 +813,157 @@ test('a platform view draws the watch as a workflow made of its four workflows',
 });
 
 test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });
+
+test('Slack keeps 👀 through redrafting, restart and a lost response, then recognizes the posted reply once', async () => {
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const jev = new FakeJev();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, jev, sources: [slack.source(path.join(folder, 'tokens'))] });
+  const watch = await start();
+  await find(folder, watch);
+  const ts = slack.say({ text: MENTION + ' test' });
+  const eyes = slack.reactors({ ts, name: 'eyes' });
+  eyes.add('UOTHER');
+  await find(folder, watch);
+  const key = keyOfComment(told);
+  expect(eyes.has('UAGENT')).toBe(true);
+  jev.fragmentsIn.add('Test successful.');
+  expect(await give(watch, key, '- Test successful.')).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+  await deliver(watch);
+  expect(told.woken.at(-1)!.message).toContain('Redraft it');
+  await stop(watch);
+  const next = await start();
+  await find(folder, next);
+  expect(eyes.has('UAGENT')).toBe(true);
+  slack.faults.push({ on: (request) => request.url.endsWith('/chat.postMessage'), does: 'lost' });
+  expect(await give(next, key, ANSWER)).toHaveProperty('waiting');
+  expect(slack.posts).toHaveLength(1);
+  expect(next.store.isAnswered(key)).toBe(false);
+  await find(folder, next);
+  expect(eyes.has('UAGENT')).toBe(true);
+  ahead += 61;
+  await post(next);
+  await find(folder, next);
+  expect(next.store.isAnswered(key)).toBe(true);
+  expect([...eyes]).toEqual(['UOTHER']);
+  expect(slack.posts).toHaveLength(1);
+  expect(slack.posts[0]!.thread_ts).toBe(ts);
+  expect(jev.asked).toEqual(['- Test successful.', ANSWER]);
+}, 60_000);
+
+test('Slack settles only the claimed worker’s posted result, recovering lost post and checkmark responses across restarts', async () => {
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const jev = new FakeJev();
+  const start = async () => {
+    const source = slack.source(path.join(folder, 'tokens'));
+    const watch = await watchOn({ folder, told, jev, sources: [source] });
+    return { source, watch };
+  };
+  const first = await start();
+  await find(folder, first.watch);
+  const root = slack.say({ text: MENTION + ' rename the tab' });
+  await find(folder, first.watch);
+  const question = keyOfComment(told);
+  expect(await first.watch.reply({ key: question, text: RENAME_PLAN })).toHaveProperty('posted');
+  await idle(first.watch, 'Post reply');
+  const plan = slack.messages.at(-1)!.ts;
+  const approval = slack.reactors({ ts: plan, name: '+1' });
+  approval.add('UPERSON');
+  await find(folder, first.watch);
+  const key = keyOfComment(told);
+  expect(key).not.toBe(question);
+  expect(told.woken.at(-1)!.message).toContain(`delegate_task once with clientRequestId slack-${key}-1`);
+  expect(told.woken.at(-1)!.message).toContain('t3_thread_read.thread');
+  expect(told.woken.at(-1)!.message).not.toContain('already posted there');
+  expect(slack.posts).toHaveLength(1);
+
+  const taskId = `node:delegated-task:command%3Amcp%3Aparent%3Adelegate-task%3Aslack-${key}-1`;
+  const threadId = taskId.replace('node:', 'thread:');
+  const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
+  const task = {
+    taskId, childNodeId: taskId, childThreadId: threadId, childRunId: run, providerInstanceId: 'codex',
+    status: 'running', workState: 'working', hasPendingChildRuns: false, latestTerminalRunId: null,
+    latestTerminalStatus: null, pendingApproval: null, hasPendingQuestion: false, summary: null,
+  };
+  const thread = {
+    threadId, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: 'project', providerInstanceId: 'codex',
+    status: 'running', latestRunId: run, activeRunId: run, pendingRequestCount: 0, archived: false, settled: false,
+  };
+  const claim = JSON.stringify({ attempt: 1, task, thread });
+  const result = {
+    attempt: 1,
+    task: { ...task, status: 'completed', workState: 'result_available', latestTerminalRunId: run, latestTerminalStatus: 'completed', summary: 'Done.' },
+    thread: { ...thread, status: 'completed', activeRunId: null },
+  };
+  const verified = `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.\n- The [checks](https://github.com/example/project/actions/runs/123) passed.`;
+  const done = JSON.stringify({ ...result, verified });
+  const reply = (text: string) => first.watch.reply({ key, text });
+  for (const text of [verified, done, claim.replace('"project"', '"elsewhere"')]) expect(await reply(text)).toHaveProperty('refused');
+  const started = await reply(claim);
+  expect(started).toHaveProperty('posted');
+  expect(await reply(claim)).toEqual(started);
+  await idle(first.watch, 'Post reply');
+  expect(slack.posts).toHaveLength(2);
+  for (const invalid of [
+    { ...result.task, taskId: 'other' }, { ...result.task, latestTerminalStatus: 'failed' },
+    { ...result.task, hasPendingChildRuns: true }, { ...result.task, pendingApproval: { requestId: 'pending' } },
+  ]) expect(await reply(JSON.stringify({ ...result, task: invalid, verified }))).toHaveProperty('refused');
+  expect(await reply(JSON.stringify(result))).toHaveProperty('waiting');
+  jev.fragmentsIn.add('Tab renamed.');
+  expect(await reply(done.replace('I renamed the tab.', 'Tab renamed.'))).toHaveProperty('refused');
+  await idle(first.watch, 'Post reply');
+  await deliver(first.watch);
+  expect(told.woken.at(-1)!.message).toContain('owning topical thread owner');
+  expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
+
+  const checks = slack.reactors({ ts: plan, name: 'white_check_mark' });
+  checks.add('UOTHER');
+  const handed = await Effect.runPromise(handOver({
+    store: first.watch.store, sources: [first.source], tag: TAG, now: () => Date.now() / 1000,
+  })({ key, text: done }));
+  expect(handed).toHaveProperty('id');
+  slack.faults.push({ on: (r) => r.url.endsWith('/chat.postMessage'), does: 'lost' });
+  await post(first.watch);
+  await until('Slack completion', () => slack.posts.length === 3);
+  await idle(first.watch, 'Post reply');
+  const completion = slack.messages.at(-1)!.ts;
+  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: ' + verified });
+  expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  await first.watch.settle();
+  expect([...checks]).toEqual(['UOTHER']);
+  await stop(first.watch);
+
+  ahead += 61;
+  const second = await start();
+  await post(second.watch);
+  await until('completion receipt', () => rows(folder, 'SELECT * FROM comment_completions').length === 1);
+  expect(rows(folder, 'SELECT source, work_id, run_id, post FROM comment_completions')).toEqual([
+    { source: 'slack', work_id: key, run_id: run, post: `TONE/C123ABC/${completion}` },
+  ]);
+  expect(await second.watch.reply({ key, text: done })).toHaveProperty('posted');
+  expect(slack.posts).toHaveLength(3);
+  const before = slack.requests.length;
+  slack.faults.push({ on: (r) => r.url.endsWith('/reactions.add'), does: 'lost' });
+  await second.watch.settle();
+  await until('lost checkmark', () => ended(folder, 'Mark plan') === 1);
+  await idle(second.watch, 'Settle plan');
+  expect([...checks]).toEqual(['UOTHER', 'UAGENT']);
+  expect(rows(folder, 'SELECT * FROM comment_settlements')).toEqual([]);
+  await stop(second.watch);
+
+  const third = await start();
+  await third.watch.settle();
+  await until('recorded checkmark', () => ended(folder, 'Check thread') === 1);
+  await idle(third.watch, 'Settle plan');
+  await third.watch.settle();
+  expect(rows(folder, 'SELECT work_id FROM comment_settlements WHERE finished_at IS NOT NULL')).toEqual([{ work_id: key }]);
+  expect(slack.requests.slice(before).filter((r) => r.method !== 'GET').map((r) => new URL(r.url).pathname)).toEqual(['/api/reactions.add']);
+  expect([...approval]).toEqual(['UPERSON']);
+  slack.say({ thread_ts: root, text: 'What about the next tab?' });
+  await find(folder, third.watch);
+  expect(told.woken.at(-1)!.message).toContain('What about the next tab?');
+  expect(slack.posts).toHaveLength(3);
+}, 90_000);

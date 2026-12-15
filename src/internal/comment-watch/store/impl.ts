@@ -4,7 +4,7 @@ import type { IHeld } from '../held';
 import { SqliteSettlements } from './settlements';
 import { keyOf } from '../key';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
-import { recoveryMessage, type Worker, type WorkerReport } from '../source/discord-channel/worker';
+import { isWorkerSource, recoveryMessage, type Worker, type WorkerReport } from '../worker';
 import { SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
@@ -48,6 +48,7 @@ const SCHEMA = [
     id TEXT NOT NULL REFERENCES comment_reply_times (id), part INTEGER NOT NULL, post TEXT NOT NULL UNIQUE, url TEXT NOT NULL,
     PRIMARY KEY (id, part)
   )`,
+  // Keep the 0.29 table and its unique task/run bindings across sources and upgrades.
   `CREATE TABLE IF NOT EXISTS discord_attempts (
     key TEXT NOT NULL REFERENCES comments (key), attempt INTEGER NOT NULL, owner TEXT NOT NULL,
     task TEXT NOT NULL UNIQUE, node TEXT NOT NULL, provider TEXT NOT NULL, thread TEXT NOT NULL, run TEXT NOT NULL UNIQUE,
@@ -165,7 +166,7 @@ export class SqliteCommentStore implements ICommentStore {
       bound: db.query<{ key: string }, [string, string, string, string]>(
         'SELECT key FROM discord_attempts WHERE (thread = ? AND key <> ?) OR task = ? OR run = ? LIMIT 1'),
       assigned: db.query<{ key: string }, [string]>(
-        "SELECT key FROM comments WHERE key = ? AND source = 'discord' AND kind = 'plan approved' AND delivery IS NOT NULL"),
+        "SELECT key FROM comments WHERE key = ? AND kind = 'plan approved' AND delivery IS NOT NULL"),
       report: db.query<null, [string, number, string, string, string, string, string, string, string, number | null, number]>(
         `INSERT INTO discord_attempts (key, attempt, owner, task, node, provider, thread, run, state, claimed_at, reported_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key, attempt) DO UPDATE SET
@@ -285,7 +286,7 @@ export class SqliteCommentStore implements ICommentStore {
 
   *sentBack(target: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError> {
     return yield* this.attempt('read the drafts sent back', () => this.sql.sentBack.all(target).map((r) => {
-      const owner = r.source === 'discord' && r.kind === 'plan approved' ? this.sql.worker.get(r.key)?.owner : undefined;
+      const owner = isWorkerSource(r.source) && r.kind === 'plan approved' ? this.sql.worker.get(r.key)?.owner : undefined;
       return {
         post: r.post_id, event: known(r), draft: this.held.read(heldPost(r.post_id)), reasons: decodePosts(r.reasons),
         ...(owner === undefined ? {} : { owner }),
@@ -331,10 +332,10 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *reportWorker({ key, report, tag, at }: { readonly key: string; readonly report: WorkerReport; readonly tag: string; readonly at: number }) {
-    return yield* this.attempt('record the Discord worker', () => this.db.transaction(() => {
+    return yield* this.attempt('record the worker', () => this.db.transaction(() => {
       const { worker, verified } = report;
       const event = this.sql.event.get(key);
-      if (!event || !this.sql.assigned.get(key)) return { refused: 'this approval has no delivery' };
+      if (!event || !isWorkerSource(event.source) || !this.sql.assigned.get(key)) return { refused: 'this approval has no delivery' };
       const previous = this.sql.worker.get(key);
       const same = previous?.attempt === worker.attempt;
       if (same) {

@@ -49,6 +49,8 @@ export class HttpApi {
     readonly headers: Readonly<Record<string, string>>;
     readonly client: HttpClient.HttpClient;
     readonly signIn: ISignIn;
+    /** Services with per-method quotas can defer calls across turns, including a long Retry-After. */
+    readonly limitedUntil?: (input: { readonly url: string; readonly until: number }) => void;
   }) {}
 
   *get<A>(url: string, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
@@ -92,6 +94,10 @@ export class HttpApi {
         Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service, reason: `no answer within ${CALL_LIMIT}`, plain: `${service} didn't answer` })) }),
       );
       if ((response.status >= 200 && response.status < 300) || response.status === 304) return response;
+      if (response.status === 429 && this.input.limitedUntil !== undefined) {
+        const seconds = Number(response.headers['retry-after']);
+        this.input.limitedUntil({ url: request.url, until: Date.now() + (Number.isFinite(seconds) && seconds >= 0 ? seconds : 60) * 1000 });
+      }
       const wait = limitWaitSeconds(response);
       if (retry && wait !== undefined && waits < LIMIT_WAITS_MAX) {
         waits += 1;

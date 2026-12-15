@@ -1,7 +1,7 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
 import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, Target, ThreadActivity } from '../source/interface';
-import type { WorkerReport } from '../source/discord-channel/worker';
+import type { WorkerReport } from '../worker';
 import type { Delivery } from '../t3';
 import type { KeptPlace } from '../watching';
 

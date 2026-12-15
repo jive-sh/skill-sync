@@ -1,6 +1,6 @@
 /**
  * DELIVER COMMENTS: one run a target (a pull request's T3 thread, a project's command thread), in code. What was found for it
- * since goes as one message, with each draft Post reply's Check style sent back to it since. Outside Discord, code first posts the acknowledgement, which stays when the agent later
+ * since goes as one message, with each draft Post reply's Check style sent back to it since. Outside Discord and Slack, code first posts the acknowledgement, which stays when the agent later
  * replies with its "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
  * else does; one the place refused is recorded so, and is never delivered.
  *
@@ -9,7 +9,8 @@
  */
 import { describeFailure, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';
-import { deliveryMessage } from '../message';
+import { deliveryMessage, type DeliveryEvent } from '../message';
+import { isWorkerSource } from '../worker';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import type { ICommentSource, SourceEvent } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
@@ -42,7 +43,7 @@ export const defineDeliver = (deps: {
   const at = import.meta.path;
 
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of targets with something to deliver.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
-  const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges approvals outside Discord, and puts what the target has not been told, drafts sent back included, in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...(p.sentBack === 0 ? [] : [`${p.sentBack} sent back`]), ...p.waiting].join('; ') });
+  const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges approvals outside Discord and Slack, and puts what the target has not been told, drafts sent back included, in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...(p.sentBack === 0 ? [] : [`${p.sentBack} sent back`]), ...p.waiting].join('; ') });
   const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Tells T3, by its webhook, and records it.', success: Schema.String, reason: (id) => `delivered ${id}` });
 
   const pick = (run: string) => Effect.map(queueNow({ workflow: DELIVER_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
@@ -56,12 +57,12 @@ export const defineDeliver = (deps: {
     // One prepared before and not told is told first: what is in it is in no other.
     const before = yield* store.untold(target);
     if (Option.isSome(before)) return { delivery: before.value.id, events: 0, sentBack: 0, waiting: [] };
-    const ready: SourceEvent[] = [];
+    const ready: DeliveryEvent[] = [];
     const waiting: string[] = [];
     for (const { event, source } of yield* store.undelivered(target)) {
-      // The webhook only hands off the plan. Discord's start comes from an actual worker claim.
-      if (event.kind === 'plan approved' && source === 'discord') {
-        ready.push({ ...event, discordPlan: event.url });
+      // A webhook hands off the plan. Only a running worker can claim it.
+      if (event.kind === 'plan approved' && isWorkerSource(source)) {
+        ready.push({ ...event, workerSource: source });
         continue;
       }
       if (event.kind !== 'plan approved') { ready.push(event); continue; }

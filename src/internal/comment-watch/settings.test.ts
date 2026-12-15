@@ -16,7 +16,7 @@ test('a Doc and pull requests, read as written', () => {
 
 test('what is wrong is said of the source it is wrong with', () => {
   const why = (raw: unknown) => { const r = Effect.runSync(Effect.result(decodeSettings(raw))); return Result.isFailure(r) ? r.failure : ''; };
-  expect(why({ sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence, discord-channel");
+  expect(why({ sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence, discord-channel, slack-channel");
   expect(why({ sources: [doc, { ...pulls, author: 'x' }] })).toStartWith('source 2 (github-pull-requests): ');
 });
 
@@ -185,4 +185,18 @@ describe('watching and unwatching a Discord channel', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch.sources).toEqual([doc, { kind: 'discord-channel', channel: '1582289554248048710', project: 'p' }]);
     expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'channel', channel: 'general', project: 'p' }))))).toBe(true);
   });
+});
+
+test('Slack watches are unique, move between projects, reject inline tokens and unwatch independently of Discord', () => {
+  const slack = { kind: 'slack-channel', channel: 'C123', project: 'p' } as const;
+  const original = Effect.runSync(decodeSettings({ sources: [channel] }));
+  const added = changedSettings(original, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' });
+  expect(added.sources.at(-1)).toEqual(slack);
+  expect(changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' })).toBe(added);
+  const moved = changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'q' });
+  expect(moved.sources.at(-1)).toEqual({ ...slack, project: 'q' });
+  expect(changedSettings(moved, { action: 'unwatch', kind: 'slack', channel: 'C123' })).toEqual(original);
+  for (const sources of [[slack, slack], [{ ...slack, token: 'secret' }], [{ ...slack, channel: 'D123' }]]) {
+    expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings({ sources }))))).toBe(true);
+  }
 });

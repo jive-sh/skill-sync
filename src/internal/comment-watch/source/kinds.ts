@@ -3,6 +3,7 @@ import { confluencePageKind } from './confluence-page/kind';
 import { discordChannelKind } from './discord-channel/kind';
 import { gitHubPullRequestsKind } from './github-pull-requests/kind';
 import { googleDocKind } from './google-doc/kind';
+import { slackChannelKind } from './slack-channel/kind';
 import type { ISourceKind } from './kind';
 
-export const KINDS: ReadonlyArray<ISourceKind> = [googleDocKind, gitHubPullRequestsKind, confluencePageKind, discordChannelKind];
+export const KINDS: ReadonlyArray<ISourceKind> = [googleDocKind, gitHubPullRequestsKind, confluencePageKind, discordChannelKind, slackChannelKind];

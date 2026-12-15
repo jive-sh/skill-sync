@@ -1,7 +1,7 @@
 /** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
 import { Effect, Option } from 'effect';
 import { asAgents, replyRefusal } from './protocol';
-import { workerReport } from './source/discord-channel/worker';
+import { isWorkerSource, workerReport } from './worker';
 import type { ICommentSource } from './source/interface';
 import type { ICommentStore, WatchStoreError } from './store/interface';
 
@@ -17,9 +17,9 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const approved = event.kind === 'plan approved';
     // The "Done in" of a plan they approved is still its own; any other reply waits for what they say after a 👎.
     if (event.kind === 'plan rejected' || (!approved && store.standsRejected(event.key))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
-    if (event.source === 'discord' && approved && event.target.kind === 'project') {
-      if (!deps.sources.some((source) => source.id === event.source)) return { refused: 'Discord is no longer watched' };
-      const report = workerReport({ text: input.text, project: event.target.id });
+    if (isWorkerSource(event.source) && approved && event.target.kind === 'project') {
+      if (!deps.sources.some((source) => source.id === event.source)) return { refused: `${event.source === 'discord' ? 'Discord' : 'Slack'} is no longer watched` };
+      const report = workerReport({ text: input.text, project: event.target.id, source: event.source });
       if ('refused' in report) return report;
       return yield* store.reportWorker({ key: event.key, report, tag, at: now() });
     }

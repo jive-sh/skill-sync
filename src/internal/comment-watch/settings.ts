@@ -11,11 +11,12 @@ import { ConfluencePageWatchChange, type ConfluencePageSettings } from './source
 import { DiscordChannelWatchChange, type DiscordChannelSettings } from './source/discord-channel/settings';
 import { GitHubPullRequestsWatchChange, repositoryProjects, type GitHubPullRequestsSettings } from './source/github-pull-requests/settings';
 import { GoogleDocWatchChange, GoogleSignIn, type GoogleDocSettings } from './source/google-doc/settings';
+import { SlackChannelWatchChange, type SlackChannelSettings } from './source/slack-channel/settings';
 import { KINDS } from './source/kinds';
 
-export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings;
+export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings;
 export interface CommentWatchSettings {
-  /** The name that tags the agent in a pull request, Doc or page comment, without its @. In Discord the bot is tagged by its own mention. */
+  /** The name that tags the agent in a pull request, Doc or page comment, without its @. In Discord and Slack the bot is tagged by its own mention. */
   readonly tag: string;
   readonly google?: GoogleSignIn;
   readonly sources: ReadonlyArray<SourceSettings>;
@@ -47,7 +48,7 @@ export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings
 });
 
 /** A change to what is watched, from a watch command: each kind's own. */
-export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members]);
+export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members]);
 export type WatchChange = typeof WatchChange.Type;
 
 const SettingsFile = Schema.Record(Schema.String, Schema.Unknown);

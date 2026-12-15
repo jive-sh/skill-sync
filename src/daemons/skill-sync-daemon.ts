@@ -22,11 +22,14 @@ import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { changeSettings, type WatchChange } from "../internal/comment-watch/settings";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
+import { slackBotOf } from "../internal/comment-watch/source/slack-channel/bot";
+import { saveSlackTokens } from "../internal/comment-watch/source/slack-channel/credentials";
+import { slackTokenFile } from "../internal/comment-watch/source/slack-channel/settings";
 import { discordBotOf, saveBotToken } from "../internal/comment-watch/source/discord-channel/bot";
 import { botTokenFile } from "../internal/comment-watch/source/discord-channel/settings";
 import {
   DAEMON_VERSION_HEADER, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
-  type ListSkillsResponse, type Refinement,
+  type ListSkillsResponse, type Refinement, type SlackTokens,
 } from "../internal/wire";
 
 /**
@@ -191,6 +194,7 @@ function connect(): void {
     reportUsage();
     reportedRefinement = "";
     void reportRefinement();
+    reportSlackBot();
     void reportDiscordBot().catch((cause) => console.error(`discord: the bot could not be checked: ${describeError(cause)}`));
   };
   ws.onmessage = (event) => {
@@ -203,6 +207,7 @@ function connect(): void {
     if (message.type === "prefs") applyPrefs(message.folders);
     if (message.type === "changed") void runCycle();
     if (message.type === "setLimit") setRefinementLimit(message);
+    if (message.type === "setSlackTokens") setSlackTokens(message);
     if (message.type === "setDiscordBotToken") setDiscordBotToken(message.token);
   };
   ws.onclose = () => {
@@ -397,6 +402,30 @@ function changeWatch(change: WatchChange, reply: Reply): void {
   edited = edit.catch((cause) => {
     reply.send({ type: "error", message: describeError(cause) });
   });
+}
+
+const slackFile = slackTokenFile(watchOptions.home);
+let slackReport = 0;
+
+function reportSlackBot(): void {
+  const report = ++slackReport;
+  void Effect.runPromise(Effect.provide(
+    Effect.gen(function* () { return yield* slackBotOf({ client: yield* HttpClient.HttpClient, tokenFile: slackFile }); }),
+    FetchHttpClient.layer,
+  )).then((bot) => {
+    if (report === slackReport) socket?.send(JSON.stringify({ type: "slackBot", bot } satisfies DaemonMessage));
+  }).catch(() => console.error("Slack could not verify the tokens"));
+}
+
+function setSlackTokens(tokens: SlackTokens): void {
+  const saved = Effect.runSync(Effect.result(saveSlackTokens({ file: slackFile, tokens })));
+  if (saved._tag === "Failure") {
+    slackReport++;
+    socket?.send(JSON.stringify({ type: "slackBot", bot: { state: "invalid", reason: saved.failure } } satisfies DaemonMessage));
+    return;
+  }
+  reportSlackBot();
+  edited = edited.then(async () => restartWatch(await currentWatch)).catch(() => console.error("The Slack comment watch did not restart"));
 }
 
 const discordTokenFile = botTokenFile(watchOptions.home);

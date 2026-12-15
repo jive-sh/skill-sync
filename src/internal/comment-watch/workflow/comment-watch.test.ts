@@ -17,7 +17,7 @@ import { watchDatabase, watchHeld } from '../paths';
 import { SENDS_BACK } from '../style';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
 import type { ICommentSource } from '../source/interface';
-import { FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
+import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `comment-watch-${Date.now().toString(36)}`);
@@ -941,7 +941,7 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   await post(second.watch);
   await until('completion receipt', () => rows(folder, 'SELECT * FROM comment_completions').length === 1);
   expect(rows(folder, 'SELECT source, work_id, run_id, post FROM comment_completions')).toEqual([
-    { source: 'slack', work_id: key, run_id: run, post: `TONE/C123ABC/${completion}` },
+    { source: 'slack', work_id: key, run_id: run, post: `TONE/${CHANNEL}/${completion}` },
   ]);
   expect(await second.watch.reply({ key, text: done })).toHaveProperty('posted');
   expect(slack.posts).toHaveLength(3);
@@ -960,7 +960,9 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   await idle(third.watch, 'Settle plan');
   await third.watch.settle();
   expect(rows(folder, 'SELECT work_id FROM comment_settlements WHERE finished_at IS NOT NULL')).toEqual([{ work_id: key }]);
-  expect(slack.requests.slice(before).filter((r) => r.method !== 'GET').map((r) => new URL(r.url).pathname)).toEqual(['/api/reactions.add']);
+  const writes = slack.requests.slice(before).filter((r) => r.method !== 'GET' && !r.url.endsWith('/auth.test'));
+  expect(writes.map((r) => new URL(r.url).pathname)).toEqual(['/api/reactions.add']);
+  expect(await writes[0]!.json()).toEqual({ channel: CHANNEL, timestamp: plan, name: 'white_check_mark' });
   expect([...approval]).toEqual(['UPERSON']);
   slack.say({ thread_ts: root, text: 'What about the next tab?' });
   await find(folder, third.watch);

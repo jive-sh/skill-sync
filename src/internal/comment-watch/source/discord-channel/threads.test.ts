@@ -507,6 +507,171 @@ const evidence = (summary: string) => [
 
 const completion = (summary: string, attempt = 1) => workerStatus({ status: 'completed', verified: evidence(summary), attempt });
 
+test('a channel plan can be marked but a channel, another owner, an unrelated parent or a different reply cannot be closed', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const question = discord.say({ text: 'What is next?' });
+  const message = discord.say({ by: BOT_AUTHOR, replyTo: question, text: '🤖: **Plan**\n- I will rename the channel.' });
+  const post = discord.say({ by: BOT_AUTHOR, replyTo: message, text: '🤖: - I renamed it.' });
+  const target = { kind: 'project' as const, id: PROJECT };
+  const plan = { key: 'approval', source: source.id, marked: false, target, ref: JSON.stringify({ channel: CHANNEL.id, message }), post };
+  await run(() => source.markPlan(plan));
+  expect(discord.message(message)!.bot_reactions.has('✅')).toBe(true);
+  const live = await watching(discord);
+  expect(await run(() => source.closePlanThread({ plan: { ...plan, marked: true }, store: live.watch.store }))).toBe('marked in channel');
+  const thread = discord.say({ text: `<@${BOT.id}> Another question` });
+  const channel = { id: thread, parent_id: CHANNEL.id, owner_id: BOT.id, type: 11,
+    thread_metadata: { archived: false, locked: false, archive_timestamp: '2026-01-01T00:00:00Z' } };
+  discord.channels.set(thread, { channel, messages: [] });
+  const original = discord.say({ by: BOT_AUTHOR, channel: thread, text: '🤖: **Plan**\n- I will reply.' });
+  const other = discord.say({ by: BOT_AUTHOR, channel: thread, text: '🤖: - Some other reply.' });
+  const receipt = { ...plan, post: other, ref: JSON.stringify({ channel: thread, thread, message: original }) };
+  const refused = () => Effect.runPromise(Effect.result(Effect.gen(() => source.markPlan(receipt))));
+  expect((await refused())._tag).toBe('Failure');
+  discord.message(other)!.message_reference = { message_id: original };
+  channel.owner_id = SAM.id;
+  expect((await refused())._tag).toBe('Failure');
+  channel.owner_id = BOT.id;
+  channel.parent_id = '123';
+  expect((await refused())._tag).toBe('Failure');
+  channel.parent_id = CHANNEL.id;
+  channel.type = 0;
+  expect((await refused())._tag).toBe('Failure');
+  expect(discord.requests.filter((r) => r.method !== 'GET').map((r) => r.method)).toEqual(['PUT']);
+}, 30_000);
+
+const approvedThread = async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const current = await watching(discord);
+  const thread = discord.say({ text: `<@${BOT.id}> Show elapsed time.` });
+  await current.find();
+  await current.reply(commentKey({ channel: CHANNEL.id, message: thread }), '**Plan**\n- I will show elapsed time.');
+  const plan = discord.posted[0]!.id;
+  discord.react({ message: plan, emoji: '👍', by: ALEX });
+  await current.find();
+  const approval = commentKey({ channel: thread, message: `${plan}/approved` });
+  await until('approval', () => current.told.keys().includes(approval));
+  await idle(current.watch, 'Deliver comments');
+  expect(await current.reply(approval, workerStatus())).toHaveProperty('posted');
+  return { discord, current, thread, plan, approval };
+};
+
+const settle = async (live: Awaited<ReturnType<typeof watching>>, step = 'Check thread') => {
+  const before = stepRecords(live.folder, step).length;
+  await live.watch.settle();
+  await until(step, () => stepRecords(live.folder, step).length > before);
+  await idle(live.watch, 'Settle plan');
+};
+
+test('only the verified post receipt lets Comment watch mark the plan and close its thread, in that order', async () => {
+  const { discord, current, thread, plan, approval } = await approvedThread();
+  expect(await current.reply(approval, evidence('I showed elapsed time.'))).toHaveProperty('refused');
+  expect(await current.reply(approval, workerStatus({ status: 'completed' }))).toHaveProperty('waiting');
+  expect(rows(current.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  expect(await run(() => current.watch.store.settlements.pending())).toEqual([]);
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(false);
+  const start = discord.requests.length;
+  expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
+  await current.find();
+  await settle(current);
+  expect(discord.channels.get(thread)!.channel.thread_metadata).toMatchObject({ archived: true, locked: false });
+  await current.watch.settle();
+  const writes = discord.requests.slice(start).filter((r) => r.method !== 'GET');
+  expect(writes.map((r) => r.method + ' ' + decodeURIComponent(new URL(r.url).pathname))).toEqual([
+    `POST /api/v10/channels/${thread}/messages`,
+    `PUT /api/v10/channels/${thread}/messages/${plan}/reactions/✅/@me`,
+    `PATCH /api/v10/channels/${thread}`,
+  ]);
+  expect(await writes[2]!.json()).toEqual({ archived: true });
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(true);
+  expect(discord.posted).toHaveLength(3);
+}, 60_000);
+
+test('a lost mark, refused archive and lost archive recover across restarts without another post or mark', async () => {
+  const { discord, current, thread, plan, approval } = await approvedThread();
+  await current.reply(approval, completion('I showed elapsed time.'));
+  const folder = current.folder;
+  let live = current;
+  const restart = async () => {
+    open.splice(open.indexOf(live.watch), 1);
+    await live.watch.stop();
+    live = await watching(discord, new FakeJev(), folder);
+  };
+  const marking = (r: Request) => r.method === 'PUT' && decodeURIComponent(r.url).endsWith('/reactions/✅/@me');
+  const closing = (r: Request) => r.method === 'PATCH';
+  discord.faults.push({ on: marking, does: 'lost' });
+  await settle(live, 'Mark plan');
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(true);
+  expect(discord.requests.filter(closing)).toHaveLength(0);
+  expect(rows(folder, 'SELECT * FROM comment_settlements')).toEqual([]);
+  await restart();
+  discord.faults.push({ on: closing, does: { answer: () => Response.json({ message: 'Missing Permissions' }, { status: 403 }) } });
+  await settle(live);
+  expect(stepRecords(folder, 'Check thread').at(-1)?.reason).toContain('403');
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
+  expect(rows(folder, 'SELECT marked_at, finished_at FROM comment_settlements')).toEqual([{ marked_at: expect.any(Number), finished_at: null }]);
+  await restart();
+  discord.faults.push({ on: closing, does: 'lost' });
+  await settle(live);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(true);
+  expect(await run(() => live.watch.store.settlements.pending())).toEqual([approval]);
+  await restart();
+  await settle(live);
+  expect(await run(() => live.watch.store.settlements.pending())).toEqual([]);
+  expect(discord.requests.filter(marking)).toHaveLength(1);
+  expect(discord.requests.filter(closing)).toHaveLength(2);
+  expect(discord.posted).toHaveLength(3);
+}, 90_000);
+
+test('two approved plans can finish in reverse order and the first completion cannot close over the other', async () => {
+  const { discord, current, thread, plan, approval } = await approvedThread();
+  const next = discord.say({ by: BOT_AUTHOR, channel: thread, text: '🤖: **Plan**\n- I will show the unit.' });
+  discord.react({ message: next, emoji: '👍', by: ALEX });
+  await current.find();
+  const other = commentKey({ channel: thread, message: `${next}/approved` });
+  await until('second approval', () => current.told.keys().includes(other));
+  await idle(current.watch, 'Deliver comments');
+  const distinct = (text: string) => text.replaceAll('worker-thread', 'other-thread').replaceAll('task-1', 'other-task').replaceAll('run-1', 'other-run');
+  expect(await current.reply(other, distinct(workerStatus()))).toHaveProperty('posted');
+  expect(await current.reply(other, distinct(completion('I showed the unit.')))).toHaveProperty('posted');
+  await settle(current);
+  expect(discord.message(next)!.bot_reactions.has('✅')).toBe(true);
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(false);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
+  await current.reply(approval, completion('I showed elapsed time.'));
+  await settle(current);
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(true);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(true);
+}, 60_000);
+
+test.each(['new question', 'other plan', 'new like', 'locked', 'newest changed', 'reopened'])('keeps a thread open for %s', async (change) => {
+  const { discord, current, thread, plan, approval } = await approvedThread();
+  if (change === 'new question') discord.say({ channel: thread, text: 'Can you change the date too?' });
+  if (change === 'other plan') discord.say({ channel: thread, by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will change the date.' });
+  if (change === 'new like') discord.react({ message: plan, emoji: '👍', by: SAM });
+  await current.reply(approval, completion('I showed elapsed time.'));
+  const metadata = discord.channels.get(thread)!.channel.thread_metadata;
+  if (change === 'locked') metadata.locked = true;
+  if (change === 'reopened') metadata.archive_timestamp = '2099-01-01T00:00:00Z';
+  if (change === 'newest changed') {
+    let checkedHistory = false;
+    discord.faults.push({ on: (request) => {
+      if (request.url.includes(`/${thread}/messages?after=`)) checkedHistory = true;
+      if (checkedHistory && request.url.endsWith('/channels/' + thread) && request.method === 'GET') {
+        discord.say({ channel: thread, text: 'Wait, I have a follow-up.' });
+        checkedHistory = false;
+      }
+      return false;
+    }, does: 'unreachable' });
+  }
+  await settle(current);
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(true);
+  expect(metadata.archived).toBe(false);
+  expect(discord.requests.some((r) => r.method === 'PATCH')).toBe(false);
+}, 60_000);
+
+
 test('one requester approves a plan, addendum, example and correction once through the real reply path', async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
@@ -635,40 +800,4 @@ test('only a confirmed failure resumes the same child once and fences late repor
   ]);
   expect(rows(first.folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: 'run-2' }]);
   expect(discord.posted).toHaveLength(2);
-}, 60_000);
-
-test('only the verified post receipt lets Comment watch mark the plan and close its thread, in that order', async () => {
-  const discord = new FakeDiscord();
-  const current = await watching(discord);
-  const thread = discord.say({ text: `<@${BOT.id}> Show elapsed time.` });
-  await current.find();
-  await current.reply(commentKey({ channel: CHANNEL.id, message: thread }), '**Plan**\n- I will show elapsed time.');
-  const plan = discord.posted[0]!.id;
-  discord.react({ message: plan, emoji: '👍', by: ALEX });
-  await current.find();
-  const approval = commentKey({ channel: thread, message: `${plan}/approved` });
-  await until('approval', () => current.told.keys().includes(approval));
-  await idle(current.watch, 'Deliver comments');
-  expect(await current.reply(approval, workerStatus())).toHaveProperty('posted');
-  expect(await current.reply(approval, evidence('I showed elapsed time.'))).toHaveProperty('refused');
-  expect(await current.reply(approval, workerStatus({ status: 'completed' }))).toHaveProperty('waiting');
-  expect(rows(current.folder, 'SELECT * FROM comment_completions')).toEqual([]);
-  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(false);
-  const start = discord.requests.length;
-  expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
-  await current.find();
-  await current.watch.settle();
-  await until('archive', () => discord.channels.get(thread)!.channel.thread_metadata.archived);
-  await idle(current.watch, 'Settle plan');
-  await current.watch.settle();
-  const writes = discord.requests.slice(start).filter((r) => r.method !== 'GET');
-  expect(writes.map((r) => r.method + ' ' + decodeURIComponent(new URL(r.url).pathname))).toEqual([
-    `POST /api/v10/channels/${thread}/messages`,
-    `PUT /api/v10/channels/${thread}/messages/${plan}/reactions/✅/@me`,
-    `PATCH /api/v10/channels/${thread}`,
-  ]);
-  expect(await writes[2]!.json()).toEqual({ archived: true });
-  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(true);
-  expect(discord.posted).toHaveLength(3);
-  expect(discord.channels.get(thread)!.channel.thread_metadata.locked).toBe(false);
 }, 60_000);

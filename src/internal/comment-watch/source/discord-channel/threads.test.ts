@@ -307,7 +307,9 @@ test('a like on a revision reaches the agent with the original plan and exact ta
   expect(event.text).toContain(revision);
   expect(event.text).toContain('Alex');
   const delivery = deliveryMessage({ events: [event], tag: TAG, sentBack: [] });
-  for (const words of [plan, request, revision, 'pending plan', 'Do not execute']) expect(delivery).toContain(words);
+  expect(event.conversation).toContainEqual({ author: 'agent (pending plan)', text: plan });
+  expect(delivery).toContain('> agent (pending plan): 🤖: **Plan**\n> - I will show the timings in seconds.');
+  for (const words of [request, revision, 'Do not execute', 'wait for explicit approval']) expect(delivery).toContain(words);
   expect(delivery).not.toContain('Make the change');
   expect(JSON.parse(liked.cursor).plans.map((p: { message: string }) => p.message)).toEqual([reply.post]);
   expect((await list(sourceOn(discord), liked.cursor)).events).toEqual([]);

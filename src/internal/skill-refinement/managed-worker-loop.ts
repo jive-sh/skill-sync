@@ -57,8 +57,11 @@ export const runManagedWorker = async (input: {
   const lastFailure: Record<ManagedOperation, Option.Option<string>> = { connection: Option.none(), feedback: Option.none(), work: Option.none() };
   const failed = (operation: ManagedOperation, error: unknown) => {
     const cause = describeManagedFailure(error);
-    if (!Option.contains(lastFailure[operation], cause)) input.onFailing({ operation, cause });
-    lastFailure[operation] = Option.some(cause);
+    // Convex names each failed call by its own request ID, so the same refusal read as a new reason every turn: the take
+    // refused for an uninstalled workflow reached the log 555 times on 2026-12-14. The reason is the text without it.
+    const reason = cause.replace(/\[Request ID: [^\]]*\] /g, '');
+    if (!Option.contains(lastFailure[operation], reason)) input.onFailing({ operation, cause });
+    lastFailure[operation] = Option.some(reason);
     input.onUnavailable(operation);
   };
   const succeeded = (operation: ManagedOperation) => {

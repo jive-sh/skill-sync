@@ -609,12 +609,14 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
     const state = input.state as { text_that_replaced_them?: string; feedback_item?: string };
     for (const [key, question] of Object.entries(input.questions)) {
       if (key.startsWith('kept_')) answers[key] = 0.05;
-      else if (key.startsWith('attributed_') || key.startsWith('conflicts_') || key.startsWith('scoped_')) {
+      else if (key.startsWith('attributed_') || key.startsWith('conflicts_') || key.startsWith('scoped_') || key.startsWith('removes_')) {
         expect(question).toMatchObject({ instructions: { quote } });
         expect(state.feedback_item).toBe(feedback);
         if (key.startsWith('attributed_')) answers[key] = 0.57;
         if (key.startsWith('conflicts_')) answers[key] = 0.97;
         if (key.startsWith('scoped_')) answers[key] = state.text_that_replaced_them === replacement ? 0.82 : 0.23;
+        // His quote is against blockers in chat, not against leading with his goal: it never asks the whole sentence to go.
+        if (key.startsWith('removes_')) answers[key] = 0.12;
       }
     }
     return { ...judged, answers: answers as never };
@@ -642,6 +644,81 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
     expect(draft.checks[1]).toMatchObject({ applies: false, why: expect.stringContaining('needs his yes') });
     // His quote contradicts the rule, but the replacement also dropped the goal: the record says which quote, for the next round.
     expect(draft.checks[1].rejected).toEqual([{ removed: expect.stringContaining("every thread's blocker is in this reply"), contradictedBy: quote }]);
+  } finally {
+    void service.runtime.dispose();
+  }
+}, 90_000);
+
+test('a rule Alex asks to be gone whole is deleted with nothing in its place, and a quote against only part of it does not delete it', async () => {
+  const folders = setUp('whole-removal');
+  const item = '2026-12-09T10-00-00-no-more-blocked-on-me';
+  const quote = 'No more blocked on me';
+  const partial = 'Every reply should just be the bullets.';
+  const feedback = `Alex's exact words (2026-12-09): "${quote}. ${partial}"`;
+  fs.renameSync(path.join(intakeFolder(folders), '2026-11-17T00-00-00-reply-first.md'), path.join(intakeFolder(folders), `${item}.md`));
+  fs.writeFileSync(path.join(intakeFolder(folders), `${item}.md`), feedback);
+
+  const rule = '- Every reply ends with a labelled Blocked on you section.';
+  const skillFile = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
+  fs.appendFileSync(skillFile, `\n## Blocked on you\n${rule}\n`);
+  const writer: IWriter = { *write(input) {
+    if (input.prompt.includes('Return only JSON: {"candidates"')) {
+      return { spend, text: JSON.stringify({
+        candidates: [
+          { summary: 'delete the rule on his partial words', edits: [{ find: rule, replace: '' }], authorization_quotes: [partial] },
+          { summary: 'delete the Blocked on you rule', edits: [{ find: rule, replace: '' }], authorization_quotes: [quote] },
+        ],
+        history: `## No Blocked on you section\n"${quote}"`,
+        example: { name: 'no-blocked-on-you.md', text: '# No Blocked on you section' },
+        eval_case: { his_question: 'Is the deploy done?', original_reply: 'Yes.\n\nBlocked on you: nothing', his_reaction: quote, state_before: ['The deploy finished.'], wanted: 'Answer without a Blocked on you section.', went_wrong: 'The reply ended with a Blocked on you section.' },
+      }) };
+    }
+    if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
+    if (input.prompt.includes('Is the deploy done?')) {
+      return { spend, text: input.system.includes(rule) ? 'Yes.\n\nBlocked on you: nothing' : 'GOOD: Yes.' };
+    }
+    return yield* fakeWriter.write(input);
+  } };
+  const removesAsked: string[] = [];
+  const judge: IJev = { *ask(input) {
+    const judged = yield* fakeJev.ask(input);
+    const answers = { ...(judged.answers as Record<string, unknown>) };
+    for (const [key, question] of Object.entries(input.questions)) {
+      const asked = (question as { instructions?: { quote?: string } }).instructions?.quote;
+      if (key.startsWith('kept_')) answers[key] = 0.05;
+      if (key.startsWith('attributed_')) answers[key] = 0.9;
+      // Both quotes conflict with the rule, and neither leaves a replacement that keeps its other behavior.
+      if (key.startsWith('conflicts_')) answers[key] = 0.95;
+      if (key.startsWith('scoped_')) answers[key] = 0.2;
+      if (key.startsWith('removes_')) {
+        removesAsked.push(asked ?? '');
+        answers[key] = asked === quote ? 0.93 : 0.3;
+      }
+    }
+    return { ...judged, answers: answers as never };
+  } };
+  const service = makeService(
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, judge), Layer.succeed(Writer, writer), SkillFilesLive({
+      root: folders.skills,
+      syncedNames: () => new Set(fs.readdirSync(folders.skills)),
+      syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }],
+    })),
+  );
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    const receipt = path.join(installedFolder(folders), `${item}.json`);
+    for (let waited = 0; !fs.existsSync(receipt) && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(removesAsked).toEqual(expect.arrayContaining([quote, partial]));
+    expect(fs.readFileSync(skillFile, 'utf8')).not.toContain(rule);
+    const installed = JSON.parse(fs.readFileSync(receipt, 'utf8'));
+    const authorization = { removed: expect.stringContaining('Every reply ends with a labelled Blocked on you section'), quote };
+    expect(installed.authorizations).toEqual([authorization]);
+    const draft = JSON.parse(fs.readFileSync(path.join(folders.local, 'runs', installed.run, 'draft.json'), 'utf8'));
+    expect(draft.checks[0]).toMatchObject({ applies: false, why: expect.stringContaining('needs his yes') });
+    expect(draft.checks[0].rejected).toEqual([{ removed: expect.stringContaining('Every reply ends with a labelled Blocked on you section'), contradictedBy: partial }]);
+    expect(draft.checks[1]).toMatchObject({ applies: true, authorizations: [authorization] });
   } finally {
     void service.runtime.dispose();
   }

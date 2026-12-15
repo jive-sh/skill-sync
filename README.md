@@ -208,7 +208,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   the machine. Grants need jive-daemon 0.23.0 or later, the first with the worker grant request.
 - **Managed worker failures in the log:** connecting (getting a grant), delivering feedback and taking a turn of managed
   work each log their failure with its cause: on the first failure, when the reason changes, and once when that
-  operation succeeds again, never on every retry. A failed connect is retried in 5 seconds; undelivered feedback stays
+  operation succeeds again, never on every retry. A Convex request ID is no change of reason. A failed connect is retried in 5 seconds; undelivered feedback stays
   queued on the machine and a failed turn is retried, both on the worker's next turn. A cause is jive-daemon's own
   reason (not running, refused, or a release without the request), or the managed deployment's path and HTTP status
   with the `code` and `message` of a JSON error, never the deployment's raw answer, which could hold anything. For
@@ -238,8 +238,9 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   two texts that pass equally often (Fisher's exact test, one-sided), so a win within noise reads as one. Its outcome
   names every skill it changed, created or deleted, with their words before and after.
 - **Rules a candidate deletes:** in Skill refinement, a candidate whose change deletes a sentence no synced skill states
-  after it never applies, unless his own words quoted in the item directly contradict it, or ask for it to be removed,
-  and the replacement keeps the rest. Skill consolidation has no such check (below). A rule
+  after it never applies, unless his own words quoted in the item directly contradict it and the replacement keeps the
+  rest, or his words ask for everything the sentence requires to go, which deletes it with nothing in its place (Jev,
+  0.8 or more). Skill consolidation has no such check (below). A rule
   the same candidate states in another skill, a new one included, is still stated, so a move applies; a deleted
   skill's every sentence is checked the same way. Its draft
   file records every such sentence whole under `rejected`, with his quote when one contradicts part of it, and the next
@@ -266,7 +267,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). An item no writer could take (a usage
   limit, or every writer unavailable) stays held until that time while still no writer is free, even when a skill it
   runs on changes; once a writer is free it runs on the change at once. A run Claude or Jev could not do at
-  all (a usage or rate limit, an overload, Jev unreachable, a 402, 408, 429 or 5xx from it, or the model unknown to it) fails
+  all (a usage or rate limit, an overload, Claude signed out, Jev unreachable, a 402, 408, 429 or 5xx from it, or the model unknown to it) fails
   with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
   tries; any other failure of either is one. Classify first checks that a writer is available, and fails the same way
   when none is, so an item no writer can draft spends no Jev call.

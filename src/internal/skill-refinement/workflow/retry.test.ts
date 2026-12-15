@@ -57,6 +57,10 @@ test('a failure the workflow platform counts as no try is retried as the error a
   const jev = `failed: ${describeFailure(jevRefused({ status: 400, text: '{"detail":{"error_type":"api_usage_error","message":"Unknown model: jev-latest"}}' }))}`;
   expect(isOutsideFailure(jev)).toBe(true);
   expect(retryAt({ why: jev, at })).toBe(at + RETRY_AFTER_SECONDS);
+  // A signed-out account is the account's, never the item's.
+  const signedOut = `failed: ${describeFailure(claudeFailure({ text: 'Not logged in · Please run /login', reason: 'claude failed: Not logged in · Please run /login' }))}`;
+  expect(isOutsideFailure(signedOut)).toBe(true);
+  expect(retryAt({ why: signedOut, at })).toBe(at + RETRY_AFTER_SECONDS);
 });
 
 test('a failure of the call itself stays a try', () => {

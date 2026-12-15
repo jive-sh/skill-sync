@@ -202,7 +202,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The worker bundles the
   managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files.
   The bundled `jive-agentic-workflow-skill-refinement` and `@jive-sh/workflow-platform` are the versions the jive-sh
-  organization's server installs (0.4.0 and 2.1.0); a worker of another version offers steps the server doesn't have,
+  organization's server installs (0.5.0 and 2.5.0); a worker of another version offers steps the server doesn't have,
   and every take fails. Its steps read and install the synced skills through skill-sync's service, signed in as this
   machine, never through a local skills folder. A confirmed
   managed installation of feedback acknowledged to this machine allows it to drain active local runs and copy the

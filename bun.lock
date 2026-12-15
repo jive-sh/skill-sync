@@ -22,9 +22,9 @@
     "managed-runtime": {
       "name": "skill-sync-managed-runtime",
       "dependencies": {
-        "@jive-sh/workflow-platform": "2.1.0",
+        "@jive-sh/workflow-platform": "2.5.0",
         "effect": "4.1.7",
-        "jive-agentic-workflow-skill-refinement": "0.4.0",
+        "jive-agentic-workflow-skill-refinement": "0.5.0",
       },
     },
   },
@@ -117,7 +117,7 @@
 
     "jive-abstract-library-windows-x64": ["jive-abstract-library@0.16.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-nbR62TdgUhp2pbN1pbCAG8bOTRxi4MQqwQbw1R3KgoeM6OPQqDXTTG+IRn19dOD1ODRDel2fPS4qffGkHylNew=="],
 
-    "jive-agentic-workflow-skill-refinement": ["jive-agentic-workflow-skill-refinement@0.4.0", "", { "peerDependencies": { "@jive-sh/workflow-platform": "^2.1.0", "effect": "^4.1.7" } }, "sha512-egNLMOEg3C9XLFpKlNZtpCrgeb09c/su/mWU5WVgUKi5Vz+D22gZOxwNx9W+4J9aksYHkX4OjluE1Eb//kMxUA=="],
+    "jive-agentic-workflow-skill-refinement": ["jive-agentic-workflow-skill-refinement@0.5.0", "", { "peerDependencies": { "@jive-sh/workflow-platform": "^2.5.0", "effect": "^4.1.7" } }, "sha512-AYdYIn0ohYokcRxh1QVotavya1AQmcZF5DzFr0EMuT/NsqYlLVZ05Z9A0nK5sqVq1yUplS+/my4zvemlLYf97A=="],
 
     "jsonc-parser": ["jsonc-parser@3.3.1", "", {}, "sha512-HUgH65KyejrUFPvHFPbqOY0rsFip3Bo5wb4ngvdi1EpCYWUQDC5V+Y7mZws+DLkr4M//zQJoanu1SP+87Dv1oQ=="],
 
@@ -135,7 +135,7 @@
 
     "convex/ws": ["ws@8.21.0", "", { "peerDependencies": { "bufferutil": "^4.0.1", "utf-8-validate": ">=5.0.2" }, "optionalPeers": ["bufferutil", "utf-8-validate"] }, "sha512-Vsp28b7DRcimFQvrqu2Wek3z1iYxDCWqHYB8Qsnk/S4RfaCQzPGPyBNuVjJV3cd6UiKtUtp6sNM77gWvzcCH+g=="],
 
-    "skill-sync-managed-runtime/@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@2.1.0", "", { "peerDependencies": { "bpmn-js": "^18.33.1", "bpmn-moddle": "^10.3.1", "convex": "^1.51.0", "diagram-js": "^15.30.1", "effect": "^4.1.7", "elkjs": "^0.12.2", "tiny-svg": "^4.1.4" }, "optionalPeers": ["bpmn-js", "bpmn-moddle", "diagram-js", "elkjs", "tiny-svg"] }, "sha512-xBz1bb5NCZeKitgBNnD//JvxoTWlBs3nCAYgB8zHdxNnEKoSx1WEQO5UACYUeEkgxwlCqlUrFUhTVQLgG97EBg=="],
+    "skill-sync-managed-runtime/@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@2.5.0", "", { "peerDependencies": { "bpmn-js": "^18.33.1", "bpmn-moddle": "^10.3.1", "convex": "^1.51.0", "diagram-js": "^15.30.1", "effect": "^4.1.7", "elkjs": "^0.12.2", "tiny-svg": "^4.1.4" }, "optionalPeers": ["bpmn-js", "bpmn-moddle", "diagram-js", "elkjs", "tiny-svg"] }, "sha512-Pwbpghcrwvb5GQnC+Er9vd2F8lwburWPhojAmNLRcuZa8YAn4xWUHCfkNjtrJtw3eiraom6D9nMKwZtA8tAPkA=="],
 
     "skill-sync-managed-runtime/effect": ["effect@4.1.7", "", {}, "sha512-8QUe2XO3auHF5r7+bfIDWxyXlLA0sso4Sia1QYP+vrYA7qb3sq1u2eJmhyXGmKc8yZ+TY2SNxPozeMdyKmWing=="],
   }

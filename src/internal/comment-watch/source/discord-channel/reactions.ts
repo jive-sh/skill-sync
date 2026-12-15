@@ -61,7 +61,7 @@ export class DiscordReactions {
     this.history[channel] = next === undefined ? { parent } : { parent, before: next, ...(baseline === undefined ? {} : { baselineBefore: next }) };
     for (const message of [...older, ...recent, ...newer]) {
       if (message.author.id !== this.bot || !isWritten(message)) continue;
-      if (!message.reactions?.some((r) => r.emoji.name !== null && verdictOfEmoji(r.emoji.name) === 'approved')) continue;
+      if (!message.reactions?.some((r) => r.emoji.name !== null && verdictOfEmoji(r.emoji.name) !== null)) continue;
       this.targets.set(message.id, { message, parent, baseline: baseline !== undefined && compareSnowflakes(message.id, baseline) < 0 });
     }
   }
@@ -77,10 +77,11 @@ export class DiscordReactions {
     for (const message of input.messages) this.seen.add(`${message}/${input.requester}`);
   }
 
-  *remaining(): Effect.fn.Return<ReadonlyArray<HumanReaction>, SourceFailure> {
+  *remaining(updates: ReadonlySet<string>): Effect.fn.Return<ReadonlyArray<HumanReaction>, SourceFailure> {
     const likes: HumanReaction[] = [];
     for (const target of this.targets.values()) {
-      likes.push(...(yield* this.people({ ...target, plan: false })));
+      const plan = updates.has(target.message.id);
+      likes.push(...(yield* this.people({ ...target, plan })));
     }
     return likes;
   }

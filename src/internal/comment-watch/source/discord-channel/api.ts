@@ -5,6 +5,8 @@
  */
 import { Effect, Option, pipe, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
+import { keyOf } from '../../key';
+import { ACKNOWLEDGEMENT, AGENT_PREFIX } from '../../protocol';
 import { HttpApi } from '../http-api';
 import { SignInExpired, type SourceFailure } from '../interface';
 import { FileSignIn } from '../sign-in';
@@ -177,9 +179,12 @@ export class DiscordApi {
 
   /** Posts a message as a reply to another, pinging only the one it replies to. */
   *reply(input: { readonly channel: string; readonly to: string; readonly content: string }): Effect.fn.Return<Message, SourceFailure> {
+    // Discord deduplicates a nonce for a few minutes. Post reply also reconciles by target and text after longer outages.
+    const lifecycle = input.content === `${AGENT_PREFIX} ${ACKNOWLEDGEMENT}` || input.content.startsWith(`${AGENT_PREFIX} - Done in `);
+    const nonce = lifecycle ? { nonce: keyOf({ of: input.to, id: input.content }), enforce_nonce: true } : {};
     const { body } = yield* this.mapped(this.api.send({
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
-      body: { content: input.content, message_reference: { message_id: input.to, fail_if_not_exists: true }, allowed_mentions: { parse: [], replied_user: true } },
+      body: { ...nonce, content: input.content, message_reference: { message_id: input.to, fail_if_not_exists: true }, allowed_mentions: { parse: [], replied_user: true } },
     }, Message));
     return body;
   }

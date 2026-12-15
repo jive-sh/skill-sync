@@ -14,7 +14,7 @@ const Report = Schema.fromJsonString(Schema.Struct({
     latestTerminalRunId: Schema.NullOr(Id),
   }),
   thread: Schema.Struct({
-    threadId: Id, parentThreadId: Id, projectId: Id, providerInstanceId: Id, activeRunId: Schema.NullOr(Id),
+    threadId: Id, parentThreadId: Id, relationshipToParent: Schema.Literal('subagent'), projectId: Id, providerInstanceId: Id, activeRunId: Schema.NullOr(Id),
     latestRunId: Id, pendingRequestCount: Schema.Finite, status: Status, archived: Schema.Boolean, settled: Schema.Boolean,
   }),
   verified: Schema.optionalKey(Schema.String),
@@ -36,7 +36,9 @@ export interface WorkerReport {
 }
 
 const decode = Schema.decodeUnknownOption(Report);
-const completion = /^- Done in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f\d]{40})\. [^\n]+\r?\n- [^\n]*\[[^\]\n]+\]\((https:\/\/[^\s)]+)\)[^\n]*$/i;
+// Keep the result in a single Discord message, including the bot prefix and timing footer.
+const MAX_COMPLETION_LENGTH = 1700;
+const completion = /^- Done in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f\d]{40})\. [^\n]+\r?\n- The \[[^\]\n]+\]\((https:\/\/[^\s)]+)\) passed\.$/i;
 
 /** A running task may be in a long CI wait. Only a terminal failure with no live or blocked work permits a retry. */
 export const workerReport = (input: { readonly text: string; readonly project: string }): WorkerReport | { readonly refused: string } => {
@@ -59,8 +61,8 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   if (verified === undefined) return { worker };
   const words = verified.trim();
   const match = completion.exec(words);
-  if (worker.state !== 'completed' || match === null || match[1] === match[2] || URL.parse(match[2]!) === null || words.length > 1700) {
-    return { refused: 'verified completion requires a finished task, a full commit link and a separate linked check in two short bullets' };
+  if (worker.state !== 'completed' || match === null || URL.parse(match[2]!) === null || URL.parse(match[2]!)?.pathname === '/' || match[2]!.startsWith(match[1]!) || words.length > MAX_COMPLETION_LENGTH) {
+    return { refused: 'verified completion requires a finished task, a full commit link and a separate passing check formatted as "- The [checks](https://…) passed."' };
   }
   const why = replyRefusal(words);
   if (why !== null) return { refused: why };

@@ -21,7 +21,8 @@ const item = (event: SourceEvent, i: number): string => {
     ...(event.kind === 'plan approved' && event.discordPlan !== undefined ? [assignment(event.key)] : []),
     ...(event.kind === 'reaction' ? [
       'Reply once, briefly, to the specific message they liked. Do not execute changes or approve any plan on the strength of this reaction.',
-      'Acknowledge what they liked in context. If approval is ambiguous, ask whether the requester wants the pending change made and wait for explicit approval. Do not post a replacement plan.',
+      'Acknowledge what they liked in context. If approval is ambiguous, ask whether the requester wants the pending change made and wait for explicit approval. Point them to the exact pending plan for a 👍, without posting a replacement plan.',
+      ...(event.discordPlan === undefined ? [] : [`The pending plan is ${event.discordPlan}.`]),
     ] : []),
     event.kind === 'plan approved' && event.discordPlan !== undefined ? `Report only with: ${replyWith(event.key)}` :
     event.kind === 'plan rejected' ? 'Post nothing for this one.' : `${event.kind === 'plan approved' ? 'When it is done, reply' : 'Reply'} with: ${replyWith(event.key)}`,
@@ -34,6 +35,7 @@ const sentBackItem = (sent: SentBack, i: number): string => [
   'Your draft:',
   quoted(afterOpening(sent.draft)),
   ...(sent.event.source === 'discord' && sent.event.kind === 'plan approved' ? [
+    ...(sent.owner === undefined ? [] : [`Return this draft to the owning topical thread ${sent.owner}.`]),
     'Redraft only the verified bullets. Preserve the evidence and resubmit the same worker report with the corrected verified field. Do not repeat the work or start.',
   ] : []),
   `Redraft it and reply with: ${replyWith(sent.event.key)}`,
@@ -66,7 +68,8 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<SourceEv
       `- Follow this style guide. The first ${SENDS_BACK} drafts that fail for a comment come back with reasons. Later drafts that fail are refused without another automatic revision.`,
       ...STYLE_GUIDE.map((rule) => `  - ${rule}`),
     ] : []),
-    `Except for Discord worker reports, write only your words in the file: the command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,
+    ...(events.some((e) => e.kind === 'plan approved' && e.discordPlan !== undefined) ? ['Use JSON for Discord worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
+    `Write only your words in the file: the command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,
     '',
     ...events.map(item),
     ...sentBack.map((sent, i) => sentBackItem(sent, events.length + i)),

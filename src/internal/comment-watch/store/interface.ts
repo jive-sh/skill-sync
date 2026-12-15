@@ -46,6 +46,7 @@ export interface Style {
 
 /** A draft Check style sent back, for the thread that drafted it to be told. */
 export interface SentBack {
+  readonly owner?: string;
   readonly post: string;
   readonly event: KnownEvent;
   /** The agent's words as posted, 🤖: and any opening included. */

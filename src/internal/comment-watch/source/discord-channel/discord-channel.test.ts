@@ -43,12 +43,16 @@ test("the documented page: only someone's message that mentions the bot is a com
   // Not the join, not the message the bot can't read, not the other bot's mention.
   expect(listing.events.map((e) => e.event)).toEqual([{
     key: keyOf({ of: 'discord', id: `${CHANNEL.id}/1582300000000000002` }), post: '1582300000000000002', kind: 'comment', title: '#agents', where: null,
-    text: '@clanker what does @Sam need for the release?', ref: JSON.stringify({ channel: CHANNEL.id, message: '1582300000000000002' }), url: link('1582300000000000002'),
+    text: '@clanker what does @Sam need for the release?', ref: JSON.stringify({ channel: CHANNEL.id, message: '1582300000000000002', thread: '1582300000000000002' }), url: link('1582300000000000002'),
     target: { kind: 'project', id: PROJECT }, opening: null, acknowledgementLine: null,
     conversation: [{ author: 'Alex', text: '@clanker what does @Sam need for the release?' }],
   }]);
   expect(listing.events.every((e) => !e.before)).toBe(true);
-  expect(listing.watched).toEqual([{ id: CHANNEL.id, kind: 'discord-channel', name: '#agents', link: `https://discord.com/channels/${GUILD}/${CHANNEL.id}`, missing: null, entries: [] }]);
+  const channelLink = `https://discord.com/channels/${GUILD}/${CHANNEL.id}`;
+  expect(listing.watched).toEqual([{ id: CHANNEL.id, kind: 'discord-channel', name: '#agents', link: channelLink, missing: null, entries: [{
+    id: 'threads', name: 'replies in threads', link: channelLink, pulls: null, coveredBy: null,
+    missing: "a message in the bot's threads is read only where it mentions the bot: turn on Message Content Intent at https://discord.com/developers/applications/1535369508280078396/bot",
+  }] }]);
   expect(JSON.parse(listing.cursor).after).toEqual({ [CHANNEL.id]: '1582300000000000004' });
 });
 
@@ -104,8 +108,11 @@ test('a "yes" in reply to the bot\'s plan approves that plan; a "yes" to anythin
   ]);
 });
 
-test('a reply is a Discord reply to the comment that pings no one else, split to Discord\'s length, and reads back as one post', async () => {
-  const { discord, source } = make();
+test("where the bot can't start threads, a reply is a Discord reply to the comment that pings no one else, split to Discord's length, and reads back as one post", async () => {
+  const discord = new FakeDiscord();
+  // View Channel, Send Messages, Add Reactions and Read Message History: what 0.25.0 asked for.
+  discord.permissions = '68672';
+  const { source } = make({ discord });
   const first = await list(source, null);
   const asked = discord.say({ text: `<@${BOT.id}> write it all out` });
   const [event] = (await list(source, first.cursor)).events.map((e) => e.event);

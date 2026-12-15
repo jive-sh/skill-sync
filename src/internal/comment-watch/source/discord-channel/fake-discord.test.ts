@@ -17,6 +17,10 @@ export const GUILD = CHANNEL.guild_id;
 export const ALEX = { id: '100000000000000001', username: 'ozyman42', global_name: 'Alex' };
 export const SAM = { id: '200000000000000002', username: 'sam', global_name: 'Sam' };
 export const OTHER_BOT = { id: '400000000000000004', username: 'other-bot', global_name: null, bot: true };
+/** The bot's own role in the server, beside @everyone's. */
+export const BOT_ROLE = '500000000000000005';
+/** Everything the watch's bot needs, as its role grants it. */
+const ALL_NEEDED = String((1n << 6n) | (1n << 10n) | (1n << 11n) | (1n << 13n) | (1n << 16n) | (1n << 35n) | (1n << 38n));
 const BOT_USER = { ...BOT, global_name: null, bot: true };
 
 export interface FakeMessage {
@@ -26,9 +30,11 @@ export interface FakeMessage {
   content: string;
   author: { id: string; username: string; global_name: string | null; bot?: boolean };
   mentions: Array<{ id: string; username: string; global_name: string | null; bot?: boolean }>;
-  message_reference?: { message_id: string };
+  message_reference?: { message_id?: string; channel_id?: string };
   /** Which emoji the bot has on it. */
   bot_reactions: Set<string>;
+  /** Who else reacted, by emoji. */
+  reactions_by?: Map<string, Array<FakeMessage['author']>>;
 }
 
 export class FakeDiscord extends FakeService {
@@ -37,6 +43,10 @@ export class FakeDiscord extends FakeService {
   readonly forbidden = new Set<string>();
   /** A 429 for the next this many requests, as Discord answers one. */
   limited = 0;
+  /** What the bot's role allows in the server, as Discord's permission field. */
+  permissions = ALL_NEEDED;
+  /** Whether the bot may read every message's words: the Message Content intent. */
+  readsEveryMessage = false;
   private next = 1582300000000000100n;
 
   constructor() {
@@ -76,6 +86,22 @@ export class FakeDiscord extends FakeService {
     return undefined;
   }
 
+  /** Someone reacts to a message with an emoji. */
+  react(input: { readonly message: string; readonly emoji: string; readonly by: FakeMessage['author'] }): void {
+    const message = this.message(input.message)!;
+    message.reactions_by ??= new Map();
+    message.reactions_by.set(input.emoji, [...(message.reactions_by.get(input.emoji) ?? []), input.by]);
+  }
+
+  /** The messages in a channel or thread, oldest first. */
+  messagesIn(channel: string): ReadonlyArray<FakeMessage> {
+    return this.channels.get(channel)?.messages ?? [];
+  }
+
+  private allows(bit: bigint): boolean {
+    return (BigInt(this.permissions) & bit) === bit;
+  }
+
   /** The bot's messages, oldest first. */
   botMessages(): ReadonlyArray<FakeMessage> {
     return [...this.channels.values()].flatMap((c) => c.messages).filter((m) => m.author.id === BOT.id);
@@ -93,7 +119,18 @@ export class FakeDiscord extends FakeService {
     const notFound = json({ message: 'Unknown Channel', code: 10003 }, 404);
     let m: RegExpExecArray | null;
     if (request.method === 'GET' && p === '/api/v10/users/@me') return json(documented('users-me.json').json);
-    if (request.method === 'GET' && p === '/api/v10/oauth2/applications/@me') return json(documented('application-me.json').json);
+    if (request.method === 'GET' && p === '/api/v10/oauth2/applications/@me') return json({ ...documented('application-me.json').json, flags: this.readsEveryMessage ? 1 << 19 : 0 });
+    if ((m = /^\/api\/v10\/guilds\/(\d+)\/(.+)$/.exec(p)) !== null && request.method === 'GET') {
+      if (m[1] !== GUILD) return json({ message: 'Unknown Guild', code: 10004 }, 404);
+      if (m[2] === `members/${BOT.id}`) return json({ user: BOT_USER, nick: null, roles: [BOT_ROLE], joined_at: '2026-12-15T09:00:00.000000+00:00', deaf: false, mute: false, flags: 0 });
+      if (m[2] === 'roles') return json([
+        { id: GUILD, name: '@everyone', permissions: '0', position: 0, color: 0, hoist: false, managed: false, mentionable: false, flags: 0 },
+        { id: BOT_ROLE, name: 'Jive', permissions: this.permissions, position: 1, color: 0, hoist: false, managed: true, mentionable: false, flags: 0 },
+      ]);
+      // Threads are ordered by id, newest first, as Discord gives them.
+      if (m[2] === 'threads/active') return json({ threads: [...this.channels.values()].map((c) => c.channel).filter((c) => c.type === 11).reverse(), members: [] });
+      return notFound;
+    }
     if ((m = /^\/api\/v10\/channels\/(\d+)(.*)$/.exec(p)) === null) return notFound;
     const channelId = m[1]!;
     const found = this.channels.get(channelId);
@@ -104,15 +141,47 @@ export class FakeDiscord extends FakeService {
     if (request.method === 'GET' && rest === '/messages') {
       const limit = Number(url.searchParams.get('limit') ?? '50');
       const after = url.searchParams.get('after');
+      const before = url.searchParams.get('before');
       const sorted = found.messages;
-      const page = after === null ? sorted.slice(-limit) : sorted.filter((x) => BigInt(x.id) > BigInt(after)).slice(0, limit);
+      const page = after !== null ? sorted.filter((x) => BigInt(x.id) > BigInt(after)).slice(0, limit)
+        : before !== null ? sorted.filter((x) => BigInt(x.id) < BigInt(before)).slice(-limit) : sorted.slice(-limit);
       return json(page.reverse().map((x) => this.shape(x)));
     }
     if ((m = /^\/messages\/(\d+)$/.exec(rest)) !== null && request.method === 'GET') {
       const message = found.messages.find((x) => x.id === m![1]);
       return message === undefined ? json({ message: 'Unknown Message', code: 10008 }, 404) : json(this.shape(message));
     }
+    if ((m = /^\/messages\/(\d+)\/threads$/.exec(rest)) !== null && request.method === 'POST') {
+      if (!this.allows(1n << 35n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
+      const message = found.messages.find((x) => x.id === m![1]);
+      if (message === undefined) return json({ message: 'Unknown Message', code: 10008 }, 404);
+      if (this.channels.has(message.id)) return json({ message: 'A thread has already been created for this message', code: 160004 }, 400);
+      const body = await request.json() as { name: string; auto_archive_duration?: number };
+      const thread = {
+        id: message.id, type: 11, guild_id: GUILD, parent_id: channelId, owner_id: BOT.id, name: body.name, last_message_id: null, message_count: 0, member_count: 1,
+        rate_limit_per_user: 0, flags: 0, thread_metadata: { archived: false, auto_archive_duration: body.auto_archive_duration ?? 1440, archive_timestamp: '2026-12-15T10:00:00.000000+00:00', locked: false },
+      };
+      this.channels.set(thread.id, { channel: thread, messages: [] });
+      // Discord writes, in the bot's name, the thread's starter message, and its notice in the channel that the thread was started.
+      this.channels.get(thread.id)!.messages.push({ id: String(this.next++), channel_id: thread.id, type: 21, content: '', author: BOT_USER, mentions: [], message_reference: { message_id: message.id, channel_id: channelId }, bot_reactions: new Set() });
+      found.messages.push({ id: String(this.next++), channel_id: channelId, type: 18, content: body.name, author: BOT_USER, mentions: [], message_reference: { channel_id: thread.id }, bot_reactions: new Set() });
+      return json(thread, 201);
+    }
+    if ((m = /^\/messages\/(\d+)$/.exec(rest)) !== null && request.method === 'DELETE') {
+      const at = found.messages.findIndex((x) => x.id === m![1]);
+      if (at < 0) return json({ message: 'Unknown Message', code: 10008 }, 404);
+      if (found.messages[at]!.type === 18 && !this.allows(1n << 13n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
+      found.messages.splice(at, 1);
+      return new Response(null, { status: 204 });
+    }
+    if ((m = /^\/messages\/(\d+)\/reactions\/([^/]+)$/.exec(rest)) !== null && request.method === 'GET') {
+      const message = found.messages.find((x) => x.id === m![1]);
+      if (message === undefined) return json({ message: 'Unknown Message', code: 10008 }, 404);
+      const emoji = decodeURIComponent(m[2]!);
+      return json([...(message.bot_reactions.has(emoji) ? [BOT_USER] : []), ...(message.reactions_by?.get(emoji) ?? [])]);
+    }
     if (request.method === 'POST' && rest === '/messages') {
+      if (found.channel.type === 11 && !this.allows(1n << 38n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
       const body = await request.json() as { content: string; message_reference?: { message_id: string; fail_if_not_exists?: boolean }; allowed_mentions?: unknown };
       if (body.content.length > 2000) return json({ message: 'Invalid Form Body', code: 50035 }, 400);
       const to = body.message_reference?.message_id;
@@ -136,16 +205,23 @@ export class FakeDiscord extends FakeService {
 
   /** A message as Discord gives it to this bot: without the Message Content intent, only what mentions it, or is its own, has words. */
   private shape(message: FakeMessage, depth = 0): unknown {
-    const readable = message.author.id === BOT.id || message.mentions.some((u) => u.id === BOT.id);
-    const referenced = message.message_reference === undefined ? undefined : this.message(message.message_reference.message_id);
+    const readable = this.readsEveryMessage || message.author.id === BOT.id || message.mentions.some((u) => u.id === BOT.id);
+    const repliedTo = message.message_reference?.message_id;
+    const referenced = repliedTo === undefined ? undefined : this.message(repliedTo);
+    const emoji = new Set([...message.bot_reactions, ...(message.reactions_by?.keys() ?? [])]);
     return {
       id: message.id, channel_id: message.channel_id, type: message.type, content: readable ? message.content : '', author: message.author,
       mentions: message.mentions, mention_roles: [], mention_everyone: false, attachments: [], embeds: [], pinned: false, tts: false,
       timestamp: '2026-12-15T10:00:00.000000+00:00', edited_timestamp: null, flags: 0, components: [],
-      ...(message.bot_reactions.size === 0 ? {} : { reactions: [...message.bot_reactions].map((name) => ({ count: 1, me: true, me_burst: false, emoji: { id: null, name }, burst_colors: [], count_details: { burst: 0, normal: 1 } })) }),
-      ...(message.message_reference === undefined ? {} : { message_reference: { type: 0, message_id: message.message_reference.message_id, channel_id: message.channel_id, guild_id: GUILD } }),
+      ...(emoji.size === 0 ? {} : { reactions: [...emoji].map((name) => {
+        const count = (message.bot_reactions.has(name) ? 1 : 0) + (message.reactions_by?.get(name)?.length ?? 0);
+        return { count, me: message.bot_reactions.has(name), me_burst: false, emoji: { id: null, name }, burst_colors: [], count_details: { burst: 0, normal: count } };
+      }) }),
+      ...(message.message_reference === undefined ? {} : { message_reference: {
+        type: 0, ...(repliedTo === undefined ? {} : { message_id: repliedTo }), channel_id: message.message_reference.channel_id ?? message.channel_id, guild_id: GUILD,
+      } }),
       // Discord includes the message replied to one level deep.
-      ...(message.message_reference === undefined || depth > 0 ? {} : { referenced_message: referenced === undefined ? null : this.shape(referenced, depth + 1) }),
+      ...(repliedTo === undefined || depth > 0 ? {} : { referenced_message: referenced === undefined ? null : this.shape(referenced, depth + 1) }),
     };
   }
 }

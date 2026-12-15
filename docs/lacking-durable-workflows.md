@@ -304,6 +304,9 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   repository's `CLOUDFLARE_API_TOKEN` secret, set 2026-11-19 ("Invalid access token", code 9109), at the `schema`
   step, so nothing deployed. An agent ran `bun run jive:cicd:deploy` from the agenticloud droplet's checkout of that
   commit, with the OAuth sign-in wrangler keeps there, which deployed version dc8bc8ef.
+  On 2026-12-15, before pushing skill-sync-service b0f834b (the Discord bot token field), an agent refreshed the
+  Wrangler sign-in on agentic-workspace (`wrangler whoami`) and set its OAuth token, which expires within the hour, as
+  the repository's `CLOUDFLARE_API_TOKEN` with `gh secret set`, so the pipeline's deploy (version ddaf27e7) worked.
 - **Should be:** the deploy job signs in to Jive with its OIDC token (`jive login --cicd`) and Jive's server acts on
   Cloudflare through a provider holding the account's OAuth refresh token, so no deploy depends on a token that
   expires in a repository secret.

@@ -880,7 +880,7 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   expect(told.woken.at(-1)!.message).not.toContain('already posted there');
   expect(slack.posts).toHaveLength(1);
 
-  const taskId = `node:delegated-task:command%3Amcp%3Aparent%3Adelegate-task%3Aslack-${key}-1`;
+  const taskId = `node:delegated-task:command%3Amcp%3A72092621-9802-44ba-95ac-2afbee9fdacf%3Adelegate-task%3Aslack-${key}-1`;
   const threadId = taskId.replace('node:', 'thread:');
   const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
   const task = {
@@ -902,6 +902,12 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   const done = JSON.stringify({ ...result, verified });
   const reply = (text: string) => first.watch.reply({ key, text });
   for (const text of [verified, done, claim.replace('"project"', '"elsewhere"')]) expect(await reply(text)).toHaveProperty('refused');
+  // An internally consistent task, thread and run from the same project can still be for another plan.
+  for (const other of [`slack-${question}-1`, `discord-${key}-1`, `slack-${key}-10`, `another-slack-${key}-1`]) {
+    expect(await reply(claim.replaceAll(`slack-${key}-1`, other))).toHaveProperty('refused');
+  }
+  expect(await reply(JSON.stringify({ attempt: 1, task: { ...task, childNodeId: 'other' }, thread }))).toHaveProperty('refused');
+  expect(slack.posts).toHaveLength(1);
   const started = await reply(claim);
   expect(started).toHaveProperty('posted');
   expect(await reply(claim)).toEqual(started);

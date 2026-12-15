@@ -42,11 +42,23 @@ const decode = Schema.decodeUnknownOption(Report);
 const MAX_COMPLETION_LENGTH = 1700;
 const completion = /^- Done in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f\d]{40})\. [^\n]+\r?\n- The \[[^\]\n]+\]\((https:\/\/[^\s)]+)\) passed\.$/i;
 
+const requestId = (source: WorkerSource, key: string) => `${source}-${key}-1`;
+
+// T3 encodes the MCP command in both IDs. Its command scope is opaque and differs from the parent thread ID.
+const slackAssignment = (key: string, task: typeof Report.Type['task']) => {
+  const match = /^node:(delegated-task:command%3Amcp%3A[^%:]+%3Adelegate-task%3A(.+))$/.exec(task.taskId);
+  return match !== null && match[2] === requestId('slack', key) &&
+    task.childNodeId === task.taskId && task.childThreadId === 'thread:' + match[1];
+};
+
 /** A running task may be in a long CI wait. Only a terminal failure with no live or blocked work permits a retry. */
-export const workerReport = (input: { readonly text: string; readonly project: string; readonly source: WorkerSource }): WorkerReport | { readonly refused: string } => {
+export const workerReport = (input: { readonly text: string; readonly project: string; readonly source: WorkerSource; readonly key: string }): WorkerReport | { readonly refused: string } => {
   const decoded = decode(input.text);
   if (Option.isNone(decoded)) return { refused: `send the attempt, task_status and t3_thread_read.thread as JSON for this ${input.source === 'discord' ? 'Discord' : 'Slack'} approval` };
   const { attempt, task, thread, verified } = decoded.value;
+  if (input.source === 'slack' && attempt === 1 && !slackAssignment(input.key, task)) {
+    return { refused: 'the T3 task does not match this Slack approval’s clientRequestId' };
+  }
   const terminal = ['failed', 'cancelled', 'completed', 'interrupted'].includes(task.status);
   if (input.source === 'slack' && (terminal
     ? task.latestTerminalRunId !== task.childRunId || task.latestTerminalStatus !== task.status
@@ -90,6 +102,6 @@ const reportInstructions = (attempt: number) =>
   `The delegating topical thread must use skill-sync reply with a JSON file {"attempt":${attempt},"task":<task_status result>,"thread":<t3_thread_read.thread>}. Copy fresh structured results for this worker, never infer them from its messages. Report when running (Claim), on a pending request and on terminal notification. Retry a refused or lost report with fresh state. Keep the task ID. Only after checking successful work and its evidence, include "verified" (Verified completion) with two Markdown bullets: "- Done in https://github.com/OWNER/REPO/commit/FULL_SHA. What changed." and "- The [checks](https://…/specific-result) passed." Never claim success for a handoff, timeout, cancellation or blocked task.`;
 
 export const assignment = ({ key, source }: { key: string; source: WorkerSource }) => [
-  `Forward only this item to its owning topical thread, with clientRequestId ${source}-${key}-owner. That thread owns the work and reporting. Use delegate_task once with clientRequestId ${source}-${key}-1, one dedicated child for this plan${source === 'discord' ? ' and all its linked updates in order' : ''}. Retain the worker and wait for its T3 completion notification. Do not start a second copy.`,
+  `Forward only this item to its owning topical thread, with clientRequestId ${source}-${key}-owner. That thread owns the work and reporting. Use delegate_task once with clientRequestId ${requestId(source, key)}, one dedicated child for this plan${source === 'discord' ? ' and all its linked updates in order' : ''}. Retain the worker and wait for its T3 completion notification. Do not start a second copy.`,
   reportInstructions(1),
 ].join('\n');

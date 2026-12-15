@@ -19,7 +19,7 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     if (event.kind === 'plan rejected' || (!approved && store.standsRejected(event.key))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
     if (isWorkerSource(event.source) && approved && event.target.kind === 'project') {
       if (!deps.sources.some((source) => source.id === event.source)) return { refused: `${event.source === 'discord' ? 'Discord' : 'Slack'} is no longer watched` };
-      const report = workerReport({ text: input.text, project: event.target.id, source: event.source });
+      const report = workerReport({ key: event.key, text: input.text, project: event.target.id, source: event.source });
       if ('refused' in report) return report;
       return yield* store.reportWorker({ key: event.key, report, tag, at: now() });
     }

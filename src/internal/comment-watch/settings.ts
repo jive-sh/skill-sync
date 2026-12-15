@@ -65,7 +65,7 @@ export const readSettings = (file: string): Effect.Effect<CommentWatchSettings, 
   Effect.flatMap(Effect.mapError(readFile(file), (why) => file + ' could not be read: ' + why),
     (raw) => Effect.mapError(watchSettings(raw['commentWatch']), (why) => 'commentWatch in ' + file + ': ' + why));
 
-/** The settings after a change: each kind takes the change that is its own. Pure. */
+/** The settings after a change: each kind takes the change that is its own. */
 export const changedSettings = (settings: CommentWatchSettings, change: WatchChange): CommentWatchSettings =>
   KINDS.reduce((current, kind) => kind.change({ settings: current, change }), settings);
 

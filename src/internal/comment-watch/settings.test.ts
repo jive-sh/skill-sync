@@ -191,10 +191,10 @@ test('Slack watches are unique, move between projects, reject inline tokens and 
   const slack = { kind: 'slack-channel', channel: 'C123', project: 'p' } as const;
   const original = Effect.runSync(decodeSettings({ sources: [channel] }));
   const added = changedSettings(original, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' });
-  expect(added.sources.at(-1)).toEqual(slack);
+  expect(added.sources.at(-1)).toMatchObject(slack);
   expect(changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' })).toBe(added);
   const moved = changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'q' });
-  expect(moved.sources.at(-1)).toEqual({ ...slack, project: 'q' });
+  expect(moved.sources.at(-1)).toEqual({ ...added.sources.at(-1), project: 'q' });
   expect(changedSettings(moved, { action: 'unwatch', kind: 'slack', channel: 'C123' })).toEqual(original);
   for (const sources of [[slack, slack], [{ ...slack, token: 'secret' }], [{ ...slack, channel: 'D123' }]]) {
     expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings({ sources }))))).toBe(true);

@@ -26,7 +26,7 @@ export interface ISourceKind {
   places(sources: ReadonlyArray<SourceSettings>): ReadonlyArray<string>;
   /** The sources that read the settings' entries of this kind. */
   sources(input: { readonly settings: CommentWatchSettings; readonly deps: SourceDeps }): ReadonlyArray<ICommentSource>;
-  /** The settings after a watch change; the same object where the change is not of this kind or changes nothing. Pure. */
+  /** The settings after a watch change; the same object where the change is not of this kind or changes nothing. */
   change(input: { readonly settings: CommentWatchSettings; readonly change: WatchChange }): CommentWatchSettings;
   /** A place of this kind as `skill-sync watching` gives it. Pure. */
   watched(place: KeptPlace): WatchedPlace;

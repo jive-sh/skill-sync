@@ -53,10 +53,10 @@ export class HttpApi {
     readonly limitedUntil?: (input: { readonly url: string; readonly until: number }) => void;
   }) {}
 
-  *get<A>(url: string, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
+  *get<A>(url: string, schema: Schema.Codec<A, unknown>, retry = true): Effect.fn.Return<Answer<A>, SourceFailure> {
     const kept = this.answers.get(url);
     const request = HttpClientRequest.get(url);
-    const response = yield* this.request(kept === undefined ? request : HttpClientRequest.setHeader(request, 'if-none-match', kept.etag));
+    const response = yield* this.request(kept === undefined ? request : HttpClientRequest.setHeader(request, 'if-none-match', kept.etag), retry);
     if (response.status === 304 && kept !== undefined) return yield* this.decoded({ json: kept.json, headers: kept.headers }, schema);
     const json = yield* this.jsonOf(response);
     const etag = response.headers['etag'];

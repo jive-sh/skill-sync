@@ -345,9 +345,10 @@ daemon never deletes it.
   `skill-sync watching` says so.
 - **In a Slack channel,** mention the bot in a new message or in a thread. The bot answers in that thread.
   Anyone in the thread can follow up without tagging it again. The bot ignores earlier messages when the watch
-  starts and ignores bots. A person can approve the newest plan with 👍 or reject it with 👎. A typed verdict
-  takes precedence over a reaction in the same read. **Comment watch › Settle plan** adds ✅ to the approved
-  plan after the verified completion reply lands. The thread stays open for follow-ups.
+  starts and ignores bots. Only the author of the request a plan answers can approve it with “yes” or 👍.
+  A follow-up can have its own plan and requester. A typed verdict takes precedence over reactions in the
+  same read. Among simultaneous reactions, a person’s 👎 overrides 👍. **Comment watch › Settle plan** adds
+  ✅ to the approved plan after the verified completion reply lands. The thread stays open for follow-ups.
 - **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A reply of “yes” or 👍
   approves the plan immediately above it. A 👎 rejects it. On pull requests and Confluence pages, only your own
   reactions on the latest plan count. Google Docs requires a reply because the Docs and Drive APIs omit reactions.
@@ -378,7 +379,7 @@ on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-l
 offers the watched channels. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
 
 **Connecting Slack.** Each machine watches one Slack workspace. Use an internal app in that workspace.
-Anyone who can write in a watched channel can ask the project's agents to do work and approve plans there.
+Anyone who can write in a watched channel can ask the project’s agents to do work and approve their own requests.
 Choose channels and a T3 project with that access in mind.
 
 1. Open [Slack apps](https://api.slack.com/apps). In **OAuth & Permissions**, grant the bot
@@ -390,21 +391,29 @@ Choose channels and a T3 project with that access in mind.
    For private channels, use `groups:read` and `groups:history` for the bot and `groups:history` for the user.
    The bot reads [channel details](https://docs.slack.dev/reference/methods/conversations.info/) and
    [history](https://docs.slack.dev/reference/methods/conversations.history/). The daemon uses the user token
-   for [thread history](https://docs.slack.dev/reference/methods/conversations.replies/). Only the bot posts.
+   for [thread history](https://docs.slack.dev/reference/methods/conversations.replies/). Before reading each
+   page, posting or reacting, the daemon checks that the bot still belongs to the same active channel. It checks
+   again when looking for a reply after a lost response and when marking a completed plan. Only the bot posts.
 2. Install or reinstall the app. Invite the bot to the channel and ensure the user can read it.
    A user token with public history access can read all public channels in that workspace. The watch queries
    only configured channels. It needs no event subscription or public callback.
 3. On dashboards with Slack support, open **Skills & computers** and enter the bot token
    (`xoxb-`) and user token (`xoxp-`) together under **Slack bot** for the online machine. Select **Set**.
-   The hub forwards the pair to the daemon without storing it. The daemon replaces
-   `~/.jive/comment-watch-slack-tokens` atomically with a private file (mode `0600`), checks both identities
-   with [`auth.test`](https://docs.slack.dev/reference/methods/auth.test/) and reloads the watch.
+   The hub forwards the pair to the daemon without storing it. The daemon checks both tokens in memory with
+   [`auth.test`](https://docs.slack.dev/reference/methods/auth.test/). Only if Slack identifies a bot and a
+   user in the same workspace does the daemon atomically replace `~/.jive/comment-watch-slack-tokens`
+   (mode `0600`) and reload the watch. A failed check leaves the old pair and running watch in place.
+   The daemon checks channel access separately when it uses the tokens.
    The dashboard shows the bot and workspace ID or a reason the check failed. For local setup, a private JSON
    file at the same path takes the fields `botToken` and `userToken`. Restart the daemon after replacing it
    manually. Keep both tokens out of watch settings, shell arguments and synced folders.
 4. Run `skill-sync watch slack C123ABC <project>`, then `skill-sync watching`. A copied Slack channel or
    message link also works. Watching the channel again with another T3 project redirects new messages.
+   The first Slack section block identifies the request and binds the plan to its text and project. If the
+   request is missing, the binding is missing or the project changes, the bot requires a new plan for approval.
    Use `skill-sync unwatch slack C123ABC` to stop. Tab after `unwatch slack` lists watched channel IDs.
+   Each new watch has its own ID. Rewatching starts at the first successful read, even if you removed the last
+   channel. The daemon skips messages from the gap and requires a new mention to resume an old thread.
 
 Slack's [rate limits](https://docs.slack.dev/apis/web-api/rate-limits/) apply per workspace and method.
 Internal and Marketplace-approved apps get Tier 3 for history and replies (50 or more requests per minute).
@@ -412,7 +421,8 @@ Affected unlisted installs get one request per minute and 15 messages per page. 
 It spaces requests, respects HTTP 429 `Retry-After` and checks changed threads plus eight tracked threads
 per channel in rotation on each turn. It also checks older history one page per turn for new mentions in older threads.
 Busy channels and old threads can take multiple turns. Slack can omit some [reactor IDs](https://docs.slack.dev/reference/methods/reactions.get/).
-Only a verified person's reaction counts. A typed verdict works even when Slack omits that person's ID.
+The bot withholds reaction approval when it cannot identify the requester’s 👍 or someone behind a 👎.
+The requester can still give a typed verdict.
 
 **Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
 and the watch commands reload it. Check what is active with `skill-sync watching` (below):
@@ -543,8 +553,11 @@ There is no historical replay or inference from the topic of an older answer.
 - The [date format checks](https://github.com/OWNER/REPO/actions/runs/RUN_ID) passed.
 ```
 
-The daemon checks the reported identities, states and evidence format. The parent verifies the linked results and
-relays T3 state. The daemon has no direct access to the parent’s tools. A missing report leaves the work open.
+For the first Slack claim, the daemon matches `slack-<approval-key>-1` to the client request ID encoded in
+T3’s delegated task, child node and thread IDs. This prevents a parent from accidentally attaching another task
+in the same project. The daemon checks the reported identities, states and evidence format. It trusts the
+parent running as the same local user to relay fresh T3 state and verify the linked results. It cannot authenticate
+that report independently, query the parent’s tools or verify the links. A missing report leaves the work open.
 T3’s thread and task states do not distinguish an unresponsive provider from a long running turn. Silence, a timeout
 or an interrupt request cannot safely authorize another worker.
 

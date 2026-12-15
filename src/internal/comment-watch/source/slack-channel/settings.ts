@@ -8,6 +8,7 @@ export const SlackChannelSettings = Schema.Struct({
   kind: Schema.Literal('slack-channel'),
   channel: ChannelId,
   project: Schema.NonEmptyString,
+  watchId: Schema.optionalKey(Schema.NonEmptyString),
 });
 export type SlackChannelSettings = typeof SlackChannelSettings.Type;
 export const isSlackChannel = (s: SourceSettings): s is SlackChannelSettings => s.kind === 'slack-channel';

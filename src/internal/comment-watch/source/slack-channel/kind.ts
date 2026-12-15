@@ -1,4 +1,5 @@
 import { Effect, Schema, SchemaIssue } from 'effect';
+import { randomUUID } from 'node:crypto';
 import { readState } from '../../watching';
 import type { ISourceKind } from '../kind';
 import { SlackApi } from './api';
@@ -24,8 +25,11 @@ export const slackChannelKind: ISourceKind = {
     const current = sources.filter(isSlackChannel).find((s) => s.channel === change.channel);
     if (change.action === 'unwatch') return current === undefined ? settings : { ...settings, sources: sources.filter((s) => s !== current) };
     if (current?.project === change.project) return settings;
-    const entry = { kind: 'slack-channel', channel: change.channel, project: change.project } as const;
-    return { ...settings, sources: current === undefined ? [...sources, entry] : sources.map((s) => s === current ? entry : s) };
+    // No source runs to clear the last channel's cursor after unwatch. A new watch must never inherit it.
+    if (!current) return { ...settings, sources: [...sources, {
+      kind: 'slack-channel', channel: change.channel, project: change.project, watchId: randomUUID(),
+    }] };
+    return { ...settings, sources: sources.map((s) => s === current ? { ...current, project: change.project } : s) };
   },
   watched: (p) => ({ kind: 'slack-channel', channel: p.id, name: p.name, link: p.link, ...readState(p) }),
   lines: ({ place, line }) => place.kind === 'slack-channel'

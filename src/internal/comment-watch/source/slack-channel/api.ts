@@ -1,25 +1,26 @@
 /** Slack Web API. Channel discovery and all writes use the bot. Only conversations.replies uses the user's history access. */
 import { Effect, Option, Schema, pipe } from 'effect';
 import type { HttpClient } from 'effect/http';
+import { isSlackTokens, type SlackTokens } from '../../../wire';
 import { HttpApi } from '../http-api';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../interface';
-import { readSlackTokens } from './credentials';
+import { INVALID_TOKENS, readSlackTokens } from './credentials';
 import { ChannelId } from './settings';
 
 const ORIGIN = 'https://slack.com';
 const Failure = Schema.Struct({ ok: Schema.Literal(false), error: Schema.String });
 const Success = { ok: Schema.Literal(true) };
 const Identity = Schema.Struct({
-  ...Success, user_id: Schema.String, team_id: Schema.String, user: Schema.String, url: Schema.String,
-  bot_id: Schema.optionalKey(Schema.String),
+  ...Success, user_id: Schema.NonEmptyString, team_id: Schema.NonEmptyString, user: Schema.String, url: Schema.String,
+  bot_id: Schema.optionalKey(Schema.NonEmptyString),
 });
 const Info = Schema.Struct({ ...Success, channel: Schema.Struct({
-  id: ChannelId, name: Schema.String, is_member: Schema.Boolean, is_archived: Schema.optionalKey(Schema.Boolean),
+  id: ChannelId, name: Schema.String, is_member: Schema.Boolean, is_archived: Schema.Boolean,
   is_mpim: Schema.optionalKey(Schema.Boolean), is_im: Schema.optionalKey(Schema.Boolean),
 }) });
 export const Timestamp = Schema.String.check(Schema.isPattern(/^\d+\.\d+$/));
-const Reactions = Schema.Array(Schema.Struct({ name: Schema.String, users: Schema.Array(Schema.String) }));
-const Block = Schema.Struct({ type: Schema.String, text: Schema.Struct({ type: Schema.String, text: Schema.String }) });
+const Reactions = Schema.Array(Schema.Struct({ name: Schema.String, users: Schema.Array(Schema.String), count: Schema.optionalKey(Schema.Finite) }));
+const Block = Schema.Struct({ type: Schema.String, block_id: Schema.optionalKey(Schema.String), text: Schema.Struct({ type: Schema.String, text: Schema.String }) });
 const Message = Schema.Struct({
   ts: Timestamp, thread_ts: Schema.optionalKey(Timestamp), latest_reply: Schema.optionalKey(Timestamp),
   user: Schema.optionalKey(Schema.String), bot_id: Schema.optionalKey(Schema.String), app_id: Schema.optionalKey(Schema.String),
@@ -56,6 +57,9 @@ const failure = (method: string, code: string): SourceFailure => {
   return unavailable(`Slack could not complete ${method}`);
 };
 
+export const firstBlockId = (message: Message) =>
+  Option.flatMap(Schema.decodeUnknownOption(Block)(message.blocks?.[0]), (block) => Option.fromNullishOr(block.block_id));
+
 /** Plain-text blocks preserve the original emoji and links for the shared plan and lost-response checks. */
 export const postedText = (message: Message): string => {
   const blocks = message.blocks?.map((block) => Schema.decodeUnknownOption(Block)(block)) ?? [];
@@ -71,7 +75,8 @@ interface Call<A> {
   readonly schema: Schema.Codec<A, unknown>;
   readonly query?: Record<string, string>;
   readonly body?: object;
-  readonly asUser?: boolean;
+  readonly userHistory?: string;
+  readonly writeTo?: string;
 }
 
 export class SlackApi {
@@ -80,11 +85,15 @@ export class SlackApi {
   private readonly people = new Map<string, boolean>();
   private signedIn: { bot: HttpApi; user: HttpApi; identity: Bot } | undefined;
 
-  constructor(private readonly input: { readonly client: HttpClient.HttpClient; readonly tokenFile: string; readonly now?: () => number }) {}
+  constructor(private readonly input: { readonly client: HttpClient.HttpClient; readonly now?: () => number } &
+    ({ readonly tokenFile: string } | { readonly tokens: SlackTokens })) {}
+
+  readonly now = () => this.input.now ? this.input.now() : Date.now();
 
   *identity(): Effect.fn.Return<Bot, SourceFailure> {
     if (this.signedIn) return this.signedIn.identity;
-    const tokens = yield* readSlackTokens(this.input.tokenFile);
+    const tokens = 'tokens' in this.input ? this.input.tokens : yield* readSlackTokens(this.input.tokenFile);
+    if (!isSlackTokens(tokens)) return yield* Effect.fail(expired(INVALID_TOKENS));
     const http = (token: string) => new HttpApi({
       service: 'Slack', origin: ORIGIN, scheme: 'Bearer', headers: {}, client: this.input.client,
       signIn: { *token() { return token; } },
@@ -96,7 +105,7 @@ export class SlackApi {
     const me = yield* this.request({ ...auth, api: bot });
     const reader = yield* this.request({ ...auth, api: user });
     const url = URL.parse(me.url);
-    if (!me.bot_id || reader.bot_id || reader.team_id !== me.team_id || !url || url.protocol !== 'https:' || !url.hostname.endsWith('.slack.com')) {
+    if (!me.bot_id || reader.bot_id || reader.user_id === me.user_id || reader.team_id !== me.team_id || !url || url.protocol !== 'https:' || !url.hostname.endsWith('.slack.com')) {
       return yield* Effect.fail(expired('Slack needs a bot and a user in the same workspace'));
     }
     const identity = { id: me.user_id, botId: me.bot_id, team: me.team_id, name: me.user, origin: url.origin };
@@ -126,7 +135,7 @@ export class SlackApi {
     const seen = new Set<string>();
     let cursor = '';
     do {
-      const page = yield* this.call({ method: 'conversations.replies', asUser: true, schema: Page,
+      const page = yield* this.call({ method: 'conversations.replies', userHistory: input.channel, schema: Page,
         query: { channel: input.channel, ts: input.root, limit: '100', ...(cursor ? { cursor } : {}) } });
       for (const message of page.messages) messages.set(message.ts, message);
       cursor = page.response_metadata?.next_cursor ?? '';
@@ -156,23 +165,24 @@ export class SlackApi {
   }
 
   *markPlan(input: Location): Effect.fn.Return<void, SourceFailure> {
-    yield* this.call({ method: 'reactions.add', schema: Schema.Struct(Success),
+    yield* this.call({ method: 'reactions.add', writeTo: input.channel, schema: Schema.Struct(Success),
       body: { channel: input.channel, timestamp: input.message, name: 'white_check_mark' } });
   }
 
   *eyes(input: Location & { show: boolean }): Effect.fn.Return<void, SourceFailure> {
-    yield* this.call({ method: input.show ? 'reactions.add' : 'reactions.remove', schema: Schema.Struct(Success),
+    yield* this.call({ method: input.show ? 'reactions.add' : 'reactions.remove', writeTo: input.channel, schema: Schema.Struct(Success),
       body: { channel: input.channel, timestamp: input.message, name: 'eyes' } });
   }
 
-  *post(input: { channel: string; root: string; text: string }): Effect.fn.Return<string, SourceFailure> {
+  *post(input: { channel: string; root: string; text: string; planId?: string }): Effect.fn.Return<string, SourceFailure> {
     const chars = Array.from(input.text);
     if (chars.length > 40_000) return yield* Effect.fail(refused('Slack truncates replies over 40,000 characters'));
     const blocks = [];
     for (let i = 0; i < chars.length; i += 3000) {
-      blocks.push({ type: 'section', text: { type: 'plain_text', emoji: false, text: chars.slice(i, i + 3000).join('') } });
+      blocks.push({ type: 'section', ...(i === 0 && input.planId ? { block_id: input.planId } : {}),
+        text: { type: 'plain_text', emoji: false, text: chars.slice(i, i + 3000).join('') } });
     }
-    const sent = yield* this.call({ method: 'chat.postMessage', schema: Posted, body: {
+    const sent = yield* this.call({ method: 'chat.postMessage', writeTo: input.channel, schema: Posted, body: {
       channel: input.channel, thread_ts: input.root, text: input.text, blocks, mrkdwn: false, parse: 'none',
       reply_broadcast: false, unfurl_links: false, unfurl_media: false,
     } });
@@ -182,23 +192,28 @@ export class SlackApi {
 
   private *call<A>(input: Call<A>): Effect.fn.Return<A, SourceFailure> {
     yield* this.identity();
-    return yield* this.request({ ...input, api: input.asUser ? this.signedIn!.user : this.signedIn!.bot });
+    return yield* this.request({ ...input, api: input.userHistory ? this.signedIn!.user : this.signedIn!.bot });
   }
 
-  private *request<A>({ api, method, body, query, schema }: Call<A> & { api: HttpApi }): Effect.fn.Return<A, SourceFailure> {
+  private *request<A>({ api, method, body, query, schema, userHistory, writeTo }: Call<A> & { api: HttpApi }): Effect.fn.Return<A, SourceFailure> {
     const path = '/api/' + method;
     const url = ORIGIN + path;
     // One installation per daemon. Pace Tier 3 reads and channel posts, even when Find and Post overlap.
-    const now = this.input.now ?? Date.now;
+    const now = this.now;
     const spacing = method === 'auth.test' ? 0 : method === 'reactions.remove' ? 3000 : 1200;
     const slot = Math.max(this.next.get(path) ?? 0, now());
     this.next.set(path, slot + spacing);
     const delay = slot - now();
     if (delay > 0) yield* Effect.sleep(`${delay} millis`);
     if ((this.limited.get(path) ?? 0) > Date.now()) return yield* Effect.fail(unavailable(`Slack rate limited ${method}. Waiting for Retry-After`));
+    // The user's grant can outlive the bot's membership. Recheck after pacing, on every page and retry.
+    // A transport retry would bypass that check. Let the workflow retry the operation instead.
+    const channel = userHistory ?? writeTo;
+    if (channel !== undefined) yield* this.channel(channel);
+    const retry = channel === undefined;
     const result = Schema.Union([Failure, schema]);
     const answer = yield* pipe(
-      Effect.gen(() => body === undefined ? api.get(url + '?' + new URLSearchParams(query), result) : api.send({ method: 'POST', url, body }, result)),
+      Effect.gen(() => body === undefined ? api.get(url + '?' + new URLSearchParams(query), result, retry) : api.send({ method: 'POST', url, body, retry }, result)),
       Effect.mapError((e) => e._tag === 'SignInExpired' ? expired('Slack refused a token. Check both tokens on the dashboard')
         : e._tag === 'Refused' ? refused(`Slack refused ${method}`, e.status) : unavailable(`Slack could not complete ${method}`)),
     );

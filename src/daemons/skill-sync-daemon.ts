@@ -22,8 +22,7 @@ import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { changeSettings, type WatchChange } from "../internal/comment-watch/settings";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
-import { slackBotOf } from "../internal/comment-watch/source/slack-channel/bot";
-import { saveSlackTokens } from "../internal/comment-watch/source/slack-channel/credentials";
+import { replaceSlackTokens, slackBotOf } from "../internal/comment-watch/source/slack-channel/bot";
 import { slackTokenFile } from "../internal/comment-watch/source/slack-channel/settings";
 import { discordBotOf, saveBotToken } from "../internal/comment-watch/source/discord-channel/bot";
 import { botTokenFile } from "../internal/comment-watch/source/discord-channel/settings";
@@ -418,14 +417,18 @@ function reportSlackBot(): void {
 }
 
 function setSlackTokens(tokens: SlackTokens): void {
-  const saved = Effect.runSync(Effect.result(saveSlackTokens({ file: slackFile, tokens })));
-  if (saved._tag === "Failure") {
+  edited = edited.then(async () => {
+    const bot = await Effect.runPromise(Effect.provide(
+      Effect.gen(function* () {
+        return yield* replaceSlackTokens({
+          client: yield* HttpClient.HttpClient, file: slackFile, tokens, restart: async () => restartWatch(await currentWatch),
+        });
+      }),
+      FetchHttpClient.layer,
+    ));
     slackReport++;
-    socket?.send(JSON.stringify({ type: "slackBot", bot: { state: "invalid", reason: saved.failure } } satisfies DaemonMessage));
-    return;
-  }
-  reportSlackBot();
-  edited = edited.then(async () => restartWatch(await currentWatch)).catch(() => console.error("The Slack comment watch did not restart"));
+    socket?.send(JSON.stringify({ type: "slackBot", bot } satisfies DaemonMessage));
+  }).catch(() => console.error("Slack could not update the comment watch"));
 }
 
 const discordTokenFile = botTokenFile(watchOptions.home);

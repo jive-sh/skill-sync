@@ -4,6 +4,7 @@ import { FakeService } from '../../fakes/fake-fetch.test';
 import { SlackApi, type Message } from './api';
 import { saveSlackTokens } from './credentials';
 import { SlackChannelSource } from './impl';
+import type { SlackChannelSettings } from './settings';
 
 export const tokens = { botToken: 'xoxb-' + 'b'.repeat(30), userToken: 'xoxp-' + 'p'.repeat(30) };
 export const CHANNEL = 'C123ABC';
@@ -15,6 +16,7 @@ export class FakeSlack extends FakeService {
   readonly reactions = new Map<string, Map<string, Set<string>>>();
   readonly posts: Array<{ thread_ts: string; text: string; blocks: unknown[]; channel: string; reply_broadcast: boolean }> = [];
   readerTeam = 'TONE';
+  channel = { id: CHANNEL, name: 'agents', is_member: true, is_archived: false, is_im: false, is_mpim: false };
   private time = 2_000_000_000;
   constructor() {
     super('https://slack.com', async (request) => this.answer(request));
@@ -23,11 +25,11 @@ export class FakeSlack extends FakeService {
     this.tokens.add(tokens.userToken);
   }
 
-  source(tokenFile: string) {
+  source(tokenFile: string, project = 'project', channels: ReadonlyArray<SlackChannelSettings> = [{ kind: 'slack-channel', channel: CHANNEL, project }]) {
     Effect.runSync(saveSlackTokens({ file: tokenFile, tokens }));
     return new SlackChannelSource({
-      channels: [{ kind: 'slack-channel', channel: CHANNEL, project: 'project' }], tag: 'clanker',
-      api: new SlackApi({ client: this.client(), tokenFile, now: () => { this.time += 5000; return this.time; } }),
+      channels, tag: 'clanker',
+      api: new SlackApi({ client: this.client(), tokenFile, now: () => { this.time += 5; return this.time * 1000; } }),
     });
   }
 
@@ -50,11 +52,11 @@ export class FakeSlack extends FakeService {
     const url = new URL(request.url);
     const method = url.pathname.slice('/api/'.length);
     const query = url.searchParams;
-    const user = request.headers.get('authorization') === 'Bearer ' + tokens.userToken;
+    const user = request.headers.get('authorization')?.startsWith('Bearer xoxp-') === true;
     if (method === 'auth.test') return Response.json({ ok: true, url: 'https://workspace.slack.com/',
       ...(user ? { user: 'reader', user_id: 'UREADER', team_id: this.readerTeam } : { user: 'watch', user_id: 'UAGENT', team_id: 'TONE', bot_id: 'BAGENT' }) });
     if (user !== (method === 'conversations.replies')) return error('not_allowed_token_type');
-    if (method === 'conversations.info') return Response.json({ ok: true, channel: { id: CHANNEL, name: 'agents', is_member: true } });
+    if (method === 'conversations.info') return Response.json({ ok: true, channel: this.channel });
     if (method === 'conversations.history') {
       const latest = query.get('latest');
       const roots = this.messages.filter((m) => !m.thread_ts && (!latest || m.ts < latest)).reverse();

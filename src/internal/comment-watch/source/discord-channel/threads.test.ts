@@ -13,6 +13,7 @@ import { FakeT3 } from '../../fakes/fake-t3.test';
 import { keyOf } from '../../key';
 import { deliveryMessage } from '../../message';
 import { watchDatabase } from '../../paths';
+import { handOver } from '../../replies';
 import { makeCommentWatch } from '../../service';
 import { SENDS_BACK } from '../../style';
 import { watchedPlace } from '../../watched';
@@ -71,10 +72,10 @@ const stepRecords = (folder: string, step: string) => (rows(folder, "SELECT 1 FR
 const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, async () => await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow)) === 0);
 
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
-const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch')) => {
+const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => Date.now() / 1000) => {
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG });
+  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -286,7 +287,7 @@ test("refs are {channel, message, thread?}, and the bot's threads are the active
   expect(Object.keys(JSON.parse(listing.cursor).threads)).toEqual([asked]);
 });
 
-test('a like on a revision reaches the agent with the original plan and exact target, and only the explicit plan can authorize work', async () => {
+test('an unlinked answer stays feedback even beside a pending plan', async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const source = sourceOn(discord);
@@ -495,7 +496,7 @@ const workerStatus = (input: {
       latestTerminalRunId: terminal ? run : null,
     },
     thread: {
-      threadId: thread, parentThreadId: 'owner', projectId: PROJECT, providerInstanceId: 'provider', status,
+      threadId: thread, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: PROJECT, providerInstanceId: 'provider', status,
       latestRunId: run, activeRunId: terminal ? null : run, pendingRequestCount: input.blocked ? 1 : 0, archived: false, settled: false,
     },
   });
@@ -723,7 +724,7 @@ test('one requester approves a plan, addendum, example and correction once throu
   expect(claim).toHaveProperty('posted');
   expect(await second.reply(approval, workerStatus())).toEqual(claim);
   expect(await second.reply(approval, workerStatus({ run: 'other' }))).toHaveProperty('refused');
-  for (const bad of ['- Done.', workerStatus({ status: 'failed', verified: evidence('I changed it.') }), completion('I changed it.', 2), workerStatus({ status: 'completed', verified: evidence('I changed it.').split('\n')[0]! })]) {
+  for (const bad of ['- Done.', done.replace('passed.', 'failed.'), done.replace('worker-thread', 'wrong-thread'), workerStatus({ status: 'failed', verified: evidence('I changed it.') }), completion('I changed it.', 2), workerStatus({ status: 'completed', verified: evidence('I changed it.').split('\n')[0]! })]) {
     expect(await second.reply(approval, bad)).toHaveProperty('refused');
   }
   expect(second.watch.store.isAnswered(approval)).toBe(false);
@@ -801,3 +802,123 @@ test('only a confirmed failure resumes the same child once and fences late repor
   expect(rows(first.folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: 'run-2' }]);
   expect(discord.posted).toHaveLength(2);
 }, 60_000);
+
+test.each(['lost', 'unreachable'] as const)('a %s Discord response cannot duplicate the start or verified completion', async (fault) => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  const folder = scratch('lost-approval');
+  let clock = Date.now() / 1000;
+  const now = () => clock;
+  let live = await watching(discord, jev, folder, now);
+  const question = discord.say({ text: 'Rename it.' });
+  const plan = discord.say({ by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will rename it.', replyTo: question });
+  discord.react({ message: plan, by: ALEX, emoji: '👍' });
+  await live.find();
+  await until('the approval', () => live.told.woken.length === 1);
+  await idle(live.watch, 'Deliver comments');
+  const key = live.told.keys()[0]!;
+  for (const [index, text] of [workerStatus(), completion('I renamed it.')].entries()) {
+    const { watch, source } = live;
+    const before = stepRecords(folder, 'Post').length;
+    const handed = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
+    expect(handed).toHaveProperty('id');
+    discord.faults.push({ on: (request) => request.method === 'POST' && request.url.endsWith('/messages'), does: fault });
+    await watch.post();
+    await until('the failed post', () => stepRecords(folder, 'Post').length > before);
+    await idle(watch, 'Post reply');
+    expect(discord.posted).toHaveLength(index + (fault === 'lost' ? 1 : 0));
+    expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
+    open.splice(open.indexOf(watch), 1);
+    await watch.stop();
+    clock += 90;
+    live = await watching(discord, jev, folder, now);
+    // The post queue itself must recover it without needing another command from the agent.
+    await live.watch.post();
+    await until('post receipt', () => rows(folder, 'SELECT 1 FROM comment_posts WHERE posted_post IS NOT NULL').length === index + 1);
+    await idle(live.watch, 'Post reply');
+    expect(await live.reply(key, text)).toHaveProperty('posted');
+    expect(discord.posted).toHaveLength(index + 1);
+    expect(discord.posted[index]!.body).toMatchObject({ enforce_nonce: true, nonce: expect.stringMatching(/^[0-9a-f]{24}$/) });
+  }
+  expect(rows(folder, 'SELECT post FROM comment_completions')).toEqual([{ post: discord.posted[1]!.id }]);
+  expect(jev.asked).toEqual([evidence('I renamed it.')]);
+}, 90_000);
+
+test.each(['cancelled', 'interrupted'])('a %s run cannot be reclaimed or reported as successful', async (status) => {
+  const discord = new FakeDiscord();
+  const live = await watching(discord);
+  const question = discord.say({ text: 'Rename it.' });
+  const plan = discord.say({ by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will rename it.', replyTo: question });
+  discord.react({ message: plan, by: ALEX, emoji: '👍' });
+  await live.find();
+  await until('the approval', () => live.told.woken.length === 1);
+  await idle(live.watch, 'Deliver comments');
+  const key = live.told.keys()[0]!;
+  expect(await live.reply(key, workerStatus())).toHaveProperty('posted');
+  expect(await live.reply(key, workerStatus({ status }))).toHaveProperty('waiting');
+  for (const report of [workerStatus({ status: 'failed' }), workerStatus({ attempt: 2 }), completion('I renamed it.')]) {
+    expect(await live.reply(key, report)).toHaveProperty('refused');
+  }
+  expect(await run(() => live.watch.store.toDeliver())).toEqual([]);
+  expect(rows(live.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  expect(discord.posted).toHaveLength(1);
+}, 60_000);
+
+test.each(['approve', 'reject', 'reject update', 'reject by reply', 'supersede', 'other requester', 'another thread', 'bot'])('two linked reactions in one poll with %s', async (scenario) => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const source = sourceOn(discord);
+  const { asked, reply, cursor } = await answered({
+    discord, source, cursor: (await list(source, null)).cursor, text: 'show dates', reply: '🤖: **Plan**\n- I will show dates.',
+  });
+  const channel = scenario === 'another thread'
+    ? (await answered({ discord, source, cursor, text: 'other', reply: '🤖: - It is ready.' })).asked : asked;
+  const linked = ['I propose June 1.', 'I will use 1 June.'].map((words) =>
+    discord.say({ channel, by: BOT_AUTHOR, text: `🤖: - For [this plan](${reply.url}), ${words}` }));
+  const by = scenario === 'bot' ? OTHER_BOT : scenario === 'other requester' ? { ...SAM, global_name: ALEX.global_name } : ALEX;
+  for (const message of linked) discord.react({ message, by, emoji: '👍' });
+  if (scenario === 'reject') discord.react({ message: reply.post, by: ALEX, emoji: '👎' });
+  if (scenario === 'reject update') discord.react({ message: linked[0]!, by: ALEX, emoji: '👎' });
+  if (scenario === 'reject by reply') discord.say({ channel, replyTo: linked[0]!, text: '👎' });
+  if (scenario === 'supersede') discord.say({ channel, by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will hide dates.' });
+  const listing = await list(sourceOn(discord), cursor);
+  const decisions = listing.events.map(({ event }) => event.kind).filter((kind) => kind !== 'comment');
+  expect(decisions).toEqual(scenario === 'approve' ? ['plan approved'] : scenario.startsWith('reject') ? ['plan rejected']
+    : scenario === 'bot' ? [] : ['reaction', 'reaction']);
+  expect((await list(sourceOn(discord), listing.cursor)).events).toEqual([]);
+});
+
+test('an explicit yes on an older proposal cannot authorize a replacement, but a yes on its linked update can', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const source = sourceOn(discord);
+  const { asked, reply, event, cursor } = await answered({
+    discord, source, cursor: (await list(source, null)).cursor, text: 'dates', reply: '🤖: **Plan**\n- I will hide dates.',
+  });
+  const replacement = await run(() => source.reply(event, '🤖: **Plan**\n- I will show dates.'));
+  const update = discord.say({ channel: asked, by: BOT_AUTHOR, text: `🤖: - For [this plan](${replacement.url}), I will use 1 June.` });
+  discord.say({ channel: asked, replyTo: reply.post, text: 'yes' });
+  const stale = await list(source, cursor);
+  expect(stale.events.map(({ event }) => event.kind)).toEqual(['comment']);
+  discord.say({ channel: asked, replyTo: update, text: 'yes' });
+  discord.react({ message: replacement.post, emoji: '👍', by: ALEX });
+  const fresh = await list(sourceOn(discord), stale.cursor);
+  expect(fresh.events.map(({ event }) => [event.kind, event.url])).toEqual([['plan approved', replacement.url]]);
+});
+
+test('an edited update or empty plan cannot turn a like into an approval', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const { asked, reply, cursor } = await answered({
+    discord, source, cursor: (await list(source, null)).cursor, text: 'dates', reply: '🤖: **Plan**\n- I will show dates.',
+  });
+  const update = discord.say({ channel: asked, by: BOT_AUTHOR, text: `🤖: - For [this plan](${reply.url}), I will use 1 June.` });
+  const initial = await list(source, cursor);
+  discord.message(update)!.content = '🤖: - Something else.';
+  discord.react({ message: update, by: ALEX, emoji: '👍' });
+  const changed = await list(sourceOn(discord), initial.cursor);
+  expect(changed.events.map(({ event }) => event.kind)).toEqual(['reaction']);
+  const empty = discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: **Plan**' });
+  discord.react({ message: empty, by: ALEX, emoji: '👍' });
+  expect((await list(source, changed.cursor)).events.map(({ event }) => event.kind)).toEqual(['reaction']);
+});

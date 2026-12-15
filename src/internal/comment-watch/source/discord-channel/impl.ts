@@ -15,12 +15,11 @@
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
 import type { ICommentStore, WatchStoreError } from '../../store/interface';
-import type { CompletedPlan } from '../interface';
 import { checked, threadComplete } from './settlement';
-import { afterOpening, EYES, isPlan } from '../../protocol';
-import { readConversation, VERDICT_KIND, verdictOfEmoji, type Reading, type Role } from '../../verdicts';
+import { afterOpening, EYES, isPlan, isReceipt } from '../../protocol';
+import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, type CompletedPlan, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
@@ -44,7 +43,8 @@ const Waiting = Schema.Struct({
 });
 /** The newest plan of a conversation, whose 👍 and 👎 are read until one decides it. */
 const OpenPlan = Schema.Struct({ channel: Schema.String, message: Schema.String, parent: Schema.String, conversation: Schema.String,
-  /** Only the IDs are retained. Read the proposal itself from Discord at approval. */
+  /** Keep no message text. Re-read the proposal at approval and refuse changed terms. */
+  digest: Schema.optionalKey(Schema.String),
   updates: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 type OpenPlan = typeof OpenPlan.Type;
@@ -103,7 +103,8 @@ export class DiscordChannelSource implements ICommentSource {
     const threads: Record<string, { readonly parent: string; readonly after: string }> = {};
     const plans = new Map((was.plans ?? []).map((p) => [p.conversation, p]));
     const reactions = new DiscordReactions(this.api, bot, was.reactions);
-    const replies = new Map<string, Taken>();
+    const replies = new Map<string, Taken[]>();
+    const decided = new Map<string, SourceEvent | null>();
     const servers = new Map<string, Server>();
     const watched: NamedPlace[] = [];
     const events: Listed[] = [];
@@ -111,18 +112,17 @@ export class DiscordChannelSource implements ICommentSource {
     let read = 0;
     let unreadable = 0;
     const take = (reading: Taken, channel: Channel) => {
-      if (reading.decided !== null) {
-        replies.set(reading.decided, reading);
-        return;
-      }
-      const plan = [...plans.values()].find((p) => p.channel === reading.looked?.message.channel_id &&
+      const plan = [...plans.values()].find((p) => p.channel === reading.looked.message.channel_id &&
         (p.channel === p.parent ? reading.ancestors.includes(p.message) : p.conversation === p.channel) &&
         compareSnowflakes(p.message, reading.event.post) < 0);
       const event = plan === undefined ? reading.event : {
         ...reading.event, discordPlan: this.link({ channel, at: plan.channel, message: plan.message }),
       };
       events.push({ before: false, event });
-      if (reading.looked !== null) comments.push(reading.looked);
+      if (plan && reading.verdict !== null && (reading.to === plan.message || plan.updates?.includes(reading.to))) {
+        replies.set(plan.message, [...replies.get(plan.message) ?? [], reading]);
+      }
+      comments.push(reading.looked);
     };
 
     for (const { channel, project } of this.set.channels) {
@@ -164,7 +164,7 @@ export class DiscordChannelSource implements ICommentSource {
       this.notePlans({ channel: found.channel, plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
       for (const message of messages.filter((m) => isComment({ message: m, bot }))) {
         const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
-        if (Option.isSome(taken)) take(taken.value, found.channel);
+        take(taken, found.channel);
       }
 
       // Keep the cursor while a thread is archived so reopening it cannot replay old messages or likes.
@@ -184,7 +184,7 @@ export class DiscordChannelSource implements ICommentSource {
             continue;
           }
           const taken = yield* this.threadComment({ message, thread, channel: found.channel, project, bot });
-          if (Option.isSome(taken)) take(taken.value, found.channel);
+          take(taken, found.channel);
         }
       }
     }
@@ -205,28 +205,29 @@ export class DiscordChannelSource implements ICommentSource {
       open.set(plan, message.value);
       likes.push(...(yield* reactions.onPlan({ message: message.value, parent: plan.parent })));
     }
-    likes.push(...(yield* reactions.remaining()));
+    const linked = new Set([...open.keys()].flatMap((plan) => plan.updates ?? []));
+    likes.push(...(yield* reactions.remaining(linked)));
     const consumed = new Set<HumanReaction>();
     for (const [plan, message] of open) {
       const ids = [plan.message, ...plan.updates ?? []];
       const signals = likes.filter((like) => like.message.channel_id === plan.channel && ids.includes(like.message.id));
-      const reply = replies.get(plan.message);
-      if (signals.length === 0 && reply === undefined) continue;
+      const answers = replies.get(plan.message) ?? [];
+      if (signals.length === 0 && answers.length === 0) continue;
       const request = message.message_reference?.message_id;
       const asked = yield* this.api.message(request === undefined
         ? { channel: plan.parent, message: plan.conversation } : { channel: plan.channel, message: request });
       const requester = Option.isSome(asked) && isPersons(asked.value) ? asked.value.author.id : undefined;
-      const rejection = signals.find((r) => verdictOfEmoji(r.emoji) === 'rejected');
-      const approval = signals.find((r) => r.user.id === requester && verdictOfEmoji(r.emoji) === 'approved');
-      const rejected = reply?.event.kind === 'plan rejected' || rejection !== undefined;
-      const byReply = reply !== undefined && (reply.event.kind === 'plan rejected' || (!rejected && reply.author === requester));
-      if (!byReply && rejection === undefined && approval === undefined) continue;
+      const rejection = answers.find((r) => r.verdict === 'rejected') ?? signals.find((r) => verdictOfEmoji(r.emoji) === 'rejected');
+      const signal = rejection ?? answers.find((r) => r.author === requester) ?? signals.find((r) => r.user.id === requester);
+      if (signal === undefined) continue;
       const channel = yield* this.channelOrFail(plan.parent);
       const project = this.set.channels.find((c) => c.channel === plan.parent)!.project;
-      const event = yield* this.decision({ plan, message, bot, project, channel, rejected, signal: byReply ? reply : rejection ?? approval! });
+      const event = yield* this.decision({ plan, message, bot, project, channel, rejected: rejection !== undefined, signal });
       plans.delete(plan.conversation);
       if (Option.isNone(event)) continue;
-      events.push({ before: false, event: event.value });
+      // Keep a reply verdict at its original position. Other signals on this plan make no additional item.
+      for (const answer of answers) decided.set(answer.event.key, answer === signal ? event.value : null);
+      if (!('event' in signal)) events.push({ before: false, event: event.value });
       if (requester !== undefined) {
         reactions.decided({ messages: ids, requester });
         for (const signal of signals) if (signal.user.id === requester) consumed.add(signal);
@@ -264,12 +265,15 @@ export class DiscordChannelSource implements ICommentSource {
       const again = yield* this.api.message(waiting);
       if (Option.isSome(again)) earlier.push({ key: this.keyOf(waiting), message: again.value, parent });
     }
-    const looking = [...earlier, ...comments];
+    const looking = [...earlier, ...comments.filter((c) => !decided.has(c.key))];
     this.last = looking;
     this.settled.clear();
     const readChannels = this.set.channels.length - missing.length;
     return {
-      events,
+      events: events.flatMap((listed) => {
+        const verdict = decided.get(listed.event.key);
+        return verdict === undefined ? [listed] : verdict === null ? [] : [{ before: false, event: verdict }];
+      }),
       cursor: JSON.stringify({
         after, threads, reactions: reactions.cursor(stillWatched),
         looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))],
@@ -384,7 +388,7 @@ export class DiscordChannelSource implements ICommentSource {
   }
 
   /** What a message in the channel that mentions the bot asks, with the chain of replies it ends, read up as far as `CONVERSATION_DEPTH`. */
-  private *channelComment(input: { readonly message: Message; readonly channel: Channel; readonly project: string; readonly bot: string; readonly startsThreads: boolean }): Effect.fn.Return<Option.Option<Taken>, SourceFailure> {
+  private *channelComment(input: { readonly message: Message; readonly channel: Channel; readonly project: string; readonly bot: string; readonly startsThreads: boolean }): Effect.fn.Return<Taken, SourceFailure> {
     const { message, channel, bot } = input;
     const above = yield* this.ancestors(message);
     // A chain of Discord replies is read as it is, one message a post.
@@ -392,11 +396,11 @@ export class DiscordChannelSource implements ICommentSource {
     // A reply to the bot goes on a conversation it answered with Discord replies, before 0.27.0: it goes on there.
     const inReplies = message.referenced_message?.author.id === bot || !input.startsThreads;
     const ref: Ref = inReplies ? { channel: channel.id, message: message.id } : { channel: channel.id, message: message.id, thread: message.id };
-    return this.taken({ posts, message, bot, ref, channel, at: channel.id, project: input.project, roleOf: (m) => (isComment({ message: m, bot }) ? 'order' : 'other') });
+    return this.taken({ posts, message, bot, ref, channel, at: channel.id, project: input.project });
   }
 
   /** What a person's message in a thread the bot started asks, with the message the thread is on and the thread before it. */
-  private *threadComment(input: { readonly message: Message; readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string }): Effect.fn.Return<Option.Option<Taken>, SourceFailure> {
+  private *threadComment(input: { readonly message: Message; readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string }): Effect.fn.Return<Taken, SourceFailure> {
     const { message, thread, channel, bot } = input;
     const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
     const before = yield* this.api.messagesBefore({ channel: thread.id, before: message.id, limit: PAGE });
@@ -404,36 +408,31 @@ export class DiscordChannelSource implements ICommentSource {
     return this.taken({
       posts, message, bot, ref: { channel: thread.id, message: message.id, thread: thread.id }, channel, at: thread.id, project: input.project,
       title: `${this.titleOf(channel)} › ${thread.name ?? 'a thread'}`,
-      // In the bot's thread, everything a person writes is for the agent.
-      roleOf: (m) => (isPersons(m) && isReadable({ message: m, bot }) ? 'order' : 'other'),
     });
   }
 
-  /** The event a message is, as `verdicts.ts` reads its conversation; none where it asks nothing. */
+  /** An explicit Discord reply addresses its target, even when a different plan is closer. */
   private taken(input: {
     readonly posts: ReadonlyArray<ConversationPost>; readonly message: BaseMessage; readonly bot: string; readonly ref: Ref; readonly channel: Channel;
-    readonly at: string; readonly project: string; readonly title?: string; readonly roleOf: (message: BaseMessage) => Role;
-  }): Option.Option<Taken> {
+    readonly at: string; readonly project: string; readonly title?: string;
+  }): Taken {
     const { posts, message, bot } = input;
     const words = (p: ConversationPost) => (p.byBot ? wordsOf(p) : p.first.content === '' ? UNREADABLE : textOf({ message: p.first, bot, tag: this.set.tag }));
-    const said = posts.map((post) => ({ post, role: post.byBot ? 'agent' as const : input.roleOf(post.first), text: words(post), reactions: [] }));
-    const reading = readConversation({ posts: said, tag: this.set.tag })
-      .find((r): r is Exclude<Reading<ConversationPost>, { readonly kind: 'reaction verdict' }> => r.kind !== 'reaction verdict' && r.post.first.id === message.id);
-    if (reading === undefined) return Option.none();
     const key = this.keyOf({ channel: message.channel_id, message: message.id });
-    const verdict = reading.kind === 'reply verdict' ? reading : null;
-    return Option.some({
+    const text = textOf({ message, bot, tag: this.set.tag });
+    const above = posts.findLast((p) => p.byBot && !isReceipt(wordsOf(p)));
+    return {
       author: message.author.id, ancestors: posts.map((p) => p.first.id),
+      to: message.message_reference?.message_id ?? above?.first.id ?? '',
+      verdict: verdictOfText({ text, tag: this.set.tag }),
       event: {
-        key, post: message.id, kind: verdict === null ? 'comment' : VERDICT_KIND[verdict.verdict], title: input.title ?? this.titleOf(input.channel), where: null,
-        text: verdict === null ? words(reading.post) : wordsOf(verdict.plan), ref: JSON.stringify(input.ref satisfies Ref),
+        key, post: message.id, kind: 'comment', title: input.title ?? this.titleOf(input.channel), where: null,
+        text, ref: JSON.stringify(input.ref satisfies Ref),
         url: this.link({ channel: input.channel, at: input.at, message: message.id }), target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
         conversation: posts.slice(-CONVERSATION_DEPTH).map((p) => ({ author: p.byBot ? 'agent' : nameOf(p.first.author), text: words(p) })),
       },
-      // A verdict is acknowledged with a reply of its own: no 👀.
-      looked: verdict === null ? { key, message, parent: input.channel.id } : null,
-      decided: verdict === null ? null : verdict.plan.first.id,
-    });
+      looked: { key, message, parent: input.channel.id },
+    };
   }
 
   /** Notes the newest plan of each conversation the bot posted one in, among new messages. */
@@ -443,12 +442,18 @@ export class DiscordChannelSource implements ICommentSource {
       const conversation = input.conversationOf(post.first);
       const words = wordsOf(post);
       // The author names the exact proposal. Proximity, a shared display name or the word “example” is insufficient.
+      const update = afterOpening(words).replace(/^\*\*Plan\*\*\r?\n/, '');
       const root = [...input.plans.values()].find((p) => p.channel === post.first.channel_id &&
-        afterOpening(words).startsWith(proposalPrefix(this.link({ channel: input.channel, at: p.channel, message: p.message }))));
+        update.startsWith(proposalPrefix(this.link({ channel: input.channel, at: p.channel, message: p.message }))));
       if (root !== undefined) {
-        input.plans.set(root.conversation, { ...root, updates: [...root.updates ?? [], ...post.parts.map((m) => m.id)] });
-      } else if (conversation !== null && isPlan(words)) {
-        input.plans.set(conversation, { channel: post.first.channel_id, message: post.first.id, parent: input.parent, conversation });
+        // Cursors from before the upgrade have no digest for the original plan.
+        const digest = root.digest === undefined ? {} : { digest: post.parts.reduce((of, m) => keyOf({ of, id: m.content }), root.digest) };
+        input.plans.set(root.conversation, { ...root, ...digest, updates: [...root.updates ?? [], ...post.parts.map((m) => m.id)] });
+      } else if (conversation !== null && isPlan(words) && !update.startsWith('- For [this plan](')) {
+        input.plans.set(conversation, {
+          channel: post.first.channel_id, message: post.first.id, parent: input.parent, conversation,
+          digest: keyOf({ of: post.first.id, id: words }),
+        });
       }
     }
   }
@@ -497,6 +502,7 @@ export class DiscordChannelSource implements ICommentSource {
     return {
       key: this.keyOf({ channel: at, message: post }), post, kind: 'reaction', title, where: null, text,
       ref: JSON.stringify(ref), url: this.link({ channel, at, message: message.id }), target: { kind: 'project', id: project },
+      ...(pending === undefined ? {} : { discordPlan: this.link({ channel, at, message: pending }) }),
       opening: null, acknowledgementLine: null, conversation: [...conversation, { author: nameOf(user), text: emoji }],
     };
   }
@@ -510,12 +516,14 @@ export class DiscordChannelSource implements ICommentSource {
     const following = yield* this.api.messages({ channel: plan.channel, after: Option.some(plan.message) });
     const original = wordsOf(postsOf({ messages: [message, ...following], bot })[0]!);
     const url = this.link({ channel, at: plan.channel, message: plan.message });
+    if (!rejected && !/^\*\*Plan\*\*\s*\n- \S/m.test(afterOpening(original))) return Option.none();
     const text = [original];
     if (!rejected) for (const id of plan.updates ?? []) {
       const part = yield* this.api.message({ channel: plan.channel, message: id });
       if (Option.isNone(part) || part.value.author.id !== bot || !isWritten(part.value)) return Option.none();
       text.push(part.value.content);
     }
+    if (!rejected && plan.digest !== undefined && text.reduce((of, id) => keyOf({ of, id }), plan.message) !== plan.digest) return Option.none();
     const verdict = rejected ? 'rejected' : 'approved';
     const id = `${plan.message}/${verdict}`;
     const ref: Ref = { channel: plan.channel, message: plan.message, ...(plan.channel === plan.parent ? {} : { thread: plan.channel }) };
@@ -579,7 +587,7 @@ export class DiscordChannelSource implements ICommentSource {
     const was = yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const reactions = new DiscordReactions(this.api, bot, was.reactions);
     yield* reactions.read({ channel: thread, parent: channel.parent_id!, through: '0', newer: messages });
-    if ((yield* reactions.remaining()).length > 0) return 'left open for new feedback';
+    if ((yield* reactions.remaining(new Set([ref.message]))).length > 0) return 'left open for new feedback';
     // Discord has no conditional archive. Check fresh metadata immediately before every PATCH, including retries.
     const latest = (yield* this.planTarget(plan)).channel;
     const metadata = latest.thread_metadata;
@@ -711,8 +719,7 @@ interface Taken {
   readonly ancestors: ReadonlyArray<string>;
   readonly author: string;
   readonly event: SourceEvent;
-  /** A comment, looked at for its 👀; none for a verdict. */
-  readonly looked: Looked | null;
-  /** The plan a reply decided, by its first message's id. */
-  readonly decided: string | null;
+  readonly looked: Looked;
+  readonly to: string;
+  readonly verdict: Verdict | null;
 }

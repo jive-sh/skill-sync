@@ -339,21 +339,17 @@ daemon never deletes it.
   one. Otherwise it replies directly to the message. Discord lets a bot read the words of a message that doesn't mention
   it only with its Message Content intent; without it, such a message in the bot's thread is not read, and
   `skill-sync watching` says so.
-- **React 👍 to any of the bot’s messages in a watched Discord channel or its threads.** The agent replies to the
-  message you liked, using its conversation for context. If the message revises a pending plan, the agent states
-  the revised plan and waits for approval. A like on an answer, acknowledgement or older plan never authorizes work.
-  Each person gets one response per message, even if they remove and add the reaction again or change its skin tone.
-  Only a reaction on the current explicit plan can decide it.
-- **A change waits for approval.** The agent replies with its plan, starting `🤖: **Plan**`, and stops. Every place answers
-  to the same verdicts, decided by one rule (`src/internal/comment-watch/verdicts.ts`): 👍 on the newest plan approves it
-  and 👎 rejects it, stopping it until your next comment; a reply of "yes" or 👍 (any skin tone, alone or beside the tag)
-  approves the plan right above it, and a reply of 👎 rejects it. A bot's reaction never counts, nor any other emoji, 👀
-  included. Who counts follows from who may comment: on a pull request and a Confluence page, where you and the agents
-  share your account, only your own reactions; in Discord, any person's. A Google Doc shows no reactions to anything that
-  reads it (neither the Docs API's comments nor the Drive API's have any reaction field), so there a verdict is a reply.
-  The daemon then posts "🤖: Plan is approved, working on
-  it...". That comment stays. When the work is done, the agent posts a separate bullet starting with `🤖: - Done in`
-  followed by a commit link and one sentence about what changed.
+- **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A reply of “yes” or 👍
+  approves the plan immediately above it. A 👎 rejects it. On pull requests and Confluence pages, only your own
+  reactions on the latest plan count. Google Docs requires a reply because the Docs and Drive APIs omit reactions.
+  The daemon acknowledges an approval before delivery on these services. The agent reports the result separately.
+- **On Discord, the requester can approve a proposal or a linked update with 👍.** An example, correction or addendum
+  beginning with “For [this plan](…),” links to the pending plan. Approval covers that plan and its linked updates in
+  order. Further likes by the requester on those messages count toward the same work, even after a restart.
+  A new standalone plan replaces the earlier one. A rejection takes precedence over a simultaneous like.
+- **Other Discord likes are feedback.** A like on an answer, an acknowledgement, an unlinked example or an older plan
+  does not authorize work. The agent acknowledges the specific message and asks for clarification if the intent is
+  unclear. Display names do not establish identity. Bot reactions never count.
 - **👀** stays on a comment until the agent posts a reply to it, even if the draft fails the style check. It is a reaction on a pull
   request, a Confluence comment or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
@@ -468,6 +464,43 @@ The task prompt uses the following fields to carry out the delivery.
 If a project has no configured webhook or T3 is unavailable, its deliveries stay queued. If the settings file cannot be
 read or names an invalid source, `skill-sync watching` explains why the watch could not start.
 
+**How Discord work starts and finishes.** Comment watch uses the original plan’s channel and message ID to identify
+one approved change. The bot uses the account ID of the person whose message it answered, or the thread starter for
+a proposal posted directly in a thread. It keeps the IDs of linked updates in the Discord cursor. The webhook
+includes the exact Markdown opening to use when proposing an update. An unlinked reply stays ordinary conversation.
+There is no historical replay or inference from the topic of an older answer.
+
+1. **Assign the work.** The Comment Router forwards the approval to the topical T3 thread that owns the work.
+   That thread starts one dedicated child with `delegate_task` using the supplied `clientRequestId`. Only the parent
+   can call `task_status` for the child. The webhook response establishes delivery alone.
+2. **Report the worker.** The parent passes a JSON file to `skill-sync reply <approval-key> <file>`. Set `attempt`
+   to the number in the delivery, starting at 1. Set `task` to the structured `task_status` result and `thread` to
+   the `thread` object from a fresh `t3_thread_read` of that child. Use the same command on a state change or terminal
+   notification. The first running report queues one start acknowledgement. A retry returns the same post.
+3. **Recover a failed run.** When the task and thread agree that the latest run failed and no work or human request
+   remains active, the daemon queues one recovery delivery to the same parent through the Comment Router. The parent
+   checks the current state again and uses `t3_thread_send` in queue mode with the supplied request ID on the same child.
+   It reports the new task and run under the next attempt. SQLite retains earlier attempts and refuses stale reports.
+   Waiting, running, cancelled and interrupted tasks do not trigger recovery. Quiet CI can run indefinitely.
+4. **Verify the result.** After checking the completed worker’s actual changes and passing checks, the parent adds a
+   `verified` string to the report. Use two bullets separated by a newline, replacing the placeholders below.
+   For a style correction, change the wording in the same report. The daemon posts the result separately from the
+   start and records completion only after Discord returns the post or the daemon finds it on retry.
+
+```text
+- Done in https://github.com/OWNER/REPO/commit/FULL_SHA. I changed the date format.
+- The [date format checks](https://github.com/OWNER/REPO/actions/runs/RUN_ID) passed.
+```
+
+The daemon checks the reported identities, states and evidence format. The parent verifies the linked results and
+relays T3 state. The daemon has no direct access to the parent’s tools. A missing report leaves the work open.
+T3’s thread and task states do not distinguish an unresponsive provider from a long running turn. Silence, a timeout
+or an interrupt request cannot safely authorize another worker.
+
+The read-only SQLite view `comment_completions` joins the work ID, source and original reference to the verified run,
+commit, evidence and exact posted reply. For Discord, `ref` contains the channel, original plan message and optional
+thread. No row appears for a claim, an unchecked result, a rejected draft or an unconfirmed post.
+
 **Checking it.** `skill-sync watching` asks the running daemon what it is really watching, whatever the file says now:
 
 ```
@@ -493,7 +526,7 @@ fail, since when and why. Everything the settings name is a line, also what matc
 so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
 
 **Answering, for an agent.** A delivery holds each comment, its link and the command that answers it,
-`skill-sync reply <comment> <file>`. The file holds only the words: the command adds `🤖:`, links what they answer where
+`skill-sync reply <comment> <file>`. For ordinary replies the file holds only the words: the command adds `🤖:`, links what they answer where
 GitHub doesn't thread replies, and takes the tag out, so nothing the watch posts holds it. Run again with the same words, it
 posts nothing more. It refuses, with why, a plan in the same reply as an answer, any words for a rejected plan or for a
 conversation whose newest word from you is a 👎, and words too long to post: a Doc's posts hold 2,048 bytes, which is
@@ -524,8 +557,8 @@ The guide and Jev's questions are in [the reply style rules](src/internal/commen
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
   that closes is read one last time.
 - **Each delivery once.** A delivery is recorded before T3 is told, and sent again under the same id until T3 takes it. An
-  approved plan is delivered once its acknowledgement is posted; one whose acknowledgement the place refused is not
-  delivered at all. A 👍 taken back and given again is the same approval, so it is acknowledged and delivered once.
+  approved Discord plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
+  before delivery. A 👍 taken back and given again is the same approval.
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
   with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is

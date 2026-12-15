@@ -120,11 +120,9 @@ export class SqliteCommentStore implements ICommentStore {
       untold: db.query<DeliveryRow, [string]>('SELECT id, target FROM comment_deliveries WHERE target_key = ? AND told_at IS NULL ORDER BY prepared_at LIMIT 1'),
       told: db.query<null, [number, string]>('UPDATE comment_deliveries SET told_at = ? WHERE id = ? AND told_at IS NULL'),
       keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?'),
-      worker: db.query<Worker, [string]>('SELECT * FROM discord_attempts WHERE key = ? ORDER BY attempt DESC LIMIT 1'),
+      worker: db.query<Worker & { readonly claimed_at: number | null }, [string]>('SELECT * FROM discord_attempts WHERE key = ? ORDER BY attempt DESC LIMIT 1'),
       bound: db.query<{ key: string }, [string, string, string, string]>(
         'SELECT key FROM discord_attempts WHERE (thread = ? AND key <> ?) OR task = ? OR run = ? LIMIT 1'),
-      started: db.query<{ posted_post: string | null }, [string]>(
-        "SELECT posted_post FROM comment_posts WHERE key = ? AND purpose = 'acknowledgement'"),
       assigned: db.query<{ key: string }, [string]>(
         "SELECT key FROM comments WHERE key = ? AND source = 'discord' AND kind = 'plan approved' AND delivery IS NOT NULL"),
       report: db.query<null, [string, number, string, string, string, string, string, string, string, number | null, number]>(
@@ -133,7 +131,7 @@ export class SqliteCommentStore implements ICommentStore {
          state = excluded.state, claimed_at = COALESCE(claimed_at, excluded.claimed_at), reported_at = excluded.reported_at`),
       verified: db.query<null, [string, string, string, string, number]>(
         'UPDATE discord_attempts SET commit_url = ?, evidence = ?, verified_post = ? WHERE key = ? AND attempt = ?'),
-      reactionReply: db.query<{ id: string }, [string]>(
+      activeReply: db.query<{ id: string }, [string]>(
         `SELECT p.id FROM comment_posts p LEFT JOIN comment_post_styles s ON p.id = s.id
          WHERE p.key = ? AND p.purpose = 'reply' AND p.refused IS NULL AND (s.verdict IS NULL OR s.verdict = 'passes') LIMIT 1`),
       addPost: db.query<null, [string, string, string, number]>('INSERT INTO comment_posts (id, key, purpose, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
@@ -141,8 +139,12 @@ export class SqliteCommentStore implements ICommentStore {
       posting: db.query<null, [number, string, string]>('UPDATE comment_posts SET posting_at = ?, there_before = COALESCE(there_before, ?) WHERE id = ?'),
       notPosted: db.query<null, [string]>('UPDATE comment_posts SET posting_at = NULL, there_before = NULL WHERE id = ?'),
       toPost: db.query<{ id: string }, [number]>(
-        `SELECT id FROM comment_posts p WHERE (purpose <> 'acknowledgement' OR EXISTS
-          (SELECT 1 FROM discord_attempts a WHERE a.key = p.key AND a.claimed_at IS NOT NULL)) AND posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?)
+        `SELECT id FROM comment_posts p WHERE posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?)
+         AND (purpose <> 'acknowledgement' OR EXISTS (
+           SELECT 1 FROM discord_attempts a WHERE a.key = p.key AND a.claimed_at IS NOT NULL AND a.state IN ('running', 'completed')
+         ))
+         AND (NOT EXISTS (SELECT 1 FROM discord_attempts a WHERE a.verified_post = p.id)
+           OR EXISTS (SELECT 1 FROM comment_posts start WHERE start.key = p.key AND start.purpose = 'acknowledgement' AND start.posted_post IS NOT NULL))
          AND NOT EXISTS (SELECT 1 FROM comment_post_styles s WHERE s.id = p.id AND s.verdict <> 'passes') ORDER BY added_at, rowid`),
       posted: db.query<null, [number, string, string, string]>('UPDATE comment_posts SET posted_at = ?, posted_post = ?, posted_url = ? WHERE id = ? AND posted_at IS NULL'),
       refused: db.query<null, [string, string]>('UPDATE comment_posts SET refused = ? WHERE id = ? AND posted_at IS NULL'),
@@ -211,9 +213,13 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *sentBack(target: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError> {
-    return yield* this.attempt('read the drafts sent back', () => this.sql.sentBack.all(target).map((r) => ({
-      post: r.post_id, event: known(r), draft: this.held.read(heldPost(r.post_id)), reasons: decodePosts(r.reasons),
-    })));
+    return yield* this.attempt('read the drafts sent back', () => this.sql.sentBack.all(target).map((r) => {
+      const owner = r.source === 'discord' && r.kind === 'plan approved' ? this.sql.worker.get(r.key)?.owner : undefined;
+      return {
+        post: r.post_id, event: known(r), draft: this.held.read(heldPost(r.post_id)), reasons: decodePosts(r.reasons),
+        ...(owner === undefined ? {} : { owner }),
+      };
+    }));
   }
 
   *prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError> {
@@ -274,7 +280,7 @@ export class SqliteCommentStore implements ICommentStore {
           : previous.state === 'failed' && previous.attempt + 1 === worker.attempt && previous.owner === worker.owner && previous.thread === worker.thread;
         if (!next || this.sql.bound.get(worker.thread, key, worker.task, worker.run)) return { refused: 'stale or conflicting work assignment' };
       }
-      if (verified && (!same || !this.sql.started.get(key)?.posted_post)) return { refused: 'report the running worker and confirm the start before completion' };
+      if (verified && (!same || previous.claimed_at === null)) return { refused: 'report the running worker before completion' };
       this.sql.report.run(key, worker.attempt, worker.owner, worker.task, worker.node, worker.provider, worker.thread, worker.run,
         worker.state, worker.state === 'running' ? at : null, at);
       if (worker.state === 'failed') {
@@ -290,7 +296,7 @@ export class SqliteCommentStore implements ICommentStore {
         return { id: this.keepPost({ key, purpose: 'acknowledgement', text, at }) };
       }
       if (!verified) return { waiting: `the worker is ${worker.state} without verified completion` };
-      const existing = this.sql.reactionReply.get(key);
+      const existing = this.sql.activeReply.get(key);
       if (existing) return { id: existing.id };
       const text = asAgents({ text: verified.words, opening: null, tag });
       const id = this.keepPost({ key, purpose: 'reply', text, at });
@@ -304,7 +310,7 @@ export class SqliteCommentStore implements ICommentStore {
       const event = this.sql.event.get(input.key);
       if (event === null) throw new Error(`${input.key} is no comment in the queue`);
       if (event.kind === 'reaction') {
-        const existing = this.sql.reactionReply.get(input.key);
+        const existing = this.sql.activeReply.get(input.key);
         if (existing !== null) return existing.id;
       }
       return this.keepPost(input);

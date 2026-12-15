@@ -13,9 +13,10 @@ import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
-import { AgentStep } from '@jive-sh/workflow-platform';
+import { AgentStep, SET_WORKFLOW_RUNS_SQL } from '@jive-sh/workflow-platform';
 import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
+import { CONSOLIDATION } from './consolidation';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -46,6 +47,12 @@ const setUp = (name: string): WorkflowFolders => {
   fs.writeFileSync(path.join(skill, 'evals', 'cases', 'good-01.json'), JSON.stringify({ id: 'good-01', kind: 'good', his_question: 'is the build green?', original_reply: 'GOOD: yes, green', his_reaction: 'good', intended }));
   fs.mkdirSync(path.join(folders.local, 'intake'), { recursive: true });
   fs.writeFileSync(path.join(folders.local, 'intake', '2026-11-17T00-00-00-reply-first.md'), 'His words: "reply first". What drew it: I ran a tool before replying.');
+  // Skill consolidation is due on skills with no consolidation recorded; these tests are of Skill refinement alone, so it starts no run.
+  const limits = new Database(platformDatabase(folders), { create: true });
+  try {
+    limits.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
+    limits.query(SET_WORKFLOW_RUNS_SQL).run(CONSOLIDATION, 0, Date.now() / 1000);
+  } finally { limits.close(); }
   return folders;
 };
 

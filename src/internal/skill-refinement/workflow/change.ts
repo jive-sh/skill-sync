@@ -114,6 +114,14 @@ const KEPT_REQUIREMENT_CUT = 0.5;
 // replacement 0.82 for retaining unrelated requirements, and the overbroad replacement 0.23.
 const DIRECT_CONFLICT_CUT = 0.8;
 const SCOPED_REPLACEMENT_CUT = 0.7;
+/**
+ * How likely Jev must find it that his quote asks for everything a removed sentence requires to go, for the sentence to be
+ * deleted with nothing in its place. The direct-conflict bar: asking for all of a rule to go is a direct conflict with all
+ * of it. Without this, his "No more blocked on me" (2026-12-09) contradicted the rule he meant at 0.8 and above, yet each
+ * draft deleting it was refused: the scoped question asks the replacement to keep every other behavior of the sentence,
+ * and a rule he wants gone whole has none to keep.
+ */
+const WHOLE_REMOVAL_CUT = DIRECT_CONFLICT_CUT;
 /** How likely Jev must find it that a merged case tests the same behavior as the one it merges into: the bar for retiring a case (`RETIRE_CUT`). */
 const SAME_CASE_CUT = 0.8;
 
@@ -176,7 +184,9 @@ const sizeOf = (input: { readonly now: SkillsNow; readonly change: SkillsChange 
  * the text a quote of his authorizing a replacement must come from: the feedback item, or for a consolidation the history
  * entries of the skills it touches. With `mustShrink`, a candidate that leaves the synced skills no shorter, or adds a file
  * beyond the skills it creates, is refused. Without `mayDeleteRules`, a candidate that takes out a sentence no synced
- * skill states after it is refused unless its new text still requires it or a quote of his authorizes the change.
+ * skill states after it is refused unless its new text still requires it or a quote of his authorizes the change: one
+ * that contradicts the sentence and is carried out by its replacement, every other requirement kept, or one that asks
+ * for all the sentence requires to go, which is then deleted with no replacement.
  */
 export const checkCandidate = (input: {
   readonly now: SkillsNow;
@@ -236,6 +246,10 @@ export const checkCandidate = (input: {
         question: 'Does the replacement implement the conflicting instruction in the quote and still require every other behavior required by the removed sentence? The quote authorizes only what it directly contradicts.',
         quote, removed_sentence: sentence,
       } };
+      questions[`removes_${i}_${j}`] = { type: 'noul', instructions: {
+        question: 'Does this quote ask for everything the removed sentence requires to stop, so that no requirement of it is left to keep? A quote that contradicts only part of the sentence does not.',
+        quote, removed_sentence: sentence,
+      } };
     }
   }
   const asked = yield* jev.ask({
@@ -255,7 +269,7 @@ export const checkCandidate = (input: {
     const quote = quotes.find((_, j) =>
       (asked.answers[`attributed_${j}`] ?? 0) > 0.5
       && (asked.answers[`conflicts_${i}_${j}`] ?? 0) >= DIRECT_CONFLICT_CUT
-      && (asked.answers[`scoped_${i}_${j}`] ?? 0) >= SCOPED_REPLACEMENT_CUT,
+      && ((asked.answers[`scoped_${i}_${j}`] ?? 0) >= SCOPED_REPLACEMENT_CUT || (asked.answers[`removes_${i}_${j}`] ?? 0) >= WHOLE_REMOVAL_CUT),
     );
     if (quote !== undefined) {
       authorizations.push({ removed: sentence, quote });

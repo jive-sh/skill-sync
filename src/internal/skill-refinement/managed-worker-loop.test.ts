@@ -95,6 +95,29 @@ test('feedback and work failures are each reported with their cause once per cha
   expect(unavailable).toEqual(['feedback', 'feedback', 'work', 'feedback', 'work', 'work', 'feedback']);
 });
 
+test('a failure Convex names by a new request ID each turn is reported once, with the ID it first had', async () => {
+  const stop = new AbortController();
+  const ids = ['4ba15094a068a124', '567d30e18f21316e', '9f789e0c0f59a1ff'];
+  const reported: string[] = [];
+  await runManagedWorker({
+    signal: stop.signal,
+    wait: async () => {},
+    connect: async () => ({
+      sendFeedback: async () => ({ task: 'remote' }),
+      workOnce: async () => {
+        const id = ids.shift();
+        if (ids.length === 0) stop.abort();
+        throw new Error(`call=take; cause: [Request ID: ${id}] Server Error (WorkerRefused: not this worker's workflow)`);
+      },
+    }),
+    deliverNext: async () => false,
+    onUnavailable: () => {},
+    onFailing: ({ operation, cause }) => { reported.push(`${operation} failing: ${cause}`); },
+    onRecovered: () => {},
+  });
+  expect(reported).toEqual(["work failing: call=take; cause: [Request ID: 4ba15094a068a124] Server Error (WorkerRefused: not this worker's workflow)"]);
+});
+
 test("a failure's wrapped cause is described with it, as the platform's failed call keeps it off its fields", () => {
   class PlatformCallFailed extends Data.TaggedError('PlatformCallFailed')<{ readonly call: string; readonly cause: unknown }> {}
   expect(describeManagedFailure(new PlatformCallFailed({ call: 'take', cause: new Error('the managed deployment answered /api/mutation with HTTP 502, not JSON') })))

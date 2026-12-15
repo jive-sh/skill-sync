@@ -7,8 +7,12 @@ import { accountAvailability, unavailable } from './selection';
 import { claude, claudeConfigDirEnv } from '../agents/claude';
 import { homedir } from 'node:os';
 
-/** Claude's own words where it could not do the work: "You've hit your weekly limit · resets 6am (UTC)", a 429, a 529. */
-const CLAUDE_UNAVAILABLE = /hit your .*limit|usage limit|rate limit|overloaded/i;
+/**
+ * Claude's own words where it could not do the work: "You've hit your weekly limit · resets 6am (UTC)", a 429, a 529, or
+ * "Not logged in · Please run /login" from an account signed out. Read as the item's own failure, the 435 signed-out
+ * runs up to 2026-12-09 each counted as a try and sent their item to the back of the queue.
+ */
+const CLAUDE_UNAVAILABLE = /hit your .*limit|usage limit|rate limit|overloaded|not logged in/i;
 /** Claude's failure `text`: an outside one where its words say it could not do the work, else `WriterError` with `reason`. */
 export const claudeFailure = (input: { readonly text: string; readonly reason: string }): WriterError | OutsideServiceUnavailable =>
   CLAUDE_UNAVAILABLE.test(input.text) ? new OutsideServiceUnavailable({ service: 'claude', reason: input.text.slice(0, 600) }) : new WriterError({ reason: input.reason });

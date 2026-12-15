@@ -13,6 +13,8 @@ import { MAX_MESSAGE_LENGTH, splitForDiscord } from './messages';
 
 const PROJECT = 'a-project';
 const TOKEN = 'bot-token';
+// View Channel, Send Messages, Add Reactions and Read Message History: what 0.25.0 asked for.
+const PERMISSIONS_WITHOUT_THREADS = '68672';
 const root = path.join(import.meta.dir, '../../../../../.synctest', `discord-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -110,8 +112,7 @@ test('a "yes" in reply to the bot\'s plan approves that plan; a "yes" to anythin
 
 test("where the bot can't start threads, a reply is a Discord reply to the comment that pings no one else, split to Discord's length, and reads back as one post", async () => {
   const discord = new FakeDiscord();
-  // View Channel, Send Messages, Add Reactions and Read Message History: what 0.25.0 asked for.
-  discord.permissions = '68672';
+  discord.permissions = PERMISSIONS_WITHOUT_THREADS;
   const { source } = make({ discord });
   const first = await list(source, null);
   const asked = discord.say({ text: `<@${BOT.id}> write it all out` });
@@ -129,6 +130,26 @@ test("where the bot can't start threads, a reply is a Discord reply to the comme
   expect(sameWords(thread[1]!.text, words)).toBe(true);
   const plan = await run(() => source.reply(event!, '🤖: **Plan**\n- Do it.'));
   expect((await run(() => source.thread(event!))).map((p) => p.post)).toEqual([asked, posted[0]!.id, plan.post]);
+});
+
+test.each([
+  { name: 'thread message', nativeReply: false },
+  { name: 'native reply', nativeReply: true },
+])('every part of a $name suppresses previews and preserves links and mentions', async ({ nativeReply }) => {
+  const { discord, source } = make();
+  if (nativeReply) discord.permissions = PERMISSIONS_WITHOUT_THREADS;
+  const first = await list(source, null);
+  const asked = discord.say({ text: `<@${BOT.id}> where are the release notes?` });
+  const [event] = (await list(source, first.cursor)).events.map((e) => e.event);
+  const prefix = '🤖: - @everyone '.padEnd(MAX_MESSAGE_LENGTH - 12, 'x');
+  const links = '[the release notes](<https://example.org/notes>) or https://example.org/build';
+  await run(() => source.reply(event!, `${prefix} ${links}`));
+  expect(discord.posted.map((p) => p.body)).toEqual([prefix, links].map((content) => ({
+    content, flags: 4,
+    ...(nativeReply
+      ? { message_reference: { message_id: asked, fail_if_not_exists: true }, allowed_mentions: { parse: [], replied_user: true } }
+      : { allowed_mentions: { parse: [] } }),
+  })));
 });
 
 test('a reply to a message that is gone is refused, and posts nothing', async () => {
@@ -240,6 +261,30 @@ test.each([
   { name: 'anywhere, but never inside a character', text: `${'a'.repeat(1999)}😀${'b'.repeat(10)}`, parts: ['a'.repeat(1999), `😀${'b'.repeat(10)}`] },
 ])('split for Discord: $name', ({ text, parts }) => {
   expect(splitForDiscord(text)).toEqual(parts);
+});
+
+test.each([
+  { link: '[the release notes](https://example.org/notes)' },
+  { link: '[the release notes](<https://example.org/notes>)' },
+])('a cut inside a multi-word label keeps $link intact', ({ link }) => {
+  const prefix = 'a'.repeat(MAX_MESSAGE_LENGTH - 10);
+  expect(splitForDiscord(`${prefix} ${link}`)).toEqual([prefix, link]);
+});
+
+test('a hard cut just inside a bare URL moves before it', () => {
+  const prefix = `${'a'.repeat(MAX_MESSAGE_LENGTH - 10)}\t`;
+  const url = 'https://example.org/release?build=42#notes';
+  expect(splitForDiscord(prefix + url)).toEqual([prefix, url]);
+});
+
+test('a full message can hold one Markdown link even when its label contains spaces', () => {
+  const full = '[Read the release notes](https://example.org/'.padEnd(MAX_MESSAGE_LENGTH - 1, 'x') + ')';
+  expect(splitForDiscord(full + '!')).toEqual([full, '!']);
+});
+
+test('a URL longer than a message still splits at the limit', () => {
+  const full = 'https://example.org/'.padEnd(MAX_MESSAGE_LENGTH, 'x');
+  expect(splitForDiscord(full + 'y')).toEqual([full, 'y']);
 });
 
 test('every name used is one the documented page holds', () => {

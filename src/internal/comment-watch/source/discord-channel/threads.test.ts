@@ -149,6 +149,8 @@ test('a plan uses its redraft dispatch and the original receipt, with no timing 
 test.each([
   { fault: 'lost', part: 'footer', earlier: false },
   { fault: 'unreachable', part: 'footer', earlier: false },
+  { fault: 'lost', part: 'link and footer', earlier: false },
+  { fault: 'unreachable', part: 'link and footer', earlier: false },
   { fault: 'lost', part: 'body', earlier: true },
   { fault: 'unreachable', part: 'body', earlier: true },
   { fault: 'unreachable', part: 'footer', earlier: true },
@@ -164,26 +166,30 @@ test.each([
   await until('dispatch', () => told.keys().length === 1);
   await idle(watch, 'Deliver comments');
   const key = told.keys()[0]!;
-  const text = `- I wrote ${'x'.repeat(1970)}.`;
-  const body = `🤖: ${text}`;
+  // At the limit a cut at the last space would split this Markdown link inside its label.
+  const lead = `- I wrote ${'x'.repeat(1970)}`;
+  const link = '[the release notes](<https://example.org/notes>).';
+  const text = part === 'link and footer' ? `${lead} ${link}` : `${lead}.`;
+  const body = `🤖: ${part === 'link and footer' ? lead : text}`;
+  const tail = part === 'link and footer' ? `${link}\n\n${footer}` : footer;
   if (earlier) {
     discord.channels.set(asked, { channel: { id: asked, type: 11, guild_id: GUILD, parent_id: CHANNEL.id, owner_id: BOT.id, name: 'write it out' }, messages: [] });
-    for (const content of [body, footer, body]) discord.say({ channel: asked, by: BOT_AUTHOR, text: content });
+    for (const content of [body, tail, body]) discord.say({ channel: asked, by: BOT_AUTHOR, text: content });
   }
   seconds = 15;
   const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
   expect(result).toHaveProperty('id');
   seconds = 21;
-  const interrupted = part === 'footer' ? footer : body;
+  const interrupted = part === 'body' ? body : tail;
   discord.faults.push({ on: async (r) => r.method === 'POST' && r.url.endsWith('/messages') &&
     (await r.json() as { content: string }).content === interrupted, does: fault });
   await watch.post();
   await until('the failed post', () => stepRecords(folder, 'Post').length > 0);
   await idle(watch, 'Post reply');
-  expect(discord.posted).toHaveLength((part === 'footer' ? 1 : 0) + (fault === 'lost' ? 1 : 0));
+  expect(discord.posted).toHaveLength((part === 'body' ? 0 : 1) + (fault === 'lost' ? 1 : 0));
   const first = discord.posted[0]?.id;
   expect(rows(folder, 'SELECT posted_post FROM comment_posts')).toEqual([{ posted_post: null }]);
-  expect(rows(folder, 'SELECT part, post FROM comment_reply_parts')).toEqual(part === 'footer' ? [{ part: 0, post: first }] : []);
+  expect(rows(folder, 'SELECT part, post FROM comment_reply_parts')).toEqual(part === 'body' ? [] : [{ part: 0, post: first }]);
   open.splice(open.indexOf(watch), 1);
   await watch.stop();
   seconds += 90;
@@ -193,8 +199,8 @@ test.each([
   expect(made).toEqual({ posted: `https://discord.com/channels/${GUILD}/${asked}/${first ?? discord.posted[0]!.id}` });
   expect(await restarted.reply(key, text)).toEqual(made);
   const parts = discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content);
-  expect(parts).toEqual(earlier ? [body, footer, body, body, footer] : [body, footer]);
-  expect(discord.posted.map((p) => discord.message(p.id)!.content)).toEqual([body, footer]);
+  expect(parts).toEqual(earlier ? [body, tail, body, body, tail] : [body, tail]);
+  expect(discord.posted.map((p) => p.body)).toEqual([body, tail].map((content) => ({ content, flags: 4, allowed_mentions: { parse: [] } })));
   expect(rows(folder, 'SELECT part, post FROM comment_reply_parts ORDER BY part')).toEqual(discord.posted.map((p, index) => ({ part: index, post: p.id })));
   expect(jev.asked).toEqual([text]);
 }, 60_000);

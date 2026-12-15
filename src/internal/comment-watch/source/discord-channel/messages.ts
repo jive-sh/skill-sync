@@ -11,6 +11,7 @@ import type { BaseMessage } from './api';
 
 /** The most characters Discord takes in one message's content. */
 export const MAX_MESSAGE_LENGTH = 2000;
+const DISCORD_LINK = /\[(?:\\.|[^\[\]\\\n])+\]\(<?https?:\/\/(?:[^\s()<>]|\([^\s()]*\))+>?\)|<?https?:\/\/[^\s<>]+>?/gi;
 /** The longest name Discord takes for a thread; the bot names its threads shorter, from the message's first words. */
 const THREAD_NAME_LENGTH = 60;
 /** A message someone wrote, and a reply to one; every other type is a notice Discord writes (a join, a pin, a thread started). */
@@ -64,6 +65,16 @@ export const splitForDiscord = (text: string): ReadonlyArray<string> => {
       cut = MAX_MESSAGE_LENGTH;
       const code = rest.charCodeAt(cut - 1);
       if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
+    }
+    // A space can be inside a link label, and a hard cut can land inside a URL.
+    // One extra message of lookahead covers any link that could fit on its own.
+    for (const link of rest.slice(0, cut + MAX_MESSAGE_LENGTH).matchAll(DISCORD_LINK)) {
+      if (link.index >= cut) break;
+      const end = link.index + link[0].length;
+      if (end <= cut || link[0].length > MAX_MESSAGE_LENGTH) continue;
+      cut = end <= MAX_MESSAGE_LENGTH ? end : link.index;
+      if (cut > 1 && rest[cut - 1] === ' ') cut -= 1;
+      break;
     }
     parts.push(rest.slice(0, cut));
     rest = rest.slice(cut).replace(/^[\n ]/, '');

@@ -737,7 +737,13 @@ if (await serve(handleControl) === false) {
 autoUpgrade({ packageName: name });
 startSkillRefinement({
   home: homedir(),
-  managed: managedDaemon({ home: homedir(), machine: settings.machine, signal: new AbortController().signal }),
+  managed: managedDaemon({
+    home: homedir(), machine: settings.machine, signal: new AbortController().signal,
+    skillSync: async (path, init) => {
+      if (session === undefined) throw new Error(signedOutMessage());
+      return await fetchServer(session, path, init);
+    },
+  }),
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   syncedSkills,
   addToSynced: async (skill) => { await addToSyncedList(skill); },

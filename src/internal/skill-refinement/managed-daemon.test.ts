@@ -28,6 +28,9 @@ const startGrantingDaemon = async (jive: string) => {
   return { grants, server };
 };
 
+/** These turns claim no run, so no step reads or installs a skill through skill-sync's service. */
+const noSkillSyncService = async (): Promise<Response> => { throw new Error('the fixture has no skill-sync service'); };
+
 const turnConfig = (home: string) => ({
   folders: { local: home, skills: home }, typesafeApiKey: () => '',
   jevModel: 'fixture-jev', writerModel: 'fixture-claude', claudeConfigDir: home,
@@ -40,15 +43,17 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
   mkdirSync(jive);
   const { grants, server } = await startGrantingDaemon(jive);
   const requests: unknown[] = [];
+  const offered: string[] = [];
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[url, init]: Parameters<typeof fetch>) => {
     const body = JSON.parse(String(init?.body));
     requests.push({
       url: String(url), rpc: body.path, authorization: new Headers(init?.headers).get('authorization'),
     });
+    if (body.path === 'workers:take') offered.push(...body.args[0].steps.map((step: { workflow: string }) => step.workflow));
     return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
   }) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal });
+    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const result = await worker.workOnce({
       deployment: grant.deployment,
@@ -62,6 +67,10 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
       { url: 'https://fixture.convex.cloud/api/query', rpc: 'workers:budgets', authorization: 'Bearer fixture.work.2' },
       { url: 'https://fixture.convex.cloud/api/mutation', rpc: 'workers:take', authorization: 'Bearer fixture.work.3' },
     ]);
+    // The jive-sh organization installs only skillRefinement since its 0.12.0; a step of any other workflow, as the
+    // bundled worker's skillRefinementRetries was, made every take fail.
+    expect(offered.length).toBeGreaterThan(0);
+    expect(new Set(offered)).toEqual(new Set(['skillRefinement']));
     expect(grants).toEqual(Array.from({ length: 3 }, () => ({
       _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
     })));
@@ -82,7 +91,7 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (..._request: Parameters<typeof fetch>) =>
     new Response('<html>upstream proxy page fixture.work.1</html>', { status: 502 })) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal });
+    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const failure = await worker.workOnce({
       deployment: grant.deployment,
@@ -92,6 +101,38 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
       live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} },
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
+  } finally {
+    rpc.mockRestore();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
+
+// A production deployment's every error message is "Server Error"; the organization's reason is in the error's data.
+test.skipIf(process.platform === 'win32')("the organization's refusal of a take reaches the log with its tag and message", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const { server } = await startGrantingDaemon(jive);
+  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[, init]: Parameters<typeof fetch>) => {
+    const body = JSON.parse(String(init?.body));
+    if (body.path === 'workers:budgets') return Response.json({ status: 'success', value: [], logLines: [] });
+    return Response.json({
+      status: 'error', errorMessage: '[Request ID: fixture] Server Error',
+      errorData: { tag: 'WorkflowNotRegistered', message: 'workflow fixture is not installed in this organization' }, logLines: [],
+    }, { status: 560 });
+  }) as typeof fetch);
+  try {
+    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const grant = await worker.connect();
+    const failure = await worker.workOnce({
+      deployment: grant.deployment,
+      token: grant.workToken,
+      filesForRun: () => { throw new Error('the fixture has no claimed run'); },
+      config: turnConfig(home),
+      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} },
+    }).then(() => 'the turn succeeded', describeManagedFailure);
+    expect(failure).toBe('PlatformCallFailed: call=take; cause: [Request ID: fixture] Server Error (WorkflowNotRegistered: workflow fixture is not installed in this organization)');
   } finally {
     rpc.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));

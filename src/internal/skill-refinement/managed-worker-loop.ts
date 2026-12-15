@@ -12,18 +12,33 @@ interface ManagedConnection {
 
 export type ManagedOperation = 'connection' | 'feedback' | 'work';
 
+const MAX_REFUSAL_CHARACTERS = 500;
+
+/**
+ * The organization's own refusal a Convex error carries (`{ tag, message }`): a production deployment answers every
+ * error with only "[Request ID: …] Server Error", and the reason travels in the error's `data`, which `describeFailure`
+ * leaves out. Any other data is left out too, since it could hold anything.
+ */
+const refusalOf = (error: object): string => {
+  const data = 'data' in error ? error.data : undefined;
+  if (data === null || typeof data !== 'object' || !('tag' in data) || !('message' in data)) return '';
+  if (typeof data.tag !== 'string' || typeof data.message !== 'string') return '';
+  return ` (${`${data.tag}: ${data.message}`.slice(0, MAX_REFUSAL_CHARACTERS)})`;
+};
+
 /**
  * A failure as one line, with each cause it wraps: `describeFailure` leaves out a `cause` kept off an error's fields,
  * as Effect's tagged errors keep it, and printed the platform's failed call as only `PlatformCallFailed: call=take`.
  */
 export const describeManagedFailure = (error: unknown): string => {
-  let text = describeFailure(error);
+  let text = describeFailure(error) + (error !== null && typeof error === 'object' ? refusalOf(error) : '');
   let current = error;
   for (let depth = 0; depth < 5; depth++) {
     if (current === null || typeof current !== 'object' || !('cause' in current) || current.cause === undefined
       || Object.prototype.propertyIsEnumerable.call(current, 'cause')) break;
     current = current.cause;
     text += `; cause: ${describeFailure(current)}`;
+    if (current !== null && typeof current === 'object') text += refusalOf(current);
   }
   return text;
 };

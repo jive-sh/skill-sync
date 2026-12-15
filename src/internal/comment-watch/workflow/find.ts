@@ -37,7 +37,10 @@ export const defineFind = (deps: {
     const taken = yield* deps.store.take({ source: source.id, listing, classify: classify({ source, store: deps.store }), at: deps.now() });
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({
-      shown: Effect.gen(() => source.showReceived({ isQueued: (key) => deps.store.isQueued(key), isAnswered: (key) => deps.store.isAnswered(key) })),
+      shown: Effect.gen(() => source.showReceived({
+        isQueued: (key) => deps.store.isQueued(key), isAnswered: (key) => deps.store.isAnswered(key),
+        timing: { now: deps.now, record: (read) => deps.store.recordRead(read) },
+      })),
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });
     return { queued: taken.length, notes: [...listing.notes, ...(shown.changed === 0 ? [] : [`${shown.changed} 👀 changed`]), ...shown.failed].map((n) => `${source.id}: ${n}`) };

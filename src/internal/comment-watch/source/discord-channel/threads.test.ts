@@ -71,8 +71,11 @@ const stepRecords = (folder: string, step: string) => (rows(folder, "SELECT 1 FR
   : rows<{ outcome: string; reason: string }>(folder, `SELECT outcome, reason FROM step_runs WHERE step = '${step}' AND outcome IS NOT NULL ORDER BY id`));
 const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, async () => await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow)) === 0);
 
+const messageTime = Date.parse('2026-12-15T10:00:00Z') / 1000;
+const instantFooter = '**Read**: 3s\n**Agentic**: 0s\n**Total**: 0s';
+
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
-const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => Date.now() / 1000) => {
+const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => messageTime + 3) => {
   const source = sourceOn(discord);
   const told = new FakeT3();
   const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now });
@@ -99,6 +102,139 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
 
 // ------------------------------------------------------------------------------------------------------------- tests
 
+const footer = '**Read**: 3s\n**Agentic**: 12s\n**Total**: 18s';
+
+test('a plan uses its redraft dispatch and the original receipt, with no timing in the draft or style check', async () => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  jev.fragmentsIn.add('All green.');
+  let seconds = 3;
+  const now = () => messageTime + seconds;
+  const { watch, told, find, reply } = await watching(discord, jev, scratch('redraft'), now);
+  const asked = discord.say({ text: `<@${BOT.id}> rename it` });
+  // The reaction's round trip must not count toward Read.
+  discord.faults.push({ on: (r) => {
+    if (r.method === 'PUT') seconds = 4;
+    return false;
+  }, does: 'unreachable' });
+  await find();
+  await until('the first dispatch', () => told.keys().length === 1);
+  await idle(watch, 'Deliver comments');
+  const key = told.keys()[0]!;
+  seconds = 5;
+  const draft = '**Plan**\n- All green.';
+  expect(await reply(key, draft)).toHaveProperty('refused');
+  seconds = 7;
+  await watch.deliver();
+  await until('the redraft dispatch', () => told.woken.length === 2);
+  await idle(watch, 'Deliver comments');
+  expect(told.woken[1]!.message).not.toContain('**Read**');
+  seconds = 19;
+  const plan = '**Plan**\n- I will rename it.';
+  // Time spent starting the thread belongs to Total, outside Agentic.
+  discord.faults.push({ on: (r) => {
+    if (r.method === 'POST' && r.url.endsWith('/threads')) seconds = 21;
+    return false;
+  }, does: 'unreachable' });
+  expect(await reply(key, plan)).toHaveProperty('posted');
+  expect(jev.asked).toEqual([draft, plan]);
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe(`🤖: ${plan}\n\n${footer}`);
+  discord.react({ message: discord.posted[0]!.id, by: ALEX, emoji: '👍' });
+  await find();
+  await until('the approval', () => told.woken.length === 3);
+  await idle(watch, 'Deliver comments');
+  expect(told.woken[2]!.message).toContain('plan approved');
+  expect(discord.posted).toHaveLength(1);
+  const approval = told.keys().at(-1)!;
+  seconds = 22;
+  expect(await reply(approval, workerStatus())).toHaveProperty('posted');
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe('🤖: Plan is approved, working on it...');
+  seconds = 31;
+  expect(await reply(approval, completion('I renamed it.'))).toHaveProperty('posted');
+  expect(jev.asked).toEqual([draft, plan, evidence('I renamed it.')]);
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe(
+    `🤖: ${evidence('I renamed it.')}\n\n**Read**: unknown\n**Agentic**: 10s\n**Total**: 10s`,
+  );
+  expect(discord.posted).toHaveLength(3);
+}, 60_000);
+
+test.each([
+  { fault: 'lost', part: 'footer', earlier: false },
+  { fault: 'unreachable', part: 'footer', earlier: false },
+  { fault: 'lost', part: 'link and footer', earlier: false },
+  { fault: 'unreachable', part: 'link and footer', earlier: false },
+  { fault: 'lost', part: 'body', earlier: true },
+  { fault: 'unreachable', part: 'body', earlier: true },
+  { fault: 'unreachable', part: 'footer', earlier: true },
+] as const)('a restart sends only missing parts when the $part is $fault, earlier identical reply: $earlier', async ({ fault, part, earlier }) => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  let seconds = 3;
+  const now = () => messageTime + seconds;
+  const folder = scratch('retry');
+  const { watch, source, told, find } = await watching(discord, jev, folder, now);
+  const asked = discord.say({ text: `<@${BOT.id}> write it out` });
+  await find();
+  await until('dispatch', () => told.keys().length === 1);
+  await idle(watch, 'Deliver comments');
+  const key = told.keys()[0]!;
+  // At the limit a cut at the last space would split this Markdown link inside its label.
+  const lead = `- I wrote ${'x'.repeat(1970)}`;
+  const link = '[the release notes](<https://example.org/notes>).';
+  const text = part === 'link and footer' ? `${lead} ${link}` : `${lead}.`;
+  const body = `🤖: ${part === 'link and footer' ? lead : text}`;
+  const tail = part === 'link and footer' ? `${link}\n\n${footer}` : footer;
+  if (earlier) {
+    discord.channels.set(asked, { channel: { id: asked, type: 11, guild_id: GUILD, parent_id: CHANNEL.id, owner_id: BOT.id, name: 'write it out' }, messages: [] });
+    for (const content of [body, tail, body]) discord.say({ channel: asked, by: BOT_AUTHOR, text: content });
+  }
+  seconds = 15;
+  const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
+  expect(result).toHaveProperty('id');
+  seconds = 21;
+  const interrupted = part === 'body' ? body : tail;
+  discord.faults.push({ on: async (r) => r.method === 'POST' && r.url.endsWith('/messages') &&
+    (await r.json() as { content: string }).content === interrupted, does: fault });
+  await watch.post();
+  await until('the failed post', () => stepRecords(folder, 'Post').length > 0);
+  await idle(watch, 'Post reply');
+  expect(discord.posted).toHaveLength((part === 'body' ? 0 : 1) + (fault === 'lost' ? 1 : 0));
+  const first = discord.posted[0]?.id;
+  expect(rows(folder, 'SELECT posted_post FROM comment_posts')).toEqual([{ posted_post: null }]);
+  expect(rows(folder, 'SELECT part, post FROM comment_reply_parts')).toEqual(part === 'body' ? [] : [{ part: 0, post: first }]);
+  open.splice(open.indexOf(watch), 1);
+  await watch.stop();
+  seconds += 90;
+  const restarted = await watching(discord, jev, folder, now);
+  const made = await restarted.reply(key, text);
+  expect(discord.posted).toHaveLength(2);
+  expect(made).toEqual({ posted: `https://discord.com/channels/${GUILD}/${asked}/${first ?? discord.posted[0]!.id}` });
+  expect(await restarted.reply(key, text)).toEqual(made);
+  const parts = discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content);
+  expect(parts).toEqual(earlier ? [body, tail, body, body, tail] : [body, tail]);
+  expect(discord.posted.map((p) => p.body)).toEqual([body, tail].map((content) => ({ content, flags: 4, allowed_mentions: { parse: [] } })));
+  expect(rows(folder, 'SELECT part, post FROM comment_reply_parts ORDER BY part')).toEqual(discord.posted.map((p, index) => ({ part: index, post: p.id })));
+  expect(jev.asked).toEqual([text]);
+}, 60_000);
+
+test('Read stays unknown without a usable message timestamp or a confirmed 👀', async () => {
+  const discord = new FakeDiscord();
+  const { watch, told, find, reply } = await watching(discord);
+  const messages = ['absent', 'null', 'invalid', 'future', 'failed'].map((label) => discord.say({ text: `<@${BOT.id}> ${label}` }));
+  delete discord.message(messages[0]!)!.timestamp;
+  discord.message(messages[1]!)!.timestamp = null;
+  discord.message(messages[2]!)!.timestamp = '0';
+  discord.message(messages[3]!)!.timestamp = '2026-12-15T10:00:04Z';
+  discord.faults.push({ on: (r) => r.method === 'PUT' && r.url.includes(messages[4]!), does: 'unreachable' });
+  await find();
+  await until('one delivery with all five comments', () => told.keys().length === messages.length);
+  await idle(watch, 'Deliver comments');
+  for (const message of messages) {
+    expect(await reply(commentKey({ channel: CHANNEL.id, message }), '- I checked it.')).toHaveProperty('posted');
+    expect(discord.messagesIn(message).at(-1)!.content).toBe('🤖: - I checked it.\n\n**Read**: unknown\n**Agentic**: 0s\n**Total**: 0s');
+  }
+}, 30_000);
+
 test('a message that mentions the bot gets a public thread started on it by the bot, and the reply is posted inside it', async () => {
   const discord = new FakeDiscord();
   const source = sourceOn(discord);
@@ -114,11 +250,12 @@ test('a message that mentions the bot gets a public thread started on it by the 
 
 test("Post reply's Remove notices step deletes Discord's notice in the channel that the bot started the thread", async () => {
   const discord = new FakeDiscord();
-  const { folder, find, reply } = await watching(discord);
+  const { folder, told, find, reply } = await watching(discord);
   const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
   await find();
+  await until('dispatch', () => told.keys().length === 1);
   expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
-  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: - It is green.']);
+  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual([`🤖: - It is green.\n\n${instantFooter}`]);
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.type === THREAD_CREATED)).toEqual([]);
   expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: '1 removed' }]);
 }, 30_000);
@@ -127,11 +264,12 @@ test("a 403 deleting the bot's notice is recorded without failing the reply", as
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   discord.faults.push({ on: (r) => r.method === 'DELETE', does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
-  const { folder, source, watch, find, reply } = await watching(discord);
+  const { folder, source, watch, told, find, reply } = await watching(discord);
   const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
   await find();
+  await until('dispatch', () => told.keys().length === 1);
   expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
-  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: - It is green.']);
+  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual([`🤖: - It is green.\n\n${instantFooter}`]);
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.type === THREAD_CREATED).length).toBe(1);
   expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: expect.stringContaining('0 removed; HTTP 403') }]);
   const [place] = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace) as ReadonlyArray<WatchedDiscordChannel>;
@@ -198,10 +336,11 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   const jev = new FakeJev();
   const fragment = 'Test successful.';
   jev.fragmentsIn.add(fragment);
-  const { folder, source, watch, find, reply } = await watching(discord, jev);
+  const { folder, source, watch, told, find, reply } = await watching(discord, jev);
   const posted = discord.say({ text: `<@${BOT.id}> is the build green?` });
   const refused = discord.say({ text: `<@${BOT.id}> test` });
   await find();
+  await until('both dispatches', () => told.keys().length === 2);
   expect([...discord.message(posted)!.bot_reactions, ...discord.message(refused)!.bot_reactions]).toEqual(['👀', '👀']);
   expect(await reply(commentKey({ channel: CHANNEL.id, message: posted }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
   const refusedKey = commentKey({ channel: CHANNEL.id, message: refused });
@@ -231,7 +370,7 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   expect(restarted.watch.store.isAnswered(refusedKey)).toBe(false);
   expect(await restarted.reply(refusedKey, '- It works.')).toMatchObject({ posted: expect.stringContaining(`/${refused}/`) });
   expect(restarted.watch.store.isAnswered(refusedKey)).toBe(true);
-  expect((await run(() => restarted.source.thread(event))).map((p) => p.text)).toEqual(['@clanker test', '🤖: - It works.']);
+  expect((await run(() => restarted.source.thread(event))).map((p) => p.text)).toEqual(['@clanker test', `🤖: - It works.\n\n${instantFooter}`]);
   await restarted.find();
   expect([...discord.message(refused)!.bot_reactions]).toEqual([]);
 }, 30_000);
@@ -575,7 +714,8 @@ test('one requester approves a plan, addendum, example and correction once throu
   expect(await second.reply(approval, completion('I changed the suffix.'))).toEqual(result);
   expect(second.watch.store.isAnswered(approval)).toBe(true);
   expect(rows(first.folder, 'SELECT * FROM comment_completions')).toMatchObject([{
-    work_id: approval, source: 'discord', run_id: 'run-1', post: discord.posted.at(-1)!.id,
+    work_id: approval, source: 'discord', ref: JSON.stringify({ channel: thread, message: planId, thread }),
+    run_id: 'run-1', post: discord.posted.at(-1)!.id,
     evidence: 'https://github.com/example/project/actions/runs/123',
   }]);
   for (const message of [planId, addendum]) discord.react({ message, emoji: '👍', by: ALEX });
@@ -673,7 +813,7 @@ test.each(['lost', 'unreachable'] as const)('a %s Discord response cannot duplic
     await idle(live.watch, 'Post reply');
     expect(await live.reply(key, text)).toHaveProperty('posted');
     expect(discord.posted).toHaveLength(index + 1);
-    expect(discord.posted[index]!.body).toMatchObject({ enforce_nonce: true, nonce: expect.stringMatching(/^[0-9a-f]{24}$/) });
+    expect(discord.posted[index]!.body).toMatchObject({ flags: 4, enforce_nonce: true, nonce: expect.stringMatching(/^[0-9a-f]{24}$/) });
   }
   expect(rows(folder, 'SELECT post FROM comment_completions')).toEqual([{ post: discord.posted[1]!.id }]);
   expect(jev.asked).toEqual([evidence('I renamed it.')]);

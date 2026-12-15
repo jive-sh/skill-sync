@@ -24,6 +24,41 @@ const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailu
 const take = (store: SqliteCommentStore, l: Listing, at = 1) => run(() => store.take({ source: 's', listing: l, classify: () => 'queued', at }));
 const keysOf = (store: SqliteCommentStore) => run(() => store.toDeliver()).flatMap((t) => run(() => store.undelivered(t)).map((u) => u.event.key));
 
+test('a replay keeps the first dispatch and each reply keeps the times available at its first send', () => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a', 'b'), 3);
+  const delivery = run(() => store.prepare({ target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 9 }));
+  run(() => store.recordTold({ id: delivery.id, at: 10 }));
+  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'first', at: 17 }));
+  const expected = Option.some({ maybeRead: Option.none(), receivedAt: 3, dispatchedAt: 5, repliedAt: 17, sendingAt: 21 });
+  expect(run(() => store.replyTiming({ id, at: 21 }))).toEqual(expected);
+  run(() => store.recordPosting({ id, thereBefore: [], at: 21 }));
+  run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));
+  const restarted = new SqliteCommentStore(db, held);
+  expect(run(() => restarted.replyTiming({ id, at: 120 }))).toEqual(expected);
+  const second = run(() => restarted.addPost({ key: 'b', purpose: 'reply', text: 'second', at: 121 }));
+  const read = { key: 'b', messageAt: 1, eyesAt: 4 };
+  run(() => restarted.recordRead(read));
+  run(() => restarted.recordRead({ ...read, eyesAt: 122 }));
+  expect(run(() => restarted.replyTiming({ id: second, at: 123 }))).toEqual(Option.some({
+    maybeRead: Option.some(read), receivedAt: 3, dispatchedAt: 5, repliedAt: 121, sendingAt: 123,
+  }));
+});
+
+test('legacy delivery and posting records cannot supply missing timestamps', () => {
+  const { store } = setUp();
+  take(store, listing('1', 'a'), 1);
+  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'old', at: 2 }));
+  run(() => store.recordTold({ id: delivery.id, at: 3 }));
+  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'original', at: 4 }));
+  expect(run(() => store.replyTiming({ id, at: 5 }))).toEqual(Option.none());
+  run(() => store.recordPosting({ id, thereBefore: [], at: 5 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 2 }));
+  expect(run(() => store.replyTiming({ id, at: 100 }))).toEqual(Option.none());
+});
+
 test('an event listed again is taken once, and the cursor moves', () => {
   const { store } = setUp();
   expect(take(store, listing('1', 'a', 'b', 'a'))).toEqual(['a', 'b']);

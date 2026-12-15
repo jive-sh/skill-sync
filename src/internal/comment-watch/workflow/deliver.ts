@@ -81,7 +81,8 @@ export const defineDeliver = (deps: {
   const tell = (target: string) => Effect.gen(function* () {
     const delivery = yield* store.untold(target);
     if (Option.isNone(delivery)) return 'nothing: it was told';
-    yield* pipe(Effect.gen(() => deps.told.tell(delivery.value)), Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))));
+    const beforeSend = Effect.gen(() => store.recordDispatch({ id: delivery.value.id, at: now() }));
+    yield* pipe(Effect.gen(() => deps.told.tell({ ...delivery.value, beforeSend })), Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))));
     yield* store.recordTold({ id: delivery.value.id, at: now() });
     console.log(`[comment watch] delivered ${delivery.value.id}`);
     return delivery.value.id;

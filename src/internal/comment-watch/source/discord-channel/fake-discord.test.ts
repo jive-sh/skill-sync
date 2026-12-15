@@ -25,6 +25,7 @@ const BOT_USER = { ...BOT, global_name: null, bot: true };
 export interface FakeMessage {
   id: string;
   channel_id: string;
+  timestamp?: string | null;
   type: number;
   content: string;
   author: { id: string; username: string; global_name: string | null; bot?: boolean };
@@ -75,6 +76,7 @@ export class FakeDiscord extends FakeService {
     const id = String(this.next++);
     messages.push({
       id, channel_id: channel, type: replied === undefined ? 0 : 19, content: input.text, author: input.by ?? ALEX, mentions: users,
+      timestamp: '2026-12-15T10:00:00.000000+00:00',
       ...(replied === undefined ? {} : { message_reference: { message_id: replied.id } }), bot_reactions: new Set(),
     });
     return id;
@@ -213,7 +215,7 @@ export class FakeDiscord extends FakeService {
     return {
       id: message.id, channel_id: message.channel_id, type: message.type, content: readable ? message.content : '', author: message.author,
       mentions: message.mentions, mention_roles: [], mention_everyone: false, attachments: [], embeds: [], pinned: false, tts: false,
-      timestamp: '2026-12-15T10:00:00.000000+00:00', edited_timestamp: null, flags: 0, components: [],
+      timestamp: message.timestamp, edited_timestamp: null, flags: 0, components: [],
       ...(emoji.size === 0 ? {} : { reactions: [...emoji].map((name) => {
         const count = (message.bot_reactions.has(name) ? 1 : 0) + (message.reactions_by?.get(name)?.length ?? 0);
         return { count, me: message.bot_reactions.has(name), me_burst: false, emoji: { id: null, name }, burst_colors: [], count_details: { burst: 0, normal: count } };

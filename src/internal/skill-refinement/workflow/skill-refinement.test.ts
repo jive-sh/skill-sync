@@ -110,7 +110,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, fakeWriter),
       // The server holds what this copy last wrote: the skill's own latest edit, as after a push.
-      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
   );
   await service.runtime.runPromise(Effect.void);
@@ -157,7 +157,7 @@ test('a case his newer words contradict is retired with his quote, never tested 
   fs.writeFileSync(path.join(cases, 'case-02.json'), JSON.stringify({ ...old, his_reaction: 'CONTRADICTED: just tell me' }));
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
-    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   await service.runtime.runPromise(Effect.void);
   await service.turn();
@@ -285,7 +285,7 @@ test('an item whose current skill fails its own case installs the candidate that
   } };
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
-    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
   try {
@@ -301,7 +301,7 @@ test('an item 0.10.4 to 0.14.0 held because its current skill failed its own cas
   const folders = setUp('held-by-0.10.4');
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
-    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const item = '2026-11-17T00-00-00-reply-first';
   const task = { workflow: WORKFLOW, item };
@@ -415,7 +415,7 @@ const roundsService = (input: { readonly folders: WorkflowFolders } & RoundsSett
   Layer.mergeAll(
     Layer.succeed(Jev, fakeJev),
     Layer.succeed(Writer, roundsWriter(input)),
-    SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+    SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
   ),
 );
 
@@ -624,7 +624,7 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
     Layer.mergeAll(Layer.succeed(Jev, judge), Layer.succeed(Writer, writer), SkillFilesLive({
       root: folders.skills,
       syncedNames: () => new Set(fs.readdirSync(folders.skills)),
-      syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }],
+      syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }],
     })),
   );
   try {
@@ -668,7 +668,7 @@ const editingService = (input: { readonly folders: WorkflowFolders; readonly edi
   Layer.mergeAll(
     Layer.succeed(Jev, fakeJev),
     Layer.succeed(Writer, editingWriter({ skillFile: path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md'), edit: input.edit })),
-    SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+    SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
   ),
 );
 
@@ -718,7 +718,7 @@ test('an item that hit a usage limit waits until the reset the limit states, the
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, limitedWriter),
-      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
   );
   await service.runtime.runPromise(Effect.void);
@@ -764,7 +764,7 @@ test('an item no writer could take stays held through skill edits until a writer
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, writers.writer),
-      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }] }),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }] }),
     ),
     () => false,
     writers,
@@ -813,7 +813,7 @@ const droppingJudge = (folders: ReturnType<typeof setUp>, dropped: number) => {
   } };
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
-    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   return { service, retries };
 };
@@ -873,7 +873,7 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, writers.writer),
-      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
+      SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
     () => false,
     writers,
@@ -990,7 +990,7 @@ test('a section one machine placed a case in is read by another machine from the
 /** The synced list as the server would hold it after a push: every skill folder here, last edited when its SKILL.md was. */
 const everySkillListed = (folders: WorkflowFolders) => async () => fs.readdirSync(folders.skills)
   .filter((d) => fs.existsSync(path.join(folders.skills, d, 'SKILL.md')))
-  .map((name) => ({ name, files: 3, editedAt: fs.statSync(path.join(folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' }));
+  .map((name) => ({ name, files: 3, words: 100, editedAt: fs.statSync(path.join(folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' }));
 
 /** A writer whose Draft writes `candidate` as its one candidate, whose replies all read well, and whose judge is `fakeWriter`'s. */
 const drafting = (candidate: Record<string, unknown>): IWriter => ({ *write(input) {

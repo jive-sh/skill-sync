@@ -8,6 +8,7 @@ import { loadSettings } from "./config";
 import { DaemonFailed } from "./control";
 import { DaemonControl, type DaemonError, type IDaemonControl } from "./daemon-control/interface";
 import type { WatchChange } from "./comment-watch/settings";
+import type { ListedSkill } from "./wire";
 import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
 import { watchingLines } from "./comment-watch/watched";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
@@ -69,7 +70,7 @@ export const skillSync = Cli.make("skill-sync", {
       for (const skill of skills) {
         const detail = skill.editedAt === null
           ? "no files yet"
-          : `${skill.files} ${skill.files === 1 ? "file" : "files"}, last edited ${new Date(skill.editedAt).toLocaleString()} on ${skill.editedBy}`;
+          : `${wordsOf(skill)}${skill.files} ${skill.files === 1 ? "file" : "files"}, last edited ${new Date(skill.editedAt).toLocaleString()} on ${skill.editedBy}`;
         yield* Effect.log(`${skill.name.padEnd(width)}  ${detail}`);
       }
     },
@@ -248,6 +249,10 @@ function report(error: { readonly message: string }): Effect.Effect<never, Cli.C
     return yield* new Cli.CliError({ message: error.message, exitCode: 1 });
   });
 }
+
+/** The word count `list` leads a skill's line with: none from a service that predates it. */
+const wordsOf = (skill: ListedSkill): string =>
+  skill.words === undefined ? "" : skill.words === null ? "no SKILL.md, " : `${skill.words.toLocaleString()} words, `;
 
 /**
  * Runs `use` against the daemon. If none is listening (stopped, or never started since the install) this

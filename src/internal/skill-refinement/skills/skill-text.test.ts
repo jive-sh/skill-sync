@@ -28,7 +28,7 @@ const skillsFolder = (name: string, editedAt: Date) => {
 };
 
 /** The synced list holding the skill, last edited at `at` on `machine`. */
-const listed = (at: Date, machine: string): SyncedSkills => async () => [{ name: 'jive', files: 15, editedAt: at.getTime(), editedBy: machine }];
+const listed = (at: Date, machine: string): SyncedSkills => async () => [{ name: 'jive', files: 15, words: 100, editedAt: at.getTime(), editedBy: machine }];
 
 const NO_WAIT = { tries: 0, interval: '0 millis' } as const;
 
@@ -117,7 +117,7 @@ test('the same install written twice, as after a changed skill, adds one history
 
 test("the synced list gives a skill's last edit and its machine, and none for a skill with no files", () => {
   const at = new Date('2026-11-16T19:51:05-08:00');
-  const skills = [{ name: 'effect', files: 10, editedAt: 1, editedBy: 'y' }, { name: 'jive', files: 15, editedAt: at.getTime(), editedBy: 'rose' }, { name: 'new', files: 0, editedAt: null, editedBy: null }];
+  const skills = [{ name: 'effect', files: 10, words: 100, editedAt: 1, editedBy: 'y' }, { name: 'jive', files: 15, words: 100, editedAt: at.getTime(), editedBy: 'rose' }, { name: 'new', files: 0, words: null, editedAt: null, editedBy: null }];
   expect(syncedEditOf(skills, 'jive')).toMatchObject({ at: at.getTime(), machine: 'rose' });
   expect(syncedEditOf(skills, 'new')).toBeNull();
   expect(syncedEditOf([], 'jive')).toBeNull();

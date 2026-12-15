@@ -13,8 +13,8 @@ import type { ListedSkill } from "./wire";
  */
 
 const listed: ReadonlyArray<ListedSkill> = [
-  { name: "jive", files: 0, editedAt: null, editedBy: null },
-  { name: "senior-swe", files: 1, editedAt: Date.UTC(2026, 10, 1), editedBy: "rose" },
+  { name: "jive", files: 0, words: null, editedAt: null, editedBy: null },
+  { name: "senior-swe", files: 1, words: 17196, editedAt: Date.UTC(2026, 10, 1), editedBy: "rose" },
 ];
 
 function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
@@ -77,8 +77,10 @@ test("list lines up the names and says when a skill has no files yet", async () 
   const { stdout } = await invoke(["list"]);
   const [first, second] = stdout.split("\n");
   expect(first).toBe("jive        no files yet");
-  expect(second).toStartWith("senior-swe  1 file, last edited ");
+  expect(second).toStartWith(`senior-swe  ${(17196).toLocaleString()} words, 1 file, last edited `);
   expect(second).toEndWith(" on rose");
+  const older = (await invoke(["list"], fakeDaemon({ *listSyncedSkills() { return [{ name: "effect", files: 2, editedAt: 1, editedBy: "rose" }]; } }))).stdout;
+  expect(older).toStartWith("effect  2 files, last edited ");
   expect((await invoke(["list"], fakeDaemon({ *listSyncedSkills() { return []; } }))).stdout)
     .toBe("No skills sync yet; tick them at https://skill-sync.jive.sh/\n");
 });

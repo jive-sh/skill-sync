@@ -127,6 +127,11 @@ export interface ListedSkill {
   readonly name: string;
   /** Live files on the server; zero for a skill ticked before any machine has pushed it. */
   readonly files: number;
+  /**
+   * Words in its SKILL.md as the server holds it, the part an agent loads; null before a machine has pushed one.
+   * Absent from a service that predates the count, so a daemon released first still lists.
+   */
+  readonly words?: number | null;
   /** The latest edit of any of its files, and the display name of the machine it came from; null with no files. */
   readonly editedAt: number | null;
   readonly editedBy: string | null;

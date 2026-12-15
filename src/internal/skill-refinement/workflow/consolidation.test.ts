@@ -86,7 +86,7 @@ const consolidate = async (input: { readonly folders: WorkflowFolders; readonly 
     { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', ...GRADES, intakes: [intakeFolder(input.folders)], consolidateAfterInstalls: 1 },
     Layer.mergeAll(Layer.succeed(Jev, input.jev ?? jev), Layer.succeed(Writer, input.writer), SkillFilesLive({
       root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)),
-      syncedSkills: async () => fs.readdirSync(input.folders.skills).map((name) => ({ name, files: 3, editedAt: fs.statSync(path.join(input.folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' })),
+      syncedSkills: async () => fs.readdirSync(input.folders.skills).map((name) => ({ name, files: 3, words: 100, editedAt: fs.statSync(path.join(input.folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' })),
     })),
   );
   const records = () => (fs.existsSync(consolidationsFolder(input.folders)) ? fs.readdirSync(consolidationsFolder(input.folders)) : []);

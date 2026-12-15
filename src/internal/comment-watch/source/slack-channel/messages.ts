@@ -3,6 +3,7 @@ import { keyOf } from '../../key';
 import { isAgents, isPlan, isReceipt, ownWords } from '../../protocol';
 import { verdictOfEmoji, verdictOfText, type Said } from '../../verdicts';
 import { firstBlockId, postedText, type Bot, type Message } from './api';
+import type { SlackChannelSettings } from './settings';
 
 export const mine = (input: { message: Message; bot: Bot }) =>
   input.message.user === input.bot.id || input.message.bot_id === input.bot.botId;
@@ -29,14 +30,15 @@ export const wordsOf = (input: { message: Message; bot: Bot; tag: string }) =>
     .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 
 // Slack threads identify only the root. Bind the plan to the exact request it answers without exposing the project ID.
-export const planBlockId = (input: { project: string; request: string; text: string }) =>
-  `${input.request}/${keyOf({ of: JSON.stringify({ project: input.project, request: input.request }), id: input.text })}`;
+type Watch = Pick<SlackChannelSettings, 'project' | 'watchId' | 'generation'>;
+export const planBlockId = ({ project, watchId, generation, request, text }: Watch & { request: string; text: string }) =>
+  `${request}/${keyOf({ of: JSON.stringify({ project, watchId, generation, request }), id: text })}`;
 
 /** Include earlier posts for context, but only people writing from the first mention onward give orders. */
 export const conversation = (input: {
-  messages: ReadonlyArray<Message>; bot: Bot; project: string; tag: string; start: Option.Option<string>; after: string;
+  messages: ReadonlyArray<Message>; bot: Bot; watch: Watch; tag: string; start: Option.Option<string>; after: string;
 }) => {
-  const { bot, tag, after, project } = input;
+  const { bot, tag, after, watch } = input;
   let start = input.start;
   const posts: Said<Message>[] = [];
   const authors = new Map<string, string>();
@@ -56,7 +58,7 @@ export const conversation = (input: {
         if (Option.isSome(id)) {
           const request = id.value.split('/')[0]!;
           const author = authors.get(request);
-          if (author && id.value === planBlockId({ project, request, text })) requesters.set(message, author);
+          if (author && id.value === planBlockId({ ...watch, request, text })) requesters.set(message, author);
         }
       }
     } else if (role === 'order') {

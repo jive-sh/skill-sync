@@ -2,6 +2,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
+import { replyId } from '../../key';
 import { changeSettings, readSettings } from '../../settings';
 import { watchedPlace, watchingLines } from '../../watched';
 import { afterRead } from '../../watching';
@@ -174,7 +175,7 @@ test.each([
   slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
   const decision = (await read())[0]!;
   const receipt = await run(() => source.reply(decision, '🤖: - I renamed the tab.'));
-  const completed = { ...decision, post: receipt.post, source: source.id, marked: false };
+  const completed = { ...decision, post: receipt.post, source: source.id, marked: false, verifiedPost: replyId(decision.key, receipt.text) };
   const before = slack.requests.length;
   Object.assign(slack.channel, change);
   const refused = async <A, E>(action: () => Effect.fn.Return<A, E>) =>
@@ -266,6 +267,49 @@ test('Slack withholds approval while it omits the identity behind an opposing re
   });
   expect(await read()).toEqual([]);
   expect(slack.faults).toHaveLength(0);
+});
+
+test('a missing Slack account cannot be mistaken for a bot veto or cached as one', async () => {
+  const { slack, source, read } = setup();
+  await read();
+  slack.say({ text: MENTION + ' rename' });
+  const request = (await read())[0]!;
+  await run(() => source.reply(request, plan));
+  const ts = slack.messages.at(-1)!.ts;
+  slack.reactors({ ts, name: '+1' }).add('UPERSON');
+  slack.reactors({ ts, name: '-1' }).add('UUNKNOWN');
+  slack.faults.push({ on: (r) => new URL(r.url).searchParams.get('user') === 'UUNKNOWN',
+    does: { answer: () => Response.json({ ok: false, error: 'user_not_found' }) } });
+  expect(await read()).toEqual([]);
+  expect((await read()).map((e) => e.kind)).toEqual(['plan rejected']);
+});
+
+test.each(['reaction', 'yes'])('returning to the original Slack project never revives an old %s vote', async (vote) => {
+  const slack = new FakeSlack();
+  const file = path.join(root, crypto.randomUUID());
+  Effect.runSync(saveSlackTokens({ file, tokens }));
+  const settings = file + '.json';
+  fs.writeFileSync(settings, '{}');
+  const redirect = (project: string) => {
+    Effect.runSync(changeSettings(settings, { action: 'watch', kind: 'slack', channel: CHANNEL, project }));
+    return slack.source(file, project, Effect.runSync(readSettings(settings)).sources.filter(isSlackChannel));
+  };
+  const first = redirect('A');
+  const baseline = await run(() => first.newSince(Option.none()));
+  const rootTs = slack.say({ text: MENTION + ' rename' });
+  const old = await run(() => first.newSince(Option.some(baseline.cursor)));
+  await run(() => first.reply(old.events[0]!.event, plan));
+  redirect('B');
+  if (vote === 'reaction') slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  else slack.say({ thread_ts: rootTs, text: 'yes' });
+  const again = redirect('A');
+  slack.say({ thread_ts: rootTs, text: 'Propose it again' });
+  const next = await run(() => again.newSince(Option.some(old.cursor)));
+  expect(next.events.map((e) => e.event.text)).toEqual(['Propose it again']);
+  await run(() => again.reply(next.events[0]!.event, plan));
+  slack.say({ thread_ts: rootTs, text: 'yes' });
+  const current = await run(() => again.newSince(Option.some(next.cursor)));
+  expect(current.events.map((e) => e.event.kind)).toEqual(['plan approved']);
 });
 
 test.each(['reaction', 'yes'])('redirecting Slack before the first plan read blocks an old %s approval but keeps new requests', async (vote) => {
@@ -379,7 +423,14 @@ test.each(['yes', 'reaction'])('a verified %s approval marks only the specific S
   expect(decision.kind).toBe('plan approved');
   const receipt = await run(() => source.reply(decision, '🤖: - I renamed the tab.'));
   await run(() => source.reply(event, plan + ' Again.'));
-  const completed = { ...decision, post: receipt.post, source: source.id, marked: false };
+  const completed = { ...decision, post: receipt.post, source: source.id, marked: false, verifiedPost: replyId(decision.key, receipt.text) };
+  for (const index of [slack.messages.findIndex((m) => m.ts === original), slack.messages.length - 2]) {
+    const kept = slack.messages[index]!;
+    slack.messages[index] = { ...kept, blocks: [], text: kept.text + ' Edited.' };
+    expect(Result.isFailure(await Effect.runPromise(Effect.result(Effect.gen(() => source.markPlan(completed)))))).toBe(true);
+    slack.messages[index] = kept;
+  }
+  expect(slack.requests.some((r) => r.url.endsWith('/reactions.add'))).toBe(false);
   await run(() => source.markPlan(completed));
   await run(() => source.markPlan(completed));
   const writes = slack.requests.filter((r) => r.url.endsWith('/reactions.add'));

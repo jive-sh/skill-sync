@@ -82,7 +82,7 @@ export class FakeSlack extends FakeService {
     }
     if (method === 'users.info') return Response.json({ ok: true, user: { is_bot: query.get('user') === 'UROBOT' } });
     if (method === 'reactions.get') {
-      const reactions = [...(this.reactions.get(query.get('timestamp')!) ?? [])].map(([name, users]) => ({ name, users: [...users] }));
+      const reactions = [...(this.reactions.get(query.get('timestamp')!) ?? [])].map(([name, users]) => ({ name, users: [...users], count: users.size }));
       return Response.json({ ok: true, message: { reactions } });
     }
     if (method === 'reactions.add' || method === 'reactions.remove') {

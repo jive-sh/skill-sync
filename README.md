@@ -411,6 +411,9 @@ Choose channels and a T3 project with that access in mind.
    message link also works. Watching the channel again with another T3 project redirects new messages.
    The first Slack section block identifies the request and binds the plan to its text and project. If the
    request is missing, the binding is missing or the project changes, the bot requires a new plan for approval.
+   Redirecting keeps the reading position but invalidates old plans, even if you switch back to the same project.
+   Before dispatching work, retrying a delivery or accepting a worker report, the daemon checks the original
+   workspace, bot, channel, project and watch. It drops stale items and keeps valid items in the same delivery.
    Use `skill-sync unwatch slack C123ABC` to stop. Tab after `unwatch slack` lists watched channel IDs.
    Each new watch has its own ID. Rewatching starts at the first successful read, even if you removed the last
    channel. The daemon skips messages from the gap and requires a new mention to resume an old thread.
@@ -422,6 +425,7 @@ It spaces requests, respects HTTP 429 `Retry-After` and checks changed threads p
 per channel in rotation on each turn. It also checks older history one page per turn for new mentions in older threads.
 Busy channels and old threads can take multiple turns. Slack can omit some [reactor IDs](https://docs.slack.dev/reference/methods/reactions.get/).
 The bot withholds reaction approval when it cannot identify the requester’s 👍 or someone behind a 👎.
+It retries unresolved account lookups on the next read and ignores confirmed bots.
 The requester can still give a typed verdict.
 
 **Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
@@ -564,6 +568,8 @@ or an interrupt request cannot safely authorize another worker.
 The read-only SQLite view `comment_completions` joins the work ID, source and original reference to the verified run,
 commit, evidence and exact posted reply. For Discord, `ref` contains the channel, original plan message and optional
 thread. For Slack, it identifies the workspace, bot, channel, thread root and original plan message.
+Before adding ✅, the daemon compares both Slack messages with the saved fingerprints of the approved plan
+and the verified reply. A missing or changed message leaves the plan unmarked.
 No row appears for a claim, an unchecked result, a rejected draft or an unconfirmed post.
 
 **Checking it.** `skill-sync watching` asks the running daemon what it is really watching, whatever the file says now:

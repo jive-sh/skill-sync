@@ -4,14 +4,16 @@ import { Target, type CompletedPlan, type ThreadActivity } from '../source/inter
 import { WatchStoreError, type ISettlements } from './interface';
 
 // Approval owns the view. Neither a reply's words nor a settlement checkpoint can create a receipt.
-const receipts = `SELECT v.work_id, v.source, v.ref, v.post, v.posted_at, c.target, s.marked_at, s.finished_at
+const receipts = `SELECT v.work_id, v.source, v.ref, v.post, v.posted_at, c.target, s.marked_at, s.finished_at, a.verified_post
   FROM comment_completions v JOIN comments c ON c.key = v.work_id AND c.source = v.source AND c.ref = v.ref
+  JOIN discord_attempts a ON a.key = v.work_id AND a.run = v.run_id
   LEFT JOIN comment_settlements s ON s.work_id = v.work_id AND s.post = v.post
   WHERE c.kind = 'plan approved' AND c.found = 'queued' AND v.posted_at IS NOT NULL
     AND length(trim(v.post)) > 0 AND length(trim(v.url)) > 0 AND length(trim(v.run_id)) > 0
     AND length(trim(v.commit_url)) > 0 AND length(trim(v.evidence)) > 0`;
 
 interface Receipt {
+  verified_post: string;
   work_id: string;
   source: string;
   ref: string;
@@ -57,6 +59,7 @@ export class SqliteSettlements implements ISettlements {
   *get(key: string): Effect.fn.Return<Option.Option<CompletedPlan>, WatchStoreError> {
     return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.receipt.get(key)), (r) => ({
       key, source: r.source, ref: r.ref, post: r.post, target: targetOf(r.target), marked: r.marked_at !== null,
+      ...(r.source === 'slack' ? { verifiedPost: r.verified_post } : {}),
     })));
   }
 

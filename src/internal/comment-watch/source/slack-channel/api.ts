@@ -25,7 +25,7 @@ const Message = Schema.Struct({
   ts: Timestamp, thread_ts: Schema.optionalKey(Timestamp), latest_reply: Schema.optionalKey(Timestamp),
   user: Schema.optionalKey(Schema.String), bot_id: Schema.optionalKey(Schema.String), app_id: Schema.optionalKey(Schema.String),
   subtype: Schema.optionalKey(Schema.String), text: Schema.optionalKey(Schema.String),
-  blocks: Schema.optionalKey(Schema.Array(Schema.Unknown)),
+  blocks: Schema.optionalKey(Schema.Array(Schema.Unknown)), edited: Schema.optionalKey(Schema.Unknown),
 });
 export type Message = typeof Message.Type;
 const Page = Schema.Struct({
@@ -151,16 +151,17 @@ export class SlackApi {
     return result.message.reactions ?? [];
   }
 
-  *person(user: string): Effect.fn.Return<boolean, SourceFailure> {
-    if (user === 'USLACKBOT' || !/^[UW][A-Z0-9]+$/.test(user)) return false;
+  *person(user: string): Effect.fn.Return<boolean | 'unknown', SourceFailure> {
+    if (user === 'USLACKBOT') return false;
+    if (!/^[UW][A-Z0-9]+$/.test(user)) return 'unknown';
     const known = this.people.get(user);
     if (known !== undefined) return known;
     const human = yield* pipe(
       Effect.gen(() => this.call({ method: 'users.info', query: { user }, schema: User })),
       Effect.map((found) => !found.user.is_bot && !found.user.is_app_user),
-      Effect.catchTag('Refused', (e) => e.status === 404 ? Effect.succeed(false) : Effect.fail(e)),
+      Effect.catchTag('Refused', (e) => e.status === 404 ? Effect.succeed('unknown' as const) : Effect.fail(e)),
     );
-    this.people.set(user, human);
+    if (human !== 'unknown') this.people.set(user, human);
     return human;
   }
 

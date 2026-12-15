@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
 import { SqliteSettlements } from './settlements';
-import { keyOf } from '../key';
+import { keyOf, replyId } from '../key';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import { isWorkerSource, recoveryMessage, type Worker, type WorkerReport } from '../worker';
 import { SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
@@ -24,6 +24,10 @@ const SCHEMA = [
     id TEXT PRIMARY KEY, target_key TEXT NOT NULL, target TEXT NOT NULL, prepared_at REAL NOT NULL, told_at REAL
   )`,
   'CREATE INDEX IF NOT EXISTS comment_deliveries_untold ON comment_deliveries (target_key) WHERE told_at IS NULL',
+  `CREATE TABLE IF NOT EXISTS comment_withdrawals (
+    delivery TEXT NOT NULL REFERENCES comment_deliveries (id), key TEXT NOT NULL REFERENCES comments (key),
+    whole INTEGER NOT NULL, withdrawn_at REAL NOT NULL, PRIMARY KEY (delivery, key)
+  )`,
   `CREATE TABLE IF NOT EXISTS comment_posts (
     id TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES comments (key), purpose TEXT NOT NULL CHECK (purpose IN ('reply', 'acknowledgement', 'edit')), -- 'edit': a "Done in" from before 0.15.0, which edited the acknowledgement
     added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
@@ -86,7 +90,9 @@ const DELIVERABLE = `NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.k
 const ANSWERED = `SELECT key FROM comment_posts WHERE purpose <> 'acknowledgement' AND posted_post IS NOT NULL`;
 
 /** The drafts sent back and in no delivery yet, `c` their events, `p` their posts and `s` their verdicts: a FROM clause and its WHERE. */
-const SENT_BACK_UNTOLD = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOIN comments c ON c.key = p.key WHERE s.verdict = 'sent back' AND s.delivery IS NULL`;
+const SENT_BACK = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOIN comments c ON c.key = p.key WHERE s.verdict = 'sent back'`;
+const UNTOLD = 'told_at IS NULL AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.delivery = d.id AND w.whole = 1)';
+const recoveryId = (key: string, run: string) => keyOf({ of: key, id: run });
 
 /** A target's key: the same for the same one, whatever order its parts are in. */
 const targetKey = (t: Target) => keyOf({ of: t.kind, id: t.kind === 'project' ? t.id : t.url });
@@ -147,26 +153,36 @@ export class SqliteCommentStore implements ICommentStore {
       toDeliver: db.query<{ target_key: string }, []>(
         `SELECT target_key, MIN(at) AS first FROM (
            SELECT target_key, found_at AS at FROM comments c WHERE found = 'queued' AND delivery IS NULL AND ${DELIVERABLE}
-           UNION ALL SELECT target_key, prepared_at AS at FROM comment_deliveries WHERE told_at IS NULL
-           UNION ALL SELECT c.target_key, s.checked_at AS at FROM ${SENT_BACK_UNTOLD}
+           UNION ALL SELECT target_key, prepared_at AS at FROM comment_deliveries d WHERE ${UNTOLD}
+           UNION ALL SELECT c.target_key, s.checked_at AS at FROM ${SENT_BACK} AND s.delivery IS NULL
          ) GROUP BY target_key ORDER BY first`),
-      sentBack: db.query<SentBackRow, [string]>(`SELECT ${of}, p.id AS post_id, s.reasons FROM ${SENT_BACK_UNTOLD} AND c.target_key = ? ORDER BY s.checked_at, s.rowid`),
+      sentBack: db.query<SentBackRow, [string, string | null]>(`SELECT ${of}, p.id AS post_id, s.reasons FROM ${SENT_BACK} AND c.target_key = ? AND s.delivery IS ? ORDER BY s.checked_at, s.rowid`),
       sentBackInDelivery: db.query<{ id: string }, [string, string]>(`UPDATE comment_post_styles SET delivery = ? WHERE id = ? AND verdict = 'sent back' AND delivery IS NULL RETURNING id`),
       sentBackTold: db.query<{ id: string }, [string]>('SELECT id FROM comment_post_styles WHERE delivery = ?'),
       addStyle: db.query<null, [string, string, string, number]>('INSERT INTO comment_post_styles (id, verdict, reasons, checked_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
       sentBackCount: db.query<{ n: number }, [string]>(`SELECT COUNT(*) AS n FROM comment_post_styles s JOIN comment_posts p ON p.id = s.id WHERE p.key = ? AND s.verdict = 'sent back'`),
-      undelivered: db.query<{ key: string; source: string }, [string]>(`SELECT key, source FROM comments c WHERE target_key = ? AND found = 'queued' AND delivery IS NULL AND ${DELIVERABLE} ORDER BY found_at, rowid`),
+      undelivered: db.query<{ key: string; source: string }, [string, string | null]>(`SELECT key, source FROM comments c WHERE target_key = ? AND found = 'queued' AND delivery IS ? AND ${DELIVERABLE} ORDER BY found_at, rowid`),
       inDelivery: db.query<{ key: string }, [string, string]>(`UPDATE comments SET delivery = ? WHERE key = ? AND found = 'queued' AND delivery IS NULL RETURNING key`),
       prepare: db.query<null, [string, string, string, number]>('INSERT INTO comment_deliveries (id, target_key, target, prepared_at) VALUES (?, ?, ?, ?)'),
       untoldOne: db.query<{ id: string }, [string]>('SELECT id FROM comment_deliveries WHERE id = ? AND told_at IS NULL'),
-      untold: db.query<DeliveryRow, [string]>('SELECT id, target FROM comment_deliveries WHERE target_key = ? AND told_at IS NULL ORDER BY prepared_at LIMIT 1'),
+      untold: db.query<DeliveryRow, [string]>(`SELECT id, target FROM comment_deliveries d WHERE target_key = ? AND ${UNTOLD} ORDER BY prepared_at LIMIT 1`),
+      deliveryEvents: db.query<EventRow, [string, string]>(`SELECT ${of} FROM comments c WHERE c.delivery = ?
+        UNION SELECT ${of} FROM ${SENT_BACK} AND s.delivery = ?`),
+      recoveries: db.query<EventRow & { run: string }, [string]>(`SELECT ${of}, a.run FROM discord_attempts a
+        JOIN comments c ON a.key = c.key JOIN comment_deliveries d ON d.target_key = c.target_key
+        WHERE d.id = ? AND a.state = 'failed' AND c.source = 'slack'`),
+      withdrawn: db.query<{ key: string }, [string]>('SELECT key FROM comment_withdrawals WHERE delivery = ?'),
+      withdraw: db.query<null, [string, string, number, number]>(`INSERT INTO comment_withdrawals (delivery, key, whole, withdrawn_at)
+        VALUES (?, ?, ?, ?) ON CONFLICT (delivery, key) DO UPDATE SET whole = excluded.whole`),
       told: db.query<null, [number, string]>('UPDATE comment_deliveries SET told_at = ? WHERE id = ? AND told_at IS NULL'),
       keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?'),
       worker: db.query<Worker & { readonly claimed_at: number | null }, [string]>('SELECT * FROM discord_attempts WHERE key = ? ORDER BY attempt DESC LIMIT 1'),
       bound: db.query<{ key: string }, [string, string, string, string]>(
         'SELECT key FROM discord_attempts WHERE (thread = ? AND key <> ?) OR task = ? OR run = ? LIMIT 1'),
       assigned: db.query<{ key: string }, [string]>(
-        "SELECT key FROM comments WHERE key = ? AND kind = 'plan approved' AND delivery IS NOT NULL"),
+        `SELECT key FROM comments c WHERE key = ? AND kind = 'plan approved' AND delivery IS NOT NULL
+         AND (source <> 'slack' OR (EXISTS (SELECT 1 FROM comment_dispatches d WHERE d.delivery = c.delivery)
+           AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)))`),
       report: db.query<null, [string, number, string, string, string, string, string, string, string, number | null, number]>(
         `INSERT INTO discord_attempts (key, attempt, owner, task, node, provider, thread, run, state, claimed_at, reported_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key, attempt) DO UPDATE SET
@@ -280,12 +296,12 @@ export class SqliteCommentStore implements ICommentStore {
     return (yield* this.attempt('read what to deliver', () => this.sql.toDeliver.all())).map((r) => r.target_key);
   }
 
-  *undelivered(target: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError> {
-    return yield* this.attempt('read what to deliver', () => this.sql.undelivered.all(target).map((r) => ({ source: r.source, event: decodeEvent(this.held.read(heldEvent(r.key))) })));
+  *undelivered(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError> {
+    return yield* this.attempt('read what to deliver', () => this.sql.undelivered.all(target, delivery ?? null).map((r) => ({ source: r.source, event: decodeEvent(this.held.read(heldEvent(r.key))) })));
   }
 
-  *sentBack(target: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError> {
-    return yield* this.attempt('read the drafts sent back', () => this.sql.sentBack.all(target).map((r) => {
+  *sentBack(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError> {
+    return yield* this.attempt('read the drafts sent back', () => this.sql.sentBack.all(target, delivery ?? null).map((r) => {
       const owner = isWorkerSource(r.source) && r.kind === 'plan approved' ? this.sql.worker.get(r.key)?.owner : undefined;
       return {
         post: r.post_id, event: known(r), draft: this.held.read(heldPost(r.post_id)), reasons: decodePosts(r.reasons),
@@ -321,13 +337,39 @@ export class SqliteCommentStore implements ICommentStore {
     });
   }
 
+  *deliveryEvents(id: string) {
+    return yield* this.attempt('read the events in a delivery', () => {
+      const rows = this.sql.deliveryEvents.all(id, id);
+      // Recovery is a standalone delivery keyed by the failed run, not the approval's initial delivery.
+      if (!rows.length) {
+        const failed = this.sql.recoveries.all(id).find((r) => recoveryId(r.key, r.run) === id);
+        if (failed) rows.push(failed);
+      }
+      const withdrawn = new Set(this.sql.withdrawn.all(id).map((r) => r.key));
+      return rows.map((r) => ({ ...known(r), withdrawn: withdrawn.has(r.key) }));
+    });
+  }
+
+  *withdraw({ id, keys, whole, at }: { id: string; keys: ReadonlyArray<string>; whole: boolean; at: number }) {
+    yield* this.attempt('withdraw stale work', () => {
+      this.db.transaction(() => {
+        for (const key of keys) this.sql.withdraw.run(id, key, Number(whole), at);
+      }).immediate();
+      if (whole) this.releaseDelivery(id);
+    });
+  }
+
+  private releaseDelivery(id: string) {
+    for (const { key } of this.sql.keysTold.all(id)) this.held.remove(heldEvent(key));
+    for (const { id: post } of this.sql.sentBackTold.all(id)) this.held.remove(heldPost(post));
+    this.held.remove(heldMessage(id));
+  }
+
   *recordTold({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record a delivery', () => {
       this.sql.told.run(at, id);
       // It is told: their words are kept no longer.
-      for (const { key } of this.sql.keysTold.all(id)) this.held.remove(heldEvent(key));
-      for (const { id: post } of this.sql.sentBackTold.all(id)) this.held.remove(heldPost(post));
-      this.held.remove(heldMessage(id));
+      this.releaseDelivery(id);
     });
   }
 
@@ -357,7 +399,7 @@ export class SqliteCommentStore implements ICommentStore {
         worker.state, worker.state === 'running' ? at : null, at);
       if (worker.state === 'failed') {
         // A recovery is a new operation, retried under one delivery ID even after a lost webhook response.
-        const delivery = keyOf({ of: key, id: worker.run });
+        const delivery = recoveryId(key, worker.run);
         const message = recoveryMessage({ key, url: event.url, worker, delivery });
         this.held.write({ name: heldMessage(delivery), text: message });
         this.sql.prepare.run(delivery, targetKey(decodeTarget(event.target)), event.target, at);
@@ -390,7 +432,7 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   private keepPost({ key, purpose, text, at }: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): string {
-    const id = keyOf({ of: key, id: purpose === 'acknowledgement' ? purpose : `${purpose}\n${text}` });
+    const id = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : replyId(key, text);
     if (this.sql.post.get(id) === null) this.held.write({ name: heldPost(id), text });
     this.sql.addPost.run(id, key, purpose, at);
     return id;

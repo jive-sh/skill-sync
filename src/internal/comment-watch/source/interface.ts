@@ -115,6 +115,7 @@ export interface Removed { readonly removed: number; readonly failed: ReadonlyAr
 
 /** A verified implementation and the receipt for its exact completion reply. */
 export interface CompletedPlan {
+  readonly verifiedPost?: string;
   readonly key: string;
   readonly source: string;
   readonly target: Target;
@@ -136,6 +137,8 @@ export interface ThreadActivity {
 }
 
 export interface ICommentSource {
+  /** Revalidate a stored event against the current watch before handing off work. */
+  authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
   /** Ensure the bot's checkmark is on this plan. */
   markPlan?(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure>;
   /** Recheck current ownership, history and outstanding work before archiving. */

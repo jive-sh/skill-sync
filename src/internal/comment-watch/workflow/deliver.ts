@@ -82,8 +82,34 @@ export const defineDeliver = (deps: {
   const tell = (target: string) => Effect.gen(function* () {
     const delivery = yield* store.untold(target);
     if (Option.isNone(delivery)) return 'nothing: it was told';
+    const { id } = delivery.value;
+    let { message } = delivery.value;
+    // Check here, not only in Prepare: a saved delivery or a failed worker's recovery can outlive its watch.
+    const items = yield* store.deliveryEvents(id);
+    const stale = new Set<string>();
+    for (const event of items) {
+      if (event.source !== 'slack') continue;
+      const source = deps.sources.find((s) => s.id === event.source);
+      if (event.withdrawn || !source?.authorize) { stale.add(event.key); continue; }
+      const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));
+      if (Result.isFailure(allowed)) {
+        const error = allowed.failure;
+        if (error._tag !== 'Refused') return yield* Effect.fail(new OutsideServiceUnavailable({ service: error.service, reason: error.reason }));
+        stale.add(event.key);
+      }
+    }
+    if (stale.size) {
+      const whole = stale.size === items.length;
+      yield* store.withdraw({ id, keys: [...stale], whole, at: now() });
+      if (whole) return 'nothing: watch changed';
+      // A lost webhook response may mean T3 has already accepted this batch. Keep its replay ID.
+      const events = (yield* store.undelivered(target, id)).filter(({ event }) => !stale.has(event.key)).map(({ event, source }) =>
+        event.kind === 'plan approved' && isWorkerSource(source) ? { ...event, workerSource: source } : event);
+      const sentBack = (yield* store.sentBack(target, id)).filter((draft) => !stale.has(draft.event.key));
+      message = deliveryMessage({ events, sentBack, tag });
+    }
     const beforeSend = Effect.gen(() => store.recordDispatch({ id: delivery.value.id, at: now() }));
-    yield* pipe(Effect.gen(() => deps.told.tell({ ...delivery.value, beforeSend })), Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))));
+    yield* pipe(Effect.gen(() => deps.told.tell({ ...delivery.value, message, beforeSend })), Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))));
     yield* store.recordTold({ id: delivery.value.id, at: now() });
     console.log(`[comment watch] delivered ${delivery.value.id}`);
     return delivery.value.id;

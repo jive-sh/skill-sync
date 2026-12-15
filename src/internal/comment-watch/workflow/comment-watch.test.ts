@@ -4,7 +4,7 @@
  */
 import { afterAll, afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeJev } from '../fakes/fake-jev.test';
@@ -852,6 +852,80 @@ test('Slack keeps 👀 through redrafting, restart and a lost response, then rec
   expect(jev.asked).toEqual(['- Test successful.', ANSWER]);
 }, 60_000);
 
+const slackTask = (key: string) => {
+  const taskId = `node:delegated-task:command%3Amcp%3A72092621-9802-44ba-95ac-2afbee9fdacf%3Adelegate-task%3Aslack-${key}-1`;
+  const threadId = taskId.replace('node:', 'thread:');
+  const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
+  const task = {
+    taskId, childNodeId: taskId, childThreadId: threadId, childRunId: run, providerInstanceId: 'codex',
+    status: 'running', workState: 'working', hasPendingChildRuns: false, latestTerminalRunId: null,
+    latestTerminalStatus: null, pendingApproval: null, hasPendingQuestion: false, summary: null,
+  };
+  const thread = {
+    threadId, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: 'project', providerInstanceId: 'codex',
+    status: 'running', latestRunId: run, activeRunId: run, pendingRequestCount: 0, archived: false, settled: false,
+  };
+  return { task, thread, run };
+};
+
+test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approval without blocking valid work for the same project', async (stage) => {
+  const folder = folderFor();
+  const slack = new FakeSlack();
+  const told = new FakeT3();
+  const file = path.join(folder, 'tokens');
+  const source = slack.source(file);
+  const first = await watchOn({ folder, told, sources: [source] });
+  const listing = await Effect.runPromise(Effect.gen(function* () {
+    const initial = yield* source.newSince(Option.none());
+    slack.say({ text: MENTION + ' rename' });
+    const request = yield* source.newSince(Option.some(initial.cursor));
+    yield* source.reply(request.events[0]!.event, '🤖: ' + RENAME_PLAN);
+    slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+    return yield* source.newSince(Option.some(request.cursor));
+  }));
+  const event = listing.events[0]!.event;
+  expect(event.kind).toBe('plan approved');
+  const { key } = event;
+  const { task, thread, run } = slackTask(key);
+  const other = { ...event, key: keyOf({ of: 'another', id: key }), kind: 'comment' as const, text: 'Keep this request.' };
+  const takeOther = () => Effect.runPromise(Effect.gen(() => first.store.take({ source: 'other',
+    listing: { ...listing, events: [{ event: other, before: false }] }, classify: () => 'queued', at: 2 })));
+  await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, classify: () => 'queued', at: 1 })));
+  if (stage === 'recovery') {
+    await deliver(first);
+    expect(told.woken).toHaveLength(1);
+    const failed = JSON.stringify({ attempt: 1,
+      task: { ...task, status: 'failed', workState: 'result_available', latestTerminalRunId: run, latestTerminalStatus: 'failed' },
+      thread: { ...thread, status: 'failed', activeRunId: null } });
+    expect(await first.reply({ key, text: failed })).toHaveProperty('waiting');
+    await takeOther();
+  } else {
+    await takeOther();
+    if (stage === 'prepared') {
+      told.faults.push('down');
+      await deliver(first);
+      expect(rows(folder, 'SELECT id FROM comment_deliveries WHERE told_at IS NULL')).toHaveLength(1);
+    }
+  }
+  const before = told.woken.length;
+  const prepared = rows<{ id: string }>(folder, 'SELECT id FROM comment_deliveries WHERE told_at IS NULL')[0];
+  await stop(first);
+  const channels = stage === 'queued' ? [{ channel: 'COTHER', project: 'project' }]
+    : stage === 'prepared' ? [{ channel: CHANNEL, project: 'new-project' }] : [{ channel: CHANNEL, project: 'project', watchId: 'new' }];
+  const changed = slack.source(file, 'project', channels.map((c) => ({ ...c, kind: 'slack-channel' })));
+  const next = await watchOn({ folder, told, sources: [changed] });
+  expect(await next.reply({ key, text: JSON.stringify({ attempt: 1, task, thread }) })).toEqual({ refused: 'this bot no longer watches this channel' });
+  await deliver(next);
+  await deliver(next);
+  expect(told.woken.slice(before)).toHaveLength(1);
+  const sent = told.woken.at(-1)!;
+  expect(sent.message).toContain(other.text);
+  expect(sent.message).not.toContain(key);
+  if (stage === 'prepared') expect(sent.id).toBe(prepared!.id);
+  expect(rows(folder, 'SELECT key FROM comment_withdrawals')).toEqual([{ key }]);
+  expect(await Effect.runPromise(Effect.gen(() => next.store.toDeliver()))).toEqual([]);
+}, 60_000);
+
 test('Slack settles only the claimed worker’s posted result, recovering lost post and checkmark responses across restarts', async () => {
   const slack = new FakeSlack();
   const folder = folderFor();
@@ -880,18 +954,7 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   expect(told.woken.at(-1)!.message).not.toContain('already posted there');
   expect(slack.posts).toHaveLength(1);
 
-  const taskId = `node:delegated-task:command%3Amcp%3A72092621-9802-44ba-95ac-2afbee9fdacf%3Adelegate-task%3Aslack-${key}-1`;
-  const threadId = taskId.replace('node:', 'thread:');
-  const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
-  const task = {
-    taskId, childNodeId: taskId, childThreadId: threadId, childRunId: run, providerInstanceId: 'codex',
-    status: 'running', workState: 'working', hasPendingChildRuns: false, latestTerminalRunId: null,
-    latestTerminalStatus: null, pendingApproval: null, hasPendingQuestion: false, summary: null,
-  };
-  const thread = {
-    threadId, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: 'project', providerInstanceId: 'codex',
-    status: 'running', latestRunId: run, activeRunId: run, pendingRequestCount: 0, archived: false, settled: false,
-  };
+  const { task, thread, run } = slackTask(key);
   const claim = JSON.stringify({ attempt: 1, task, thread });
   const result = {
     attempt: 1,

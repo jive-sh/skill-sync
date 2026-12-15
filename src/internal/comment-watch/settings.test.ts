@@ -197,7 +197,11 @@ test('Slack watches are unique, move between projects, reject inline tokens and 
   expect(watched).toHaveProperty('watchId');
   expect(changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' })).toBe(added);
   const moved = changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'q' });
-  expect(moved.sources.find(isSlackChannel)).toEqual({ ...watched, project: 'q' });
+  const redirected = moved.sources.find(isSlackChannel)!;
+  expect(redirected).toMatchObject({ ...watched, project: 'q' });
+  expect(redirected.generation).toBeDefined();
+  const returned = changedSettings(moved, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' });
+  expect(returned.sources.find(isSlackChannel)!.generation).not.toBe(redirected.generation);
   expect(changedSettings(moved, { action: 'unwatch', kind: 'slack', channel: 'C123' })).toEqual(original);
   for (const sources of [[slack, slack], [{ ...slack, token: 'secret' }], [{ ...slack, channel: 'D123' }]]) {
     expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings({ sources }))))).toBe(true);

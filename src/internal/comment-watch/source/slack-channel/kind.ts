@@ -29,7 +29,8 @@ export const slackChannelKind: ISourceKind = {
     if (!current) return { ...settings, sources: [...sources, {
       kind: 'slack-channel', channel: change.channel, project: change.project, watchId: randomUUID(),
     }] };
-    return { ...settings, sources: sources.map((s) => s === current ? { ...current, project: change.project } : s) };
+    // Keep the reading position, but never restore the authority of a previous project on a round trip.
+    return { ...settings, sources: sources.map((s) => s === current ? { ...current, project: change.project, generation: randomUUID() } : s) };
   },
   watched: (p) => ({ kind: 'slack-channel', channel: p.id, name: p.name, link: p.link, ...readState(p) }),
   lines: ({ place, line }) => place.kind === 'slack-channel'

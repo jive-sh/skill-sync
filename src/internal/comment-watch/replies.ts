@@ -1,5 +1,5 @@
 /** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
-import { Effect, Option } from 'effect';
+import { Effect, Option, Result } from 'effect';
 import { asAgents, replyRefusal } from './protocol';
 import { isWorkerSource, workerReport } from './worker';
 import type { ICommentSource } from './source/interface';
@@ -18,7 +18,12 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     // The "Done in" of a plan they approved is still its own; any other reply waits for what they say after a 👎.
     if (event.kind === 'plan rejected' || (!approved && store.standsRejected(event.key))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
     if (isWorkerSource(event.source) && approved && event.target.kind === 'project') {
-      if (!deps.sources.some((source) => source.id === event.source)) return { refused: `${event.source === 'discord' ? 'Discord' : 'Slack'} is no longer watched` };
+      const source = deps.sources.find((s) => s.id === event.source);
+      if (!source || (event.source === 'slack' && !source.authorize)) return { refused: `${event.source === 'discord' ? 'Discord' : 'Slack'} is no longer watched` };
+      if (source.authorize) {
+        const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));
+        if (Result.isFailure(allowed)) return { refused: allowed.failure.plain };
+      }
       const report = workerReport({ key: event.key, text: input.text, project: event.target.id, source: event.source });
       if ('refused' in report) return report;
       return yield* store.reportWorker({ key: event.key, report, tag, at: now() });

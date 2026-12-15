@@ -20,6 +20,7 @@ const Report = Schema.fromJsonString(Schema.Struct({
     latestRunId: Id, pendingRequestCount: Schema.Finite, status: Status, archived: Schema.Boolean, settled: Schema.Boolean,
   }),
   verified: Schema.optionalKey(Schema.String),
+  threadTitle: Schema.optionalKey(Schema.Unknown),
 }));
 
 export interface Worker {
@@ -34,6 +35,7 @@ export interface Worker {
 }
 export interface WorkerReport {
   readonly worker: Worker;
+  readonly threadTitle?: string;
   readonly verified?: { readonly words: string; readonly commit: string; readonly evidence: string };
 }
 
@@ -75,7 +77,10 @@ export const workerReport = (input: { readonly text: string; readonly project: s
     thread: task.childThreadId, run: task.childRunId,
     state: task.status === 'cancelled' || task.status === 'interrupted' ? task.status : waiting ? 'waiting' : task.status,
   };
-  if (verified === undefined) return { worker };
+  if (verified === undefined) {
+    const { threadTitle } = decoded.value;
+    return input.source === 'discord' && worker.state === 'running' && typeof threadTitle === 'string' ? { worker, threadTitle } : { worker };
+  }
   const words = verified.trim();
   const match = completion.exec(words);
   if (worker.state !== 'completed' || match === null || URL.parse(match[2]!) === null || URL.parse(match[2]!)?.pathname === '/' || match[2]!.startsWith(match[1]!) || words.length > MAX_COMPLETION_LENGTH) {

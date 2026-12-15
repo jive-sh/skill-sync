@@ -1,6 +1,6 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
-import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, Target, ThreadActivity } from '../source/interface';
+import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, Target, ThreadActivity, ThreadTitle } from '../source/interface';
 import type { WorkerReport } from '../worker';
 import type { Delivery } from '../t3';
 import type { KeptPlace } from '../watching';
@@ -84,7 +84,14 @@ export interface ISettlements {
   discordThread(thread: string): Effect.fn.Return<ReadonlyArray<ThreadActivity>, WatchStoreError>;
 }
 
+export interface IThreadTitles {
+  pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  get(id: string): Effect.fn.Return<Option.Option<ThreadTitle>, WatchStoreError>;
+  finish(input: { id: string; outcome: string; at: number }): Effect.fn.Return<void, WatchStoreError>;
+}
+
 export interface ICommentStore {
+  readonly titles: IThreadTitles;
   readonly settlements: ISettlements;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
@@ -119,7 +126,7 @@ export interface ICommentStore {
   reportWorker(input: { readonly key: string; readonly report: WorkerReport; readonly tag: string; readonly at: number }):
     Effect.fn.Return<{ readonly id: string } | { readonly refused: string } | { readonly waiting: string }, WatchStoreError>;
   /** Keeps a post to be made. The same again changes nothing and gives the same id. */
-  addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError>;
+  addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;

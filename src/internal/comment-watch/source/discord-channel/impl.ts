@@ -13,11 +13,12 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
-import { afterOpening, EYES, isPlan, isReceipt } from '../../protocol';
+import { afterOpening, EYES, isAcknowledgement, isPlan, isReceipt } from '../../protocol';
 import type { ICommentStore, WatchStoreError } from '../../store/interface';
 import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type CompletedPlan, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, type CompletedPlan, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadTitle, type TitleContext } from '../interface';
+import { titleSuggestion, titleWords } from './title';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
@@ -222,7 +223,8 @@ export class DiscordChannelSource implements ICommentSource {
       if (signal === undefined) continue;
       const channel = yield* this.channelOrFail(plan.parent);
       const project = this.set.channels.find((c) => c.channel === plan.parent)!.project;
-      const event = yield* this.decision({ plan, message, bot, project, channel, rejected: rejection !== undefined, signal });
+      const thread = servers.get(channel.guild_id ?? '')?.threads.find((t) => t.id === plan.channel && t.owner_id === bot && t.parent_id === plan.parent);
+      const event = yield* this.decision({ plan, message, bot, project, channel, rejected: rejection !== undefined, signal, thread });
       plans.delete(plan.conversation);
       if (Option.isNone(event)) continue;
       // Keep a reply verdict at its original position. Other signals on this plan make no additional item.
@@ -417,7 +419,8 @@ export class DiscordChannelSource implements ICommentSource {
     // A reply to the bot goes on a conversation it answered with Discord replies, before 0.27.0: it goes on there.
     const inReplies = message.referenced_message?.author.id === bot || !input.startsThreads;
     const ref: Ref = inReplies ? { channel: channel.id, message: message.id } : { channel: channel.id, message: message.id, thread: message.id };
-    return this.taken({ posts, message, bot, ref, channel, at: channel.id, project: input.project });
+    const name = threadNameOf({ text: textOf({ message, bot, tag: this.set.tag }), tag: this.set.tag });
+    return this.taken({ posts, message, bot, ref, channel, at: channel.id, project: input.project, name });
   }
 
   /** What a person's message in a thread the bot started asks, with the message the thread is on and the thread before it. */
@@ -429,13 +432,14 @@ export class DiscordChannelSource implements ICommentSource {
     return this.taken({
       posts, message, bot, ref: { channel: thread.id, message: message.id, thread: thread.id }, channel, at: thread.id, project: input.project,
       title: `${this.titleOf(channel)} › ${thread.name ?? 'a thread'}`,
+      name: thread.name,
     });
   }
 
   /** An explicit Discord reply addresses its target, even when a different plan is closer. */
   private taken(input: {
     readonly posts: ReadonlyArray<ConversationPost>; readonly message: BaseMessage; readonly bot: string; readonly ref: Ref; readonly channel: Channel;
-    readonly at: string; readonly project: string; readonly title?: string;
+    readonly at: string; readonly project: string; readonly title?: string; readonly name: Channel['name'];
   }): Taken {
     const { posts, message, bot } = input;
     const words = (p: ConversationPost) => (p.byBot ? wordsOf(p) : p.first.content === '' ? UNREADABLE : textOf({ message: p.first, bot, tag: this.set.tag }));
@@ -448,6 +452,7 @@ export class DiscordChannelSource implements ICommentSource {
       verdict: verdictOfText({ text, tag: this.set.tag }),
       event: {
         key, post: message.id, kind: 'comment', title: input.title ?? this.titleOf(input.channel), where: null,
+        ...threadOrigin({ ref: input.ref, parent: input.channel, bot, name: input.name }),
         text, ref: JSON.stringify(input.ref satisfies Ref),
         url: this.link({ channel: input.channel, at: input.at, message: message.id }), target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
         conversation: posts.slice(-CONVERSATION_DEPTH).map((p) => ({ author: p.byBot ? 'agent' : nameOf(p.first.author), text: words(p) })),
@@ -532,6 +537,7 @@ export class DiscordChannelSource implements ICommentSource {
   private *decision(input: {
     readonly plan: OpenPlan; readonly message: Message; readonly bot: string; readonly project: string;
     readonly channel: Channel; readonly rejected: boolean; readonly signal: HumanReaction | Taken;
+    readonly thread: Channel | undefined;
   }): Effect.fn.Return<Option.Option<SourceEvent>, SourceFailure> {
     const { plan, message, bot, channel, signal, rejected } = input;
     const following = yield* this.api.messages({ channel: plan.channel, after: Option.some(plan.message) });
@@ -551,12 +557,64 @@ export class DiscordChannelSource implements ICommentSource {
     return Option.some({
       key: this.keyOf({ channel: plan.channel, message: id }), post: 'event' in signal ? signal.event.post : id,
       kind: VERDICT_KIND[verdict], title: this.titleOf(channel), where: null, text: text.join('\n\n'),
+      ...(rejected ? {} : threadOrigin({ ref, parent: channel, bot, name: input.thread?.name })),
       ref: JSON.stringify(ref), url, discordPlan: url, target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
       conversation: 'event' in signal ? signal.event.conversation : [
         { author: nameOf(signal.user), text: `${signal.emoji} on ${this.link({ channel, at: plan.channel, message: signal.message.id })}` },
         { author: 'agent', text: original },
       ],
     });
+  }
+
+  private *titleTarget(title: ThreadTitle): Effect.fn.Return<Option.Option<{ ref: Ref; name: string }>, SourceFailure> {
+    const { original, target, suggestion } = title;
+    const { thread, parent, guild, bot, nameHash } = original;
+    const id = Schema.is(Snowflake);
+    const maybeRef = Schema.decodeUnknownOption(Ref)(title.ref);
+    if (Option.isNone(maybeRef)) return Option.none();
+    const ref = maybeRef.value;
+    const starter = ref.channel === parent && ref.message === thread && !title.claim;
+    if (ref.thread !== thread || ref.reactor !== undefined || !id(ref.message) || (!starter && ref.channel !== thread)) return Option.none();
+    const maybeName = titleSuggestion(suggestion);
+    if (![thread, parent, guild, bot, title.post].every((value) => id(value)) || thread === parent ||
+        !Option.contains(maybeName, suggestion) || target.kind !== 'project' ||
+        !this.set.channels.some((c) => c.channel === parent && c.project === target.id) ||
+        (yield* this.api.me()).id !== bot) return Option.none();
+    const latest = yield* this.api.channel(thread);
+    if (latest.id !== thread || latest.type !== 11 || latest.owner_id !== bot || latest.guild_id !== guild ||
+        latest.parent_id !== parent || !latest.thread_metadata || latest.thread_metadata.archived || latest.thread_metadata.locked ||
+        !latest.name || keyOf({ of: thread, id: latest.name }) !== nameHash || titleWords(latest.name) === titleWords(suggestion)) return Option.none();
+    return Option.some({ ref, name: latest.name });
+  }
+
+  *threadTitleContext(title: ThreadTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure> {
+    const { thread, parent, bot } = title.original;
+    const maybeCurrent = yield* this.titleTarget(title);
+    if (Option.isNone(maybeCurrent)) return Option.none();
+    const { ref, name } = maybeCurrent.value;
+    const starter = ref.channel === parent;
+    const original = yield* this.api.message(ref);
+    const receipt = yield* this.api.message({ channel: thread, message: title.post });
+    if (Option.isNone(original) || original.value.id !== ref.message || original.value.channel_id !== ref.channel ||
+        Option.isNone(receipt) || receipt.value.id !== title.post || receipt.value.channel_id !== thread ||
+        receipt.value.author.id !== bot || !isWritten(receipt.value) ||
+        (!starter && receipt.value.message_reference?.message_id !== ref.message)) return Option.none();
+    const plan = title.claim ? original.value : receipt.value;
+    if (plan.author.id !== bot || !isPlan(plan.content) || !isWritten(plan) ||
+        (title.claim ? !isAcknowledgement(receipt.value.content) : !isPersons(original.value))) return Option.none();
+    const root = starter ? original : yield* this.api.message({ channel: parent, message: thread });
+    if (Option.isNone(root) || root.value.id !== thread || root.value.channel_id !== parent || !isPersons(root.value)) return Option.none();
+    const before = yield* this.api.messagesBefore({ channel: thread, before: title.post, limit: CONVERSATION_DEPTH });
+    const discussion = [root.value, ...before.filter((m) => m.channel_id === thread && isWritten(m))].map((m) => m.content).filter(Boolean);
+    return Option.some({ current: name, plan: plan.content, discussion });
+  }
+
+  *renameThread(title: ThreadTitle): Effect.fn.Return<string, SourceFailure> {
+    // Never use a channel cached by Find or a name observed before classification to authorize this PATCH.
+    if (Option.isNone(yield* this.titleTarget(title))) return 'already applied, changed or no longer eligible';
+    const { thread } = title.original;
+    const changed = yield* this.api.renameThread({ thread, name: title.suggestion });
+    return changed.id === thread && changed.name === title.suggestion ? 'renamed' : 'rename not confirmed';
   }
 
   private *planTarget(plan: CompletedPlan): Effect.fn.Return<{ channel: Channel; ref: Ref; bot: string }, SourceFailure> {
@@ -734,6 +792,9 @@ export class DiscordChannelSource implements ICommentSource {
     };
   }
 }
+
+const threadOrigin = ({ ref, parent, bot, name }: { ref: Ref; parent: Channel; bot: string; name: Channel['name'] }) =>
+  ref.thread && parent.guild_id && name ? { discordThread: { thread: ref.thread, parent: parent.id, guild: parent.guild_id, bot, name } } : {};
 
 /** What one message asks, and what it settles. */
 interface Taken {

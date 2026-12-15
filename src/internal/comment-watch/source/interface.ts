@@ -18,6 +18,25 @@ export type EventKind = typeof EventKind.Type;
 /** Whether an event is something to answer, and not a verdict on a plan. */
 export const isOrderKind = (kind: EventKind): boolean => kind !== 'plan approved' && kind !== 'plan rejected';
 
+/** Captured by the watch before delivery. A suggestion supplies only a name. */
+const DiscordThread = Schema.Struct({
+  thread: Schema.String, parent: Schema.String, guild: Schema.String, bot: Schema.String, name: Schema.String,
+});
+export interface ThreadTitle {
+  readonly original: Omit<typeof DiscordThread.Type, 'name'> & { readonly nameHash: string };
+  readonly target: Target;
+  readonly ref: string;
+  readonly post: string;
+  readonly claim: boolean;
+  readonly suggestion: string;
+}
+
+export interface TitleContext {
+  readonly current: string;
+  readonly plan: string;
+  readonly discussion: ReadonlyArray<string>;
+}
+
 /** What was left for an agent, with everything its delivery says, so nothing is read again to make it. */
 export const SourceEvent = Schema.Struct({
   /** Names this event and no other, on every machine (`keyOf`). */
@@ -38,6 +57,7 @@ export const SourceEvent = Schema.Struct({
   where: Schema.NullOr(Schema.String),
   /** A Discord proposal can explicitly refer back to this pending plan. */
   discordPlan: Schema.optionalKey(Schema.String),
+  discordThread: Schema.optionalKey(DiscordThread),
   /** The conversation so far, where whoever answers cannot read it themselves. */
   conversation: Schema.NullOr(Schema.Array(Schema.Struct({ author: Schema.String, text: Schema.String }))),
   /** The link a reply opens with, where the place doesn't thread replies. */
@@ -139,6 +159,8 @@ export interface ThreadActivity {
 export interface ICommentSource {
   /** Revalidate a stored event against the current watch before handing off work. */
   authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
+  threadTitleContext?(title: ThreadTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure>;
+  renameThread?(title: ThreadTitle): Effect.fn.Return<string, SourceFailure>;
   /** Ensure the bot's checkmark is on this plan. */
   markPlan?(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure>;
   /** Recheck current ownership, history and outstanding work before archiving. */

@@ -6,6 +6,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { Option, Schema } from 'effect';
 import { FakeService } from '../../fakes/fake-fetch.test';
 import { BOT_PERMISSIONS } from './permissions';
 
@@ -143,7 +144,13 @@ export class FakeDiscord extends FakeService {
     if (request.method === 'PATCH' && rest === '') {
       if (found.channel.type !== 11 || found.channel.owner_id !== BOT.id || found.channel.thread_metadata.locked ||
           !this.allows(1n << 38n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
-      if (JSON.stringify(await request.json()) !== '{"archived":true}') return json({ message: 'Unexpected edit' }, 400);
+      const edit = await request.json();
+      const maybeRename = Schema.decodeUnknownOption(Schema.Struct({ name: Schema.NonEmptyString }), { onExcessProperty: 'error' })(edit);
+      if (Option.isSome(maybeRename) && !found.channel.thread_metadata.archived) {
+        found.channel.name = maybeRename.value.name;
+        return json(found.channel);
+      }
+      if (JSON.stringify(edit) !== '{"archived":true}') return json({ message: 'Unexpected edit' }, 400);
       found.channel.thread_metadata.archived = true;
       return json(found.channel);
     }

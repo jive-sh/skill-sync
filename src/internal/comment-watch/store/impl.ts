@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
 import { SqliteSettlements } from './settlements';
+import { SqliteThreadTitles } from './titles';
 import { keyOf, replyId } from '../key';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import { isWorkerSource, recoveryMessage, type Worker, type WorkerReport } from '../worker';
@@ -104,6 +105,7 @@ const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
 export class SqliteCommentStore implements ICommentStore {
+  readonly titles: SqliteThreadTitles;
   readonly settlements: SqliteSettlements;
   private readonly sql;
 
@@ -111,6 +113,7 @@ export class SqliteCommentStore implements ICommentStore {
     db.run('PRAGMA busy_timeout = 5000');
     for (const statement of SCHEMA) db.run(statement);
     this.settlements = new SqliteSettlements(db);
+    this.titles = new SqliteThreadTitles(db);
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
     this.sql = {
       read: db.query<null, [string, number, number]>('INSERT INTO comment_reads (key, message_at, eyes_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
@@ -230,7 +233,10 @@ export class SqliteCommentStore implements ICommentStore {
         // Written before its row is committed: a row without its words could not be delivered.
         if (found === 'queued') this.held.write({ name: heldEvent(event.key), text: JSON.stringify(event) });
         const row = this.sql.insert.get(event.key, source, found, event.kind, event.post, targetKey(event.target), JSON.stringify(event.target), event.ref, event.url, event.opening, event.acknowledgementLine, at);
-        if (row !== null && found === 'queued') taken.push(row.key);
+        if (row !== null && found === 'queued') {
+          taken.push(row.key);
+          if (source === 'discord' && event.discordThread) this.titles.capture({ key: row.key, thread: event.discordThread });
+        }
       }
       const kept = this.kept(source);
       this.sql.moved.run(source, listing.cursor, at, JSON.stringify(listing.watched.map((read) => afterRead({ kept: kept.find((k) => k.id === read.id) ?? null, read, at }))));
@@ -407,7 +413,11 @@ export class SqliteCommentStore implements ICommentStore {
       }
       if (worker.state === 'running') {
         const text = asAgents({ text: ACKNOWLEDGEMENT, opening: null, tag });
-        return { id: this.keepPost({ key, purpose: 'acknowledgement', text, at }) };
+        const id = this.keepPost({ key, purpose: 'acknowledgement', text, at });
+        if ((!same || previous.claimed_at === null) && report.threadTitle !== undefined) {
+          this.titles.suggest({ id, name: report.threadTitle, attempt: worker.attempt });
+        }
+        return { id };
       }
       if (!verified) return { waiting: `the worker is ${worker.state} without verified completion` };
       const existing = this.sql.activeReply.get(key);
@@ -419,7 +429,7 @@ export class SqliteCommentStore implements ICommentStore {
     }).immediate());
   }
 
-  *addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): Effect.fn.Return<string, WatchStoreError> {
+  *addPost(input: Parameters<ICommentStore['addPost']>[0]): Effect.fn.Return<string, WatchStoreError> {
     return yield* this.attempt('keep a post to be made', () => this.db.transaction(() => {
       const event = this.sql.event.get(input.key);
       if (event === null) throw new Error(`${input.key} is no comment in the queue`);
@@ -431,10 +441,12 @@ export class SqliteCommentStore implements ICommentStore {
     }).immediate());
   }
 
-  private keepPost({ key, purpose, text, at }: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number }): string {
+  private keepPost({ key, purpose, text, at, threadTitle }: Parameters<ICommentStore['addPost']>[0]): string {
     const id = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : replyId(key, text);
-    if (this.sql.post.get(id) === null) this.held.write({ name: heldPost(id), text });
+    if (this.sql.post.get(id) !== null) return id;
+    this.held.write({ name: heldPost(id), text });
     this.sql.addPost.run(id, key, purpose, at);
+    if (threadTitle !== undefined) this.titles.suggest({ id, name: threadTitle, attempt: 0 });
     return id;
   }
 

@@ -278,12 +278,14 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   loses one of them, and two machines can pick the same A/B case number.
 - **Skill consolidation:** a second workflow, beside Skill refinement on the same engine, reviews every synced skill
   together, because changes made one item at a time only grow them: on Alex's Mac all 9 installs to 2026-12-14 grew a
-  skill (405 words in all) and none shrank one. One is due after 5 installs on this machine since the last
-  consolidation on any machine, or a day after that one once anything installed here since. Its Review step gives the
-  generative model every synced skill whole, every example file's title, every A/B case's gist and every sentence two
-  skills both state, and lists findings of four kinds: contradictions, overlap (a rule, example or case in more than one
-  place), wordy text and unclear text. Each run takes the first 3, contradictions first, through Draft, Choose cases,
-  A/B, Judge and Install as an item would go, with the same gates but one, and one more. It may delete or merge any
+  skill (405 words in all) and none shrank one. One is due when none was ever recorded, when the last one on any machine
+  installed a change, or when the synced skills changed since it was recorded: so consolidations run back to back, each
+  reviewing the text the last one left, until a review finds nothing it can install, and start again on the next change
+  to a skill. Its Review step gives the generative model every synced skill whole, every example file's title, every A/B
+  case's gist and every sentence two skills both state, and lists findings of five kinds: contradictions, overlap to
+  merge (a rule, example, case or whole skill covering what another does), stale text to delete (an example, case, rule
+  or skill no longer relevant), wordy text and unclear text. Each run takes every finding, contradictions first, through
+  Draft, Choose cases, A/B, Judge and Install as an item would go, with the same gates but one, and one more. It may delete or merge any
   rule, skill, example file or A/B case, since shrinking the skills is its job: no check refuses it for deleting a rule
   no skill states after it, and failing no A/B case the current text passes is its test (on 2026-12-14 that check
   refused every draft of Alex's Mac's first consolidation). And a candidate must leave the synced skills
@@ -291,9 +293,9 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   in the skills' `history.md`, quoted as the authorization; where they do not settle it, Draft says why and the
   finding is recorded for him, never decided. A change no A/B case covers (no case is owned by a section it rewrites)
   is tested by its gates alone, and the shortest candidate installs. Every finding and what became of it (installed,
-  for Alex, not installed and why, or not reached) is written to the run's `findings.json` and to
+  for Alex, or not installed and why) is written to the run's `findings.json` and to
   `autonomous-skill-refinement/consolidations/<item>.json`, which syncs, with the synced skills' words before and
-  after. The code is in `src/internal/skill-refinement/workflow/consolidation.ts`.
+  after and the hash of their text after, which the next due check compares. The code is in `src/internal/skill-refinement/workflow/consolidation.ts`.
 - A machine with no copy of the skill, or no `claude` CLI, runs no workflow; the dashboard says which.
 
 ## Comment watch

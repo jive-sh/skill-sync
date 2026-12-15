@@ -20,7 +20,7 @@ afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 const RULE = '- Reply before any tool call, and keep the reply short.';
 const SPEND = { model: 'claude-opus-5-5', inputTokens: 3, cacheReadTokens: 10, cacheWriteTokens: 20, outputTokens: 5, costUsd: 0.01 };
 
-/** Two skills, three A/B cases, two example files about the same behavior, one install since no consolidation: one is due. */
+/** Two skills, three A/B cases, two example files about the same behavior, and no consolidation yet: one is due. */
 const setUp = (name: string): WorkflowFolders => {
   const folders = { local: path.join(root, name, 'local'), skills: path.join(root, name, 'skills') };
   const skill = path.join(folders.skills, 'agentic-collaboration');
@@ -39,7 +39,6 @@ const setUp = (name: string): WorkflowFolders => {
   fs.writeFileSync(path.join(skill, 'evals', 'cases', 'good-01.json'), JSON.stringify({ id: 'good-01', kind: 'good', his_question: 'is the build green?', original_reply: 'GOOD: yes, green', his_reaction: 'good', intended }));
   fs.mkdirSync(intakeFolder(folders), { recursive: true });
   fs.mkdirSync(installedFolder(folders), { recursive: true });
-  fs.writeFileSync(path.join(installedFolder(folders), '2026-12-13T00-00-00-earlier.json'), '{}');
   return folders;
 };
 
@@ -62,18 +61,19 @@ const jev: IJev = {
 };
 
 /**
- * A writer whose review finds `finding` and whose Draft writes `candidate` for it. The judge passes a plan that is GOOD;
+ * A writer whose review finds `findings` and whose Draft writes `candidate` for it. The judge passes a plan that is GOOD;
  * a reply is GOOD under any text that still holds `RULE`'s first words, so a candidate that cuts them fails case-01.
  */
-const consolidating = (input: { readonly finding: object; readonly candidate: object; readonly reviews: string[] }): IWriter => ({ *write(call) {
+const consolidating = (input: { readonly findings: ReadonlyArray<object>; readonly candidate: object; readonly reviews: string[]; readonly drafts?: string[] }): IWriter => ({ *write(call) {
   if (call.prompt.startsWith('Grade what an agent decided')) {
     const good = call.prompt.includes('GOOD');
     return { spend: SPEND, text: JSON.stringify({ does_what_he_wanted: good, adds_unasked: false, keeps_what_he_rejected: !good, unstated_guess: false, why: 'fake' }) };
   }
   if (call.prompt.includes('Review these skills together')) {
     input.reviews.push(call.prompt);
-    return { spend: SPEND, text: JSON.stringify({ findings: [input.finding] }) };
+    return { spend: SPEND, text: JSON.stringify({ findings: input.findings }) };
   }
+  if (call.prompt.startsWith('A finding of the review')) input.drafts?.push(call.prompt);
   if (call.prompt.startsWith('A finding of the review')) return { spend: SPEND, text: JSON.stringify({ candidates: [input.candidate], history: '## Consolidated\n2026-12-14: merged.', for_alex: null }) };
   return { spend: SPEND, text: call.system.includes('Reply before any tool call') ? 'GOOD reply first' : 'bad: a tool call first' };
 } });
@@ -83,7 +83,7 @@ const GRADES = { opusJudgeGrades: [{ case: 'case-01', pass: false }, { case: 'ca
 /** Runs one consolidation and gives its synced record once written. */
 const consolidate = async (input: { readonly folders: WorkflowFolders; readonly writer: IWriter; readonly jev?: IJev }) => {
   const service = makeService(
-    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', ...GRADES, intakes: [intakeFolder(input.folders)], consolidateAfterInstalls: 1 },
+    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', ...GRADES, intakes: [intakeFolder(input.folders)] },
     Layer.mergeAll(Layer.succeed(Jev, input.jev ?? jev), Layer.succeed(Writer, input.writer), SkillFilesLive({
       root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)),
       syncedSkills: async () => fs.readdirSync(input.folders.skills).map((name) => ({ name, files: 3, words: 100, editedAt: fs.statSync(path.join(input.folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' })),
@@ -104,20 +104,22 @@ const overlap = { kind: 'overlap', skills: ['agentic-collaboration'], what: 'too
 test('a consolidation reviews every skill, example and case together, merges two examples into one and records its findings', async () => {
   const folders = setUp('merges-examples');
   const reviews: string[] = [];
-  const record = await consolidate({ folders, writer: consolidating({ reviews, finding: overlap, candidate: {
+  const record = await consolidate({ folders, writer: consolidating({ reviews, findings: [overlap], candidate: {
     summary: 'merges the two tool-first examples', edits: [],
     examples: [{ skill: 'agentic-collaboration', name: 'tool-first-a.md', text: '# Ran a tool or search before replying\nHe said: reply first.\n' }, { skill: 'agentic-collaboration', name: 'tool-first-b.md', text: null }],
   } }) });
   expect(reviews[0]).toContain(RULE);
   expect(reviews[0]).toContain('agentic-collaboration/examples/tool-first-b.md: Ran a search before replying');
   expect(reviews[0]).toContain('case-02: just tell me');
+  expect(reviews[0]).toContain('"stale": text to delete');
+  expect(reviews[0]).toContain('two skills whose rules cover the same ground');
   expect(record.findings).toMatchObject([{ status: 'installed', finding: { kind: 'overlap' } }]);
   expect(fs.readdirSync(path.join(folders.skills, 'agentic-collaboration', 'examples'))).toEqual(['tool-first-a.md']);
 }, 90_000);
 
 test('a consolidation refuses a change that leaves the skills longer', async () => {
   const folders = setUp('grows');
-  const record = await consolidate({ folders, writer: consolidating({ reviews: [], finding: { ...overlap, kind: 'wordy', what: 'the reply rule is wordy', quotes: [RULE] }, candidate: {
+  const record = await consolidate({ folders, writer: consolidating({ reviews: [], findings: [{ ...overlap, kind: 'wordy', what: 'the reply rule is wordy', quotes: [RULE] }], candidate: {
     summary: 'adds to the rule', edits: [{ skill: 'agentic-collaboration', find: RULE, replace: `${RULE} Say it in your first line, every time.` }],
   } }) });
   expect(record.findings[0]).toMatchObject({ status: 'not installed', why: expect.stringContaining('it does not shorten the synced skills') });
@@ -127,7 +129,7 @@ test('a consolidation refuses a change that leaves the skills longer', async () 
 
 test('a consolidation refuses a shorter change that fails a case the current text passes', async () => {
   const folders = setUp('fails-a-case');
-  const record = await consolidate({ folders, writer: consolidating({ reviews: [], finding: { ...overlap, kind: 'wordy', what: 'the reply rule is wordy', quotes: [RULE] }, candidate: {
+  const record = await consolidate({ folders, writer: consolidating({ reviews: [], findings: [{ ...overlap, kind: 'wordy', what: 'the reply rule is wordy', quotes: [RULE] }], candidate: {
     summary: 'shortens the rule', edits: [{ skill: 'agentic-collaboration', find: RULE, replace: '- Keep replies short.' }],
   } }) });
   expect(record.findings[0]).toMatchObject({ status: 'not installed', why: 'no candidate passes every case the current text passes' });
@@ -147,7 +149,7 @@ test('a consolidation deletes a rule no skill states after it, with no check of 
     for (const key of Object.keys(answers)) if (key.startsWith('kept_')) { keptAsked.push(key); answers[key] = 0.05; }
     return { ...asked, answers: answers as never };
   } };
-  const record = await consolidate({ folders, jev: strictJev, writer: consolidating({ reviews: [], finding: { ...overlap, kind: 'wordy', what: 'the link rule is not needed', quotes: [LINKS] }, candidate: {
+  const record = await consolidate({ folders, jev: strictJev, writer: consolidating({ reviews: [], findings: [{ ...overlap, kind: 'wordy', what: 'the link rule is not needed', quotes: [LINKS] }], candidate: {
     summary: 'deletes the link rule', edits: [{ skill: 'agentic-collaboration', find: `\n## 3. Links\n${LINKS}\n`, replace: '' }],
   } }) });
   expect(record.findings[0]).toMatchObject({ status: 'installed', why: expect.stringContaining('deletes the link rule') });
@@ -156,11 +158,23 @@ test('a consolidation deletes a rule no skill states after it, with no check of 
   expect(keptAsked).toEqual([]);
 }, 90_000);
 
-test('a consolidation is due after enough installs since the last one, or a day after it once anything installed since', () => {
-  const day = 24 * 3600 * 1000;
-  expect(consolidationDue({ last: 0, installs: [1, 2], now: 10, afterInstalls: 5 })).toBeNull();
-  expect(consolidationDue({ last: 0, installs: [1, 2, 3, 4, 5], now: 10, afterInstalls: 5 })).toBe('consolidation-after-none');
-  expect(consolidationDue({ last: 100, installs: [50, 150], now: 100 + day - 1, afterInstalls: 5 })).toBeNull();
-  expect(consolidationDue({ last: 100, installs: [50, 150], now: 100 + day, afterInstalls: 5 })).toMatch(/^consolidation-after-1970-01-01T00-00-00-100Z$/);
-  expect(consolidationDue({ last: 100, installs: [50], now: 100 + 2 * day, afterInstalls: 5 })).toBeNull();
+test('a consolidation works through every finding its review lists', async () => {
+  const folders = setUp('every-finding');
+  const drafts: string[] = [];
+  const findings = Array.from({ length: 5 }, (_, i) => ({ ...overlap, kind: 'wordy', what: `the reply rule is wordy, reading ${i + 1}`, quotes: [RULE] }));
+  const record = await consolidate({ folders, writer: consolidating({ reviews: [], drafts, findings, candidate: {
+    summary: 'adds to the rule', edits: [{ skill: 'agentic-collaboration', find: RULE, replace: `${RULE} Say it in your first line, every time.` }],
+  } }) });
+  expect(drafts).toHaveLength(5);
+  expect(record.findings.map((f) => f.status)).toEqual(['not installed', 'not installed', 'not installed', 'not installed', 'not installed']);
+}, 90_000);
+
+test('a consolidation is due until a review installs nothing, and again once a skill changes', () => {
+  const at = Date.parse('2026-12-15T06:31:46.975Z');
+  const next = 'consolidation-after-2026-12-15T06-31-46-975Z';
+  expect(consolidationDue({ last: null, skillsSha: 'a' })).toBe('consolidation-after-none');
+  expect(consolidationDue({ last: { at, installed: 2, skillsSha: 'a' }, skillsSha: 'a' })).toBe(next);
+  expect(consolidationDue({ last: { at, installed: 0, skillsSha: 'a' }, skillsSha: 'a' })).toBeNull();
+  expect(consolidationDue({ last: { at, installed: 0, skillsSha: 'a' }, skillsSha: 'b' })).toBe(next);
+  expect(consolidationDue({ last: { at, installed: 0, skillsSha: undefined }, skillsSha: 'a' })).toBe(next);
 });

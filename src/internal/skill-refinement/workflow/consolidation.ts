@@ -1,17 +1,19 @@
 /**
  * SKILL CONSOLIDATION: A REVIEW OF EVERY SYNCED SKILL TOGETHER, AND TESTED CHANGES THAT MAKE THEM CLEARER AND SHORTER.
  * Skill refinement changes the skills one feedback item at a time, so nothing there looks at them as a whole: on Alex's
- * Mac every one of its 9 installs to 2026-12-14 grew a skill (405 words in all) and none shrank one. This workflow runs
- * after `CONSOLIDATE_AFTER_INSTALLS` installs on this machine since the last consolidation on any machine, or a day after
- * it once anything installed here since.
+ * Mac every one of its 9 installs to 2026-12-14 grew a skill (405 words in all) and none shrank one. A consolidation is
+ * due when none was ever recorded, when the last one on any machine installed a change (its review is re-run on the
+ * new text), or when the synced skills changed since it was recorded: so they go round after round, at once, until a
+ * review finds nothing it can install, and start again on the next change to a skill.
  *
  *   Pick              takes the consolidation that is due.
  *   Calibrate judge   as in Skill refinement: a judge below its baseline ends the run before any model call.
  *   Review            the generative model reads every synced skill whole, every example file's title, every A/B
- *                     case's gist and the sentences two skills both state, and lists findings of four kinds:
- *                     contradictions between rules, overlap (a rule, example or case in more than one place), wordy
- *                     text and unclear text.
- *   Draft change      for each of the first `CHANGES_PER_RUN` findings, contradictions first, candidate changes
+ *                     case's gist and the sentences two skills both state, and lists findings of five kinds:
+ *                     contradictions between rules, overlap (a rule, example, case or whole skill in more than one
+ *                     place, to merge), stale text (an example, case, rule or skill no longer relevant, to delete),
+ *                     wordy text and unclear text.
+ *   Draft change      for every finding, contradictions first, candidate changes
  *                     (`change.ts`) that resolve it and leave the synced skills shorter; any rule may be deleted or
  *                     merged, since A/B, not a check of kept rules, tests it. A contradiction is resolved
  *                     toward his newer dated words in the skills' history, quoted as the authorization; where his words
@@ -29,7 +31,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { jsonIn, Writer } from '../writer/interface';
 import { readCases } from '../evals/cases';
-import { evalCasesFolder, installedFolder, retiredCasesFolder, runFolder, type WorkflowFolders } from '../paths';
+import { evalCasesFolder, retiredCasesFolder, runFolder, type WorkflowFolders } from '../paths';
 import { sentencesInSeveralSkills, shaOf, SkillFiles, skillsTextSha, totalWords } from '../skills/skill-text';
 import {
   Candidate, CANDIDATE_JSON, CHANGE_POWERS, checkCandidate, installCandidate, InstalledChange, installedWords, plainTexts, PREFER_SHORTER, readSkillsNow,
@@ -39,68 +41,60 @@ import { Calibration, Chosen, chooseExamples, Drafted, OWNING_SKILL, Ranked, Rep
 
 export const CONSOLIDATION = 'Skill consolidation';
 export const CONSOLIDATION_DESCRIPTION = 'Reviews every synced skill together, and installs tested changes that make them clearer and shorter.';
-/** Installs on this machine since the last consolidation that make one due at once. */
-export const CONSOLIDATE_AFTER_INSTALLS = 5;
-/** How long after the last consolidation one is due once anything installed here since. */
-const DAY_MS = 24 * 3600 * 1000;
-/** Findings drafted, tested and installed per run: each costs a Draft and an A/B over its sections' cases. */
-export const CHANGES_PER_RUN = 3;
-/** Findings a review lists at most. */
+/** Findings one review lists at most, so its reply fits the model's output; the next review lists the rest. */
 const MOST_FINDINGS = 30;
 /** Words of the touched skills' history a Draft reads for his dated words, newest kept. */
 const HISTORY_WORDS = 15_000;
 
 /** One thing the review found. `quotes` are exact text from the skills, examples or cases it is about. */
 export const Finding = Schema.Struct({
-  kind: Schema.Literals(['contradiction', 'overlap', 'wordy', 'unclear']),
+  kind: Schema.Literals(['contradiction', 'overlap', 'stale', 'wordy', 'unclear']),
   skills: Schema.Array(Schema.String),
   what: Schema.String,
   quotes: Schema.Array(Schema.String),
 });
 export type Finding = typeof Finding.Type;
 /** The order findings are taken in: a contradiction makes agents fail whichever rule they break, so it goes first. */
-const KIND_ORDER: ReadonlyArray<Finding['kind']> = ['contradiction', 'overlap', 'wordy', 'unclear'];
+const KIND_ORDER: ReadonlyArray<Finding['kind']> = ['contradiction', 'overlap', 'stale', 'wordy', 'unclear'];
 
 const Reviewed = Schema.Struct({ findings: Schema.Array(Finding), wordsBefore: Schema.Finite, file: Schema.String, costUsd: Schema.Finite });
 const DraftedFinding = Schema.Struct({ ...Drafted.fields, forAlex: Schema.optionalKey(Schema.String) });
 type DraftedFinding = typeof DraftedFinding.Type;
-/** What became of a finding: installed, left for Alex, tried with no change installed, or not reached this run. */
+/** What became of a finding: installed, left for Alex, or tried with no change installed ('not reached' is in records of runs before 0.23.0). */
 export const FindingOutcome = Schema.Struct({
   finding: Finding,
   status: Schema.Literals(['installed', 'for Alex', 'not installed', 'not reached']),
   why: Schema.String,
 });
 const Recorded = Schema.Struct({ file: Schema.String, synced: Schema.String, wordsBefore: Schema.Finite, wordsAfter: Schema.Finite, findings: Schema.Array(FindingOutcome) });
+/** The last consolidation recorded on any machine, as `consolidationDue` reads it. `skillsSha` is absent from records before 0.23.0. */
+export interface LastConsolidation { readonly at: number; readonly installed: number; readonly skillsSha: string | undefined }
 export const ConsolidationOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
 
 /** Where every machine's consolidation records are: synced with the skill that owns this process. */
 export const consolidationsFolder = (folders: WorkflowFolders) => path.join(folders.skills, OWNING_SKILL, 'consolidations');
 
 /**
- * THE CONSOLIDATION DUE NOW, by its item id, or none: after `afterInstalls` installs here since the last consolidation on
- * any machine (`last`, unix ms, 0 for none), or a day after that one once anything installed here since. Its id names the
+ * THE CONSOLIDATION DUE NOW, by its item id, or none: when no consolidation was ever recorded (`last` null), when the last
+ * one installed a change, or when the synced skills' text (`skillsSha`) differs from what it left. Its id names the
  * consolidation it follows, so it stays the same until one is recorded. Pure.
  */
-export const consolidationDue = (input: { readonly last: number; readonly installs: ReadonlyArray<number>; readonly now: number; readonly afterInstalls: number }): string | null => {
-  const since = input.installs.filter((at) => at > input.last).length;
-  const due = since >= input.afterInstalls || (input.last > 0 && since > 0 && input.now - input.last >= DAY_MS);
-  return due ? `consolidation-after-${input.last === 0 ? 'none' : new Date(input.last).toISOString().replace(/[:.]/g, '-')}` : null;
+export const consolidationDue = (input: { readonly last: LastConsolidation | null; readonly skillsSha: string }): string | null => {
+  if (input.last === null) return 'consolidation-after-none';
+  const due = input.last.installed > 0 || input.last.skillsSha !== input.skillsSha;
+  return due ? `consolidation-after-${new Date(input.last.at).toISOString().replace(/[:.]/g, '-')}` : null;
 };
 
-/** The last consolidation recorded on any machine, unix ms, 0 for none. */
-const lastConsolidation = (folders: WorkflowFolders): number => {
+/** The last consolidation recorded on any machine, or null for none. */
+const lastConsolidation = (folders: WorkflowFolders): LastConsolidation | null => {
   const dir = consolidationsFolder(folders);
-  if (!fs.existsSync(dir)) return 0;
-  return Math.max(0, ...fs.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => {
-    const at = Date.parse((JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as { readonly at?: string }).at ?? '');
-    return Number.isNaN(at) ? 0 : at;
-  }));
-};
-
-/** When each install on this machine was recorded, unix ms. */
-const installTimes = (folders: WorkflowFolders): ReadonlyArray<number> => {
-  const dir = installedFolder(folders);
-  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => fs.statSync(path.join(dir, f)).mtimeMs) : [];
+  if (!fs.existsSync(dir)) return null;
+  const records = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).map((f) => {
+    const value = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as { readonly at?: string; readonly skillsSha?: string; readonly findings?: ReadonlyArray<{ readonly status?: string }> };
+    const at = Date.parse(value.at ?? '');
+    return { at: Number.isNaN(at) ? 0 : at, installed: (value.findings ?? []).filter((f) => f.status === 'installed').length, skillsSha: value.skillsSha };
+  });
+  return records.length === 0 ? null : records.reduce((latest, r) => (r.at > latest.at ? r : latest));
 };
 
 /** The review's prompt: every skill whole, every example's title, every case's gist, and what two skills both state. Pure. */
@@ -114,9 +108,10 @@ export const reviewPrompt = (input: {
   `Every example file, by skill, name and title:\n${input.examples.map((e) => `${e.skill}/examples/${e.name}: ${e.title}`).join('\n')}`,
   `Every A/B case, by id, with his reaction:\n${input.cases.map((c) => `${c.id}: ${c.gist}`).join('\n')}`,
   input.repeated.length === 0 ? '' : `Sentences two skills or more both state, word for word:\n${input.repeated.map((r) => `- ${r.skills.join(', ')}: ${r.sentence}`).join('\n')}`,
-  'Review these skills together, as one body of rules every agent working for Alex loads, and list what makes them longer or harder to follow than they need to be. Four kinds of finding:'
+  'Review these skills together, as one body of rules every agent working for Alex loads, and list what makes them longer or harder to follow than they need to be. Five kinds of finding:'
     + ' "contradiction": two rules that require opposite things;'
-    + ' "overlap": one rule, example or A/B case stated or kept in more than one place, including two example files or two cases about the same behavior;'
+    + ' "overlap": one rule, example or A/B case stated or kept in more than one place, to merge into one: two example files or two cases about the same behavior, and two skills whose rules cover the same ground, which should be one skill;'
+    + ' "stale": text to delete because it no longer applies: an example file or A/B case about a tool, process, package or incident the skills no longer rely on, or one that teaches nothing its rule does not already say; a rule about something no longer used; a whole skill no agent needs any more;'
     + ' "wordy": text that states its rule in more words than it needs;'
     + ' "unclear": text an agent could read two ways, or could not act on.'
     + ` Most valuable first, at most ${MOST_FINDINGS}. For each give "skills" (every skill it touches), "what" (the problem in one sentence) and "quotes" (the exact text it is about, copied from the skills, or an example file's or case's name).`,
@@ -152,8 +147,6 @@ const historyOf = (input: { readonly root: string; readonly skills: ReadonlyArra
 export interface ConsolidationDeps {
   readonly platform: WorkflowPlatform<never>;
   readonly folders: WorkflowFolders;
-  readonly now: () => number;
-  readonly afterInstalls: number;
   readonly configFingerprint: () => string;
   readonly models: { readonly jev: string; readonly writer: string };
   readonly parts: ReturnType<typeof defineSkillRefinement>['parts'];
@@ -171,7 +164,7 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
 
   const PICK = defineStep({ name: 'Pick consolidation', runs: 'deterministic', at, description: 'Takes the consolidation that is due.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o), picked: Option.isSome });
   const CALIBRATE = defineStep({ name: 'Calibrate judges', runs: 'agentic', shared: true, at, description: 'As in Skill refinement: a judge below its baseline is not used.', success: Calibration, reason: (c) => parts.calibrationLine(c) });
-  const REVIEW = defineStep({ name: 'Review', runs: 'agentic', at, description: 'The generative model reviews every synced skill together, with every example\'s title and case\'s gist, and lists contradictions, overlap, wordy and unclear text.', success: Reviewed, reason: (r) => `${r.findings.length} findings: ${KIND_ORDER.map((k) => `${r.findings.filter((f) => f.kind === k).length} ${k}`).join(', ')}` });
+  const REVIEW = defineStep({ name: 'Review', runs: 'agentic', at, description: 'The generative model reviews every synced skill together, with every example\'s title and case\'s gist, and lists contradictions, overlap to merge, stale text to delete, and wordy and unclear text.', success: Reviewed, reason: (r) => `${r.findings.length} findings: ${KIND_ORDER.map((k) => `${r.findings.filter((f) => f.kind === k).length} ${k}`).join(', ')}` });
   const DRAFT = defineStep({ name: 'Draft change', runs: 'agentic', at, description: 'The generative model drafts candidate changes that resolve one finding and leave the skills shorter, or leaves a contradiction his words do not settle for him.', success: DraftedFinding, reason: (d) => d.forAlex !== undefined ? `for Alex: ${d.forAlex}` : `${d.candidates.filter((c) => c.applies).length} of ${d.candidates.length} candidates apply` });
   const CHOOSE = defineStep({ name: 'Choose cases', runs: 'agentic', model: deps.models.jev, at, description: 'The A/B cases of every section a candidate rewrites.', success: Chosen, reason: (c) => `${c.cases.length} of ${c.considered} cases` });
   const AB = defineStep({ name: 'Compare', runs: 'agentic', at, description: 'The generative model writes each chosen case under the current text and each candidate.', success: Replies, reason: (r) => `${r.replies} replies, $${r.costUsd.toFixed(2)}` });
@@ -179,7 +172,7 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
   const INSTALL = defineStep({ name: 'Install change', runs: 'agentic', model: deps.models.jev, at, description: 'Writes the winner to the synced skills, through the same gates again on text that changed since Draft.', success: InstalledChange, writes: [], reason: (i) => installedWords(i) });
   const RECORD = defineStep({ name: 'Record findings', runs: 'deterministic', at, description: 'Records every finding and what became of it, here and in the synced consolidations folder.', success: Recorded, writes: [], reason: (r) => `${r.findings.filter((f) => f.status === 'installed').length} installed, ${r.findings.filter((f) => f.status === 'for Alex').length} for Alex; ${r.wordsBefore} to ${r.wordsAfter} words` });
 
-  const due = () => consolidationDue({ last: lastConsolidation(deps.folders), installs: installTimes(deps.folders), now: deps.now() * 1000, afterInstalls: deps.afterInstalls });
+  const due = () => consolidationDue({ last: lastConsolidation(deps.folders), skillsSha: skillsTextSha(deps.folders.skills) });
 
   const review = (run: string) => Effect.gen(function* () {
     const files = yield* SkillFiles;
@@ -254,7 +247,7 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     const now = yield* readSkillsNow();
     const wordsAfter = totalWords(plainTexts(now));
     const at = new Date().toISOString();
-    const value = { item: input.item, run: input.run, at, wordsBefore: input.wordsBefore, wordsAfter, findings: input.findings };
+    const value = { item: input.item, run: input.run, at, wordsBefore: input.wordsBefore, wordsAfter, skillsSha: skillsTextSha(deps.folders.skills), findings: input.findings };
     const file = path.join(runFolder(deps.folders, input.run), 'findings.json');
     const synced = path.join(consolidationsFolder(deps.folders), `${input.item}.json`);
     yield* writeJson(file, value);
@@ -336,10 +329,6 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     const reviewed = yield* REVIEW.run(review(run));
     const outcomes: Array<typeof FindingOutcome.Type> = [];
     for (const [i, finding] of reviewed.findings.entries()) {
-      if (i >= CHANGES_PER_RUN) {
-        outcomes.push({ finding, status: 'not reached', why: `each run resolves at most ${CHANGES_PER_RUN} findings` });
-        continue;
-      }
       // One finding's failure is recorded and the next is tried; an outside service failing ends the run, as no try.
       const resolved = yield* Effect.result(resolve({ item, run, n: i + 1, finding }));
       if (Result.isFailure(resolved)) {

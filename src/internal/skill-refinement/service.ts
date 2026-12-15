@@ -37,7 +37,7 @@ import { skillRefinementPlatform } from './platform';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type AddToSynced, type SyncedNames, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from './jev/interface';
 import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './workflow/skill-refinement';
-import { CONSOLIDATE_AFTER_INSTALLS, CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
+import { CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
 import { Writer } from '../writer/interface';
 import { liveWriters } from '../writer/live';
 import { claude } from '../agents/claude';
@@ -65,8 +65,6 @@ export interface ServiceConfig {
   readonly intakes: ReadonlyArray<string>;
   /** The time now, unix seconds, which decides when a failed item runs again (`retry.ts`); a test gives its own clock. */
   readonly now?: () => number;
-  /** Installs on this machine since the last consolidation that make one due (`CONSOLIDATE_AFTER_INSTALLS` when none). */
-  readonly consolidateAfterInstalls?: number;
 }
 
 /**
@@ -105,7 +103,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   });
   const models = { jev: config.jevModel, writer: config.writerModel };
   const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models });
-  const consolidation = defineSkillConsolidation({ platform, folders, now, afterInstalls: config.consolidateAfterInstalls ?? CONSOLIDATE_AFTER_INSTALLS, configFingerprint, models, parts: maintenance.parts, system: draftSystem });
+  const consolidation = defineSkillConsolidation({ platform, folders, configFingerprint, models, parts: maintenance.parts, system: draftSystem });
   const layer = pipe(
     // The platform's own workflows (Retention) run in the same engine as these.
     Layer.mergeAll(maintenance.layer as Layer.Layer<never>, consolidation.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),

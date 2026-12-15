@@ -410,7 +410,7 @@ test('a like gets one reviewed answer even after a failed draft, a reworded retr
   expect(rows(folder, 'SELECT kind FROM comments')).toEqual([{ kind: 'reaction' }]);
 }, 30_000);
 
-test('the approval gets its usual acknowledgement and a like on that acknowledgement cannot approve another plan', async () => {
+test('an agent claims the approval before the acknowledgement and a like on it cannot approve another plan', async () => {
   const discord = new FakeDiscord();
   const { watch, told, find } = await watching(discord);
   const question = discord.say({ text: 'What is next?' });
@@ -419,6 +419,9 @@ test('the approval gets its usual acknowledgement and a like on that acknowledge
   await find();
   await until('approval', () => told.woken.length === 1);
   await idle(watch, 'Deliver comments');
+  expect(discord.posted).toEqual([]);
+  expect(told.woken[0]!.message).not.toContain('already posted there');
+  expect(await watch.reply({ key: told.keys()[0]!, text: 'Claim worker-1' })).toHaveProperty('posted');
   const acknowledgement = discord.message(discord.posted[0]!.id)!;
   expect(acknowledgement.content).toBe('🤖: Plan is approved, working on it...');
   expect(acknowledgement.message_reference?.message_id).toBe(plan);
@@ -473,3 +476,83 @@ test('a retry looks for its own reply on the liked message even if the bot said 
   const made = await run(() => source.reply(event, words));
   expect((await run(() => sourceOn(discord).thread(event))).map((p) => p.post)).toEqual([reply.post, made.post]);
 });
+
+const completion = (summary: string) => [
+  'Verified worker-1',
+  `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. ${summary}`,
+  '- The [acceptance tests](https://github.com/example/project/actions/runs/123) passed.',
+].join('\n');
+
+test('one requester approves a plan, addendum, example and correction once through the real reply path', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const jev = new FakeJev();
+  const first = await watching(discord, jev);
+  const thread = discord.say({ text: `<@${BOT.id}> Show elapsed time.` });
+  await first.find();
+  const key = commentKey({ channel: CHANNEL.id, message: thread });
+  const plan = '**Plan**\n- I will report elapsed time.';
+  const posted = await first.reply(key, plan);
+  if (!('posted' in posted)) throw new Error('plan missing');
+  const planId = discord.posted[0]!.id;
+  const revise = async (question: string, proposal: string) => {
+    const message = discord.say({ channel: thread, text: question });
+    await first.find();
+    const target = commentKey({ channel: thread, message });
+    await until('a follow-up delivery', () => first.told.keys().includes(target));
+    expect(first.told.woken.at(-1)!.message).toContain(posted.posted);
+    expect(await first.reply(target, `- For [this plan](${posted.posted}), ${proposal}`)).toHaveProperty('posted');
+    return discord.posted.at(-1)!.id;
+  };
+  const addendum = await revise('Which unit?', 'I propose seconds.');
+  const example = await revise('Show an example.', 'I would show “3 seconds”.');
+  const correction = await revise('Use a suffix.', 'I will show “3s”.');
+  await first.find();
+  await idle(first.watch, 'Deliver comments');
+  first.told.faults.push('lost');
+  discord.react({ message: example, emoji: '👍', by: ALEX });
+  await first.find();
+  const approval = commentKey({ channel: thread, message: `${planId}/approved` });
+  await until('approval', () => first.told.keys().includes(approval));
+  await idle(first.watch, 'Deliver comments');
+  const delivery = first.told.woken.at(-1)!;
+  for (const text of [plan.split('\n')[1]!, 'I propose seconds.', '3 seconds', '3s', 'Claim', 'Verified']) expect(delivery.message).toContain(text);
+  expect(delivery.message).not.toContain('already posted there');
+  expect(discord.posted).toHaveLength(4);
+  open.splice(open.indexOf(first.watch), 1);
+  await first.watch.stop();
+  discord.react({ message: correction, emoji: '👍🏽', by: ALEX });
+  const second = await watching(discord, jev, first.folder);
+  await second.watch.deliver();
+  await until('retried webhook', () => second.told.posts.length > 0);
+  await idle(second.watch, 'Deliver comments');
+  expect(second.told.posts).toEqual([delivery]);
+  expect(discord.posted).toHaveLength(4);
+  const done = completion('I added the suffix.');
+  expect(await second.reply(approval, done)).toHaveProperty('refused');
+  const claim = await second.reply(approval, 'Claim worker-1');
+  expect(claim).toHaveProperty('posted');
+  expect(await second.reply(approval, 'Claim worker-1')).toEqual(claim);
+  expect(await second.reply(approval, 'Claim worker-2')).toHaveProperty('refused');
+  for (const bad of ['- Done.', done.replace('Verified', 'Failed'), done.replace('worker-1', 'worker-2'), done.split('\n').slice(0, 2).join('\n')]) {
+    expect(await second.reply(approval, bad)).toHaveProperty('refused');
+  }
+  expect(second.watch.store.isAnswered(approval)).toBe(false);
+  expect(discord.posted).toHaveLength(5);
+  jev.fragmentsIn.add('Suffix added.');
+  expect(await second.reply(approval, completion('Suffix added.'))).toEqual({ refused: expect.stringContaining('sent back') });
+  await second.watch.deliver();
+  await until('redraft', () => second.told.woken.length === 2);
+  expect(second.told.woken.at(-1)!.message).toContain('Verified');
+  const result = await second.reply(approval, done);
+  expect(result).toHaveProperty('posted');
+  expect(await second.reply(approval, completion('I changed the suffix.'))).toEqual(result);
+  expect(second.watch.store.isAnswered(approval)).toBe(true);
+  for (const message of [planId, addendum]) discord.react({ message, emoji: '👍', by: ALEX });
+  await second.find();
+  expect(rows(first.folder, "SELECT kind FROM comments WHERE kind <> 'comment'")).toEqual([{ kind: 'plan approved' }]);
+  expect(discord.posted.slice(4).map(({ id }) => discord.message(id)!.content)).toEqual([
+    '🤖: Plan is approved, working on it...', expect.stringContaining('acceptance tests'),
+  ]);
+  expect(discord.posted.slice(4).every(({ id }) => discord.message(id)!.message_reference?.message_id === planId)).toBe(true);
+}, 90_000);

@@ -512,6 +512,26 @@ without posting it or asking for another draft. The same words stay refused. To 
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
+**Discord reply times.** Write only the reply or plan. After the draft passes the style check, Comment watch adds
+three lines to the end of the Discord reply. It rounds each duration to the nearest second.
+
+```
+**Read**: 3s
+**Agentic**: 12s
+**Total**: 18s
+```
+
+- **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
+  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment.
+- **Agentic** runs from the first attempt to send this draft's request to T3 until the agent hands over the draft.
+  A request to redraft starts a new Agentic interval.
+- **Total** runs from when the watch first queues the tag to just before it sends the reply. It includes redrafts,
+  style checks and the time to start a thread.
+
+The watch saves the times before the first send and uses the same lines to recognize the reply after a retry or
+restart. It leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside
+Discord unchanged.
+
 **What it makes sure of:**
 
 - **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
@@ -533,7 +553,7 @@ The guide and Jev's questions are in [the reply style rules](src/internal/commen
   posted again whole, after the parts that landed.
 - **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
   "..." and one this machine posted whose `🤖:` someone has since edited away.
-- **👀 is worked out again at each read,** with nothing stored, so a restart never shows it twice or leaves it behind. One that
+- **The watch checks 👀 at each read.** It uses the current reactions and replies to decide whether to show it. One that
   can't be shown is tried again and holds up nothing. In Discord, where a read gives only new messages, the read keeps
   which comments to look at again. On restart the daemon also checks unanswered Discord comments from the queue, even
   those missing from the last read, without delivering them again.

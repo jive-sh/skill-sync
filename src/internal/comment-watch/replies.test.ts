@@ -89,7 +89,17 @@ const t3 = (agents: () => Promise<ReadonlyArray<string>> = async () => ['codex',
   const projects = new Map([['some-owner/some-repo', 'chaine'], ['o/elsewhere', 'other']]);
   return { service, t3: new T3({ transport: new CommentRouterWebhooks({ settings: { commentRouters: ROUTERS }, client: service.client(), availableAgents: agents }), projectOfRepository: (r) => projects.get(r) }) };
 };
-const tell = (to: T3, target: SourceEvent['target']) => Effect.runPromise(Effect.result(Effect.gen(() => to.tell({ id: 'delivery-1', target, message: 'words' }))));
+const tell = (to: T3, target: SourceEvent['target'], beforeSend = Effect.void) => Effect.runPromise(Effect.result(Effect.gen(() => to.tell({ id: 'delivery-1', target, message: 'words', beforeSend }))));
+
+test('dispatch is recorded between agent selection and the webhook request', async () => {
+  let selected = false;
+  const { service, t3: to } = t3(async () => { selected = true; return ['codex']; });
+  const recorded: boolean[] = [];
+  const beforeSend = Effect.sync(() => { recorded.push(selected && service.requests.length === 0); });
+  expect(Result.isSuccess(await tell(to, { kind: 'project', id: 'chaine' }, beforeSend))).toBe(true);
+  expect(recorded).toEqual([true]);
+  expect(service.requests).toHaveLength(1);
+});
 const told = async (service: FakeService) => ({ url: service.requests[0]!.url, body: await service.requests[0]!.json(), authorization: service.requests[0]!.headers.get('authorization') });
 
 test.each([

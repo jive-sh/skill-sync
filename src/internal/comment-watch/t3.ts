@@ -11,6 +11,7 @@ import { type HttpClient, HttpClientRequest } from 'effect/http';
 import fs from 'node:fs';
 import { routeOf, type Route } from './routing';
 import { ServiceUnavailable, type Target } from './source/interface';
+import type { WatchStoreError } from './store/interface';
 
 const CALL_LIMIT = '30 seconds';
 
@@ -35,13 +36,18 @@ export interface Delivery {
   readonly message: string;
 }
 
+export interface Dispatch extends Delivery {
+  /** Runs after routing and agent selection, immediately before the webhook request. */
+  readonly beforeSend: Effect.Effect<void, WatchStoreError>;
+}
+
 export interface ITold {
-  tell(delivery: Delivery): Effect.fn.Return<void, ServiceUnavailable>;
+  tell(delivery: Dispatch): Effect.fn.Return<void, ServiceUnavailable | WatchStoreError>;
 }
 
 /** Hands a delivery, with the route decided for it, to its project's Comment Router. */
 export interface ICommentRouterTransport {
-  send(input: { readonly delivery: Delivery; readonly route: Route }): Effect.fn.Return<void, ServiceUnavailable>;
+  send(input: { readonly delivery: Dispatch; readonly route: Route }): Effect.fn.Return<void, ServiceUnavailable | WatchStoreError>;
 }
 
 const unavailable = (reason: string) => new ServiceUnavailable({ service: 'T3', reason, plain: "T3 can't be told of it" });
@@ -59,11 +65,12 @@ export class CommentRouterWebhooks implements ICommentRouterTransport {
     readonly availableAgents: () => Promise<ReadonlyArray<string>>;
   }) {}
 
-  *send({ delivery, route }: { readonly delivery: Delivery; readonly route: Route }): Effect.fn.Return<void, ServiceUnavailable> {
+  *send({ delivery, route }: { readonly delivery: Dispatch; readonly route: Route }): Effect.fn.Return<void, ServiceUnavailable | WatchStoreError> {
     const { settings, client, availableAgents } = this.input;
     const url = settings.commentRouters[route.project];
     if (typeof url !== 'string') return yield* Effect.fail(unavailable(`T3 project ${route.project} has no Comment Router in the settings`));
     const agents = yield* Effect.promise(() => availableAgents().catch(() => []));
+    yield* delivery.beforeSend;
     const response = yield* pipe(
       client.execute(pipe(HttpClientRequest.post(url), HttpClientRequest.bodyJsonUnsafe({
         kind: 'thread-prompt', deliveryId: delivery.id, message: delivery.message, projectId: route.project,
@@ -87,7 +94,7 @@ export class T3 implements ITold {
     readonly projectOfRepository: (repository: string) => string | undefined;
   }) {}
 
-  *tell(delivery: Delivery): Effect.fn.Return<void, ServiceUnavailable> {
+  *tell(delivery: Dispatch): Effect.fn.Return<void, ServiceUnavailable | WatchStoreError> {
     const route = routeOf({ target: delivery.target, projectOfRepository: this.input.projectOfRepository });
     if ('unroutable' in route) return yield* Effect.fail(unavailable(route.unroutable));
     yield* this.input.transport.send({ delivery, route });

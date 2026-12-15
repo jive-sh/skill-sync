@@ -10,6 +10,7 @@ import { Effect, Option, pipe, Schema } from 'effect';
 import { holdsAcknowledgementLine, sameWords } from '../protocol';
 import { ServiceUnavailable, type ICommentSource, type Refused, type SignInExpired } from '../source/interface';
 import type { ICommentStore, WatchStoreError } from '../store/interface';
+import { timingFooter } from './reply-timing';
 
 export const Made = Schema.Struct({ outcome: Schema.Literals(['posted', 'already there', 'refused', 'held']), post: Schema.String, url: Schema.String, why: Schema.String });
 export type Made = typeof Made.Type;
@@ -34,7 +35,12 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;
     const posts = yield* source.thread(post.event);
-    const same = posts.filter((p) => p.mine && (hidden === null ? sameWords(p.text, post.text) : holdsAcknowledgementLine({ text: p.text, line: hidden })));
+    const send = post.purpose === 'reply' && source.prepareTimedReply !== undefined
+      ? yield* source.prepareTimedReply(post.event) : undefined;
+    const maybeTiming = send === undefined ? Option.none() : yield* store.replyTiming({ id, at: now() });
+    const footer = Option.isSome(maybeTiming) ? `\n\n${timingFooter(maybeTiming.value)}` : '';
+    const text = post.text + footer;
+    const same = posts.filter((p) => p.mine && (hidden === null ? sameWords(p.text, text) : holdsAcknowledgementLine({ text: p.text, line: hidden })));
     const landed = hidden !== null ? same[0] : post.thereBefore === null ? undefined : same.find((p) => !post.thereBefore!.includes(p.post) && !store.postedHere({ source: source.id, post: p.post }));
     if (landed !== undefined) {
       yield* store.recordPosted({ id, post: landed.post, url: landed.url, at: now() });
@@ -42,7 +48,7 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     }
     yield* store.recordPosting({ id, thereBefore: same.map((p) => p.post), at: now() });
     const made = yield* pipe(
-      Effect.gen(() => source.reply(post.event, post.text)),
+      Effect.gen(() => send === undefined ? source.reply(post.event, text) : send({ text: post.text, footer })),
       // It was not made: nothing to look for.
       Effect.tapErrorTag(['Refused', 'SignInExpired'], () => Effect.gen(() => store.recordNotPosted(id))),
     );

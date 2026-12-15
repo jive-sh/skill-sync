@@ -71,8 +71,11 @@ const stepRecords = (folder: string, step: string) => (rows(folder, "SELECT 1 FR
   : rows<{ outcome: string; reason: string }>(folder, `SELECT outcome, reason FROM step_runs WHERE step = '${step}' AND outcome IS NOT NULL ORDER BY id`));
 const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, async () => await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow)) === 0);
 
+const messageTime = Date.parse('2026-12-15T10:00:00Z') / 1000;
+const instantFooter = '**Read**: 3s\n**Agentic**: 0s\n**Total**: 0s';
+
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
-const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => Date.now() / 1000) => {
+const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => messageTime + 3) => {
   const source = sourceOn(discord);
   const told = new FakeT3();
   const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now });
@@ -99,7 +102,6 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
 
 // ------------------------------------------------------------------------------------------------------------- tests
 
-const messageTime = Date.parse('2026-12-15T10:00:00Z') / 1000;
 const footer = '**Read**: 3s\n**Agentic**: 12s\n**Total**: 18s';
 
 test('a plan uses its redraft dispatch and the original receipt, with no timing in the draft or style check', async () => {
@@ -110,6 +112,11 @@ test('a plan uses its redraft dispatch and the original receipt, with no timing 
   const now = () => messageTime + seconds;
   const { watch, told, find, reply } = await watching(discord, jev, scratch('redraft'), now);
   const asked = discord.say({ text: `<@${BOT.id}> rename it` });
+  // The reaction's round trip must not count toward Read.
+  discord.faults.push({ on: (r) => {
+    if (r.method === 'PUT') seconds = 4;
+    return false;
+  }, does: 'unreachable' });
   await find();
   await until('the first dispatch', () => told.keys().length === 1);
   await idle(watch, 'Deliver comments');
@@ -170,9 +177,27 @@ test.each(['lost', 'unreachable'] as const)('a split reply stays identical after
   expect(await restarted.reply(key, text)).toEqual(made);
   const parts = discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content);
   expect(parts).toHaveLength(fault === 'lost' ? 2 : 3);
-  expect(parts.slice(-2).join('\n').trim()).toBe(`🤖: ${text}\n\n${footer}`);
+  expect(parts.slice(-2)).toEqual([`🤖: ${text}`, footer]);
   expect(jev.asked).toEqual([text]);
 }, 60_000);
+
+test('Read stays unknown without a usable message timestamp or a confirmed 👀', async () => {
+  const discord = new FakeDiscord();
+  const { watch, told, find, reply } = await watching(discord);
+  const messages = ['absent', 'null', 'invalid', 'future', 'failed'].map((label) => discord.say({ text: `<@${BOT.id}> ${label}` }));
+  delete discord.message(messages[0]!)!.timestamp;
+  discord.message(messages[1]!)!.timestamp = null;
+  discord.message(messages[2]!)!.timestamp = '0';
+  discord.message(messages[3]!)!.timestamp = '2026-12-15T10:00:04Z';
+  discord.faults.push({ on: (r) => r.method === 'PUT' && r.url.includes(messages[4]!), does: 'unreachable' });
+  await find();
+  await until('one delivery with all five comments', () => told.keys().length === messages.length);
+  await idle(watch, 'Deliver comments');
+  for (const message of messages) {
+    expect(await reply(commentKey({ channel: CHANNEL.id, message }), '- I checked it.')).toHaveProperty('posted');
+    expect(discord.messagesIn(message).at(-1)!.content).toBe('🤖: - I checked it.\n\n**Read**: unknown\n**Agentic**: 0s\n**Total**: 0s');
+  }
+}, 30_000);
 
 test('a message that mentions the bot gets a public thread started on it by the bot, and the reply is posted inside it', async () => {
   const discord = new FakeDiscord();
@@ -189,11 +214,12 @@ test('a message that mentions the bot gets a public thread started on it by the 
 
 test("Post reply's Remove notices step deletes Discord's notice in the channel that the bot started the thread", async () => {
   const discord = new FakeDiscord();
-  const { folder, find, reply } = await watching(discord);
+  const { folder, told, find, reply } = await watching(discord);
   const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
   await find();
+  await until('dispatch', () => told.keys().length === 1);
   expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
-  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: - It is green.']);
+  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual([`🤖: - It is green.\n\n${instantFooter}`]);
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.type === THREAD_CREATED)).toEqual([]);
   expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: '1 removed' }]);
 }, 30_000);
@@ -202,11 +228,12 @@ test("a 403 deleting the bot's notice is recorded without failing the reply", as
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   discord.faults.push({ on: (r) => r.method === 'DELETE', does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
-  const { folder, source, watch, find, reply } = await watching(discord);
+  const { folder, source, watch, told, find, reply } = await watching(discord);
   const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
   await find();
+  await until('dispatch', () => told.keys().length === 1);
   expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
-  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual(['🤖: - It is green.']);
+  expect(discord.messagesIn(asked).filter((m) => m.type === 0).map((m) => m.content)).toEqual([`🤖: - It is green.\n\n${instantFooter}`]);
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.type === THREAD_CREATED).length).toBe(1);
   expect(stepRecords(folder, 'Remove notices')).toEqual([{ outcome: 'success', reason: expect.stringContaining('0 removed; HTTP 403') }]);
   const [place] = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace) as ReadonlyArray<WatchedDiscordChannel>;
@@ -273,10 +300,11 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   const jev = new FakeJev();
   const fragment = 'Test successful.';
   jev.fragmentsIn.add(fragment);
-  const { folder, source, watch, find, reply } = await watching(discord, jev);
+  const { folder, source, watch, told, find, reply } = await watching(discord, jev);
   const posted = discord.say({ text: `<@${BOT.id}> is the build green?` });
   const refused = discord.say({ text: `<@${BOT.id}> test` });
   await find();
+  await until('both dispatches', () => told.keys().length === 2);
   expect([...discord.message(posted)!.bot_reactions, ...discord.message(refused)!.bot_reactions]).toEqual(['👀', '👀']);
   expect(await reply(commentKey({ channel: CHANNEL.id, message: posted }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
   const refusedKey = commentKey({ channel: CHANNEL.id, message: refused });
@@ -306,7 +334,7 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   expect(restarted.watch.store.isAnswered(refusedKey)).toBe(false);
   expect(await restarted.reply(refusedKey, '- It works.')).toMatchObject({ posted: expect.stringContaining(`/${refused}/`) });
   expect(restarted.watch.store.isAnswered(refusedKey)).toBe(true);
-  expect((await run(() => restarted.source.thread(event))).map((p) => p.text)).toEqual(['@clanker test', '🤖: - It works.']);
+  expect((await run(() => restarted.source.thread(event))).map((p) => p.text)).toEqual(['@clanker test', `🤖: - It works.\n\n${instantFooter}`]);
   await restarted.find();
   expect([...discord.message(refused)!.bot_reactions]).toEqual([]);
 }, 30_000);

@@ -3,6 +3,7 @@
  * only this; each kind of place is one implementation of it, in a folder of its own.
  */
 import { Data, Schema, type Effect, type Option } from 'effect';
+import type { CommentRead, WatchStoreError } from '../store/interface';
 import type { NamedPlace } from '../watching';
 
 /** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
@@ -92,6 +93,13 @@ type Where = Pick<SourceEvent, 'key' | 'ref'>;
 /** What changed of the 👀 shown, and why each that did not could not. */
 export interface Shown { readonly changed: number; readonly failed: ReadonlyArray<string> }
 
+export interface ReceiptTiming {
+  readonly now: () => number;
+  readonly record: (read: CommentRead) => Effect.fn.Return<void, WatchStoreError>;
+}
+
+export type SendReply = (reply: { readonly text: string; readonly footer: string }) => Effect.fn.Return<ThreadPost, SourceFailure>;
+
 /** How many of the service's own notices were removed, and why each that was not could not be. */
 export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
 
@@ -104,14 +112,16 @@ export interface ICommentSource {
   newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>): Effect.fn.Return<Listing, SourceFailure>;
   /**
    * Shows 👀 on each queued comment the last listing found, until a reply to that comment is recorded. What shows is worked
-   * out from the place itself each time, so nothing here is kept: one that fails is tried again after the next listing, and
-   * none is shown twice or left behind.
+   * out from the place itself each time. A saved time is only for the reply. A failed reaction is tried again after the
+   * next listing.
    */
-  showReceived(input: { readonly isQueued: (key: string) => boolean; readonly isAnswered: (key: string) => boolean }): Effect.fn.Return<Shown>;
+  showReceived(input: { readonly isQueued: (key: string) => boolean; readonly isAnswered: (key: string) => boolean; readonly timing?: ReceiptTiming }): Effect.fn.Return<Shown, WatchStoreError>;
   /** Every post of an event's conversation, oldest first, however long it is: Post looks here for a reply already made. */
   thread(event: Where): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure>;
   /** Posts one reply in an event's conversation, exactly as given. Never checks for an earlier one: that is Post's. */
   reply(event: Where, text: string): Effect.fn.Return<ThreadPost, SourceFailure>;
+  /** Where replies carry timings, resolve the destination before the workflow samples the send time. */
+  prepareTimedReply?(event: Where): Effect.fn.Return<SendReply, SourceFailure>;
   /**
    * Removes what the service posted on its own about the replies in an event's conversation: on Discord, its notice in the
    * channel that the bot started a thread. Nothing where the service posts none. Removing what is gone already is no failure.

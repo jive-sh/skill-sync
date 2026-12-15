@@ -9,15 +9,15 @@
  * answers with a Discord reply to the message. Which posts are verdicts on a plan is decided by
  * `verdicts.ts`, the same for every place. Other 👍 on this bot's messages are feedback for the agent, never verdicts.
  *
- * 👀 is the bot's reaction, worked out from each comment as Discord gives it at the read, so nothing about it is kept but which
- * comments to look at again.
+ * Discord's current reactions determine whether 👀 needs to change. Its timing is only for the reply.
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
 import { EYES } from '../../protocol';
+import type { WatchStoreError } from '../../store/interface';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reading, type Role } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type SendReply, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
@@ -257,7 +257,7 @@ export class DiscordChannelSource implements ICommentSource {
    * Shows 👀, the bot's reaction, on each queued comment until a reply to it is recorded, and takes it off once one is. One
    * never queued here is left alone: only the bot's own reaction is ever changed.
    */
-  *showReceived({ isQueued, isAnswered }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown> {
+  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
     // Find has now committed the restored cursor.
     this.restored = true;
     const failed: string[] = [];
@@ -269,12 +269,18 @@ export class DiscordChannelSource implements ICommentSource {
         if (!wanted) this.settled.add(message.id);
         continue;
       }
+      const eyesAt = wanted ? timing?.now() : undefined;
       const done = yield* Effect.result(Effect.gen(() => this.api.react({ channel: message.channel_id, message: message.id, emoji: EYES, reacted: wanted })));
       if (Result.isFailure(done)) {
         failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         continue;
       }
       changed += 1;
+      if (timing !== undefined && eyesAt !== undefined && typeof message.timestamp === 'string' &&
+          /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(message.timestamp)) {
+        const messageAt = Date.parse(message.timestamp) / 1000;
+        if (Number.isFinite(messageAt) && messageAt <= eyesAt) yield* timing.record({ key, messageAt, eyesAt });
+      }
       if (!wanted) this.settled.add(message.id);
     }
     return { changed, failed };
@@ -305,19 +311,27 @@ export class DiscordChannelSource implements ICommentSource {
    * the comment first where it is in the channel, or as Discord replies to it where its conversation has no thread.
    */
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
+    const send = yield* this.prepareTimedReply(event);
+    return yield* send({ text, footer: '' });
+  }
+
+  *prepareTimedReply(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<SendReply, SourceFailure> {
     const { ref, started } = yield* this.conversation(event);
     const channel = yield* this.channelOrFail(ref.channel);
     const thread = ref.thread;
     const startsIt = thread !== undefined && thread !== ref.channel;
     if (startsIt && !started) yield* this.threadOn({ ...ref, thread });
-    let first: Message | null = null;
-    for (const content of splitForDiscord(text)) {
-      // In the thread started on it, a reply needs no reference: the thread is the conversation.
-      const made = startsIt ? yield* this.api.post({ channel: thread, content }) : yield* this.api.reply({ channel: thread ?? ref.channel, to: ref.message, content });
-      if (first === null) first = made;
-    }
-    if (first === null) return yield* Effect.fail(new Refused({ service: 'Discord', reason: 'the reply holds no words', status: null, plain: 'the reply holds no words' }));
-    return { post: first.id, author: 'the bot', text, url: this.link({ channel, at: thread ?? ref.channel, message: first.id }), mine: true };
+    const post = (content: string) => startsIt ? this.api.post({ channel: thread, content }) : this.api.reply({ channel: thread ?? ref.channel, to: ref.message, content });
+    const link = (message: string) => this.link({ channel, at: thread ?? ref.channel, message });
+    return function* ({ text, footer }) {
+      let first: Message | null = null;
+      for (const content of splitForDiscord(text, footer)) {
+        const made = yield* post(content);
+        if (first === null) first = made;
+      }
+      if (first === null) return yield* Effect.fail(new Refused({ service: 'Discord', reason: 'the reply holds no words', status: null, plain: 'the reply holds no words' }));
+      return { post: first.id, author: 'the bot', text: text + footer, url: link(first.id), mine: true };
+    };
   }
 
   /** Deletes Discord's notice in the channel that the bot started the comment's thread, where there is one. */

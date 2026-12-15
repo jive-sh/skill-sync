@@ -1,6 +1,7 @@
 /** T3's webhooks: each delivery once by its replay key, whatever is posted again. */
 import { ServiceUnavailable } from '../source/interface';
-import type { Delivery, ITold } from '../t3';
+import type { Delivery, Dispatch, ITold } from '../t3';
+import type { WatchStoreError } from '../store/interface';
 import { Effect } from 'effect';
 
 export class FakeT3 implements ITold {
@@ -11,10 +12,11 @@ export class FakeT3 implements ITold {
   /** The next posts' faults: `lost` wakes the thread and loses the answer. */
   readonly faults: Array<'down' | 'lost'> = [];
 
-  *tell(delivery: Delivery): Effect.fn.Return<void, ServiceUnavailable> {
+  *tell({ beforeSend, ...delivery }: Dispatch): Effect.fn.Return<void, ServiceUnavailable | WatchStoreError> {
     const fault = this.faults.shift();
     const failed = new ServiceUnavailable({ service: 'T3', reason: 'no answer', plain: 'no answer' });
     if (fault === 'down') return yield* Effect.fail(failed);
+    yield* beforeSend;
     this.posts.push(delivery);
     if (!this.woken.some((d) => d.id === delivery.id)) this.woken.push(delivery);
     if (fault === 'lost') return yield* Effect.fail(failed);

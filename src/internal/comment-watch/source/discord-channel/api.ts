@@ -27,6 +27,7 @@ export type User = typeof User.Type;
 const MessageFields = {
   id: Schema.String,
   channel_id: Schema.String,
+  timestamp: Schema.optionalKey(Schema.NullOr(Schema.String)),
   author: User,
   /** Empty where the bot may not read it: one that neither mentions it nor is its own, without the Message Content intent. */
   content: Schema.String,

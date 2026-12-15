@@ -636,3 +636,39 @@ test('only a confirmed failure resumes the same child once and fences late repor
   expect(rows(first.folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: 'run-2' }]);
   expect(discord.posted).toHaveLength(2);
 }, 60_000);
+
+test('only the verified post receipt lets Comment watch mark the plan and close its thread, in that order', async () => {
+  const discord = new FakeDiscord();
+  const current = await watching(discord);
+  const thread = discord.say({ text: `<@${BOT.id}> Show elapsed time.` });
+  await current.find();
+  await current.reply(commentKey({ channel: CHANNEL.id, message: thread }), '**Plan**\n- I will show elapsed time.');
+  const plan = discord.posted[0]!.id;
+  discord.react({ message: plan, emoji: '👍', by: ALEX });
+  await current.find();
+  const approval = commentKey({ channel: thread, message: `${plan}/approved` });
+  await until('approval', () => current.told.keys().includes(approval));
+  await idle(current.watch, 'Deliver comments');
+  expect(await current.reply(approval, workerStatus())).toHaveProperty('posted');
+  expect(await current.reply(approval, evidence('I showed elapsed time.'))).toHaveProperty('refused');
+  expect(await current.reply(approval, workerStatus({ status: 'completed' }))).toHaveProperty('waiting');
+  expect(rows(current.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(false);
+  const start = discord.requests.length;
+  expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
+  await current.find();
+  await current.watch.settle();
+  await until('archive', () => discord.channels.get(thread)!.channel.thread_metadata.archived);
+  await idle(current.watch, 'Settle plan');
+  await current.watch.settle();
+  const writes = discord.requests.slice(start).filter((r) => r.method !== 'GET');
+  expect(writes.map((r) => r.method + ' ' + decodeURIComponent(new URL(r.url).pathname))).toEqual([
+    `POST /api/v10/channels/${thread}/messages`,
+    `PUT /api/v10/channels/${thread}/messages/${plan}/reactions/✅/@me`,
+    `PATCH /api/v10/channels/${thread}`,
+  ]);
+  expect(await writes[2]!.json()).toEqual({ archived: true });
+  expect(discord.message(plan)!.bot_reactions.has('✅')).toBe(true);
+  expect(discord.posted).toHaveLength(3);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.locked).toBe(false);
+}, 60_000);

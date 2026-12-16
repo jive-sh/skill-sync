@@ -8,11 +8,12 @@
  */
 import { AGENT_PREFIX } from '../../protocol';
 import type { BaseMessage } from './api';
+import { MAX_TITLE_WORDS, titleTokens } from './title';
 
 /** The most characters Discord takes in one message's content. */
 export const MAX_MESSAGE_LENGTH = 2000;
 const DISCORD_LINK = /\[(?:\\.|[^\[\]\\\n])+\]\(<?https?:\/\/(?:[^\s()<>]|\([^\s()]*\))+>?\)|<?https?:\/\/[^\s<>]+>?/gi;
-/** The longest name Discord takes for a thread; the bot names its threads shorter, from the message's first words. */
+/** Keep the bot's default names short even when the first word is a URL. */
 const THREAD_NAME_LENGTH = 60;
 /** A message someone wrote, and a reply to one; every other type is a notice Discord writes (a join, a pin, a thread started). */
 const WRITTEN = new Set([0, 19]);
@@ -36,7 +37,8 @@ export const isThreadComment = (input: { readonly message: BaseMessage; readonly
 
 /** A thread's name from the words of the message it is started on, without the bot's tag: its first words, cut at a word. */
 export const threadNameOf = (input: { readonly text: string; readonly tag: string }): string => {
-  const words = input.text.replace(new RegExp(`@${input.tag.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}\\b[\\s,:]*`, 'giu'), ' ').replace(/\s+/g, ' ').trim();
+  const opening = input.text.replace(new RegExp(`@${input.tag.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}\\b[\\s,:]*`, 'giu'), ' ');
+  const words = titleTokens(opening).slice(0, MAX_TITLE_WORDS).join(' ');
   if (words === '') return 'Question';
   if (words.length <= THREAD_NAME_LENGTH) return words;
   const cut = words.lastIndexOf(' ', THREAD_NAME_LENGTH - 1);

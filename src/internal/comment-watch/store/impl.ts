@@ -6,6 +6,8 @@ import { DispatchMetrics } from '../dispatch/metrics';
 import type { Assignment, DispatchFlag } from '../dispatch/flag';
 import { SqliteSettlements } from './settlements';
 import { SqliteThreadTitles } from './titles';
+import { overlongTitle } from '../source/discord-channel/title';
+import { titleLengthFailure } from '../style';
 import { keyOf, replyId, targetKey } from '../key';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import { isWorkerSource, recoveryMessage, type Worker, type WorkerReport } from '../worker';
@@ -75,7 +77,7 @@ const SCHEMA = [
 ];
 
 interface EventRow { readonly key: string; readonly source: string; readonly kind: string; readonly post: string; readonly target: string; readonly ref: string; readonly url: string; readonly opening: string | null; readonly acknowledgement_line: string | null }
-interface PostRow extends EventRow { readonly purpose: string; readonly posting_at: number | null; readonly there_before: string | null; readonly posted_post: string | null; readonly posted_url: string | null; readonly refused: string | null; readonly verdict: string | null; readonly reasons: string | null }
+interface PostRow extends EventRow { readonly purpose: string; readonly posting_at: number | null; readonly there_before: string | null; readonly posted_post: string | null; readonly posted_url: string | null; readonly refused: string | null; readonly verdict: string | null; readonly reasons: string | null; readonly overlong_title_words: number | null }
 interface SentBackRow extends EventRow { readonly post_id: string; readonly reasons: string }
 interface DeliveryRow { readonly id: string; readonly target: string }
 interface TimingRow {
@@ -202,7 +204,9 @@ export class SqliteCommentStore implements ICommentStore {
         `SELECT p.id FROM comment_posts p LEFT JOIN comment_post_styles s ON p.id = s.id
          WHERE p.key = ? AND p.purpose = 'reply' AND p.refused IS NULL AND (s.verdict IS NULL OR s.verdict = 'passes') LIMIT 1`),
       addPost: db.query<null, [string, string, string, number]>('INSERT INTO comment_posts (id, key, purpose, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
-      post: db.query<PostRow, [string]>(`SELECT ${of}, p.purpose, p.posting_at, p.there_before, p.posted_post, p.posted_url, p.refused, s.verdict, s.reasons FROM comment_posts p JOIN comments c ON c.key = p.key LEFT JOIN comment_post_styles s ON s.id = p.id WHERE p.id = ?`),
+      post: db.query<PostRow, [string]>(`SELECT ${of}, p.purpose, p.posting_at, p.there_before, p.posted_post, p.posted_url, p.refused,
+        s.verdict, s.reasons, t.words AS overlong_title_words FROM comment_posts p JOIN comments c ON c.key = p.key
+        LEFT JOIN comment_post_styles s ON s.id = p.id LEFT JOIN discord_overlong_titles t ON t.post_id = p.id WHERE p.id = ?`),
       posting: db.query<null, [number, string, string]>('UPDATE comment_posts SET posting_at = ?, there_before = COALESCE(there_before, ?) WHERE id = ?'),
       notPosted: db.query<null, [string]>('UPDATE comment_posts SET posting_at = NULL, there_before = NULL WHERE id = ?'),
       toPost: db.query<{ id: string }, [number]>(
@@ -245,7 +249,9 @@ export class SqliteCommentStore implements ICommentStore {
         if (row !== null && found === 'queued') {
           if (route) this.dispatch.attach(source, event);
           taken.push(row.key);
-          if (source === 'discord' && event.discordThread) this.titles.capture({ key: row.key, thread: event.discordThread });
+          if (source === 'discord' && event.discordThread) this.titles.capture({
+            key: row.key, thread: event.discordThread, starter: event.kind === 'comment' && event.post === event.discordThread.thread,
+          });
         }
       }
       const kept = this.kept(source);
@@ -420,6 +426,11 @@ export class SqliteCommentStore implements ICommentStore {
         if (!next || this.sql.bound.get(worker.thread, key, worker.task, worker.run)) return { refused: 'stale or conflicting work assignment' };
       }
       if (verified && (!same || previous.claimed_at === null)) return { refused: 'report the running worker before completion' };
+      const firstClaim = worker.state === 'running' && (!same || previous.claimed_at === null);
+      if (firstClaim && report.threadTitle !== undefined) {
+        const maybeCount = overlongTitle(report.threadTitle);
+        if (Option.isSome(maybeCount)) return { refused: `${titleLengthFailure(maybeCount.value)} Use the same worker and attempt.` };
+      }
       this.sql.report.run(key, worker.attempt, worker.owner, worker.task, worker.node, worker.provider, worker.thread, worker.run,
         worker.state, worker.state === 'running' ? at : null, at);
       if (worker.state === 'failed') {
@@ -433,7 +444,7 @@ export class SqliteCommentStore implements ICommentStore {
       if (worker.state === 'running') {
         const text = asAgents({ text: ACKNOWLEDGEMENT, opening: null, tag });
         const id = this.keepPost({ key, purpose: 'acknowledgement', text, at });
-        if ((!same || previous.claimed_at === null) && report.threadTitle !== undefined) {
+        if (firstClaim && report.threadTitle !== undefined) {
           this.titles.suggest({ id, name: report.threadTitle, attempt: worker.attempt });
         }
         return { id };
@@ -461,11 +472,16 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   private keepPost({ key, purpose, text, at, threadTitle }: Parameters<ICommentStore['addPost']>[0]): string {
-    const id = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : replyId(key, text);
-    if (this.sql.post.get(id) !== null) return id;
+    const post = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : replyId(key, text);
+    // A rejected title must not reserve the receipt for a corrected plan with identical words.
+    if (this.sql.post.get(post) !== null) return post;
+    const maybeCount = threadTitle === undefined ? Option.none() : overlongTitle(threadTitle);
+    const id = Option.isSome(maybeCount) ? keyOf({ of: post, id: `title\n${threadTitle}` }) : post;
+    if (id !== post && this.sql.post.get(id) !== null) return id;
     this.held.write({ name: heldPost(id), text });
     this.sql.addPost.run(id, key, purpose, at);
-    if (threadTitle !== undefined) this.titles.suggest({ id, name: threadTitle, attempt: 0 });
+    if (Option.isSome(maybeCount)) this.titles.recordOverflow({ id, words: maybeCount.value });
+    else if (threadTitle !== undefined) this.titles.suggest({ id, name: threadTitle, attempt: 0 });
     return id;
   }
 
@@ -477,6 +493,7 @@ export class SqliteCommentStore implements ICommentStore {
       const done = row.posted_post !== null || row.refused !== null || row.verdict === 'sent back';
       return {
         id, event: known(row), purpose: row.purpose as Purpose, text: done ? '' : this.held.read(heldPost(id)),
+        ...(row.overlong_title_words === null ? {} : { overlongTitleWords: row.overlong_title_words }),
         mayHaveJustLanded: row.posting_at !== null && row.posting_at > now - THREAD_SHOWS_A_POST_AFTER_SECONDS,
         thereBefore: row.there_before === null ? null : decodePosts(row.there_before),
         posted: row.posted_post === null ? Option.none() : Option.some({ post: row.posted_post, url: row.posted_url ?? '' }),

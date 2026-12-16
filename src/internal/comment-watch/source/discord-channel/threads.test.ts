@@ -814,7 +814,7 @@ test.each([{ omit: true }, { omit: false }])('Check style returns a long title a
   const key = current.told.keys()[0]!;
   const text = '**Plan**\n- I will show elapsed time.';
   const draft = JSON.stringify({ text, threadTitle: tooLong });
-  expect(await current.reply(key, draft)).toHaveProperty('refused');
+  expect(await current.reply(key, draft)).toEqual({ refused: expect.stringContaining(correction) });
   expect(stepRecords(current.folder, 'Check style')).toEqual([{ outcome: 'success', reason: `sent back; ${correction}` }]);
   expect(discord.channels.has(thread)).toBe(false);
   expect(discord.posted).toEqual([]);
@@ -829,6 +829,7 @@ test.each([{ omit: true }, { omit: false }])('Check style returns a long title a
   const receipt = await current.reply(key, revised);
   expect(receipt).toHaveProperty('posted');
   expect(await current.reply(key, text)).toEqual(receipt);
+  expect(await current.reply(key, draft)).toEqual(receipt);
   expect(jev.asked).toEqual([text]);
   if (!omit) await review(current);
   expect(discord.channels.get(thread)!.channel.name).toBe(omit ? 'How long did' : suggested);
@@ -918,7 +919,9 @@ test('a later plan in the same thread wins over a delayed retry of the first sug
   open.splice(open.indexOf(current.watch), 1);
   await current.watch.stop();
   const restarted = await watching(discord, new FakeJev(), current.folder);
-  await review(restarted, 'Check title');
+  expect(await run(() => restarted.watch.store.titles.pending())).toEqual([]);
+  await restarted.watch.reviewTitle();
+  await idle(restarted.watch, TITLE_WORKFLOW);
   expect(discord.channels.get(thread)!.channel.name).toBe(threadTitle);
   expect(discord.requests.filter(patch)).toHaveLength(2);
   expect(await run(() => restarted.watch.store.titles.pending())).toEqual([]);

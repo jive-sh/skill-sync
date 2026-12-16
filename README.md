@@ -331,9 +331,10 @@ daemon never deletes it.
   to colleagues too. A post starting with 🤖, with or without the colon, is an agent's: that is how
   `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
 - **In a Discord channel,** a message that mentions the machine's bot (an @mention of the bot, or a reply to one of its
-  messages that pings it) starts a conversation. The bot starts a public thread on that message, named from its first
-  words, and the agent's answers go in that thread; Discord's notice in the channel that the bot started a thread is then
-  removed (the Post reply workflow's **Remove notices** step). From then on every message a person writes in that thread is
+  messages that pings it) starts a conversation. The bot skips its own mention and uses up to the first three
+  words of the opening message to name a new public thread, or `Question` if no words remain. The agent answers
+  there. **Comment watch › Post reply › Remove notices** removes Discord's announcement from the channel.
+  From then on every message a person writes in that thread is
   the next comment of the conversation, with or without a mention, "yes" to a plan included. A message any bot wrote is
   never for the agent, so no bot, this one included, can set off a reply. The bot splits long answers into messages of
   up to 2,000 characters. It keeps each Markdown link or bare URL together if it fits in one message. Links stay
@@ -608,22 +609,30 @@ This experiment uses the CLI directly.
 
 ### Reply handling
 
-**Suggesting a Discord thread title.** The agent can still submit a plain Markdown plan. To suggest a title, pass
-a JSON file to the same `skill-sync reply <comment> <file>` command.
+**Suggesting a Discord thread title.** Use a plain Markdown plan to keep the current title. If a clearer title
+of 1–3 words would help, pass a JSON file to the same `skill-sync reply <comment> <file>` command.
 
 ```json
-{"text":"**Plan**\n- I will show elapsed time in Discord replies.","threadTitle":"Show elapsed time in Discord replies"}
+{"text":"**Plan**\n- I will show elapsed time in Discord replies.","threadTitle":"Discord reply timing"}
 ```
 
 The parent that reports the worker can also include `threadTitle` in the first running report for an attempt.
 Only the plan text or the usual start acknowledgement appears in the conversation. Leave out the field to keep
 the title. Other sources ignore the suggestion.
 
+**Comment watch › Post reply › Check style** counts words after trimming the suggestion, treating each run of
+whitespace as one separator. A title over three words sends the plan back with the count before posting.
+Shorten the title or omit it and resubmit the same plan. The same limit applies before the first running Claim
+for each attempt. If the title is too long, the watch reports the count without claiming the attempt or queuing
+an acknowledgement. Resubmit the report for the same worker and attempt.
+
 After posting, **Comment watch › Review thread title** checks that the proposed name fits
 [Discord’s limit](https://docs.discord.com/developers/resources/channel#modify-channel) of 1–100 characters.
 Jev compares it with the discussion, plan and current title. The bot changes only its own active, unlocked
 thread under the original watched channel and project, and only for a relevant, noticeably clearer title.
-Before each write it reads the thread again. If the name has changed since delivery, including after a lost
+The watch keeps a fingerprint of the default title and updates it after a confirmed bot rename. It preserves
+human titles and any name it cannot verify. Before each write it reads the thread again.
+If the name has changed since delivery, including after a lost
 response, it skips the edit. Discord does not document a conditional rename, so a change between the final
 read and the write can still race it. A failed rename leaves posting and implementation independent.
 
@@ -708,10 +717,12 @@ request or other artifact you name. Product names and ordinary confirmations do 
 For a plan, put `**Plan**` on its own line above the bullets.
 
 `skill-sync reply` checks the bullet format and sentence count. **Comment watch › Post reply › Check style** checks
-only the English and links in each bullet. Jev, TypeSafe's classifier, answers those questions, with a generative
+the length of any suggested Discord title first, then the English and links in each bullet.
+Jev, TypeSafe's classifier, judges the English and links, with a generative
 agent answering the same questions if TypeSafe is unavailable. The watch sends the first two drafts that fail this check for
 each comment back to the thread that wrote them, with the reasons. After that, `skill-sync reply` reports why a draft failed
-without posting it or asking for another draft. The same words stay refused. To submit a correction, edit the file and run
+without posting it or asking for another draft. The same draft stays refused. For a title length error you can keep
+the plan text unchanged. To submit a correction, edit the file and run
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 

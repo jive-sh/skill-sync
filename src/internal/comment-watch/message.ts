@@ -1,6 +1,7 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, the style guide, each draft sent back, and the command that replies there. Pure. */
 import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, PLAN, withoutTag } from './protocol';
 import { proposalPrefix } from './source/discord-channel/approval';
+import { MAX_TITLE_WORDS } from './source/discord-channel/title';
 import { assignment, isWorkerSource, type WorkerSource } from './worker';
 import { isOrderKind, type SourceEvent } from './source/interface';
 import type { SentBack } from './store/interface';
@@ -21,7 +22,7 @@ const item = (event: DeliveryEvent, i: number): string => {
     ...(event.discordThread !== undefined ? [
       `The Discord thread title is ${JSON.stringify(event.discordThread.name)}. ${event.kind === 'plan approved'
         ? 'Only the owning parent may optionally include "threadTitle" in the first running Claim report.'
-        : 'For a plan only, you may use a JSON file {"text":"**Plan**\\n- …","threadTitle":"…"} instead of plain text.'} Suggest a short plain title only if it describes this discussion noticeably more clearly. Never rename the thread yourself.`,
+        : 'For a plan only, you may use a JSON file {"text":"**Plan**\\n- …","threadTitle":"…"} instead of plain text.'} Suggest a plain title of 1–${MAX_TITLE_WORDS} words only if it describes this discussion noticeably more clearly. Otherwise omit it. Never rename the thread yourself.`,
     ] : []),
     ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
       `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. A requester’s 👍 on that update approves the work. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,

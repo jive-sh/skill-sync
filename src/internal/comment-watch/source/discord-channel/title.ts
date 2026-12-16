@@ -1,8 +1,16 @@
 import { Option, Schema } from 'effect';
 
-/** A malformed optional suggestion must never invalidate the plan or the worker report. */
+export const MAX_TITLE_WORDS = 3;
+export const titleTokens = (value: string) => value.trim().match(/\S+/gu) ?? [];
+export const overlongTitle = (value: string): Option.Option<number> => {
+  const count = titleTokens(value).length;
+  return count > MAX_TITLE_WORDS ? Option.some(count) : Option.none();
+};
+
+/** Recheck pending suggestions from older versions before a rename. */
 export const titleSuggestion = (value: unknown): Option.Option<string> => {
-  if (typeof value !== 'string' || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]|@|<[#&]|https?:\/\//iu.test(value)) return Option.none();
+  if (typeof value !== 'string' || /[\p{Cc}\p{Cs}\p{Zl}\p{Zp}\u202a-\u202e\u2066-\u2069]|@|<[#&]|https?:\/\//iu.test(value.trim())) return Option.none();
+  if (Option.isSome(overlongTitle(value))) return Option.none();
   const name = value.trim().replace(/\s+/gu, ' ');
   return name.length <= 100 && /[\p{L}\p{N}]/u.test(name) ? Option.some(name) : Option.none();
 };

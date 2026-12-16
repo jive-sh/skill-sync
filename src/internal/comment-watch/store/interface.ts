@@ -44,6 +44,7 @@ export interface PartReceipt {
 
 export interface Post {
   readonly id: string;
+  readonly overlongTitleWords?: number;
   readonly event: KnownEvent;
   readonly purpose: Purpose;
   readonly text: string;

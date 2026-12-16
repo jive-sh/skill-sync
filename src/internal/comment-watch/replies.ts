@@ -42,7 +42,7 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const id = yield* store.addPost({ key: event.key, purpose: 'reply', text, at: now(),
       ...(Option.isSome(maybePlan) && source.threadTitleContext && typeof maybePlan.value.threadTitle === 'string'
         ? { threadTitle: maybePlan.value.threadTitle } : {}) });
-    // The same words again are the same post, whose verdict stands.
+    // Retrying the same draft returns its earlier verdict.
     const kept = yield* store.post({ id, now: now() });
     if (kept.refused !== null) return { refused: kept.refused };
     if (kept.style !== null && kept.style.verdict === 'sent back') return { refused: `these words were sent back to drafting already: ${kept.style.reasons.join('; ')}` };

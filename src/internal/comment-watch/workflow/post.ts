@@ -1,6 +1,6 @@
 /**
- * POST REPLY: one run a post an agent handed over. Check style has Jev judge the reply against the style guide (`style.ts`);
- * one that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
+ * POST REPLY: one run a post an agent handed over. Check style checks the Discord title length before Jev judges the reply.
+ * One that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
  * draft. After `SENDS_BACK` drafts of a reply are sent back, the next that fails is not posted, with why. A reply that
  * passes is posted, in code, in its comment's conversation (`post-once.ts`). Then what the service posted on its own about it
  * is removed: on Discord, its notice in the channel that the bot started a thread for the conversation.
@@ -11,7 +11,7 @@ import type { IJev } from '../../jev/interface';
 import { afterOpening } from '../protocol';
 import type { ICommentSource, SourceFailure } from '../source/interface';
 import type { ICommentStore, Style } from '../store/interface';
-import { judgeStyle, SENDS_BACK } from '../style';
+import { judgeStyle, SENDS_BACK, titleLengthFailure } from '../style';
 import { Made, postOnce } from './post-once';
 
 export const POST_WORKFLOW = 'Post reply';
@@ -42,7 +42,7 @@ export const definePost = (deps: {
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of posts to make.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
   const CHECK = defineStep({
     name: 'Check style', runs: 'classification', at,
-    description: `Jev judges the reply against the style guide. One that fails goes back to drafting with why; after ${SENDS_BACK} drafts are sent back, the next that fails is not posted.`,
+    description: `Checks Discord title length before Jev judges the reply. Returns up to ${SENDS_BACK} failing drafts with reasons, then refuses further failures.`,
     success: Checked, reason: (c) => [c.verdict, ...c.reasons].join('; '),
   });
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
@@ -60,15 +60,18 @@ export const definePost = (deps: {
     if (post.purpose === 'acknowledgement') return { verdict: 'passes' as const, reasons: [], by: 'fixed start message' };
     if (post.style !== null) return { ...post.style, by: 'its earlier check' };
     if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
-    const judged = yield* pipe(
-      judgeStyle({ jev: deps.jev, words: afterOpening(post.text) }),
-      Effect.catchTag('JevError', (e) => Effect.fail(`Jev could not judge it: ${e.reason}`)),
-    );
-    const style: Style = judged.failures.length === 0 ? { verdict: 'passes', reasons: [] }
-      : (yield* store.sentBackCount(post.event.key)) >= SENDS_BACK ? { verdict: 'not posted', reasons: [`${SENDS_BACK} drafts were sent back already, and this one still fails the style guide`, ...judged.failures] }
-      : { verdict: 'sent back', reasons: judged.failures };
+    const { failures, by } = post.overlongTitleWords !== undefined
+      ? { failures: [titleLengthFailure(post.overlongTitleWords)], by: 'Discord title word count' }
+      : yield* pipe(
+        judgeStyle({ jev: deps.jev, words: afterOpening(post.text) }),
+        Effect.map((j) => ({ failures: j.failures, by: `${j.model}, ${j.inputTokens} tokens in and ${j.outputTokens} out` })),
+        Effect.catchTag('JevError', (e) => Effect.fail(`Jev could not judge it: ${e.reason}`)),
+      );
+    const style: Style = failures.length === 0 ? { verdict: 'passes', reasons: [] }
+      : (yield* store.sentBackCount(post.event.key)) >= SENDS_BACK ? { verdict: 'not posted', reasons: [`${SENDS_BACK} drafts were sent back already, and this one still fails the style guide`, ...failures] }
+      : { verdict: 'sent back', reasons: failures };
     yield* store.recordStyle({ id, style, at: now() });
-    return { ...style, by: `${judged.model}, ${judged.inputTokens} tokens in and ${judged.outputTokens} out` };
+    return { ...style, by };
   });
 
   /** Removes the service's own notices about a post just made; one it could not remove is said why, and holds nothing up. */

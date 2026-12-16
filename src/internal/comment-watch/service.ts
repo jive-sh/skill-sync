@@ -143,7 +143,10 @@ export const makeCommentWatch = (input: {
       await post();
       const made = await Effect.runPromise(Effect.gen(() => store.post({ id: handed.id, now: now() })));
       if (made.refused !== null) return { refused: made.refused };
-      // Why it was sent back reaches the thread one way only: the delivery Deliver comments makes of it.
+      if (made.style?.verdict === 'sent back' && made.overlongTitleWords !== undefined) {
+        return { refused: `The plan was sent back to drafting. ${made.style.reasons.join(' ')}` };
+      }
+      // Other style feedback goes to the drafting thread in its own delivery.
       if (made.style?.verdict === 'sent back') return { refused: 'it fails the style guide and is sent back to drafting: why comes in a message of its own, which you redraft from' };
       if (Option.isSome(made.posted)) return { posted: made.posted.value.url };
       if (Date.now() > until) return { waiting: 'it is kept, and is posted once it passes the style check and can be; one sent back to drafting comes back to you in a message of its own' };

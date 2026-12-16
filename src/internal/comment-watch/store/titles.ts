@@ -10,6 +10,7 @@ const ready = `FROM discord_title_suggestions s
   JOIN comment_posts p ON p.id = s.post_id
   JOIN comments c ON c.key = p.key
   JOIN discord_thread_origins o ON o.key = c.key
+  JOIN discord_bot_titles b ON b.thread = o.thread AND b.name_hash = o.name_hash
   WHERE c.source = 'discord' AND c.found = 'queued' AND s.finished_at IS NULL
     AND p.posted_post IS NOT NULL AND p.refused IS NULL AND (
       (s.attempt = 0 AND c.kind = 'comment' AND p.purpose = 'reply') OR
@@ -29,7 +30,11 @@ const targetOf = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
 export class SqliteThreadTitles implements IThreadTitles {
   private readonly sql;
 
-  constructor(db: Database) {
+  constructor(private readonly db: Database) {
+    // Check style can run after restart. It needs only the count, never the rejected title.
+    db.run(`CREATE TABLE IF NOT EXISTS discord_overlong_titles (
+      post_id TEXT PRIMARY KEY REFERENCES comment_posts (id), words INTEGER NOT NULL
+    )`);
     // The event and draft files go away after delivery. Keep only IDs and a fingerprint of the name seen then.
     db.run(`CREATE TABLE IF NOT EXISTS discord_thread_origins (
       key TEXT PRIMARY KEY REFERENCES comments (key), thread TEXT NOT NULL, parent TEXT NOT NULL,
@@ -39,12 +44,24 @@ export class SqliteThreadTitles implements IThreadTitles {
       id TEXT PRIMARY KEY, post_id TEXT NOT NULL REFERENCES comment_posts (id), attempt INTEGER NOT NULL,
       suggestion TEXT NOT NULL, finished_at REAL, outcome TEXT, UNIQUE (post_id, attempt)
     )`);
+    // A later comment or approval can arrive after someone edited the bot's thread.
+    // Only the starter's generated name or a confirmed bot rename is ours to replace.
+    db.run(`CREATE TABLE IF NOT EXISTS discord_bot_titles (
+      thread TEXT PRIMARY KEY, name_hash TEXT NOT NULL
+    )`);
+    db.run(`INSERT OR IGNORE INTO discord_bot_titles (thread, name_hash)
+      SELECT o.thread, o.name_hash FROM discord_thread_origins o JOIN comments c ON c.key = o.key
+      WHERE c.kind = 'comment' AND c.post = o.thread`);
     this.sql = {
+      overflow: db.query<null, [string, number]>('INSERT INTO discord_overlong_titles (post_id, words) VALUES (?, ?)'),
       capture: db.query<null, [string, string, string, string, string, string]>(
         'INSERT INTO discord_thread_origins (key, thread, parent, guild, bot, name_hash) VALUES (?, ?, ?, ?, ?, ?)'),
+      starter: db.query<null, [string, string]>('INSERT OR IGNORE INTO discord_bot_titles (thread, name_hash) VALUES (?, ?)'),
+      renamed: db.query<null, [string, string, string]>('UPDATE discord_bot_titles SET name_hash = ? WHERE thread = ? AND name_hash = ?'),
       suggest: db.query<null, [string, number, string, string]>(`
         INSERT INTO discord_title_suggestions (id, post_id, attempt, suggestion)
         SELECT ?, p.id, ?, ? FROM comment_posts p JOIN discord_thread_origins o ON o.key = p.key
+        JOIN discord_bot_titles b ON b.thread = o.thread AND b.name_hash = o.name_hash
         WHERE p.id = ? ON CONFLICT DO NOTHING`),
       pending: db.query<{ id: string }, []>(`SELECT s.id ${ready} ORDER BY s.rowid`),
       get: db.query<Row, [string]>(`SELECT o.thread, o.parent, o.guild, o.bot, o.name_hash AS nameHash,
@@ -55,8 +72,14 @@ export class SqliteThreadTitles implements IThreadTitles {
   }
 
   /** These writes join the transaction that accepts the event, plan or claim. */
-  capture({ key, thread }: { key: string; thread: NonNullable<SourceEvent['discordThread']> }) {
-    this.sql.capture.run(key, thread.thread, thread.parent, thread.guild, thread.bot, keyOf({ of: thread.thread, id: thread.name }));
+  recordOverflow({ id, words }: { id: string; words: number }) {
+    this.sql.overflow.run(id, words);
+  }
+
+  capture({ key, thread, starter }: { key: string; thread: NonNullable<SourceEvent['discordThread']>; starter: boolean }) {
+    const hash = keyOf({ of: thread.thread, id: thread.name });
+    this.sql.capture.run(key, thread.thread, thread.parent, thread.guild, thread.bot, hash);
+    if (starter) this.sql.starter.run(thread.thread, hash);
   }
 
   suggest({ id, name, attempt }: { id: string; name: string; attempt: number }) {
@@ -74,7 +97,13 @@ export class SqliteThreadTitles implements IThreadTitles {
   }
 
   *finish({ id, outcome, at }: { id: string; outcome: string; at: number }): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.finish.run(at, outcome, id));
+    yield* this.attempt(() => this.db.transaction(() => {
+      if (outcome === 'renamed') {
+        const row = this.sql.get.get(id);
+        if (row) this.sql.renamed.run(keyOf({ of: row.thread, id: row.suggestion }), row.thread, row.nameHash);
+      }
+      this.sql.finish.run(at, outcome, id);
+    }).immediate());
   }
 
   private attempt<A>(work: () => A) {

@@ -689,23 +689,29 @@ const workerStatus = (input: {
   readonly threadTitle?: unknown;
   readonly attempt?: number; readonly status?: string; readonly run?: string; readonly verified?: string;
   readonly blocked?: boolean; readonly children?: boolean; readonly thread?: string;
+  /** A run that a follow-up sent into the same child started after the first one ended: still active, or ended with `status`. */
+  readonly later?: { readonly run: string; readonly active: boolean };
 } = {}) => {
   const attempt = input.attempt ?? 1;
   const status = input.status ?? 'running';
   const run = input.run ?? `run-${attempt}`;
   const thread = input.thread ?? 'worker-thread';
   const terminal = ['completed', 'failed', 'cancelled', 'interrupted'].includes(status);
+  // The thread's latest run, the one active in it and the last one that ended: the first run alone, or a later one after it.
+  const runs = input.later === undefined
+    ? { latest: run, active: terminal ? null : run, ended: terminal ? run : null }
+    : { latest: input.later.run, active: input.later.active ? input.later.run : null, ended: input.later.active ? run : input.later.run };
   return JSON.stringify({
     attempt, verified: input.verified, threadTitle: input.threadTitle,
     task: {
       taskId: `task-${attempt}`, childNodeId: 'worker', childThreadId: thread, childRunId: run, providerInstanceId: 'provider',
       status, workState: input.children ? 'waiting_for_children' : terminal ? 'result_available' : 'working',
       hasPendingQuestion: input.blocked ?? false, pendingApproval: null, hasPendingChildRuns: input.children ?? false,
-      latestTerminalRunId: terminal ? run : null,
+      latestTerminalRunId: runs.ended,
     },
     thread: {
       threadId: thread, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: PROJECT, providerInstanceId: 'provider', status,
-      latestRunId: run, activeRunId: terminal ? null : run, pendingRequestCount: input.blocked ? 1 : 0, archived: false, settled: false,
+      latestRunId: runs.latest, activeRunId: runs.active, pendingRequestCount: input.blocked ? 1 : 0, archived: false, settled: false,
     },
   });
 };
@@ -749,10 +755,10 @@ test('a channel plan can be marked but a channel, another owner, an unrelated pa
   expect(discord.requests.filter((r) => r.method !== 'GET').map((r) => r.method)).toEqual(['PUT']);
 }, 30_000);
 
-const approvedThread = async (input: { otherRequestBeforeClaim?: boolean; threadTitle?: unknown } = {}) => {
+const approvedThread = async (input: { otherRequestBeforeClaim?: boolean; threadTitle?: unknown; jev?: FakeJev } = {}) => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
-  const current = await watching(discord);
+  const current = await watching(discord, input.jev);
   const thread = discord.say({ text: `<@${BOT.id}> Show elapsed time.` });
   await current.find();
   await current.reply(commentKey({ channel: CHANNEL.id, message: thread }), '**Plan**\n- I will show elapsed time.');
@@ -1457,6 +1463,58 @@ test('only a confirmed failure resumes the same child once and fences late repor
   ]);
   expect(rows(first.folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: 'run-2' }]);
   expect(discord.posted).toHaveLength(2);
+}, 60_000);
+
+test("a follow-up's run in the claimed child can end the attempt; one still going, or another child's report, cannot", async () => {
+  const { current, approval } = await approvedThread();
+  const attempts = () => rows(current.folder, 'SELECT task, thread, run, state FROM discord_attempts');
+  const claimed = { task: 'task-1', thread: 'worker-thread', run: 'run-1', state: 'running' };
+  // The owning thread sent a correction into the same child, which started run-2 in its thread.
+  const ended = workerStatus({ status: 'completed', verified: evidence('I showed elapsed time in seconds.'), later: { run: 'run-2', active: false } });
+  for (const report of [
+    workerStatus({ later: { run: 'run-2', active: true } }),
+    ended.replace('"threadId":"worker-thread"', '"threadId":"other-thread"'),
+    ended.replaceAll('worker-thread', 'other-thread').replaceAll('task-1', 'other-task').replaceAll('"run-', '"other-run-'),
+  ]) expect(await current.reply(approval, report)).toHaveProperty('refused');
+  expect(attempts()).toEqual([claimed]);
+  expect(rows(current.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  expect(await current.reply(approval, ended)).toHaveProperty('posted');
+  expect(attempts()).toEqual([{ ...claimed, run: 'run-2', state: 'completed' }]);
+  expect(rows(current.folder, 'SELECT run_id, commit_url, evidence FROM comment_completions')).toEqual([{
+    run_id: 'run-2', commit_url: `https://github.com/example/project/commit/${'a'.repeat(40)}`,
+    evidence: 'https://github.com/example/project/actions/runs/123',
+  }]);
+  // Once a later run has ended the attempt, a report of the first run is stale, and the receipt keeps the run it verified.
+  expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('refused');
+  expect(await current.reply(approval, workerStatus({ status: 'completed', later: { run: 'run-3', active: false } }))).toHaveProperty('waiting');
+  expect(attempts()).toEqual([{ ...claimed, run: 'run-2', state: 'completed' }]);
+  expect(rows(current.folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: 'run-2' }]);
+}, 60_000);
+
+test('a verified completion sent back to drafting can be replaced by a later run’s, and the receipt names that run', async () => {
+  const jev = new FakeJev();
+  const { current, approval } = await approvedThread({ jev });
+  jev.fragmentsIn.add('Elapsed time shown.');
+  const draft = workerStatus({ status: 'completed', verified: evidence('Elapsed time shown.'), later: { run: 'run-2', active: false } });
+  expect(await current.reply(approval, draft)).toEqual({ refused: expect.stringContaining('sent back') });
+  // Before the redraft, a further correction ran as run-3, and its commit is the one verified.
+  const commit = `https://github.com/example/project/commit/${'b'.repeat(40)}`;
+  const verified = `- Done in ${commit}. I showed elapsed time in seconds.\n- The [acceptance tests](https://github.com/example/project/actions/runs/456) passed.`;
+  expect(await current.reply(approval, workerStatus({ status: 'completed', verified, later: { run: 'run-3', active: false } }))).toHaveProperty('posted');
+  expect(rows(current.folder, 'SELECT run_id, commit_url, evidence FROM comment_completions')).toEqual([{
+    run_id: 'run-3', commit_url: commit, evidence: 'https://github.com/example/project/actions/runs/456',
+  }]);
+}, 60_000);
+
+test('a follow-up run that failed is the run its recovery names', async () => {
+  const { current, approval } = await approvedThread();
+  const before = current.told.woken.length;
+  expect(await current.reply(approval, workerStatus({ status: 'failed', later: { run: 'run-2', active: false } }))).toHaveProperty('waiting');
+  expect(rows(current.folder, 'SELECT run, state FROM discord_attempts')).toEqual([{ run: 'run-2', state: 'failed' }]);
+  await current.watch.deliver();
+  await until('the recovery', () => current.told.woken.length > before);
+  await idle(current.watch, 'Deliver comments');
+  expect(current.told.woken.at(-1)!.message).toContain('Run run-2 must still be the latest failed run');
 }, 60_000);
 
 test.each(['lost', 'unreachable'] as const)('a %s Discord response cannot duplicate the start or verified completion', async (fault) => {

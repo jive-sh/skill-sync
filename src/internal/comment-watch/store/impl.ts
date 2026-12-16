@@ -202,12 +202,14 @@ export class SqliteCommentStore implements ICommentStore {
         `SELECT key FROM comments c WHERE key = ? AND kind = 'plan approved' AND delivery IS NOT NULL
          AND (source <> 'slack' OR (EXISTS (SELECT 1 FROM comment_dispatches d WHERE d.delivery = c.delivery)
            AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)))`),
+      // An attempt holds the latest run reported for its task. Once it has a verified completion, the run changes only with new verified evidence.
       report: db.query<null, [string, number, string, string, string, string, string, string, string, number | null, number]>(
         `INSERT INTO discord_attempts (key, attempt, owner, task, node, provider, thread, run, state, claimed_at, reported_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key, attempt) DO UPDATE SET
+         run = CASE WHEN verified_post IS NULL THEN excluded.run ELSE run END,
          state = excluded.state, claimed_at = COALESCE(claimed_at, excluded.claimed_at), reported_at = excluded.reported_at`),
-      verified: db.query<null, [string, string, string, string, number]>(
-        'UPDATE discord_attempts SET commit_url = ?, evidence = ?, verified_post = ? WHERE key = ? AND attempt = ?'),
+      verified: db.query<null, [string, string, string, string, string, number]>(
+        'UPDATE discord_attempts SET run = ?, commit_url = ?, evidence = ?, verified_post = ? WHERE key = ? AND attempt = ?'),
       activeReply: db.query<{ id: string }, [string, ReplyKind | null]>(
         `SELECT post.id FROM comment_posts post LEFT JOIN comment_reply_kinds k ON k.id = post.id
          WHERE post.key = ?1 AND post.purpose = 'reply' AND (?2 IS NULL OR k.kind = ?2) AND ${ACTIVE_POST} ORDER BY post.rowid LIMIT 1`),
@@ -419,8 +421,9 @@ export class SqliteCommentStore implements ICommentStore {
       const previous = this.sql.worker.get(key);
       const same = previous?.attempt === worker.attempt;
       if (same) {
-        if (previous.task !== worker.task || previous.run !== worker.run || previous.owner !== worker.owner ||
-            previous.thread !== worker.thread || previous.provider !== worker.provider || previous.node !== worker.node) {
+        // A report of the task's first run must be the run this attempt holds. A later run in the same child, once ended, replaces it.
+        if (previous.task !== worker.task || previous.owner !== worker.owner || previous.thread !== worker.thread ||
+            previous.provider !== worker.provider || previous.node !== worker.node || (worker.run === report.firstRun && previous.run !== worker.run)) {
           return { refused: 'another worker owns this attempt' };
         }
         if (['failed', 'cancelled', 'interrupted', 'completed'].includes(previous.state) && previous.state !== worker.state) {
@@ -461,7 +464,7 @@ export class SqliteCommentStore implements ICommentStore {
       if (existing) return { id: existing.id };
       const text = asAgents({ text: verified.words, opening: null, tag });
       const id = this.keepPost({ key, purpose: 'reply', text, at });
-      this.sql.verified.run(verified.commit, verified.evidence, id, key, worker.attempt);
+      this.sql.verified.run(worker.run, verified.commit, verified.evidence, id, key, worker.attempt);
       return { id };
     }).immediate());
   }

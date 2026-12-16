@@ -663,6 +663,10 @@ There is no historical replay or inference from the topic of an older answer.
    to the number in the delivery, starting at 1. Set `task` to the structured `task_status` result and `thread` to
    the `thread` object from a fresh `t3_thread_read` of that child. Use the same command on a state change or terminal
    notification. The first running report queues one start acknowledgement. A retry returns the same post.
+   A follow-up sent into the same child, such as a corrected scope, starts a later run in its thread. When that run
+   ends, report the original task's `task_status` again, never the follow-up's own. The daemon accepts it when the
+   task's latest terminal run is the thread's latest run and no run is active, and the attempt then holds that run.
+   A running report must still be of the task's first run.
 3. **Recover a failed run.** When the task and thread agree that the latest run failed and no work or human request
    remains active, the daemon queues one recovery delivery to the same parent through the Comment Router. The parent
    checks the current state again and uses `t3_thread_send` in queue mode with the supplied request ID on the same child.

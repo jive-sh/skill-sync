@@ -35,6 +35,8 @@ export interface Worker {
 }
 export interface WorkerReport {
   readonly worker: Worker;
+  /** The run the task started in its child thread. Any other run in `worker.run` is a later one there that has ended. */
+  readonly firstRun: string;
   readonly threadTitle?: string;
   readonly verified?: { readonly words: string; readonly commit: string; readonly evidence: string };
 }
@@ -62,24 +64,26 @@ export const workerReport = (input: { readonly text: string; readonly project: s
     return { refused: 'the T3 task does not match this Slack approval’s clientRequestId' };
   }
   const terminal = ['failed', 'cancelled', 'completed', 'interrupted'].includes(task.status);
+  // A follow-up sent into the same child runs later in its thread, and the task reports that run's end as its latest
+  // terminal run. A report of a task that hasn't ended is of its first run, the one its Claim names.
+  const run = terminal && task.latestTerminalRunId !== null ? task.latestTerminalRunId : task.childRunId;
   if (input.source === 'slack' && (terminal
-    ? task.latestTerminalRunId !== task.childRunId || task.latestTerminalStatus !== task.status
+    ? task.latestTerminalRunId === null || task.latestTerminalStatus !== task.status
     : task.workState === 'result_available')) return { refused: 'the task does not confirm this worker run' };
   if (thread.projectId !== input.project || thread.threadId !== task.childThreadId || thread.providerInstanceId !== task.providerInstanceId ||
-      thread.latestRunId !== task.childRunId || thread.status !== task.status ||
-      (terminal ? thread.activeRunId !== null || (task.latestTerminalRunId !== null && task.latestTerminalRunId !== task.childRunId)
-        : thread.activeRunId !== task.childRunId)) return { refused: 'the task and current T3 worker run do not match' };
+      thread.latestRunId !== run || thread.status !== task.status || thread.activeRunId !== (terminal ? null : run)) return { refused: 'the task and current T3 worker run do not match' };
   const waiting = task.hasPendingQuestion || task.pendingApproval !== null || thread.pendingRequestCount !== 0 ||
     task.hasPendingChildRuns || task.workState === 'waiting_for_children' || thread.archived || thread.settled ||
     (terminal && task.workState !== 'result_available');
   const worker: Worker = {
     attempt, owner: thread.parentThreadId, task: task.taskId, node: task.childNodeId, provider: task.providerInstanceId,
-    thread: task.childThreadId, run: task.childRunId,
+    thread: task.childThreadId, run,
     state: task.status === 'cancelled' || task.status === 'interrupted' ? task.status : waiting ? 'waiting' : task.status,
   };
+  const firstRun = task.childRunId;
   if (verified === undefined) {
     const { threadTitle } = decoded.value;
-    return worker.state === 'running' && typeof threadTitle === 'string' ? { worker, threadTitle } : { worker };
+    return worker.state === 'running' && typeof threadTitle === 'string' ? { worker, firstRun, threadTitle } : { worker, firstRun };
   }
   const words = verified.trim();
   const match = completion.exec(words);
@@ -88,7 +92,7 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   }
   const why = replyRefusal(words);
   if (why !== null) return { refused: why };
-  return { worker, verified: { words, commit: match[1]!, evidence: match[2]! } };
+  return { worker, firstRun, verified: { words, commit: match[1]!, evidence: match[2]! } };
 };
 
 export const recoveryMessage = (input: { readonly key: string; readonly url: string; readonly worker: Worker; readonly delivery: string }) => {

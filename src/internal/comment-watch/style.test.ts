@@ -85,11 +85,11 @@ test.each([
   expect(judged.failures).toEqual([]);
 });
 
-test('only a bullet with children gets the category label exception', () => {
+test('only a bullet with bullets nested beneath it can be a category label', () => {
   const questions = styleQuestions('- **Status**\n- **Progress**\n  - I received your message.\n  - **Details**');
   expect(questions['plain_1']!.instructions).toContain('no nested bullets');
-  expect(questions['plain_2']!.instructions).toContain('may be a category label');
-  expect(questions['plain_2']!.criteria['plain']).toContain('valid without a sentence');
+  expect(questions['plain_2']).toBeUndefined();
+  expect(questions['links_2']).toBeDefined();
   expect(questions['plain_3']!.instructions).toContain('no nested bullets');
   expect(questions['plain_4']!.instructions).toContain('no nested bullets');
   for (const words of ['- Test received.', '- All good.', '- **Status**']) {
@@ -100,6 +100,9 @@ test('only a bullet with children gets the category label exception', () => {
     expect(question.criteria['fragments']).toContain('verbless phrases');
     expect(question.criteria['fragments']).toContain('standalone headings');
   }
+  const sentences = styleQuestions('- I checked two places. Both fail.\n  - The Doc fails.')['plain_1']!;
+  expect(sentences.instructions).toContain('may be a category label');
+  expect(sentences.criteria['plain']).toContain('valid without a sentence');
 });
 
 test('a category can be a label and each nested bullet is checked independently', async () => {
@@ -109,11 +112,96 @@ test('a category can be a label and each nested bullet is checked independently'
   jev.fragmentsIn.add('Test successful.');
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
   const questions = styleQuestions(words);
-  expect(questions['plain_1']!.instructions).toContain('category label');
-  expect(questions['plain_1']!.instructions).toContain('nested bullets');
+  expect(questions['plain_1']).toBeUndefined();
+  expect(questions['links_1']!.instructions).toContain('**Discord**');
   expect(questions['plain_2']!.instructions).toContain('I can read messages in this channel.');
   expect(jev.asked).toEqual([words]);
   expect(judged.failures).toEqual(['Bullet 3 ("Test successful."): rewrite this fragment as a complete sentence']);
+});
+
+/** Replies Check style sent back on 2026-12-16 because Jev chose "fragments" for their bold labels, with made-up links and some sentences cut. */
+const GOOGLE_DOCS_AND_CONFLUENCE = [
+  '- Yes, [the plan](https://example.invalid/plan) still has no implementation for Google Docs or Confluence. It says what a ✅ should do there, but not how the workflow would notice a new ✅.',
+  '- **Google Docs**',
+  '  - Google gives programs no way to see emoji reactions on comments. The [Comment](https://example.invalid/comment) and [Reply](https://example.invalid/reply) records cover only comments and replies being added, edited, deleted, resolved or reopened.',
+  '  - The plan is missing a different signal that the workflow can see.',
+  '- **Confluence**',
+  "  - Atlassian's documented [comment](https://example.invalid/comments) and [likes](https://example.invalid/likes) APIs don't return emoji reactions on comments.",
+  '  - Skill Sync already reads reactions with [an undocumented Atlassian query](https://example.invalid/query), but it asks only whether your own account reacted. The plan is missing a way to count how many people reacted with ✅.',
+].join('\n');
+const PICKUP = [
+  '- **How pickup works today**',
+  '  - The daemon does not listen to Discord: it starts a Find run every 30 seconds ([service.ts](https://example.invalid/service)).',
+  '  - Your comment waited 28s in all. You posted it at 19:28:38 UTC, and the run that started at 19:28:51 reached it at 19:29:06.',
+  '- **Agentic versus Total**',
+  '  - **Total** runs from when the watch found the comment to when the reply is sent, but **Agentic** starts at the last hand-off to the thread ([reply-timing.ts](https://example.invalid/reply-timing)).',
+].join('\n');
+
+test.each([
+  {
+    reply: 'Google Docs and Confluence', words: GOOGLE_DOCS_AND_CONFLUENCE, labels: ['**Google Docs**', '**Confluence**'],
+    asked: ['plain_1', 'links_1', 'links_2', 'plain_3', 'links_3', 'plain_4', 'links_4', 'links_5', 'plain_6', 'links_6', 'plain_7', 'links_7'],
+  },
+  {
+    reply: 'pickup', words: PICKUP, labels: ['**How pickup works today**', '**Agentic versus Total**'],
+    asked: ['links_1', 'plain_2', 'links_2', 'plain_3', 'links_3', 'links_4', 'plain_5', 'links_5'],
+  },
+])('the $reply reply passes even where Jev would choose fragments for its bold labels, and every other bullet is judged', async ({ words, labels, asked }) => {
+  expect(replyRefusal(words)).toBeNull();
+  expect(Object.keys(styleQuestions(words))).toEqual(asked);
+  const jev = new FakeJev();
+  for (const label of labels) jev.fragmentsIn.add(label);
+  const judged = await Effect.runPromise(judgeStyle({ jev, words }));
+  expect(judged.failures).toEqual([]);
+});
+
+test.each([
+  { shape: 'alone', words: '- **Google Docs**', flagged: ['**Google Docs**'], part: 1, label: '**Google Docs**' },
+  {
+    shape: 'above a bullet at its own level', words: '- **How pickup works today**\n- The daemon does not listen to Discord.',
+    flagged: ['**How pickup works today**'], part: 1, label: '**How pickup works today**',
+  },
+  {
+    shape: "after another label's nested bullet", words: '- **Google Docs**\n  - Google gives programs no way to see emoji reactions on comments.\n- **Confluence**',
+    flagged: ['**Google Docs**', '**Confluence**'], part: 3, label: '**Confluence**',
+  },
+])('a label with no bullets nested beneath it, $shape, is still judged as a sentence and can fail', async ({ words, flagged, part, label }) => {
+  expect(styleQuestions(words)[`plain_${part}`]!.instructions).toContain('no nested bullets');
+  const jev = new FakeJev();
+  for (const text of flagged) jev.fragmentsIn.add(text);
+  const judged = await Effect.runPromise(judgeStyle({ jev, words }));
+  expect(judged.failures).toEqual([`Bullet ${part} ("${label}"): rewrite this fragment as a complete sentence`]);
+});
+
+test('a fragment nested beneath a category label still fails, named by its own bullet', async () => {
+  const fragment = 'Your comment shows it: you posted at 19:28:38 UTC, the run started at 19:28:51 and reached your message at 19:29:06, 28s in all.';
+  const words = [
+    '- **How pickup works today**',
+    '  - The daemon does not listen to Discord: it starts a Find run every 30 seconds ([service.ts](https://example.invalid/service)).',
+    `  - ${fragment}`,
+    '- **Why Agentic and Total can differ so much**',
+    '  - **Total** runs from when the watch found the comment to when the reply is sent, but **Agentic** starts at the last hand-off to the thread ([reply-timing.ts](https://example.invalid/reply-timing)).',
+  ].join('\n');
+  expect(replyRefusal(words)).toBeNull();
+  const jev = new FakeJev();
+  for (const flagged of ['**How pickup works today**', fragment, '**Why Agentic and Total can differ so much**']) jev.fragmentsIn.add(flagged);
+  const judged = await Effect.runPromise(judgeStyle({ jev, words }));
+  expect(judged.failures).toEqual(['Bullet 3 ("Your comment shows it: you posted at 19:28:38 UTC, the run s…"): rewrite this fragment as a complete sentence']);
+});
+
+test.each([
+  { parent: '**Google Docs**', label: true },
+  { parent: '**Google Docs**:', label: true },
+  { parent: 'Google Docs:', label: true },
+  { parent: 'Why Agentic and Total can differ so much', label: true },
+  { parent: '**What changes for Discord replies once this plan lands**', label: true },
+  { parent: 'What changes for Discord replies once this plan lands', label: false },
+  { parent: '**Done.**', label: false },
+  { parent: 'Why can Agentic and Total differ so much?', label: false },
+  { parent: 'I checked two places. Both fail.', label: false },
+])('"$parent" above a nested bullet is a category label: $label', ({ parent, label }) => {
+  const words = `- ${parent}\n  - Google gives programs no way to see emoji reactions on comments.`;
+  expect(Object.keys(styleQuestions(words))).toEqual([...(label ? [] : ['plain_1']), 'links_1', 'plain_2', 'links_2']);
 });
 
 test('each failure identifies the bullet and a concrete edit, in reading order', () => {

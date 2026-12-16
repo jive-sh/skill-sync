@@ -5,7 +5,7 @@
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect } from 'effect';
 import type { ChoiceAnswer, ChoiceQuestion, IJev, JevError } from '../jev/interface';
-import { partsOf, PLAN, SENTENCES_PER_BULLET } from './protocol';
+import { partsOf, PLAN, SENTENCES_PER_BULLET, sentencesIn } from './protocol';
 import { MAX_TITLE_WORDS } from './source/discord-channel/title';
 
 export const titleLengthFailure = (count: number) =>
@@ -60,9 +60,24 @@ interface JudgedPart {
   readonly text: string;
   readonly label: string;
   readonly hasNestedBullets: boolean;
+  /** A bullet that only names the category of the bullets nested beneath it, which the guide allows in place of a sentence. */
+  readonly isCategoryLabel: boolean;
 }
 
 const OPENING_CHARACTERS = 60;
+
+/** As many words as the longest label Check style had sent back as a fragment by 2026-12-16, "Why Agentic and Total can differ so much". */
+const MAX_LABEL_WORDS_WITHOUT_BOLD = 8;
+
+/**
+ * Whether a bullet's words have a label's shape: no full stop, question or exclamation mark ends a sentence in them, a colon
+ * may end them, and they are all bold or at most `MAX_LABEL_WORDS_WITHOUT_BOLD` words. Pure.
+ */
+const hasCategoryLabelShape = (text: string): boolean => {
+  const phrase = text.replace(/:$/u, '').trim();
+  return sentencesIn(phrase) === 1 && !/[.!?]+["'”’)*_~\]]*$/u.test(phrase)
+    && (/^(\*\*|__)(?:(?!\1).)+\1$/u.test(phrase) || phrase.split(/\s+/u).length <= MAX_LABEL_WORDS_WITHOUT_BOLD);
+};
 
 /** The parts of a reply Jev judges: every bullet and paragraph, the plan's heading left out. Pure. */
 export const judgedParts = (words: string): ReadonlyArray<JudgedPart> => {
@@ -73,15 +88,21 @@ export const judgedParts = (words: string): ReadonlyArray<JudgedPart> => {
     const kind = part.bullet ? 'bullet' : 'paragraph';
     counts[kind] += 1;
     const opening = text.length > OPENING_CHARACTERS ? `${text.slice(0, OPENING_CHARACTERS)}…` : text;
-    return [{ text, hasNestedBullets: part.hasNestedBullets, label: `${part.bullet ? 'Bullet' : 'Paragraph'} ${counts[kind]} ("${opening}")` }];
+    return [{
+      text, hasNestedBullets: part.hasNestedBullets, isCategoryLabel: part.hasNestedBullets && hasCategoryLabelShape(text),
+      label: `${part.bullet ? 'Bullet' : 'Paragraph'} ${counts[kind]} ("${opening}")`,
+    }];
   });
 };
 
 const questionKey = (input: { readonly question: string; readonly part: number }) => `${input.question}_${input.part + 1}`;
 
+/** The questions a part is asked: a category label is not judged as a sentence, only for links. */
+const questionsFor = (part: JudgedPart) => Object.entries(PART_QUESTIONS).filter(([question]) => !(part.isCategoryLabel && question === 'plain'));
+
 /** Every question Jev is asked about a reply, in one request, keyed so each answer finds its part. Pure. */
 export const styleQuestions = (words: string): Readonly<Record<string, ChoiceQuestion>> =>
-  Object.fromEntries(judgedParts(words).flatMap((part, i) => Object.entries(PART_QUESTIONS).map(([question, asked]) => {
+  Object.fromEntries(judgedParts(words).flatMap((part, i) => questionsFor(part).map(([question, asked]) => {
     const structure = part.hasNestedBullets
       ? 'This bullet has nested bullets and may be a category label.'
       : 'This part has no nested bullets. A label alone is a fragment.';
@@ -100,7 +121,7 @@ export const styleFailures = (input: { readonly words: string; readonly answers:
     const answer = input.answers[key];
     return answer === undefined ? `Jev gave no answer to ${key}` : question.options[answer.choice]?.fails ?? null;
   };
-  return judgedParts(input.words).flatMap((part, i) => Object.entries(PART_QUESTIONS).flatMap(([question, asked]) => {
+  return judgedParts(input.words).flatMap((part, i) => questionsFor(part).flatMap(([question, asked]) => {
     const fails = failure(asked, questionKey({ question, part: i }));
     return fails === null ? [] : [`${part.label}: ${fails}`];
   }));

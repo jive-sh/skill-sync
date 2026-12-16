@@ -718,6 +718,9 @@ For a plan, put `**Plan**` on its own line above the bullets.
 
 `skill-sync reply` checks the bullet format and sentence count. **Comment watch › Post reply › Check style** checks
 the length of any suggested Discord title first, then the English and links in each bullet.
+A bullet with bullets nested beneath it is a category label when no full stop, question mark or exclamation mark ends
+a sentence in it and it is all bold or at most eight words. Check style checks a category label's links but doesn't
+judge it as a sentence.
 Jev, TypeSafe's classifier, judges the English and links, with a generative
 agent answering the same questions if TypeSafe is unavailable. The watch sends the first two drafts that fail this check for
 each comment back to the thread that wrote them, with the reasons. After that, `skill-sync reply` reports why a draft failed

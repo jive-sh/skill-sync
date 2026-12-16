@@ -4,7 +4,7 @@ import { Layer, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
-import type { ITold } from '../t3';
+import type { DispatchServices } from '../dispatch/send';
 import { defineDeliver, DELIVER_WORKFLOW } from './deliver';
 import { defineFind, FIND_WORKFLOW } from './find';
 import { definePost, POST_WORKFLOW } from './post';
@@ -13,12 +13,12 @@ import { defineThreadTitle, TITLE_WORKFLOW } from './thread-title';
 
 export const COMMENT_WATCH = 'Comment watch';
 
-export const defineCommentWatch = (deps: {
+export const defineCommentWatch = (deps: DispatchServices & {
   readonly platform: WorkflowPlatform<never>;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly store: ICommentStore;
   readonly jev: IJev;
-  readonly told: ITold;
+  readonly wake: (target: string) => void;
   readonly tag: string;
   readonly rests: (item: string) => void;
   readonly now: () => number;
@@ -32,7 +32,7 @@ export const defineCommentWatch = (deps: {
   const { defineWorkflow, defineWorkflowStep, graphOfFeeds } = deps.platform.steps;
   const parts = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW].map((name) => defineWorkflowStep(name));
   defineWorkflow({
-    at: import.meta.path, item: null, description: 'Finds the comments left for an agent in the places this machine watches, has them answered in T3, and posts the answers.',
+    at: import.meta.path, item: null, description: 'Finds the comments left for an agent in the places this machine watches, routes them to the assigned agent, and posts the answers.',
     steps: () => parts,
     graph: () => graphOfFeeds(parts.map((p) => p.name)),
   })(COMMENT_WATCH, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });

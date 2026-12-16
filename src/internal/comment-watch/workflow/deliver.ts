@@ -14,7 +14,8 @@ import { isWorkerSource } from '../worker';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import type { ICommentSource, SourceEvent } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
-import type { ITold } from '../t3';
+import { send, type DispatchServices } from '../dispatch/send';
+import { targetKey } from '../store/impl';
 import { FIND_WORKFLOW } from './find';
 import { postOnce } from './post-once';
 
@@ -27,11 +28,11 @@ const DeliverOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outco
 export const acknowledgementText = (input: { readonly event: Pick<SourceEvent, 'opening' | 'acknowledgementLine'>; readonly text: string; readonly tag: string }): string =>
   [asAgents({ text: input.text, opening: input.event.opening, tag: input.tag }), ...(input.event.acknowledgementLine === null ? [] : [input.event.acknowledgementLine])].join('\n\n');
 
-export const defineDeliver = (deps: {
+export const defineDeliver = (deps: DispatchServices & {
   readonly platform: WorkflowPlatform<never>;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly store: ICommentStore;
-  readonly told: ITold;
+  readonly wake: (target: string) => void;
   readonly tag: string;
   /** A target could not be told now: it rests until the next turn, so a service that is down is not asked again at once. */
   readonly rests: (target: string) => void;
@@ -44,7 +45,7 @@ export const defineDeliver = (deps: {
 
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of targets with something to deliver.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
   const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges approvals outside Discord and Slack, and puts what the target has not been told, drafts sent back included, in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...(p.sentBack === 0 ? [] : [`${p.sentBack} sent back`]), ...p.waiting].join('; ') });
-  const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Tells T3, by its webhook, and records it.', success: Schema.String, reason: (id) => `delivered ${id}` });
+  const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Dispatches once to the assigned agent or checks the original run.', success: Schema.String, reason: (id) => id === 'waiting' ? 'waiting for the original run' : `delivered ${id}` });
 
   const pick = (run: string) => Effect.map(queueNow({ workflow: DELIVER_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
 
@@ -72,17 +73,23 @@ export const defineDeliver = (deps: {
       if (Result.isSuccess(result) && result.success.outcome === 'refused') waiting.push(`an approval is not delivered: its acknowledgement was refused: ${result.success.why}`);
       else waiting.push(`an approval waits for its acknowledgement: ${Result.isSuccess(result) ? result.success.why : describeFailure(result.failure)}`);
     }
-    const sentBack = yield* store.sentBack(target);
+    let sentBack = yield* store.sentBack(target);
     const first = ready[0]?.target ?? sentBack[0]?.event.target;
     if (first === undefined) return { delivery: null, events: 0, sentBack: 0, waiting };
-    const delivery = yield* store.prepare({ target: first, events: ready.map((e) => e.key), sentBack: sentBack.map((s) => s.post), message: deliveryMessage({ events: ready, sentBack, tag }), at: now() });
+    if (target !== targetKey(first)) {
+      // An experiment turn always belongs to exactly one comment or one explicitly requested redraft.
+      if (sentBack.length) { sentBack = sentBack.slice(0, 1); ready.length = 0; }
+      else ready.splice(1);
+    }
+    const delivery = yield* store.prepare({ queue: target, target: first, events: ready.map((e) => e.key), sentBack: sentBack.map((s) => s.post), message: deliveryMessage({ events: ready, sentBack, tag }), at: now() });
     return { delivery: delivery.id, events: ready.length, sentBack: sentBack.length, waiting };
   });
 
-  const tell = (target: string) => Effect.gen(function* () {
+  const tell = (target: string, preparedId: string) => Effect.gen(function* () {
     const delivery = yield* store.untold(target);
     if (Option.isNone(delivery)) return 'nothing: it was told';
     const { id } = delivery.value;
+    if (id !== preparedId) return 'nothing: a later turn is queued';
     let { message } = delivery.value;
     // Check here, not only in Prepare: a saved delivery or a failed worker's recovery can outlive its watch.
     const items = yield* store.deliveryEvents(id);
@@ -108,15 +115,19 @@ export const defineDeliver = (deps: {
       const sentBack = (yield* store.sentBack(target, id)).filter((draft) => !stale.has(draft.event.key));
       message = deliveryMessage({ events, sentBack, tag });
     }
-    const beforeSend = Effect.gen(() => store.recordDispatch({ id: delivery.value.id, at: now() }));
-    yield* pipe(Effect.gen(() => deps.told.tell({ ...delivery.value, message, beforeSend })), Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))));
-    yield* store.recordTold({ id: delivery.value.id, at: now() });
+    const outcome = yield* pipe(
+      send(deps)({ ...delivery.value, message }, items, () => deps.wake(target)),
+      Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))),
+    );
+    if (outcome === 'waiting') { deps.rests(target); return 'waiting'; }
+    yield* store.recordTold({ id, at: now() });
+    deps.native?.release(id);
     console.log(`[comment watch] delivered ${delivery.value.id}`);
     return delivery.value.id;
   });
 
   const workflow = defineWorkflow<typeof DeliverOutcome.Type>({
-    at, item: 'target', finishedWord: 'told', description: 'Tells the T3 thread that answers in a place what was found for it.',
+    at, item: 'target', finishedWord: 'told', description: 'Hands each conversation to its assigned agent and preserves the separate approval path.',
     steps: () => [PICK, PREPARE, TELL],
     fedBy: [FIND_WORKFLOW],
     picksQueueHead: true,
@@ -142,7 +153,8 @@ export const defineDeliver = (deps: {
     if (prepared.delivery === null) deps.rests(picked.value);
     // Not a failed try: what it waits for is tried again by the next run.
     if (prepared.delivery === null) return { item: picked.value, outcome: prepared.waiting.join('; '), finished: true };
-    const id = yield* orRest(TELL.run(tell(picked.value)));
+    const id = yield* orRest(TELL.run(tell(picked.value, prepared.delivery)));
+    if (id === 'waiting') return { item: picked.value, outcome: 'waiting for the original run', finished: false };
     return { item: picked.value, outcome: `delivered ${id}`, finished: true };
   }));
 

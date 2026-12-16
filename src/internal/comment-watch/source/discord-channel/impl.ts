@@ -67,6 +67,7 @@ const Ref = Schema.fromJsonString(Schema.Struct({
   /** Absent on older comments and where the bot could not start threads. */
   thread: Schema.optionalKey(Schema.String),
   reactor: Schema.optionalKey(Schema.String),
+  root: Schema.optionalKey(Schema.String),
 }));
 type Ref = (typeof Ref)['Type'];
 
@@ -418,7 +419,7 @@ export class DiscordChannelSource implements ICommentSource {
     const posts = [...above, message].map((m): ConversationPost => ({ first: m, parts: [m], byBot: m.author.id === bot }));
     // A reply to the bot goes on a conversation it answered with Discord replies, before 0.27.0: it goes on there.
     const inReplies = message.referenced_message?.author.id === bot || !input.startsThreads;
-    const ref: Ref = inReplies ? { channel: channel.id, message: message.id } : { channel: channel.id, message: message.id, thread: message.id };
+    const ref: Ref = inReplies ? { channel: channel.id, message: message.id, ...(above[0] ? { root: above[0].id } : {}) } : { channel: channel.id, message: message.id, thread: message.id };
     const name = threadNameOf({ text: textOf({ message, bot, tag: this.set.tag }), tag: this.set.tag });
     return this.taken({ posts, message, bot, ref, channel, at: channel.id, project: input.project, name });
   }
@@ -527,7 +528,7 @@ export class DiscordChannelSource implements ICommentSource {
     const text = `${nameOf(user)} reacted ${emoji} to this exact message of yours:\n${message.content}`;
     return {
       key: this.keyOf({ channel: at, message: post }), post, kind: 'reaction', title, where: null, text,
-      ref: JSON.stringify(ref), url: this.link({ channel, at, message: message.id }), target: { kind: 'project', id: project },
+      ref: JSON.stringify(inThread ? ref : { ...ref, root: context.keys().next().value ?? message.id }), url: this.link({ channel, at, message: message.id }), target: { kind: 'project', id: project },
       ...(pending === undefined ? {} : { discordPlan: this.link({ channel, at, message: pending }) }),
       opening: null, acknowledgementLine: null, conversation: [...conversation, { author: nameOf(user), text: emoji }],
     };

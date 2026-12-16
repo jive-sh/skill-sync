@@ -1,0 +1,112 @@
+import type { Database } from 'bun:sqlite';
+import { Effect, Option, Schema } from 'effect';
+import { randomUUID } from 'node:crypto';
+import { conversationKey } from '../dispatch/conversation';
+import type { Assignment, DispatchFlag } from '../dispatch/flag';
+import { keyOf } from '../key';
+import { isOrderKind, Target, type Listing, type SourceEvent } from '../source/interface';
+import { WatchStoreError } from './interface';
+
+export interface Run {
+  readonly assignment: Assignment;
+  readonly session: string;
+  readonly key: string;
+  readonly dispatched: number | null;
+  readonly answered: number | null;
+  readonly resume: number;
+}
+
+const target = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
+
+export class SqliteDispatch {
+  private readonly sql;
+  constructor(db: Database, private readonly flag?: DispatchFlag) {
+    db.run(`CREATE TABLE IF NOT EXISTS comment_conversations (
+      conversation TEXT PRIMARY KEY, assignment TEXT NOT NULL CHECK (assignment IN ('off','t3','native')),
+      session TEXT NOT NULL UNIQUE)`);
+    db.run(`CREATE TABLE IF NOT EXISTS comment_routes (
+      key TEXT PRIMARY KEY REFERENCES comments(key), conversation TEXT NOT NULL REFERENCES comment_conversations(conversation))`);
+    db.run('CREATE INDEX IF NOT EXISTS comment_routes_conversation ON comment_routes(conversation)');
+    db.run(`CREATE TABLE IF NOT EXISTS comment_runs (
+      delivery TEXT NOT NULL REFERENCES comment_deliveries(id), key TEXT NOT NULL REFERENCES comments(key),
+      answered REAL, stalled REAL, measured REAL, PRIMARY KEY (delivery, key))`);
+    db.run('CREATE INDEX IF NOT EXISTS comment_runs_pending ON comment_runs(key) WHERE answered IS NULL');
+    db.run(`CREATE TRIGGER IF NOT EXISTS comment_run_answer AFTER INSERT ON comment_posts
+      WHEN NEW.purpose = 'reply' BEGIN
+        UPDATE comment_runs SET answered = NEW.added_at WHERE key = NEW.key AND answered IS NULL
+          AND delivery IN (SELECT delivery FROM comment_dispatches WHERE dispatched_at <= NEW.added_at);
+      END`);
+    this.sql = {
+      route: db.query<{ assignment: Assignment }, [string]>('SELECT assignment FROM comment_conversations WHERE conversation = ?'),
+      assign: db.query<null, [string, Assignment, string]>(`INSERT INTO comment_conversations VALUES (?, ?, ?) ON CONFLICT(conversation) DO NOTHING`),
+      attach: db.query<null, [string, string]>('INSERT INTO comment_routes VALUES (?, ?)'),
+      claim: db.query<null, [string]>(`INSERT INTO comment_runs(delivery,key)
+        SELECT ?1, c.key FROM comments c JOIN comment_routes r ON r.key = c.key
+        WHERE c.delivery = ?1 OR c.key IN (
+          SELECT p.key FROM comment_posts p JOIN comment_post_styles s ON p.id = s.id WHERE s.delivery = ?1)`),
+      run: db.query<Run, [string]>(`SELECT a.assignment, a.session, r.key, d.dispatched_at AS dispatched, r.answered,
+        EXISTS(SELECT 1 FROM comment_runs prev JOIN comment_routes p ON p.key = prev.key
+          WHERE p.conversation = a.conversation AND prev.answered IS NOT NULL AND prev.delivery <> r.delivery) AS resume
+        FROM comment_runs r JOIN comment_routes c ON r.key = c.key JOIN comment_conversations a USING(conversation)
+        LEFT JOIN comment_dispatches d ON r.delivery = d.delivery WHERE r.delivery = ?`),
+      known: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE key = ?'),
+      legacy: db.query<{ key: string; source: string; ref: string; target: string }, []>(`SELECT key, source, ref, target FROM comments c
+        WHERE found = 'queued' AND kind NOT IN ('plan approved','plan rejected')
+        AND NOT EXISTS (SELECT 1 FROM comment_routes r WHERE r.key = c.key)`),
+    };
+    // Any conversation already seen by a pre-experiment daemon stays on T3, even if its webhook is still in flight.
+    db.transaction(() => {
+      for (const row of this.sql.legacy.all()) {
+        const conversation = conversationKey(row.source, { target: target(row.target), ref: row.ref });
+        this.sql.assign.run(conversation, 'off', randomUUID());
+        this.sql.attach.run(row.key, conversation);
+      }
+    }).immediate();
+  }
+
+  /** Remote calls before the write lock. Only the winning transaction can bind the conversation. */
+  *choices(source: string, listing: Listing): Effect.fn.Return<ReadonlyMap<string, Assignment>, WatchStoreError> {
+    const choices = new Map<string, Assignment>();
+    if (!this.flag) return choices;
+    const pending = yield* Effect.try({
+      try: () => {
+        const missing = new Set<string>();
+        for (const { event, before } of listing.events) {
+          if (before || !isOrderKind(event.kind) || this.sql.known.get(event.key)) continue;
+          const conversation = conversationKey(source, event);
+          if (!this.sql.route.get(conversation)) missing.add(conversation);
+        }
+        return missing;
+      },
+      catch: () => new WatchStoreError({ reason: 'could not read conversation assignments' }),
+    });
+    const flag = this.flag;
+    yield* Effect.forEach(pending, (conversation) => Effect.map(flag.evaluate(), (choice) => {
+      choices.set(conversation, choice);
+    }), { concurrency: 8 });
+    return choices;
+  }
+
+  /** Called inside take's immediate transaction, before the event, route and source cursor commit together. */
+  assign(source: string, event: SourceEvent, choices: ReadonlyMap<string, Assignment>, fallback: string) {
+    const conversation = conversationKey(source, event);
+    this.sql.assign.run(conversation, choices.get(conversation) ?? 'off', randomUUID());
+    // A separate queue serializes native turns and keeps an uncertain run from blocking other conversations.
+    return this.sql.route.get(conversation)!.assignment === 'off' ? fallback : keyOf({ of: 'conversation', id: conversation });
+  }
+
+  attach(source: string, event: SourceEvent) {
+    this.sql.attach.run(event.key, conversationKey(source, event));
+  }
+
+  claim(delivery: string) {
+    this.sql.claim.run(delivery);
+  }
+
+  *original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError> {
+    return yield* Effect.try({
+      try: () => Option.fromNullishOr(this.sql.run.get(delivery)),
+      catch: () => new WatchStoreError({ reason: 'could not check the original delivery' }),
+    });
+  }
+}

@@ -1,0 +1,162 @@
+import { afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { Effect, Option, Result } from 'effect';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { FakeService } from '../fakes/fake-fetch.test';
+import { docPlace } from '../fakes/places.test';
+import { FakeT3 } from '../fakes/fake-t3.test';
+import { heldIn } from '../held';
+import type { SourceEvent } from '../source/interface';
+import { SqliteCommentStore } from '../store/impl';
+import { conversationKey } from './conversation';
+import { EXPERIMENT, OfrepDispatchFlag, type Assignment, type DispatchFlag } from './flag';
+import { ClaudeSession } from './native';
+import { send } from './send';
+
+const folders: string[] = [];
+const connections: Database[] = [];
+afterEach(() => {
+  for (const db of connections.splice(0)) db.close();
+  for (const folder of folders.splice(0)) fs.rmSync(folder, { recursive: true, force: true });
+});
+const scratch = () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-dispatch-'));
+  folders.push(folder);
+  return folder;
+};
+const source = docPlace().source();
+const target = { kind: 'project' as const, id: 'p' };
+const comment = (key: string, root = key): SourceEvent => ({
+  key, kind: 'comment', post: key, target, ref: JSON.stringify({ commentId: root }), url: 'https://example.invalid/doc',
+  title: 'Test', text: 'A question', where: null, conversation: null, opening: null, acknowledgementLine: null,
+});
+const run = <A, E>(f: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(f));
+const open = (folder: string, flag?: DispatchFlag) => {
+  const db = new Database(path.join(folder, 'watch.db'), { create: true });
+  connections.push(db);
+  const store = new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), flag);
+  const take = (...events: SourceEvent[]) => run(() => store.take({
+    source: source.id, at: 10, classify: () => 'queued',
+    listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false })) },
+  }));
+  const prepare = async (key: string) => {
+    const queue = (await run(() => store.toDeliver()))[0]!;
+    return run(() => store.prepare({ target, queue, events: [key], sentBack: [], message: 'untrusted $(touch injected)', at: 11 }));
+  };
+  return { store, db, take, prepare };
+};
+const fixed = (assignment: Assignment): DispatchFlag => ({ evaluate: () => Effect.succeed(assignment) });
+
+test('OFREP uses fresh opaque buckets and fails closed on disabled, invalid, or unreachable flags', async () => {
+  const origin = 'http://localhost:8016';
+  let answer = { key: EXPERIMENT, value: 'native', reason: 'TARGETING_MATCH' };
+  const service = new FakeService(origin, async () => Response.json(answer));
+  service.tokens.add('');
+  const flag = new OfrepDispatchFlag(service.client(), origin);
+  const read = () => Effect.runPromise(flag.evaluate());
+  expect(await read()).toBe('native');
+  answer = { ...answer, value: 't3' };
+  expect(await read()).toBe('t3');
+  expect(service.requests[0]!.url).toBe(`${origin}/ofrep/v1/evaluate/flags/${EXPERIMENT}`);
+  const buckets = await Promise.all(service.requests.map((r) => r.json()));
+  expect(buckets[0]).toEqual({ context: { targetingKey: expect.any(String) } });
+  expect(buckets[0]).not.toEqual(buckets[1]);
+  for (const bad of [{ value: 'off' }, { value: 'unknown' }, { key: 'other' }, { reason: 'DISABLED' }]) {
+    answer = { key: EXPERIMENT, value: 'native', reason: 'STATIC', ...bad };
+    expect(await read()).toBe('off');
+  }
+  service.faults.push({ on: () => true, does: 'unreachable' });
+  expect(await read()).toBe('off');
+});
+
+test('Discord threads and Slack roots share an assignment across messages but never across projects', () => {
+  for (const [name, start, follow] of [
+    ['discord', { message: '1', thread: '1' }, { message: '2', thread: '1' }],
+    ['slack', { team: 't', bot: 'b', channel: 'c', root: '1', message: '1' }, { team: 't', bot: 'b', channel: 'c', root: '1', message: '2' }],
+  ] as const) {
+    const key = (ref: object, id = 'p') => conversationKey(name, { ref: JSON.stringify(ref), target: { ...target, id } });
+    expect(key(start)).toBe(key(follow));
+    expect(key(start)).not.toBe(key(follow, 'another'));
+  }
+});
+
+test('racing connections commit one conversation assignment with the cursor and deduplicate comments', async () => {
+  const folder = scratch();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const first = open(folder, { evaluate: () => Effect.promise(async () => { entered(); await gate; return 't3' as const; }) });
+  const second = open(folder, fixed('native'));
+  const losing = first.take(comment('a'), comment('b', 'a'));
+  await started;
+  expect(await second.take(comment('a'))).toEqual(['a']);
+  release();
+  expect(await losing).toEqual(['b']);
+  const restarted = open(folder);
+  await restarted.take(comment('c', 'a'), comment('d'));
+  expect(first.db.query('SELECT key, assignment FROM comment_routes JOIN comment_conversations USING(conversation) ORDER BY key').all()).toEqual([
+    { key: 'a', assignment: 'native' }, { key: 'b', assignment: 'native' }, { key: 'c', assignment: 'native' }, { key: 'd', assignment: 'off' },
+  ]);
+  const delivery = await first.prepare('a');
+  expect(await second.prepare('a').then(() => true, () => false)).toBe(false);
+  expect(Option.getOrThrow(await run(() => restarted.store.dispatch.original(delivery.id))).assignment).toBe('native');
+});
+
+test('lost experimental T3 acceptance holds the same claim until the original draft arrives', async () => {
+  const folder = scratch();
+  const first = open(folder, fixed('t3'));
+  await first.take(comment('a'));
+  const delivery = await first.prepare('a');
+  const told = new FakeT3();
+  told.faults.push('lost');
+  const attempt = async (store: SqliteCommentStore) => send({ store, told, sources: [source], tag: 'tag', now: () => 12 })(
+    delivery, await run(() => store.deliveryEvents(delivery.id)), () => {},
+  );
+  expect(Result.isFailure(await Effect.runPromise(Effect.result(await attempt(first.store))))).toBe(true);
+  const next = open(folder, fixed('native'));
+  expect(await Effect.runPromise(await attempt(next.store))).toBe('waiting');
+  await run(() => next.store.addPost({ key: 'a', purpose: 'reply', text: 'draft', at: 15 }));
+  expect(await Effect.runPromise(await attempt(next.store))).toBe('accepted');
+  expect(told.posts).toHaveLength(1);
+});
+
+test.each(['success', 'timeout', 'wrong session'] as const)('native %s checks only the claimed process after restart', async (mode) => {
+  const folder = scratch();
+  const first = open(folder, fixed('native'));
+  await first.take(comment('a'));
+  const delivery = await first.prepare('a');
+  const command = path.join(folder, 'fake-claude');
+  fs.writeFileSync(command, `#!/bin/sh
+printf '%s\\n' "$@" >> args
+cat > prompt
+${mode === 'timeout' ? 'exec sleep 10' : ''}
+printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"- I checked the question."}' "${mode === 'wrong session' ? 'other' : '$5'}"
+`, { mode: 0o700 });
+  const native = new ClaudeSession({ folder, account: folder, command, timeoutMs: mode === 'timeout' ? 250 : 3000 });
+  const told = new FakeT3();
+  let wake!: () => void;
+  const exited = new Promise<void>((resolve) => { wake = resolve; });
+  const attempt = async (store: SqliteCommentStore) => Effect.runPromise(Effect.result(send({
+    store, told, sources: [source], tag: 'tag', native, now: () => 12,
+  })(delivery, await run(() => store.deliveryEvents(delivery.id)), wake)));
+  const both = await Promise.all([attempt(first.store), attempt(open(folder).store)]);
+  expect(both.some((r) => Result.isSuccess(r) && r.success === 'waiting')).toBe(true);
+  await exited;
+  const restarted = open(folder);
+  for (let i = 0; i < 2; i++) {
+    const result = await attempt(restarted.store);
+    if (mode === 'success') expect(Result.isSuccess(result) && result.success).toBe('accepted');
+    else expect(Result.isFailure(result)).toBe(true);
+  }
+  expect(await run(() => restarted.store.toPost(15))).toHaveLength(mode === 'success' ? 1 : 0);
+  expect(told.posts).toEqual([]);
+  const args = fs.readFileSync(path.join(folder, 'args'), 'utf8');
+  expect(args.match(/^--session-id$/gm)).toHaveLength(1);
+  expect(args).toContain('--tools\n\n--disallowedTools\nmcp__*');
+  expect(args).not.toContain('bypassPermissions');
+  expect(fs.readFileSync(path.join(folder, 'prompt'), 'utf8')).toBe(delivery.message);
+  expect(fs.existsSync(path.join(folder, 'injected'))).toBe(false);
+}, 10_000);

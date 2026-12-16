@@ -1,6 +1,9 @@
 import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
+import { SqliteDispatch } from './dispatch';
+import type { DispatchFlag } from '../dispatch/flag';
+import { isOrderKind } from '../source/interface';
 import { SqliteSettlements } from './settlements';
 import { SqliteThreadTitles } from './titles';
 import { keyOf, replyId } from '../key';
@@ -96,7 +99,7 @@ const UNTOLD = 'told_at IS NULL AND NOT EXISTS (SELECT 1 FROM comment_withdrawal
 const recoveryId = (key: string, run: string) => keyOf({ of: key, id: run });
 
 /** A target's key: the same for the same one, whatever order its parts are in. */
-const targetKey = (t: Target) => keyOf({ of: t.kind, id: t.kind === 'project' ? t.id : t.url });
+export const targetKey = (t: Target) => keyOf({ of: t.kind, id: t.kind === 'project' ? t.id : t.url });
 const heldEvent = (key: string) => `event-${key}.json`;
 const heldMessage = (id: string) => `delivery-${id}.md`;
 const heldPost = (id: string) => `post-${id}.md`;
@@ -105,13 +108,15 @@ const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
 export class SqliteCommentStore implements ICommentStore {
+  readonly dispatch: SqliteDispatch;
   readonly titles: SqliteThreadTitles;
   readonly settlements: SqliteSettlements;
   private readonly sql;
 
-  constructor(private readonly db: Database, private readonly held: IHeld) {
+  constructor(private readonly db: Database, private readonly held: IHeld, flag?: DispatchFlag) {
     db.run('PRAGMA busy_timeout = 5000');
     for (const statement of SCHEMA) db.run(statement);
+    this.dispatch = new SqliteDispatch(db, flag);
     this.settlements = new SqliteSettlements(db);
     this.titles = new SqliteThreadTitles(db);
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
@@ -225,6 +230,7 @@ export class SqliteCommentStore implements ICommentStore {
 
   *take(input: { readonly source: string; readonly listing: Listing; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
     const { source, listing, classify, at } = input;
+    const choices = yield* this.dispatch.choices(source, listing);
     return yield* this.attempt('take a listing', () => this.db.transaction(() => {
       const taken: string[] = [];
       for (const { event, ...listed } of listing.events) {
@@ -232,8 +238,11 @@ export class SqliteCommentStore implements ICommentStore {
         const found = classify({ event, ...listed });
         // Written before its row is committed: a row without its words could not be delivered.
         if (found === 'queued') this.held.write({ name: heldEvent(event.key), text: JSON.stringify(event) });
-        const row = this.sql.insert.get(event.key, source, found, event.kind, event.post, targetKey(event.target), JSON.stringify(event.target), event.ref, event.url, event.opening, event.acknowledgementLine, at);
+        const route = found === 'queued' && isOrderKind(event.kind);
+        const queue = route ? this.dispatch.assign(source, event, choices, targetKey(event.target)) : targetKey(event.target);
+        const row = this.sql.insert.get(event.key, source, found, event.kind, event.post, queue, JSON.stringify(event.target), event.ref, event.url, event.opening, event.acknowledgementLine, at);
         if (row !== null && found === 'queued') {
+          if (route) this.dispatch.attach(source, event);
           taken.push(row.key);
           if (source === 'discord' && event.discordThread) this.titles.capture({ key: row.key, thread: event.discordThread });
         }
@@ -248,8 +257,11 @@ export class SqliteCommentStore implements ICommentStore {
     yield* this.attempt('record when the comment was read', () => this.sql.read.run(key, messageAt, eyesAt));
   }
 
-  *recordDispatch({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt('record the dispatch to T3', () => this.sql.dispatch.run(id, at));
+  *recordDispatch({ id, at, exclusive }: Parameters<ICommentStore['recordDispatch']>[0]): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt('claim the delivery', () => {
+      const { changes } = this.sql.dispatch.run(id, at);
+      if (exclusive && !changes) throw new Error('already dispatched, reconcile the original run');
+    });
   }
 
   *confirmedParts(id: string): Effect.fn.Return<ReadonlyArray<PartReceipt>, WatchStoreError> {
@@ -316,16 +328,20 @@ export class SqliteCommentStore implements ICommentStore {
     }));
   }
 
-  *prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError> {
+  *prepare(input: Parameters<ICommentStore['prepare']>[0]): Effect.fn.Return<Delivery, WatchStoreError> {
     const { target, events, sentBack, message, at } = input;
     const id = keyOf({ of: targetKey(target), id: [...events, ...sentBack].sort().join('\n') });
     return yield* this.attempt('prepare a delivery', () => {
-      this.held.write({ name: heldMessage(id), text: message });
       try {
         return this.db.transaction(() => {
+          if (input.queue && input.queue !== targetKey(target) && (events.length + sentBack.length !== 1 || this.sql.untold.get(input.queue))) {
+            throw new Error('each experiment delivery claims one turn in an idle conversation');
+          }
           for (const key of events) if (this.sql.inDelivery.get(id, key) === null) throw new Error(`${key} is in a delivery already`);
           for (const post of sentBack) if (this.sql.sentBackInDelivery.get(id, post) === null) throw new Error(`the draft ${post} is in a delivery already`);
-          this.sql.prepare.run(id, targetKey(target), JSON.stringify(target), at);
+          this.sql.prepare.run(id, input.queue ?? targetKey(target), JSON.stringify(target), at);
+          this.dispatch.claim(id);
+          this.held.write({ name: heldMessage(id), text: message });
           return { id, target, message };
         }).immediate();
       } catch (e) {

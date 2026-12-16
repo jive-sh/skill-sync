@@ -17,6 +17,8 @@ import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { writerJev } from '../jev/writer';
 import { liveWriters } from '../writer/live';
 import { locateSkillCopy } from '../skill-refinement/paths';
+import { OfrepDispatchFlag, type DispatchFlag } from './dispatch/flag';
+import { ClaudeSession, type NativeSession } from './dispatch/native';
 import { heldIn } from './held';
 import { Recent } from './recent';
 import { commentWatchPlatform } from './platform';
@@ -67,6 +69,8 @@ export const makeCommentWatch = (input: {
   readonly folder: string;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly told: ITold;
+  readonly flag?: DispatchFlag;
+  readonly native?: NativeSession;
   /** What judges each reply against the style guide. */
   readonly jev: IJev;
   readonly tag: string;
@@ -77,7 +81,7 @@ export const makeCommentWatch = (input: {
   const platform = commentWatchPlatform(folder);
   ensureLimits(folder);
   const database = new Database(watchDatabase(folder));
-  const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)));
+  const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)), input.flag);
   let stopped = false;
   const pending = new Set<Promise<unknown>>();
   const whileRunning = (work: () => Promise<unknown>) => {
@@ -90,7 +94,13 @@ export const makeCommentWatch = (input: {
   const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
   /** What could not be done a moment ago, and when: it is tried again once a turn, not as soon as its run ends. */
   const resting = new Recent(REST_SECONDS);
-  const watch = defineCommentWatch({ platform, sources, store, jev, told, tag, now, rests: (item) => { resting.mark({ item, now: now() }); }, onQueued: () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); } });
+  const onQueued = () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); };
+  const watch = defineCommentWatch({
+    platform, sources, store, jev, told, tag, now, onQueued,
+    ...(input.native ? { native: input.native } : {}),
+    rests: (item) => { resting.mark({ item, now: now() }); },
+    wake: (target) => { resting.forget(target); onQueued(); },
+  });
   const runtime = ManagedRuntime.make(pipe(
     // The platform's own workflows (Retention) run in the same engine.
     Layer.mergeAll(watch.layer, platform.system.layer as Layer.Layer<never>),
@@ -202,7 +212,8 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   const sources = sourcesOf({ settings: settings.success, client, signIn: (by) => new CommandSignIn({ ...by, home }), home });
   const folder = watchFolder(home);
   const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
-  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, claudeConfigDir: copy?.accountFolder ?? path.join(home, '.claude'), claudeModel: 'claude-opus-5-5' });
+  const account = copy?.accountFolder ?? path.join(home, '.claude');
+  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, claudeConfigDir: account, claudeModel: 'claude-opus-5-5' });
   const repositories = repositoryProjects(settings.success.sources);
   const told = new T3({
     transport: new CommentRouterWebhooks({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : agents.available()) }),
@@ -211,7 +222,14 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   });
   // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
   const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
-  const watch = makeCommentWatch({ folder, sources, told, jev, tag });
+  const origin = process.env['SKILL_SYNC_OFREP_ORIGIN'];
+  const watch = makeCommentWatch({
+    folder, sources, told, jev, tag,
+    ...(input.claudeCommand ? {
+      native: new ClaudeSession({ folder: path.join(folder, 'native'), command: input.claudeCommand, account }),
+      ...(origin ? { flag: new OfrepDispatchFlag(client, origin) } : {}),
+    } : {}),
+  });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {
     await watch.runtime.runPromise(Effect.void);

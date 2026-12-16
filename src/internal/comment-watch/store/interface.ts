@@ -2,6 +2,7 @@
 import { Data, type Effect, type Option } from 'effect';
 import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, Target, ThreadActivity, ThreadTitle } from '../source/interface';
 import type { WorkerReport } from '../worker';
+import type { Run } from './dispatch';
 import type { Delivery } from '../t3';
 import type { KeptPlace } from '../watching';
 
@@ -91,6 +92,9 @@ export interface IThreadTitles {
 }
 
 export interface ICommentStore {
+  readonly dispatch: {
+    original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
+  };
   readonly titles: IThreadTitles;
   readonly settlements: ISettlements;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
@@ -116,10 +120,10 @@ export interface ICommentStore {
   deliveryEvents(id: string): Effect.fn.Return<ReadonlyArray<KnownEvent & { withdrawn: boolean }>, WatchStoreError>;
   withdraw(input: { id: string; keys: ReadonlyArray<string>; whole: boolean; at: number }): Effect.fn.Return<void, WatchStoreError>;
   /** Puts events and sent-back drafts in one delivery, which is theirs from then on, whole or not at all. */
-  prepare(input: { readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError>;
+  prepare(input: { readonly queue?: string; readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError>;
   /** A target's delivery that was prepared and has not been told, however often it was tried. */
   untold(target: string): Effect.fn.Return<Option.Option<Delivery>, WatchStoreError>;
-  recordDispatch(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
+  recordDispatch(input: { readonly id: string; readonly at: number; readonly exclusive?: boolean }): Effect.fn.Return<void, WatchStoreError>;
   recordTold(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 
   /** Fence worker callbacks and save their post or recovery delivery in the same transaction. */

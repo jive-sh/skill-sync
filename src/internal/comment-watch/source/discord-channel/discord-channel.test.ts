@@ -46,7 +46,7 @@ test("the documented page: only someone's message that mentions the bot is a com
   expect(listing.events.map((e) => e.event)).toEqual([{
     key: keyOf({ of: 'discord', id: `${CHANNEL.id}/1582300000000000002` }), post: '1582300000000000002', kind: 'comment', title: '#agents', where: null,
     text: '@clanker what does @Sam need for the release?', ref: JSON.stringify({ channel: CHANNEL.id, message: '1582300000000000002', thread: '1582300000000000002' }), url: link('1582300000000000002'),
-    discordThread: { thread: '1582300000000000002', parent: CHANNEL.id, guild: GUILD, bot: BOT.id, name: 'what does @Sam need for the release?' },
+    discordThread: { thread: '1582300000000000002', parent: CHANNEL.id, guild: GUILD, bot: BOT.id, name: 'what does @Sam' },
     target: { kind: 'project', id: PROJECT }, opening: null, acknowledgementLine: null,
     conversation: [{ author: 'Alex', text: '@clanker what does @Sam need for the release?' }],
   }]);

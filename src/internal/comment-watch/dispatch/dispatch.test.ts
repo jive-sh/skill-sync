@@ -139,9 +139,9 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   const told = new FakeT3();
   let wake!: () => void;
   const exited = new Promise<void>((resolve) => { wake = resolve; });
-  const attempt = async (store: SqliteCommentStore) => Effect.runPromise(Effect.result(send({
+  const attempt = async (store: SqliteCommentStore, turn = delivery) => Effect.runPromise(Effect.result(send({
     store, told, sources: [source], tag: 'tag', native, now: () => 12,
-  })(delivery, await run(() => store.deliveryEvents(delivery.id)), wake)));
+  })(turn, await run(() => store.deliveryEvents(turn.id)), wake)));
   const both = await Promise.all([attempt(first.store), attempt(open(folder).store)]);
   expect(both.some((r) => Result.isSuccess(r) && r.success === 'waiting')).toBe(true);
   await exited;
@@ -159,6 +159,23 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   expect(args).not.toContain('bypassPermissions');
   expect(fs.readFileSync(path.join(folder, 'prompt'), 'utf8')).toBe(delivery.message);
   expect(fs.existsSync(path.join(folder, 'injected'))).toBe(false);
+  if (mode === 'success') {
+    await run(() => restarted.store.recordTold({ id: delivery.id, at: 13 }));
+    const followUp = open(folder, fixed('off'));
+    await followUp.take(comment('b', 'a'));
+    const next = await followUp.prepare('b');
+    const resumed = new Promise<void>((resolve) => { wake = resolve; });
+    const started = await attempt(followUp.store, next);
+    expect(Result.isSuccess(started) && started.success).toBe('waiting');
+    await resumed;
+    const accepted = await attempt(followUp.store, next);
+    expect(Result.isSuccess(accepted) && accepted.success).toBe('accepted');
+    const session = Option.getOrThrow(await run(() => first.store.dispatch.original(delivery.id))).session;
+    const calls = fs.readFileSync(path.join(folder, 'args'), 'utf8');
+    expect(calls.match(/^--(?:session-id|resume)\n[^\n]+/gm)).toEqual([`--session-id\n${session}`, `--resume\n${session}`]);
+    expect(await run(() => followUp.store.toPost(15))).toHaveLength(2);
+    expect(told.posts).toEqual([]);
+  }
 }, 10_000);
 
 const metrics = (store: SqliteCommentStore) => Effect.runSync(Effect.provideService(Metric.snapshot, Metric.MetricRegistry, store.metrics.registry));

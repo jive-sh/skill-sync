@@ -113,7 +113,7 @@ test('a native draft passes through style and Discord timing, resumes for follow
   const jev = new FakeJev();
   let enabled = true;
   const turns: Array<{ session: string; resume: number }> = [];
-  const plan = '**Plan**\\n- I will rename it.';
+  const plan = '**Plan**\n- I will rename it.';
   const native: NativeSession = {
     *turn({ run, beforeSend }) {
       yield* beforeSend;
@@ -122,7 +122,7 @@ test('a native draft passes through style and Discord timing, resumes for follow
     },
     release() {},
   };
-  const { watch, told, find } = await watching(discord, jev, scratch('native'), () => messageTime + 3, {
+  const { watch, told, find, reply, folder } = await watching(discord, jev, scratch('native'), () => messageTime + 3, {
     native, flag: { evaluate: () => Effect.succeed(enabled ? 'native' : 'off') },
   });
   const asked = discord.say({ text: `<@${BOT.id}> rename it` });
@@ -133,7 +133,7 @@ test('a native draft passes through style and Discord timing, resumes for follow
   await until('plan posted', () => discord.posted.length === 1);
   await idle(watch, 'Post reply');
   expect(jev.asked).toEqual([plan]);
-  expect(discord.messagesIn(asked).at(-1)!.content).toBe(`🤖: ${plan}\\n\\n${instantFooter}`);
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe(`🤖: ${plan}\n\n${instantFooter}`);
   enabled = false;
   discord.say({ channel: asked, text: `<@${BOT.id}> is this possible?` });
   await find();
@@ -147,8 +147,15 @@ test('a native draft passes through style and Discord timing, resumes for follow
   await until('approval delivery', () => told.posts.length === 1);
   await idle(watch, 'Deliver comments');
   expect(told.posts[0]!.message).toContain('plan approved');
+  const approval = told.keys()[0]!;
+  expect(told.posts[0]!.message).toContain(`delegate_task once with clientRequestId discord-${approval}-1`);
   expect(turns).toHaveLength(2);
   expect(discord.posted).toHaveLength(1);
+  expect(await reply(approval, '- I finished it.')).toHaveProperty('refused');
+  expect(rows(folder, 'SELECT * FROM discord_attempts')).toEqual([]);
+  expect(await reply(approval, workerStatus())).toHaveProperty('posted');
+  expect(rows(folder, 'SELECT key, state FROM discord_attempts')).toEqual([{ key: approval, state: 'running' }]);
+  expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
 }, 60_000);
 
 test('a plan uses its redraft dispatch and the original receipt, with no timing in the draft or style check', async () => {

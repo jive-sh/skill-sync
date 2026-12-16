@@ -19,8 +19,13 @@ export class OfrepDispatchFlag implements DispatchFlag {
   constructor(private readonly client: HttpClient.HttpClient, private readonly origin: string) {}
 
   evaluate(): Effect.Effect<Assignment> {
+    const origin = URL.parse(this.origin);
+    if (!origin || origin.username || origin.password || origin.pathname !== '/' || origin.search || origin.hash ||
+        (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(origin.hostname)))) {
+      return Effect.succeed('off');
+    }
     const request = HttpClientRequest.bodyJsonUnsafe(
-      HttpClientRequest.post(`${this.origin}/ofrep/v1/evaluate/flags/${EXPERIMENT}`),
+      HttpClientRequest.post(`${origin.origin}/ofrep/v1/evaluate/flags/${EXPERIMENT}`),
       { context: { targetingKey: randomUUID() } },
     );
     return pipe(

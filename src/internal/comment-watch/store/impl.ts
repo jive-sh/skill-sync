@@ -2,14 +2,14 @@ import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
 import { SqliteDispatch } from './dispatch';
-import type { DispatchFlag } from '../dispatch/flag';
-import { isOrderKind } from '../source/interface';
+import { DispatchMetrics } from '../dispatch/metrics';
+import type { Assignment, DispatchFlag } from '../dispatch/flag';
 import { SqliteSettlements } from './settlements';
 import { SqliteThreadTitles } from './titles';
-import { keyOf, replyId } from '../key';
+import { keyOf, replyId, targetKey } from '../key';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import { isWorkerSource, recoveryMessage, type Worker, type WorkerReport } from '../worker';
-import { SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
+import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
 import { THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict } from './interface';
@@ -79,6 +79,7 @@ interface PostRow extends EventRow { readonly purpose: string; readonly posting_
 interface SentBackRow extends EventRow { readonly post_id: string; readonly reasons: string }
 interface DeliveryRow { readonly id: string; readonly target: string }
 interface TimingRow {
+  readonly assignment: Assignment;
   readonly key: string; readonly message_at: number | null; readonly eyes_at: number | null;
   readonly dispatched_at: number; readonly added_at: number; readonly found_at: number; readonly sending_at: number;
 }
@@ -98,8 +99,6 @@ const SENT_BACK = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOI
 const UNTOLD = 'told_at IS NULL AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.delivery = d.id AND w.whole = 1)';
 const recoveryId = (key: string, run: string) => keyOf({ of: key, id: run });
 
-/** A target's key: the same for the same one, whatever order its parts are in. */
-export const targetKey = (t: Target) => keyOf({ of: t.kind, id: t.kind === 'project' ? t.id : t.url });
 const heldEvent = (key: string) => `event-${key}.json`;
 const heldMessage = (id: string) => `delivery-${id}.md`;
 const heldPost = (id: string) => `post-${id}.md`;
@@ -108,6 +107,7 @@ const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
 export class SqliteCommentStore implements ICommentStore {
+  readonly metrics = new DispatchMetrics();
   readonly dispatch: SqliteDispatch;
   readonly titles: SqliteThreadTitles;
   readonly settlements: SqliteSettlements;
@@ -140,9 +140,10 @@ export class SqliteCommentStore implements ICommentStore {
         WHERE p.id = ? AND p.purpose = 'reply' AND p.there_before IS NULL AND d.dispatched_at <= p.added_at
         ORDER BY d.rowid DESC LIMIT 1 ON CONFLICT (id) DO NOTHING`),
       timing: db.query<TimingRow, [string]>(`
-        SELECT c.key, r.message_at, r.eyes_at, d.dispatched_at, p.added_at, c.found_at, t.sending_at
+        SELECT c.key, COALESCE(a.assignment, 'off') AS assignment, r.message_at, r.eyes_at, d.dispatched_at, p.added_at, c.found_at, t.sending_at
         FROM comment_reply_times t JOIN comment_posts p ON p.id = t.id JOIN comments c ON c.key = p.key
         JOIN comment_dispatches d ON d.delivery = t.delivery LEFT JOIN comment_reads r ON r.key = t.read_key
+        LEFT JOIN comment_routes cr ON cr.key = c.key LEFT JOIN comment_conversations a USING(conversation)
         WHERE t.id = ?`),
       cursor: db.query<{ cursor: string | null }, [string]>('SELECT cursor FROM comment_sources WHERE source = ?'),
       known: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE key = ?'),
@@ -273,15 +274,17 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *replyTiming({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError> {
-    return yield* this.attempt('record reply timing', () => {
-      this.sql.freezeTiming.run(at, id);
-      const row = this.sql.timing.get(id);
-      if (row === null) return Option.none();
-      return Option.some({
-        maybeRead: row.message_at === null || row.eyes_at === null ? Option.none() : Option.some({ key: row.key, messageAt: row.message_at, eyesAt: row.eyes_at }),
-        dispatchedAt: row.dispatched_at, repliedAt: row.added_at, receivedAt: row.found_at, sendingAt: row.sending_at,
-      });
-    });
+    const { first, row } = yield* this.attempt('record reply timing', () => ({
+      first: this.sql.freezeTiming.run(at, id).changes === 1,
+      row: this.sql.timing.get(id),
+    }));
+    if (row === null) return Option.none();
+    const timing: ReplyTiming = {
+      maybeRead: row.message_at === null || row.eyes_at === null ? Option.none() : Option.some({ key: row.key, messageAt: row.message_at, eyesAt: row.eyes_at }),
+      dispatchedAt: row.dispatched_at, repliedAt: row.added_at, receivedAt: row.found_at, sendingAt: row.sending_at,
+    };
+    if (first) yield* this.metrics.observeReply(row.assignment, timing);
+    return Option.some(timing);
   }
 
   *listingFailed({ source, why, plain, at }: { readonly source: Pick<ICommentSource, 'id' | 'settings'>; readonly why: string; readonly plain: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError> {

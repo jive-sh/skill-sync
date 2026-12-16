@@ -103,7 +103,7 @@ export const makeCommentWatch = (input: {
   });
   const runtime = ManagedRuntime.make(pipe(
     // The platform's own workflows (Retention) run in the same engine.
-    Layer.mergeAll(watch.layer, platform.system.layer as Layer.Layer<never>),
+    Layer.mergeAll(watch.layer, store.metrics.exporter, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(ClusterWorkflowEngine.layer),
     Layer.provideMerge(SingleRunner.layer({
       runnerStorage: 'sql',
@@ -153,6 +153,9 @@ export const makeCommentWatch = (input: {
 
   return {
     platform, store, runtime, reply,
+    measure: () => whileRunning(() => runtime.runPromise(Effect.gen(function* () {
+      yield* store.metrics.observeRuns(yield* store.dispatch.sample(now()));
+    }))),
     settle: () => whileRunning(settle),
     reviewTitle: () => whileRunning(reviewTitle),
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
@@ -245,6 +248,7 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
     void watch.reviewTitle().catch(said('a suggested title could not be reviewed'));
   };
   const turn = () => {
+    void watch.measure().catch(said('could not measure comment runs'));
     void watch.find().catch(said('a read did not start'));
     waiting();
   };

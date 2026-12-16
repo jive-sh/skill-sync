@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Option, Result } from 'effect';
+import { ConfigProvider, Effect, Layer, Metric, Option, Result, pipe } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -160,3 +160,73 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   expect(fs.readFileSync(path.join(folder, 'prompt'), 'utf8')).toBe(delivery.message);
   expect(fs.existsSync(path.join(folder, 'injected'))).toBe(false);
 }, 10_000);
+
+const metrics = (store: SqliteCommentStore) => Effect.runSync(Effect.provideService(Metric.snapshot, Metric.MetricRegistry, store.metrics.registry));
+
+test.each(['native', 't3'] as const)('frozen %s durations emit once, with only bounded attributes, through the OTLP exporter', async (variant) => {
+  const { store, take, prepare } = open(scratch(), fixed(variant));
+  await take(comment('private-comment-id'));
+  const delivery = await prepare('private-comment-id');
+  const key = 'private-comment-id';
+  await run(() => store.recordDispatch({ id: delivery.id, at: 15 }));
+  await run(() => store.recordRead({ key, messageAt: 9, eyesAt: 12 }));
+  const id = await run(() => store.addPost({ key, purpose: 'reply', text: 'draft', at: 27 }));
+  for (const at of [28, 100]) {
+    await Effect.runPromise(Effect.provideService(Effect.gen(() => store.replyTiming({ id, at })), Metric.CurrentMetricAttributes, { session: 'sensitive' }));
+  }
+  const samples = metrics(store);
+  expect(samples).toHaveLength(3);
+  for (const [name, sum] of [['read', 3], ['agentic', 12], ['total', 18]] as const) {
+    const sample = samples.find((s) => s.id === `skill_sync.comment.${name}`);
+    expect(sample?.type).toBe('Histogram');
+    expect(sample?.attributes).toEqual({ experiment: EXPERIMENT, variant, unit: 's' });
+    expect(sample?.state).toMatchObject({ sum, count: 1 });
+  }
+
+  const requests: Array<{ path: string; type: string | null; data: string }> = [];
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    requests.push({ path: new URL(request.url).pathname, type: request.headers.get('content-type'), data: await request.text() });
+    return new Response();
+  } });
+  try {
+    const config = ConfigProvider.fromEnvRecord({ OTEL_METRICS_EXPORTER: 'otlp', OTEL_EXPORTER_OTLP_ENDPOINT: server.url.origin });
+    await Effect.runPromise(pipe(Effect.void, Effect.provide(pipe(store.metrics.exporter, Layer.provide(ConfigProvider.layer(config))))));
+    expect(requests[0]?.path).toBe('/v1/metrics');
+    expect(requests[0]?.type).toContain('protobuf');
+    expect(requests[0]?.data).toContain('skill_sync.comment.agentic');
+    expect(requests[0]?.data).toContain(EXPERIMENT);
+    expect(requests[0]?.data).not.toContain('sensitive');
+    expect(requests[0]?.data).not.toContain(key);
+  } finally { server.stop(true); }
+});
+
+test('unfinished runs count one stall across restart, then report elapsed seconds separately on a late reply', async () => {
+  const folder = scratch();
+  const first = open(folder, fixed('native'));
+  await first.take(comment('a'));
+  const delivery = await first.prepare('a');
+  await run(() => first.store.recordDispatch({ id: delivery.id, at: 15 }));
+  const sample = (store: SqliteCommentStore, at: number) => run(function* () {
+    const events = yield* store.dispatch.sample(at);
+    yield* store.metrics.observeRuns(events);
+    return events;
+  });
+  expect(await sample(first.store, 134)).toEqual([{ assignment: 'native', started: true, stalled: false, finished: false, elapsed: 119 }]);
+  expect(await sample(first.store, 135)).toEqual([{ assignment: 'native', started: false, stalled: true, finished: false, elapsed: 120 }]);
+  const state = (store: SqliteCommentStore, name: string) =>
+    metrics(store).find((s) => s.id === 'skill_sync.comment.' + name && s.attributes?.['variant'] === 'native')?.state;
+  expect(state(first.store, 'runs')).toMatchObject({ count: 1 });
+  expect(state(first.store, 'stalls')).toMatchObject({ count: 1 });
+  expect(state(first.store, 'unfinished')).toMatchObject({ value: 1 });
+  expect(state(first.store, 'oldest_unfinished')).toMatchObject({ value: 120 });
+  expect(state(first.store, 'elapsed')).toBeUndefined();
+  const { store } = open(folder);
+  expect(await sample(store, 200)).toEqual([{ assignment: 'native', started: false, stalled: false, finished: false, elapsed: 185 }]);
+  const id = await run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'late draft', at: 212 }));
+  await run(() => store.replyTiming({ id, at: 220 }));
+  expect(state(store, 'read')).toBeUndefined();
+  expect(await sample(store, 230)).toEqual([{ assignment: 'native', started: false, stalled: false, finished: true, elapsed: 197 }]);
+  expect(await sample(store, 300)).toEqual([]);
+  expect(state(store, 'elapsed')).toMatchObject({ sum: 197, count: 1 });
+  expect(state(store, 'unfinished')).toMatchObject({ value: 0 });
+});

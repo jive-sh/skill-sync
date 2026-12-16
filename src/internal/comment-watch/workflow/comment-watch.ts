@@ -2,8 +2,6 @@
 import type { WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Layer, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
-import type { ICommentSource } from '../source/interface';
-import type { ICommentStore } from '../store/interface';
 import type { DispatchServices } from '../dispatch/send';
 import { defineDeliver, DELIVER_WORKFLOW } from './deliver';
 import { defineFind, FIND_WORKFLOW } from './find';
@@ -15,13 +13,9 @@ export const COMMENT_WATCH = 'Comment watch';
 
 export const defineCommentWatch = (deps: DispatchServices & {
   readonly platform: WorkflowPlatform<never>;
-  readonly sources: ReadonlyArray<ICommentSource>;
-  readonly store: ICommentStore;
   readonly jev: IJev;
   readonly wake: (target: string) => void;
-  readonly tag: string;
   readonly rests: (item: string) => void;
-  readonly now: () => number;
   readonly onQueued: () => void;
 }) => {
   const find = defineFind(deps);

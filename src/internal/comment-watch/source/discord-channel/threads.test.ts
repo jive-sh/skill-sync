@@ -8,6 +8,8 @@ import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { discordInviteLink } from '../../../wire';
+import type { NativeSession } from '../../dispatch/native';
+import type { DispatchFlag } from '../../dispatch/flag';
 import { FakeJev } from '../../fakes/fake-jev.test';
 import { FakeT3 } from '../../fakes/fake-t3.test';
 import { keyOf } from '../../key';
@@ -77,10 +79,10 @@ const messageTime = Date.parse('2026-12-15T10:00:00Z') / 1000;
 const instantFooter = '**Read**: 3s\n**Agentic**: 0s\n**Total**: 0s';
 
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
-const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => messageTime + 3) => {
+const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => messageTime + 3, dispatch: { flag?: DispatchFlag; native?: NativeSession } = {}) => {
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now });
+  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, ...dispatch });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -105,6 +107,49 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
 // ------------------------------------------------------------------------------------------------------------- tests
 
 const footer = '**Read**: 3s\n**Agentic**: 12s\n**Total**: 18s';
+
+test('a native draft passes through style and Discord timing, resumes for follow-up with the flag off, and leaves approvals to T3', async () => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  let enabled = true;
+  const turns: Array<{ session: string; resume: number }> = [];
+  const plan = '**Plan**\\n- I will rename it.';
+  const native: NativeSession = {
+    *turn({ run, beforeSend }) {
+      yield* beforeSend;
+      turns.push({ session: run.session, resume: run.resume });
+      return Option.some(turns.length === 1 ? plan : '- I can confirm that.');
+    },
+    release() {},
+  };
+  const { watch, told, find } = await watching(discord, jev, scratch('native'), () => messageTime + 3, {
+    native, flag: { evaluate: () => Effect.succeed(enabled ? 'native' : 'off') },
+  });
+  const asked = discord.say({ text: `<@${BOT.id}> rename it` });
+  await find();
+  await until('native plan', () => turns.length === 1);
+  await idle(watch, 'Deliver comments');
+  await watch.post();
+  await until('plan posted', () => discord.posted.length === 1);
+  await idle(watch, 'Post reply');
+  expect(jev.asked).toEqual([plan]);
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe(`🤖: ${plan}\\n\\n${instantFooter}`);
+  enabled = false;
+  discord.say({ channel: asked, text: `<@${BOT.id}> is this possible?` });
+  await find();
+  await until('native resumption', () => turns.length === 2);
+  await idle(watch, 'Deliver comments');
+  expect(turns[0]!.resume).toBe(0);
+  expect(turns[1]).toEqual({ session: turns[0]!.session, resume: 1 });
+  expect(told.posts).toEqual([]);
+  discord.react({ message: discord.posted[0]!.id, by: ALEX, emoji: '👍' });
+  await find();
+  await until('approval delivery', () => told.posts.length === 1);
+  await idle(watch, 'Deliver comments');
+  expect(told.posts[0]!.message).toContain('plan approved');
+  expect(turns).toHaveLength(2);
+  expect(discord.posted).toHaveLength(1);
+}, 60_000);
 
 test('a plan uses its redraft dispatch and the original receipt, with no timing in the draft or style check', async () => {
   const discord = new FakeDiscord();

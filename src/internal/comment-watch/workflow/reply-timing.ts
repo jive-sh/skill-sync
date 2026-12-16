@@ -1,17 +1,25 @@
 import { Option } from 'effect';
 import type { ReplyTiming } from '../store/interface';
 
-const elapsed = (seconds: number) => Number.isFinite(seconds) && seconds >= 0 ? `${Math.round(seconds)}s` : 'unknown';
+const duration = (seconds: number) => Number.isFinite(seconds) && seconds >= 0 ? Option.some(seconds) : Option.none<number>();
 
-/** Only the words sent to Discord and compared on readback include these lines. */
+/** Discord and the metrics exporter use the same frozen intervals. Only display rounds to whole seconds. */
+export const replyDurations = (timing: ReplyTiming) => ({
+  read: Option.flatMap(timing.maybeRead, ({ messageAt, eyesAt }) => duration(eyesAt - messageAt)),
+  agentic: duration(timing.repliedAt - timing.dispatchedAt),
+  total: duration(timing.sendingAt - timing.receivedAt),
+});
+
+const elapsed = (seconds: Option.Option<number>) => Option.match(seconds, {
+  onNone: () => 'unknown',
+  onSome: (value) => `${Math.round(value)}s`,
+});
+
 export const timingFooter = (timing: ReplyTiming): string => {
-  const read = Option.match(timing.maybeRead, {
-    onNone: () => 'unknown',
-    onSome: ({ messageAt, eyesAt }) => elapsed(eyesAt - messageAt),
-  });
+  const { read, agentic, total } = replyDurations(timing);
   return [
-    `**Read**: ${read}`,
-    `**Agentic**: ${elapsed(timing.repliedAt - timing.dispatchedAt)}`,
-    `**Total**: ${elapsed(timing.sendingAt - timing.receivedAt)}`,
+    `**Read**: ${elapsed(read)}`,
+    `**Agentic**: ${elapsed(agentic)}`,
+    `**Total**: ${elapsed(total)}`,
   ].join('\n');
 };

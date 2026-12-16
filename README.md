@@ -313,8 +313,8 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 ## Comment watch
 
 Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
-somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it once to the T3 thread that
-answers it, and posts the thread's answer once. A machine whose settings name nothing runs none of this and makes no files for it.
+somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it to the assigned agent
+(T3 by default), and posts the answer once. A machine whose settings name nothing runs none of this and makes no files for it.
 
 **Talking to it.** You and the agents post from one account, so what a post says is how they are told apart: every agent's
 post starts with `🤖:`, and a post that does is never for the agent, whoever wrote it. A Doc reply that is exactly "..." is
@@ -511,7 +511,7 @@ Bind a T3 webhook task to the **Comment Router** thread of each watched project.
 When upgrading from 0.16.x, replace the old `router` and `projects` keys with `commentRouters`. Add a `project` to
 each GitHub watch entry in `~/.jive/skill-sync.json`, then restart the daemon to load the two files.
 
-The daemon selects both the project and the destination. A Doc or Confluence comment is answered in Comment Router.
+For T3 deliveries, the daemon selects both the project and the destination. A Doc or Confluence comment is answered in Comment Router.
 A PR comment is passed to the thread for the PR URL, starting that thread on the first delivery. Set the task's filter
 to `body.kind` equals `thread-prompt` and its replay key to `{{body.deliveryId}}` to suppress repeat deliveries.
 The task prompt uses the following fields to carry out the delivery.
@@ -528,6 +528,85 @@ The task prompt uses the following fields to carry out the delivery.
 
 If a project has no configured webhook or T3 is unavailable, its deliveries stay queued. If the settings file cannot be
 read or names an invalid source, `skill-sync watching` explains why the watch could not start.
+
+### Compare T3 with native Claude Code
+
+The optional experiment compares the time to answer a comment through the existing T3 webhook with the time to answer
+it in a directly spawned Claude Code session. The unit of assignment is a conversation on one watch database.
+The unit of measurement is one request for a draft, including a separate request when the style check sends a draft back.
+
+1. Keep the T3 settings and replay key above. Verify that the daemon can use the intended signed-in Claude Code account
+   and a [CLI](https://code.claude.com/docs/en/cli-reference) with restricted mode, empty tools, strict MCP configuration,
+   session IDs and resume. Native turns use the account selected for skill refinement and its default model.
+   Account access, transcript retention and model usage apply. No agent runs to check availability.
+2. Configure a separate [flagd OFREP service](https://flagd.dev/reference/flagd-ofrep/) on a trusted loopback or HTTPS
+   origin. Set `SKILL_SYNC_OFREP_ORIGIN` in the daemon environment to that origin, for example `http://127.0.0.1:8016`.
+   The watch sends only a fresh random targeting key. This [fractional rule](https://flagd.dev/reference/custom-operations/fractional-operation/)
+   starts disabled. Enable it at the service only when both routes and telemetry are ready.
+
+   ```json
+   {
+     "flags": {
+       "skill-sync-dispatch-v1": {
+         "state": "DISABLED",
+         "variants": { "off": "off", "t3": "t3", "native": "native" },
+         "defaultVariant": "off",
+         "targeting": { "fractional": [["t3", 50], ["native", 50]] }
+       }
+     }
+   }
+   ```
+
+3. For [Maple](https://maple.dev/docs/reference/ingest/), set `OTEL_METRICS_EXPORTER=otlp` and
+   `OTEL_EXPORTER_OTLP_ENDPOINT` to the existing OpenTelemetry Collector origin forwarding metrics to Maple.
+   Effect exports OTLP/HTTP protobuf to `/v1/metrics`. A full `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` overrides the origin.
+   Direct ingestion requires the organization's Maple endpoint and its existing protected OTLP headers.
+   Keep credentials out of project files. Restart the daemon to load environment changes.
+4. Disable the flag to stop enrollment without restarting. Missing configuration, no detected CLI, an invalid flag,
+   an error or a two-second evaluation timeout puts a **new** conversation on T3 outside the experiment.
+   Previous assignments survive disablement, restarts and flag outages. Keep Claude Code available for native follow-ups.
+
+**What runs.** Comment watch › Find comments saves the source cursor, unique comment and winning assignment together
+in SQLite. Discord uses the thread starter or reply chain root, Slack uses the watched workspace and thread root,
+and Docs, Confluence and GitHub use their source conversation references. Conversations known before upgrade stay on T3.
+Comment watch › Deliver comments claims a single experiment turn before dispatch. Native follow-ups resume the original
+session. Native Claude receives the conversation on standard input in a private directory without built-in or MCP tools.
+It can only draft. The daemon binds the original comment key and applies the usual validation, style, posting and
+readback rules. Approval and rejection events, worker recovery and verified completion remain on the existing T3 path.
+A proposal by a native agent grants no permission to implement it.
+
+**Uncertain outcomes.** The watch checks the original delivery on retry. A T3 webhook success confirms handoff.
+After an ambiguous webhook failure the experiment waits for a draft on the original comment. Native dispatch waits
+for a successful process exit and a result matching the saved session. A timeout (five minutes), a crash before saving
+the receipt, a missing session or an invalid result leaves the turn unresolved. Other conversations can proceed.
+Check the original T3 thread or Claude session against `comment_runs`, `comment_dispatches` and `comment_conversations`
+in `~/.jive/comment-watch/comment-watch.db`. Reconcile a confirmed draft with the original `skill-sync reply` key.
+Never clear a claim to retry an uncertain run. There is no automatic replacement or provider switch. These guarantees
+apply to one shared database. Separate machines watching the same source have independent records.
+
+**Comparing results.** Filter Maple to service `@jive-sh/skill-sync`, experiment `skill-sync-dispatch-v1` and
+variant `t3` or `native`. Nonparticipants carry `experiment=off`. Metrics have the prefix `skill_sync.comment.`
+and no session or comment identifiers. The `read`, `agentic` and `total` histograms use the Discord intervals below,
+in seconds before rounding, once at first send. An unknown interval contributes no sample.
+Every 30 seconds the watch also measures dispatched draft requests across sources.
+
+- Compare `stalls` with `runs` over the same period. Each request counts once as stalled after 120 seconds without a draft,
+  including one still unfinished or one that finished late between samples. This operational threshold does not trigger retries.
+- `unfinished` counts requests still awaiting drafts. `oldest_unfinished` gives their maximum age in seconds.
+  `elapsed` measures dispatch to first draft in seconds for finished requests, including drafts that fail style checks.
+  A stall measures waiting, without diagnosing the provider.
+- SQLite preserves the first dispatch and stall decisions across restarts. Export is best effort. A crash before the next
+  export can lose buffered measurements. An exporter outage never authorizes a repeat turn.
+
+**Future Brain integration.** [Agent Client Protocol session setup](https://agentclientprotocol.com/protocol/v1/session-setup)
+and [prompt turns](https://agentclientprotocol.com/protocol/v1/prompt-turn) could give Brain a common interface for
+`session/new`, `session/prompt` and `session/cancel`. Wait for a terminal result after cancellation. Check the original
+agent's `loadSession` capability before loading history and offer model selection only when that agent advertises a
+[model configuration option](https://agentclientprotocol.com/protocol/v1/session-config-options).
+A session ID stays with its provider. Brain would still need the durable dispatch and permission checks described above.
+This experiment uses the CLI directly.
+
+### Reply handling
 
 **Suggesting a Discord thread title.** The agent can still submit a plain Markdown plan. To suggest a title, pass
 a JSON file to the same `skill-sync reply <comment> <file>` command.
@@ -647,7 +726,7 @@ three lines to the end of the Discord reply. It rounds each duration to the near
 
 - **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
   timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment.
-- **Agentic** runs from the first attempt to send this draft's request to T3 until the agent hands over the draft.
+- **Agentic** runs from the first attempt to send this draft's request to its assigned agent until the agent hands over the draft.
   A request to redraft starts a new Agentic interval.
 - **Total** runs from when the watch first queues the tag to just before it sends the reply. It includes redrafts,
   style checks and the time to start a thread.
@@ -667,7 +746,7 @@ Discord unchanged.
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
   that closes is read one last time.
-- **Each delivery once.** A delivery is recorded before T3 is told, and sent again under the same id until T3 takes it. An
+- **Each delivery once.** Outside the experiment a recorded delivery is sent again under the same replay ID until T3 takes it. An
   approved Discord or Slack plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
   before delivery. A 👍 taken back and given again is the same approval.
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After

@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import { randomUUID } from 'node:crypto';
+import { STALL_SECONDS, type Observation } from '../dispatch/metrics';
 import { conversationKey } from '../dispatch/conversation';
 import type { Assignment, DispatchFlag } from '../dispatch/flag';
 import { keyOf } from '../key';
@@ -20,7 +21,7 @@ const target = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
 
 export class SqliteDispatch {
   private readonly sql;
-  constructor(db: Database, private readonly flag?: DispatchFlag) {
+  constructor(private readonly db: Database, private readonly flag?: DispatchFlag) {
     db.run(`CREATE TABLE IF NOT EXISTS comment_conversations (
       conversation TEXT PRIMARY KEY, assignment TEXT NOT NULL CHECK (assignment IN ('off','t3','native')),
       session TEXT NOT NULL UNIQUE)`);
@@ -29,7 +30,8 @@ export class SqliteDispatch {
     db.run('CREATE INDEX IF NOT EXISTS comment_routes_conversation ON comment_routes(conversation)');
     db.run(`CREATE TABLE IF NOT EXISTS comment_runs (
       delivery TEXT NOT NULL REFERENCES comment_deliveries(id), key TEXT NOT NULL REFERENCES comments(key),
-      answered REAL, stalled REAL, measured REAL, PRIMARY KEY (delivery, key))`);
+      answered REAL, stalled REAL, measured REAL, finished_measurement REAL, PRIMARY KEY (delivery, key))`);
+    db.run('CREATE INDEX IF NOT EXISTS comment_runs_unmeasured ON comment_runs(delivery) WHERE finished_measurement IS NULL');
     db.run('CREATE INDEX IF NOT EXISTS comment_runs_pending ON comment_runs(key) WHERE answered IS NULL');
     db.run(`CREATE TRIGGER IF NOT EXISTS comment_run_answer AFTER INSERT ON comment_posts
       WHEN NEW.purpose = 'reply' BEGIN
@@ -49,6 +51,18 @@ export class SqliteDispatch {
           WHERE p.conversation = a.conversation AND prev.answered IS NOT NULL AND prev.delivery <> r.delivery) AS resume
         FROM comment_runs r JOIN comment_routes c ON r.key = c.key JOIN comment_conversations a USING(conversation)
         LEFT JOIN comment_dispatches d ON r.delivery = d.delivery WHERE r.delivery = ?`),
+      sample: db.query<{
+        delivery: string; key: string; assignment: Assignment; dispatched_at: number;
+        measured: number | null; stalled: number | null; answered: number | null;
+      }, []>(`SELECT r.delivery, r.key, a.assignment, d.dispatched_at, r.measured, r.stalled, r.answered
+        FROM comment_runs r JOIN comment_dispatches d USING(delivery)
+        JOIN comment_routes c ON c.key = r.key JOIN comment_conversations a USING(conversation)
+        WHERE r.finished_measurement IS NULL AND NOT EXISTS (
+          SELECT 1 FROM comment_withdrawals w WHERE w.key = r.key AND w.delivery = r.delivery)`),
+      measured: db.query<null, [number, number | null, string, string]>(`UPDATE comment_runs
+        SET measured = COALESCE(measured, ?1), stalled = COALESCE(stalled, ?2),
+            finished_measurement = CASE WHEN answered IS NOT NULL THEN ?1 END
+        WHERE delivery = ?3 AND key = ?4`),
       known: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE key = ?'),
       legacy: db.query<{ key: string; source: string; ref: string; target: string }, []>(`SELECT key, source, ref, target FROM comments c
         WHERE found = 'queued' AND kind NOT IN ('plan approved','plan rejected')
@@ -101,6 +115,21 @@ export class SqliteDispatch {
 
   claim(delivery: string) {
     this.sql.claim.run(delivery);
+  }
+
+  /** Read unfinished turns too. A late draft can cross the threshold between two samples. */
+  *sample(at: number): Effect.fn.Return<ReadonlyArray<Observation>, WatchStoreError> {
+    return yield* Effect.try({
+      try: () => this.db.transaction(() => this.sql.sample.all().map((row) => {
+        const elapsed = Math.max(0, (row.answered ?? at) - row.dispatched_at);
+        const started = row.measured === null;
+        const stalled = row.stalled === null && elapsed >= STALL_SECONDS;
+        const finished = row.answered !== null;
+        if (started || stalled || finished) this.sql.measured.run(at, stalled ? row.dispatched_at + STALL_SECONDS : null, row.delivery, row.key);
+        return { assignment: row.assignment, started, stalled, finished, elapsed };
+      })).immediate(),
+      catch: () => new WatchStoreError({ reason: 'could not measure outstanding comment runs' }),
+    });
   }
 
   *original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError> {

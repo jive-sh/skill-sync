@@ -4,18 +4,17 @@
  * replies with its "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
  * else does; one the place refused is recorded so, and is never delivered.
  *
- * Exactly once: a delivery is recorded with what is in it before T3 is told, and as told after. One cut off between is told
- * again under the same id, which T3 drops if it has it.
+ * The ordinary T3 path replays a delivery ID. Experiment conversations have separate queues and a durable claim
+ * for each turn. A retry checks for the original result before the next turn can proceed.
  */
 import { describeFailure, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';
 import { deliveryMessage, type DeliveryEvent } from '../message';
 import { isWorkerSource } from '../worker';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
-import type { ICommentSource, SourceEvent } from '../source/interface';
-import type { ICommentStore } from '../store/interface';
+import type { SourceEvent } from '../source/interface';
 import { send, type DispatchServices } from '../dispatch/send';
-import { targetKey } from '../store/impl';
+import { targetKey } from '../key';
 import { FIND_WORKFLOW } from './find';
 import { postOnce } from './post-once';
 
@@ -30,14 +29,9 @@ export const acknowledgementText = (input: { readonly event: Pick<SourceEvent, '
 
 export const defineDeliver = (deps: DispatchServices & {
   readonly platform: WorkflowPlatform<never>;
-  readonly sources: ReadonlyArray<ICommentSource>;
-  readonly store: ICommentStore;
   readonly wake: (target: string) => void;
-  readonly tag: string;
   /** A target could not be told now: it rests until the next turn, so a service that is down is not asked again at once. */
   readonly rests: (target: string) => void;
-  /** Unix seconds. */
-  readonly now: () => number;
 }) => {
   const { defineStep, defineWorkflow, queueNow } = deps.platform.steps;
   const { store, tag, now } = deps;

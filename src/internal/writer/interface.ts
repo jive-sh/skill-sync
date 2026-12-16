@@ -30,8 +30,8 @@ export class WriterError extends Data.TaggedError('WriterError')<{ readonly reas
 export interface IWriter {
   /**
    * `system` is the rules the text is written under (a skill version); `prompt` the one request. Fails with
-   * `OutsideServiceUnavailable` where Claude could not do the work (a usage or rate limit, an overload), which the workflow
-   * platform counts as no try; with `WriterError` for any other failure.
+   * `OutsideServiceUnavailable` where Claude could not do the work (a usage or rate limit, an overload, a CLI that
+   * could not be started), which the workflow platform counts as no try; with `WriterError` for any other failure.
    */
   readonly write: (input: { readonly system: string; readonly prompt: string }) => Effect.fn.Return<Written, WriterError | OutsideServiceUnavailable>;
 }

@@ -191,12 +191,12 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   syncs a name starting with a dot, so they stay on the machine. The intakes of every copy on the machine are read.
 - **Models:** Jev, with the key in `TYPESAFE_API_KEY` or the skill folder's `typesafe-api-key` file, classifies and
   judges; Opus drafts and writes the A/B replies through the `claude` CLI, found as for account usage, on the account
-  that holds the copy. Each call that a model refuses (a usage limit, an overload) goes to the next writer: the other
-  Claude accounts on the machine, then Codex. A limit that `/usage` reads as used up does not skip a writer; only a
-  refusal does. Where TypeSafe cannot answer (no credit, a 408, 429 or 5xx, unreachable, an unknown model), the same
-  writers answer Jev's questions as JSON, with each probability the model's own estimate. Their answers are recorded
-  under the model `jev fallback: <writer> (<model>)`. A step fails only when TypeSafe and every writer refuse, and its
-  outcome names each one's reason.
+  that holds the copy. Each call that a model refuses (a usage limit, an overload), or whose CLI cannot be started, goes
+  to the next writer: the other Claude accounts on the machine, then Codex. A limit that `/usage` reads as used up does
+  not skip a writer; only a refusal does. Where TypeSafe cannot answer (no credit, a 408, 429 or 5xx, unreachable, an
+  unknown model), the same writers answer Jev's questions as JSON, with each probability the model's own estimate. Their
+  answers are recorded under the model `jev fallback: <writer> (<model>)`. A step fails only when TypeSafe and every
+  writer refuse, and its outcome names each one's reason.
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.

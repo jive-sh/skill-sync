@@ -55,7 +55,8 @@ export const codexWriter = ({ home, scratch, command = findCommand({ name: 'code
           const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
           return { stdout, stderr, code };
         },
-        catch: () => new WriterError({ reason: 'could not run codex exec' }),
+        // A CLI that cannot be started could not do the work: the next writer is tried (`selectWriter`).
+        catch: (e) => unavailable('codex', `could not start: ${String(e)}`),
       });
       let text: string | undefined;
       let error: string | undefined;

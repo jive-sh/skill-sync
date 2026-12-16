@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
@@ -14,7 +14,7 @@ const prompt = { system: 'system', prompt: 'reply' };
 const now = Date.parse('2026-12-01T19:00:00Z') / 1000;
 const utc = (s: string) => Date.parse(s) / 1000;
 
-function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed out' | 'full'; codex?: 'ready' | 'limited' | 'signed out' }) {
+function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed out' | 'full' | 'failing'; codex?: 'ready' | 'limited' | 'signed out'; first?: 'claude' | 'codex' }) {
   const home = mkdtempSync(join(tmpdir(), 'writer-fake-'));
   const scratch = join(home, 'scratch');
   mkdirSync(scratch);
@@ -28,13 +28,13 @@ function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed o
     claudeCommand: writeCommand('claude', `
 if [ "$1" = auth ]; then printf '%s\\n' '${options.claude === 'signed out' ? '{"loggedIn":false}' : '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org"}'}'; exit 0; fi
 if [ "$2" = /usage ]; then printf '%s\\n' '${options.claude === 'full' ? 'Current week (all models): 100% used · resets 6am (UTC)' : 'Current session: 2% used'}'; exit 0; fi
-if [ '${options.claude}' = 'partial' ] && [ "$2" = candidate ]; then
+if [ '${options.claude}' = 'partial' ] && [ "$(cat)" = candidate ]; then
 printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets 6am (UTC)","total_cost_usd":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}'
 exit 0
 fi
 printf '%s\\n' '${JSON.stringify({
-  is_error: options.claude === 'limited',
-  result: options.claude === 'limited' ? 'You hit your weekly limit · resets 6am (UTC)' : 'claude',
+  is_error: options.claude === 'limited' || options.claude === 'failing',
+  result: options.claude === 'limited' ? 'You hit your weekly limit · resets 6am (UTC)' : options.claude === 'failing' ? 'API Error: 500 Internal server error' : 'claude',
   total_cost_usd: 0.01, usage: { input_tokens: 3, cache_creation_input_tokens: 4, cache_read_input_tokens: 5, output_tokens: 6 },
 })}'`),
     claudeConfigDir: home, model: 'claude-opus-test', scratch,
@@ -51,7 +51,8 @@ fi
 printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex"}}' '{"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":4,"cache_write_input_tokens":2,"output_tokens":3}}'
 `),
   });
-  return selectWriter([claude, codex].filter(backend => backend !== undefined), () => now);
+  const backends = options.first === 'codex' ? [codex, claude] : [claude, codex];
+  return { ...selectWriter(backends.filter(backend => backend !== undefined), () => now), home };
 }
 
 test.skipIf(process.platform === 'win32')('Claude is preferred, an absent or signed-out tool does not prevent using the other', async () => {
@@ -75,6 +76,24 @@ test.skipIf(process.platform === 'win32')('a failed tool never contributes repli
   const result = await Effect.runPromise(pool.run(backend => Effect.forEach(['baseline', 'candidate'], text =>
     Effect.map(Effect.gen(() => backend.write({ ...prompt, prompt: text })), result => result.text))));
   expect(result).toEqual(['codex', 'codex']);
+});
+
+test.skipIf(process.platform === 'win32').each([
+  { first: 'claude', next: 'codex' },
+  { first: 'codex', next: 'claude' },
+])('a $first CLI that cannot be started passes the call to $next', async ({ first, next }) => {
+  const pool = fixture({ claude: 'ready', codex: 'ready', first });
+  // Both read as signed in, and the reading is kept; then the first one's CLI is gone when the call starts it.
+  expect(await pool.available()).toEqual([first, next]);
+  rmSync(join(pool.home, first));
+  const written = await Effect.runPromise(Effect.gen(() => pool.writer.write(prompt)));
+  expect(written.text).toBe(next);
+});
+
+test.skipIf(process.platform === 'win32')('a Claude error that is not a refusal still fails the call, and Codex is not tried', async () => {
+  const pool = fixture({ claude: 'failing', codex: 'ready' });
+  const failure = await Effect.runPromise(Effect.flip(Effect.gen(() => pool.writer.write(prompt))));
+  expect(failure).toMatchObject({ _tag: 'WriterError', reason: 'claude failed: API Error: 500 Internal server error' });
 });
 
 test.skipIf(process.platform === 'win32')('two limited tools report the earlier reset', async () => {

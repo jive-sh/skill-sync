@@ -5,7 +5,8 @@ import { selectWriter } from './selection';
 
 /**
  * The writers in the order they are tried: Claude on `claudeConfigDir`, Claude on each of `otherClaudeConfigDirs`, then
- * Codex. A writer that refuses (a usage limit, an overload) passes the call to the next (`selectWriter`).
+ * Codex. A writer that refuses (a usage limit, an overload) or cannot be started passes the call to the next
+ * (`selectWriter`).
  */
 export function liveWriters(input: {
   readonly home: string;

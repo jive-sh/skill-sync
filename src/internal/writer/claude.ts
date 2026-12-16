@@ -55,7 +55,9 @@ class ClaudeCliWriter implements WriterBackend {
 
   *write(input: { readonly system: string; readonly prompt: string }): Effect.fn.Return<Written, WriterError | OutsideServiceUnavailable> {
     const { config } = this;
-    // The system prompt goes in a file: a skill is longer than an argument should carry.
+    // The system prompt goes in a file and the request on standard input, which `claude -p` reads
+    // (https://code.claude.com/docs/en/headless#pipe-data-through-claude): the OS caps an argument's length, and Draft's
+    // request, which carries every synced skill, failed to start with E2BIG from 2026-12-14.
     const systemFile = path.join(config.scratch, `system-${Bun.hash(input.system).toString(36)}.md`);
     yield* Effect.try({
       try: () => { fs.mkdirSync(config.scratch, { recursive: true }); if (!fs.existsSync(systemFile)) fs.writeFileSync(systemFile, input.system); },
@@ -64,13 +66,14 @@ class ClaudeCliWriter implements WriterBackend {
     const out = yield* Effect.tryPromise({
       try: async () => {
         const proc = Bun.spawn(
-          [config.claudeCommand, '-p', input.prompt, '--model', config.model, '--setting-sources', '', '--tools', '', '--no-session-persistence', '--output-format', 'json', '--system-prompt-file', systemFile],
-          { cwd: config.scratch, stdout: 'pipe', stderr: 'pipe', env: childEnv(config.claudeConfigDir) },
+          [config.claudeCommand, '-p', '--model', config.model, '--setting-sources', '', '--tools', '', '--no-session-persistence', '--output-format', 'json', '--system-prompt-file', systemFile],
+          { cwd: config.scratch, stdin: new Blob([input.prompt]), stdout: 'pipe', stderr: 'pipe', env: childEnv(config.claudeConfigDir) },
         );
         const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
         return { stdout, stderr, code };
       },
-      catch: (e) => new WriterError({ reason: `claude could not start: ${String(e)}` }),
+      // A CLI that cannot be started could not do the work: the next writer is tried (`selectWriter`).
+      catch: (e) => unavailable(this.tool, `could not start: ${String(e)}`),
     });
     const parsed = yield* Effect.mapError(decodeResult(out.stdout), () => claudeFailure({ text: out.stdout + out.stderr, reason: `claude exited ${out.code}: ${(out.stdout + out.stderr).slice(0, 600)}` }));
     const spend = {

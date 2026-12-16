@@ -9,6 +9,7 @@ import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
 
@@ -52,6 +53,8 @@ export class GoogleDocSource implements ICommentSource {
   readonly id: string;
   readonly settings: ReadonlyArray<NamedPlace>;
   readonly maxPostBytes = Option.some(MAX_POST_BYTES);
+  readonly titleContext = untitled.titleContext;
+  readonly applyTitle = untitled.applyTitle;
   private readonly api: HttpApi;
   /** The listed top-level tabs: each covers itself and every tab underneath it, as the Doc nests them when it is read. */
   private readonly tabs: ReadonlyArray<string>;

@@ -6,7 +6,7 @@ import { DispatchMetrics } from '../dispatch/metrics';
 import type { Assignment, DispatchFlag } from '../dispatch/flag';
 import { SqliteSettlements } from './settlements';
 import { SqliteThreadTitles } from './titles';
-import { overlongTitle } from '../source/discord-channel/title';
+import { overlongTitle } from '../title';
 import { titleLengthFailure } from '../style';
 import { keyOf, replyId, targetKey } from '../key';
 import { ACKNOWLEDGEMENT, asAgents, isPlan } from '../protocol';
@@ -45,7 +45,7 @@ const SCHEMA = [
     id TEXT PRIMARY KEY REFERENCES comment_posts (id), verdict TEXT NOT NULL CHECK (verdict IN ('passes', 'sent back', 'not posted')),
     reasons TEXT NOT NULL, checked_at REAL NOT NULL, delivery TEXT
   )`,
-  // A Discord message gets one answer and one plan. A reply kept before 0.31.3 has no kind and limits neither.
+  // A message gets one answer and one plan. A reply kept before 0.31.3 has no kind and limits neither.
   `CREATE TABLE IF NOT EXISTS comment_reply_kinds (
     id TEXT PRIMARY KEY REFERENCES comment_posts (id), kind TEXT NOT NULL CHECK (kind IN ('answer', 'plan'))
   )`,
@@ -215,7 +215,7 @@ export class SqliteCommentStore implements ICommentStore {
       addKind: db.query<null, [string, ReplyKind]>('INSERT INTO comment_reply_kinds (id, kind) VALUES (?, ?) ON CONFLICT (id) DO NOTHING'),
       post: db.query<PostRow, [string]>(`SELECT ${of}, p.purpose, p.posting_at, p.there_before, p.posted_post, p.posted_url, p.refused,
         s.verdict, s.reasons, t.words AS overlong_title_words FROM comment_posts p JOIN comments c ON c.key = p.key
-        LEFT JOIN comment_post_styles s ON s.id = p.id LEFT JOIN discord_overlong_titles t ON t.post_id = p.id WHERE p.id = ?`),
+        LEFT JOIN comment_post_styles s ON s.id = p.id LEFT JOIN comment_title_overflows t ON t.post_id = p.id WHERE p.id = ?`),
       posting: db.query<null, [number, string, string]>('UPDATE comment_posts SET posting_at = ?, there_before = COALESCE(there_before, ?) WHERE id = ?'),
       notPosted: db.query<null, [string]>('UPDATE comment_posts SET posting_at = NULL, there_before = NULL WHERE id = ?'),
       toPost: db.query<{ id: string }, [number]>(
@@ -258,9 +258,7 @@ export class SqliteCommentStore implements ICommentStore {
         if (row !== null && found === 'queued') {
           if (route) this.dispatch.attach(source, event);
           taken.push(row.key);
-          if (source === 'discord' && event.discordThread) this.titles.capture({
-            key: row.key, thread: event.discordThread, starter: event.kind === 'comment' && event.post === event.discordThread.thread,
-          });
+          if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
         }
       }
       const kept = this.kept(source);
@@ -472,9 +470,8 @@ export class SqliteCommentStore implements ICommentStore {
     return yield* this.attempt('keep a post to be made', () => this.db.transaction(() => {
       const event = this.sql.event.get(input.key);
       if (event === null) throw new Error(`${input.key} is no comment in the queue`);
-      // A like gets one reply. A Discord message gets one answer and one plan, from whichever agent hands each over first.
-      const first = event.kind === 'reaction' ? this.sql.activeReply.get(input.key, null)
-        : event.source === 'discord' && input.purpose === 'reply' ? this.sql.activeReply.get(input.key, replyKind(input.text)) : null;
+      // A like gets one reply. Any other message gets one answer and one plan, from whichever agent hands each over first.
+      const first = input.purpose === 'reply' ? this.sql.activeReply.get(input.key, event.kind === 'reaction' ? null : replyKind(input.text)) : null;
       if (first !== null) return first.id;
       return this.keepPost(input);
     }).immediate());

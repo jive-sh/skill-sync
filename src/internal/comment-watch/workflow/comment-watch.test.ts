@@ -16,6 +16,8 @@ import { handOver } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
 import { SENDS_BACK } from '../style';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
+import { ConfluencePageSource } from '../source/confluence-page/impl';
+import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
 import type { ICommentSource } from '../source/interface';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
@@ -68,6 +70,15 @@ const lastFind = (folder: string) => rows<{ outcome: string; reason: string }>(f
 const keyOfComment = (t3: FakeT3) => t3.keys().at(-1)!;
 const ANSWER = '- I can read messages in this channel.';
 const RENAME_PLAN = '**Plan**\n- I will rename the tab.';
+const SUGGEST_TITLE = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text.';
+const KEPT = 'kept: its source does not change this title';
+const TOO_LONG = 'The suggested title has 5 words. Shorten it to 3 or fewer words or omit the title and resubmit.';
+/** One run of Review thread title, waited for until every suggestion has its outcome. */
+const reviewTitles = async (folder: string, watch: Watch) => {
+  await watch.reviewTitle();
+  await until('every title reviewed', () => rows<{ n: number }>(folder, 'SELECT COUNT(*) AS n FROM comment_title_suggestions WHERE finished_at IS NULL')[0]!.n === 0);
+  await idle(watch, 'Review thread title');
+};
 /** Hands words over without waiting for them to be posted. */
 const give = async (watch: Watch, key: string, text: string): Promise<Replied> => {
   const realNow = Date.now;
@@ -449,7 +460,7 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(place.holding('Rename it')).toEqual([]);
     await deliver(watch);
     const told = t3.woken.at(-1)!.message;
-    expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - ${FRAGMENT}\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
+    expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - ${FRAGMENT}\nAs with any reply, the redraft can suggest a title again with "threadTitle".\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
     expect(told).toContain('Use at most 2 sentences per bullet.');
     // Its words are kept only until its thread is told.
     expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
@@ -550,6 +561,33 @@ for (const { name, make, fromBefore } of PLACES) {
     await find(folder, watch);
     expect(place.holding(ACK)).toEqual([]);
     expect(t3.woken[1]!.message).not.toContain('plan approved:');
+  }, 60_000);
+
+  // ------------------------------------------------------------------------------------------------------ titles
+
+  test(`${name}: a title suggested with a reply is taken, posted without it, reviewed by the place's own source and changes nothing`, async () => {
+    const { place, folder, t3, watch, key } = await asked();
+    expect(t3.woken.at(-1)!.message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
+    expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Read access' }) })).toMatchObject({ posted: expect.any(String) });
+    await idle(watch, 'Post reply');
+    expect(place.holding(`🤖: ${ANSWER}`).length).toBe(1);
+    expect(place.holding('Read access')).toEqual([]);
+    const requests = place.service.requests.length;
+    await reviewTitles(folder, watch);
+    expect(rows(folder, 'SELECT suggestion, outcome FROM comment_title_suggestions')).toEqual([{ suggestion: '', outcome: KEPT }]);
+    expect(place.service.requests.length).toBe(requests);
+  }, 60_000);
+
+  test(`${name}: a title over three words sends the reply back before anything is posted`, async () => {
+    const { place, folder, watch, key } = await asked();
+    const draft = JSON.stringify({ text: ANSWER, threadTitle: 'Show elapsed reply time here' });
+    expect(await watch.reply({ key, text: draft })).toEqual({ refused: `The reply was sent back to drafting. ${TOO_LONG}` });
+    await idle(watch, 'Post reply');
+    expect(place.holding(ANSWER)).toEqual([]);
+    expect(rows(folder, 'SELECT words FROM comment_title_overflows')).toEqual([{ words: 5 }]);
+    expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Read access' }) })).toMatchObject({ posted: expect.any(String) });
+    await idle(watch, 'Post reply');
+    expect(place.holding(`🤖: ${ANSWER}`).length).toBe(1);
   }, 60_000);
 
   test(`${name}: what is watched says when it was read, and while that fails since when and why, through a restart`, async () => {
@@ -955,7 +993,7 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   expect(slack.posts).toHaveLength(1);
 
   const { task, thread, run } = slackTask(key);
-  const claim = JSON.stringify({ attempt: 1, task, thread, threadTitle: 'Slack has no thread title' });
+  const claim = JSON.stringify({ attempt: 1, task, thread, threadTitle: 'Totals tab' });
   const result = {
     attempt: 1,
     task: { ...task, status: 'completed', workState: 'result_available', latestTerminalRunId: run, latestTerminalStatus: 'completed', summary: 'Done.' },
@@ -974,9 +1012,14 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   const started = await reply(claim);
   expect(started).toHaveProperty('posted');
   expect(await reply(claim)).toEqual(started);
-  expect(await Effect.runPromise(Effect.gen(() => first.watch.store.titles.pending()))).toEqual([]);
   await idle(first.watch, 'Post reply');
   expect(slack.posts).toHaveLength(2);
+  // A Claim's title is reviewed as on any source, and Slack's own conversations change nothing for it.
+  expect(await Effect.runPromise(Effect.gen(() => first.watch.store.titles.pending()))).toHaveLength(1);
+  const requests = slack.requests.length;
+  await reviewTitles(folder, first.watch);
+  expect(rows(folder, 'SELECT suggestion, outcome FROM comment_title_suggestions')).toEqual([{ suggestion: '', outcome: KEPT }]);
+  expect(slack.requests.length).toBe(requests);
   for (const invalid of [
     { ...result.task, taskId: 'other' }, { ...result.task, latestTerminalStatus: 'failed' },
     { ...result.task, hasPendingChildRuns: true }, { ...result.task, pendingApproval: { requestId: 'pending' } },
@@ -1039,3 +1082,49 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   expect(told.woken.at(-1)!.message).toContain('What about the next tab?');
   expect(slack.posts).toHaveLength(3);
 }, 90_000);
+
+test('a title suggested with a Slack reply is taken, posted without it, and changes nothing', async () => {
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const watch = await watchOn({ folder, told, sources: [slack.source(path.join(folder, 'tokens'))] });
+  await find(folder, watch);
+  slack.say({ text: MENTION + ' can you read this channel?' });
+  await find(folder, watch);
+  const key = keyOfComment(told);
+  expect(told.woken.at(-1)!.message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
+  expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Read access' }) })).toMatchObject({ posted: expect.any(String) });
+  await idle(watch, 'Post reply');
+  expect(slack.posts).toHaveLength(1);
+  expect(JSON.stringify(slack.posts)).not.toContain('Read access');
+  const requests = slack.requests.length;
+  await reviewTitles(folder, watch);
+  expect(rows(folder, 'SELECT suggestion, outcome FROM comment_title_suggestions')).toEqual([{ suggestion: '', outcome: KEPT }]);
+  expect(slack.requests.length).toBe(requests);
+}, 60_000);
+
+/** The recorded Confluence thread whose first post asks the agent for a change. */
+const CONFLUENCE_THREAD = '5748031525';
+
+test('a title suggested with a Confluence reply is taken, posted without it, and changes nothing', async () => {
+  const site = FakeSite.recorded();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const source = new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [{ page: DRAFT, project: 'a-project' }], tag: TAG }, { session: site });
+  const watch = await watchOn({ folder, told, sources: [source] });
+  await find(folder, watch);
+  site.post({ page: DRAFT, parent: CONFLUENCE_THREAD, author: SOMEONE, text: `Can @${TAG} say why the fox is red?` });
+  await find(folder, watch);
+  const key = keyOfComment(told);
+  expect(told.woken.at(-1)!.message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
+  const writes = () => site.requests.filter((r) => r.method !== 'GET').length;
+  const before = writes();
+  expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Fox colour' }) })).toMatchObject({ posted: expect.any(String) });
+  await idle(watch, 'Post reply');
+  expect(writes()).toBeGreaterThan(before);
+  expect(JSON.stringify(site.requests)).not.toContain('Fox colour');
+  const requests = site.requests.length;
+  await reviewTitles(folder, watch);
+  expect(rows(folder, 'SELECT suggestion, outcome FROM comment_title_suggestions')).toEqual([{ suggestion: '', outcome: KEPT }]);
+  expect(site.requests.length).toBe(requests);
+}, 60_000);

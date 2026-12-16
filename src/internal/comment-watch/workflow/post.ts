@@ -1,5 +1,5 @@
 /**
- * POST REPLY: one run a post an agent handed over. Check style checks the Discord title length before Jev judges the reply.
+ * POST REPLY: one run a post an agent handed over. Check style checks the length of any suggested title before Jev judges the reply.
  * One that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
  * draft. After `SENDS_BACK` drafts of a reply are sent back, the next that fails is not posted, with why. A reply that
  * passes is posted, in code, in its comment's conversation (`post-once.ts`). Then what the service posted on its own about it
@@ -42,7 +42,7 @@ export const definePost = (deps: {
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of posts to make.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
   const CHECK = defineStep({
     name: 'Check style', runs: 'classification', at,
-    description: `Checks Discord title length before Jev judges the reply. Returns up to ${SENDS_BACK} failing drafts with reasons, then refuses further failures.`,
+    description: `Checks the length of any suggested title before Jev judges the reply. Returns up to ${SENDS_BACK} failing drafts with reasons, then refuses further failures.`,
     success: Checked, reason: (c) => [c.verdict, ...c.reasons].join('; '),
   });
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
@@ -61,7 +61,7 @@ export const definePost = (deps: {
     if (post.style !== null) return { ...post.style, by: 'its earlier check' };
     if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
     const { failures, by } = post.overlongTitleWords !== undefined
-      ? { failures: [titleLengthFailure(post.overlongTitleWords)], by: 'Discord title word count' }
+      ? { failures: [titleLengthFailure(post.overlongTitleWords)], by: 'title word count' }
       : yield* pipe(
         judgeStyle({ jev: deps.jev, words: afterOpening(post.text) }),
         Effect.map((j) => ({ failures: j.failures, by: `${j.model}, ${j.inputTokens} tokens in and ${j.outputTokens} out` })),

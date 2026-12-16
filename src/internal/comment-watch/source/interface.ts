@@ -18,24 +18,47 @@ export type EventKind = typeof EventKind.Type;
 /** Whether an event is something to answer, and not a verdict on a plan. */
 export const isOrderKind = (kind: EventKind): boolean => kind !== 'plan approved' && kind !== 'plan rejected';
 
-/** Captured by the watch before delivery. A suggestion supplies only a name. */
-const DiscordThread = Schema.Struct({
-  thread: Schema.String, parent: Schema.String, guild: Schema.String, bot: Schema.String, name: Schema.String,
-});
-export interface ThreadTitle {
-  readonly original: Omit<typeof DiscordThread.Type, 'name'> & { readonly nameHash: string };
-  readonly target: Target;
+/**
+ * The title of the conversation an event is in, where its medium gives conversations one: the source's own id for the
+ * conversation, its title when the event was found, and whether the watch gives it that title by starting it with its reply.
+ */
+const ConversationTitle = Schema.Struct({ conversation: Schema.String, title: Schema.String, givenByWatch: Schema.Boolean });
+
+/** A title suggested with a posted reply, as the workflow hands it to the source of that reply's conversation. */
+export interface SuggestedTitle {
+  /** The source the conversation is in. */
+  readonly source: string;
   readonly ref: string;
+  readonly target: Target;
+  /** The reply it came with, or for a claim the start acknowledgement. */
   readonly post: string;
+  /** It came with a worker's first running Claim, whose plan is what the conversation is about. */
   readonly claim: boolean;
+  /** The conversation and a fingerprint of its title (`titleKey`) when the event was found; none where it had no title. */
+  readonly maybeFound: Option.Option<{ readonly conversation: string; readonly titleKey: string }>;
   readonly suggestion: string;
 }
 
+/** What a suggestion is judged against: the conversation's title now, which may be absent, and what was said in it. */
 export interface TitleContext {
-  readonly current: string;
+  readonly current: Option.Option<string>;
   /** The bot's reply the suggestion came with, or for a claim the plan it starts. */
   readonly answer: string;
   readonly discussion: ReadonlyArray<string>;
+}
+
+/** What became of a suggestion a source was asked to apply: the conversation has it now, or the source declined, saying why. */
+export type TitleApplied = { readonly applied: true } | { readonly declined: string };
+
+/**
+ * A CONVERSATION'S TITLE, AS THE WORKFLOW SEES IT ON EVERY SOURCE: it reads what a suggestion is judged against and asks for
+ * the suggestion to be applied. Whether a title changes is each source's own behaviour, rechecked inside it.
+ */
+export interface IConversationTitles {
+  /** The conversation's title now, the bot's answer and the discussion before it; none where this source won't change the title. */
+  titleContext(suggested: SuggestedTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure>;
+  /** Gives the conversation the suggested title after checking it again, or declines and says why. */
+  applyTitle(suggested: SuggestedTitle): Effect.fn.Return<TitleApplied, SourceFailure>;
 }
 
 /** What was left for an agent, with everything its delivery says, so nothing is read again to make it. */
@@ -58,7 +81,8 @@ export const SourceEvent = Schema.Struct({
   where: Schema.NullOr(Schema.String),
   /** A Discord proposal can explicitly refer back to this pending plan. */
   discordPlan: Schema.optionalKey(Schema.String),
-  discordThread: Schema.optionalKey(DiscordThread),
+  /** Absent where the conversation has no title. */
+  conversationTitle: Schema.optionalKey(ConversationTitle),
   /** The conversation so far, where whoever answers cannot read it themselves. */
   conversation: Schema.NullOr(Schema.Array(Schema.Struct({ author: Schema.String, text: Schema.String }))),
   /** The link a reply opens with, where the place doesn't thread replies. */
@@ -157,11 +181,10 @@ export interface ThreadActivity {
   readonly purpose: string | null;
 }
 
-export interface ICommentSource {
+/** Each source is also the conversations it holds, titles included (`IConversationTitles`). */
+export interface ICommentSource extends IConversationTitles {
   /** Revalidate a stored event against the current watch before handing off work. */
   authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
-  threadTitleContext?(title: ThreadTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure>;
-  renameThread?(title: ThreadTitle): Effect.fn.Return<string, SourceFailure>;
   /** Ensure the bot's checkmark is on this plan. */
   markPlan?(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure>;
   /** Recheck current ownership, history and outstanding work before archiving. */

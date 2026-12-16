@@ -1,7 +1,7 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, the style guide, each draft sent back, and the command that replies there. Pure. */
 import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, PLAN, withoutTag } from './protocol';
 import { proposalPrefix } from './source/discord-channel/approval';
-import { MAX_TITLE_WORDS } from './source/discord-channel/title';
+import { MAX_TITLE_WORDS } from './title';
 import { assignment, isWorkerSource, type WorkerSource } from './worker';
 import { isOrderKind, type SourceEvent } from './source/interface';
 import type { SentBack } from './store/interface';
@@ -13,17 +13,24 @@ const replyWith = (key: string) => `skill-sync reply ${key} <file holding your w
 
 export type DeliveryEvent = SourceEvent & { readonly workerSource?: WorkerSource };
 
+const TITLE_LIMIT = `Suggest a plain title of 1–${MAX_TITLE_WORDS} words only if it describes this discussion noticeably more clearly. Otherwise omit "threadTitle". Never change the title yourself.`;
+
+/** What an item says of its conversation's title, the same on every source: the title, or that there is none yet, and how a reply suggests one. */
+const titleOffer = (event: DeliveryEvent): ReadonlyArray<string> => (event.kind === 'plan rejected' ? [] : [[
+  event.conversationTitle === undefined ? 'This conversation has no title yet, so a title is optional.'
+    : `The conversation's title is ${JSON.stringify(event.conversationTitle.title)}. A new title is optional.`,
+  event.workerSource !== undefined ? 'Only the owning parent may include "threadTitle" in the first running Claim report.'
+    : 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.',
+  TITLE_LIMIT,
+].join(' ')]);
+
 const item = (event: DeliveryEvent, i: number): string => {
   const earlier = (event.conversation ?? []).slice(0, -1);
   return [
     `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
     ...(earlier.length === 0 ? [] : ['Its conversation so far:', ...earlier.map((p) => quoted(`${p.author}: ${p.text}`)), 'And now:']),
     quoted(event.text),
-    ...(event.discordThread !== undefined ? [
-      `The Discord thread title is ${JSON.stringify(event.discordThread.name)}. ${event.kind === 'plan approved'
-        ? 'Only the owning parent may optionally include "threadTitle" in the first running Claim report.'
-        : 'You can suggest a new title with any reply, an answer or a plan: use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. "threadTitle" is optional, and only the first title suggested for this message is reviewed.'} Suggest a plain title of 1–${MAX_TITLE_WORDS} words only if it describes this discussion noticeably more clearly. Otherwise omit it to keep the title. Never rename the thread yourself.`,
-    ] : []),
+    ...titleOffer(event),
     ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
       `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. A requester’s 👍 on that update approves the work. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
     ] : []),
@@ -46,7 +53,7 @@ const sentBackItem = (sent: SentBack, i: number): string => [
   ...(isWorkerSource(sent.event.source) && sent.event.kind === 'plan approved' ? [
     ...(sent.owner === undefined ? [] : [`Return this draft to the owning topical thread ${sent.owner}.`]),
     'Redraft only the verified bullets. Preserve the evidence and resubmit the same worker report with the corrected verified field. Do not repeat the work or start.',
-  ] : []),
+  ] : ['As with any reply, the redraft can suggest a title again with "threadTitle".']),
   `Redraft it and reply with: ${replyWith(sent.event.key)}`,
 ].join('\n');
 

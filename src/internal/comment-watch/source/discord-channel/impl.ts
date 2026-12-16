@@ -17,8 +17,8 @@ import { afterOpening, EYES, isAcknowledgement, isPlan, isReceipt } from '../../
 import type { ICommentStore, WatchStoreError } from '../../store/interface';
 import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type CompletedPlan, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadTitle, type TitleContext } from '../interface';
-import { titleSuggestion, titleWords } from './title';
+import { Refused, type CompletedPlan, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
+import { titleKey, titleSuggestion, titleWords } from '../../title';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
@@ -453,7 +453,8 @@ export class DiscordChannelSource implements ICommentSource {
       verdict: verdictOfText({ text, tag: this.set.tag }),
       event: {
         key, post: message.id, kind: 'comment', title: input.title ?? this.titleOf(input.channel), where: null,
-        ...threadOrigin({ ref: input.ref, parent: input.channel, bot, name: input.name }),
+        // The bot names the thread it starts on a channel comment.
+        ...conversationTitleOf({ ref: input.ref, name: input.name, givenByWatch: input.ref.thread === message.id }),
         text, ref: JSON.stringify(input.ref satisfies Ref),
         url: this.link({ channel: input.channel, at: input.at, message: message.id }), target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
         conversation: posts.slice(-CONVERSATION_DEPTH).map((p) => ({ author: p.byBot ? 'agent' : nameOf(p.first.author), text: words(p) })),
@@ -528,7 +529,7 @@ export class DiscordChannelSource implements ICommentSource {
     const text = `${nameOf(user)} reacted ${emoji} to this exact message of yours:\n${message.content}`;
     return {
       key: this.keyOf({ channel: at, message: post }), post, kind: 'reaction', title, where: null, text,
-      ...(thread === undefined ? {} : threadOrigin({ ref, parent: channel, bot, name: thread.name })),
+      ...(thread === undefined ? {} : conversationTitleOf({ ref, name: thread.name, givenByWatch: false })),
       ref: JSON.stringify(inThread ? ref : { ...ref, root: context.keys().next().value ?? message.id }), url: this.link({ channel, at, message: message.id }), target: { kind: 'project', id: project },
       ...(pending === undefined ? {} : { discordPlan: this.link({ channel, at, message: pending }) }),
       opening: null, acknowledgementLine: null, conversation: [...conversation, { author: nameOf(user), text: emoji }],
@@ -559,7 +560,7 @@ export class DiscordChannelSource implements ICommentSource {
     return Option.some({
       key: this.keyOf({ channel: plan.channel, message: id }), post: 'event' in signal ? signal.event.post : id,
       kind: VERDICT_KIND[verdict], title: this.titleOf(channel), where: null, text: text.join('\n\n'),
-      ...(rejected ? {} : threadOrigin({ ref, parent: channel, bot, name: input.thread?.name })),
+      ...(rejected ? {} : conversationTitleOf({ ref, name: input.thread?.name, givenByWatch: false })),
       ref: JSON.stringify(ref), url, discordPlan: url, target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
       conversation: 'event' in signal ? signal.event.conversation : [
         { author: nameOf(signal.user), text: `${signal.emoji} on ${this.link({ channel, at: plan.channel, message: signal.message.id })}` },
@@ -568,57 +569,65 @@ export class DiscordChannelSource implements ICommentSource {
     });
   }
 
-  private *titleTarget(title: ThreadTitle): Effect.fn.Return<Option.Option<{ ref: Ref; name: string }>, SourceFailure> {
-    const { original, target, suggestion } = title;
-    const { thread, parent, guild, bot, nameHash } = original;
+  /**
+   * The thread a suggestion would rename, read again now: still this bot's own, active and unlocked, under a channel this
+   * watch keeps for the item's project and in that channel's server, and still titled as it was when the item was found.
+   */
+  private *titleTarget(suggested: SuggestedTitle): Effect.fn.Return<Option.Option<{ ref: Ref; thread: string; parent: string; bot: string; name: string }>, SourceFailure> {
+    const { target, suggestion, maybeFound } = suggested;
+    if (Option.isNone(maybeFound)) return Option.none();
+    const { conversation: thread, titleKey: found } = maybeFound.value;
     const id = Schema.is(Snowflake);
-    const maybeRef = Schema.decodeUnknownOption(Ref)(title.ref);
+    const maybeRef = Schema.decodeUnknownOption(Ref)(suggested.ref);
     if (Option.isNone(maybeRef)) return Option.none();
     const ref = maybeRef.value;
-    const starter = ref.channel === parent && ref.message === thread && !title.claim;
-    if (ref.thread !== thread || (title.claim && ref.reactor !== undefined) || !id(ref.message) || (!starter && ref.channel !== thread)) return Option.none();
-    const maybeName = titleSuggestion(suggestion);
-    if (![thread, parent, guild, bot, title.post].every((value) => id(value)) || thread === parent ||
-        !Option.contains(maybeName, suggestion) || target.kind !== 'project' ||
-        !this.set.channels.some((c) => c.channel === parent && c.project === target.id) ||
-        (yield* this.api.me()).id !== bot) return Option.none();
+    // The channel comment the bot started the thread on, or a message in the thread itself.
+    const starter = ref.channel !== thread;
+    if (ref.thread !== thread || (suggested.claim && (starter || ref.reactor !== undefined)) || (starter && ref.message !== thread) ||
+        ![thread, ref.message, suggested.post].every((value) => id(value)) || !Option.contains(titleSuggestion(suggestion), suggestion) ||
+        target.kind !== 'project') return Option.none();
+    const bot = (yield* this.api.me()).id;
     const latest = yield* this.api.channel(thread);
-    if (latest.id !== thread || latest.type !== 11 || latest.owner_id !== bot || latest.guild_id !== guild ||
-        latest.parent_id !== parent || !latest.thread_metadata || latest.thread_metadata.archived || latest.thread_metadata.locked ||
-        !latest.name || keyOf({ of: thread, id: latest.name }) !== nameHash || titleWords(latest.name) === titleWords(suggestion)) return Option.none();
-    return Option.some({ ref, name: latest.name });
+    const parent = latest.parent_id;
+    if (latest.id !== thread || latest.type !== 11 || latest.owner_id !== bot || !parent || parent === thread || (starter && ref.channel !== parent) ||
+        !this.set.channels.some((c) => c.channel === parent && c.project === target.id) ||
+        !latest.thread_metadata || latest.thread_metadata.archived || latest.thread_metadata.locked || !latest.name ||
+        titleKey({ conversation: thread, title: latest.name }) !== found || titleWords(latest.name) === titleWords(suggestion)) return Option.none();
+    const watched = yield* this.api.channel(parent);
+    if (watched.guild_id === undefined || latest.guild_id !== watched.guild_id) return Option.none();
+    return Option.some({ ref, thread, parent, bot, name: latest.name });
   }
 
-  *threadTitleContext(title: ThreadTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure> {
-    const { thread, parent, bot } = title.original;
-    const maybeCurrent = yield* this.titleTarget(title);
-    if (Option.isNone(maybeCurrent)) return Option.none();
-    const { ref, name } = maybeCurrent.value;
+  *titleContext(suggested: SuggestedTitle): Effect.fn.Return<Option.Option<TitleContext>, SourceFailure> {
+    const maybeTarget = yield* this.titleTarget(suggested);
+    if (Option.isNone(maybeTarget)) return Option.none();
+    const { ref, thread, parent, bot, name } = maybeTarget.value;
     const starter = ref.channel === parent;
     const original = yield* this.api.message(ref);
-    const receipt = yield* this.api.message({ channel: thread, message: title.post });
+    const receipt = yield* this.api.message({ channel: thread, message: suggested.post });
     if (Option.isNone(original) || original.value.id !== ref.message || original.value.channel_id !== ref.channel ||
-        Option.isNone(receipt) || receipt.value.id !== title.post || receipt.value.channel_id !== thread ||
+        Option.isNone(receipt) || receipt.value.id !== suggested.post || receipt.value.channel_id !== thread ||
         receipt.value.author.id !== bot || !isWritten(receipt.value) ||
         (!starter && receipt.value.message_reference?.message_id !== ref.message)) return Option.none();
     // A claim starts the approved plan. A reply answers a person's message, or a like on one of the bot's own.
-    const answer = title.claim ? original.value : receipt.value;
+    const answer = suggested.claim ? original.value : receipt.value;
     if (answer.author.id !== bot || !isWritten(answer) ||
-        (title.claim ? !isPlan(answer.content) || !isAcknowledgement(receipt.value.content)
+        (suggested.claim ? !isPlan(answer.content) || !isAcknowledgement(receipt.value.content)
           : ref.reactor === undefined ? !isPersons(original.value) : original.value.author.id !== bot || !isWritten(original.value))) return Option.none();
     const root = starter ? original : yield* this.api.message({ channel: parent, message: thread });
     if (Option.isNone(root) || root.value.id !== thread || root.value.channel_id !== parent || !isPersons(root.value)) return Option.none();
-    const before = yield* this.api.messagesBefore({ channel: thread, before: title.post, limit: CONVERSATION_DEPTH });
+    const before = yield* this.api.messagesBefore({ channel: thread, before: suggested.post, limit: CONVERSATION_DEPTH });
     const discussion = [root.value, ...before.filter((m) => m.channel_id === thread && isWritten(m))].map((m) => m.content).filter(Boolean);
-    return Option.some({ current: name, answer: answer.content, discussion });
+    return Option.some({ current: Option.some(name), answer: answer.content, discussion });
   }
 
-  *renameThread(title: ThreadTitle): Effect.fn.Return<string, SourceFailure> {
+  *applyTitle(suggested: SuggestedTitle): Effect.fn.Return<TitleApplied, SourceFailure> {
     // Never use a channel cached by Find or a name observed before classification to authorize this PATCH.
-    if (Option.isNone(yield* this.titleTarget(title))) return 'already applied, changed or no longer eligible';
-    const { thread } = title.original;
-    const changed = yield* this.api.renameThread({ thread, name: title.suggestion });
-    return changed.id === thread && changed.name === title.suggestion ? 'renamed' : 'rename not confirmed';
+    const maybeTarget = yield* this.titleTarget(suggested);
+    if (Option.isNone(maybeTarget)) return { declined: 'already applied, changed or no longer eligible' };
+    const { thread } = maybeTarget.value;
+    const changed = yield* this.api.renameThread({ thread, name: suggested.suggestion });
+    return changed.id === thread && changed.name === suggested.suggestion ? { applied: true } : { declined: 'rename not confirmed' };
   }
 
   private *planTarget(plan: CompletedPlan): Effect.fn.Return<{ channel: Channel; ref: Ref; bot: string }, SourceFailure> {
@@ -797,8 +806,9 @@ export class DiscordChannelSource implements ICommentSource {
   }
 }
 
-const threadOrigin = ({ ref, parent, bot, name }: { ref: Ref; parent: Channel; bot: string; name: Channel['name'] }) =>
-  ref.thread && parent.guild_id && name ? { discordThread: { thread: ref.thread, parent: parent.id, guild: parent.guild_id, bot, name } } : {};
+/** A conversation in a thread has the thread's name as its title, under the thread's id. */
+const conversationTitleOf = ({ ref, name, givenByWatch }: { ref: Ref; name: Channel['name']; givenByWatch: boolean }) =>
+  ref.thread && name ? { conversationTitle: { conversation: ref.thread, title: name, givenByWatch } } : {};
 
 /** What one message asks, and what it settles. */
 interface Taken {

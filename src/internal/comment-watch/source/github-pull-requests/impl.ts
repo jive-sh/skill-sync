@@ -8,6 +8,7 @@ import type { RepositoryAuthor } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { readConversations, updated, type Conversations, type PullRef } from './conversations';
 import * as q from './queries';
@@ -53,6 +54,8 @@ export class GitHubPullRequestsSource implements ICommentSource {
   readonly id = 'github';
   readonly settings: ReadonlyArray<NamedPlace>;
   readonly maxPostBytes = Option.none<number>();
+  readonly titleContext = untitled.titleContext;
+  readonly applyTitle = untitled.applyTitle;
   private readonly api: HttpApi;
   private readonly repositories: ReadonlyArray<string>;
   private readonly authors: ReadonlyArray<string>;

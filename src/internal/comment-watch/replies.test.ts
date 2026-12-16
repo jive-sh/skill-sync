@@ -56,7 +56,7 @@ test('a draft sent back says why under its own item, quotes it, and says how to 
   const sent = { post: 'p', event: { ...event({}), source: 'pulls' }, draft: '🤖: https://example.invalid/1 - Rename it.\n- Test successful.', reasons: ['Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence'] };
   const text = deliveryMessage({ events: [], sentBack: [sent], tag: 'clanker' });
   expect(text).toStartWith('Replies of yours sent back by skill-sync\'s comment watch on https://github.com/some-owner/some-repo/pull/1.');
-  expect(text).toContain(`1. sent back: your reply to https://example.invalid/1 fails the style guide:\n- Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - Test successful.\nRedraft it and reply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
+  expect(text).toContain(`1. sent back: your reply to https://example.invalid/1 fails the style guide:\n- Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - Test successful.\nAs with any reply, the redraft can suggest a title again with "threadTitle".\nRedraft it and reply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
   for (const rule of STYLE_GUIDE) expect(text).toContain(`  - ${rule}`);
   expect(text).not.toContain('Answer questions directly');
   const both = deliveryMessage({ events: [event({})], sentBack: [sent], tag: 'clanker' });
@@ -171,7 +171,8 @@ test('no T3 file says what it is for', () => {
 let folders = 0;
 const setUp = (over: Partial<SourceEvent>) => {
   folders += 1;
-  const store = new SqliteCommentStore(new Database(':memory:'), heldIn(path.join(root, `held-${folders}`)));
+  const db = new Database(':memory:');
+  const store = new SqliteCommentStore(db, heldIn(path.join(root, `held-${folders}`)));
   const pulls = pullsPlace().source();
   const doc = docPlace().source();
   const e = event(over);
@@ -179,7 +180,7 @@ const setUp = (over: Partial<SourceEvent>) => {
   Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ event: e, before: false }], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
   const give = (text: string, key = e.key) => Effect.runSync(handOver({ store, sources: [pulls, doc], tag: 'clanker', now: () => 2 })({ key, text }));
   const kept = (id: string) => Effect.runSync(Effect.gen(() => store.post({ id, now: 3 })));
-  return { store, give, kept, source: source.id };
+  return { db, store, give, kept, source: source.id };
 };
 
 test.each([
@@ -193,33 +194,40 @@ test.each([
   expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'reply', text: posted });
 });
 
-test('a source without thread titles posts just the words of a plan or an answer and still checks the reply protocol', () => {
-  const { give, kept, store } = setUp({ kind: 'comment' });
+test('a source whose conversations have no title keeps the suggestion with the words of a plan or an answer, and the reply protocol', () => {
+  const { db, give, kept, store } = setUp({ kind: 'comment' });
   const text = '**Plan**\n- I will rename the tab.';
-  const handed = give(JSON.stringify({ text, threadTitle: 'Rename the totals tab' }));
+  const handed = give(JSON.stringify({ text, threadTitle: 'Totals tab' }));
   expect('id' in handed && kept(handed.id).text).toBe(`🤖: ${text}`);
   expect(give(text)).toEqual(handed);
   const answer = give(JSON.stringify({ text: '- A normal answer.', threadTitle: 'A title' }));
   expect('id' in answer && kept(answer.id).text).toBe('🤖: - A normal answer.');
-  expect(give(JSON.stringify({ text: '- Another answer to the same comment.' }))).not.toEqual(answer);
+  // Any source: a second answer to the same comment is the first one's.
+  expect(give(JSON.stringify({ text: '- Another answer to the same comment.' }))).toEqual(answer);
   expect(give(JSON.stringify({ text: '**Plan**\nNo bullets.' }))).toHaveProperty('refused');
+  expect(db.query('SELECT suggestion FROM comment_title_suggestions ORDER BY rowid').all()).toEqual([{ suggestion: 'Totals tab' }, { suggestion: 'A title' }]);
+  // Neither reply is posted yet, so neither title is reviewed.
   expect(Effect.runSync(Effect.gen(() => store.titles.pending()))).toEqual([]);
 });
 
-test('every Discord item in a thread shows its title, and any reply may suggest one', () => {
-  const discordThread = { thread: '1', parent: '2', guild: '3', bot: '4', name: 'Build status' };
-  const unthreaded = event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: null });
-  const onDiscord = (over: Partial<SourceEvent>) => ({ ...unthreaded, discordThread, ...over });
-  const optional = '"threadTitle" is optional, and only the first title suggested for this message is reviewed.';
-  for (const kind of ['comment', 'reaction'] as const) {
-    const told = message(onDiscord({ kind }));
-    expect(told).toContain(`The Discord thread title is "Build status". You can suggest a new title with any reply, an answer or a plan: use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. ${optional}`);
-    expect(told).toContain('Suggest a plain title of 1–3 words only if it describes this discussion noticeably more clearly. Otherwise omit it to keep the title. Never rename the thread yourself.');
+test('every item on every source gives its conversation title or says it has none, and any reply may suggest one', () => {
+  const conversationTitle = { conversation: '1', title: 'Build status', givenByWatch: false };
+  const untitled = event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: null });
+  const titled = (over: Partial<SourceEvent>) => ({ ...untitled, conversationTitle, ...over });
+  const suggest = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.';
+  const limit = 'Suggest a plain title of 1–3 words only if it describes this discussion noticeably more clearly. Otherwise omit "threadTitle". Never change the title yourself.';
+  for (const kind of ['comment', 'review', 'line comment', 'reaction', 'plan approved'] as const) {
+    expect(message(titled({ kind }))).toContain(`The conversation's title is "Build status". A new title is optional. ${suggest} ${limit}`);
+    expect(message({ ...untitled, kind })).toContain(`This conversation has no title yet, so a title is optional. ${suggest} ${limit}`);
   }
-  const approval = deliveryMessage({ events: [{ ...onDiscord({ kind: 'plan approved', text: '🤖: **Plan**\n- I will rename it.' }), workerSource: 'discord' }], sentBack: [], tag: 'clanker' });
-  expect(approval).toContain('The Discord thread title is "Build status". Only the owning parent may optionally include "threadTitle" in the first running Claim report.');
-  expect(approval).not.toContain(optional);
-  expect(message(unthreaded)).not.toContain('Discord thread title');
+  for (const workerSource of ['discord', 'slack'] as const) {
+    const claim = deliveryMessage({ events: [{ ...titled({ kind: 'plan approved', text: '🤖: **Plan**\n- I will rename it.' }), workerSource }], sentBack: [], tag: 'clanker' });
+    expect(claim).toContain(`The conversation's title is "Build status". A new title is optional. Only the owning parent may include "threadTitle" in the first running Claim report. ${limit}`);
+    expect(claim).not.toContain(suggest);
+  }
+  const rejected = message({ ...untitled, kind: 'plan rejected', text: '🤖: **Plan**\n- I will rename it.' });
+  expect(rejected).not.toContain('threadTitle');
+  expect(rejected).not.toContain('no title yet');
 });
 
 test('words for an approved plan are a reply of their own, without the acknowledgement\'s hidden line', () => {

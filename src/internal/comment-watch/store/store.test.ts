@@ -2,7 +2,9 @@ import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { Effect, Option, Result } from 'effect';
 import type { IHeld } from '../held';
+import { keyOf } from '../key';
 import type { Listing, SourceEvent, Target } from '../source/interface';
+import { titleKey } from '../title';
 import type { NamedPlace } from '../watching';
 import { SqliteCommentStore } from './impl';
 
@@ -192,11 +194,14 @@ test('only what is queued takes a post: what was there before, or an agent wrote
   for (const key of ['a', 'b', 'nothing']) expect(fails(() => store.addPost({ key, purpose: 'reply', text: 'x', at: 2 }))).toBe(true);
 });
 
-test('the same words are one post however often they are handed over; other words are another', () => {
+test('the same words are one post however often they are handed over; a message gets one answer and one plan', () => {
   const { store } = setUp();
   take(store, listing('1', 'a', 'b'));
   const add = (key: string, text: string, purpose: 'reply' | 'acknowledgement' = 'reply') => run(() => store.addPost({ key, purpose, text, at: 2 }));
-  expect(new Set([add('a', 'x'), add('a', 'x'), add('a', 'y'), add('b', 'x')]).size).toBe(3);
+  const plan = '🤖: **Plan**\n- I will rename it.';
+  expect(add('a', 'y')).toBe(add('a', 'x'));
+  expect(add('a', '🤖: **Plan**\n- I will remove it.')).toBe(add('a', plan));
+  expect(new Set([add('a', 'x'), add('a', plan), add('b', 'x')]).size).toBe(3);
   expect(add('a', 'one', 'acknowledgement')).toBe(add('a', 'another', 'acknowledgement'));
   expect(run(() => store.toPost(10)).length).toBe(3);
 });
@@ -225,7 +230,7 @@ test('a post is recorded once, a refused one is not made, and an acknowledgement
   run(() => store.recordPosted({ id, post: 'p2', url: 'u', at: 4 }));
   expect(run(() => store.post({ id, now: 5 })).posted).toEqual(Option.some({ post: 'p1', url: 'u' }));
   expect([store.postedHere({ source: 's', post: 'p1' }), store.postedHere({ source: 's', post: 'p2' }), store.postedHere({ source: 'another', post: 'p1' })]).toEqual([true, false, false]);
-  const refused = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'y', at: 6 }));
+  const refused = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- y', at: 6 }));
   run(() => store.recordRefused({ id: refused, why: 'no' }));
   expect([run(() => store.post({ id: refused, now: 7 })).refused, run(() => store.toPost(1000))]).toEqual(['no', []]);
   run(() => store.addPost({ key: 'a', purpose: 'acknowledgement', text: 'z', at: 8 }));
@@ -278,7 +283,7 @@ test('a style refusal leaves the comment unanswered until a reply is posted', ()
   expect(run(() => store.toPost(1000))).toEqual([passes]);
   expect(run(() => store.post({ id: passes, now: 4 }))).toMatchObject({ text: 'passes', style: { verdict: 'passes', reasons: [] } });
   expect(store.isAnswered('a')).toBe(false);
-  const fails3 = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fails', at: 5 }));
+  const fails3 = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- fails', at: 5 }));
   run(() => store.recordStyle({ id: fails3, style: { verdict: 'not posted', reasons: ['sent back twice', 'too long'] }, at: 6 }));
   expect(run(() => store.post({ id: fails3, now: 7 }))).toMatchObject({ refused: 'sent back twice; too long', style: { verdict: 'not posted' } });
   expect(store.isAnswered('a')).toBe(false);
@@ -289,4 +294,64 @@ test('a style refusal leaves the comment unanswered until a reply is posted', ()
   expect(run(() => store.post({ id: passes, now: 9 })).style).toEqual({ verdict: 'passes', reasons: [] });
   run(() => store.recordPosted({ id: passes, post: 'reply', url: 'u', at: 10 }));
   expect(store.isAnswered('a')).toBe(true);
+});
+
+test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the tables every source shares, once', () => {
+  const { store, db, held } = setUp();
+  const discord = (key: string, post: string, thread: string): SourceEvent => ({ ...event(key, B), post, ref: JSON.stringify({ channel: 'C', message: post, thread }) });
+  run(() => store.take({ source: 'discord', listing: { cursor: '1', events: [discord('starter', 'T1', 'T1'), discord('later', 'M2', 'T1'), discord('older', 'T2', 'T2')].map((e) => ({ event: e, before: false })), watched: [], notes: [] }, classify: () => 'queued', at: 1 }));
+  const posted = (key: string, text: string, post: string) => {
+    const id = run(() => store.addPost({ key, purpose: 'reply', text, at: 2 }));
+    run(() => store.recordPosted({ id, post, url: `https://example.invalid/${post}`, at: 3 }));
+    return id;
+  };
+  const first = posted('starter', '🤖: - The starter answer.', 'R1');
+  const second = posted('later', '🤖: - The later answer.', 'R2');
+  const draft = run(() => store.addPost({ key: 'older', purpose: 'reply', text: '🤖: - A draft with a long title.', at: 2 }));
+  // As 0.31.3 left them: the bot renamed T1 once, T2 still has its starter name, one title is pending and one was too long.
+  const legacy = (thread: string, name: string) => keyOf({ of: thread, id: name });
+  for (const table of ['comment_title_overflows', 'comment_conversation_titles', 'comment_title_suggestions', 'comment_titles_given']) db.run(`DROP TABLE ${table}`);
+  db.run('CREATE TABLE discord_overlong_titles (post_id TEXT PRIMARY KEY REFERENCES comment_posts (id), words INTEGER NOT NULL)');
+  db.run(`CREATE TABLE discord_thread_origins (key TEXT PRIMARY KEY REFERENCES comments (key), thread TEXT NOT NULL, parent TEXT NOT NULL,
+    guild TEXT NOT NULL, bot TEXT NOT NULL, name_hash TEXT NOT NULL)`);
+  db.run(`CREATE TABLE discord_title_suggestions (id TEXT PRIMARY KEY, post_id TEXT NOT NULL REFERENCES comment_posts (id), attempt INTEGER NOT NULL,
+    suggestion TEXT NOT NULL, finished_at REAL, outcome TEXT, UNIQUE (post_id, attempt))`);
+  db.run('CREATE TABLE discord_bot_titles (thread TEXT PRIMARY KEY, name_hash TEXT NOT NULL)');
+  db.query('INSERT INTO discord_overlong_titles VALUES (?, ?)').run(draft, 5);
+  db.query('INSERT INTO discord_thread_origins VALUES (?, ?, ?, ?, ?, ?)').run('starter', 'T1', 'C', 'G', 'B', legacy('T1', 'Can we show'));
+  db.query('INSERT INTO discord_thread_origins VALUES (?, ?, ?, ?, ?, ?)').run('later', 'T1', 'C', 'G', 'B', legacy('T1', 'Reply timing'));
+  db.query('INSERT INTO discord_thread_origins VALUES (?, ?, ?, ?, ?, ?)').run('older', 'T2', 'C', 'G', 'B', legacy('T2', 'Old name'));
+  db.query('INSERT INTO discord_title_suggestions VALUES (?, ?, ?, ?, ?, ?)').run('renamed-once', first, 0, '', 4, 'renamed');
+  db.query('INSERT INTO discord_title_suggestions VALUES (?, ?, ?, ?, ?, ?)').run('still-pending', second, 0, 'Read time', null, null);
+  db.query('INSERT INTO discord_bot_titles VALUES (?, ?)').run('T1', legacy('T1', 'Reply timing'));
+  const before = {
+    suggestions: db.query('SELECT id, post_id, attempt, suggestion, finished_at, outcome FROM discord_title_suggestions ORDER BY rowid').all(),
+    overflows: db.query('SELECT post_id, words FROM discord_overlong_titles').all(),
+  };
+
+  const reopened = new SqliteCommentStore(db, held);
+  const all = (sql: string) => db.query(sql).all();
+  expect(all("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'discord%' ORDER BY name")).toEqual([{ name: 'discord_attempts' }]);
+  expect(all('SELECT id, post_id, attempt, suggestion, finished_at, outcome FROM comment_title_suggestions ORDER BY rowid')).toEqual(before.suggestions);
+  expect(all('SELECT post_id, words FROM comment_title_overflows')).toEqual(before.overflows);
+  expect(all('SELECT key, conversation, title_key FROM comment_conversation_titles ORDER BY key')).toEqual([
+    { key: 'later', conversation: 'T1', title_key: titleKey({ conversation: 'T1', title: 'Reply timing' }) },
+    { key: 'older', conversation: 'T2', title_key: titleKey({ conversation: 'T2', title: 'Old name' }) },
+    { key: 'starter', conversation: 'T1', title_key: titleKey({ conversation: 'T1', title: 'Can we show' }) },
+  ]);
+  // T1 keeps the bot's rename. T2, from before 0.31.1, is credited with the name its thread was started with.
+  expect(all('SELECT source, conversation, title_key FROM comment_titles_given ORDER BY conversation')).toEqual([
+    { source: 'discord', conversation: 'T1', title_key: titleKey({ conversation: 'T1', title: 'Reply timing' }) },
+    { source: 'discord', conversation: 'T2', title_key: titleKey({ conversation: 'T2', title: 'Old name' }) },
+  ]);
+  expect(run(() => reopened.titles.pending())).toEqual(['still-pending']);
+  expect(run(() => reopened.titles.get('still-pending'))).toEqual(Option.some({
+    source: 'discord', ref: JSON.stringify({ channel: 'C', message: 'M2', thread: 'T1' }), target: B, post: 'R2', claim: false, suggestion: 'Read time',
+    maybeFound: Option.some({ conversation: 'T1', titleKey: titleKey({ conversation: 'T1', title: 'Reply timing' }) }),
+  }));
+  expect(run(() => reopened.post({ id: draft, now: 5 }))).toMatchObject({ overlongTitleWords: 5 });
+  // Opening it again changes nothing.
+  new SqliteCommentStore(db, held);
+  expect(all('SELECT id FROM comment_title_suggestions ORDER BY rowid')).toEqual([{ id: 'renamed-once' }, { id: 'still-pending' }]);
+  expect(run(() => reopened.titles.pending())).toEqual(['still-pending']);
 });

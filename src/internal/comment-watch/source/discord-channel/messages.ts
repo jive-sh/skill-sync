@@ -8,7 +8,7 @@
  */
 import { AGENT_PREFIX } from '../../protocol';
 import type { BaseMessage } from './api';
-import { MAX_TITLE_WORDS, titleTokens } from './title';
+import { MAX_TITLE_WORDS, titleTokens } from '../../title';
 
 /** The most characters Discord takes in one message's content. */
 export const MAX_MESSAGE_LENGTH = 2000;

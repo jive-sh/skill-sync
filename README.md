@@ -609,40 +609,46 @@ This experiment uses the CLI directly.
 
 ### Reply handling
 
-**Suggesting a Discord thread title.** A delivery shows the current title of the thread each Discord item is in.
-With any reply, an answer or a plan, the agent can suggest a clearer title of 1–3 words: it passes a JSON file
-instead of plain text to the same `skill-sync reply <comment> <file>` command.
+**Suggesting a conversation title.** On every source, each item a delivery holds gives the conversation's current
+title, or says it has no title yet. With any reply, an answer or a plan, the agent can suggest a clearer title of
+1–3 words: it passes a JSON file instead of plain text to the same `skill-sync reply <comment> <file>` command.
 
 ```json
 {"text":"- The build on main is green again.","threadTitle":"Main build status"}
 ```
 
-Plain text, or JSON without `threadTitle`, keeps the title. The parent that reports the worker can also include
+Plain text, or JSON without `threadTitle`, keeps the title. The parent that reports a worker can also include
 `threadTitle` in the first running report for an attempt. Only the reply text or the usual start acknowledgement
-appears in the conversation. Other sources ignore the suggestion.
+appears in the conversation.
 
-**One answer and one plan for each Discord message.** If two agents answer the same Discord message, the first
-answer handed over is posted. For a later answer, `skill-sync reply` gives the first answer's link and posts
-nothing, as it does for a retry. Plans work the same way. A reply carries no sign of which agent wrote it, so
-one agent's answer and another agent's plan are both posted, as one agent's answer and plan would be.
-Only the first title suggested for a message is reviewed. A suggestion whose reply was sent back or refused doesn't
-count, so the corrected reply can suggest it again.
+Each source decides whether a conversation's title changes. Today only Discord renames, and only a thread its bot
+started, with the checks below. A Google Doc's, a pull request's, a Slack and a Confluence conversation have no title
+the watch changes: their sources take the suggestion and change nothing.
+
+**One answer and one plan for each message.** If two agents answer the same message, the first answer handed over is
+posted. For a later answer, `skill-sync reply` gives the first answer's link and posts nothing, as it does for a
+retry. Plans work the same way. A reply carries no sign of which agent wrote it, so one agent's answer and another
+agent's plan are both posted, as one agent's answer and plan would be. Only the first title suggested for a message
+is reviewed. A suggestion whose reply was sent back or refused doesn't count, so the corrected reply can suggest it
+again.
 
 **Comment watch › Post reply › Check style** counts words after trimming the suggestion, treating each run of
-whitespace as one separator. A title over three words sends the reply back with the count before posting.
-Shorten the title or omit it and resubmit the same reply. The same limit applies before the first running Claim
-for each attempt. If the title is too long, the watch reports the count without claiming the attempt or queuing
-an acknowledgement. Resubmit the report for the same worker and attempt.
+whitespace as one separator, on every source. A title over three words sends the reply back with the count before
+posting. Shorten the title or omit it and resubmit the same reply. The same limit applies before the first running
+Claim for each attempt. If the title is too long, the watch reports the count without claiming the attempt or
+queuing an acknowledgement. Resubmit the report for the same worker and attempt.
 
-After the reply is posted, **Comment watch › Review thread title** checks that the proposed name fits
-[Discord’s limit](https://docs.discord.com/developers/resources/channel#modify-channel) of 1–100 characters.
-Jev compares it with the discussion, the bot's reply (for a Claim, the approved plan) and the current title. The bot changes only its own active, unlocked
-thread under the original watched channel and project, and only for a relevant, noticeably clearer title.
-The watch keeps a fingerprint of the default title and updates it after a confirmed bot rename. It preserves
-human titles and any name it cannot verify. Before each write it reads the thread again.
-If the name has changed since delivery, including after a lost
-response, it skips the edit. Discord does not document a conditional rename, so a change between the final
-read and the write can still race it. A failed rename leaves posting and implementation independent.
+After the reply is posted, **Comment watch › Review thread title** asks the conversation's source for its current
+title, the bot's reply (for a Claim, the approved plan) and the discussion, and Jev compares the suggestion with
+them. Only a relevant, noticeably clearer title is applied. A title a person chose is never replaced: the watch keeps
+a fingerprint of the title it gave each conversation, by starting it or by a confirmed change, and of the title shown
+with each item, and reviews a suggestion only where the two match or the conversation had no title.
+
+On Discord the bot changes only its own active, unlocked thread under a channel this watch keeps for the item's
+project, to a name within [Discord’s limit](https://docs.discord.com/developers/resources/channel#modify-channel) of
+1–100 characters. Before each write it reads the thread again. If the name has changed since delivery, including
+after a lost response, it skips the edit. Discord does not document a conditional rename, so a change between the
+final read and the write can still race it. A failed rename leaves posting and implementation independent.
 
 **How Discord and Slack work starts and finishes.** On Discord, Comment watch uses the original plan’s channel and message ID to identify
 one approved change. The bot uses the account ID of the person whose message it answered, or the thread starter for
@@ -715,7 +721,7 @@ so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
 **Answering, for an agent.** A delivery holds each comment, its link and the command that answers it,
 `skill-sync reply <comment> <file>`. For ordinary replies the file holds only the words: the command adds `🤖:`, links what they answer where
 GitHub doesn't thread replies, and takes the tag out, so nothing the watch posts holds it. Run again with the same words, it
-posts nothing more. On Discord the file can instead hold JSON that suggests a thread title, and a second answer or plan to
+posts nothing more. The file can instead hold JSON that suggests a conversation title, and a second answer or plan to
 the same message gets the first one's link (see Reply handling). It refuses, with why, a plan in the same reply as an answer, any words for a rejected plan or for a
 conversation whose newest word from you is a 👎, and words too long to post: a Doc's posts hold 2,048 bytes, which is
 Google's limit. If you run the command while the daemon starts, it waits for the watch.
@@ -726,7 +732,7 @@ request or other artifact you name. Product names and ordinary confirmations do 
 For a plan, put `**Plan**` on its own line above the bullets.
 
 `skill-sync reply` checks the bullet format and sentence count. **Comment watch › Post reply › Check style** checks
-the length of any suggested Discord title first, then the English and links in each bullet.
+the length of any suggested title first, then the English and links in each bullet.
 A bullet with bullets nested beneath it is a category label when no full stop, question mark or exclamation mark ends
 a sentence in it and it is all bold or at most eight words. Check style checks a category label's links but doesn't
 judge it as a sentence.
@@ -809,7 +815,7 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply**, **Review thread title** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), and everything the settings, the watch
+comments**, **Post reply**, **Review thread title** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 

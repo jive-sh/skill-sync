@@ -12,6 +12,7 @@ import { isAgents, isTagged } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
 import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { untitled } from '../untitled';
 import { ConfluenceApi, SERVICE } from './api';
 import { Comment, CommentList, isDraft, PageMeta, pageWebLink, threadOf, type PagePost, type PageThread } from './page';
 import type { ISiteSession } from './session';
@@ -54,6 +55,8 @@ export class ConfluencePageSource implements ICommentSource {
   readonly id: string;
   readonly settings: ReadonlyArray<NamedPlace>;
   readonly maxPostBytes = Option.none<number>();
+  readonly titleContext = untitled.titleContext;
+  readonly applyTitle = untitled.applyTitle;
   private readonly api: ConfluenceApi;
   /** What the last listing read, and as whom. */
   private last: { readonly me: string; readonly pages: ReadonlyArray<ReadPage> } | null = null;

@@ -4,7 +4,7 @@ import { asAgents, replyRefusal } from './protocol';
 import { isWorkerSource, workerReport } from './worker';
 import type { ICommentSource } from './source/interface';
 import type { ICommentStore, WatchStoreError } from './store/interface';
-import { titledReply } from './source/discord-channel/title';
+import { titledReply } from './title';
 
 export type Handed = { readonly waiting: string } | { readonly refused: string } | { readonly id: string };
 
@@ -39,8 +39,7 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const bytes = Buffer.byteLength(text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return { refused: `it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be` };
     const id = yield* store.addPost({ key: event.key, purpose: 'reply', text, at: now(),
-      ...(Option.isSome(maybeTitled) && source.threadTitleContext && typeof maybeTitled.value.threadTitle === 'string'
-        ? { threadTitle: maybeTitled.value.threadTitle } : {}) });
+      ...(Option.isSome(maybeTitled) && typeof maybeTitled.value.threadTitle === 'string' ? { threadTitle: maybeTitled.value.threadTitle } : {}) });
     // Retrying the same draft returns its earlier verdict.
     const kept = yield* store.post({ id, now: now() });
     if (kept.refused !== null) return { refused: kept.refused };

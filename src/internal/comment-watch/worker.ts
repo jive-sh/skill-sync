@@ -79,7 +79,7 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   };
   if (verified === undefined) {
     const { threadTitle } = decoded.value;
-    return input.source === 'discord' && worker.state === 'running' && typeof threadTitle === 'string' ? { worker, threadTitle } : { worker };
+    return worker.state === 'running' && typeof threadTitle === 'string' ? { worker, threadTitle } : { worker };
   }
   const words = verified.trim();
   const match = completion.exec(words);

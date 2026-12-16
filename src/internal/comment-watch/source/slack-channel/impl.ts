@@ -5,6 +5,7 @@ import { isPlan } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
 import { Refused, ServiceUnavailable, type CompletedPlan, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { untitled } from '../untitled';
 import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
 import { conversation, emojiOf, humanMessage, mentions, mine, planBlockId } from './messages';
 import { ChannelId, type SlackChannelSettings } from './settings';
@@ -42,6 +43,8 @@ export class SlackChannelSource implements ICommentSource {
   readonly settings: ReadonlyArray<NamedPlace>;
   // Slack counts characters, not bytes. SlackApi.post enforces that limit.
   readonly maxPostBytes = Option.none<number>();
+  readonly titleContext = untitled.titleContext;
+  readonly applyTitle = untitled.applyTitle;
   private last: ReadonlyArray<Ref> = [];
   private readonly settled = new Set<string>();
   private readonly api: SlackApi;

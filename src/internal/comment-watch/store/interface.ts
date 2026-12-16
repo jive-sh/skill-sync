@@ -1,6 +1,6 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
-import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, Target, ThreadActivity, ThreadTitle } from '../source/interface';
+import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, SuggestedTitle, Target, ThreadActivity } from '../source/interface';
 import type { WorkerReport } from '../worker';
 import type { Run } from './dispatch';
 import type { Delivery } from '../t3';
@@ -88,8 +88,9 @@ export interface ISettlements {
 
 export interface IThreadTitles {
   pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
-  get(id: string): Effect.fn.Return<Option.Option<ThreadTitle>, WatchStoreError>;
-  finish(input: { id: string; outcome: string; at: number }): Effect.fn.Return<void, WatchStoreError>;
+  get(id: string): Effect.fn.Return<Option.Option<SuggestedTitle>, WatchStoreError>;
+  /** Ends a suggestion with what became of it. One applied is the conversation's title the watch gave it from then on. */
+  finish(input: { id: string; outcome: string; applied: boolean; at: number }): Effect.fn.Return<void, WatchStoreError>;
 }
 
 export interface ICommentStore {

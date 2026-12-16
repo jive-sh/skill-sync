@@ -6,10 +6,10 @@ import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect } from 'effect';
 import type { ChoiceAnswer, ChoiceQuestion, IJev, JevError } from '../jev/interface';
 import { partsOf, PLAN, SENTENCES_PER_BULLET, sentencesIn } from './protocol';
-import { MAX_TITLE_WORDS } from './source/discord-channel/title';
+import { MAX_TITLE_WORDS } from './title';
 
 export const titleLengthFailure = (count: number) =>
-  `The suggested thread title has ${count} words. Shorten it to ${MAX_TITLE_WORDS} or fewer words or omit the title and resubmit.`;
+  `The suggested title has ${count} words. Shorten it to ${MAX_TITLE_WORDS} or fewer words or omit the title and resubmit.`;
 
 const ARTIFACTS = 'documents, sections, files, commits, pull requests and other artifacts';
 const SENTENCES = 'Every statement, even a short confirmation, needs an explicit subject and a finite verb. A complete imperative can omit the subject.';

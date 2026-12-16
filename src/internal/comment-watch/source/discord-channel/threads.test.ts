@@ -26,7 +26,7 @@ import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from './fake-d
 import { DiscordChannelSource } from './impl';
 import { THREAD_CREATED } from './messages';
 import { DISCORD_PERMISSION } from './permissions';
-import { titleSuggestion } from './title';
+import { titleSuggestion } from '../../title';
 import { TITLE_WORKFLOW } from '../../workflow/thread-title';
 
 const PROJECT = 'a-project';
@@ -299,7 +299,7 @@ test.each([
   const discord = new FakeDiscord();
   const source = sourceOn(discord);
   const { asked, event } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: opening, reply: '🤖: - I checked.' });
-  expect(event.discordThread?.name).toBe(name);
+  expect(event.conversationTitle).toEqual({ conversation: asked, title: name, givenByWatch: true });
   expect(discord.channels.get(asked)!.channel.name).toBe(name);
 });
 
@@ -793,8 +793,8 @@ const titledReply = async (threadTitle: unknown = suggested, text: string = PLAN
   const key = commentKey({ channel: CHANNEL.id, message: thread });
   await current.find();
   await until('title instructions', () => current.told.keys().includes(key));
-  expect(current.told.woken[0]!.message).toContain('The Discord thread title is "Can we show".');
-  expect(current.told.woken[0]!.message).toContain('"threadTitle" is optional');
+  expect(current.told.woken[0]!.message).toContain('The conversation\'s title is "Can we show". A new title is optional.');
+  expect(current.told.woken[0]!.message).toContain('Only the first title suggested for this message is reviewed.');
   expect(current.told.woken[0]!.message).toContain('1–3 words');
   const posted = await current.reply(key, JSON.stringify({ text, threadTitle, thread: CHANNEL.id }));
   expect(posted).toHaveProperty('posted');
@@ -804,7 +804,7 @@ const titledReply = async (threadTitle: unknown = suggested, text: string = PLAN
 };
 
 const tooLong = '  Show\t elapsed\nreply\u00a0time   here  ';
-const correction = 'The suggested thread title has 5 words. Shorten it to 3 or fewer words or omit the title and resubmit.';
+const correction = 'The suggested title has 5 words. Shorten it to 3 or fewer words or omit the title and resubmit.';
 
 test.each(REPLIES.flatMap((reply) => [{ ...reply, omit: true }, { ...reply, omit: false }]))('Check style returns a long title on a $kind and accepts the same words after correction, omit: $omit', async ({ text, omit }) => {
   const discord = new FakeDiscord();
@@ -1010,7 +1010,7 @@ test.each(REPLIES)('only the original watched, bot-owned, active and unlocked th
   const [id] = await run(() => current.watch.store.titles.pending());
   const title = Option.getOrThrow(await run(() => current.watch.store.titles.get(id!)));
   const channel = discord.channels.get(thread)!.channel;
-  const eligible = () => run(() => current.source.threadTitleContext(title));
+  const eligible = () => run(() => current.source.titleContext(title));
   expect(Option.isSome(await eligible())).toBe(true);
   for (const change of [
     { owner_id: SAM.id }, { parent_id: '123' }, { guild_id: '456' }, { type: 0 }, { id: CHANNEL.id },
@@ -1028,11 +1028,11 @@ test.each(REPLIES)('only the original watched, bot-owned, active and unlocked th
     { suggestion: 'CAN WE SHOW!' },
     { suggestion: 'Show elapsed reply time' },
   ]) {
-    expect(Option.isNone(await run(() => current.source.threadTitleContext({ ...title, ...change })))).toBe(true);
-    await run(() => current.source.renameThread({ ...title, ...change }));
+    expect(Option.isNone(await run(() => current.source.titleContext({ ...title, ...change })))).toBe(true);
+    await run(() => current.source.applyTitle({ ...title, ...change }));
   }
   discord.faults.push({ on: (request) => request.url.endsWith('/users/@me'), does: { answer: () => Response.json(OTHER_BOT) } });
-  await run(() => current.source.renameThread(title));
+  await run(() => current.source.applyTitle(title));
   expect(discord.requests.filter(patch)).toHaveLength(0);
 }, 60_000);
 
@@ -1061,8 +1061,8 @@ test.each([{ titled: true }, { titled: false }])('an ordinary answer later in th
   const live = await titledReply(null, ANSWER_REPLY);
   const { discord, jev, current, thread } = live;
   const { message, key, told } = await followUp(live, 'Does that include time spent reading?');
-  expect(told).toContain('The Discord thread title is "Can we show".');
-  expect(told).toContain('"threadTitle" is optional');
+  expect(told).toContain('The conversation\'s title is "Can we show". A new title is optional.');
+  expect(told).toContain('Only the first title suggested for this message is reviewed.');
   const text = '- Reading time is part of the total.';
   expect(await current.reply(key, titled ? JSON.stringify({ text, threadTitle: 'Reply timing' }) : text)).toHaveProperty('posted');
   const answer = discord.message(discord.posted[1]!.id)!;
@@ -1092,7 +1092,7 @@ test('a reply to a like in the thread shows the title and can rename it once', a
   await until('the like', () => current.told.keys().includes(like));
   await idle(current.watch, 'Deliver comments');
   const told = current.told.woken.at(-1)!.message;
-  for (const words of ['Alex reacted 👍', 'The Discord thread title is "Can we show".', '"threadTitle" is optional']) expect(told).toContain(words);
+  for (const words of ['Alex reacted 👍', 'The conversation\'s title is "Can we show". A new title is optional.', 'Only the first title suggested for this message is reviewed.']) expect(told).toContain(words);
   const text = '- I am glad the timing helps.';
   const posted = await current.reply(like, JSON.stringify({ text, threadTitle: 'Reply timing' }));
   expect(posted).toHaveProperty('posted');
@@ -1133,7 +1133,7 @@ test('the first of two agents answering one message keeps its answer and title c
   expect(receipts[1]).toEqual(receipt);
   expect(discord.posted).toHaveLength(1);
   const first = answers.find((answer) => discord.message(discord.posted[0]!.id)!.content.startsWith(`🤖: ${answer.text}`))!;
-  expect(rows(current.folder, 'SELECT suggestion FROM discord_title_suggestions')).toEqual([{ suggestion: first.threadTitle }]);
+  expect(rows(current.folder, 'SELECT suggestion FROM comment_title_suggestions')).toEqual([{ suggestion: first.threadTitle }]);
   // A plan is a reply of its own. Its title comes second for this message, so only the first agent's is reviewed.
   const plan = JSON.stringify({ text: '**Plan**\n- I will pin the build badge.', threadTitle: 'Build badge' });
   const planned = await current.reply(raced.key, plan);
@@ -1166,7 +1166,7 @@ test('a person’s name for the thread survives an ordinary answer’s suggestio
   const channel = discord.channels.get(thread)!.channel;
   channel.name = 'Picked by a person';
   await review(current, 'Check title');
-  expect(stepRecords(current.folder, 'Check title').at(-1)!.reason).toBe('already applied, changed or ineligible');
+  expect(stepRecords(current.folder, 'Check title').at(-1)!.reason).toBe('kept: its source does not change this title');
   const { key } = await followUp(live, 'And the reading time?');
   expect(await current.reply(key, JSON.stringify({ text: '- The total includes reading time.', threadTitle: 'Reading time' }))).toHaveProperty('posted');
   expect(await run(() => current.watch.store.titles.pending())).toEqual([]);

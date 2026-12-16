@@ -4,8 +4,11 @@ import { keyOf } from '../key';
 import { titleSuggestion } from '../source/discord-channel/title';
 import { Target, type SourceEvent, type ThreadTitle } from '../source/interface';
 import { WatchStoreError, type IThreadTitles } from './interface';
+import { ACTIVE_POST } from './posts';
 
-// A plan needs its own posted receipt. Recovery claims share one start receipt but have distinct attempts.
+// A reply needs its own posted receipt. Recovery claims share one start receipt but have distinct attempts.
+// Only the first title suggested for a message or attempt is reviewed, whichever agent's reply it came with,
+// unless that reply was refused or sent back.
 const ready = `FROM discord_title_suggestions s
   JOIN comment_posts p ON p.id = s.post_id
   JOIN comments c ON c.key = p.key
@@ -13,12 +16,14 @@ const ready = `FROM discord_title_suggestions s
   JOIN discord_bot_titles b ON b.thread = o.thread AND b.name_hash = o.name_hash
   WHERE c.source = 'discord' AND c.found = 'queued' AND s.finished_at IS NULL
     AND p.posted_post IS NOT NULL AND p.refused IS NULL AND (
-      (s.attempt = 0 AND c.kind = 'comment' AND p.purpose = 'reply') OR
+      (s.attempt = 0 AND c.kind IN ('comment', 'reaction') AND p.purpose = 'reply') OR
       (p.purpose = 'acknowledgement' AND c.kind = 'plan approved' AND EXISTS (
         SELECT 1 FROM discord_attempts a WHERE a.key = c.key AND a.attempt = s.attempt
         AND a.claimed_at IS NOT NULL AND a.state IN ('running', 'completed')
         AND NOT EXISTS (SELECT 1 FROM discord_attempts later WHERE later.key = a.key AND later.attempt > a.attempt)
-      )))`;
+      )))
+    AND NOT EXISTS (SELECT 1 FROM discord_title_suggestions earlier JOIN comment_posts post ON post.id = earlier.post_id
+      WHERE post.key = c.key AND earlier.attempt = s.attempt AND earlier.rowid < s.rowid AND ${ACTIVE_POST})`;
 
 interface Row {
   thread: string; parent: string; guild: string; bot: string; nameHash: string;

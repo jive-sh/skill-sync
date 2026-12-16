@@ -1,10 +1,10 @@
 /** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
 import { Effect, Option, Result } from 'effect';
-import { asAgents, isPlan, replyRefusal } from './protocol';
+import { asAgents, replyRefusal } from './protocol';
 import { isWorkerSource, workerReport } from './worker';
 import type { ICommentSource } from './source/interface';
 import type { ICommentStore, WatchStoreError } from './store/interface';
-import { planReply } from './source/discord-channel/title';
+import { titledReply } from './source/discord-channel/title';
 
 export type Handed = { readonly waiting: string } | { readonly refused: string } | { readonly id: string };
 
@@ -29,19 +29,18 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
       if ('refused' in report) return report;
       return yield* store.reportWorker({ key: event.key, report, tag, at: now() });
     }
-    const maybePlan = planReply(input.text);
-    const words = Option.isSome(maybePlan) ? maybePlan.value.text : input.text;
+    const maybeTitled = titledReply(input.text);
+    const words = Option.isSome(maybeTitled) ? maybeTitled.value.text : input.text;
     const why = replyRefusal(words);
     if (why !== null) return { refused: why };
     const text = asAgents({ text: words, opening: event.opening, tag });
-    if (Option.isSome(maybePlan) && (!isPlan(text) || event.kind !== 'comment')) return { refused: 'only a plan reply to a comment can use this JSON format' };
     const source = deps.sources.find((s) => s.id === event.source);
     if (source === undefined) return { refused: `this machine no longer watches ${event.url}` };
     const bytes = Buffer.byteLength(text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return { refused: `it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be` };
     const id = yield* store.addPost({ key: event.key, purpose: 'reply', text, at: now(),
-      ...(Option.isSome(maybePlan) && source.threadTitleContext && typeof maybePlan.value.threadTitle === 'string'
-        ? { threadTitle: maybePlan.value.threadTitle } : {}) });
+      ...(Option.isSome(maybeTitled) && source.threadTitleContext && typeof maybeTitled.value.threadTitle === 'string'
+        ? { threadTitle: maybeTitled.value.threadTitle } : {}) });
     // Retrying the same draft returns its earlier verdict.
     const kept = yield* store.post({ id, now: now() });
     if (kept.refused !== null) return { refused: kept.refused };

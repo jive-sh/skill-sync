@@ -15,8 +15,8 @@ export const titleSuggestion = (value: unknown): Option.Option<string> => {
   return name.length <= 100 && /[\p{L}\p{N}]/u.test(name) ? Option.some(name) : Option.none();
 };
 
-const PlanReply = Schema.fromJsonString(Schema.Struct({ text: Schema.String, threadTitle: Schema.optionalKey(Schema.Unknown) }));
-export const planReply = Schema.decodeUnknownOption(PlanReply);
+const TitledReply = Schema.fromJsonString(Schema.Struct({ text: Schema.String, threadTitle: Schema.optionalKey(Schema.Unknown) }));
+export const titledReply = Schema.decodeUnknownOption(TitledReply);
 
 /** Punctuation, casing and spacing alone cannot make a title more informative. */
 export const titleWords = (name: string) => name.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');

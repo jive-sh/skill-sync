@@ -497,8 +497,8 @@ export class DiscordChannelSource implements ICommentSource {
     const post = `${message.id}/like/${user.id}`;
     const context = new Map<string, BaseMessage>();
     let title = this.titleOf(channel);
-    if (inThread) {
-      const thread = yield* this.channelOrFail(at);
+    const thread = inThread ? (yield* this.channelOrFail(at)) : undefined;
+    if (thread !== undefined) {
       title += ` › ${thread.name ?? 'a thread'}`;
       const starter = yield* this.api.message({ channel: parent, message: at });
       if (Option.isSome(starter)) context.set(at, starter.value);
@@ -528,6 +528,7 @@ export class DiscordChannelSource implements ICommentSource {
     const text = `${nameOf(user)} reacted ${emoji} to this exact message of yours:\n${message.content}`;
     return {
       key: this.keyOf({ channel: at, message: post }), post, kind: 'reaction', title, where: null, text,
+      ...(thread === undefined ? {} : threadOrigin({ ref, parent: channel, bot, name: thread.name })),
       ref: JSON.stringify(inThread ? ref : { ...ref, root: context.keys().next().value ?? message.id }), url: this.link({ channel, at, message: message.id }), target: { kind: 'project', id: project },
       ...(pending === undefined ? {} : { discordPlan: this.link({ channel, at, message: pending }) }),
       opening: null, acknowledgementLine: null, conversation: [...conversation, { author: nameOf(user), text: emoji }],
@@ -575,7 +576,7 @@ export class DiscordChannelSource implements ICommentSource {
     if (Option.isNone(maybeRef)) return Option.none();
     const ref = maybeRef.value;
     const starter = ref.channel === parent && ref.message === thread && !title.claim;
-    if (ref.thread !== thread || ref.reactor !== undefined || !id(ref.message) || (!starter && ref.channel !== thread)) return Option.none();
+    if (ref.thread !== thread || (title.claim && ref.reactor !== undefined) || !id(ref.message) || (!starter && ref.channel !== thread)) return Option.none();
     const maybeName = titleSuggestion(suggestion);
     if (![thread, parent, guild, bot, title.post].every((value) => id(value)) || thread === parent ||
         !Option.contains(maybeName, suggestion) || target.kind !== 'project' ||
@@ -600,14 +601,16 @@ export class DiscordChannelSource implements ICommentSource {
         Option.isNone(receipt) || receipt.value.id !== title.post || receipt.value.channel_id !== thread ||
         receipt.value.author.id !== bot || !isWritten(receipt.value) ||
         (!starter && receipt.value.message_reference?.message_id !== ref.message)) return Option.none();
-    const plan = title.claim ? original.value : receipt.value;
-    if (plan.author.id !== bot || !isPlan(plan.content) || !isWritten(plan) ||
-        (title.claim ? !isAcknowledgement(receipt.value.content) : !isPersons(original.value))) return Option.none();
+    // A claim starts the approved plan. A reply answers a person's message, or a like on one of the bot's own.
+    const answer = title.claim ? original.value : receipt.value;
+    if (answer.author.id !== bot || !isWritten(answer) ||
+        (title.claim ? !isPlan(answer.content) || !isAcknowledgement(receipt.value.content)
+          : ref.reactor === undefined ? !isPersons(original.value) : original.value.author.id !== bot || !isWritten(original.value))) return Option.none();
     const root = starter ? original : yield* this.api.message({ channel: parent, message: thread });
     if (Option.isNone(root) || root.value.id !== thread || root.value.channel_id !== parent || !isPersons(root.value)) return Option.none();
     const before = yield* this.api.messagesBefore({ channel: thread, before: title.post, limit: CONVERSATION_DEPTH });
     const discussion = [root.value, ...before.filter((m) => m.channel_id === thread && isWritten(m))].map((m) => m.content).filter(Boolean);
-    return Option.some({ current: name, plan: plan.content, discussion });
+    return Option.some({ current: name, answer: answer.content, discussion });
   }
 
   *renameThread(title: ThreadTitle): Effect.fn.Return<string, SourceFailure> {

@@ -193,15 +193,33 @@ test.each([
   expect('id' in handed && kept(handed.id)).toMatchObject({ purpose: 'reply', text: posted });
 });
 
-test('a source without thread titles posts just the plan and still checks the reply protocol', () => {
+test('a source without thread titles posts just the words of a plan or an answer and still checks the reply protocol', () => {
   const { give, kept, store } = setUp({ kind: 'comment' });
   const text = '**Plan**\n- I will rename the tab.';
   const handed = give(JSON.stringify({ text, threadTitle: 'Rename the totals tab' }));
   expect('id' in handed && kept(handed.id).text).toBe(`🤖: ${text}`);
   expect(give(text)).toEqual(handed);
-  expect(give(JSON.stringify({ text: '- A normal answer.', threadTitle: 'A title' }))).toHaveProperty('refused');
+  const answer = give(JSON.stringify({ text: '- A normal answer.', threadTitle: 'A title' }));
+  expect('id' in answer && kept(answer.id).text).toBe('🤖: - A normal answer.');
+  expect(give(JSON.stringify({ text: '- Another answer to the same comment.' }))).not.toEqual(answer);
   expect(give(JSON.stringify({ text: '**Plan**\nNo bullets.' }))).toHaveProperty('refused');
   expect(Effect.runSync(Effect.gen(() => store.titles.pending()))).toEqual([]);
+});
+
+test('every Discord item in a thread shows its title, and any reply may suggest one', () => {
+  const discordThread = { thread: '1', parent: '2', guild: '3', bot: '4', name: 'Build status' };
+  const unthreaded = event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: null });
+  const onDiscord = (over: Partial<SourceEvent>) => ({ ...unthreaded, discordThread, ...over });
+  const optional = '"threadTitle" is optional, and only the first title suggested for this message is reviewed.';
+  for (const kind of ['comment', 'reaction'] as const) {
+    const told = message(onDiscord({ kind }));
+    expect(told).toContain(`The Discord thread title is "Build status". You can suggest a new title with any reply, an answer or a plan: use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. ${optional}`);
+    expect(told).toContain('Suggest a plain title of 1–3 words only if it describes this discussion noticeably more clearly. Otherwise omit it to keep the title. Never rename the thread yourself.');
+  }
+  const approval = deliveryMessage({ events: [{ ...onDiscord({ kind: 'plan approved', text: '🤖: **Plan**\n- I will rename it.' }), workerSource: 'discord' }], sentBack: [], tag: 'clanker' });
+  expect(approval).toContain('The Discord thread title is "Build status". Only the owning parent may optionally include "threadTitle" in the first running Claim report.');
+  expect(approval).not.toContain(optional);
+  expect(message(unthreaded)).not.toContain('Discord thread title');
 });
 
 test('words for an approved plan are a reply of their own, without the acknowledgement\'s hidden line', () => {

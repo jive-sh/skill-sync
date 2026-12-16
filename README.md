@@ -609,26 +609,34 @@ This experiment uses the CLI directly.
 
 ### Reply handling
 
-**Suggesting a Discord thread title.** Use a plain Markdown plan to keep the current title. If a clearer title
-of 1–3 words would help, pass a JSON file to the same `skill-sync reply <comment> <file>` command.
+**Suggesting a Discord thread title.** A delivery shows the current title of the thread each Discord item is in.
+With any reply, an answer or a plan, the agent can suggest a clearer title of 1–3 words: it passes a JSON file
+instead of plain text to the same `skill-sync reply <comment> <file>` command.
 
 ```json
-{"text":"**Plan**\n- I will show elapsed time in Discord replies.","threadTitle":"Discord reply timing"}
+{"text":"- The build on main is green again.","threadTitle":"Main build status"}
 ```
 
-The parent that reports the worker can also include `threadTitle` in the first running report for an attempt.
-Only the plan text or the usual start acknowledgement appears in the conversation. Leave out the field to keep
-the title. Other sources ignore the suggestion.
+Plain text, or JSON without `threadTitle`, keeps the title. The parent that reports the worker can also include
+`threadTitle` in the first running report for an attempt. Only the reply text or the usual start acknowledgement
+appears in the conversation. Other sources ignore the suggestion.
+
+**One answer and one plan for each Discord message.** If two agents answer the same Discord message, the first
+answer handed over is posted. For a later answer, `skill-sync reply` gives the first answer's link and posts
+nothing, as it does for a retry. Plans work the same way. A reply carries no sign of which agent wrote it, so
+one agent's answer and another agent's plan are both posted, as one agent's answer and plan would be.
+Only the first title suggested for a message is reviewed. A suggestion whose reply was sent back or refused doesn't
+count, so the corrected reply can suggest it again.
 
 **Comment watch › Post reply › Check style** counts words after trimming the suggestion, treating each run of
-whitespace as one separator. A title over three words sends the plan back with the count before posting.
-Shorten the title or omit it and resubmit the same plan. The same limit applies before the first running Claim
+whitespace as one separator. A title over three words sends the reply back with the count before posting.
+Shorten the title or omit it and resubmit the same reply. The same limit applies before the first running Claim
 for each attempt. If the title is too long, the watch reports the count without claiming the attempt or queuing
 an acknowledgement. Resubmit the report for the same worker and attempt.
 
-After posting, **Comment watch › Review thread title** checks that the proposed name fits
+After the reply is posted, **Comment watch › Review thread title** checks that the proposed name fits
 [Discord’s limit](https://docs.discord.com/developers/resources/channel#modify-channel) of 1–100 characters.
-Jev compares it with the discussion, plan and current title. The bot changes only its own active, unlocked
+Jev compares it with the discussion, the bot's reply (for a Claim, the approved plan) and the current title. The bot changes only its own active, unlocked
 thread under the original watched channel and project, and only for a relevant, noticeably clearer title.
 The watch keeps a fingerprint of the default title and updates it after a confirmed bot rename. It preserves
 human titles and any name it cannot verify. Before each write it reads the thread again.
@@ -707,7 +715,8 @@ so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
 **Answering, for an agent.** A delivery holds each comment, its link and the command that answers it,
 `skill-sync reply <comment> <file>`. For ordinary replies the file holds only the words: the command adds `🤖:`, links what they answer where
 GitHub doesn't thread replies, and takes the tag out, so nothing the watch posts holds it. Run again with the same words, it
-posts nothing more. It refuses, with why, a plan in the same reply as an answer, any words for a rejected plan or for a
+posts nothing more. On Discord the file can instead hold JSON that suggests a thread title, and a second answer or plan to
+the same message gets the first one's link (see Reply handling). It refuses, with why, a plan in the same reply as an answer, any words for a rejected plan or for a
 conversation whose newest word from you is a 👎, and words too long to post: a Doc's posts hold 2,048 bytes, which is
 Google's limit. If you run the command while the daemon starts, it waits for the watch.
 
@@ -725,7 +734,7 @@ Jev, TypeSafe's classifier, judges the English and links, with a generative
 agent answering the same questions if TypeSafe is unavailable. The watch sends the first two drafts that fail this check for
 each comment back to the thread that wrote them, with the reasons. After that, `skill-sync reply` reports why a draft failed
 without posting it or asking for another draft. The same draft stays refused. For a title length error you can keep
-the plan text unchanged. To submit a correction, edit the file and run
+the reply text unchanged. To submit a correction, edit the file and run
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 

@@ -22,7 +22,7 @@ const item = (event: DeliveryEvent, i: number): string => {
     ...(event.discordThread !== undefined ? [
       `The Discord thread title is ${JSON.stringify(event.discordThread.name)}. ${event.kind === 'plan approved'
         ? 'Only the owning parent may optionally include "threadTitle" in the first running Claim report.'
-        : 'For a plan only, you may use a JSON file {"text":"**Plan**\\n- …","threadTitle":"…"} instead of plain text.'} Suggest a plain title of 1–${MAX_TITLE_WORDS} words only if it describes this discussion noticeably more clearly. Otherwise omit it. Never rename the thread yourself.`,
+        : 'You can suggest a new title with any reply, an answer or a plan: use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. "threadTitle" is optional, and only the first title suggested for this message is reviewed.'} Suggest a plain title of 1–${MAX_TITLE_WORDS} words only if it describes this discussion noticeably more clearly. Otherwise omit it to keep the title. Never rename the thread yourself.`,
     ] : []),
     ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
       `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. A requester’s 👍 on that update approves the work. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,

@@ -781,7 +781,10 @@ const review = async (live: Awaited<ReturnType<typeof watching>>, step = 'Rename
 };
 const patch = (r: Request) => r.method === 'PATCH';
 const suggested = 'Discord reply timing';
-const titlePlan = async (threadTitle: unknown = suggested) => {
+const PLAN_REPLY = '**Plan**\n- I will show elapsed time in replies.';
+const ANSWER_REPLY = '- Replies already show how long each step took.';
+const REPLIES = [{ kind: 'plan', text: PLAN_REPLY }, { kind: 'answer', text: ANSWER_REPLY }] as const;
+const titledReply = async (threadTitle: unknown = suggested, text: string = PLAN_REPLY) => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const jev = new FakeJev();
@@ -790,9 +793,9 @@ const titlePlan = async (threadTitle: unknown = suggested) => {
   const key = commentKey({ channel: CHANNEL.id, message: thread });
   await current.find();
   await until('title instructions', () => current.told.keys().includes(key));
-  expect(current.told.woken[0]!.message).toContain('"threadTitle"');
+  expect(current.told.woken[0]!.message).toContain('The Discord thread title is "Can we show".');
+  expect(current.told.woken[0]!.message).toContain('"threadTitle" is optional');
   expect(current.told.woken[0]!.message).toContain('1–3 words');
-  const text = '**Plan**\n- I will show elapsed time in replies.';
   const posted = await current.reply(key, JSON.stringify({ text, threadTitle, thread: CHANNEL.id }));
   expect(posted).toHaveProperty('posted');
   expect(discord.message(discord.posted[0]!.id)!.content).toStartWith(`🤖: ${text}`);
@@ -803,7 +806,7 @@ const titlePlan = async (threadTitle: unknown = suggested) => {
 const tooLong = '  Show\t elapsed\nreply\u00a0time   here  ';
 const correction = 'The suggested thread title has 5 words. Shorten it to 3 or fewer words or omit the title and resubmit.';
 
-test.each([{ omit: true }, { omit: false }])('Check style returns a long title and accepts the same plan after correction, omit: $omit', async ({ omit }) => {
+test.each(REPLIES.flatMap((reply) => [{ ...reply, omit: true }, { ...reply, omit: false }]))('Check style returns a long title on a $kind and accepts the same words after correction, omit: $omit', async ({ text, omit }) => {
   const discord = new FakeDiscord();
   const jev = new FakeJev();
   const current = await watching(discord, jev);
@@ -812,9 +815,8 @@ test.each([{ omit: true }, { omit: false }])('Check style returns a long title a
   await until('the question', () => current.told.woken.length === 1);
   await idle(current.watch, 'Deliver comments');
   const key = current.told.keys()[0]!;
-  const text = '**Plan**\n- I will show elapsed time.';
   const draft = JSON.stringify({ text, threadTitle: tooLong });
-  expect(await current.reply(key, draft)).toEqual({ refused: expect.stringContaining(correction) });
+  expect(await current.reply(key, draft)).toEqual({ refused: `The reply was sent back to drafting. ${correction}` });
   expect(stepRecords(current.folder, 'Check style')).toEqual([{ outcome: 'success', reason: `sent back; ${correction}` }]);
   expect(discord.channels.has(thread)).toBe(false);
   expect(discord.posted).toEqual([]);
@@ -824,7 +826,7 @@ test.each([{ omit: true }, { omit: false }])('Check style returns a long title a
   await until('the title correction', () => current.told.woken.length === 2);
   await idle(current.watch, 'Deliver comments');
   expect(current.told.woken[1]!.message).toContain(correction);
-  expect(current.told.woken[1]!.message).toContain('I will show elapsed time.');
+  expect(current.told.woken[1]!.message).toContain(text.split('\n').at(-1)!);
   const revised = omit ? text : JSON.stringify({ text, threadTitle: '  Discord   reply\u00a0timing  ' });
   const receipt = await current.reply(key, revised);
   expect(receipt).toHaveProperty('posted');
@@ -839,7 +841,7 @@ test.each([{ omit: true }, { omit: false }])('Check style returns a long title a
 }, 60_000);
 
 test.each([{ omit: true }, { omit: false }])('a long first Claim leaves the same worker free to correct the title, omit: $omit', async ({ omit }) => {
-  const { discord, current, thread } = await titlePlan(null);
+  const { discord, current, thread } = await titledReply(null);
   const plan = discord.posted[0]!.id;
   discord.react({ message: plan, emoji: '👍', by: ALEX });
   await current.find();
@@ -869,11 +871,11 @@ test.each([{ omit: true }, { omit: false }])('a long first Claim leaves the same
 }, 60_000);
 
 test('a structured plan and the original owner’s running claim can improve the same title once each', async () => {
-  const { discord, jev, current, thread, key, text, posted } = await titlePlan();
+  const { discord, jev, current, thread, key, text, posted } = await titledReply();
   expect(await current.reply(key, JSON.stringify({ text, threadTitle: 'Another suggestion' }))).toEqual(posted);
   await review(current);
   expect(jev.requests.at(-1)!.state).toMatchObject({
-    current: 'Can we show', proposed: suggested, plan: expect.stringContaining(text),
+    current: 'Can we show', proposed: suggested, answer: expect.stringContaining(text),
     discussion: [expect.stringContaining('how long')],
   });
   expect(discord.channels.get(thread)!.channel.name).toBe(suggested);
@@ -896,7 +898,7 @@ test('a structured plan and the original owner’s running claim can improve the
   expect(discord.posted.map((p) => discord.message(p.id)!.content)).toEqual([
     expect.stringContaining(text), '🤖: Plan is approved, working on it...',
   ]);
-  expect(jev.requests.at(-1)!.state).toMatchObject({ current: suggested, proposed: threadTitle, plan: expect.stringContaining(text) });
+  expect(jev.requests.at(-1)!.state).toMatchObject({ current: suggested, proposed: threadTitle, answer: expect.stringContaining(text) });
   expect(await current.reply(key, text)).toEqual(posted);
   const edits = discord.requests.filter(patch);
   expect(edits.map((r) => new URL(r.url).pathname)).toEqual(Array(2).fill(`/api/v10/channels/${thread}`));
@@ -905,7 +907,7 @@ test('a structured plan and the original owner’s running claim can improve the
 }, 60_000);
 
 test('a later plan in the same thread wins over a delayed retry of the first suggestion', async () => {
-  const { discord, current, thread } = await titlePlan();
+  const { discord, current, thread } = await titledReply();
   discord.faults.push({ on: patch, does: 'unreachable' });
   await review(current);
   const message = discord.say({ channel: thread, text: 'Please include time spent reading.' });
@@ -940,8 +942,8 @@ test('a recovery claim can suggest a title on the same acknowledgement without r
   expect(discord.requests.filter(patch)).toHaveLength(1);
 }, 60_000);
 
-test.each(['lost', 'rate limit', 'unreachable'])('a %s rename retries after restart only against the original title', async (fault) => {
-  const { discord, current, thread } = await titlePlan();
+test.each(['lost', 'rate limit', 'unreachable'].flatMap((fault) => REPLIES.map((reply) => ({ ...reply, fault }))))('a $fault rename after a $kind retries after restart only against the original title', async ({ fault, text }) => {
+  const { discord, current, thread } = await titledReply(suggested, text);
   const channel = discord.channels.get(thread)!.channel;
   discord.faults.push({ on: patch, does: fault === 'rate limit' ? { answer: () => {
     channel.name = 'Someone changed this';
@@ -959,8 +961,8 @@ test.each(['lost', 'rate limit', 'unreachable'])('a %s rename retries after rest
   expect(await run(() => next.watch.store.titles.pending())).toEqual([]);
 }, 60_000);
 
-test.each(['keep', 'unrelated', 'failed'] as const)('a %s judgment leaves the plan and title alone', async (verdict) => {
-  const { discord, jev, current } = await titlePlan();
+test.each((['keep', 'unrelated', 'failed'] as const).flatMap((verdict) => REPLIES.map((reply) => ({ ...reply, verdict }))))('a $verdict judgment leaves the $kind and title alone', async ({ verdict, text }) => {
+  const { discord, jev, current } = await titledReply(suggested, text);
   jev.titleVerdict = verdict;
   await review(current, 'Check title');
   expect(discord.requests.filter(patch)).toHaveLength(0);
@@ -969,7 +971,7 @@ test.each(['keep', 'unrelated', 'failed'] as const)('a %s judgment leaves the pl
 }, 60_000);
 
 test('a human title set before approval or a follow-up plan survives both suggestions', async () => {
-  const { discord, current, thread } = await titlePlan(null);
+  const { discord, current, thread } = await titledReply(null);
   const name = 'A human picked this longer name';
   const channel = discord.channels.get(thread)!.channel;
   channel.name = name;
@@ -991,7 +993,7 @@ test('a human title set before approval or a follow-up plan survives both sugges
 }, 60_000);
 
 test('a rename during classification wins and a refused rename never blocks completion', async () => {
-  const { discord, jev, current, thread } = await titlePlan();
+  const { discord, jev, current, thread } = await titledReply();
   jev.onTitle = () => { discord.channels.get(thread)!.channel.name = 'A human chose this'; };
   await review(current);
   expect(discord.requests.filter(patch)).toHaveLength(0);
@@ -1003,8 +1005,8 @@ test('a rename during classification wins and a refused rename never blocks comp
   expect(await run(() => second.current.watch.store.titles.pending())).toEqual([]);
 }, 60_000);
 
-test('only the original watched, bot-owned public thread is eligible', async () => {
-  const { discord, current, thread } = await titlePlan();
+test.each(REPLIES)('only the original watched, bot-owned, active and unlocked thread is eligible after a $kind', async ({ text }) => {
+  const { discord, current, thread } = await titledReply(suggested, text);
   const [id] = await run(() => current.watch.store.titles.pending());
   const title = Option.getOrThrow(await run(() => current.watch.store.titles.get(id!)));
   const channel = discord.channels.get(thread)!.channel;
@@ -1039,10 +1041,151 @@ test('invalid metadata never changes a plan or claim', async () => {
     expect(Option.isNone(titleSuggestion(value))).toBe(true);
   }
   expect(titleSuggestion('x'.repeat(100))).toEqual(Option.some('x'.repeat(100)));
-  const plan = await titlePlan({ thread: CHANNEL.id });
+  const plan = await titledReply({ thread: CHANNEL.id });
   const claim = await approvedThread({ threadTitle: 123 });
   for (const live of [plan.current, claim.current]) expect(await run(() => live.watch.store.titles.pending())).toEqual([]);
   expect(claim.discord.posted).toHaveLength(2);
+}, 60_000);
+
+/** A question in a thread the bot started, delivered with the thread's title. */
+const followUp = async (live: Awaited<ReturnType<typeof titledReply>>, text: string) => {
+  const message = live.discord.say({ channel: live.thread, text });
+  await live.current.find();
+  const key = commentKey({ channel: live.thread, message });
+  await until('the follow-up', () => live.current.told.keys().includes(key));
+  await idle(live.current.watch, 'Deliver comments');
+  return { message, key, told: live.current.told.woken.at(-1)!.message };
+};
+
+test.each([{ titled: true }, { titled: false }])('an ordinary answer later in the thread renames it only with a threadTitle, titled: $titled', async ({ titled }) => {
+  const live = await titledReply(null, ANSWER_REPLY);
+  const { discord, jev, current, thread } = live;
+  const { message, key, told } = await followUp(live, 'Does that include time spent reading?');
+  expect(told).toContain('The Discord thread title is "Can we show".');
+  expect(told).toContain('"threadTitle" is optional');
+  const text = '- Reading time is part of the total.';
+  expect(await current.reply(key, titled ? JSON.stringify({ text, threadTitle: 'Reply timing' }) : text)).toHaveProperty('posted');
+  const answer = discord.message(discord.posted[1]!.id)!;
+  expect(answer.content).toStartWith(`🤖: ${text}`);
+  expect(answer.message_reference?.message_id).toBe(message);
+  expect(jev.asked).toEqual([ANSWER_REPLY, text]);
+  expect(await run(() => current.watch.store.titles.pending())).toHaveLength(titled ? 1 : 0);
+  if (titled) {
+    await review(current);
+    expect(jev.requests.at(-1)!.state).toMatchObject({
+      current: 'Can we show', proposed: 'Reply timing', answer: expect.stringContaining(text),
+      discussion: [expect.stringContaining('how long'), expect.stringContaining(ANSWER_REPLY), 'Does that include time spent reading?'],
+    });
+  }
+  expect(discord.channels.get(thread)!.channel.name).toBe(titled ? 'Reply timing' : 'Can we show');
+  expect(discord.requests.filter(patch)).toHaveLength(titled ? 1 : 0);
+  expect(discord.posted).toHaveLength(2);
+  expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
+}, 60_000);
+
+test('a reply to a like in the thread shows the title and can rename it once', async () => {
+  const { discord, jev, current, thread } = await titledReply(null, ANSWER_REPLY);
+  const liked = discord.posted[0]!.id;
+  discord.react({ message: liked, emoji: '👍', by: ALEX });
+  await current.find();
+  const like = commentKey({ channel: thread, message: `${liked}/like/${ALEX.id}` });
+  await until('the like', () => current.told.keys().includes(like));
+  await idle(current.watch, 'Deliver comments');
+  const told = current.told.woken.at(-1)!.message;
+  for (const words of ['Alex reacted 👍', 'The Discord thread title is "Can we show".', '"threadTitle" is optional']) expect(told).toContain(words);
+  const text = '- I am glad the timing helps.';
+  const posted = await current.reply(like, JSON.stringify({ text, threadTitle: 'Reply timing' }));
+  expect(posted).toHaveProperty('posted');
+  expect(await current.reply(like, JSON.stringify({ text: '- Thanks for checking it.', threadTitle: 'Other title' }))).toEqual(posted);
+  expect(discord.message(discord.posted[1]!.id)!.message_reference?.message_id).toBe(liked);
+  await review(current);
+  expect(jev.requests.at(-1)!.state).toMatchObject({ current: 'Can we show', proposed: 'Reply timing', answer: expect.stringContaining(text) });
+  expect(await current.reply(like, JSON.stringify({ text, threadTitle: 'Reply timing' }))).toEqual(posted);
+  await current.watch.reviewTitle();
+  await idle(current.watch, TITLE_WORKFLOW);
+  expect(discord.channels.get(thread)!.channel.name).toBe('Reply timing');
+  expect(discord.requests.filter(patch)).toHaveLength(1);
+  expect(discord.posted).toHaveLength(2);
+  expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
+}, 60_000);
+
+test('the first of two agents answering one message keeps its answer and title choice, and retries post and rename once', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const current = await watching(discord);
+  const ask = async (question: string) => {
+    const thread = discord.say({ text: `<@${BOT.id}> ${question}` });
+    const key = commentKey({ channel: CHANNEL.id, message: thread });
+    await current.find();
+    await until('the question', () => current.told.keys().includes(key));
+    await idle(current.watch, 'Deliver comments');
+    return { thread, key };
+  };
+  const raced = await ask('Is the main build green?');
+  const answers = [
+    { text: '- The main build is green.', threadTitle: 'Main build status' },
+    { text: '- Every job on main passed.', threadTitle: 'Passing main jobs' },
+  ];
+  const receipts = await Promise.all(answers.map((answer) => current.watch.reply({ key: raced.key, text: JSON.stringify(answer) })));
+  await idle(current.watch, 'Post reply');
+  const receipt = receipts[0]!;
+  expect(receipt).toHaveProperty('posted');
+  expect(receipts[1]).toEqual(receipt);
+  expect(discord.posted).toHaveLength(1);
+  const first = answers.find((answer) => discord.message(discord.posted[0]!.id)!.content.startsWith(`🤖: ${answer.text}`))!;
+  expect(rows(current.folder, 'SELECT suggestion FROM discord_title_suggestions')).toEqual([{ suggestion: first.threadTitle }]);
+  // A plan is a reply of its own. Its title comes second for this message, so only the first agent's is reviewed.
+  const plan = JSON.stringify({ text: '**Plan**\n- I will pin the build badge.', threadTitle: 'Build badge' });
+  const planned = await current.reply(raced.key, plan);
+  expect(planned).toHaveProperty('posted');
+  expect(await run(() => current.watch.store.titles.pending())).toHaveLength(1);
+  await review(current);
+  expect(discord.channels.get(raced.thread)!.channel.name).toBe(first.threadTitle);
+  for (const answer of answers) expect(await current.reply(raced.key, JSON.stringify(answer))).toEqual(receipt);
+  expect(await current.reply(raced.key, plan)).toEqual(planned);
+  await current.watch.reviewTitle();
+  await idle(current.watch, TITLE_WORKFLOW);
+  expect(discord.posted).toHaveLength(2);
+  expect(discord.requests.filter(patch)).toHaveLength(1);
+  expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
+
+  // Leaving threadTitle out is the first agent's choice too: a later answer cannot add a title.
+  const kept = await ask('Did the deploy finish?');
+  const plain = await current.reply(kept.key, '- The deploy finished.');
+  expect(plain).toHaveProperty('posted');
+  expect(await current.reply(kept.key, JSON.stringify({ text: '- The deploy is live.', threadTitle: 'Deploy status' }))).toEqual(plain);
+  expect(discord.posted).toHaveLength(3);
+  expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
+  expect(discord.channels.get(kept.thread)!.channel.name).toBe('Did the deploy');
+  expect(discord.requests.filter(patch)).toHaveLength(1);
+}, 60_000);
+
+test('a person’s name for the thread survives an ordinary answer’s suggestion made before or after it', async () => {
+  const live = await titledReply(suggested, ANSWER_REPLY);
+  const { discord, current, thread } = live;
+  const channel = discord.channels.get(thread)!.channel;
+  channel.name = 'Picked by a person';
+  await review(current, 'Check title');
+  expect(stepRecords(current.folder, 'Check title').at(-1)!.reason).toBe('already applied, changed or ineligible');
+  const { key } = await followUp(live, 'And the reading time?');
+  expect(await current.reply(key, JSON.stringify({ text: '- The total includes reading time.', threadTitle: 'Reading time' }))).toHaveProperty('posted');
+  expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
+  expect(discord.requests.filter(patch)).toEqual([]);
+  expect(channel.name).toBe('Picked by a person');
+}, 60_000);
+
+test('a refused rename leaves the ordinary answer posted and the thread answering', async () => {
+  const live = await titledReply(suggested, ANSWER_REPLY);
+  const { discord, current, thread } = live;
+  discord.faults.push({ on: patch, does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
+  await review(current);
+  expect(discord.requests.filter(patch)).toHaveLength(1);
+  expect(discord.channels.get(thread)!.channel.name).toBe('Can we show');
+  expect(discord.message(discord.posted[0]!.id)!.content).toStartWith(`🤖: ${ANSWER_REPLY}`);
+  expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
+  const { key } = await followUp(live, 'Does it include reading time?');
+  expect(await current.reply(key, '- It includes reading time.')).toHaveProperty('posted');
+  expect(discord.posted).toHaveLength(2);
 }, 60_000);
 
 const settle = async (live: Awaited<ReturnType<typeof watching>>, step = 'Check thread') => {

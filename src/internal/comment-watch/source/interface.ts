@@ -33,7 +33,8 @@ export interface ThreadTitle {
 
 export interface TitleContext {
   readonly current: string;
-  readonly plan: string;
+  /** The bot's reply the suggestion came with, or for a claim the plan it starts. */
+  readonly answer: string;
   readonly discussion: ReadonlyArray<string>;
 }
 

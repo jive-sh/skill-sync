@@ -25,19 +25,23 @@ const event = (over: Partial<SourceEvent>): SourceEvent => ({
 // -------------------------------------------------------------------------------------------- what a thread is told
 
 const message = (...events: ReadonlyArray<SourceEvent>) => deliveryMessage({ events, sentBack: [], tag: 'clanker' });
+const SUGGEST_TITLE = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.';
+const TITLE_LIMIT = 'Suggest a plain title of 1–3 words only if it describes this discussion noticeably more clearly. Otherwise omit "threadTitle". Never change the title yourself.';
+/** What an item says of a conversation that has no title, on any source. */
+const UNTITLED = `This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE} ${TITLE_LIMIT}`;
 
 test("a delivery holds each comment's link, words, file and line, and the command that replies there", () => {
   const text = message(event({}), event({ key: 'b'.repeat(24), kind: 'comment', url: 'https://example.invalid/2', text: 'and @Clanker this\nover lines', where: null }));
   expect(text).toContain('New comments for you on "A change" (https://github.com/some-owner/some-repo/pull/1)');
-  expect(text).toContain(`1. line comment on src/a.ts line 6: https://example.invalid/1\n> clanker why is this here?\nReply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
-  expect(text).toContain(`2. comment: https://example.invalid/2\n> and Clanker this\n> over lines\nReply with: skill-sync reply ${'b'.repeat(24)} <file holding your words>`);
+  expect(text).toContain(`1. line comment on src/a.ts line 6: https://example.invalid/1\n> clanker why is this here?\n${UNTITLED}\nReply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
+  expect(text).toContain(`2. comment: https://example.invalid/2\n> and Clanker this\n> over lines\n${UNTITLED}\nReply with: skill-sync reply ${'b'.repeat(24)} <file holding your words>`);
   expect(text).toContain('React'.toLowerCase());
   expect(text).not.toContain('approved:');
 });
 
 test('a Doc comment carries its conversation, since whoever answers cannot read it', () => {
   const text = message(event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: 'some words', text: 'and this?', conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: - The build passed.' }, { author: 'The owner', text: 'and this?' }] }));
-  expect(text).toContain('1. comment on some words: https://example.invalid/1\nIts conversation so far:\n> The owner: a question\n> agent: 🤖: - The build passed.\nAnd now:\n> and this?\nReply with:');
+  expect(text).toContain(`1. comment on some words: https://example.invalid/1\nIts conversation so far:\n> The owner: a question\n> agent: 🤖: - The build passed.\nAnd now:\n> and this?\n${UNTITLED}\nReply with:`);
   expect(text).toContain('They reply "yes" to approve it');
   expect(text).not.toContain('👍');
 });
@@ -214,16 +218,14 @@ test('every item on every source gives its conversation title or says it has non
   const conversationTitle = { conversation: '1', title: 'Build status', givenByWatch: false };
   const untitled = event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: null });
   const titled = (over: Partial<SourceEvent>) => ({ ...untitled, conversationTitle, ...over });
-  const suggest = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.';
-  const limit = 'Suggest a plain title of 1–3 words only if it describes this discussion noticeably more clearly. Otherwise omit "threadTitle". Never change the title yourself.';
   for (const kind of ['comment', 'review', 'line comment', 'reaction', 'plan approved'] as const) {
-    expect(message(titled({ kind }))).toContain(`The conversation's title is "Build status". A new title is optional. ${suggest} ${limit}`);
-    expect(message({ ...untitled, kind })).toContain(`This conversation has no title yet, so a title is optional. ${suggest} ${limit}`);
+    expect(message(titled({ kind }))).toContain(`The conversation's title is "Build status". A new title is optional. ${SUGGEST_TITLE} ${TITLE_LIMIT}`);
+    expect(message({ ...untitled, kind })).toContain(UNTITLED);
   }
   for (const workerSource of ['discord', 'slack'] as const) {
     const claim = deliveryMessage({ events: [{ ...titled({ kind: 'plan approved', text: '🤖: **Plan**\n- I will rename it.' }), workerSource }], sentBack: [], tag: 'clanker' });
-    expect(claim).toContain(`The conversation's title is "Build status". A new title is optional. Only the owning parent may include "threadTitle" in the first running Claim report. ${limit}`);
-    expect(claim).not.toContain(suggest);
+    expect(claim).toContain(`The conversation's title is "Build status". A new title is optional. Only the owning parent may include "threadTitle" in the first running Claim report. ${TITLE_LIMIT}`);
+    expect(claim).not.toContain(SUGGEST_TITLE);
   }
   const rejected = message({ ...untitled, kind: 'plan rejected', text: '🤖: **Plan**\n- I will rename it.' });
   expect(rejected).not.toContain('threadTitle');

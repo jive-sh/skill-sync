@@ -148,7 +148,7 @@ test.each([
   },
 ])('the $reply reply passes even where Jev would choose fragments for its bold labels, and every other bullet is judged', async ({ words, labels, asked }) => {
   expect(replyRefusal(words)).toBeNull();
-  expect(Object.keys(styleQuestions(words))).toEqual(asked);
+  expect(Object.keys(styleQuestions(words))).toEqual([...asked]);
   const jev = new FakeJev();
   for (const label of labels) jev.fragmentsIn.add(label);
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));

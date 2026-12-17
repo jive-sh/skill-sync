@@ -17,6 +17,7 @@ import { release, send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
 import { FIND_WORKFLOW } from './find';
 import { postOnce } from './post-once';
+import { REMIND_WORKFLOW } from './remind';
 import { PROGRESS_WORKFLOW } from './progress';
 
 export const DELIVER_WORKFLOW = 'Deliver comments';
@@ -110,6 +111,11 @@ export const defineDeliver = (deps: DispatchServices & {
       const sentBack = (yield* store.sentBack(target, id)).filter((draft) => !stale.has(draft.event.key));
       message = deliveryMessage({ events, sentBack, tag });
     }
+    const unwatched = items.some((event) => {
+      const source = deps.sources.find((s) => s.id === event.source);
+      return source === undefined || source.acceptsReminder?.(event) === false;
+    });
+    if (yield* store.cancelObsoleteReminder(id, now(), unwatched)) return 'nothing: this reminder is no longer due';
     const outcome = yield* pipe(
       send(deps)({ ...delivery.value, message }, items, () => deps.wake(target)),
       Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))),
@@ -124,7 +130,7 @@ export const defineDeliver = (deps: DispatchServices & {
   const workflow = defineWorkflow<typeof DeliverOutcome.Type>({
     at, item: 'target', finishedWord: 'told', description: 'Hands each conversation to its assigned agent and preserves the separate approval path.',
     steps: () => [PICK, PREPARE, TELL],
-    fedBy: [FIND_WORKFLOW, PROGRESS_WORKFLOW],
+    fedBy: [FIND_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'targets to tell', items: yield* store.toDeliver() }], waits: [] }; }), () => ({ lines: [], waits: [] })),
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),

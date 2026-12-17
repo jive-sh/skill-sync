@@ -93,6 +93,8 @@ export class DiscordChannelSource implements ICommentSource {
   private maybeBot: string | null = null;
   /** The channels and threads as the last read found them. */
   private readonly channels = new Map<string, Channel>();
+  /** The watched project of each readable channel and active bot-owned thread in the last successful listing. */
+  private reminderProjects: ReadonlyMap<string, string> = new Map();
   /** The comments the last listing looked at, with their reactions as it read them. */
   private last: ReadonlyArray<Looked> = [];
   /** Comments whose 👀 was right when last shown, so the next listing looks at them no more. */
@@ -103,6 +105,16 @@ export class DiscordChannelSource implements ICommentSource {
 
   constructor(private readonly set: { readonly channels: ReadonlyArray<DiscordChannelSettings>; readonly tag: string }, private readonly api: DiscordApi) {
     this.settings = set.channels.map((c) => this.place({ channel: c.channel, found: null, missing: null, threads: null }));
+  }
+
+  /** The original delivery already established that the message was for this bot. Do not reinterpret older tags. */
+  acceptsReminder(event: Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'>): boolean {
+    const ref = Schema.decodeUnknownOption(Ref)(event.ref);
+    if (Option.isNone(ref) || event.target.kind !== 'project') return false;
+    const { channel, message, thread } = ref.value;
+    if (this.reminderProjects.get(channel) !== event.target.id) return false;
+    // A channel comment may name the thread it will start. A reply in a thread names that thread as its channel.
+    return thread === undefined || thread === channel || thread === message;
   }
 
   *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => []): Effect.fn.Return<Listing, SourceFailure> {
@@ -116,6 +128,7 @@ export class DiscordChannelSource implements ICommentSource {
     const replies = new Map<string, Taken[]>();
     const decided = new Map<string, SourceEvent | null>();
     const servers = new Map<string, Server>();
+    const reminderProjects = new Map<string, string>();
     const watched: NamedPlace[] = [];
     const events: Array<Omit<Listed, 'conversation'>> = [];
     const settles: SettleSignal[] = [];
@@ -158,6 +171,8 @@ export class DiscordChannelSource implements ICommentSource {
       watched.push(this.place({ channel, found: found.channel, missing: null, threads: can.missing }));
       // Threads the bot started on messages in this channel: the conversations it answers there.
       const own = (server?.threads ?? []).filter((t) => t.parent_id === channel && t.owner_id === bot);
+      reminderProjects.set(channel, project);
+      for (const thread of own) reminderProjects.set(thread.id, project);
       const previous = was.after[channel];
       if (previous === undefined) {
         // Everything there now was there before the channel was first watched.
@@ -287,6 +302,7 @@ export class DiscordChannelSource implements ICommentSource {
     }
     const looking = [...earlier, ...comments.filter((c) => !decided.has(c.key))];
     this.last = looking;
+    this.reminderProjects = reminderProjects;
     this.settled.clear();
     this.maybeSeenLikes = Option.some(reactions.cursor(stillWatched));
     const readChannels = this.set.channels.length - missing.length;

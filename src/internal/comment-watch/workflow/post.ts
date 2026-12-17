@@ -1,11 +1,10 @@
 /**
- * POST REPLY: one run a post an agent handed over. Check style checks the length of any suggested title before Jev judges the reply.
- * One that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
- * draft. After `SENDS_BACK` drafts of a reply are sent back, the next that fails is not posted, with why. A reply that
- * passes is posted, in code, in its comment's conversation (`post-once.ts`). Then what the service posted on its own about it
- * is removed: on Discord, its notice in the channel that the bot started a thread for the conversation. An update a parent
- * reported, a check-in or a Blocked post, is checked and posted as a reply is, each with its own sends back. The watch's own
- * fixed words, the start message and a check-in for a parent that gave no update, are posted the same way without Jev.
+ * POST REPLY: one run for each submitted draft. Check style counts title words before Jev judges the reply.
+ * Deliver comments sends every failed draft and its reasons back to the thread that wrote it. The same draft keeps its
+ * verdict, and each correction gets its own check. Only a passing reply is posted in the conversation (`post-once.ts`).
+ * On Discord the watch then removes its thread creation notice from the parent channel.
+ * The same checks apply to check-ins and Blocked posts written by the owning parent. The watch posts its own fixed
+ * acknowledgements and fallback check-ins without Jev.
  */
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Schema } from 'effect';
@@ -13,7 +12,7 @@ import type { IJev } from '../../jev/interface';
 import { afterOpening } from '../protocol';
 import type { ICommentSource, SourceFailure } from '../source/interface';
 import type { ICommentStore, Style } from '../store/interface';
-import { judgeStyle, SENDS_BACK, titleLengthFailure } from '../style';
+import { judgeStyle, titleLengthFailure } from '../style';
 import { Made, postOnce } from './post-once';
 
 export const POST_WORKFLOW = 'Post reply';
@@ -44,7 +43,7 @@ export const definePost = (deps: {
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of posts to make.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
   const CHECK = defineStep({
     name: 'Check style', runs: 'classification', at,
-    description: `Checks the length of any suggested title before Jev judges the reply. Returns up to ${SENDS_BACK} failing drafts with reasons, then refuses further failures.`,
+    description: 'Checks the length of any suggested title before Jev judges the reply. Sends every failing draft back with reasons.',
     success: Checked, reason: (c) => [c.verdict, ...c.reasons].join('; '),
   });
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
@@ -70,7 +69,6 @@ export const definePost = (deps: {
         Effect.catchTag('JevError', (e) => Effect.fail(`Jev could not judge it: ${e.reason}`)),
       );
     const style: Style = failures.length === 0 ? { verdict: 'passes', reasons: [] }
-      : (yield* store.sentBackCount(id)) >= SENDS_BACK ? { verdict: 'not posted', reasons: [`${SENDS_BACK} drafts were sent back already, and this one still fails the style guide`, ...failures] }
       : { verdict: 'sent back', reasons: failures };
     yield* store.recordStyle({ id, style, at: now() });
     return { ...style, by };
@@ -98,7 +96,7 @@ export const definePost = (deps: {
       { from: PICK.name, to: CHECK.name, when: 'a post picked' },
       { from: PICK.name, to: RUN_ENDS, when: 'none left to make' },
       { from: CHECK.name, to: POST.name, when: 'it passes the style guide' },
-      { from: CHECK.name, to: RUN_ENDS, when: `it fails: sent back to drafting, which Deliver comments tells its thread; after ${SENDS_BACK} sends back, not posted` },
+      { from: CHECK.name, to: RUN_ENDS, when: 'it fails and Deliver comments returns the draft and the reasons to its thread' },
       { from: POST.name, to: NOTICES.name, when: 'it is posted, or was already' },
       { from: POST.name, to: RUN_ENDS, when: 'it was refused' },
       { from: NOTICES.name, to: RUN_ENDS, when: 'always' },
@@ -113,6 +111,7 @@ export const definePost = (deps: {
     const orRest = <A, E, R>(step: Effect.Effect<A, E, R>) => Effect.tapCause(step, () => Effect.sync(() => deps.rests(picked.value)));
     const checked = yield* orRest(CHECK.run(check(picked.value)));
     if (checked.verdict === 'sent back') return { item: picked.value, outcome: `sent back: ${checked.reasons.join('; ')}`, finished: false, blocked: null };
+    // A replay can still read a final refusal recorded by a release that limited redrafts.
     if (checked.verdict === 'not posted') return { item: picked.value, outcome: `not posted: ${checked.reasons.join('; ')}`, finished: false, blocked: checked.reasons.join('; ') };
     const made = yield* orRest(POST.run(postOnce(deps)(picked.value)));
     const finished = made.outcome === 'posted' || made.outcome === 'already there';

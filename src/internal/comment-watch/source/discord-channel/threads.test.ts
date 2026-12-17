@@ -18,7 +18,6 @@ import { deliveryMessage } from '../../message';
 import { watchDatabase } from '../../paths';
 import { handOver } from '../../replies';
 import { makeCommentWatch, type ExperimentVariant } from '../../service';
-import { SENDS_BACK } from '../../style';
 import { watchedPlace } from '../../watched';
 import { afterRead, type WatchedDiscordChannel } from '../../watching';
 import type { ICommentSource, Listing } from '../interface';
@@ -440,8 +439,7 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   expect([...discord.message(posted)!.bot_reactions, ...discord.message(refused)!.bot_reactions]).toEqual(['👀', '👀']);
   expect(await reply(commentKey({ channel: CHANNEL.id, message: posted }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
   const refusedKey = commentKey({ channel: CHANNEL.id, message: refused });
-  for (let draft = 1; draft <= SENDS_BACK; draft++) expect(await reply(refusedKey, `- I received message ${draft}.\n- ${fragment}`)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
-  expect(await reply(refusedKey, `- I received your message.\n- ${fragment}`)).toEqual({ refused: expect.stringContaining('still fails the style guide') });
+  for (let draft = 1; draft <= 3; draft++) expect(await reply(refusedKey, `- I received message ${draft}.\n- ${fragment}`)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
   await find();
   expect([...discord.message(posted)!.bot_reactions]).toEqual([]);
   expect([...discord.message(refused)!.bot_reactions]).toEqual(['👀']);
@@ -1492,7 +1490,8 @@ test('one requester approves a plan, addendum, example and correction once throu
   expect(await second.reply(approval, completion('Suffix added.'))).toEqual({ refused: expect.stringContaining('sent back') });
   await second.watch.deliver();
   await until('redraft', () => second.told.woken.length === 2);
-  expect(second.told.woken.at(-1)!.message).toContain('verified');
+  expect(second.told.woken.at(-1)!.message).toContain('Redraft only the verified bullets');
+  expect(second.told.woken.at(-1)!.message).toContain('Use JSON for worker reports.');
   const result = await second.reply(approval, done);
   if (!('posted' in result)) throw new Error(`the completion was not posted: ${JSON.stringify(result)}`);
   // The same completion again gives its link. Another is refused with that link, never given it as its own.
@@ -1771,6 +1770,38 @@ const BLOCKED_REPORT = [
   '  - Show minutes and seconds.',
 ].join('\n');
 const ANSWER_LINE = "- Answer by replying with @clanker: a reply without the tag doesn't reach the agent.";
+
+test.each(['progress', 'blocked'] as const)('repeated %s redrafts stay on the same worker and post only the correction', async (field) => {
+  const jev = new FakeJev();
+  const { live, clock, approval, turn, said } = await claimedOnClock(jev);
+  if (field === 'progress') {
+    clock.now += 3600;
+    await turn();
+  }
+  const report = (done: string) => field === 'progress'
+    ? workerStatus({ progress: `- Done: ${done}\n- Remaining: CI is running.` })
+    : workerStatus({ status: 'completed', blockedReport: BLOCKED_REPORT.replace('I added the elapsed time to the footer.', done) });
+  const before = said().length;
+  for (const words of ['Time added.', 'Elapsed time added.', 'Footer timing added.']) {
+    jev.fragmentsIn.add(words);
+    expect(await live.reply(approval, report(words))).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+    await live.watch.deliver();
+    await idle(live.watch, 'Deliver comments');
+    const prompt = live.told.woken.at(-1)!.message;
+    expect(prompt).toContain(`Redraft only the bullets of "${field}"`);
+    expect(prompt).toContain('Use JSON for worker reports.');
+    expect(prompt).toContain(`skill-sync reply ${approval} <worker report JSON file>`);
+    expect(prompt).toContain(words);
+    expect(said()).toHaveLength(before);
+  }
+  const correction = report('I added elapsed time.');
+  const result = await live.reply(approval, correction);
+  expect(result).toHaveProperty('posted');
+  expect(await live.reply(approval, correction)).toEqual(result);
+  expect(said()).toHaveLength(before + 1);
+  expect(said().at(-1)).toContain('I added elapsed time.');
+  expect(rows(live.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+}, 60_000);
 
 test("a Blocked post ends the worker's turn and is no Done: the person's tagged answer starts the child's next turn, whose check-ins count from its start", async () => {
   const jev = new FakeJev();

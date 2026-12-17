@@ -1,0 +1,65 @@
+import { APPROVAL_REMINDERS } from '../approval-reminders';
+import { ACTIVE_POST } from './posts';
+import { CURRENT_REDRAFT } from './redrafts';
+
+/** A receipt starts a wait. Only a new report, a delivered correction or another delivered reminder resets it. */
+export const REMINDER_INTERVAL_SECONDS = 10 * 60;
+export const REMINDER_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS comment_reminders (
+    delivery TEXT PRIMARY KEY REFERENCES comment_deliveries(id), key TEXT NOT NULL REFERENCES comments(key),
+    sequence INTEGER NOT NULL, since REAL NOT NULL, cancelled_at REAL, UNIQUE(key, sequence))`,
+  'CREATE INDEX IF NOT EXISTS comment_withdrawals_key ON comment_withdrawals(key)',
+  'CREATE INDEX IF NOT EXISTS comments_latest_in_thread ON comments(source, ref, found)',
+];
+
+const UNANSWERED = `SELECT c.key, d.told_at AS since FROM comments c JOIN comment_deliveries d ON d.id = c.delivery
+  WHERE c.found = 'queued' AND d.told_at IS NOT NULL AND c.kind <> 'plan rejected'
+    AND NOT (c.kind = 'plan approved' AND c.source IN ('discord','slack'))
+    AND NOT EXISTS (SELECT 1 FROM comment_posts post WHERE post.key = c.key AND post.purpose IN ('reply','edit')
+      AND (post.posted_post IS NOT NULL OR (${ACTIVE_POST}) OR (post.refused IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM comment_post_styles style WHERE style.id = post.id AND style.verdict = 'not posted'))))`;
+
+/**
+ * The same query drives discovery, the transactional enqueue and the check immediately before Tell. An active draft
+ * belongs to Post reply. A rejected one belongs to Deliver until it tells the agent. After that, silence is retryable
+ * even on older databases where no draft file or experiment run survives.
+ */
+const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDERS})
+  SELECT c.key, c.source, c.target_key, c.delivery AS original,
+    MAX(request.since,
+      COALESCE((SELECT MAX(MAX(s.checked_at, COALESCE(d.told_at,0))) FROM comment_posts p
+        JOIN comment_post_styles s ON s.id = p.id LEFT JOIN comment_deliveries d ON d.id = s.delivery
+        WHERE p.key = c.key AND s.verdict <> 'passes'),0),
+      COALESCE((SELECT MAX(d.told_at) FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
+        WHERE r.key = c.key AND r.cancelled_at IS NULL),0)) AS since
+  FROM candidates request JOIN comments c ON c.key = request.key
+  WHERE NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
+    AND (SELECT n.kind FROM comments n WHERE n.source = c.source AND n.ref = c.ref AND n.found = 'queued'
+      ORDER BY n.rowid DESC LIMIT 1) <> 'plan rejected'
+    AND NOT EXISTS (SELECT 1 FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
+      LEFT JOIN comment_deliveries d ON d.id = s.delivery
+      WHERE p.key = c.key AND s.verdict = 'sent back' AND d.told_at IS NULL AND ${CURRENT_REDRAFT})`;
+
+/** No second request while Deliver is retrying a lost receipt for the first. */
+export const DUE_REMINDERS = `SELECT * FROM (${WAITING}) waiting
+  WHERE since + ${REMINDER_INTERVAL_SECONDS} <= ?1 AND NOT EXISTS (
+    SELECT 1 FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
+    WHERE r.key = waiting.key AND r.cancelled_at IS NULL AND d.told_at IS NULL)`;
+
+export const OBSOLETE_REMINDER = `UPDATE comment_reminders AS r SET cancelled_at = ?2
+  WHERE delivery = ?1 AND cancelled_at IS NULL AND NOT EXISTS (
+    SELECT 1 FROM (${WAITING}) waiting WHERE waiting.key = r.key AND waiting.since = r.since)
+    AND NOT EXISTS (SELECT 1 FROM comment_deliveries d WHERE d.id = r.delivery AND d.told_at IS NOT NULL)
+  RETURNING key`;
+
+export const REMINDER_DETAIL = `SELECT due.*,
+    (SELECT COALESCE(MAX(r.sequence),0) + 1 FROM comment_reminders r WHERE r.key = due.key) AS sequence,
+    (SELECT s.reasons FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
+      WHERE p.key = c.key AND s.verdict <> 'passes' AND ${CURRENT_REDRAFT} ORDER BY s.rowid DESC LIMIT 1) AS reasons,
+    (SELECT reason FROM comment_draft_refusals f WHERE f.key = c.key ORDER BY f.rowid DESC LIMIT 1) AS refusal
+  FROM (${DUE_REMINDERS}) due JOIN comments c ON c.key = due.key WHERE due.key = ?2`;
+
+export interface Reminder {
+  readonly key: string; readonly original: string; readonly target_key: string; readonly since: number;
+  readonly sequence: number; readonly reasons: string | null; readonly refusal: string | null;
+}

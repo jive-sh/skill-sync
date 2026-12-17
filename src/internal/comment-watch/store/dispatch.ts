@@ -16,6 +16,7 @@ export interface Run {
   readonly dispatched: number | null;
   readonly answered: number | null;
   readonly resume: number;
+  readonly reminder: number;
 }
 
 const target = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
@@ -51,6 +52,10 @@ export class SqliteDispatch {
       answered REAL, stalled REAL, measured REAL, finished_measurement REAL, PRIMARY KEY (delivery, key))`);
     db.run('CREATE INDEX IF NOT EXISTS comment_runs_unmeasured ON comment_runs(delivery) WHERE finished_measurement IS NULL');
     db.run('CREATE INDEX IF NOT EXISTS comment_runs_pending ON comment_runs(key) WHERE answered IS NULL');
+    db.run(`CREATE TABLE IF NOT EXISTS comment_draft_refusals (
+      delivery TEXT PRIMARY KEY, key TEXT NOT NULL, reason TEXT NOT NULL,
+      FOREIGN KEY (delivery, key) REFERENCES comment_runs(delivery, key))`);
+    db.run('CREATE INDEX IF NOT EXISTS comment_draft_refusals_key ON comment_draft_refusals(key)');
     db.run(`CREATE TRIGGER IF NOT EXISTS comment_run_answer AFTER INSERT ON comment_posts
       WHEN NEW.purpose = 'reply' BEGIN
         UPDATE comment_runs SET answered = NEW.added_at WHERE key = NEW.key AND answered IS NULL
@@ -63,8 +68,14 @@ export class SqliteDispatch {
       claim: db.query<null, [string]>(`INSERT INTO comment_runs(delivery,key)
         SELECT ?1, c.key FROM comments c JOIN comment_routes r ON r.key = c.key
         WHERE c.delivery = ?1 OR c.key IN (
-          SELECT p.key FROM comment_posts p JOIN comment_post_styles s ON p.id = s.id WHERE s.delivery = ?1)`),
+          SELECT p.key FROM comment_posts p JOIN comment_post_styles s ON p.id = s.id WHERE s.delivery = ?1
+          UNION ALL SELECT key FROM comment_reminders WHERE delivery = ?1 AND cancelled_at IS NULL)`),
+      refuse: db.query<null, [string, string, string]>(`INSERT INTO comment_draft_refusals (delivery, key, reason)
+        VALUES (?, ?, ?) ON CONFLICT(delivery) DO NOTHING`),
+      finish: db.query<null, [number, string, string]>(`UPDATE comment_runs SET answered = COALESCE(answered, ?)
+        WHERE delivery = ? AND key = ?`),
       run: db.query<Run, [string]>(`SELECT a.assignment, a.session, r.key, d.dispatched_at AS dispatched, r.answered,
+        EXISTS(SELECT 1 FROM comment_reminders m WHERE m.delivery = r.delivery) AS reminder,
         EXISTS(SELECT 1 FROM comment_runs prev JOIN comment_routes p ON p.key = prev.key
           WHERE p.conversation = a.conversation AND prev.answered IS NOT NULL AND prev.delivery <> r.delivery) AS resume
         FROM comment_runs r JOIN comment_routes c ON r.key = c.key JOIN comment_conversations a USING(conversation)
@@ -133,6 +144,17 @@ export class SqliteDispatch {
 
   claim(delivery: string) {
     this.sql.claim.run(delivery);
+  }
+
+  /** A valid receipt ends this drafting turn even when its words cannot be submitted. The comment still needs a reply. */
+  *refuseDraft(input: { readonly delivery: string; readonly key: string; readonly reason: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
+    yield* Effect.try({
+      try: () => this.db.transaction(() => {
+        this.sql.refuse.run(input.delivery, input.key, input.reason);
+        this.sql.finish.run(input.at, input.delivery, input.key);
+      }).immediate(),
+      catch: () => new WatchStoreError({ reason: 'could not record a refused drafting turn' }),
+    });
   }
 
   /** Read unfinished turns too. A late draft can cross the threshold between two samples. */

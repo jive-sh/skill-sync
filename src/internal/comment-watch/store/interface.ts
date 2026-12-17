@@ -86,7 +86,7 @@ export interface Post {
   readonly timed: boolean;
 }
 
-/** What Check style decided of a reply: it may be posted, it goes back to drafting, or, sent back too often, it is not posted. */
+/** What Check style decided of a reply: it may be posted, it goes back to drafting, or an older release refused it after two corrections. */
 export type StyleVerdict = 'passes' | 'sent back' | 'not posted';
 export interface Style {
   readonly verdict: StyleVerdict;
@@ -184,11 +184,16 @@ export interface IProgressUpdates {
 export interface ICommentStore {
   readonly dispatch: {
     original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
+    refuseDraft(input: { readonly delivery: string; readonly key: string; readonly reason: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   };
   readonly titles: IThreadTitles;
   readonly settlements: ISettlements;
   readonly feedback: IFeedback;
   readonly progress: IProgressUpdates;
+  /** Each unanswered delivery stays eligible until the watch receives an actionable response. */
+  remindersDue(now: number, sources: ReadonlyArray<string>): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  remind(input: { readonly key: string; readonly now: number; readonly tag?: string }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError>;
+  cancelObsoleteReminder(id: string, now?: number, unwatched?: boolean): Effect.fn.Return<boolean, WatchStoreError>;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once

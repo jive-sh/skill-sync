@@ -47,6 +47,7 @@ import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FEEDBACK_WORKFLOW, handOverWith, type HandOverFeedback } from './workflow/feedback';
 import { FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
+import { REMIND_WORKFLOW } from './workflow/remind';
 import { PROGRESS_WORKFLOW } from './workflow/progress';
 import { SETTLE_WORKFLOW } from './workflow/settle';
 import { TITLE_WORKFLOW } from './workflow/thread-title';
@@ -86,7 +87,7 @@ const ensureLimits = (folder: string) => {
   const db = new Database(watchDatabase(folder), { create: true });
   try {
     db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW]) {
+    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW]) {
       if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) !== null) continue;
       db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
       if (workflow === FEEDBACK_WORKFLOW) db.query(SET_WORKFLOW_BUDGET_SQL).run(workflow, 1, Date.now() / 1000);
@@ -184,6 +185,7 @@ export const makeCommentWatch = (input: {
   const settle = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(() => store.settlements.pending()));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
   const handOverRuns = keepGoing(FEEDBACK_WORKFLOW, 'comments with feedback', () => Effect.gen(() => store.feedback.pending()));
+  const remind = keepGoing(REMIND_WORKFLOW, 'missing replies', () => Effect.gen(() => store.remindersDue(now(), sources.map((s) => s.id))));
   const askForProgress = keepGoing(PROGRESS_WORKFLOW, 'plans due a check-in', () => Effect.gen(() => store.progress.pending(now())));
 
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
@@ -232,6 +234,7 @@ export const makeCommentWatch = (input: {
     settle: () => whileRunning(settle),
     reviewTitle: () => whileRunning(reviewTitle),
     handOverFeedback: () => whileRunning(handOverRuns),
+    remind: () => whileRunning(remind),
     askForProgress: () => whileRunning(askForProgress),
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
@@ -367,6 +370,7 @@ export const startCommentWatch = async (input: {
     void watch.settle().catch(said('a discussion could not be settled'));
     void watch.reviewTitle().catch(said('a suggested title could not be reviewed'));
     void watch.handOverFeedback().catch(said('feedback could not be handed over'));
+    void watch.remind().catch(said('missing replies could not be requested'));
     void watch.askForProgress().catch(said('a check-in could not be asked for'));
   };
   const turn = () => {

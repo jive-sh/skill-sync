@@ -515,3 +515,28 @@ test('words after the Done that do not tag the agent are people talking: nothing
   expect(settles.map((signal) => signal.open)).toEqual([null]);
   expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
 });
+
+test('a reminder follows the exact tagged post only while its discussion is open under the same watched project', async () => {
+  const { doc } = docPlace();
+  const source = on(doc, 't.1', 't.2');
+  const read = reader(source);
+  const thread = doc.comment({ tab: 't.1', text: 'A question for a colleague.' });
+  const post = doc.replyTo(thread, { text: '@clanker can you check this?' });
+  const event = (await read()).events[0]!.event;
+  expect(source.acceptsReminder(event)).toBe(true);
+  expect(on(doc, 't.1').acceptsReminder(event)).toBe(false);
+  expect(source.acceptsReminder({ ...event, ref: '{' })).toBe(false);
+  expect(source.acceptsReminder({ ...event, target: { kind: 'project', id: 'another' } })).toBe(false);
+  post.content = 'A question for someone else.';
+  await read();
+  expect(source.acceptsReminder(event)).toBe(false);
+  post.content = '@clanker can you check this?';
+  thread.status = 'RESOLVED';
+  await read();
+  expect(source.acceptsReminder(event)).toBe(false);
+  thread.status = 'OPEN';
+  doc.find('t.1')!.anchors.delete(thread.anchorId!);
+  doc.find('t.2')!.anchors.add(thread.anchorId!);
+  await read();
+  expect(source.acceptsReminder(event)).toBe(false);
+});

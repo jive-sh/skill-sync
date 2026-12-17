@@ -23,9 +23,6 @@ export const STYLE_GUIDE: ReadonlyArray<string> = [
   `Link directly to the specific ${ARTIFACTS} you name. ${NO_LINK}`,
 ];
 
-/** How many drafts of one reply Check style sends back to drafting; the next that fails is not posted. */
-export const SENDS_BACK = 2;
-
 /** One option Jev may choose: what it means, and, where choosing it fails the draft, what the drafter is told. */
 interface StyleOption {
   readonly means: string;

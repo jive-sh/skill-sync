@@ -293,3 +293,26 @@ test('a URL longer than a message still splits at the limit', () => {
 test('every name used is one the documented page holds', () => {
   expect([ALEX.id, SAM.id]).toEqual(['100000000000000001', '200000000000000002']);
 });
+
+test('reminders stay in the same project and currently watched channel or active bot-owned thread', async () => {
+  const { source, discord } = make();
+  discord.readsEveryMessage = true;
+  const first = await list(source, null);
+  const starter = discord.say({ text: `<@${BOT.id}> check this` });
+  const second = await list(source, first.cursor);
+  const channelEvent = second.events[0]!.event;
+  expect(source.acceptsReminder(channelEvent)).toBe(true);
+  expect(source.acceptsReminder({ ...channelEvent, target: { kind: 'project', id: 'another' } })).toBe(false);
+  expect(source.acceptsReminder({ ...channelEvent, ref: '{' })).toBe(false);
+  await run(() => source.reply(channelEvent, '🤖: - I checked it.'));
+  discord.say({ channel: starter, text: `<@${BOT.id}> and the other one?` });
+  const third = await list(source, second.cursor);
+  const threadEvent = third.events[0]!.event;
+  expect(source.acceptsReminder(threadEvent)).toBe(true);
+  discord.channels.get(starter)!.channel.thread_metadata.archived = true;
+  await list(source, third.cursor);
+  expect(source.acceptsReminder(threadEvent)).toBe(false);
+  discord.forbidden.add(CHANNEL.id);
+  await list(source, third.cursor);
+  expect(source.acceptsReminder(channelEvent)).toBe(false);
+});

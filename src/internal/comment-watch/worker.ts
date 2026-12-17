@@ -64,10 +64,31 @@ const completion = /^- Done in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\
 const requestId = (source: WorkerSource, key: string) => `${source}-${key}-1`;
 
 // T3 encodes the MCP command in both IDs. Its command scope is opaque and differs from the parent thread ID.
-const slackAssignment = (key: string, task: typeof Report.Type['task']) => {
+const matchesAssignment = (source: WorkerSource, key: string, task: Pick<typeof Report.Type['task'], 'taskId' | 'childNodeId' | 'childThreadId'>) => {
   const match = /^node:(delegated-task:command%3Amcp%3A[^%:]+%3Adelegate-task%3A(.+))$/.exec(task.taskId);
-  return match !== null && match[2] === requestId('slack', key) &&
+  return match !== null && match[2] === requestId(source, key) &&
     task.childNodeId === task.taskId && task.childThreadId === 'thread:' + match[1];
+};
+
+/**
+ * A task can finish before the parent reports its Claim. Accept that result only for the exact delegation this approval
+ * requested, with both runs in that child. This never turns a completed worker into a running one or invents a start time.
+ */
+export const confirmsAssignment = ({ source, key, report, recovery }: {
+  readonly source: WorkerSource; readonly key: string; readonly report: WorkerReport; readonly recovery?: string | null;
+}) => {
+  const { worker, firstRun } = report;
+  const prefix = `run:thread:${encodeURIComponent(worker.thread)}:ordinal:`;
+  const childRun = (id: string) => id.startsWith(prefix) && /^[1-9]\d*$/.test(id.slice(prefix.length));
+  if (worker.state !== 'completed' || !childRun(firstRun) || !childRun(worker.run)) return false;
+  if (worker.attempt === 1) {
+    return matchesAssignment(source, key, { taskId: worker.task, childNodeId: worker.node, childThreadId: worker.thread });
+  }
+  // A recovery targets the existing child. The store checks the previous attempt's failure, owner and thread. Its
+  // thread-send operation must match exactly, even for a later correction of that attempt's result.
+  const command = /^node:delegated-task:command%3Amcp%3A[^%:]+%3Athread-send%3A(.+)$/.exec(worker.task);
+  return !!recovery && command?.[1] === recovery &&
+    (worker.node === worker.task || worker.node === worker.thread.replace(/^thread:/, 'node:'));
 };
 
 /** A running task may be in a long CI wait. Only a terminal failure with no live or blocked work permits a retry. */
@@ -75,7 +96,7 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   const decoded = decode(input.text);
   if (Option.isNone(decoded)) return { refused: `send the attempt, task_status and t3_thread_read.thread as JSON for this ${input.source === 'discord' ? 'Discord' : 'Slack'} approval` };
   const { attempt, task, thread, verified, progress, blocked } = decoded.value;
-  if (input.source === 'slack' && attempt === 1 && !slackAssignment(input.key, task)) {
+  if (input.source === 'slack' && attempt === 1 && !matchesAssignment(input.source, input.key, task)) {
     return { refused: 'the T3 task does not match this Slack approval’s clientRequestId' };
   }
   const terminal = ENDED.includes(task.status);
@@ -93,13 +114,16 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   // What task_status confirms of that run: an ended run is its latest terminal run, with that status, and a run going on is
   // either the task's own still working, or a later one.
   const confirmed = followUp !== null || (terminal ? task.latestTerminalRunId !== null && task.latestTerminalStatus === status : task.workState !== 'result_available');
-  if (input.source === 'slack' && !confirmed) return { refused: 'the task does not confirm this worker run' };
+  if (!confirmed && (input.source === 'slack' || thread.settled || verified !== undefined || blocked !== undefined)) return { refused: 'the task does not confirm this worker run' };
   if (thread.projectId !== input.project || thread.threadId !== task.childThreadId || thread.providerInstanceId !== task.providerInstanceId ||
       thread.latestRunId !== run || thread.status !== status || thread.activeRunId !== (ended ? null : run)) return { refused: 'the task and current T3 worker run do not match' };
+  // Settling a T3 thread hides it in the UI. Only the task's own confirmed terminal result can establish completion.
+  // A pending request, another run, or archival still prevents a Blocked or verified report.
+  const settledWithoutResult = thread.settled && !(terminal && confirmed && status === 'completed');
   // A later run is itself the task's pending child run, and the task, ended, shows no question or approval of the child's.
   const waiting = followUp !== null ? thread.pendingRequestCount !== 0 || thread.archived || thread.settled
     : task.hasPendingQuestion || task.pendingApproval !== null || thread.pendingRequestCount !== 0 ||
-      task.hasPendingChildRuns || task.workState === 'waiting_for_children' || thread.archived || thread.settled ||
+      task.hasPendingChildRuns || task.workState === 'waiting_for_children' || thread.archived || settledWithoutResult ||
       (terminal && task.workState !== 'result_available');
   const worker: Worker = {
     attempt, owner: thread.parentThreadId, task: task.taskId, node: task.childNodeId, provider: task.providerInstanceId,
@@ -141,10 +165,10 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   return { worker, firstRun, verified: { words, commit: match[1]!, evidence: match[2]! } };
 };
 
-export const recoveryMessage = (input: { readonly key: string; readonly url: string; readonly worker: Worker; readonly delivery: string }) => {
+export const recoveryMessage = (input: { readonly key: string; readonly url: string; readonly worker: Worker; readonly delivery: string; readonly reminder?: string }) => {
   const { key, url, worker, delivery } = input;
   return [
-    `Forward this recovery to the owning topical thread ${worker.owner} using t3_thread_send mode queue with clientRequestId ${delivery}-owner. Only that parent may inspect task_status for ${worker.task}.`,
+    `Forward this recovery to the owning topical thread ${worker.owner} using t3_thread_send mode queue with clientRequestId ${input.reminder ?? delivery}-owner. Only that parent may inspect task_status for ${worker.task}.`,
     `Resume only the approved work at ${url}. Check task_status and t3_thread_read on ${worker.thread} first. Run ${worker.run} must still be the latest failed run, with no active run, pending request, queued work, cancellation or later attempt. Never interrupt live work. If uncertain, stop.`,
     `Use t3_thread_send on that same child thread in queue mode with clientRequestId ${delivery}. Reconcile partial changes and CI before continuing. Reuse the returned taskId on retries. Do not repeat the start message.`,
     reportInstructions(worker.attempt + 1),
@@ -168,7 +192,7 @@ export const progressRequestMessage = (input: { readonly key: string; readonly u
 };
 
 /** The topical parent alone has access to task_status. T3's webhook just wakes the router. */
-const reportInstructions = (attempt: number) =>
+export const reportInstructions = (attempt: number) =>
   `The delegating topical thread must use skill-sync reply with a JSON file {"attempt":${attempt},"task":<task_status result>,"thread":<t3_thread_read.thread>}. Copy fresh structured results for this worker, never infer them from its messages. Report when running (Claim), on a pending request and on terminal notification. When the work needs the person's decision, end the worker's turn and report "blocked": three bullets in order, "- Done: " what has shipped so far, with versions or commit links; "- Remaining: " what is left and why it can't go on without them; and the question, with each option a bullet of its own under it and the one you recommend ending "(recommended)". It is posted at once, with a last bullet the watch adds: only a reply that tags the agent reaches it. That answer comes to you as a comment like any other: send it into the same child with t3_thread_send to start its next turn, and report that turn when it runs. Retry a refused or lost report with fresh state. Keep the task ID. Only after checking successful work and its evidence, include "verified" (Verified completion) with two Markdown bullets: "- Done in https://github.com/OWNER/REPO/commit/FULL_SHA. What changed." and "- The [checks](https://…/specific-result) passed." Never claim success for a handoff, timeout, cancellation or blocked task.`;
 
 export const assignment = ({ key, source }: { key: string; source: WorkerSource }) => [

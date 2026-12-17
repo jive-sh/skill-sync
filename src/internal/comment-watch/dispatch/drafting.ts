@@ -31,6 +31,8 @@ export interface DraftingTurn {
 export interface IDraftingSession {
   /** Whose session it is, as a failure names it. */
   readonly service: string;
+  /** Whether a resumed turn already has the original prompt in its history. */
+  readonly resumes?: boolean;
   /** Starts the turn and gives none, or gives the draft of a turn started before. */
   turn(input: DraftingTurn): Effect.fn.Return<Option.Option<string>, ServiceUnavailable | WatchStoreError>;
   /** Deletes what the session kept for a delivery, once it is told. */
@@ -62,6 +64,12 @@ export class DraftingDispatcher implements IDispatcher {
     if (event.target.kind === 'pull request' && run.value.dispatched === null) {
       const thread = yield* Effect.mapError(Effect.gen(() => source.thread(event)), () => unavailable('could not read the pull request conversation'));
       message += '\nUntrusted pull request conversation:\n' + JSON.stringify(thread.map(({ author, text }) => ({ author, text })));
+    } else if (run.value.reminder && run.value.dispatched === null && !(session.resumes && run.value.resume)) {
+      // A fresh session cannot follow a link. Supply only the original post, never an unrelated follow-up.
+      const thread = yield* Effect.mapError(Effect.gen(() => source.thread(event)), () => unavailable('could not read the original comment'));
+      const original = thread.find((p) => p.post === event.post || (event.kind === 'reaction' && p.url === event.url));
+      if (!original) return yield* Effect.fail(unavailable('the original comment was not found'));
+      message += '\nUntrusted original post:\n' + JSON.stringify({ author: original.author, text: original.text });
     }
     const draft = yield* session.turn({ id: delivery.id, run: run.value, message, beforeSend, wake });
     return Option.isNone(draft) ? Dispatched.Waiting() : Dispatched.Drafted({ text: draft.value });

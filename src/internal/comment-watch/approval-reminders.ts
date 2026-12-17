@@ -1,0 +1,50 @@
+/** Which approvals still need a report from their owning parent, and what to ask that parent for. */
+import { keyOf } from './key';
+import { ACTIVE_POST } from './store/posts';
+import { recoveryMessage, reportInstructions, type Worker } from './worker';
+
+/**
+ * A delivery receipt is not a Claim. A Claim is not a result. A completed task may still need verification or a decision.
+ * Keep asking from the latest report until the current turn has a usable result. The post queue owns accepted drafts,
+ * even during retries. A refused draft needs the owner again. A previous turn's Blocked post cannot answer a new turn.
+ */
+export const APPROVAL_REMINDERS = `SELECT c.key, COALESCE(recovery.told_at, a.reported_at, d.told_at) AS since
+  FROM comments c JOIN comment_deliveries d ON d.id = c.delivery
+  LEFT JOIN discord_attempts a ON a.key = c.key AND a.attempt = (SELECT MAX(b.attempt) FROM discord_attempts b WHERE b.key = c.key)
+  LEFT JOIN comment_approval_recoveries r ON r.key = a.key AND r.attempt = a.attempt
+  LEFT JOIN comment_deliveries recovery ON recovery.id = r.delivery
+  WHERE c.source IN ('discord', 'slack') AND c.kind = 'plan approved' AND c.found = 'queued' AND d.told_at IS NOT NULL
+    AND (a.key IS NULL OR a.state IN ('queued', 'running', 'waiting', 'completed') OR (a.state = 'failed' AND recovery.told_at IS NOT NULL))
+    AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
+    AND NOT EXISTS (SELECT 1 FROM comment_progress_requests q WHERE q.key = c.key
+      AND (q.closed_at IS NULL OR (q.attempt = a.attempt AND q.outcome = 'not watched')))
+    AND NOT EXISTS (SELECT 1 FROM comment_posts post LEFT JOIN comment_updates u ON u.id = post.id
+      WHERE post.key = c.key AND (post.purpose IN ('reply', 'edit') OR (u.kind = 'blocked' AND u.covers = a.run))
+        AND (post.posted_post IS NOT NULL OR (${ACTIVE_POST})))`;
+
+/** Only the reminder's hop to the owner is new. The assignment and any confirmed failure's recovery keep their original IDs. */
+export const approvalReminderMessage = (input: {
+  readonly key: string; readonly source: string; readonly url: string; readonly original: string;
+  readonly delivery: string; readonly worker: Worker | null;
+}) => {
+  const { key, source, url, original, delivery, worker } = input;
+  if (worker?.state === 'failed') {
+    const recovery = keyOf({ of: key, id: worker.run });
+    return [
+      `This is a reminder about recovery ${recovery} of approval ${original}. If the replacement was already started, report that same attempt now. Do not start it again.`,
+      recoveryMessage({ key, url, worker, delivery: recovery, reminder: delivery }),
+    ].join('\n');
+  }
+  const route = worker === null
+    ? `Find the owning topical thread from approval delivery ${original} and its handoff ${source}-${key}-owner. Forward this item alone to that same owner`
+    : `Forward this report request to the owning topical thread ${worker.owner}`;
+  const assignment = worker === null
+    ? `Look up the existing assignment by clientRequestId ${source}-${key}-1. Only if no assignment exists, carry out the original delegation once using that exact ID. Never create a replacement or invent a running Claim.`
+    : `Read task_status for ${worker.task} and t3_thread_read for ${worker.thread}. Report that same worker, last recorded as ${worker.state} in run ${worker.run}. Never delegate again or interrupt live work.`;
+  return [
+    `${route} using t3_thread_send mode queue with clientRequestId ${delivery}-owner.`,
+    `Approval ${key} at ${url}, original delivery ${original}, needs a fresh worker report. ${assignment}`,
+    `Use skill-sync reply ${key} <file> now. Do not send a public update by hand. A settled child can still have an unreported result. Verify completed work or report a real decision blocker. If work remains, continue the approved work under the same assignment.`,
+    reportInstructions(worker?.attempt ?? 1),
+  ].join('\n');
+};

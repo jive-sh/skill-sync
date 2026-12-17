@@ -900,12 +900,17 @@ A bullet with bullets nested beneath it is a category label when no full stop, q
 a sentence in it and it is all bold or at most eight words. Check style checks a category label's links but doesn't
 judge it as a sentence.
 Jev, TypeSafe's classifier, judges the English and links, with a generative
-agent answering the same questions if TypeSafe is unavailable. The watch sends the first two drafts that fail this check for
-each comment back to the thread that wrote them, with the reasons. After that, `skill-sync reply` reports why a draft failed
-without posting it or asking for another draft. The same draft stays refused. For a title length error you can keep
+agent answering the same questions if TypeSafe is unavailable. The watch sends every distinct failing draft back to its author
+with the reasons. The same draft stays refused. For a title length error you can keep
 the reply text unchanged. To submit a correction, edit the file and run
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
+
+**Missing replies.** Every ten minutes, Comment watch asks again for a missing answer or worker report.
+It keeps asking after a restart and after a failed style check. The request keeps the original reply key and assignment.
+A lost delivery receipt retries the same request. A new reminder gets a new delivery ID. A draft waiting to post
+stays with Post reply. A posted answer, a verified result or a Blocked report ends the wait for that turn.
+A reminder never authorizes another worker or makes a public post.
 
 **Discord reply times.** Keep timing out of replies, plans and verified completion reports. After the draft passes the style check, Comment watch adds
 four lines to the end of the Discord reply. It rounds each duration to the nearest second.

@@ -7,7 +7,8 @@ import { DRAFTING_INSTRUCTIONS, draftingUnavailable, type DraftingTurn, type IDr
 
 const Result = Schema.fromJsonString(Schema.Struct({
   type: Schema.Literal('result'), subtype: Schema.Literal('success'), is_error: Schema.Literal(false),
-  session_id: Schema.String, result: Schema.NonEmptyString,
+  // Empty text from a confirmed successful turn is a refused draft. A missing or malformed receipt is still uncertain.
+  session_id: Schema.String, result: Schema.String,
 }));
 
 const SERVICE = 'Claude Code';
@@ -19,6 +20,7 @@ const unavailable = (reason: string) => draftingUnavailable({ service: SERVICE, 
  */
 export class ClaudeSession implements IDraftingSession {
   readonly service = SERVICE;
+  readonly resumes = true;
 
   constructor(private readonly config: {
     readonly folder: string;

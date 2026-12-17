@@ -50,6 +50,7 @@ const HOUR_BEGAN = `MAX(a.claimed_at, COALESCE((SELECT MAX(u.closed_at) FROM com
  */
 const DUE_TO_ASK = `SELECT a.key, a.attempt, ${HOUR_BEGAN} + ${PROGRESS_EVERY_SECONDS} AS due_at FROM discord_attempts a
   WHERE ${LATEST} AND a.claimed_at IS NOT NULL AND a.state IN (${AT_WORK.map((state) => `'${state}'`).join(', ')})
+    AND NOT EXISTS (SELECT 1 FROM comment_progress_inherited i WHERE i.key = a.key AND i.attempt = a.attempt AND i.reported_at = a.reported_at)
     AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = a.key)
     AND NOT EXISTS (SELECT 1 FROM comment_progress_requests r WHERE r.key = a.key
       AND (r.closed_at IS NULL OR (r.attempt = a.attempt AND r.outcome = 'not watched')))
@@ -69,9 +70,23 @@ export class SqliteProgress implements IProgressUpdates {
       outcome TEXT CHECK (outcome IN ('reported', 'fallback', 'work ended', 'not watched')), post TEXT REFERENCES comment_posts (id),
       CHECK ((closed_at IS NULL) = (outcome IS NULL))
     )`);
+    // Older releases could keep a running Claim long after the worker ended. Snapshot those reports just once. Ask the
+    // owner privately until it reports again, instead of posting a public fallback about a turn that may already be over.
+    db.run(`CREATE TABLE IF NOT EXISTS comment_progress_inherited AS
+      SELECT key, attempt, reported_at FROM discord_attempts WHERE state IN ('running', 'waiting')`);
+    // A failed attempt's recovery delivery is keyed by the hash of its key and run. Keep that link for SQLite, including
+    // failures recorded before this table existed. Delivery and report are written together in the caller's transaction.
+    db.run(`CREATE TABLE IF NOT EXISTS comment_approval_recoveries (
+      key TEXT NOT NULL, attempt INTEGER NOT NULL, delivery TEXT NOT NULL UNIQUE REFERENCES comment_deliveries (id),
+      PRIMARY KEY (key, attempt), FOREIGN KEY (key, attempt) REFERENCES discord_attempts (key, attempt)
+    )`);
     // A plan has one open request at most, whatever runs or retries.
     db.run('CREATE UNIQUE INDEX IF NOT EXISTS comment_progress_open ON comment_progress_requests (key) WHERE closed_at IS NULL');
     this.sql = {
+      recoveryFor: db.query<{ delivery: string }, [string, number]>(
+        'SELECT delivery FROM comment_approval_recoveries WHERE key = ? AND attempt = ?'),
+      recovery: db.query<null, [string, number, string]>(`INSERT OR IGNORE INTO comment_approval_recoveries (key, attempt, delivery)
+        SELECT ?, ?, id FROM comment_deliveries WHERE id = ?`),
       pending: db.query<{ key: string }, [number]>(`SELECT key FROM (${DUE_TO_ASK} UNION ALL ${DUE_TO_FALL_BACK}) ORDER BY due_at, key`),
       dueToAsk: db.query<{ key: string; attempt: number }, [number, string]>(`SELECT key, attempt FROM (${DUE_TO_ASK}) WHERE key = ?2`),
       dueToFallBack: db.query<{ key: string; attempt: number }, [number, string]>(`SELECT key, attempt FROM (${DUE_TO_FALL_BACK}) WHERE key = ?2`),
@@ -86,6 +101,19 @@ export class SqliteProgress implements IProgressUpdates {
         'UPDATE comment_progress_requests SET closed_at = ?, outcome = ?, post = ? WHERE id = ? AND closed_at IS NULL'),
       redrafted: db.query<null, [string, string]>("UPDATE comment_progress_requests SET post = ? WHERE id = ? AND outcome = 'reported'"),
     };
+    const failures = db.query<{ key: string; attempt: number; run: string }, []>(`SELECT a.key, a.attempt, a.run FROM discord_attempts a
+      WHERE a.state = 'failed' AND NOT EXISTS (SELECT 1 FROM comment_approval_recoveries r WHERE r.key = a.key AND r.attempt = a.attempt)`);
+    for (const { key, attempt, run } of failures.all()) this.trackRecovery({ key, attempt, delivery: keyOf({ of: key, id: run }) });
+  }
+
+  /** Bind the operation that asks for attempt N + 1 to the failure of attempt N. */
+  trackRecovery({ key, attempt, delivery }: { readonly key: string; readonly attempt: number; readonly delivery: string }) {
+    this.sql.recovery.run(key, attempt, delivery);
+  }
+
+  /** The one operation that can have started the next attempt in this same child. */
+  recoveryFor({ key, attempt }: { readonly key: string; readonly attempt: number }): string | null {
+    return this.sql.recoveryFor.get(key, attempt)?.delivery ?? null;
   }
 
   *pending(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {

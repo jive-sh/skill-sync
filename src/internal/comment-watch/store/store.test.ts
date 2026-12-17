@@ -799,11 +799,115 @@ test.each([{ enforced: false }, { enforced: true }])('posts kept by 0.31.14 move
   new SqliteCommentStore(db, held);
   expect(db.query('SELECT id, purpose FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer, purpose: 'reply' }, { id: start, purpose: 'acknowledgement' }]);
   expect(db.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND (tbl_name = 'comment_posts' OR type = 'view') ORDER BY name").all()).toEqual([
-    { name: 'comment_completions' }, { name: 'comment_posts' }, { name: 'comment_posts_posted' }, { name: 'comment_run_answer' },
+    { name: 'comment_completions' }, { name: 'comment_posts' }, { name: 'comment_posts_by_key' }, { name: 'comment_posts_posted' }, { name: 'comment_run_answer' },
   ]);
   expect([db.query('PRAGMA foreign_keys').get(), db.query('PRAGMA foreign_key_check').all()]).toEqual([{ foreign_keys: enforced ? 1 : 0 }, []]);
   keepUpdate();
   // Opening it again changes nothing.
   new SqliteCommentStore(db, held);
   expect(db.query('SELECT id FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer }, { id: start }, { id: 'u' }]);
+});
+
+test('a delivered comment stays due through silence and restart, and a late answer cancels a prepared reminder', () => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a'));
+  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'original', at: 1 }));
+  run(() => store.recordTold({ id: original.id, at: 2 }));
+  const pending = (now: number) => run(() => store.remindersDue(now, ['s']));
+  expect(pending(601)).toEqual([]);
+  expect(run(() => store.remindersDue(602, ['other']))).toEqual([]);
+  const ids = new Set([original.id]);
+  for (let index = 1; index <= 5; index++) {
+    const now = 2 + index * 600;
+    expect(pending(now)).toEqual(['a']);
+    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', now })));
+    expect(ids.has(prompt.delivery)).toBeFalse();
+    ids.add(prompt.delivery);
+    expect(run(() => store.remind({ key: 'a', now }))).toEqual(Option.none());
+    expect(pending(now + 1200)).toEqual([]);
+    const reopened = new SqliteCommentStore(db, held);
+    const before = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
+    expect(before.id).toBe(prompt.delivery);
+    expect(before.message).toContain(original.id);
+    expect(run(() => reopened.deliveryEvents(before.id)).map((e) => e.key)).toEqual(['a']);
+    if (index < 5) {
+      expect(run(() => reopened.cancelObsoleteReminder(before.id))).toBeFalse();
+      run(() => reopened.recordTold({ id: before.id, at: now }));
+      continue;
+    }
+    const id = run(() => reopened.addPost({ key: 'a', purpose: 'reply', text: 'Here it is.', at: now + 1 }));
+    expect(run(() => reopened.cancelObsoleteReminder(before.id))).toBeTrue();
+    expect(run(() => reopened.untold(prompt.target))).toEqual(Option.none());
+    run(() => reopened.recordPosted({ id, post: 'answer', url: 'link', at: now + 2 }));
+    expect(pending(now + 86400)).toEqual([]);
+  }
+});
+
+test('old final style refusals recover with reasons and no held files, but withdrawn work stays closed', () => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a', 'b'));
+  const original = run(() => store.prepare({ target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 2 }));
+  run(() => store.withdraw({ id: original.id, keys: ['b'], whole: false, at: 3 }));
+  run(() => store.recordTold({ id: original.id, at: 4 }));
+  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fragment', at: 5 }));
+  run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['write a full sentence'] }, at: 8 }));
+  const reopened = new SqliteCommentStore(db, held);
+  expect(run(() => reopened.remindersDue(607, ['s']))).toEqual([]);
+  expect(run(() => reopened.remindersDue(608, ['s']))).toEqual(['a']);
+  const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', now: 608 })));
+  const delivery = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
+  expect(delivery.message).toContain('write a full sentence');
+  expect(delivery.message).toContain(event('a').url);
+});
+
+test('style returns follow the newest draft of each reply kind, even when corrections race preparation', () => {
+  const { store, files, db, held } = setUp();
+  take(store, listing('1', 'a'));
+  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'ask', at: 2 }));
+  run(() => store.recordTold({ id: original.id, at: 3 }));
+  const target = targetKey(A);
+  const fail = (text: string) => {
+    const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text, at: 4 }));
+    run(() => store.recordStyle({ id, style: { verdict: 'sent back', reasons: ['rewrite'] }, at: 5 }));
+    return id;
+  };
+  const first = fail('🤖: - First draft.');
+  const plan = fail('🤖: **Plan**\n- Rename it.');
+  const next = fail('🤖: - Second draft.');
+  expect(run(() => store.sentBack(target)).map((s) => s.post)).toEqual([plan, next]);
+  expect(fails(() => store.prepare({ target: A, events: [], sentBack: [first], message: 'obsolete', at: 6 }))).toBe(true);
+  const prepared = run(() => store.prepare({ target: A, events: [], sentBack: [plan], message: 'redraft the plan', at: 7 }));
+  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - It works.', at: 8 }));
+  expect(run(() => store.sentBack(target))).toEqual([]);
+  run(() => store.recordPosted({ id: answer, post: 'answer', url: 'url', at: 9 }));
+  const restarted = new SqliteCommentStore(db, held);
+  expect(Option.getOrThrow(run(() => restarted.untold(target)))).toEqual(prepared);
+  expect(run(() => restarted.sentBack(target, prepared.id))).toMatchObject([{ post: plan, draft: '🤖: **Plan**\n- Rename it.' }]);
+  run(() => restarted.recordTold({ id: prepared.id, at: 10 }));
+  expect(run(() => restarted.toDeliver())).toEqual([]);
+  expect([...files.keys()]).toEqual([]);
+});
+
+test('superseded check-ins and a Blocked draft from a previous worker turn never request redrafts', () => {
+  const { store } = approvedPlan();
+  claimed(store);
+  const first = CLAIM_AT + HOUR;
+  const reject = (id: string, at: number) => run(() => store.recordStyle({ id, style: { verdict: 'sent back', reasons: ['rewrite'] }, at }));
+  const outstanding = () => run(() => store.sentBack(targetKey(PROJECT))).map((s) => s.post);
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: first })));
+  const progress = idOf(report(store, workerIs('running', { progress: UPDATE }), first + 1));
+  reject(progress, first + 2);
+  expect(outstanding()).toEqual([progress]);
+  const second = first + 1 + HOUR;
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: second })));
+  expect(outstanding()).toEqual([]);
+  const another = idOf(report(store, workerIs('running', { progress: UPDATE }), second + 1));
+  reject(another, second + 2);
+  expect(outstanding()).toEqual([another]);
+  const blocked = idOf(report(store, workerIs('completed', { blocked: BLOCKED }), second + 3));
+  reject(blocked, second + 4);
+  expect(outstanding()).toEqual([blocked]);
+  report(store, workerIs('running', { run: 'run-2' }), second + 5);
+  expect(outstanding()).toEqual([]);
+  expect(run(() => store.toDeliver())).toEqual([]);
 });

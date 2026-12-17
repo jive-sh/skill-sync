@@ -15,7 +15,6 @@ import { keyOf } from '../key';
 import { acknowledgementLine } from '../protocol';
 import { handOver } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
-import { SENDS_BACK } from '../style';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
 import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
@@ -123,6 +122,32 @@ for (const { name, make, fromBefore } of PLACES) {
     await find(up.folder, up.watch);
     return { ...up, key: keyOfComment(up.t3) };
   };
+  test(`${name}: a lost reminder receipt retries one prompt, then a real reply ends the loop`, async () => {
+    const { watch, t3, key } = await asked();
+    const initial = t3.woken.length;
+    const remind = async () => {
+      await watch.remind();
+      await idle(watch, 'Request missing replies');
+      await deliver(watch);
+    };
+    ahead += 601;
+    t3.faults.push('lost');
+    await remind();
+    expect(t3.woken).toHaveLength(initial + 1);
+    expect(t3.woken.at(-1)!.message).toContain(`skill-sync reply ${key}`);
+    ahead += 120;
+    await deliver(watch);
+    expect(t3.posts.at(-1)!.id).toBe(t3.woken.at(-1)!.id);
+    expect(t3.woken).toHaveLength(initial + 1);
+    ahead += 601;
+    await remind();
+    expect(t3.woken).toHaveLength(initial + 2);
+    expect(await give(watch, key, '- I received your question.')).toHaveProperty('posted');
+    ahead += 3600;
+    await remind();
+    expect(t3.woken).toHaveLength(initial + 2);
+  }, 60_000);
+
   /** A plan posted for a comment, and approved. */
   const approved = async () => {
     const up = await asked('change this');
@@ -489,31 +514,31 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(jev.asked).toEqual([draft, correction]);
   }, 60_000);
 
-  test(`${name}: after ${SENDS_BACK} send-backs, only an explicitly submitted correction that passes is posted`, async () => {
+  test(`${name}: every distinct failed draft goes back with reasons until one correction posts once`, async () => {
     const { place, folder, t3, jev, watch, key } = await asked();
     jev.fragmentsIn.add(FRAGMENT);
-    const drafts = ['Rename it.', 'Rename it now.'].map((change) => `- ${change}\n- ${FRAGMENT}`);
-    for (const draft of drafts) expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
-    const failed = `- Rename it today.\n- ${FRAGMENT}`;
-    const third = await give(watch, key, failed);
-    expect(third).toEqual({ refused: `${SENDS_BACK} drafts were sent back already, and this one still fails the style guide; Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence` });
+    const drafts = ['Rename it.', 'Rename it now.', 'Rename it today.', 'Rename it tomorrow.'].map((change) => `- ${change}\n- ${FRAGMENT}`);
+    for (const draft of drafts) {
+      expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+      await deliver(watch);
+      const request = t3.woken.at(-1)!.message;
+      expect(request).toContain(`Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence`);
+      expect(request).toContain(`> ${draft.split('\n')[0]}`);
+      expect(request).toContain(`skill-sync reply ${key} `);
+      expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('these words were sent back to drafting already') });
+    }
     await deliver(watch);
     await post(watch);
-    expect(await give(watch, key, failed)).toEqual(third);
+    expect(t3.woken.filter((d) => d.message.includes('fails the style guide:\n'))).toHaveLength(drafts.length);
     expect(place.holding('Rename it')).toEqual([]);
-    expect(styles(folder)).toEqual(['sent back', 'sent back', 'not posted']);
-    expect(rows<{ blocked: string }>(folder, "SELECT why AS blocked FROM task_notes WHERE kind = 'blocked'").map((r) => r.blocked)).toEqual([expect.stringContaining('still fails the style guide')]);
-    const stillWrong = `- Rename it tomorrow.\n- ${FRAGMENT}`;
-    expect(await give(watch, key, stillWrong)).toEqual(third);
-    await deliver(watch);
-    expect(t3.woken.map((d) => d.message).join('\n').match(/fails the style guide:\n/g)?.length).toBe(SENDS_BACK);
+    expect(rows(folder, "SELECT why FROM task_notes WHERE kind = 'blocked'")).toEqual([]);
     const correction = '- Rename it.';
     const posted = await give(watch, key, correction);
     expect(posted).toMatchObject({ posted: expect.any(String) });
     expect(await give(watch, key, correction)).toEqual(posted);
     expect(place.holding('Rename it')).toEqual([`🤖: ${correction}`]);
-    expect(jev.asked).toEqual([...drafts, failed, stillWrong, correction]);
-    expect(styles(folder)).toEqual(['sent back', 'sent back', 'not posted', 'not posted', 'passes']);
+    expect(jev.asked).toEqual([...drafts, correction]);
+    expect(styles(folder)).toEqual([...drafts.map(() => 'sent back'), 'passes']);
   }, 60_000);
 
   // ------------------------------------------------------------------------------------------------------ plans
@@ -864,7 +889,7 @@ test("a Doc's comment ids that differ only in case are two comments", async () =
 test('a platform view draws the watch with each of its workflows', async () => {
   const watch = await watchOn({ folder: folderFor(), sources: [docPlace().source()], told: new FakeT3() });
   const view = await Effect.runPromise(watch.platform.view({ now: Date.now() / 1000, top: 'Comment watch' }));
-  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Ask for progress', 'Comment watch']);
+  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Ask for progress', 'Request missing replies', 'Comment watch']);
 });
 
 test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });
@@ -1019,7 +1044,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   const verified = `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.\n- The [checks](https://github.com/example/project/actions/runs/123) passed.`;
   const done = JSON.stringify({ ...result, verified });
   const reply = (text: string) => first.watch.reply({ key, text });
-  for (const text of [verified, done, claim.replace('"project"', '"elsewhere"')]) expect(await reply(text)).toHaveProperty('refused');
+  for (const text of [verified, done.replaceAll(`slack-${key}-1`, `slack-${question}-1`), claim.replace('"project"', '"elsewhere"')]) expect(await reply(text)).toHaveProperty('refused');
   // An internally consistent task, thread and run from the same project can still be for another plan.
   for (const other of [`slack-${question}-1`, `discord-${key}-1`, `slack-${key}-10`, `another-slack-${key}-1`]) {
     expect(await reply(claim.replaceAll(`slack-${key}-1`, other))).toHaveProperty('refused');

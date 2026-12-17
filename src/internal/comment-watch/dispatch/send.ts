@@ -44,7 +44,11 @@ export const send = (deps: DispatchServices) => (delivery: Delivery, items: Read
     const post = (text: string) => Effect.gen(function* () {
       if (Option.isNone(run)) return yield* Effect.fail(failed('a draft came for a delivery that claims no run'));
       const handed = yield* handOver(deps)({ key: run.value.key, text });
-      if (!('id' in handed)) return yield* Effect.fail(failed(`the original draft was refused, no turn was repeated: ${'refused' in handed ? handed.refused : handed.waiting}`));
+      if ('waiting' in handed) return yield* Effect.fail(failed(handed.waiting));
+      if ('refused' in handed) {
+        // The session finished. Re-reading this receipt cannot correct it. Let the next reminder request a fresh draft.
+        yield* store.dispatch.refuseDraft({ delivery: id, key: run.value.key, reason: handed.refused, at: now() });
+      }
       return 'accepted' as const;
     });
     return yield* Dispatched.$match(dispatched, {

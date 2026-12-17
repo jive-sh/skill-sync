@@ -5,7 +5,7 @@ import { MAX_TITLE_WORDS } from './title';
 import { assignment, isWorkerSource, type WorkerSource } from './worker';
 import { isOrderKind, type SourceEvent } from './source/interface';
 import type { SentBack } from './store/interface';
-import { SENDS_BACK, STYLE_GUIDE } from './style';
+import { STYLE_GUIDE } from './style';
 
 const quoted = (text: string) => (text.trim() === '' ? '> (no text)' : text.trim().split('\n').map((line) => `> ${line}`).join('\n'));
 
@@ -55,20 +55,23 @@ const item = (event: DeliveryEvent, i: number): string => {
   ].join('\n');
 };
 
+const workerDraft = (sent: SentBack) => isWorkerSource(sent.event.source) && sent.event.kind === 'plan approved';
+
 const sentBackItem = (sent: SentBack, i: number): string => [
   `${i + 1}. sent back: your reply to ${sent.event.url} fails the style guide:`,
   ...sent.reasons.map((reason) => `- ${reason}`),
   'Your draft:',
   quoted(afterOpening(sent.draft)),
-  ...(isWorkerSource(sent.event.source) && sent.event.kind === 'plan approved' ? [
+  ...(workerDraft(sent) ? [
     ...(sent.owner === undefined ? [] : [`Return this draft to the owning topical thread ${sent.owner}.`]),
     sent.update === 'check-in'
       ? 'Redraft only the bullets of "progress": the watch adds the check-in line above them. Send them in a worker report with fresh state. Do not repeat the work or start.'
       : sent.update === 'blocked'
         ? 'Redraft only the bullets of "blocked": the watch adds the Blocked line above them and the line on how to answer below them. Send them in a worker report with fresh state. Do not repeat the work or start.'
-        : 'Redraft only the verified bullets. Preserve the evidence and resubmit the same worker report with the corrected verified field. Do not repeat the work or start.',
+        : 'Redraft only the verified bullets. Preserve the evidence and submit a worker report with fresh state and the corrected verified field. Do not repeat the work or start.',
   ] : ['As with any reply, the redraft can suggest a title again with "threadTitle".']),
-  `Redraft it and reply with: ${replyWith(sent.event.key)}`,
+  workerDraft(sent) ? `Report the correction with: skill-sync reply ${sent.event.key} <worker report JSON file>`
+    : `Redraft it and reply with: ${replyWith(sent.event.key)}`,
 ].join('\n');
 
 /** One target's message for what was found for it and the drafts sent back to it, oldest first. It never holds the bare tag. */
@@ -95,10 +98,10 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<Delivery
     ...(kinds.has('plan rejected') ? ['- plan rejected: change nothing and post nothing. Their next comment in that conversation is their feedback.'] : []),
     ...(sentBack.length > 0 ? ['- For each draft sent back, fix the issues listed with it. Keep the answer, necessary details and direct links. Preserve any plan heading or "Done in" prefix.'] : []),
     ...(asksForReplies || kinds.has('plan approved') || sentBack.length > 0 ? [
-      `- Follow this style guide. The first ${SENDS_BACK} drafts that fail for a comment come back with reasons. Later drafts that fail are refused without another automatic revision.`,
+      '- Follow this style guide. Every new draft that fails comes back with reasons. Correct it and resubmit it with the same reply key.',
       ...STYLE_GUIDE.map((rule) => `  - ${rule}`),
     ] : []),
-    ...(events.some((e) => e.workerSource !== undefined) ? ['Use JSON for worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
+    ...(events.some((e) => e.workerSource !== undefined) || sentBack.some(workerDraft) ? ['Use JSON for worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
     `Write only your words in the file: the command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,
     '',
     ...events.map(item),

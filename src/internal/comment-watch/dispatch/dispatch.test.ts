@@ -32,7 +32,8 @@ const scratch = () => {
   folders.push(folder);
   return folder;
 };
-const source = docPlace().source();
+const place = docPlace();
+const source = place.source();
 const target = { kind: 'project' as const, id: 'p' };
 const comment = (key: string, root = key): SourceEvent => ({
   key, kind: 'comment', post: key, target, ref: JSON.stringify({ commentId: root }), url: 'https://example.invalid/doc',
@@ -180,7 +181,7 @@ test('a conversation assigned a variant that cannot run here waits, naming why, 
   expect(Option.getOrThrow(await run(() => store.dispatch.original(delivery.id))).dispatched).toBeNull();
 });
 
-test.each(['success', 'timeout', 'wrong session'] as const)('native %s checks only the claimed process after restart', async (mode) => {
+test.each(['success', 'empty draft', 'timeout', 'wrong session'] as const)('native %s checks only the claimed process after restart', async (mode) => {
   const folder = scratch();
   const first = open(folder, fixed('native'));
   await first.take(comment('a'));
@@ -190,7 +191,7 @@ test.each(['success', 'timeout', 'wrong session'] as const)('native %s checks on
 printf '%s\\n' "$@" >> args
 cat > prompt
 ${mode === 'timeout' ? 'exec sleep 10' : ''}
-printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"- I checked the question."}' "${mode === 'wrong session' ? 'other' : '$5'}"
+printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s","result":"${mode === 'empty draft' ? '' : '- I checked the question.'}"}' "${mode === 'wrong session' ? 'other' : '$5'}"
 `, { mode: 0o700 });
   const native = new ClaudeSession({ folder, account: folder, command, timeoutMs: mode === 'timeout' ? 250 : 3000 });
   const told = new FakeT3();
@@ -205,7 +206,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   const restarted = open(folder);
   for (let i = 0; i < 2; i++) {
     const result = await attempt(restarted.store);
-    if (mode === 'success') expect(Result.isSuccess(result) && result.success).toBe('accepted');
+    if (mode === 'success' || mode === 'empty draft') expect(Result.isSuccess(result) && result.success).toBe('accepted');
     else expect(Result.isFailure(result)).toBe(true);
   }
   expect(await run(() => restarted.store.toPost(15))).toHaveLength(mode === 'success' ? 1 : 0);
@@ -216,6 +217,9 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   expect(args).not.toContain('bypassPermissions');
   expect(fs.readFileSync(path.join(folder, 'prompt'), 'utf8')).toBe(delivery.message);
   expect(fs.existsSync(path.join(folder, 'injected'))).toBe(false);
+  if (mode === 'empty draft') {
+    expect(restarted.db.query('SELECT reason FROM comment_draft_refusals').all()).toEqual([{ reason: 'it is empty' }]);
+  }
   if (mode === 'success') {
     await run(() => restarted.store.recordTold({ id: delivery.id, at: 13 }));
     const followUp = open(folder, fixed('off'));
@@ -234,6 +238,54 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
     expect(told.posts).toEqual([]);
   }
 }, 10_000);
+
+test.each(['native', 'harness'] as const)('a confirmed %s refusal survives restart and prompts its own route for a new draft', async (assignment) => {
+  const folder = scratch();
+  const first = open(folder, fixed(assignment));
+  const thread = place.doc.comment({ tab: 't.1', text: 'Which release fixed this?' });
+  place.doc.replyTo(thread, { text: 'Unrelated follow-up' });
+  await first.take({ ...comment('a', thread.commentId), post: `${thread.commentId}/${thread.headPost.postId}` });
+  const original = await first.prepare('a');
+  const turns: Array<{ id: string; session: string; resume: number; message: string }> = [];
+  const session: IDraftingSession = {
+    service: assignment, resumes: assignment === 'native',
+    *turn({ id, run, message, beforeSend }) {
+      yield* beforeSend;
+      turns.push({ id, session: run.session, resume: run.resume, message });
+      return Option.some(turns.length === 1 ? 'Missing bullets.' : '- I will check the release.');
+    },
+    release() {},
+  };
+  const told = new FakeT3();
+  const routes: DispatchRoutes = {
+    outside: new T3Dispatcher(told), unavailable: new Map(),
+    variants: new Map([[assignment, new DraftingDispatcher({ session, sources: [source] })]]),
+  };
+  const attempt = async (store: SqliteCommentStore, delivery: typeof original, at: number) =>
+    Effect.runPromise(send({ store, routes, sources: [source], tag: 'tag', now: () => at })(
+      delivery, await run(() => store.deliveryEvents(delivery.id)), () => {},
+    ));
+  expect(await attempt(first.store, original, 12)).toBe('accepted');
+  const { store } = open(folder, fixed(OUTSIDE));
+  // Tell crashed before recording the delivery. Recover the refused turn without launching it again.
+  expect(await attempt(store, original, 13)).toBe('accepted');
+  expect(await run(() => store.toPost(14))).toEqual([]);
+  await run(() => store.recordTold({ id: original.id, at: 15 }));
+  const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 615 })));
+  const next = open(folder, fixed(OUTSIDE)).store;
+  const delivery = Option.getOrThrow(await run(() => next.untold(reminder.target)));
+  expect(delivery.message).toContain('nonempty bullets');
+  expect(await attempt(next, delivery, 616)).toBe('accepted');
+  expect(await attempt(next, delivery, 617)).toBe('accepted');
+  expect(turns).toHaveLength(2);
+  expect(turns[1]).toMatchObject({ id: reminder.delivery, session: turns[0]!.session, resume: 1 });
+  if (assignment === 'harness') {
+    expect(turns[1]!.message).toContain('Which release fixed this?');
+    expect(turns[1]!.message).not.toContain('Unrelated follow-up');
+  }
+  expect(await run(() => next.toPost(618))).toHaveLength(1);
+  expect(told.posts).toEqual([]);
+});
 
 const metrics = (store: SqliteCommentStore) => Effect.runSync(Effect.provideService(Metric.snapshot, Metric.MetricRegistry, store.metrics.registry));
 

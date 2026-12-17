@@ -13,10 +13,13 @@ import { overlongTitle } from '../title';
 import { replyDurations, threeLinesOf, type ReplyTimeline } from '../workflow/reply-timing';
 import { titleLengthFailure } from '../style';
 import { keyOf, replyId, targetKey } from '../key';
-import { ACKNOWLEDGEMENT, asAgents, isPlan } from '../protocol';
+import { ACKNOWLEDGEMENT, asAgents, isPlan, withoutTag } from '../protocol';
 import { updatesPlan } from '../source/discord-channel/approval';
 import { ACTIVE_POST } from './posts';
-import { AT_WORK, isWorkerSource, progressRequestMessage, recoveryMessage, type Worker, type WorkerReport } from '../worker';
+import { CURRENT_REDRAFT } from './redrafts';
+import { approvalReminderMessage } from '../approval-reminders';
+import { DUE_REMINDERS, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
+import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
@@ -206,14 +209,16 @@ const FIXED = `CASE WHEN p.purpose = 'acknowledgement' THEN 'fixed start message
 /** Whether post `p` is an agent's words, which carry the timing footer as any reply does: a reply, or an update its parent reported. */
 const TIMED = `(p.purpose = 'reply' OR (p.purpose = 'progress' AND (${FIXED}) IS NULL))`;
 
-/** The drafts sent back and in no delivery yet, `c` their events, `p` their posts and `s` their verdicts: a FROM clause and its WHERE. */
+/** Failed drafts, including the originals in a prepared delivery. A retry must see the same inputs under its delivery ID. */
 const SENT_BACK = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOIN comments c ON c.key = p.key WHERE s.verdict = 'sent back'`;
+const PENDING_REDRAFT = `${SENT_BACK} AND s.delivery IS NULL AND ${CURRENT_REDRAFT}`;
 /**
  * Whether delivery `d` is still to be told: not told, not withdrawn whole, and not a request for a check-in that was
  * closed before it was told, which no report could answer any more.
  */
 const UNTOLD = `told_at IS NULL AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.delivery = d.id AND w.whole = 1)
-  AND NOT EXISTS (SELECT 1 FROM comment_progress_requests r WHERE r.delivery = d.id AND r.closed_at IS NOT NULL)`;
+  AND NOT EXISTS (SELECT 1 FROM comment_progress_requests r WHERE r.delivery = d.id AND r.closed_at IS NOT NULL)
+  AND NOT EXISTS (SELECT 1 FROM comment_reminders r WHERE r.delivery = d.id AND r.cancelled_at IS NOT NULL)`;
 /** What an update is kept as: the same words for what it covers, the hour's request or the ended run, are the same post. */
 const updateId = (input: { readonly covers: string; readonly text: string }) => keyOf({ of: input.covers, id: `update\n${input.text}` });
 
@@ -248,7 +253,10 @@ export class SqliteCommentStore implements ICommentStore {
     for (const statement of SCHEMA) db.run(statement);
     allowEveryReplyKind(db);
     allowEveryPurpose(db);
+    db.run("CREATE INDEX IF NOT EXISTS comment_styles_pending ON comment_post_styles (id) WHERE verdict = 'sent back' AND delivery IS NULL");
+    db.run('CREATE INDEX IF NOT EXISTS comment_posts_by_key ON comment_posts (key, purpose)');
     this.metrics = new DispatchMetrics(experiment?.assignments ?? [OUTSIDE]);
+    for (const statement of REMINDER_SCHEMA) db.run(statement);
     this.dispatch = new SqliteDispatch(db, experiment);
     this.settlements = new SqliteSettlements(db);
     this.titles = new SqliteThreadTitles(db);
@@ -257,6 +265,14 @@ export class SqliteCommentStore implements ICommentStore {
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
     this.sql = {
       read: db.query<null, [string, number, number]>('INSERT INTO comment_reads (key, message_at, eyes_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
+      remindersDue: db.query<{ key: string; source: string }, [number]>(`${DUE_REMINDERS} ORDER BY since, key`),
+      reminder: db.query<Reminder, [number, string]>(REMINDER_DETAIL),
+      keepReminder: db.query<null, [string, string, number, number]>('INSERT INTO comment_reminders(delivery,key,sequence,since) VALUES(?,?,?,?)'),
+      exclusiveRun: db.query<{ key: string }, [string]>(`SELECT r.key FROM comment_runs r JOIN comment_dispatches d ON d.delivery = r.delivery
+        JOIN comment_routes route ON route.key = r.key JOIN comment_conversations a ON route.conversation = a.conversation
+        WHERE r.delivery = ? AND a.assignment <> '${OUTSIDE}'`),
+      obsolete: db.query<{ key: string }, [string, number]>(OBSOLETE_REMINDER),
+      unwatched: db.query<{ key: string }, [string, number]>('UPDATE comment_reminders SET cancelled_at = ?2 WHERE delivery = ?1 AND cancelled_at IS NULL RETURNING key'),
       dispatch: db.query<null, [string, number]>('INSERT INTO comment_dispatches (delivery, dispatched_at) VALUES (?, ?) ON CONFLICT (delivery) DO NOTHING'),
       confirmed: db.query<PartReceipt, [string]>('SELECT post, url FROM comment_reply_parts WHERE id = ? ORDER BY part'),
       confirm: db.query<null, [string, number, string, string]>('INSERT INTO comment_reply_parts (id, part, post, url) VALUES (?, ?, ?, ?)'),
@@ -269,6 +285,7 @@ export class SqliteCommentStore implements ICommentStore {
         LEFT JOIN comment_reads r ON r.key = c.key
         JOIN comment_dispatches d ON d.delivery IN (
           SELECT c.delivery UNION ALL
+          SELECT delivery FROM comment_reminders WHERE key = c.key AND cancelled_at IS NULL UNION ALL
           SELECT s.delivery FROM comment_posts draft JOIN comment_post_styles s ON s.id = draft.id
           WHERE draft.key = c.key AND s.verdict = 'sent back'
         )
@@ -288,6 +305,7 @@ export class SqliteCommentStore implements ICommentStore {
       // Each request for the comment: its delivery, and each delivery of a draft of a reply to it sent back to be redrafted.
       requests: db.query<{ at: number }, [string, number]>(`SELECT d.dispatched_at AS at FROM comment_dispatches d WHERE d.delivery IN (
           SELECT c.delivery FROM comments c WHERE c.key = ?1
+          UNION SELECT delivery FROM comment_reminders WHERE key = ?1 AND cancelled_at IS NULL
           UNION SELECT s.delivery FROM comment_posts draft JOIN comment_post_styles s ON s.id = draft.id WHERE draft.key = ?1 AND s.verdict = 'sent back'
         ) AND d.dispatched_at <= ?2 ORDER BY d.dispatched_at`),
       // Each draft an agent handed over for the event: its replies, and the check-ins on its plan's work.
@@ -314,11 +332,14 @@ export class SqliteCommentStore implements ICommentStore {
         `SELECT target_key, MIN(at) AS first FROM (
            SELECT target_key, found_at AS at FROM comments c WHERE found = 'queued' AND delivery IS NULL AND ${DELIVERABLE}
            UNION ALL SELECT target_key, prepared_at AS at FROM comment_deliveries d WHERE ${UNTOLD}
-           UNION ALL SELECT c.target_key, s.checked_at AS at FROM ${SENT_BACK} AND s.delivery IS NULL
+           UNION ALL SELECT c.target_key, s.checked_at AS at FROM ${PENDING_REDRAFT}
          ) GROUP BY target_key ORDER BY first`),
       sentBack: db.query<SentBackRow, [string, string | null]>(`SELECT ${of}, p.id AS post_id, s.reasons, ${UPDATE_KIND} AS update_kind
-        FROM ${SENT_BACK} AND c.target_key = ? AND s.delivery IS ? ORDER BY s.checked_at, s.rowid`),
-      sentBackInDelivery: db.query<{ id: string }, [string, string]>(`UPDATE comment_post_styles SET delivery = ? WHERE id = ? AND verdict = 'sent back' AND delivery IS NULL RETURNING id`),
+        FROM ${SENT_BACK} AND c.target_key = ? AND s.delivery IS ? AND (s.delivery IS NOT NULL OR ${CURRENT_REDRAFT}) ORDER BY s.checked_at, s.rowid`),
+      sentBackInDelivery: db.query<{ id: string }, [string, string]>(`UPDATE comment_post_styles SET delivery = ?1 WHERE id = ?2
+        AND EXISTS (SELECT 1 FROM ${PENDING_REDRAFT} AND p.id = ?2) RETURNING id`),
+      obsoleteDrafts: db.query<{ id: string }, [string | null]>(`SELECT p.id FROM ${SENT_BACK}
+        AND s.delivery IS NULL AND (?1 IS NULL OR p.key = ?1) AND NOT ${CURRENT_REDRAFT}`),
       sentBackTold: db.query<{ id: string }, [string]>('SELECT id FROM comment_post_styles WHERE delivery = ?'),
       addStyle: db.query<null, [string, string, string, number]>('INSERT INTO comment_post_styles (id, verdict, reasons, checked_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
       // The drafts sent back of what post `d` is a draft of: its event's posts of its purpose that cover what it covers, which
@@ -331,7 +352,8 @@ export class SqliteCommentStore implements ICommentStore {
       prepare: db.query<null, [string, string, string, number]>('INSERT INTO comment_deliveries (id, target_key, target, prepared_at) VALUES (?, ?, ?, ?)'),
       untoldOne: db.query<{ id: string }, [string]>('SELECT id FROM comment_deliveries WHERE id = ? AND told_at IS NULL'),
       untold: db.query<DeliveryRow, [string]>(`SELECT id, target FROM comment_deliveries d WHERE target_key = ? AND ${UNTOLD} ORDER BY prepared_at LIMIT 1`),
-      deliveryEvents: db.query<EventRow, [string, string]>(`SELECT ${of} FROM comments c WHERE c.delivery = ?
+      deliveryEvents: db.query<EventRow, [string, string, string]>(`SELECT ${of} FROM comments c WHERE c.delivery = ?
+        UNION SELECT ${of} FROM comments c JOIN comment_reminders m ON m.key = c.key WHERE m.delivery = ?
         UNION SELECT ${of} FROM ${SENT_BACK} AND s.delivery = ?`),
       recoveries: db.query<EventRow & { run: string }, [string]>(`SELECT ${of}, a.run FROM discord_attempts a
         JOIN comments c ON a.key = c.key JOIN comment_deliveries d ON d.target_key = c.target_key
@@ -377,6 +399,8 @@ export class SqliteCommentStore implements ICommentStore {
            SELECT 1 FROM discord_attempts a WHERE a.key = p.key AND a.claimed_at IS NOT NULL AND a.state IN ('running', 'completed')
          ))
          AND ((purpose <> 'progress' AND NOT EXISTS (SELECT 1 FROM discord_attempts a WHERE a.verified_post = p.id))
+           OR EXISTS (SELECT 1 FROM discord_attempts a WHERE a.key = p.key AND a.state = 'completed' AND a.claimed_at IS NULL
+             AND (a.verified_post = p.id OR EXISTS (SELECT 1 FROM comment_updates u WHERE u.id = p.id AND u.kind = 'blocked' AND u.covers = a.run)))
            OR EXISTS (SELECT 1 FROM comment_posts start WHERE start.key = p.key AND start.purpose = 'acknowledgement' AND start.posted_post IS NOT NULL))
          AND NOT EXISTS (SELECT 1 FROM comment_post_styles s WHERE s.id = p.id AND s.verdict <> 'passes') ORDER BY added_at, rowid`),
       posted: db.query<null, [number, string, string, string]>('UPDATE comment_posts SET posted_at = ?, posted_post = ?, posted_url = ? WHERE id = ? AND posted_at IS NULL'),
@@ -400,6 +424,12 @@ export class SqliteCommentStore implements ICommentStore {
       newestThere: db.query<{ kind: string }, [string]>(
         `SELECT n.kind FROM comments e JOIN comments n ON n.source = e.source AND n.ref = e.ref AND n.found = 'queued' WHERE e.key = ? ORDER BY n.rowid DESC LIMIT 1`),
     };
+    this.forgetSuperseded(null);
+  }
+
+  /** Only after commit: a rollback can leave the old draft current. Startup covers a crash between commit and removal. */
+  private forgetSuperseded(key: string | null) {
+    for (const { id } of this.sql.obsoleteDrafts.all(key)) this.held.remove(heldPost(id));
   }
 
   *cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
@@ -575,7 +605,7 @@ export class SqliteCommentStore implements ICommentStore {
 
   *deliveryEvents(id: string) {
     return yield* this.attempt('read the events in a delivery', () => {
-      const rows = this.sql.deliveryEvents.all(id, id);
+      const rows = this.sql.deliveryEvents.all(id, id, id);
       // Recovery is a standalone delivery keyed by the failed run, not the approval's initial delivery.
       if (!rows.length) {
         const failed = this.sql.recoveries.all(id).find((r) => recoveryId(r.key, r.run) === id);
@@ -610,7 +640,7 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *reportWorker({ key, report, tag, at }: { readonly key: string; readonly report: WorkerReport; readonly tag: string; readonly at: number }) {
-    return yield* this.attempt('record the worker', () => this.db.transaction(() => {
+    const kept = yield* this.attempt('record the worker', () => this.db.transaction(() => {
       const { worker, verified, progress, blocked: blockedWords } = report;
       const event = this.sql.event.get(key);
       if (!event || !isWorkerSource(event.source) || !this.sql.assigned.get(key)) return { refused: 'this approval has no delivery' };
@@ -636,8 +666,11 @@ export class SqliteCommentStore implements ICommentStore {
         if (!next || this.sql.bound.get(worker.thread, key, worker.task, worker.run)) return { refused: 'stale or conflicting work assignment' };
       }
       const turnStartedAt = same ? previous.claimed_at : null;
-      if (verified && turnStartedAt === null) return { refused: 'report the running worker before completion' };
-      if (blockedWords !== undefined && turnStartedAt === null) return { refused: 'report the running worker before its Blocked post' };
+      const missingClaim = turnStartedAt === null && !confirmsAssignment({
+        source: event.source, key, report, recovery: worker.attempt > 1 ? this.progress.recoveryFor({ key, attempt: worker.attempt - 1 }) : null,
+      });
+      if (verified && missingClaim) return { refused: 'report the running worker before completion' };
+      if (blockedWords !== undefined && missingClaim) return { refused: 'report the running worker before its Blocked post' };
       if (blockedWords !== undefined && same && previous.verified_post !== null) return { refused: 'this plan has its Done already' };
       const answer = progress !== undefined ? this.progressAnswer({ key, attempt: worker.attempt, turnStartedAt, words: progress, tag })
         : blockedWords !== undefined ? this.blockedAnswer({ run: worker.run, words: blockedWords, tag }) : null;
@@ -666,6 +699,7 @@ export class SqliteCommentStore implements ICommentStore {
         const message = recoveryMessage({ key, url: event.url, worker, delivery });
         this.held.write({ name: heldMessage(delivery), text: message });
         this.sql.prepare.run(delivery, targetKey(decodeTarget(event.target)), event.target, at);
+        this.progress.trackRecovery({ key, attempt: worker.attempt, delivery });
         return { waiting: 'recovery was queued for the owning thread' };
       }
       if (worker.state === 'running') {
@@ -686,6 +720,8 @@ export class SqliteCommentStore implements ICommentStore {
       this.sql.verified.run(worker.run, verified.commit, verified.evidence, id, key, worker.attempt);
       return { id };
     }).immediate());
+    yield* this.attempt('release superseded drafts', () => this.forgetSuperseded(key));
+    return kept;
   }
 
   /**
@@ -754,8 +790,50 @@ export class SqliteCommentStore implements ICommentStore {
     for (const { id } of this.sql.refuseCheckIns.all('the worker turn ended before this check-in was posted', key)) this.held.remove(heldPost(id));
   }
 
+  *remindersDue(now: number, sources: ReadonlyArray<string>) {
+    return yield* this.attempt('list unanswered deliveries', () =>
+      this.sql.remindersDue.all(now).filter((r) => sources.includes(r.source)).map((r) => r.key));
+  }
+
+  *remind({ key, now, tag }: Parameters<ICommentStore['remind']>[0]) {
+    return yield* this.attempt('request a missing reply', () => this.db.transaction(() => {
+      const due = this.sql.reminder.get(now, key);
+      const event = this.sql.event.get(key);
+      if (!due || !event || this.sql.untold.get(due.target_key)) return Option.none();
+      const delivery = keyOf({ of: key, id: `reminder-${due.sequence}` });
+      const { original } = due;
+      const request = event.kind === 'plan approved' && isWorkerSource(event.source)
+        ? approvalReminderMessage({ key, source: event.source, url: event.url, original, delivery, worker: this.sql.worker.get(key) })
+        : [
+          `The ${event.kind} at ${event.url} still needs a reply. Original delivery ${original}, post ${event.post}, reply key ${key}.`,
+          'Return to the same conversation and owner. Read the original request and existing replies. Do not start duplicate work or repeat a posted answer.',
+          event.kind === 'plan approved' ? 'Check the already approved work and supply its verified result.'
+            : 'Preserve the original instructions. This reminder grants no approval to make changes.',
+          `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence.`,
+        ].join('\n');
+      const reasons = due.reasons === null ? [] : decodePosts(due.reasons);
+      const text = [request, ...reasons, ...(due.refusal === null ? [] : [due.refusal])].join('\n');
+      this.sql.prepare.run(delivery, due.target_key, event.target, now);
+      this.sql.keepReminder.run(delivery, key, due.sequence, due.since);
+      this.dispatch.claim(delivery);
+      this.held.write({ name: heldMessage(delivery), text: tag ? withoutTag({ text, tag }) : text });
+      return Option.some({ target: due.target_key, delivery });
+    }).immediate());
+  }
+
+  *cancelObsoleteReminder(id: string, now = Date.now() / 1000, unwatched = false) {
+    return yield* this.attempt('check a queued reminder', () => {
+      const cancelled = this.db.transaction(() => {
+        if (this.sql.exclusiveRun.get(id)) return false;
+        return (unwatched ? this.sql.unwatched : this.sql.obsolete).get(id, now) !== null;
+      }).immediate();
+      if (cancelled) this.held.remove(heldMessage(id));
+      return cancelled;
+    });
+  }
+
   *askForProgress({ key, now }: { readonly key: string; readonly now: number }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError> {
-    return yield* this.attempt('ask for progress', () => this.db.transaction(() => {
+    const kept = yield* this.attempt('ask for progress', () => this.db.transaction(() => {
       const due = this.progress.dueFor({ key, now });
       const event = this.sql.event.get(key);
       const worker = this.sql.worker.get(key);
@@ -767,6 +845,8 @@ export class SqliteCommentStore implements ICommentStore {
       this.progress.ask({ id: delivery, key, attempt: worker.attempt, at: now });
       return Option.some({ delivery, target });
     }).immediate());
+    yield* this.attempt('release superseded drafts', () => this.forgetSuperseded(key));
+    return kept;
   }
 
   *fallBackProgress({ key, tag, now }: { readonly key: string; readonly tag: string; readonly now: number }): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
@@ -796,6 +876,7 @@ export class SqliteCommentStore implements ICommentStore {
       }
       return { id: this.keepPost(input) };
     }).immediate());
+    yield* this.attempt('release superseded drafts', () => this.forgetSuperseded(input.key));
     if ('taken' in kept) return yield* Effect.fail(new ReplyKindTaken({ plain: kept.taken }));
     return kept.id;
   }

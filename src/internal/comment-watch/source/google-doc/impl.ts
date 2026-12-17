@@ -160,6 +160,25 @@ export class GoogleDocSource implements ICommentSource {
     };
   }
 
+  /** Only an open discussion in the last successful read can need a reminder. Recheck the exact addressed post, since a
+   * person can edit out the tag or move the discussion to a different project's tab after the original delivery. */
+  acceptsReminder(event: Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'>): boolean {
+    const ref = Schema.decodeUnknownOption(Ref)(event.ref);
+    if (this.last === null || Option.isNone(ref) || event.target.kind !== 'project') return false;
+    const { doc, tabOf, covering } = this.last;
+    const { commentId } = ref.value;
+    const tab = tabOf.get(commentId);
+    if (tab === undefined || !tabIds(doc).includes(tab)) return false;
+    const listed = covering.get(tab);
+    if (this.set.tabs.find((t) => t.tab === listed)?.project !== event.target.id) return false;
+    const thread = doc.comments?.find((t) => t.commentId === commentId);
+    if (!thread || thread.status === 'RESOLVED' || event.key !== keyOf({ of: this.id, id: event.post })) return false;
+    return this.readingsOf(postsOf(thread)).some((reading) => {
+      if (reading.kind === 'reaction verdict' || `${commentId}/${reading.post.post.postId}` !== event.post) return false;
+      return event.kind === (reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment');
+    });
+  }
+
   /** Whether an agent of this account has replied after a post: anything it wrote in the thread after it, but a 👀 or a "...". */
   private isReplied(posts: ReadonlyArray<Post>, i: number): boolean {
     return posts.slice(i + 1).some((p) => p.author?.me === true && isAgents(p.content ?? '') && !isReceipt(p.content ?? ''));

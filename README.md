@@ -892,7 +892,8 @@ home folder, as the dashboard names accounts, or an absolute path) and the model
 
 Where the file names none, the daemon writes, as it starts, the order the machine ran in before: Claude on the account
 skill refinement works from, the machine's other Claude accounts, then Codex where its CLI is installed. From then on the
-file is the only source of the order. The daemon reads it when it starts, and the comment watch whenever it starts again
+file is the only source of the order. A machine with no such account gets none written, and an empty order runs no agent
+step: the comment watch still finds, delivers and posts, and Find lesson and skill refinement wait for a subscription. The daemon reads it when it starts, and the comment watch whenever it starts again
 on a watch command. A subscription whose CLI is not installed is left out; a key misspelled or an entry missing a field
 is refused, and the comment watch and skill refinement say why.
 `~/.jive/skill-sync-token.json` holds this machine's token while it is signed in. It is an ordinary file,

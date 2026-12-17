@@ -26,14 +26,19 @@ test('the order is read as the settings give it, first choice first', async () =
 });
 
 test.each([
-  { name: 'no order at all', listed: undefined, why: 'names no inferenceSubscriptions' },
-  { name: 'an empty order', listed: [], why: 'inferenceSubscriptions in' },
+  { name: 'no order at all', settings: {} },
+  { name: 'an empty order', settings: { [SUBSCRIPTIONS_KEY]: [] } },
+])('$name is no subscription: every agent step waits for one', async ({ settings }) => {
+  expect(await Effect.runPromise(readInferenceSubscriptions(settingsFile(settings)))).toEqual([]);
+});
+
+test.each([
   { name: 'a provider skill-sync has no CLI for', listed: [{ provider: 'gemini', account: '.gemini', model: 'm' }], why: 'inferenceSubscriptions in' },
   { name: 'an account that is a path into the home folder', listed: [{ provider: 'claude', account: 'work/.claude', model: 'm' }], why: 'a folder name in the home folder' },
   { name: 'a misspelled key', listed: [{ provider: 'claude', acount: '.claude', model: 'm' }], why: 'inferenceSubscriptions in' },
   { name: 'no model', listed: [{ provider: 'claude', account: '.claude' }], why: 'inferenceSubscriptions in' },
 ])('$name is refused, with why', async ({ listed, why }) => {
-  const file = settingsFile(listed === undefined ? {} : { [SUBSCRIPTIONS_KEY]: listed });
+  const file = settingsFile({ [SUBSCRIPTIONS_KEY]: listed });
   const failure = await Effect.runPromise(Effect.flip(readInferenceSubscriptions(file)));
   expect(failure).toContain(why);
 });
@@ -52,11 +57,11 @@ test('where the settings name no order, the order the machine ran in is written 
   expect(discovered).toBe(1);
 });
 
-test('a machine with no account to run on gets no order written, and says why', async () => {
+test('a machine with no account to run on gets no order written, so the order is written once it has one', async () => {
   const file = settingsFile({ endpoint: 'https://skill-sync.jive.sh' });
-  const failure = await Effect.runPromise(Effect.flip(ensureInferenceSubscriptions({ file, discovered: () => [] })));
-  expect(failure).toBe('this machine has no Claude or Codex account to run agent steps on');
+  expect(await Effect.runPromise(ensureInferenceSubscriptions({ file, discovered: () => [] }))).toEqual({ subscriptions: [], written: false });
   expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ endpoint: 'https://skill-sync.jive.sh' });
+  expect(await Effect.runPromise(ensureInferenceSubscriptions({ file, discovered: () => CODEX_FIRST }))).toEqual({ subscriptions: CODEX_FIRST, written: true });
 });
 
 test('the order before the setting: the account skill refinement works from, the other Claude accounts, then Codex where installed', () => {

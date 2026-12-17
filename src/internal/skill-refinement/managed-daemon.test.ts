@@ -141,16 +141,23 @@ test.skipIf(process.platform === 'win32')("the organization's refusal of a take 
   }
 }, 20_000);
 
+/** The settings file a started runner reads its order of subscriptions from: Claude on the fixture's account. */
+const settingsIn = (home: string) => {
+  mkdirSync(join(home, '.jive'), { recursive: true });
+  writeFileSync(join(home, '.jive', 'skill-sync.json'), JSON.stringify({ inferenceSubscriptions: [{ provider: 'claude', account: '.claude', model: 'fixture-claude' }] }));
+};
+
 test('a fresh skill copy starts its legacy intake when managed grants are unavailable', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-fresh-'));
   const skill = join(home, '.claude', 'skills', 'autonomous-skill-refinement');
   mkdirSync(skill, { recursive: true });
   writeFileSync(join(skill, 'SKILL.md'), 'Fixture skill');
+  settingsIn(home);
   const service = JSON.stringify(join(import.meta.dir, 'service.ts'));
   const child = Bun.spawn([process.execPath, '-e', [
     'import { startSkillRefinement } from ' + service + ';',
     'await startSkillRefinement({',
-    "  home: process.env.HOME, claudeCommand: 'unused', syncedSkills: async () => [],",
+    "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: 'unused', syncedSkills: async () => [],",
     "  managed: { signal: new AbortController().signal, connect: async () => { throw new Error('no grant'); },",
     "    workOnce: async () => { throw new Error('no connection'); } },",
     '  onState: async state => {',
@@ -182,12 +189,13 @@ test('a managed turn that takes a step says so in the log, and an idle turn says
   const skill = join(home, '.claude', 'skills', 'autonomous-skill-refinement');
   mkdirSync(skill, { recursive: true });
   writeFileSync(join(skill, 'SKILL.md'), 'Fixture skill');
+  settingsIn(home);
   const service = JSON.stringify(join(import.meta.dir, 'service.ts'));
   const child = Bun.spawn([process.execPath, '-e', [
     'import { startSkillRefinement } from ' + service + ';',
     "const turns = [{ worked: false }, { worked: true }, { worked: true, installedTask: 'task-1' }];",
     'await startSkillRefinement({',
-    "  home: process.env.HOME, claudeCommand: 'unused', syncedSkills: async () => [],",
+    "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: 'unused', syncedSkills: async () => [],",
     '  managed: { signal: new AbortController().signal,',
     "    connect: async () => ({ deployment: new URL('https://fixture.convex.cloud/'), site: new URL('https://fixture.convex.site'),",
     "      workToken: async () => 'fixture', intakeToken: async () => 'fixture' }),",

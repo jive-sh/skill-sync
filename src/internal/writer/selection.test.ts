@@ -29,7 +29,7 @@ function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed o
   mkdirSync(scratch);
   const claude = options.claude === undefined ? undefined : claudeWriter({
     claudeCommand: commandIn(home, 'claude', `
-if [ "$1" = auth ]; then printf '%s\\n' '${options.claude === 'signed out' ? '{"loggedIn":false}' : '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org"}'}'; exit 0; fi
+if [ "$1" = auth ]; then printf '%s\\n' '${options.claude === 'signed out' ? '{"loggedIn":false}' : '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org","orgId":"org-fixture","subscriptionType":"max"}'}'; exit 0; fi
 if [ "$2" = /usage ]; then printf '%s\\n' '${options.claude === 'full' ? 'Current week (all models): 100% used · resets 6am (UTC)' : 'Current session: 2% used'}'; exit 0; fi
 if [ '${options.claude}' = 'partial' ] && [ "$(cat)" = candidate ]; then
 printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets 6am (UTC)","total_cost_usd":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}'

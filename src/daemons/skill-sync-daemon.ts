@@ -826,6 +826,7 @@ const ensured = Effect.runSync(Effect.result(ensureInferenceSubscriptions({
 })));
 if (ensured._tag === "Failure") console.error(`inference subscriptions: ${ensured.failure}`);
 else if (ensured.success.written) console.log(`inference subscriptions: none were set, so ${CONFIG_PATH} now names the order this machine ran in: ${describeSubscriptions(ensured.success.subscriptions)}`);
+else if (ensured.success.subscriptions.length === 0) console.log(`inference subscriptions: ${CONFIG_PATH} names none, and this machine has no Claude or Codex account: every agent step waits for one`);
 startSkillRefinement({
   home: homedir(),
   settingsFile: CONFIG_PATH,

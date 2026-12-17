@@ -302,6 +302,7 @@ test.each([
   { name: '"yes"', text: '@clanker FEEDBACK: yes' },
   { name: 'a 👍', text: '@clanker FEEDBACK: 👍' },
   { name: '"yes" with the tag in capitals', text: '@Clanker FEEDBACK: Yes!' },
+  { name: 'the APPROVED command', text: '@clanker FEEDBACK: APPROVED' },
 ])('explicit feedback of $name is never a verdict, so it approves no plan', ({ text }) => {
   expect(verdictOfText({ text, tag: TAG })).toBeNull();
   expect(read([agent({ post: 'plan', text: PLAN }), person({ post: 'feedback', text })])).toEqual([comment({ post: 'feedback', pendingPlan: 'plan' })]);

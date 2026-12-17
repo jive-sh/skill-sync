@@ -863,7 +863,7 @@ test("a Doc's comment ids that differ only in case are two comments", async () =
 test('a platform view draws the watch with each of its workflows', async () => {
   const watch = await watchOn({ folder: folderFor(), sources: [docPlace().source()], told: new FakeT3() });
   const view = await Effect.runPromise(watch.platform.view({ now: Date.now() / 1000, top: 'Comment watch' }));
-  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Comment watch']);
+  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Comment watch']);
 });
 
 test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });

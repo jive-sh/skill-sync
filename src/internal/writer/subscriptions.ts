@@ -19,7 +19,7 @@ export const InferenceSubscriptionSetting = Schema.Struct({
 });
 export type InferenceSubscriptionSetting = typeof InferenceSubscriptionSetting.Type;
 
-const Subscriptions = Schema.NonEmptyArray(InferenceSubscriptionSetting);
+const Subscriptions = Schema.Array(InferenceSubscriptionSetting);
 const decodeSubscriptions = Schema.decodeUnknownEffect(Subscriptions, { onExcessProperty: 'error' });
 const formatIssue = SchemaIssue.makeFormatterDefault();
 
@@ -39,24 +39,29 @@ const readFile = (file: string) => Effect.try({
   catch: (cause) => `${file} could not be read: ${String(cause)}`,
 });
 
-/** The configured order, or why it can't be used. */
+/**
+ * The configured order, or why it can't be used. None where the settings name none: a machine with no account to run on,
+ * whose watch still finds, delivers and posts while every agent step waits for a subscription.
+ */
 export const readInferenceSubscriptions = (file: string): Effect.Effect<ReadonlyArray<InferenceSubscriptionSetting>, string> => Effect.gen(function* () {
   const raw = yield* readFile(file);
   const listed = typeof raw === 'object' && raw !== null && SUBSCRIPTIONS_KEY in raw ? (raw as Record<string, unknown>)[SUBSCRIPTIONS_KEY] : undefined;
-  if (listed === undefined) return yield* Effect.fail(`${file} names no ${SUBSCRIPTIONS_KEY}: the daemon writes them as it starts`);
+  if (listed === undefined) return [];
   return yield* Effect.mapError(decodeSubscriptions(listed), (e) => `${SUBSCRIPTIONS_KEY} in ${file}: ${formatIssue(e.issue)}`);
 });
 
 /**
  * The configured order, after writing `discovered` as the order where the settings name none yet: so a machine keeps the
  * order it ran in before the setting existed, and that order is configuration from then on, edited in the file. Writes
- * only that key, replacing the file atomically with its mode kept.
+ * only that key, replacing the file atomically with its mode kept, and nothing where nothing was discovered, so a machine
+ * that has an account later gets its order then.
  */
 export const ensureInferenceSubscriptions = (input: { readonly file: string; readonly discovered: () => ReadonlyArray<InferenceSubscriptionSetting> }): Effect.Effect<{ readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>; readonly written: boolean }, string> => Effect.gen(function* () {
   const raw = yield* readFile(input.file);
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return yield* Effect.fail(`${input.file} is not a JSON object`);
   if (SUBSCRIPTIONS_KEY in raw) return { subscriptions: yield* readInferenceSubscriptions(input.file), written: false };
-  const subscriptions = yield* Effect.mapError(decodeSubscriptions(input.discovered()), () => 'this machine has no Claude or Codex account to run agent steps on');
+  const subscriptions = input.discovered();
+  if (subscriptions.length === 0) return { subscriptions, written: false };
   yield* Effect.try({
     try: () => {
       const temporary = `${input.file}.${randomUUID()}`;

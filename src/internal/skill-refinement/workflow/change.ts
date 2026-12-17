@@ -13,6 +13,7 @@
 import { AgentStep } from '@jive-sh/workflow-platform';
 import { Effect, Result, Schema } from 'effect';
 import { Jev, type YesNoQuestion } from '../../jev/interface';
+import { namesOnStep } from '../../writer/step-spend';
 import { caseSummary, readCases, retireCase } from '../evals/cases';
 import {
   applyChange, danglingPointers, outlineOf, sectionsChangedBy, sentencesRemovedBy, shaOf, SkillFiles, textsAfter, totalWords, words,
@@ -93,15 +94,6 @@ export const skillsContext = (input: { readonly now: SkillsNow; readonly first: 
     } else outlined.push(outlineOf({ skill, text }));
   }
   return [...whole, ...(outlined.length === 0 ? [] : [`The other synced skills, too long to give whole here, by description and sections (edit them only by text you can quote):\n${outlined.join('\n')}`])].join('\n\n');
-};
-
-const stepModels = new WeakMap<object, Set<string>>();
-/** Every model a step's record names, with this one. */
-export const namesOnStep = (step: object, model: string) => {
-  const names = stepModels.get(step) ?? new Set<string>();
-  names.add(model);
-  stepModels.set(step, names);
-  return [...names].join(', ');
 };
 
 export const recordJevSpend = (id: string, model: string, inputTokens: number, outputTokens: number) => Effect.flatMap(AgentStep, (step) => Effect.sync(() => {

@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FakeJev } from '../fakes/fake-jev.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
+import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
 import { keyOf } from '../key';
 import { acknowledgementLine } from '../protocol';
@@ -22,6 +23,7 @@ import type { ICommentSource } from '../source/interface';
 import { KEPT_OPEN } from '../source/kept-open';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
+import type { HandOverFeedback } from './feedback';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `comment-watch-${Date.now().toString(36)}`);
 type Watch = ReturnType<typeof makeCommentWatch>;
@@ -36,8 +38,15 @@ afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 let folders = 0;
 const folderFor = () => { folders += 1; return path.join(root, String(folders)); };
-const watchOn = async (input: { readonly folder: string; readonly sources: ReadonlyArray<ICommentSource>; readonly told: FakeT3; readonly jev?: FakeJev }): Promise<Watch> => {
-  const watch = makeCommentWatch({ ...input, jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead });
+const watchOn = async (input: {
+  readonly folder: string; readonly sources: ReadonlyArray<ICommentSource>; readonly told: FakeT3; readonly jev?: FakeJev;
+  readonly writer?: FakeWriter; readonly handOverFeedback?: HandOverFeedback;
+}): Promise<Watch> => {
+  const watch = makeCommentWatch({
+    ...input, jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead,
+    writer: input.writer ?? new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
+    handOverFeedback: input.handOverFeedback ?? refinementIntake(path.join(input.folder, 'refinement')).handOver,
+  });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   return watch;
@@ -1135,3 +1144,92 @@ test('a title suggested with a Confluence reply is taken, posted without it, and
   expect(rows(folder, 'SELECT suggestion, outcome FROM comment_title_suggestions')).toEqual([{ suggestion: '', outcome: KEPT }]);
   expect(site.requests.length).toBe(requests);
 }, 60_000);
+
+for (const { name, make } of PLACES) {
+  /** A comment answered with a plan, posted and read back, on a watch whose agent step answers with `lesson`. */
+  const planned = async (input: { readonly lesson?: string | null; readonly losesAnswers?: number } = {}) => {
+    const place = make();
+    const folder = folderFor();
+    const t3 = new FakeT3();
+    const writer = new FakeWriter(() => JSON.stringify({ lesson: input.lesson ?? null }));
+    const refinement = refinementIntake(path.join(folder, 'refinement'), input.losesAnswers === undefined ? {} : { losesAnswers: input.losesAnswers });
+    const watch = await watchOn({ folder, sources: [place.source()], told: t3, writer, handOverFeedback: refinement.handOver });
+    await find(folder, watch);
+    place.later();
+    place.comment('rename the tab');
+    await find(folder, watch);
+    expect(await give(watch, keyOfComment(t3), RENAME_PLAN)).toMatchObject({ posted: expect.any(String) });
+    place.later();
+    await find(folder, watch);
+    return { place, folder, t3, writer, refinement, watch };
+  };
+  /** One run of Hand over feedback, waited for to its end. */
+  const handOverFeedback = async (watch: Watch) => { await watch.handOverFeedback(); await idle(watch, 'Hand over feedback'); };
+  const finished = (folder: string) => rows<{ outcome: string }>(folder, 'SELECT outcome FROM comment_feedback WHERE finished_at IS NOT NULL ORDER BY rowid').map((r) => r.outcome);
+
+  test(`${name}: explicit feedback is handed to skill refinement once, as the words after the marker, with no agent asked, and approves nothing`, async () => {
+    const up = await planned();
+    up.place.post('rename the tab', '@clanker FEEDBACK: yes, always link the failing run');
+    up.place.later();
+    await find(up.folder, up.watch);
+    await handOverFeedback(up.watch);
+    expect(await up.refinement.items()).toEqual([{ id: expect.stringMatching(/-explicit-feedback-[0-9a-f]{24}$/), text: 'yes, always link the failing run' }]);
+    expect(up.writer.requests).toEqual([]);
+    const told = up.t3.woken.map((d) => d.message).join('\n');
+    expect(told).toContain('handed to skill refinement by the watch');
+    expect(told).not.toContain('plan approved');
+    expect(up.place.holding('Plan is approved')).toEqual([]);
+    // Read again and handed over again, it makes no second item.
+    await find(up.folder, up.watch);
+    await handOverFeedback(up.watch);
+    expect(await up.refinement.items()).toHaveLength(1);
+  }, 60_000);
+
+  test(`${name}: a comment on the pending plan without the marker goes to Find lesson, and only the lesson is handed over`, async () => {
+    const lesson = 'Ask which name to use before planning a rename.';
+    const up = await planned({ lesson });
+    up.place.reply('rename the tab', 'use the name the team chose in the design doc');
+    up.place.later();
+    await find(up.folder, up.watch);
+    await handOverFeedback(up.watch);
+    expect(await up.refinement.items()).toEqual([{ id: expect.stringMatching(/-plan-lesson-[0-9a-f]{24}$/), text: lesson }]);
+    expect(up.writer.requests).toHaveLength(1);
+    const [asked] = up.writer.requests;
+    expect(asked!.system).toContain('Leave out every name of a person, company, product, repository');
+    expect(asked!.prompt).toContain('I will rename the tab.');
+    expect(asked!.prompt).toContain('use the name the team chose in the design doc');
+    expect(up.t3.woken.map((d) => d.message).join('\n')).toContain('the watch hands any lesson in it for other work to skill refinement itself');
+  }, 60_000);
+
+  test(`${name}: a comment with no reusable lesson hands nothing over, and a comment on no pending plan never reaches Find lesson`, async () => {
+    const up = await planned({ lesson: null });
+    up.place.reply('rename the tab', 'thanks, that looks right');
+    up.place.comment('what time is it?');
+    up.place.later();
+    await find(up.folder, up.watch);
+    await handOverFeedback(up.watch);
+    expect(await up.refinement.items()).toEqual([]);
+    expect(up.writer.requests).toHaveLength(1);
+    expect(finished(up.folder)).toEqual(['no reusable lesson']);
+  }, 60_000);
+
+  test(`${name}: a hand-over whose answer was lost is retried onto the item it made, and the lesson is not looked for again`, async () => {
+    const lesson = 'Confirm the target before planning a rename.';
+    const up = await planned({ lesson, losesAnswers: 1 });
+    up.place.reply('rename the tab', 'no, the other tab');
+    up.place.post('rename the tab', '@clanker FEEDBACK: say which tab a plan changes');
+    up.place.later();
+    await find(up.folder, up.watch);
+    // The first hand-over puts its item in, and its answer is lost: that comment rests until the next turn.
+    await handOverFeedback(up.watch);
+    expect(finished(up.folder)).toEqual([]);
+    await handOverFeedback(up.watch);
+    expect(finished(up.folder)).toHaveLength(1);
+    // The next turn hands it over again, onto the item its first try made.
+    ahead += 60;
+    await handOverFeedback(up.watch);
+    expect(finished(up.folder)).toHaveLength(2);
+    expect((await up.refinement.items()).map((i) => i.text).sort()).toEqual([lesson, 'say which tab a plan changes']);
+    expect(up.writer.requests).toHaveLength(1);
+  }, 60_000);
+}

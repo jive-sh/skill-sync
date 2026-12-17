@@ -5,6 +5,7 @@ import { SqliteDispatch } from './dispatch';
 import { DispatchMetrics } from '../dispatch/metrics';
 import type { Assignment, DispatchFlag } from '../dispatch/flag';
 import { SqliteSettlements } from './settlements';
+import { SqliteFeedback } from './feedback';
 import { SqliteThreadTitles } from './titles';
 import { overlongTitle } from '../title';
 import { replyDurations, threeLinesOf, type ReplyTimeline } from '../workflow/reply-timing';
@@ -159,6 +160,7 @@ export class SqliteCommentStore implements ICommentStore {
   readonly dispatch: SqliteDispatch;
   readonly titles: SqliteThreadTitles;
   readonly settlements: SqliteSettlements;
+  readonly feedback: SqliteFeedback;
   private readonly sql;
 
   constructor(private readonly db: Database, private readonly held: IHeld, flag?: DispatchFlag) {
@@ -168,6 +170,7 @@ export class SqliteCommentStore implements ICommentStore {
     this.dispatch = new SqliteDispatch(db, flag);
     this.settlements = new SqliteSettlements(db);
     this.titles = new SqliteThreadTitles(db);
+    this.feedback = new SqliteFeedback(db, held);
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
     this.sql = {
       read: db.query<null, [string, number, number]>('INSERT INTO comment_reads (key, message_at, eyes_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
@@ -319,6 +322,7 @@ export class SqliteCommentStore implements ICommentStore {
           if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
           if (event.discordPlan !== undefined) this.sql.keepPendingPlan.run(row.key, event.discordPlan);
           this.settlements.place({ key: row.key, source, conversation: listed.conversation });
+          this.feedback.capture({ event, at });
         }
       }
       for (const signal of listing.settles) this.settlements.capture({ source, signal, at });

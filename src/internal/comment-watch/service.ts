@@ -1,11 +1,12 @@
 /**
  * THE COMMENT WATCH'S RUNNER: hosts its workflows' engine inside the skill-sync daemon, on a machine whose settings name
- * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts. Deliver, Post and Settle
- * run while something waits in their queues: one run of each at a time, the next as the last ends.
+ * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts. Deliver, Post,
+ * Settle, Review thread title and Hand over feedback run while something waits in their queues: one run of each at a time,
+ * the next as the last ends.
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import {
-  describeFailure, newRunId, oneTurnAtATime, queueOrder, SET_WORKFLOW_RUNS_SQL, START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
+  describeFailure, newRunId, oneTurnAtATime, queueOrder, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL, START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
 } from '@jive-sh/workflow-platform';
 import { Database } from 'bun:sqlite';
 import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe } from 'effect';
@@ -15,7 +16,10 @@ import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { writerJev } from '../jev/writer';
+import type { IWriter } from '../writer/interface';
 import { liveWriters } from '../writer/live';
+import { unavailable } from '../writer/selection';
+import { describeSubscriptions, readInferenceSubscriptions } from '../writer/subscriptions';
 import { locateSkillCopy } from '../skill-refinement/paths';
 import { OfrepDispatchFlag, type DispatchFlag } from './dispatch/flag';
 import { ClaudeSession, type NativeSession } from './dispatch/native';
@@ -31,6 +35,7 @@ import { sourcesOf } from './source/sources';
 import { SqliteCommentStore } from './store/impl';
 import { defineCommentWatch } from './workflow/comment-watch';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
+import { FEEDBACK_WORKFLOW, handOverWith, type HandOverFeedback } from './workflow/feedback';
 import { FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
 import { SETTLE_WORKFLOW } from './workflow/settle';
@@ -53,12 +58,19 @@ const CryptoLive = Layer.succeed(Crypto.Crypto, Crypto.make({
   digest: (algorithm, data) => Effect.promise(async () => new Uint8Array(await globalThis.crypto.subtle.digest(algorithm, new Uint8Array(data)))),
 }));
 
-/** One run of each at a time: a read overlapping the last would only read the same stretch twice. Set once, never changed here. */
+/**
+ * One run of each at a time: a read overlapping the last would only read the same stretch twice. Hand over feedback, the one
+ * workflow with an agent step, also starts at one agent. Set once, never changed here.
+ */
 const ensureLimits = (folder: string) => {
   const db = new Database(watchDatabase(folder), { create: true });
   try {
     db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW]) if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) === null) db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
+    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW]) {
+      if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) !== null) continue;
+      db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
+      if (workflow === FEEDBACK_WORKFLOW) db.query(SET_WORKFLOW_BUDGET_SQL).run(workflow, 1, Date.now() / 1000);
+    }
   } finally {
     db.close();
   }
@@ -73,11 +85,16 @@ export const makeCommentWatch = (input: {
   readonly native?: NativeSession;
   /** What judges each reply against the style guide. */
   readonly jev: IJev;
+  /** The inference subscriptions in their configured order, and what a step's record names as their model. */
+  readonly writer: IWriter;
+  readonly writerModel: string;
+  /** Skill refinement's intake, which Hand over feedback gives each comment's feedback to. */
+  readonly handOverFeedback: HandOverFeedback;
   readonly tag: string;
   /** Unix seconds; a test gives its own clock. */
   readonly now?: () => number;
 }) => {
-  const { folder, sources, told, jev, tag } = input;
+  const { folder, sources, told, jev, tag, writer, writerModel } = input;
   const platform = commentWatchPlatform(folder);
   ensureLimits(folder);
   const database = new Database(watchDatabase(folder));
@@ -96,7 +113,7 @@ export const makeCommentWatch = (input: {
   const resting = new Recent(REST_SECONDS);
   const onQueued = () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); };
   const watch = defineCommentWatch({
-    platform, sources, store, jev, told, tag, now, onQueued,
+    platform, sources, store, jev, told, tag, now, onQueued, writer, writerModel, handOver: input.handOverFeedback,
     ...(input.native ? { native: input.native } : {}),
     rests: (item) => { resting.mark({ item, now: now() }); },
     wake: (target) => { resting.forget(target); onQueued(); },
@@ -133,6 +150,7 @@ export const makeCommentWatch = (input: {
   const post = keepGoing(POST_WORKFLOW, 'posts to make', () => Effect.gen(() => store.toPost(now())));
   const settle = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(() => store.settlements.pending()));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
+  const handOverRuns = keepGoing(FEEDBACK_WORKFLOW, 'comments with feedback', () => Effect.gen(() => store.feedback.pending()));
 
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
   const reply = async (words: { readonly key: string; readonly text: string }): Promise<Replied> => {
@@ -161,6 +179,7 @@ export const makeCommentWatch = (input: {
     }))),
     settle: () => whileRunning(settle),
     reviewTitle: () => whileRunning(reviewTitle),
+    handOverFeedback: () => whileRunning(handOverRuns),
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
       stopped = true;
@@ -204,7 +223,11 @@ export const startedCommentWatch = (starting: Promise<CommentWatch>): Pick<Comme
 };
 
 /** Starts the watch on what the machine's settings file names. Nothing is made on a machine whose settings name nothing. */
-export const startCommentWatch = async (input: { readonly home: string; readonly settingsFile: string; readonly claudeCommand: string | undefined }): Promise<CommentWatch> => {
+export const startCommentWatch = async (input: {
+  readonly home: string; readonly settingsFile: string; readonly claudeCommand: string | undefined;
+  /** Hands one feedback item to this machine's skill refinement; the same arrival and slug always name the same item. */
+  readonly handOverFeedback: (item: { readonly arrived: Date; readonly slug: string; readonly text: string }) => Promise<string>;
+}): Promise<CommentWatch> => {
   const { home } = input;
   const cannot = (reason: string) => watchingNothing({ why: reason, watching: { state: 'not watching', reason } });
   const settings = await Effect.runPromise(Effect.result(readSettings(input.settingsFile)));
@@ -213,16 +236,18 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   const t3 = await Effect.runPromise(Effect.result(readT3Settings(t3File(home))));
   // 👀 on a comment nobody can be told of would say an agent has it.
   if (t3._tag === 'Failure') return cannot(t3.failure);
+  const subscriptions = await Effect.runPromise(Effect.result(readInferenceSubscriptions(input.settingsFile)));
+  if (subscriptions._tag === 'Failure') return cannot(subscriptions.failure);
   const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
   const { tag } = settings.success;
   const sources = sourcesOf({ settings: settings.success, client, signIn: (by) => new CommandSignIn({ ...by, home }), home });
   const folder = watchFolder(home);
   const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   const account = copy?.accountFolder ?? path.join(home, '.claude');
-  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, claudeConfigDir: account, claudeModel: 'claude-opus-5-5' });
+  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, subscriptions: subscriptions.success });
   const repositories = repositoryProjects(settings.success.sources);
   const told = new T3({
-    transport: new CommentRouterWebhooks({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : agents.available()) }),
+    transport: new CommentRouterWebhooks({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) }),
     // A repository named for two projects never gets this far: the settings are refused (`decodeSettings`).
     projectOfRepository: (repository) => ('twice' in repositories ? undefined : repositories.get(repository)),
   });
@@ -231,6 +256,9 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   const origin = process.env['SKILL_SYNC_OFREP_ORIGIN'];
   const watch = makeCommentWatch({
     folder, sources, told, jev, tag,
+    // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
+    writer: agents?.writer ?? { *write() { return yield* unavailable('writer', 'no configured inference subscription can run on this machine'); } },
+    writerModel: describeSubscriptions(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
     ...(input.claudeCommand ? {
       native: new ClaudeSession({ folder: path.join(folder, 'native'), command: input.claudeCommand, account }),
       ...(origin ? { flag: new OfrepDispatchFlag(client, origin) } : {}),
@@ -249,6 +277,7 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
     void watch.post().catch(said('what was handed over could not be posted'));
     void watch.settle().catch(said('a discussion could not be settled'));
     void watch.reviewTitle().catch(said('a suggested title could not be reviewed'));
+    void watch.handOverFeedback().catch(said('feedback could not be handed over'));
   };
   const turn = () => {
     void watch.measure().catch(said('could not measure comment runs'));

@@ -5,9 +5,10 @@
  * fallback. The daemon starts it (`startSkillRefinement`), reports what the platform's dashboard shows (`pageData`) and
  * passes on the dashboard's limit changes (`setLimit`).
  *
- * Configuration, read once at the start: `TYPESAFE_API_KEY` (or the skill folder's `typesafe-api-key` file) for Jev, and
- * `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR`, the Claude Code config folder whose account the generative calls run on (by
- * default the account folder holding the copy the runner works from, `locateSkillCopy`). Nothing here names a machine.
+ * Configuration, read once at the start: `TYPESAFE_API_KEY` (or the skill folder's `typesafe-api-key` file) for Jev, the
+ * inference subscriptions every generative call runs on, in their order (`inferenceSubscriptions` in the settings file,
+ * `writer/subscriptions.ts`), and `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR`, the Claude Code config folder whose copy of the
+ * skill the runner works from (by default the account folder holding it, `locateSkillCopy`). Nothing here names a machine.
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import {
@@ -40,7 +41,7 @@ import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './wo
 import { CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
 import { Writer } from '../writer/interface';
 import { liveWriters } from '../writer/live';
-import { claude } from '../agents/claude';
+import { describeSubscriptions, readInferenceSubscriptions, type InferenceSubscriptionSetting } from '../writer/subscriptions';
 import type { WriterSelection } from '../writer/selection';
 import type { LimitChange, RefinementPageData } from '../wire';
 
@@ -55,6 +56,9 @@ export interface ServiceConfig {
   /** Jev's API key, read when used; empty while none is set, so its steps fail with that reason. */
   readonly typesafeApiKey: () => string;
   readonly jevModel: string;
+  /** The inference subscriptions the generative steps run on, in their order: what an item runs on, with Jev and the code. */
+  readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>;
+  /** The Claude account and model the managed worker's runner calls, which takes no order of subscriptions yet. */
   readonly claudeConfigDir: string;
   readonly writerModel: string;
   /** The Opus judge's grades of the original replies, the bar Jev is calibrated against. */
@@ -99,9 +103,9 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   const now = config.now ?? (() => Date.now() / 1000);
   const configFingerprint = () => JSON.stringify({
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
-    jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, writer: config.writerModel, account: config.claudeConfigDir,
+    jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, subscriptions: describeSubscriptions(config.subscriptions),
   });
-  const models = { jev: config.jevModel, writer: config.writerModel };
+  const models = { jev: config.jevModel, writer: describeSubscriptions(config.subscriptions) };
   const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models });
   const consolidation = defineSkillConsolidation({ platform, folders, configFingerprint, models, parts: maintenance.parts, system: draftSystem });
   const layer = pipe(
@@ -246,8 +250,11 @@ export interface SkillRefinementRunner {
   readonly pageData: () => Promise<RefinementPageData>;
   /** Sets one limit of the workflow and has its runs act on it at once. A whole number of 0 or more; none, for runs only, is its default. */
   readonly setLimit: (r: LimitChange) => Promise<void>;
-  /** Hands one feedback item to the workflow, in this machine's copy of the skill; gives its id. */
-  readonly addFeedback: (r: { readonly slug: string; readonly text: string }) => Promise<string>;
+  /**
+   * Hands one feedback item to the workflow, in this machine's copy of the skill; gives its id. With `arrived` given, the
+   * same arrival, slug and words always make the same item, so a hand-over tried again makes no second one.
+   */
+  readonly addFeedback: (r: { readonly slug: string; readonly text: string; readonly arrived?: Date }) => Promise<string>;
 }
 
 /** Why this machine runs no workflow, in a line for the daemon's log and the dashboard. */
@@ -288,6 +295,8 @@ export const otherLiveRunner = (folders: WorkflowFolders, now: number): string |
  */
 export const startSkillRefinement = async (input: {
   readonly home: string;
+  /** The settings file naming the inference subscriptions (`inferenceSubscriptions`). */
+  readonly settingsFile: string;
   readonly claudeCommand: string | undefined;
   readonly syncedSkills: SyncedSkills;
   readonly syncedNames: SyncedNames;
@@ -322,21 +331,21 @@ export const startSkillRefinement = async (input: {
     waitingFor = other;
     await Bun.sleep(60_000);
   }
+  const subscriptions = await Effect.runPromise(Effect.result(readInferenceSubscriptions(input.settingsFile)));
+  if (subscriptions._tag === 'Failure') return input.onState({ notRunning: subscriptions.failure });
   const config: ServiceConfig = {
     folders: copy.folders,
     typesafeApiKey: typesafeApiKeyFrom(copy.jevKeyFile),
     jevModel: JEV_MODEL,
+    subscriptions: subscriptions.success,
     claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] ?? copy.accountFolder,
     writerModel: 'claude-opus-5-5',
     opusJudgeGrades: OPUS_JUDGE_ORIGINAL.grades,
     opusActionJudgeGrades: OPUS_ACTION_JUDGE_ORIGINAL.grades,
     intakes: machineIntakeFolders({ home: input.home, own: copy.folders }),
   };
-  const writers = liveWriters({
-    home: input.home, scratch: runFolder(config.folders, 'writer-scratch'),
-    claudeCommand: input.claudeCommand, claudeConfigDir: config.claudeConfigDir, otherClaudeConfigDirs: claude.accounts(input.home), claudeModel: config.writerModel,
-  });
-  if (writers === undefined) return input.onState({ notRunning: 'no generative writer CLI was found on this machine' });
+  const writers = liveWriters({ home: input.home, scratch: runFolder(config.folders, 'writer-scratch'), claudeCommand: input.claudeCommand, subscriptions: config.subscriptions });
+  if (writers === undefined) return input.onState({ notRunning: `no configured inference subscription can run on this machine: ${describeSubscriptions(config.subscriptions)}` });
   const service = makeService(config, liveModules(config, input, writers), () => outbox?.cutOver() ?? false, writers);
   const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
   const outboxDb = input.managed !== undefined || fs.existsSync(outboxPath) ? new Database(outboxPath) : undefined;
@@ -447,8 +456,7 @@ export const startSkillRefinement = async (input: {
       service.kick();
       console.log(`[skill refinement] ${workflow}: ${limit} limit set to ${String(value)} from the dashboard`);
     },
-    addFeedback: async ({ slug, text }) => {
-      const arrived = new Date();
+    addFeedback: async ({ slug, text, arrived = new Date() }) => {
       const destination = outbox?.cutOver() ? outbox : managedOutbox;
       if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
       const item = itemId({ arrived, slug });

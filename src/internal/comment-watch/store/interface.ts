@@ -119,12 +119,40 @@ export interface IThreadTitles {
   finish(input: { id: string; outcome: string; applied: boolean; at: number }): Effect.fn.Return<void, WatchStoreError>;
 }
 
+/** What a comment gave skill refinement: feedback it gave explicitly, or words that answer the agent's pending plan. */
+export type FeedbackGiven =
+  | { readonly kind: 'explicit'; readonly feedback: string }
+  | {
+    readonly kind: 'plan refinement';
+    readonly comment: string;
+    readonly plan: string;
+    /** What Find lesson found in the comment: nothing yet, no reusable lesson, or the lesson. */
+    readonly lesson: { readonly state: 'not looked for' } | { readonly state: 'none' } | { readonly state: 'found'; readonly text: string };
+  };
+
+/** A source comment whose feedback is not handed over yet, with when it was found (unix seconds), which names its intake item. */
+export interface FeedbackToHandOver {
+  readonly key: string;
+  readonly foundAt: number;
+  readonly given: FeedbackGiven;
+}
+
+export interface IFeedback {
+  pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  get(key: string): Effect.fn.Return<Option.Option<FeedbackToHandOver>, WatchStoreError>;
+  /** Records what Find lesson found, once: a later call for the same comment changes nothing. */
+  recordLesson(input: { readonly key: string; readonly lesson: Option.Option<string> }): Effect.fn.Return<void, WatchStoreError>;
+  /** Ends a comment's hand-over: the intake item it went in as, or none, and why. */
+  finish(input: { readonly key: string; readonly item: Option.Option<string>; readonly outcome: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
+}
+
 export interface ICommentStore {
   readonly dispatch: {
     original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
   };
   readonly titles: IThreadTitles;
   readonly settlements: ISettlements;
+  readonly feedback: IFeedback;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once

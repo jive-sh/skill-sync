@@ -24,6 +24,15 @@ const titleOffer = (event: DeliveryEvent): ReadonlyArray<string> => (event.kind 
   TITLE_LIMIT,
 ].join(' ')]);
 
+/**
+ * What an item says of the feedback in it: the watch hands that to skill refinement itself (`workflow/feedback.ts`), so the
+ * agent answering it hands none over, and the marker approves nothing.
+ */
+const feedbackNote = (event: DeliveryEvent): ReadonlyArray<string> => (
+  event.explicitFeedback !== undefined ? ['The words after "FEEDBACK:" are explicit feedback, handed to skill refinement by the watch: hand them over no other way. They approve no plan.']
+    : event.pendingPlan !== undefined ? ['It answers your pending plan: the watch hands any lesson in it for other work to skill refinement itself, so hand none over.']
+    : []);
+
 const item = (event: DeliveryEvent, i: number): string => {
   const earlier = (event.conversation ?? []).slice(0, -1);
   return [
@@ -35,6 +44,7 @@ const item = (event: DeliveryEvent, i: number): string => {
       `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. A requester’s 👍 on that update approves the work. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
     ] : []),
     ...(event.workerSource === undefined ? [] : [assignment({ key: event.key, source: event.workerSource })]),
+    ...feedbackNote(event),
     ...(event.kind === 'reaction' ? [
       'Reply once, briefly, to the specific message they liked. Do not execute changes or approve any plan on the strength of this reaction.',
       'Acknowledge what they liked in context. If approval is ambiguous, ask whether the requester wants the pending change made and wait for explicit approval. Point them to the exact pending plan for a 👍, without posting a replacement plan.',

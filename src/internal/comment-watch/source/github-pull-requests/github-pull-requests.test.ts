@@ -562,3 +562,17 @@ test("in a pull request's own conversation, a COMPLETE marks the comment the Don
   expect(await settle(source, listing.settles[0]!)).toEqual({ settled: KEPT_OPEN });
   expect(github.asked.length).toBe(asking);
 });
+
+test('a comment opening with the tag in any case and FEEDBACK: gives explicit feedback, and one under a plan nothing decided names that plan', async () => {
+  const { github, pull, read } = await setUp();
+  github.note({ on: pull, text: PLAN });
+  github.note({ on: pull, text: '@Clanker FEEDBACK: link the failing run' });
+  github.note({ on: pull, text: '@clanker use the other name' });
+  github.note({ on: pull, text: '@clanker feedback: lower case is a plain comment' });
+  const events = (await read()).events.map((e) => e.event);
+  expect(events.map((e) => ({ text: e.text, explicitFeedback: e.explicitFeedback, pendingPlan: e.pendingPlan }))).toEqual([
+    { text: '@Clanker FEEDBACK: link the failing run', explicitFeedback: 'link the failing run', pendingPlan: PLAN },
+    { text: '@clanker use the other name', explicitFeedback: undefined, pendingPlan: PLAN },
+    { text: '@clanker feedback: lower case is a plain comment', explicitFeedback: undefined, pendingPlan: PLAN },
+  ]);
+});

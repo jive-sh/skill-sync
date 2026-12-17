@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, isYes, bulletsOf, partsOf, replyRefusal, sameWords, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, isYes, bulletsOf, partsOf, replyRefusal, sameWords, withoutTag } from './protocol';
 
 const TAG = 'clanker';
 
@@ -218,4 +219,36 @@ test('a reply is read as its bullets, each with the lines that continue it, and 
     { text: 'Four.', bullet: true, hasNestedBullets: false },
   ]);
   expect(bulletsOf('Before.\n- One.\n  more\n\nAfter.')).toEqual(['One. more']);
+});
+
+test.each([
+  { name: 'the tag in lower case', text: '@clanker FEEDBACK: always link the run', feedback: 'always link the run' },
+  { name: 'the tag with a capital', text: '@Clanker FEEDBACK: always link the run', feedback: 'always link the run' },
+  { name: 'the tag in capitals', text: '@CLANKER FEEDBACK: always link the run', feedback: 'always link the run' },
+  { name: 'feedback over several lines', text: '@clanker FEEDBACK: first line\n\n- and a bullet  ', feedback: 'first line\n\n- and a bullet' },
+  { name: 'past a quote it opens with', text: '> what the agent said\n\n@clanker FEEDBACK: never guess', feedback: 'never guess' },
+  { name: 'past blank lines', text: '\n  \n@clanker FEEDBACK: never guess', feedback: 'never guess' },
+])('$name starts explicit feedback, and the feedback is what follows the marker', ({ text, feedback }) => {
+  expect(explicitFeedbackOf({ text, tag: TAG })).toEqual(Option.some(feedback));
+});
+
+test.each([
+  { name: 'a bare marker', text: 'FEEDBACK: always link the run' },
+  { name: 'a bare marker in a follow-up with no tag', text: ' FEEDBACK: always link the run' },
+  { name: 'feedback in lower case', text: '@clanker feedback: always link the run' },
+  { name: 'feedback with a capital', text: '@clanker Feedback: always link the run' },
+  { name: 'two spaces after the tag', text: '@clanker  FEEDBACK: always link the run' },
+  { name: 'two spaces after the colon', text: '@clanker FEEDBACK:  always link the run' },
+  { name: 'no space after the colon', text: '@clanker FEEDBACK:always link the run' },
+  { name: 'a line break after the colon', text: '@clanker FEEDBACK: \nalways link the run' },
+  { name: 'a tab after the tag', text: '@clanker\tFEEDBACK: always link the run' },
+  { name: 'no colon', text: '@clanker FEEDBACK always link the run' },
+  { name: 'nothing after the marker', text: '@clanker FEEDBACK: ' },
+  { name: 'a longer name than the tag', text: '@clankers FEEDBACK: always link the run' },
+  { name: 'another name', text: '@someone FEEDBACK: always link the run' },
+  { name: 'words before the tag', text: 'Thanks. @clanker FEEDBACK: always link the run' },
+  { name: 'the marker only in a quote', text: '> @clanker FEEDBACK: always link the run' },
+  { name: 'a comma after the tag', text: '@clanker, FEEDBACK: always link the run' },
+])('$name is no explicit feedback', ({ text }) => {
+  expect(explicitFeedbackOf({ text, tag: TAG })).toEqual(Option.none());
 });

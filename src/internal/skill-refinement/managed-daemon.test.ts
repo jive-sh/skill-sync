@@ -34,6 +34,7 @@ const noSkillSyncService = async (): Promise<Response> => { throw new Error('the
 const turnConfig = (home: string) => ({
   folders: { local: home, skills: home }, typesafeApiKey: () => '',
   jevModel: 'fixture-jev', writerModel: 'fixture-claude', claudeConfigDir: home,
+  subscriptions: [{ provider: 'claude' as const, account: home, model: 'fixture-claude' }],
   opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
 });
 

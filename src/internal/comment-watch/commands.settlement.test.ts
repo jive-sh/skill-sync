@@ -3,6 +3,7 @@
  * shared rules each source reads its posts by (`protocol.ts`, `verdicts.ts`, `settlement.ts`).
  */
 import { expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { commandOf, isDone, isOrder, openingOf } from './protocol';
 import { readSettlement } from './settlement';
 import { readConversation, verdictOfText, type Role, type Said } from './verdicts';
@@ -49,7 +50,7 @@ test('APPROVED is a verdict like "yes", on the plan above it; COMPLETE is never 
   expect(verdictOfText({ text: 'Clanker APPROVED', tag: TAG })).toBe('approved');
   expect(verdictOfText({ text: 'clanker approved', tag: TAG })).toBeNull();
   expect(readConversation({ tag: TAG, posts: [person({ post: 'asked', text: 'rename it' }), agent({ post: 'plan', text: PLAN }), person({ post: 'yes', text: '@CLANKER APPROVED' })] }))
-    .toEqual([{ kind: 'comment', post: 'asked' }, { kind: 'reply verdict', verdict: 'approved', post: 'yes', plan: 'plan' }]);
+    .toEqual([{ kind: 'comment', post: 'asked', pendingPlan: Option.none() }, { kind: 'reply verdict', verdict: 'approved', post: 'yes', plan: 'plan' }]);
   expect(readConversation({ tag: TAG, posts: [agent({ post: 'done', text: DONE }), person({ post: 'complete', text: 'clanker COMPLETE' })] })).toEqual([]);
 });
 

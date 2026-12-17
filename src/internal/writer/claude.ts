@@ -2,20 +2,21 @@ import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { WriterError, type WriterBackend, type Written } from './interface';
+import { WriterError, type InferenceSubscription, type Written } from './interface';
+import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 import { claude, claudeConfigDirEnv } from '../agents/claude';
 import { homedir } from 'node:os';
 
 /**
- * Claude's own words where it could not do the work: "You've hit your weekly limit · resets 6am (UTC)", a 429, a 529, or
- * "Not logged in · Please run /login" from an account signed out. Read as the item's own failure, the 435 signed-out
- * runs up to 2026-12-09 each counted as a try and sent their item to the back of the queue.
+ * Claude's own words where it could not do the work for a reason other than a usage limit (`isUsageLimit`): a 529, or "Not
+ * logged in · Please run /login" from an account signed out. Read as the item's own failure, the 435 signed-out runs up to
+ * 2026-12-09 each counted as a try and sent their item to the back of the queue.
  */
-const CLAUDE_UNAVAILABLE = /hit your .*limit|usage limit|rate limit|overloaded|not logged in/i;
+const CLAUDE_CANNOT = /overloaded|not logged in/i;
 /** Claude's failure `text`: an outside one where its words say it could not do the work, else `WriterError` with `reason`. */
 export const claudeFailure = (input: { readonly text: string; readonly reason: string }): WriterError | OutsideServiceUnavailable =>
-  CLAUDE_UNAVAILABLE.test(input.text) ? new OutsideServiceUnavailable({ service: 'claude', reason: input.text.slice(0, 600) }) : new WriterError({ reason: input.reason });
+  isUsageLimit(input.text) || CLAUDE_CANNOT.test(input.text) ? new OutsideServiceUnavailable({ service: 'claude', reason: input.text.slice(0, 600) }) : new WriterError({ reason: input.reason });
 
 /** Which Claude account and model the calls run on, and where each call's system prompt file is written. */
 export interface WriterConfig {
@@ -25,8 +26,8 @@ export interface WriterConfig {
   readonly claudeConfigDir: string;
   readonly model: string;
   readonly scratch: string;
-  /** The name its calls and refusals are recorded under: `claude` unless several Claude accounts are tried in turn. */
-  readonly tool?: string;
+  /** The name its calls and refusals are recorded under (`subscriptionName`). */
+  readonly tool: string;
 }
 
 /** `claude -p --output-format json`'s result, the fields this module reads. */
@@ -43,13 +44,15 @@ const ClaudeResult = Schema.Struct({
 });
 const decodeResult = Schema.decodeUnknownEffect(Schema.fromJsonString(ClaudeResult));
 
-class ClaudeCliWriter implements WriterBackend {
-  get tool() { return this.config.tool ?? 'claude'; }
+class ClaudeCliWriter implements InferenceSubscription {
+  readonly provider = 'claude';
+  get tool() { return this.config.tool; }
   get model() { return this.config.model; }
 
   async available() {
     const now = Date.now();
-    return accountAvailability(await claude.readAccount(this.config.claudeConfigDir, { home: homedir(), now, findCommand: () => this.config.claudeCommand }));
+    const account = await claude.readAccount(this.config.claudeConfigDir, { home: homedir(), now, findCommand: () => this.config.claudeCommand });
+    return accountAvailability({ account, model: this.config.model, now });
   }
   constructor(private readonly config: WriterConfig) {}
 
@@ -93,7 +96,7 @@ class ClaudeCliWriter implements WriterBackend {
   }
 }
 
-export const claudeWriter = (config: WriterConfig): WriterBackend => new ClaudeCliWriter(config);
+export const claudeWriter = (config: WriterConfig): InferenceSubscription => new ClaudeCliWriter(config);
 
 /**
  * The service's own environment with the account set, and none of the variables a running Claude Code session gives the

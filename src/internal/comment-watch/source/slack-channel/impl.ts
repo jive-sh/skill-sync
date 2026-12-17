@@ -5,7 +5,7 @@ import { isPlan } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Said } from '../../verdicts';
 import { readSettlement } from '../../settlement';
 import type { NamedPlace } from '../../watching';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
@@ -198,6 +198,7 @@ export class SlackChannelSource implements ICommentSource {
           text: reading.kind === 'comment' ? posts[until - 1]!.text : postedText(reading.plan),
           where: null, opening: null, acknowledgementLine: null,
           conversation: posts.slice(Math.max(0, until - 10), until).map((s) => ({ author: s.role === 'agent' ? 'agent' : s.post.user!, text: s.text })),
+          ...(reading.kind === 'comment' ? feedbackFields({ words: posts[until - 1]!.text, tag, pendingPlan: Option.map(reading.pendingPlan, postedText) }) : {}),
         };
         found.push({ before: false, event, conversation: conversationOf({ team: bot.team, channel, root }) });
         if (reading.kind === 'comment') waiting.set(message.ts, ref);

@@ -10,11 +10,12 @@
  * first post, or a `clanker COMPLETE` after it. A review thread is a discussion; in the pull request's own conversation a
  * discussion is the comment the Done answers, found by following each agent post's opening link back to it.
  */
+import { Option } from 'effect';
 import { keyOf } from '../../key';
 import { acknowledgementLine, isAgents, isOrder, isPlan, openingOf } from '../../protocol';
 import { readSettlement } from '../../settlement';
 import { readConversation, VERDICT_KIND, type Reading, type Said, verdictOfEmoji } from '../../verdicts';
-import type { SettleSignal, SourceEvent } from '../interface';
+import { feedbackFields, type SettleSignal, type SourceEvent } from '../interface';
 import type { IssueComment, PullRequest, Review, ReviewComment } from './queries';
 
 /** Where an event is, as its replies and reactions are addressed. */
@@ -129,6 +130,7 @@ export const readConversations = (input: {
         events.push({ conversation: name, at: at(post.time), event: {
           ...common, key: keyOf({ of: 'github', id: post.id }), kind: post.kind, post: post.post, ref: refOf(thread), url: post.url, text: post.body, where: where(post),
           opening: opening(post), acknowledgementLine: null,
+          ...feedbackFields({ words: post.body, tag: input.tag, pendingPlan: Option.map(reading.pendingPlan, (plan) => plan.body) }),
         } });
         eyes.push({ subject: post.id, key: keyOf({ of: 'github', id: post.id }), shown: (post.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
       }

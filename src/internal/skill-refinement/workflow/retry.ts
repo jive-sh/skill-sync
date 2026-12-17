@@ -1,4 +1,4 @@
-import { resetAfter } from '../../writer/reset';
+import { isUsageLimit, resetAfter } from '../../writer/limit';
 
 /**
  * WHEN AN ITEM THAT FAILED ON A SERVICE OUTSIDE IT RUNS AGAIN. A run that ends without an install waits until its inputs
@@ -28,7 +28,7 @@ export const RETRY_AFTER_SECONDS = 60 * 60;
  */
 export const retryAt = (outcome: Outcome): number | null => {
   if (!outcome.why.startsWith('failed: ')) return null;
-  if (/hit your .*limit|usage limit|rate limit/i.test(outcome.why)) return resetAfter({ message: outcome.why, at: outcome.at }) ?? outcome.at + RETRY_AFTER_SECONDS;
+  if (isUsageLimit(outcome.why)) return resetAfter({ message: outcome.why, at: outcome.at }) ?? outcome.at + RETRY_AFTER_SECONDS;
   if (/\b(JevError|WriterError|OutsideServiceUnavailable)\b/.test(outcome.why)) return outcome.at + RETRY_AFTER_SECONDS;
   return null;
 };
@@ -58,13 +58,17 @@ export const retryInput = (input: { readonly outcomes: ReadonlyArray<Outcome>; r
  * take (a usage limit, or every writer unavailable); 0 for any other outcome. Pure.
  */
 export const writerHeldUntil = (outcome: Outcome): number => {
-  if (!/hit your .*limit|usage limit|writers unavailable/i.test(outcome.why)) return 0;
+  if (!isUsageLimit(outcome.why) && !outcome.why.includes('writers unavailable')) return 0;
   return retryAt(outcome) ?? 0;
 };
 
-/** Older daemon versions parked items against a single writer. A different available writer can take them now. */
+/**
+ * Whether an item a usage limit stopped can run before that limit resets: a subscription other than the one its outcome
+ * names as the service that refused (`writer` where every subscription did) may be tried now. `writers` are the names of
+ * the subscriptions that may.
+ */
 export const canRetryWithAlternate = (outcome: Outcome, writers: ReadonlyArray<string> | undefined) => {
-  if (writers === undefined || !/hit your .*limit|usage limit|rate limit/i.test(outcome.why)) return false;
-  const service = /\bservice[=:]\s*["']?(claude|codex)\b/i.exec(outcome.why)?.[1];
+  if (writers === undefined || !isUsageLimit(outcome.why)) return false;
+  const service = /\bservice[=:]\s*["']?([^\s"',]+)/.exec(outcome.why)?.[1];
   return service !== undefined && writers.some(writer => writer !== service);
 };

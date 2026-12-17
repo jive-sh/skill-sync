@@ -1,5 +1,6 @@
 /** The one rule every place decides plan verdicts by: a person's 👍, 👎 or "yes", as a reply or as a reaction on the newest plan. */
 import { expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { newestPlan, readConversation, verdictOfEmoji, verdictOfText, type Reaction, type Reading, type Role, type Said } from './verdicts';
 
 const TAG = 'clanker';
@@ -22,6 +23,8 @@ const other = by('other');
 const fromPerson = (emoji: string): Reaction => ({ emoji, byBot: false });
 const fromBot = (emoji: string): Reaction => ({ emoji, byBot: true });
 const read = (posts: ReadonlyArray<Said<string>>) => readConversation({ posts, tag: TAG });
+/** A comment, and the plan it answers while that plan awaits a verdict. */
+const comment = (input: { readonly post: string; readonly pendingPlan?: string }): Reading<string> => ({ kind: 'comment', post: input.post, pendingPlan: Option.fromNullishOr(input.pendingPlan) });
 
 test.each(TONES.flatMap(({ tone, modifier }) => [
   { name: `👍 with ${tone}`, emoji: `👍${modifier}`, verdict: 'approved' },
@@ -94,11 +97,11 @@ test('a tag holding what a pattern would read as syntax is matched as written', 
 });
 
 test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly readings: ReadonlyArray<Reading<string>> }>([
-  { name: 'a post for the agent is a comment', posts: [person({ post: 'asked', text: '@clanker rename it' })], readings: [{ kind: 'comment', post: 'asked' }] },
+  { name: 'a post for the agent is a comment', posts: [person({ post: 'asked', text: '@clanker rename it' })], readings: [comment({ post: 'asked' })] },
   {
     name: 'a 👍 after a plan approves it',
     posts: [person({ post: 'asked', text: 'rename it' }), agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: '👍' })],
-    readings: [{ kind: 'comment', post: 'asked' }, { kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+    readings: [comment({ post: 'asked' }), { kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
   },
   {
     name: 'a 👎 with a skin tone after a plan rejects it',
@@ -128,7 +131,7 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   {
     name: 'a 👍 after a comment of theirs still decides the plan, the agent\'s last post',
     posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'asked', text: 'and rename it' }), person({ post: 'verdict', text: '👍' })],
-    readings: [{ kind: 'comment', post: 'asked' }, { kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
+    readings: [comment({ post: 'asked', pendingPlan: 'plan' }), { kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
   },
   {
     name: 'a plan further down an answer is a plan',
@@ -138,22 +141,22 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   {
     name: 'a 👍 after an answer that is no plan is a comment',
     posts: [agent({ post: 'answer', text: '🤖: Because.' }), person({ post: 'thumb', text: '👍' })],
-    readings: [{ kind: 'comment', post: 'thumb' }],
+    readings: [comment({ post: 'thumb' })],
   },
   {
     name: 'a 👍 with no agent post above it is a comment',
     posts: [person({ post: 'thumb', text: '👍' })],
-    readings: [{ kind: 'comment', post: 'thumb' }],
+    readings: [comment({ post: 'thumb' })],
   },
   {
     name: 'a 👍 after an acknowledgement is a comment',
     posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'yes' }), agent({ post: 'ack', text: '🤖: Plan is approved, working on it...' }), person({ post: 'thumb', text: '👍' })],
-    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }, { kind: 'comment', post: 'thumb' }],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }, comment({ post: 'thumb' })],
   },
   {
     name: 'a second verdict on one plan is a comment',
     posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'no', text: '👎' }), person({ post: 'yes', text: '👍' })],
-    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'no', plan: 'plan' }, { kind: 'comment', post: 'yes' }],
+    readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'no', plan: 'plan' }, comment({ post: 'yes' })],
   },
   {
     name: 'a verdict on the next plan decides that plan',
@@ -190,7 +193,7 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   {
     name: "another account's agent's plan is no plan: a 👍 after it is a comment",
     posts: [other({ post: 'theirs', text: PLAN }), person({ post: 'thumb', text: '👍' })],
-    readings: [{ kind: 'comment', post: 'thumb' }],
+    readings: [comment({ post: 'thumb' })],
   },
 ])('$name', ({ posts, readings }) => {
   expect(read(posts)).toEqual(readings);
@@ -223,7 +226,7 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   {
     name: 'a 👍 on an older plan is nothing',
     posts: [agent({ post: 'old plan', text: PLAN, reactions: [fromPerson('👍')] }), person({ post: 'asked', text: 'rename it too' }), agent({ post: 'plan', text: '🤖: **Plan**\nDo that.' })],
-    readings: [{ kind: 'comment', post: 'asked' }],
+    readings: [comment({ post: 'asked', pendingPlan: 'old plan' })],
   },
   {
     name: 'a 👍 on the newest plan counts past an answer after it',
@@ -243,9 +246,9 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   {
     name: 'a reaction verdict comes after every reply',
     posts: [agent({ post: 'plan', text: PLAN, reactions: [fromPerson('👍')] }), person({ post: 'asked', text: '@clanker and this' })],
-    readings: [{ kind: 'comment', post: 'asked' }, { kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }],
+    readings: [comment({ post: 'asked' }), { kind: 'reaction verdict', verdict: 'approved', plan: 'plan' }],
   },
-  { name: "a 👍 on a person's comment is nothing more than the comment", posts: [person({ post: 'asked', text: '@clanker rename it', reactions: [fromPerson('👍')] })], readings: [{ kind: 'comment', post: 'asked' }] },
+  { name: "a 👍 on a person's comment is nothing more than the comment", posts: [person({ post: 'asked', text: '@clanker rename it', reactions: [fromPerson('👍')] })], readings: [comment({ post: 'asked' })] },
   { name: 'a 👍 on an answer that is no plan is nothing', posts: [agent({ post: 'answer', text: '🤖: Because.', reactions: [fromPerson('👍')] })], readings: [] },
   { name: 'a 👍 on an acknowledgement is nothing', posts: [agent({ post: 'ack', text: '🤖: Plan is approved, working on it...', reactions: [fromPerson('👍')] })], readings: [] },
   { name: "a 👍 on another account's agent's plan is nothing", posts: [other({ post: 'theirs', text: PLAN, reactions: [fromPerson('👍')] })], readings: [] },
@@ -268,4 +271,38 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   { name: 'none in an empty conversation', posts: [], plan: undefined },
 ])('the newest plan is $name', ({ posts, plan }) => {
   expect(newestPlan(posts)).toBe(plan);
+});
+
+test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly readings: ReadonlyArray<Reading<string>> }>([
+  {
+    name: 'a comment under a plan nothing decided answers that plan',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'asked', text: '@clanker use the other name' })],
+    readings: [comment({ post: 'asked', pendingPlan: 'plan' })],
+  },
+  {
+    name: 'a comment past an answer still answers the plan above it',
+    posts: [agent({ post: 'plan', text: PLAN }), agent({ post: 'answer', text: '🤖: Because.' }), person({ post: 'asked', text: '@clanker and this' })],
+    readings: [comment({ post: 'asked', pendingPlan: 'plan' })],
+  },
+  {
+    name: 'a comment after a reply decided the plan answers none',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'yes' }), person({ post: 'asked', text: '@clanker and this' })],
+    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }, comment({ post: 'asked' })],
+  },
+  {
+    name: 'a comment after a revised plan answers the revised one',
+    posts: [agent({ post: 'first', text: PLAN }), person({ post: 'change', text: '@clanker not that' }), agent({ post: 'second', text: '🤖: **Plan**\nDo that.' }), person({ post: 'again', text: '@clanker nearly' })],
+    readings: [comment({ post: 'change', pendingPlan: 'first' }), comment({ post: 'again', pendingPlan: 'second' })],
+  },
+])('$name', ({ posts, readings }) => {
+  expect(read(posts)).toEqual(readings);
+});
+
+test.each([
+  { name: '"yes"', text: '@clanker FEEDBACK: yes' },
+  { name: 'a 👍', text: '@clanker FEEDBACK: 👍' },
+  { name: '"yes" with the tag in capitals', text: '@Clanker FEEDBACK: Yes!' },
+])('explicit feedback of $name is never a verdict, so it approves no plan', ({ text }) => {
+  expect(verdictOfText({ text, tag: TAG })).toBeNull();
+  expect(read([agent({ post: 'plan', text: PLAN }), person({ post: 'feedback', text })])).toEqual([comment({ post: 'feedback', pendingPlan: 'plan' })]);
 });

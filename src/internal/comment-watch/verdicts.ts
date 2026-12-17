@@ -8,10 +8,11 @@
  *   a person's 👍 on the newest plan approves it and 👎 rejects it, unless a reply decided that plan; a bot's reaction never
  *   counts, nor does any other emoji, the agent's own 👀 included;
  *   a post starting `clanker COMPLETE` is for the watch alone, never a comment (`settlement.ts` reads it);
- *   any other post for the agent is a comment.
+ *   any other post for the agent is a comment, which answers the plan still pending above it, if there is one.
  *
  * All pure.
  */
+import { Option } from 'effect';
 import { commandOf, isPlan, isReceipt, isYes } from './protocol';
 
 export type Verdict = 'approved' | 'rejected';
@@ -43,7 +44,8 @@ export interface Said<P> {
 }
 
 export type Reading<P> =
-  | { readonly kind: 'comment'; readonly post: P }
+  /** A comment, with the agent's newest plan above it that nothing had decided yet: the plan it may ask to change. */
+  | { readonly kind: 'comment'; readonly post: P; readonly pendingPlan: Option.Option<P> }
   /** A person's reply that decides the plan above it. */
   | { readonly kind: 'reply verdict'; readonly verdict: Verdict; readonly post: P; readonly plan: P }
   /** A person's reaction on the newest plan. */
@@ -71,6 +73,16 @@ export const readConversation = <P>(input: { readonly posts: ReadonlyArray<Said<
   const { posts } = input;
   const readings: Array<Reading<P>> = [];
   const decided = new Set<number>();
+  const newest = newestPlanIndex(posts);
+  const reactions = newest === -1 ? new Set<Verdict>() : new Set(posts[newest]!.reactions.flatMap((r) => {
+    const verdict = r.byBot ? null : verdictOfEmoji(r.emoji);
+    return verdict === null ? [] : [verdict];
+  }));
+  /** The agent's newest plan before post `i`, unless a reply before `i` or a reaction already decided it. */
+  const pendingBefore = (i: number): Option.Option<P> => {
+    const plan = posts.slice(0, i).findLastIndex((p) => p.role === 'agent' && isPlan(p.text));
+    return plan === -1 || decided.has(plan) || (plan === newest && reactions.size > 0) ? Option.none() : Option.some(posts[plan]!.post);
+  };
   posts.forEach((said, i) => {
     if (said.role !== 'order' && said.role !== 'verdict only') return;
     if (commandOf({ text: said.text, tag: input.tag }) === 'COMPLETE') return;
@@ -83,15 +95,10 @@ export const readConversation = <P>(input: { readonly posts: ReadonlyArray<Said<
         return;
       }
     }
-    if (said.role === 'order') readings.push({ kind: 'comment', post: said.post });
+    if (said.role === 'order') readings.push({ kind: 'comment', post: said.post, pendingPlan: pendingBefore(i) });
   });
-  const newest = newestPlanIndex(posts);
   if (newest !== -1 && !decided.has(newest)) {
-    const given = new Set(posts[newest]!.reactions.flatMap((r) => {
-      const verdict = r.byBot ? null : verdictOfEmoji(r.emoji);
-      return verdict === null ? [] : [verdict];
-    }));
-    for (const verdict of (['approved', 'rejected'] as const).filter((v) => given.has(v))) readings.push({ kind: 'reaction verdict', verdict, plan: posts[newest]!.post });
+    for (const verdict of (['approved', 'rejected'] as const).filter((v) => reactions.has(v))) readings.push({ kind: 'reaction verdict', verdict, plan: posts[newest]!.post });
   }
   return readings;
 };

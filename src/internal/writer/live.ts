@@ -1,29 +1,38 @@
-import path from 'node:path';
 import { claudeWriter } from './claude';
 import { codexWriter } from './codex';
+import type { InferenceSubscription } from './interface';
 import { selectWriter } from './selection';
+import { accountFolderOf, subscriptionName, type InferenceSubscriptionSetting } from './subscriptions';
+
+/** What a provider needs to run one configured subscription on this machine. */
+interface ProviderContext {
+  readonly setting: InferenceSubscriptionSetting;
+  readonly home: string;
+  readonly scratch: string;
+  readonly claudeCommand: string | undefined;
+}
+
+/** Each provider the settings can name, as its subscription on this machine; none where its CLI is not installed. */
+const PROVIDERS: Readonly<Record<InferenceSubscriptionSetting['provider'], (context: ProviderContext) => InferenceSubscription | undefined>> = {
+  claude: ({ setting, home, scratch, claudeCommand }) => claudeCommand === undefined ? undefined
+    : claudeWriter({ claudeCommand, claudeConfigDir: accountFolderOf({ setting, home }), model: setting.model, scratch, tool: subscriptionName(setting) }),
+  codex: ({ setting, home, scratch }) => codexWriter({ home, scratch, account: accountFolderOf({ setting, home }), model: setting.model, tool: subscriptionName(setting) }),
+};
 
 /**
- * The writers in the order they are tried: Claude on `claudeConfigDir`, Claude on each of `otherClaudeConfigDirs`, then
- * Codex. A writer that refuses (a usage limit, an overload) or cannot be started passes the call to the next
- * (`selectWriter`).
+ * The configured inference subscriptions, in their order, as one writer (`selectWriter`): every agent step of the comment
+ * watch and of skill refinement calls a model through it. A subscription whose CLI is not installed is left out; none at all
+ * where no subscription can run here.
  */
 export function liveWriters(input: {
   readonly home: string;
   readonly scratch: string;
   readonly claudeCommand: string | undefined;
-  readonly claudeConfigDir: string;
-  /** The machine's other Claude accounts, tried after `claudeConfigDir`; none unless a caller gives them. */
-  readonly otherClaudeConfigDirs?: ReadonlyArray<string>;
-  readonly claudeModel: string;
+  readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>;
 }) {
-  const { claudeCommand } = input;
-  const claudeAccounts = claudeCommand === undefined ? [] : [
-    claudeWriter({ claudeCommand, claudeConfigDir: input.claudeConfigDir, model: input.claudeModel, scratch: input.scratch }),
-    ...(input.otherClaudeConfigDirs ?? []).filter(dir => dir !== input.claudeConfigDir).map(dir => claudeWriter({
-      claudeCommand, claudeConfigDir: dir, model: input.claudeModel, scratch: input.scratch, tool: 'claude:' + path.basename(dir),
-    })),
-  ];
-  const backends = [...claudeAccounts, codexWriter(input)].filter(backend => backend !== undefined);
+  const backends = input.subscriptions.flatMap((setting) => {
+    const backend = PROVIDERS[setting.provider]({ setting, home: input.home, scratch: input.scratch, claudeCommand: input.claudeCommand });
+    return backend === undefined ? [] : [backend];
+  });
   return backends.length === 0 ? undefined : selectWriter(backends);
 }

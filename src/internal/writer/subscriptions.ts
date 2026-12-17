@@ -1,0 +1,94 @@
+/**
+ * THE INFERENCE SUBSCRIPTIONS EVERY AGENT STEP RUNS ON, IN ORDER: `inferenceSubscriptions` in `~/.jive/skill-sync.json`, the
+ * machine owner's configuration. Each names the provider whose CLI runs it, the account it runs as and the model it asks for.
+ * Code tries them in this order and skips one that is limited until its reset (`selectWriter`); no workflow step names one.
+ */
+import { Effect, Schema, SchemaIssue } from 'effect';
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+
+/** The key in the settings file. */
+export const SUBSCRIPTIONS_KEY = 'inferenceSubscriptions';
+
+export const InferenceSubscriptionSetting = Schema.Struct({
+  provider: Schema.Literals(['claude', 'codex']),
+  /** The account's folder: its name in the home folder, as the dashboard names accounts (`.claude-alex`, `.codex`), or an absolute path. */
+  account: Schema.String.check(Schema.makeFilter((account) => path.isAbsolute(account) || /^\.[^/\\]+$/.test(account) || 'a folder name in the home folder, such as .claude-alex, or an absolute path')),
+  model: Schema.NonEmptyString,
+});
+export type InferenceSubscriptionSetting = typeof InferenceSubscriptionSetting.Type;
+
+const Subscriptions = Schema.NonEmptyArray(InferenceSubscriptionSetting);
+const decodeSubscriptions = Schema.decodeUnknownEffect(Subscriptions, { onExcessProperty: 'error' });
+const formatIssue = SchemaIssue.makeFormatterDefault();
+
+/** The account folder a subscription runs as. Pure. */
+export const accountFolderOf = (input: { readonly setting: InferenceSubscriptionSetting; readonly home: string }): string =>
+  path.isAbsolute(input.setting.account) ? input.setting.account : path.join(input.home, input.setting.account);
+
+/** The name a subscription's calls and refusals are recorded under, the same for the same provider and account. Pure. */
+export const subscriptionName = (setting: InferenceSubscriptionSetting): string => `${setting.provider}:${setting.account}`;
+
+/** The order as a step's record names its model: each subscription with its model, first choice first. Pure. */
+export const describeSubscriptions = (settings: ReadonlyArray<InferenceSubscriptionSetting>): string =>
+  settings.map((s) => `${subscriptionName(s)} (${s.model})`).join(', ');
+
+const readFile = (file: string) => Effect.try({
+  try: () => JSON.parse(fs.readFileSync(file, 'utf8')) as unknown,
+  catch: (cause) => `${file} could not be read: ${String(cause)}`,
+});
+
+/** The configured order, or why it can't be used. */
+export const readInferenceSubscriptions = (file: string): Effect.Effect<ReadonlyArray<InferenceSubscriptionSetting>, string> => Effect.gen(function* () {
+  const raw = yield* readFile(file);
+  const listed = typeof raw === 'object' && raw !== null && SUBSCRIPTIONS_KEY in raw ? (raw as Record<string, unknown>)[SUBSCRIPTIONS_KEY] : undefined;
+  if (listed === undefined) return yield* Effect.fail(`${file} names no ${SUBSCRIPTIONS_KEY}: the daemon writes them as it starts`);
+  return yield* Effect.mapError(decodeSubscriptions(listed), (e) => `${SUBSCRIPTIONS_KEY} in ${file}: ${formatIssue(e.issue)}`);
+});
+
+/**
+ * The configured order, after writing `discovered` as the order where the settings name none yet: so a machine keeps the
+ * order it ran in before the setting existed, and that order is configuration from then on, edited in the file. Writes
+ * only that key, replacing the file atomically with its mode kept.
+ */
+export const ensureInferenceSubscriptions = (input: { readonly file: string; readonly discovered: () => ReadonlyArray<InferenceSubscriptionSetting> }): Effect.Effect<{ readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>; readonly written: boolean }, string> => Effect.gen(function* () {
+  const raw = yield* readFile(input.file);
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return yield* Effect.fail(`${input.file} is not a JSON object`);
+  if (SUBSCRIPTIONS_KEY in raw) return { subscriptions: yield* readInferenceSubscriptions(input.file), written: false };
+  const subscriptions = yield* Effect.mapError(decodeSubscriptions(input.discovered()), () => 'this machine has no Claude or Codex account to run agent steps on');
+  yield* Effect.try({
+    try: () => {
+      const temporary = `${input.file}.${randomUUID()}`;
+      try {
+        fs.writeFileSync(temporary, JSON.stringify({ ...raw, [SUBSCRIPTIONS_KEY]: subscriptions }, null, 2) + '\n', { flag: 'wx', mode: fs.statSync(input.file).mode & 0o777 });
+        fs.renameSync(temporary, input.file);
+      } finally {
+        fs.rmSync(temporary, { force: true });
+      }
+    },
+    catch: (cause) => `could not save ${input.file}: ${String(cause)}`,
+  });
+  return { subscriptions, written: true };
+});
+
+/** The models the order written for a machine asks for: those its writers asked for before the order was configuration. */
+const MODEL_BEFORE_THE_SETTING = { claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol' } as const;
+
+/**
+ * The order a machine ran in before the setting existed: Claude on the account skill refinement works from, then the
+ * machine's other Claude accounts, then Codex where its CLI is installed. Pure.
+ */
+export const orderBeforeTheSetting = (input: {
+  readonly home: string;
+  readonly firstClaudeAccount: string | null;
+  readonly claudeAccounts: ReadonlyArray<string>;
+  readonly codexInstalled: boolean;
+}): ReadonlyArray<InferenceSubscriptionSetting> => {
+  const accountOf = (folder: string) => (path.dirname(folder) === input.home ? path.basename(folder) : folder);
+  const claude = [...new Set([...(input.firstClaudeAccount === null ? [] : [input.firstClaudeAccount]), ...input.claudeAccounts])];
+  return [
+    ...claude.map((folder) => ({ provider: 'claude' as const, account: accountOf(folder), model: MODEL_BEFORE_THE_SETTING.claude })),
+    ...(input.codexInstalled ? [{ provider: 'codex' as const, account: '.codex', model: MODEL_BEFORE_THE_SETTING.codex }] : []),
+  ];
+};

@@ -2,7 +2,8 @@
  * A PLACE COMMENTS ARE LEFT, WHATEVER SYSTEM HOLDS IT: a Google Doc's tabs, a repository's pull requests. The workflow knows
  * only this; each kind of place is one implementation of it, in a folder of its own.
  */
-import { Data, Schema, type Effect, type Option } from 'effect';
+import { Data, Option, Schema, type Effect } from 'effect';
+import { explicitFeedbackOf } from '../protocol';
 import type { CommentRead, WatchStoreError } from '../store/interface';
 import type { NamedPlace } from '../watching';
 
@@ -89,8 +90,24 @@ export const SourceEvent = Schema.Struct({
   opening: Schema.NullOr(Schema.String),
   /** For a plan approved: the hidden line its acknowledgement ends with; none where the place can't hide one. */
   acknowledgementLine: Schema.NullOr(Schema.String),
+  /** For a comment that gives feedback explicitly (`explicitFeedbackOf`), as its source read the tag: the feedback after the marker. */
+  explicitFeedback: Schema.optionalKey(Schema.String),
+  /** For a comment written while the agent's plan awaited a verdict: that plan's words, which the comment may ask to change. */
+  pendingPlan: Schema.optionalKey(Schema.String),
 });
 export type SourceEvent = typeof SourceEvent.Type;
+
+/**
+ * What a comment says about feedback, the same on every source: the feedback it gives explicitly, as its words read with the
+ * bot's own mention shown as the tag, and the words of the plan it answers while that plan is pending. Pure.
+ */
+export const feedbackFields = (input: { readonly words: string; readonly tag: string; readonly pendingPlan: Option.Option<string> }): Pick<SourceEvent, 'explicitFeedback' | 'pendingPlan'> => {
+  const maybeFeedback = explicitFeedbackOf({ text: input.words, tag: input.tag });
+  return {
+    ...(Option.isSome(maybeFeedback) ? { explicitFeedback: maybeFeedback.value } : {}),
+    ...(Option.isSome(input.pendingPlan) ? { pendingPlan: input.pendingPlan.value } : {}),
+  };
+};
 
 /** An event as a listing gives it. */
 export interface Listed {

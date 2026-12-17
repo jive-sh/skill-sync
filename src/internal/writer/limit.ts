@@ -1,3 +1,13 @@
+/**
+ * A USAGE LIMIT, AS AN INFERENCE SUBSCRIPTION REFUSES FOR ONE: the one definition every provider's refusal, every selection
+ * and every recorded outcome is read by. Claude says "You've hit your weekly limit · resets 6am (UTC)" or "Claude usage limit
+ * reached", Codex "You hit your usage limit. Try again at 10:00 PM.", and a 429 "rate limit" or "Too Many Requests".
+ */
+const USAGE_LIMIT = /hit your .*limit|usage limit|rate limit|too many requests/i;
+
+/** Whether words say a subscription hit a usage limit. Pure. */
+export const isUsageLimit = (text: string): boolean => USAGE_LIMIT.test(text);
+
 const HOUR = 60 * 60;
 const DAY = 24 * HOUR;
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];

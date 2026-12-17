@@ -12,7 +12,7 @@ import { isAgents, isForTheAgent } from '../../protocol';
 import { readSettlement } from '../../settlement';
 import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { KEPT_OPEN, keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import { ConfluenceApi, SERVICE } from './api';
@@ -131,6 +131,7 @@ export class ConfluencePageSource implements ICommentSource {
           events.push({ before: !was.pages.includes(page), conversation, event: {
             ...common, key: keyOf({ of: this.id, id: `${page}/${post.id}` }), post: post.id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment',
             text: (plan ?? post).text, url: post.link, conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(post) + 1), me }),
+            ...(reading.kind === 'comment' ? feedbackFields({ words: post.text, tag: this.set.tag, pendingPlan: Option.map(reading.pendingPlan, (pending) => pending.text) }) : {}),
           } });
         }
       }

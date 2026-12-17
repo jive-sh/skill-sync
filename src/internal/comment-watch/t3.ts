@@ -61,7 +61,11 @@ export class CommentRouterWebhooks implements ICommentRouterTransport {
   constructor(private readonly input: {
     readonly settings: T3Settings;
     readonly client: HttpClient.HttpClient;
-    /** The agent tools that can work on this machine now, the first choice first (`writer/selection.ts`). */
+    /**
+     * The providers of the configured inference subscriptions that may be tried now, in the configured order
+     * (`writer/selection.ts`): read here, as each delivery is sent, so every delivery and every delivery sent again picks
+     * the same way.
+     */
     readonly availableAgents: () => Promise<ReadonlyArray<string>>;
   }) {}
 

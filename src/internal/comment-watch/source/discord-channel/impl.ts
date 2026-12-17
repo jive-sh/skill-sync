@@ -18,7 +18,7 @@ import { readSettlement } from '../../settlement';
 import type { WatchStoreError } from '../../store/interface';
 import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Said, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
 import { titleKey, titleSuggestion, titleWords } from '../../title';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
@@ -126,8 +126,10 @@ export class DiscordChannelSource implements ICommentSource {
       const plan = [...plans.values()].find((p) => p.channel === reading.looked.message.channel_id &&
         (p.channel === p.parent ? reading.ancestors.includes(p.message) : p.conversation === p.channel) &&
         compareSnowflakes(p.message, reading.event.post) < 0);
+      const planWords = plan === undefined ? undefined : reading.botWords.get(plan.message);
       const event = plan === undefined ? reading.event : {
         ...reading.event, discordPlan: this.link({ channel, at: plan.channel, message: plan.message }),
+        ...(planWords === undefined ? {} : { pendingPlan: planWords }),
       };
       events.push({ before: false, event });
       if (plan && reading.verdict !== null && (reading.to === plan.message || plan.updates?.includes(reading.to))) {
@@ -466,6 +468,7 @@ export class DiscordChannelSource implements ICommentSource {
     const above = posts.findLast((p) => p.byBot && !isReceipt(wordsOf(p)));
     return {
       author: message.author.id, ancestors: posts.map((p) => p.first.id),
+      botWords: new Map(posts.filter((p) => p.byBot).map((p) => [p.first.id, wordsOf(p)])),
       to: message.message_reference?.message_id ?? above?.first.id ?? '',
       verdict: verdictOfText({ text, tag: this.set.tag }),
       event: {
@@ -475,6 +478,8 @@ export class DiscordChannelSource implements ICommentSource {
         text, ref: JSON.stringify(input.ref satisfies Ref),
         url: this.link({ channel: input.channel, at: input.at, message: message.id }), target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
         conversation: posts.slice(-CONVERSATION_DEPTH).map((p) => ({ author: p.byBot ? 'agent' : nameOf(p.first.author), text: words(p) })),
+        // The pending plan is the open one `newSince` finds for the conversation; `text` shows the bot's mention as the tag.
+        ...feedbackFields({ words: text, tag: this.set.tag, pendingPlan: Option.none() }),
       },
       looked: { key, message, parent: input.channel.id },
     };
@@ -874,6 +879,8 @@ const conversationTitleOf = ({ ref, name, givenByWatch }: { ref: Ref; name: Chan
 interface Taken {
   readonly ancestors: ReadonlyArray<string>;
   readonly author: string;
+  /** The words of each post of the bot's in the conversation read with the message, by its first message's id. */
+  readonly botWords: ReadonlyMap<string, string>;
   readonly event: SourceEvent;
   readonly looked: Looked;
   readonly to: string;

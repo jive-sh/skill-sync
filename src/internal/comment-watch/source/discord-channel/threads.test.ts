@@ -12,6 +12,7 @@ import type { NativeSession } from '../../dispatch/native';
 import type { DispatchFlag } from '../../dispatch/flag';
 import { FakeJev } from '../../fakes/fake-jev.test';
 import { FakeT3 } from '../../fakes/fake-t3.test';
+import { FakeWriter, refinementIntake } from '../../fakes/fake-writer.test';
 import { keyOf } from '../../key';
 import { deliveryMessage } from '../../message';
 import { watchDatabase } from '../../paths';
@@ -83,7 +84,7 @@ const instantFooter = '**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 0s\n**Total**
 const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => messageTime + 3, dispatch: { flag?: DispatchFlag; native?: NativeSession } = {}) => {
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, ...dispatch });
+  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -1700,4 +1701,26 @@ test('an edited update or empty plan cannot turn a like into an approval', async
   const empty = discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: **Plan**' });
   discord.react({ message: empty, by: ALEX, emoji: '👍' });
   expect((await list(source, changed.cursor)).events.map(({ event }) => event.kind)).toEqual(['reaction']);
+});
+
+test("the bot's own mention or its tag in any case starts explicit feedback, an untagged FEEDBACK: in the bot's thread does not, and a follow-up while its plan waits names the plan", async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const source = sourceOn(discord);
+  const plan = '🤖: **Plan**\n- Rename #agents to #bots.';
+  const { asked, event, cursor } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'FEEDBACK: link the failing run', reply: plan });
+  expect(event).toMatchObject({ kind: 'comment', text: '@clanker FEEDBACK: link the failing run', explicitFeedback: 'link the failing run' });
+  expect(event.pendingPlan).toBeUndefined();
+  // The listing that reads the plan in its thread.
+  const noted = await list(source, cursor);
+  expect(noted.events).toEqual([]);
+  const untagged = discord.say({ channel: asked, text: 'FEEDBACK: not tagged' });
+  const typed = discord.say({ channel: asked, text: '@Clanker FEEDBACK: typed tag' });
+  const nickname = discord.say({ channel: asked, text: `<@!${BOT.id}> FEEDBACK: nickname mention` });
+  const events = (await list(source, noted.cursor)).events.map((e) => e.event);
+  expect(events.map((e) => ({ post: e.post, explicitFeedback: e.explicitFeedback, pendingPlan: e.pendingPlan }))).toEqual([
+    { post: untagged, explicitFeedback: undefined, pendingPlan: plan },
+    { post: typed, explicitFeedback: 'typed tag', pendingPlan: plan },
+    { post: nickname, explicitFeedback: 'nickname mention', pendingPlan: plan },
+  ]);
 });

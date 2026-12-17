@@ -17,6 +17,10 @@ import { checkSkillToAdd } from "../internal/skill-check";
 import { writeGlobalInstructions } from "../internal/global-instructions";
 import { detectFolders, readUsage } from "../internal/agents";
 import { findCommand } from "../internal/agents/command";
+import { claude } from "../internal/agents/claude";
+import { extensionBinaries } from "../internal/agents/codex";
+import { locateSkillCopy } from "../internal/skill-refinement/paths";
+import { describeSubscriptions, ensureInferenceSubscriptions, orderBeforeTheSetting } from "../internal/writer/subscriptions";
 import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } from "../internal/skill-refinement/service";
 import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
@@ -353,6 +357,12 @@ function addFeedback(item: { readonly slug: string; readonly text: string }, rep
 const watchOptions = {
   home: homedir(), settingsFile: CONFIG_PATH,
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
+  /** Comment watch hands the feedback a comment gives to this machine's skill refinement, as `skill-sync feedback` does. */
+  handOverFeedback: async (item: { readonly arrived: Date; readonly slug: string; readonly text: string }): Promise<string> => {
+    const runner = refinement;
+    if ("notRunning" in runner) throw new Error(`skill refinement is not running on this machine: ${runner.notRunning}`);
+    return await runner.addFeedback(item);
+  },
 };
 const googleDocs = new GoogleDocs(watchOptions);
 
@@ -800,8 +810,25 @@ if (await serve(handleControl) === false) {
 }
 // Only after taking the control socket: a daemon that stands down must not sync, or upgrade, too.
 autoUpgrade({ packageName: name });
+// Before anything that runs an agent step reads them, and before any settings edit a request makes can run beside it.
+const ensured = Effect.runSync(Effect.result(ensureInferenceSubscriptions({
+  file: CONFIG_PATH,
+  discovered: () => {
+    const home = homedir();
+    const configured = process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"];
+    return orderBeforeTheSetting({
+      home,
+      firstClaudeAccount: configured ?? locateSkillCopy({ home, claudeConfigDir: undefined })?.accountFolder ?? null,
+      claudeAccounts: claude.accounts(home),
+      codexInstalled: findCommand({ name: "codex", home, also: extensionBinaries(home) }) !== undefined,
+    });
+  },
+})));
+if (ensured._tag === "Failure") console.error(`inference subscriptions: ${ensured.failure}`);
+else if (ensured.success.written) console.log(`inference subscriptions: none were set, so ${CONFIG_PATH} now names the order this machine ran in: ${describeSubscriptions(ensured.success.subscriptions)}`);
 startSkillRefinement({
   home: homedir(),
+  settingsFile: CONFIG_PATH,
   managed: managedDaemon({
     home: homedir(), machine: settings.machine, signal: new AbortController().signal,
     skillSync: async (path, init) => {

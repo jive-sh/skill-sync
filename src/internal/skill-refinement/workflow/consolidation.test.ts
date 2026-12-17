@@ -83,7 +83,7 @@ const GRADES = { opusJudgeGrades: [{ case: 'case-01', pass: false }, { case: 'ca
 /** Runs one consolidation and gives its synced record once written. */
 const consolidate = async (input: { readonly folders: WorkflowFolders; readonly writer: IWriter; readonly jev?: IJev }) => {
   const service = makeService(
-    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', ...GRADES, intakes: [intakeFolder(input.folders)] },
+    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: [{ provider: 'claude', account: '.claude', model: 'claude-opus-5-5' }], ...GRADES, intakes: [intakeFolder(input.folders)] },
     Layer.mergeAll(Layer.succeed(Jev, input.jev ?? jev), Layer.succeed(Writer, input.writer), SkillFilesLive({
       root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)),
       syncedSkills: async () => fs.readdirSync(input.folders.skills).map((name) => ({ name, files: 3, words: 100, editedAt: fs.statSync(path.join(input.folders.skills, name, 'SKILL.md')).mtimeMs, editedBy: 'testbox' })),

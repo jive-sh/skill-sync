@@ -4,6 +4,7 @@
  */
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Context, Data, type Effect } from 'effect';
+import type { InferenceSubscriptionSetting } from './subscriptions';
 
 /** What one call spent, as the model's API reported it, and its list price. */
 export interface WriterSpend {
@@ -30,8 +31,8 @@ export class WriterError extends Data.TaggedError('WriterError')<{ readonly reas
 export interface IWriter {
   /**
    * `system` is the rules the text is written under (a skill version); `prompt` the one request. Fails with
-   * `OutsideServiceUnavailable` where Claude could not do the work (a usage or rate limit, an overload, a CLI that
-   * could not be started), which the workflow platform counts as no try; with `WriterError` for any other failure.
+   * `OutsideServiceUnavailable` where no subscription could do the work (a usage or rate limit, an overload, a sign-in, a
+   * CLI that could not be started), which the workflow platform counts as no try; with `WriterError` for any other failure.
    */
   readonly write: (input: { readonly system: string; readonly prompt: string }) => Effect.fn.Return<Written, WriterError | OutsideServiceUnavailable>;
 }
@@ -40,12 +41,21 @@ export class Writer extends Context.Service<Writer, IWriter>()('Writer') {}
 
 export type WriterInput = Parameters<IWriter['write']>[0];
 
+/** Whether a subscription may be tried now; `retryAt` (unix seconds) is the reset its limit states, until which it is skipped. */
 export type WriterAvailability =
   | { readonly available: true }
   | { readonly available: false; readonly reason: string; readonly retryAt?: number };
 
-export interface WriterBackend extends IWriter {
+/**
+ * ONE INFERENCE SUBSCRIPTION: one provider's CLI on one account, asking for one model. Every agent step reaches a model only
+ * through one of these, picked by code in the configured order (`selectWriter`), never by the step.
+ */
+export interface InferenceSubscription extends IWriter {
+  /** The name its calls and refusals are recorded under (`subscriptionName`). */
   readonly tool: string;
+  /** The provider whose CLI runs it, as the settings name it. */
+  readonly provider: InferenceSubscriptionSetting['provider'];
   readonly model: string;
+  /** Whether it may be tried now: signed in, and no limit its account reports used up. */
   available(): Promise<WriterAvailability>;
 }

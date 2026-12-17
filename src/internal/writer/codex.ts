@@ -3,12 +3,12 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { codex, extensionBinaries } from '../agents/codex';
 import { findCommand, runCommand } from '../agents/command';
-import { WriterError, type WriterBackend, type WriterInput } from './interface';
+import { WriterError, type InferenceSubscription, type WriterInput } from './interface';
+import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 
-const MODEL = 'gpt-6.2-sol';
-const ARGS = [
-  '-a', 'never', 'exec', '--model', MODEL,
+const argsFor = (model: string) => [
+  '-a', 'never', 'exec', '--model', model,
   '-c', 'model_reasoning_effort="high"', '-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0',
   '--sandbox', 'read-only', '--disable', 'shell_tool', '--disable', 'plugins', '--disable', 'multi_agent',
   '--disable', 'skill_search', '--disable', 'sleep_tool', '--skip-git-repo-check',
@@ -22,24 +22,28 @@ const Usage = Schema.Struct({
   output_tokens: Schema.Finite,
 });
 const parseUsage = Schema.decodeUnknownOption(Usage);
-const unavailableMessage = /usage limit|rate limit|at capacity|too many requests|not logged in|\bunauthorized\b/i;
+/** Codex's own words where it could not do the work for a reason other than a usage limit (`isUsageLimit`). */
+const CODEX_CANNOT = /at capacity|not logged in|\bunauthorized\b/i;
 
-export const codexWriter = ({ home, scratch, command = findCommand({ name: 'codex', home, also: extensionBinaries(home) }) }: {
-  readonly home: string; readonly scratch: string; readonly command?: string;
-}): WriterBackend | undefined => {
+export const codexWriter = ({ home, scratch, account, model, tool, command = findCommand({ name: 'codex', home, also: extensionBinaries(home) }) }: {
+  readonly home: string; readonly scratch: string;
+  /** The account's folder (`CODEX_HOME`), the model it asks for, and the name its calls are recorded under (`subscriptionName`). */
+  readonly account: string; readonly model: string; readonly tool: string;
+  readonly command?: string;
+}): InferenceSubscription | undefined => {
   if (command === undefined) return undefined;
-  const account = join(home, '.codex');
   const isolatedHome = join(scratch, 'codex-home');
   const env = { PATH: process.env['PATH'], HOME: isolatedHome, CODEX_HOME: account, TZ: 'UTC' };
   return {
-    tool: 'codex',
-    model: MODEL,
+    tool,
+    provider: 'codex',
+    model,
     async available() {
       mkdirSync(isolatedHome, { recursive: true });
       const now = Date.now();
       const context = { home, now, findCommand: () => command };
       const reading = await codex.readAccount(account, context);
-      if (reading.identity !== null || reading.limits.state !== 'unknown') return accountAvailability(reading);
+      if (reading.identity !== null || reading.limits.state !== 'unknown') return accountAvailability({ account: reading, model, now });
       const auth = await runCommand({ command, args: ['login', 'status'], cwd: scratch, env, timeoutMs: 5_000 });
       return auth.status === 0 && auth.failure === undefined
         ? { available: true }
@@ -49,14 +53,14 @@ export const codexWriter = ({ home, scratch, command = findCommand({ name: 'code
       const reply = yield* Effect.tryPromise({
         try: async (signal) => {
           mkdirSync(isolatedHome, { recursive: true });
-          const proc = Bun.spawn([command, ...ARGS], {
+          const proc = Bun.spawn([command, ...argsFor(model)], {
             cwd: scratch, env, stdin: new Blob([input.system, '\n\n', input.prompt]), stdout: 'pipe', stderr: 'pipe', signal,
           });
           const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
           return { stdout, stderr, code };
         },
         // A CLI that cannot be started could not do the work: the next writer is tried (`selectWriter`).
-        catch: (e) => unavailable('codex', `could not start: ${String(e)}`),
+        catch: (e) => unavailable(tool, `could not start: ${String(e)}`),
       });
       let text: string | undefined;
       let error: string | undefined;
@@ -77,14 +81,14 @@ export const codexWriter = ({ home, scratch, command = findCommand({ name: 'code
         }
       }
       const spend = usage === undefined ? undefined : {
-        tool: 'codex', model: MODEL, inputTokens: Math.max(0, usage.input_tokens - usage.cached_input_tokens),
+        tool, model, inputTokens: Math.max(0, usage.input_tokens - usage.cached_input_tokens),
         cacheReadTokens: usage.cached_input_tokens, cacheWriteTokens: usage.cache_write_input_tokens ?? 0,
         outputTokens: usage.output_tokens, costUsd: 0,
       };
       if (reply.code !== 0 || error !== undefined) {
         const reason = (error ?? reply.stderr).slice(0, 600);
-        return yield* Effect.fail(unavailableMessage.test(reason)
-          ? unavailable('codex', reason, spend)
+        return yield* Effect.fail(isUsageLimit(reason) || CODEX_CANNOT.test(reason)
+          ? unavailable(tool, reason, spend)
           : new WriterError({ reason: 'codex exec failed: ' + reason }));
       }
       if (usedTool || text === undefined || spend === undefined) return yield* new WriterError({ reason: 'codex did not return a tool-free reply with usage' });

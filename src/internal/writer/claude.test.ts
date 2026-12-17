@@ -32,7 +32,7 @@ test.skipIf(process.platform === 'win32')('a request longer than the OS lets a c
 printf '{"is_error":false,"result":"%s","total_cost_usd":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}\\n' "$(wc -c | tr -d ' ')"
 `);
     chmodSync(command, 0o700);
-    const writer = claudeWriter({ claudeCommand: command, claudeConfigDir: folder, model: 'claude-opus-test', scratch: join(folder, 'scratch') });
+    const writer = claudeWriter({ claudeCommand: command, claudeConfigDir: folder, model: 'claude-opus-test', scratch: join(folder, 'scratch'), tool: 'claude:.claude-test' });
     const written = await Effect.runPromise(Effect.gen(() => writer.write({ system: 'system', prompt })));
     expect(written.text).toBe(String(Buffer.byteLength(prompt)));
   } finally {

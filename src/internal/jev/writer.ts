@@ -1,6 +1,6 @@
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Result, Schema, SchemaIssue } from 'effect';
-import { jsonIn, type WriterBackend, type WriterSpend } from '../writer/interface';
+import { jsonIn, type InferenceSubscription, type WriterSpend } from '../writer/interface';
 import { spendsOnFailure, type WriterSelection } from '../writer/selection';
 import { JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
 
@@ -50,7 +50,7 @@ class WriterJev implements IJev {
       error => formatIssue(error.issue),
     );
     const prompt = questionsPrompt(input);
-    const answeredOn = (backend: WriterBackend) => Effect.gen(function* () {
+    const answeredOn = (backend: InferenceSubscription) => Effect.gen(function* () {
       const spends: WriterSpend[] = [];
       const write = (text: string) => Effect.tap(
         Effect.tapError(Effect.gen(() => backend.write({ system: SYSTEM, prompt: text })), error => Effect.sync(() => { spends.push(...spendsOnFailure(error)); })),

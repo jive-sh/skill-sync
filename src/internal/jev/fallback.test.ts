@@ -6,7 +6,7 @@ import { expect, test } from 'bun:test';
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Layer, pipe } from 'effect';
 import { FetchHttpClient } from 'effect/http';
-import { WriterError, type WriterBackend } from '../writer/interface';
+import { WriterError, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../writer/selection';
 import { JevLive } from './impl';
 import { Jev, type JevQuestion } from './interface';
@@ -23,8 +23,8 @@ const NO_CREDIT = () => new Response('{"detail":"no available TypeSafe API credi
 /** A writer that returns `replies` in turn, or refuses as a usage limit once they run out; it keeps every prompt. */
 const scriptedWriter = (tool: string, replies: ReadonlyArray<string | 'refuse'>) => {
   const prompts: string[] = [];
-  const backend: WriterBackend = {
-    tool, model: tool + '-model',
+  const backend: InferenceSubscription = {
+    tool, provider: 'claude', model: tool + '-model',
     async available() { return { available: true }; },
     *write(input) {
       prompts.push(input.prompt);
@@ -37,7 +37,7 @@ const scriptedWriter = (tool: string, replies: ReadonlyArray<string | 'refuse'>)
 };
 
 /** Jev with TypeSafe answering `typesafe` to every request, and `writers` behind it; asks QUESTIONS once. */
-const ask = (input: { readonly typesafe: () => Response; readonly writers: ReadonlyArray<WriterBackend> }) => {
+const ask = (input: { readonly typesafe: () => Response; readonly writers: ReadonlyArray<InferenceSubscription> }) => {
   const requests: string[] = [];
   const fetch = async (url: string | URL | Request) => {
     const target = String(url instanceof Request ? url.url : url);
@@ -131,8 +131,8 @@ test('TypeSafe and every writer refusing fails as an outside failure naming each
 });
 
 test('a writer failing for another reason fails as JevError, without trying the next', async () => {
-  const broken: WriterBackend = {
-    tool: 'claude', model: 'claude-model',
+  const broken: InferenceSubscription = {
+    tool: 'claude', provider: 'claude', model: 'claude-model',
     async available() { return { available: true }; },
     *write() { return yield* Effect.fail(new WriterError({ reason: 'claude exited 1' })); },
   };

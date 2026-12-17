@@ -9,7 +9,7 @@ import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
@@ -126,6 +126,7 @@ export class GoogleDocSource implements ICommentSource {
           text: (plan ?? post).content ?? '', ref, url: this.url(tab),
           target: { kind: 'project', id: project }, opening: null, acknowledgementLine: null,
           conversation: posts.slice(0, i + 1).filter((p) => !isReceipt(p.content ?? '')).map((p) => ({ author: isAgents(p.content ?? '') ? 'agent' : p.author?.displayName ?? 'someone anonymous', text: p.content ?? '' })),
+          ...(reading.kind === 'comment' ? feedbackFields({ words: post.content ?? '', tag: this.set.tag, pendingPlan: Option.map(reading.pendingPlan, (pending) => pending.post.content ?? '') }) : {}),
         } });
       }
     }

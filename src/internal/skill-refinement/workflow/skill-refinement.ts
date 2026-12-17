@@ -38,17 +38,18 @@
  * reads them from it each run. Jev classifies and judges; only Draft and A/B, which must write text, call a generative model,
  * except where TypeSafe cannot answer Jev's questions and a writer answers them instead (`jev/writer.ts`).
  */
-import { AgentStep, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
+import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev } from '../../jev/interface';
-import { jsonIn, Writer, type IWriter, type WriterBackend, type WriterSpend, type Written } from '../writer/interface';
-import { spendsOnFailure, unavailable, type WriterSelection } from '../../writer/selection';
+import { jsonIn, Writer, type IWriter, type InferenceSubscription, type Written } from '../writer/interface';
+import { unavailable, type WriterSelection } from '../../writer/selection';
+import { writeWithSpend } from '../../writer/step-spend';
 import { lineBudgetOf, pointedSections, shaOf, SkillFiles, type SkillSection } from '../skills/skill-text';
 import { actionJudgePrompt, actionJudgeRetryPrompt, actionPasses, ActionVerdict, type CaseSection, caseSummary, EvalCase, judgeOf, judgeQuestions, judgeState, judgeVersion, nextCaseFile, readCase, readCaseFiles, readCases, recordCaseSection, REPLY_CRITERIA, retireCase, verdictOf, writerPrompt, writerSystem } from '../evals/cases';
 import {
-  Candidate, CANDIDATE_JSON, CHANGE_POWERS, changeOf, Checked, checkCandidate, installCandidate, InstalledChange, installedWords, namesOnStep, PREFER_SHORTER, readSkillsNow,
+  Candidate, CANDIDATE_JSON, CHANGE_POWERS, changeOf, Checked, checkCandidate, installCandidate, InstalledChange, installedWords, PREFER_SHORTER, readSkillsNow,
   recordJevSpend, RejectedRule, rejectedRules, shasOf, skillsContext, systemKey, versionSkills, type SkillsNow,
 } from './change';
 import type { Intake } from '../feedback/intake';
@@ -141,21 +142,6 @@ const RevisedCandidates = Schema.Struct({ candidates: DraftReply.fields.candidat
 
 const writeJson = (file: string, value: unknown) => Effect.sync(() => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, JSON.stringify(value, null, 1)); });
 const readJson = <A>(file: string) => Effect.sync(() => JSON.parse(fs.readFileSync(file, 'utf8')) as A);
-
-/** Puts one model call's spend on the step's record as it lands. */
-const recordWriterSpend = (id: string, spend: WriterSpend) => Effect.flatMap(AgentStep, (step) => Effect.sync(() => {
-  step.usage(spend.tool === undefined ? id : id + ' [' + spend.tool + ']', namesOnStep(step, spend.tool === undefined ? spend.model : spend.tool + ' (' + spend.model + ')'), { input_tokens: spend.inputTokens, cache_read_input_tokens: spend.cacheReadTokens, cache_creation_input_tokens: spend.cacheWriteTokens, output_tokens: spend.outputTokens });
-}));
-export const writeWithSpend = (writer: IWriter, id: string, input: Parameters<IWriter['write']>[0]) => Effect.gen(function* () {
-  const result = yield* Effect.result(Effect.gen(() => writer.write(input)));
-  if (Result.isFailure(result)) {
-    for (const spend of spendsOnFailure(result.failure)) yield* recordWriterSpend(id, spend);
-    return yield* Effect.fail(result.failure);
-  }
-  for (const spend of result.success.earlierAttempts ?? []) yield* recordWriterSpend(id, spend);
-  yield* recordWriterSpend(id, result.success.spend);
-  return result.success;
-});
 
 /** Let every in-flight call settle so a failed batch keeps the spend of every attempt. */
 const batch = <A, B, E, R>(items: ReadonlyArray<A>, run: (item: A) => Effect.Effect<B, E, R>) => Effect.gen(function* () {
@@ -513,11 +499,12 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       id: c.id, pass: actionPasses(verdict), why: verdict.why,
     })));
 
-  const calibratedActionWriter = (writer: WriterBackend) => Effect.gen(function* () {
+  const calibratedActionWriter = (writer: InferenceSubscription) => Effect.gen(function* () {
     const baseline = deps.opusActionJudgeGrades;
     const ids = new Set(baseline.map(grade => grade.case));
     const cases = (yield* readCases(evalCasesFolder(deps.folders))).filter(c => ids.has(c.id) && judgeOf(c) !== 'jev');
-    const file = path.join(deps.folders.local, 'judge-calibration', judgeFingerprint(cases, writer.tool + ':' + writer.model) + '.json');
+    // By provider and model, never account: an account changes no model's verdicts, so every account of one model shares its calibration.
+    const file = path.join(deps.folders.local, 'judge-calibration', judgeFingerprint(cases, writer.provider + ':' + writer.model) + '.json');
     const actions = fs.existsSync(file)
       ? yield* readJson<ReadonlyArray<{ readonly id: string; readonly pass: boolean; readonly why: string }>>(file)
       : yield* gradeOriginals(writer, cases);
@@ -695,7 +682,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * so an item that still fails is blocked again after its tries.
    */
   const retryFallsDue = (input: { readonly from: number; readonly to: number }) => Effect.orElseSucceed(Effect.gen(function* () {
-    const writers = deps.writers === undefined ? undefined : yield* Effect.promise(deps.writers.available);
+    const writers = deps.writers === undefined ? undefined : (yield* Effect.promise(deps.writers.available)).map((w) => w.tool);
     const codeNow = `Run again: the workflow's code is now version ${deps.platform.steps.versionOf(WORKFLOW).version}, which none of its failed tries ran`;
     let due = false;
     for (const id of yield* deps.intake.open()) {
@@ -738,7 +725,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const now = deps.now();
       const code = deps.platform.steps.versionOf(WORKFLOW).version;
       const out = new Map<string, { readonly fingerprint: string }>();
-      const writers = deps.writers === undefined ? undefined : yield* Effect.promise(deps.writers.available);
+      const writers = deps.writers === undefined ? undefined : (yield* Effect.promise(deps.writers.available)).map((w) => w.tool);
       for (const id of open) {
         const outcomes = yield* outcomesOf(id);
         const newest = outcomes.at(-1);

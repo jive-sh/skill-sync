@@ -6,11 +6,14 @@
  *   a post that tags the agent (`@clanker`) is for it, whoever wrote it; in a Google Doc, so is every other post of theirs;
  *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it;
  *   a post starting with the tag and a command in capitals, `clanker APPROVED` or `clanker COMPLETE`, is a command for the
- *   watch on every platform: it approves the pending plan, or settles the discussion after the agent's **Done**.
+ *   watch on every platform: it approves the pending plan, or settles the discussion after the agent's **Done**;
+ *   a post that opens with the tag and `FEEDBACK: ` gives feedback explicitly, which the watch hands to skill refinement; it
+ *   approves nothing.
  *
  * Nothing this posts or delivers holds the bare tag: on GitHub it notifies whoever has that login, and in a post it would be
  * an order to itself. All of it is pure.
  */
+import { Option } from 'effect';
 
 /** What every agent's post starts with. */
 export const AGENT_PREFIX = '🤖:';
@@ -141,6 +144,23 @@ export const isTagged = (input: { readonly text: string; readonly tag: string })
 /** Whether text is for the agent where it has to say so: it tags the agent, or starts with a command, whose tag needs no @. */
 export const isForTheAgent = (input: { readonly text: string; readonly tag: string }): boolean =>
   isTagged(input) || commandOf(input) !== null;
+
+/** What follows the agent's tag in a comment that gives feedback explicitly: capitals, a colon, then the feedback. */
+export const FEEDBACK_MARKER = 'FEEDBACK:';
+
+/**
+ * The feedback a comment gives explicitly, or none. Its words, past any quoted or blank line they open with, start with the
+ * agent's tag in any case (a source shows the bot's own mention as the tag first), exactly one space, `FEEDBACK:` in
+ * capitals, exactly one space and the feedback. A bare `FEEDBACK: ` never counts, nor does any other spacing or case of
+ * `FEEDBACK:`. Pure.
+ */
+export const explicitFeedbackOf = (input: { readonly text: string; readonly tag: string }): Option.Option<string> => {
+  const lines = input.text.replace(/\r\n?/g, '\n').split('\n');
+  const opening = lines.findIndex((line) => line.trim() !== '' && !/^ {0,3}>/.test(line));
+  const words = opening === -1 ? '' : lines.slice(opening).join('\n').trimStart();
+  const marked = new RegExp(`^@([\\p{L}\\p{N}_-]+) ${FEEDBACK_MARKER} (\\S[\\s\\S]*)$`, 'u').exec(words);
+  return marked !== null && marked[1]!.toLowerCase() === input.tag.toLowerCase() ? Option.some(marked[2]!.trimEnd()) : Option.none();
+};
 
 /** Whether a comment of theirs is for the agent, where it has to say so. An agent's post never is. */
 export const isOrder = (input: { readonly text: string; readonly tag: string }): boolean =>

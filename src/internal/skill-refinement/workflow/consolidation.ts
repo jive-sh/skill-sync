@@ -37,7 +37,8 @@ import {
   Candidate, CANDIDATE_JSON, CHANGE_POWERS, checkCandidate, installCandidate, InstalledChange, installedWords, plainTexts, PREFER_SHORTER, readSkillsNow,
   shasOf, skillsContext,
 } from './change';
-import { Calibration, Chosen, chooseExamples, Drafted, OWNING_SKILL, Ranked, Replies, writeWithSpend, type defineSkillRefinement } from './skill-refinement';
+import { Calibration, Chosen, chooseExamples, Drafted, OWNING_SKILL, Ranked, Replies, type defineSkillRefinement } from './skill-refinement';
+import { writeWithSpend } from '../../writer/step-spend';
 
 export const CONSOLIDATION = 'Skill consolidation';
 export const CONSOLIDATION_DESCRIPTION = 'Reviews every synced skill together, and installs tested changes that make them clearer and shorter.';

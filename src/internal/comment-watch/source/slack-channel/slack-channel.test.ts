@@ -438,3 +438,20 @@ test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('af
   slack.say({ text: 'And the next tab?', thread_ts: root });
   expect((await read()).map((e) => e.text)).toEqual(['And the next tab?']);
 });
+
+test("the bot's own mention or the tag in any case starts explicit feedback, an untagged FEEDBACK: in its thread does not, and a comment while its plan waits names the plan", async () => {
+  const { slack, source, read } = setup();
+  await read();
+  const root = slack.say({ text: MENTION + ' FEEDBACK: link the failing run' });
+  const [explicit] = await read();
+  expect(explicit).toMatchObject({ kind: 'comment', text: '@clanker FEEDBACK: link the failing run', explicitFeedback: 'link the failing run' });
+  expect(explicit!.pendingPlan).toBeUndefined();
+  await run(() => source.reply(explicit!, plan));
+  slack.say({ text: 'FEEDBACK: not tagged', thread_ts: root });
+  slack.say({ text: '@CLANKER FEEDBACK: typed tag', thread_ts: root });
+  const followups = await read();
+  expect(followups.map((e) => ({ text: e.text, explicitFeedback: e.explicitFeedback, pendingPlan: e.pendingPlan }))).toEqual([
+    { text: 'FEEDBACK: not tagged', explicitFeedback: undefined, pendingPlan: plan },
+    { text: '@CLANKER FEEDBACK: typed tag', explicitFeedback: 'typed tag', pendingPlan: plan },
+  ]);
+});

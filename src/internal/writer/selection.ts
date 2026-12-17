@@ -1,8 +1,9 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Result } from 'effect';
-import { type IWriter, type WriterAvailability, type WriterBackend, type WriterSpend } from './interface';
-import { resetAfter } from './reset';
+import { type InferenceSubscription, type IWriter, type WriterAvailability, type WriterSpend } from './interface';
+import { resetAfter } from './limit';
 import type { AccountReading } from '../agents/agent-tool';
+import type { UsageWindow } from '../wire';
 
 const failureSpend = new WeakMap<OutsideServiceUnavailable, ReadonlyArray<WriterSpend>>();
 
@@ -16,31 +17,58 @@ export const spendsOnFailure = (error: unknown): ReadonlyArray<WriterSpend> =>
   error instanceof OutsideServiceUnavailable ? failureSpend.get(error) ?? [] : [];
 
 /**
- * Whether a tool's account may be tried: only a sign-in it cannot verify keeps it out. A limit `/usage` reads as used up
- * does not: on 2026-12-11 the week read 100% and `claude -p` still answered, so only the call's own refusal blocks a
- * tool, until the reset that refusal states (`selectWriter`).
+ * Whether a limit counts against a model: a limit on the whole account does, and one on one model (`weekly Fable`) only
+ * where the model asked for is that one. Pure.
  */
-export function accountAvailability(account: AccountReading): WriterAvailability {
-  return account.identity === null && !(account.limits.state === 'none' && account.limits.reason.startsWith('signed in with '))
-    ? { available: false, reason: 'signed out or sign-in could not be verified' }
-    : { available: true };
+export const windowAppliesTo = (input: { readonly window: Pick<UsageWindow, 'name'>; readonly model: string }): boolean => {
+  const scope = /^\S+ (.+)$/.exec(input.window.name)?.[1];
+  return scope === undefined || input.model.toLowerCase().includes(scope.toLowerCase());
+};
+
+/**
+ * Whether a subscription's account may be tried: not where its sign-in cannot be verified, and not while a limit its reading
+ * shows on the model it asks for is used up, until that limit resets (`retryAt`, unix seconds). A reading that is a saved
+ * copy counts too: it is the newest the account gave. `now` is in milliseconds, as readings are. Pure.
+ */
+export function accountAvailability(input: { readonly account: AccountReading; readonly model: string; readonly now: number }): WriterAvailability {
+  const { account, model, now } = input;
+  if (account.identity === null && !(account.limits.state === 'none' && account.limits.reason.startsWith('signed in with '))) {
+    return { available: false, reason: 'signed out or sign-in could not be verified' };
+  }
+  if (account.limits.state !== 'reading') return { available: true };
+  const usedUp = account.limits.windows
+    .filter((window) => window.usedPercent >= 100 && window.resetsAt !== null && window.resetsAt > now && windowAppliesTo({ window, model }))
+    .sort((a, b) => b.resetsAt! - a.resetsAt!);
+  const latest = usedUp[0];
+  return latest === undefined ? { available: true }
+    : { available: false, reason: `its ${latest.name} limit is used up`, retryAt: latest.resetsAt! / 1000 };
 }
 
-export function selectWriter(backends: ReadonlyArray<WriterBackend>, now = () => Date.now() / 1000) {
-  const blocked = new Map<string, number>();
+/**
+ * THE CONFIGURED ORDER, KEPT: each call goes to the first subscription that may be tried. One whose limit reading shows it
+ * used up is skipped while the reading, asked again at most every 15 seconds, still does; one that refuses for a usage limit
+ * is skipped until the reset its refusal states. One that cannot do the work for another reason outside the step (an
+ * overload, a sign-in, a CLI that cannot start) passes the call to the next, and is tried again on the next call. Any other
+ * failure fails the call: the next subscription is not tried for the step's own fault.
+ */
+export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now = () => Date.now() / 1000) {
+  const blocked = new Map<string, { readonly until: number; readonly reason: string }>();
   const readings = new Map<string, { readonly expires: number; readonly status: Promise<WriterAvailability> }>();
-  const status = async (backend: WriterBackend): Promise<WriterAvailability> => {
-    const retryAt = blocked.get(backend.tool);
-    if (retryAt !== undefined && retryAt > now()) return { available: false, retryAt, reason: 'usage limit' };
+  const block = (tool: string, until: number, reason: string) => {
+    if (until > now()) blocked.set(tool, { until, reason });
+  };
+  const status = async (backend: InferenceSubscription): Promise<WriterAvailability> => {
+    const held = blocked.get(backend.tool);
+    if (held !== undefined && held.until > now()) return { available: false, retryAt: held.until, reason: held.reason };
     const previous = readings.get(backend.tool);
     if (previous !== undefined && previous.expires > now()) return previous.status;
-    const status = backend.available().catch(() => ({ available: false as const, reason: 'availability check failed' }));
-    readings.set(backend.tool, { expires: now() + 15, status });
-    return status;
+    const reading = backend.available().catch((): WriterAvailability => ({ available: false, reason: 'availability check failed' }));
+    readings.set(backend.tool, { expires: now() + 15, status: reading });
+    return reading;
   };
   const available = async () => (await Promise.all(backends.map(async backend => ({ backend, status: await status(backend) }))))
-    .filter(entry => entry.status.available).map(entry => entry.backend.tool);
-  const run = <A, E, R>(use: (backend: WriterBackend) => Effect.Effect<A, E, R>) => Effect.gen(function* () {
+    .filter(entry => entry.status.available).map(entry => entry.backend);
+  const run = <A, E, R>(use: (backend: InferenceSubscription) => Effect.Effect<A, E, R>) => Effect.gen(function* () {
     const reasons: string[] = [];
     const resets: number[] = [];
     for (const backend of backends) {
@@ -56,7 +84,7 @@ export function selectWriter(backends: ReadonlyArray<WriterBackend>, now = () =>
       reasons.push(backend.tool + ' ' + result.failure.reason);
       const reset = resetAfter({ message: result.failure.reason, at: now() });
       if (reset !== null) {
-        blocked.set(backend.tool, reset);
+        block(backend.tool, reset, result.failure.reason);
         resets.push(reset);
       }
     }

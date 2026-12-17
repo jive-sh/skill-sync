@@ -31,16 +31,25 @@ export const makeIntake = (folders: {
   readonly intakes: ReadonlyArray<string>;
   readonly installed: string;
 }) => {
-  /** Adds an item; adding the same id again is refused, so an item is never handed over twice under one name. */
+  /**
+   * Adds an item. Adding the same id again with the same words gives that id and adds nothing, so a hand-over tried again
+   * after a lost answer makes no second item; with other words it is refused, so an item is never handed over twice under
+   * one name.
+   */
   const add = (input: { readonly arrived: Date; readonly slug: string; readonly text: string }) => attempt('the item could not be added', () => {
     if (input.text.trim() === '') throw new Error('the feedback is empty');
     const id = itemId(input);
     fs.mkdirSync(folders.intake, { recursive: true });
+    const file = path.join(folders.intake, `${id}.md`);
     const staged = path.join(folders.intake, `.${id}.${crypto.randomUUID()}.tmp`);
     try {
       fs.writeFileSync(staged, input.text, { flag: 'wx' });
       // Publish only complete feedback and preserve the no-overwrite guarantee for the final name.
-      fs.linkSync(staged, path.join(folders.intake, `${id}.md`));
+      try {
+        fs.linkSync(staged, file);
+      } catch (e) {
+        if (!(e instanceof Error && 'code' in e && e.code === 'EEXIST' && fs.readFileSync(file, 'utf8') === input.text)) throw e;
+      }
     } finally {
       // A cleanup failure must not hide the write error or turn a committed item into a failed receipt.
       try { fs.rmSync(staged, { force: true }); } catch { /* Staging files are never intake items. */ }

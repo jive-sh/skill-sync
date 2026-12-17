@@ -606,7 +606,7 @@ skill-sync flag split skill-sync-dispatch-v1 t3=50 harness=50  new shares in who
 skill-sync-dispatch-v1  off since 17/12/2026, 09:00:00
   t3        34%
   native    33%
-  harness   33%  cannot run here, so its share goes off: no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)
+  harness   33%  cannot run here, so its share goes off: no configured inference subscription can run on this machine
 ```
 
 A change reaches the next new conversation, with no restart. The split is by conversation: a hash of the flag's name and
@@ -615,11 +615,14 @@ conversation keeps the first variant it is given, through later changes to the r
 Nothing about the evaluation leaves the machine.
 
 **Which variants can run here.** `t3` always can. `native` needs the `claude` CLI, found as for account usage. `harness`
-needs at least one inference subscription whose ACP agent is installed: Claude Code's
-[`claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) or Codex's
-[`codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp), found the same way as the CLIs, when the
-daemon starts. skill-sync does not install them. A variant that cannot run here is named by `skill-sync flag show`
-with why, and a new conversation the rule gives it goes outside the experiment instead. A conversation already assigned
+needs at least one Claude or Codex inference subscription that can run here, and Node.js 22 or later. Its ACP agents
+come with skill-sync: Claude Code's
+[`claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) 0.118.1 and Codex's
+[`codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) 2.16.1 are dependencies of
+`@jive-sh/skill-sync`, so the package manager that installs skill-sync installs them beside it, and the harness starts
+them from there, never from a copy on the `PATH`. Their packages bring native builds of Claude Code and Codex for the
+machine's platform, about 700 MB together on Linux x64 and Apple silicon. A variant that cannot run here is named by
+`skill-sync flag show` with why, and a new conversation the rule gives it goes outside the experiment instead. A conversation already assigned
 to a variant that can no longer run here waits for it, and Comment watch › Deliver comments › Tell's step record says
 why. It is never moved to another variant.
 
@@ -649,10 +652,12 @@ that each variant implements (`dispatch/interface.ts`), and branches on no varia
 them hits holds that subscription for the others too. For each subscription in turn, the harness:
 
 1. Skips it while it is held until a reset, without starting it.
-2. Starts its ACP agent as a subprocess over stdio, with only `HOME`, `PATH` and the account's settings in its
-   environment, and initializes it offering no file system and no terminal. Both adapters are Node.js scripts, and the
-   service manager's `PATH` has no `node`, so the agent's `PATH` is the adapter's own folder (where nvm, Volta and
-   Homebrew put the `node` it was installed with), then the daemon's `PATH`, then the folders the user's login shell adds.
+2. Starts its ACP agent from skill-sync's own install, on `node`, as a subprocess over stdio, with only `HOME`, `PATH`
+   and the account's settings in its environment, and initializes it offering no file system and no terminal. The
+   service manager's `PATH` has no `node`, so it is found as the user's terminal finds it: on the daemon's `PATH`, where
+   installers put it (nvm, Volta, Homebrew), then on the `PATH` the user's login shell sets up. The agent's `PATH` is
+   `node`'s folder, then the daemon's `PATH`, then the folders the login shell adds. Claude Code's adapter runs the
+   account's own Claude Code; Codex's runs the Codex its package depends on.
 3. Opens a session in an empty private folder, `~/.jive/comment-watch/harness/sessions/<session>`, with the drafting
    instructions as the session's system prompt where the agent takes one (ahead of the message where it does not), and
    picks the subscription's model where the agent offers it by that name as its model option.

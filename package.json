@@ -2,9 +2,13 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "@jive-sh/skill-sync",
-  "version": "0.31.14",
+  "version": "0.31.16",
   "type": "module",
   "description": "Keeps one skills directory identical across every machine you work on.",
+  "dependencies": {
+    "@agentclientprotocol/claude-agent-acp": "0.118.1",
+    "@agentclientprotocol/codex-acp": "2.16.1"
+  },
   "peerDependencies": {
     "effect": "^4.0.0",
     "typescript": "^5.9.3"

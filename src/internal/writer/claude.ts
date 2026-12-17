@@ -6,11 +6,8 @@ import { WriterError, type AcpLaunch, type InferenceSubscription, type Written }
 import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 import { claude, claudeConfigDirEnv } from '../agents/claude';
-import { findCommand, pathVariableFor } from '../agents/command';
 import { homedir } from 'node:os';
-
-/** Claude Code's Agent Client Protocol adapter (https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp). */
-const ACP_ADAPTER = 'claude-agent-acp';
+import { ACP_ADAPTERS, acpAdapterLaunch } from './acp-adapter';
 
 /**
  * Claude's own words where it could not do the work for a reason other than a usage limit (`isUsageLimit`): a 529, or "Not
@@ -60,25 +57,24 @@ class ClaudeCliWriter implements InferenceSubscription {
   }
   constructor(private readonly config: WriterConfig) {}
 
-  /** Looked for once: finding a command can start the login shell. */
-  private adapter: Option.Option<string> | undefined;
+  /** Looked for once: finding node can start the login shell. */
+  private maybeAcpAgent: Option.Option<AcpLaunch> | undefined;
 
   /**
-   * The adapter, on the same account and the same Claude Code. It gets only what it needs to run (`HOME`, and a `PATH` with
-   * the `node` it is a script for), never the daemon's other variables, as `ClaudeSession` gives a native turn.
+   * Claude Code's adapter, on the same account and the same Claude Code. It gets only what it needs to run (`HOME`, and a
+   * `PATH`), never the daemon's other variables, as `ClaudeSession` gives a native turn.
    */
   acpAgent(): Option.Option<AcpLaunch> {
-    this.adapter ??= Option.fromUndefinedOr(findCommand({ name: ACP_ADAPTER, home: homedir() }));
     const { claudeCommand, claudeConfigDir } = this.config;
-    return Option.map(this.adapter, (command) => ({
-      command, args: [],
+    this.maybeAcpAgent ??= acpAdapterLaunch({
+      adapter: ACP_ADAPTERS.claude, home: homedir(),
       env: {
         ...(process.env['HOME'] === undefined ? {} : { HOME: process.env['HOME'] }),
-        PATH: pathVariableFor(command),
         ...claudeConfigDirEnv(claudeConfigDir, homedir()),
         CLAUDE_CODE_EXECUTABLE: claudeCommand,
       },
-    }));
+    });
+    return this.maybeAcpAgent;
   }
 
   *write(input: { readonly system: string; readonly prompt: string }): Effect.fn.Return<Written, WriterError | OutsideServiceUnavailable> {

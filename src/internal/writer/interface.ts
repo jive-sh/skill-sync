@@ -66,6 +66,6 @@ export interface InferenceSubscription extends IWriter {
   readonly model: string;
   /** Whether it may be tried now: signed in, and no limit its account reports used up. */
   available(): Promise<WriterAvailability>;
-  /** The same account as an ACP agent, for the agent harness; none where its ACP agent is not installed. */
+  /** The same account as an ACP agent, for the agent harness; none where its adapter cannot start here (`acpAdapterLaunch`). */
   acpAgent(): Option.Option<AcpLaunch>;
 }

@@ -21,7 +21,7 @@ const listed: ReadonlyArray<ListedSkill> = [
 const dispatchRule: ShownFlag = {
   flag: "skill-sync-dispatch-v1", on: false, changedAt: Date.UTC(2026, 11, 17) / 1000,
   split: [{ variant: "t3", percent: 34 }, { variant: "native", percent: 33 }, { variant: "harness", percent: 33 }],
-  unavailable: [{ variant: "harness", reason: "no inference subscription here has an Agent Client Protocol agent installed" }],
+  unavailable: [{ variant: "harness", reason: "no configured inference subscription can run on this machine" }],
 };
 
 function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
@@ -308,7 +308,7 @@ test("flag show prints each rule, whether it is on, each variant's share, and wh
     stdout: `skill-sync-dispatch-v1  off since ${since}\n`
       + "  t3        34%\n"
       + "  native    33%\n"
-      + "  harness   33%  cannot run here, so its share goes off: no inference subscription here has an Agent Client Protocol agent installed\n",
+      + "  harness   33%  cannot run here, so its share goes off: no configured inference subscription can run on this machine\n",
     stderr: "",
     exitCode: 0,
   });

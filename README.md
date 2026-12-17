@@ -332,16 +332,6 @@ daemon never deletes it.
   (`@clankers`, `x@clanker.io`), a quoted line, or code.
 - **In a Doc,** every comment and reply of yours on a watched subtab is for the agent too, with or without the tag. Text
   typed in the Doc itself is not read.
-- **Feedback for the skills.** A comment whose words open with the tag in any case (`@clanker`, `@Clanker`, or the bot's
-  own mention in Discord and Slack), then exactly one space, `FEEDBACK:` in capitals, exactly one space and the feedback,
-  gives feedback explicitly: **Comment watch › Hand over feedback** hands the words after the marker to this machine's
-  skill refinement, in code, with no agent judging them. A bare `FEEDBACK: `, any other spacing, or `feedback:` in another
-  case is an ordinary comment, a follow-up in a Discord or Slack thread that needs no tag included. A comment without the
-  marker that answers the agent's plan while it waits for a verdict goes to **Find lesson**, an agent step that compares
-  the comment with the plan and returns a lesson that would hold for other work too, with names, links and other
-  specifics left out, or none; only that lesson is handed over. Each comment is handed over once, whatever is retried:
-  its intake item is named by the comment. Neither kind approves anything, and the agent answering the comment is told
-  the watch hands its feedback over.
 - **On a Confluence page,** only a comment that tags the agent is for it, yours included, since a page is where you talk
   to colleagues too. A post starting with 🤖, with or without the colon, is an agent's: that is how
   `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
@@ -364,6 +354,16 @@ daemon never deletes it.
   starts and ignores bots. Only the author of the request a plan answers can approve it with “yes” or 👍.
   A follow-up can have its own plan and requester. A typed verdict takes precedence over reactions in the
   same read. Among simultaneous reactions, a person’s 👎 overrides 👍. The thread stays open for follow-ups.
+- **Feedback for the skills.** A comment whose words open with the tag in any case (`@clanker`, `@Clanker`, or the bot's
+  own mention in Discord and Slack), then exactly one space, `FEEDBACK:` in capitals, exactly one space and the feedback,
+  gives feedback explicitly: **Comment watch › Hand over feedback** hands the words after the marker to this machine's
+  skill refinement, in code, with no agent judging them. A bare `FEEDBACK: `, any other spacing, or `feedback:` in another
+  case is an ordinary comment, a follow-up in a Discord or Slack thread that needs no tag included. A comment without the
+  marker that answers the agent's plan while it waits for a verdict goes to **Find lesson**, an agent step that compares
+  the comment with the plan and returns a lesson that would hold for other work too, with names, links and other
+  specifics left out, or none; only that lesson is handed over. Each comment is handed over once, whatever is retried:
+  its intake item is named by the comment. Neither kind approves anything, and the agent answering the comment is told
+  the watch hands its feedback over.
 - **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A reply of “yes” or 👍
   approves the plan immediately above it, and so does one starting `clanker APPROVED`. A 👎 rejects it. On pull
   requests and Confluence pages, only your own reactions on the latest plan count. Google Docs requires a reply

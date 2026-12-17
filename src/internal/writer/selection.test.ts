@@ -187,8 +187,10 @@ test.skipIf(process.platform === 'win32')('a limit the reading shows used up ski
   expect((await Effect.runPromise(Effect.gen(() => pool.writer.write(prompt)))).text).toBe('codex');
   const alone = fixture({ claude: 'full' });
   const failure = await Effect.runPromise(Effect.flip(Effect.gen(() => alone.writer.write(prompt))));
-  expect(failure).toMatchObject({ _tag: 'OutsideServiceUnavailable', reason: expect.stringContaining('claude:.claude its weekly limit is used up') });
-  expect((failure as { readonly reason: string }).reason).toMatch(/retry at \d{4}-\d{2}-\d{2}T06:00:00\.000Z$/);
+  expect(failure._tag).toBe('OutsideServiceUnavailable');
+  const reason = failure._tag === 'OutsideServiceUnavailable' ? failure.reason : '';
+  expect(reason).toContain('claude:.claude its weekly limit is used up');
+  expect(reason).toMatch(/retry at \d{4}-\d{2}-\d{2}T06:00:00\.000Z$/);
 });
 
 test.each([

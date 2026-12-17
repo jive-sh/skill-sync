@@ -831,6 +831,8 @@ There is no historical replay or inference from the topic of an older answer.
    remains active, the daemon queues one recovery delivery to the same parent through the Comment Router. The parent
    checks the current state again and uses `t3_thread_send` in queue mode with the supplied request ID on the same child.
    It reports the new task and run under the next attempt. SQLite retains earlier attempts and refuses stale reports.
+   A follow-up that fails before its first running report also enters recovery when its run number is newer in the
+   same child and the previous turn has no verified result. This creates no start announcement.
    Waiting, running, cancelled and interrupted tasks do not trigger recovery. Quiet CI can run indefinitely.
 5. **Verify the result.** After checking the completed worker’s actual changes and passing checks, the parent adds a
    `verified` string to the report. Use two bullets separated by a newline, replacing the placeholders below.

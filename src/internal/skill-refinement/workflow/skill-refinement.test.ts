@@ -114,7 +114,7 @@ const fakeWriter: IWriter = {
 test('one item is classified, drafted, A/B tested, judged and installed, every step recorded with its spend', async () => {
   const folders = setUp('installs');
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, fakeWriter),
@@ -165,7 +165,7 @@ test('a case his newer words contradict is retired with his quote, never tested 
   const old = JSON.parse(fs.readFileSync(path.join(cases, 'case-02.json'), 'utf8')) as Record<string, unknown>;
   fs.writeFileSync(path.join(cases, 'case-02.json'), JSON.stringify({ ...old, his_reaction: 'CONTRADICTED: just tell me' }));
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   await service.runtime.runPromise(Effect.void);
@@ -227,7 +227,7 @@ test('a judge that agrees with him less often than the Opus judge ends the run b
     },
   };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     // Calibration's Opus grades of the action originals are the only writer calls expected; it fails them, as he did.
     Layer.mergeAll(Layer.succeed(Jev, lenientJev), Layer.succeed(Writer, { *write(input) { if (input.prompt.startsWith('Grade what an agent decided')) return { spend, text: JSON.stringify({ does_what_he_wanted: false, adds_unasked: false, keeps_what_he_rejected: true, unstated_guess: false, why: 'fake' }) }; writes++; return yield* Effect.die('no writer call is expected'); } }), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
@@ -293,7 +293,7 @@ test('an item whose current skill fails its own case installs the candidate that
     return yield* fakeWriter.write(input);
   } };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
@@ -309,7 +309,7 @@ test('an item whose current skill fails its own case installs the candidate that
 test('an item 0.10.4 to 0.14.0 held because its current skill failed its own case runs again at once, and installs', async () => {
   const folders = setUp('held-by-0.10.4');
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => Date.now() / 1000 },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, fakeWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   const item = '2026-11-17T00-00-00-reply-first';
@@ -360,7 +360,7 @@ test('an action judge that passes an original he objected to, where the original
     },
   };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, lenientOpus), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
   await service.runtime.runPromise(Effect.void);
@@ -420,7 +420,7 @@ const outcomesOf = (folders: WorkflowFolders): ReadonlyArray<string> => {
 };
 
 const roundsService = (input: { readonly folders: WorkflowFolders } & RoundsSetting) => makeService(
-  { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
+  { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
   Layer.mergeAll(
     Layer.succeed(Jev, fakeJev),
     Layer.succeed(Writer, roundsWriter(input)),
@@ -559,7 +559,7 @@ test("a candidate that deletes a rule no synced skill states after it is never t
     return { ...asked, answers: answers as never };
   } };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, strictJev), Layer.succeed(Writer, movingWriter), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
   await service.runtime.runPromise(Effect.void);
@@ -631,7 +631,7 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
     return { ...judged, answers: answers as never };
   } };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, judge), Layer.succeed(Writer, writer), SkillFilesLive({
       root: folders.skills,
       syncedNames: () => new Set(fs.readdirSync(folders.skills)),
@@ -707,7 +707,7 @@ test('a rule Alex asks to be gone whole is deleted with nothing in its place, an
     return { ...judged, answers: answers as never };
   } };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, judge), Layer.succeed(Writer, writer), SkillFilesLive({
       root: folders.skills,
       syncedNames: () => new Set(fs.readdirSync(folders.skills)),
@@ -750,7 +750,7 @@ const editingWriter = (input: { readonly skillFile: string; readonly edit: (text
 };
 
 const editingService = (input: { readonly folders: WorkflowFolders; readonly edit: (text: string) => string }) => makeService(
-  { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
+  { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
   Layer.mergeAll(
     Layer.succeed(Jev, fakeJev),
     Layer.succeed(Writer, editingWriter({ skillFile: path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md'), edit: input.edit })),
@@ -800,7 +800,7 @@ test('an item that hit a usage limit waits until the reset the limit states, the
     },
   };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, limitedWriter),
@@ -846,7 +846,7 @@ test('an item no writer could take stays held through skill edits until a writer
   // The reading is cached for 15 seconds: the test's clock drives it.
   const writers = selectWriter([claude], () => clock);
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)], now: () => clock },
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, writers.writer),
@@ -898,7 +898,7 @@ const droppingJudge = (folders: ReturnType<typeof setUp>, dropped: number) => {
     return written;
   } };
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
   );
   return { service, retries };
@@ -955,7 +955,7 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
   });
   const writers = selectWriter([backend('claude', 'claude-opus-5-5'), backend('codex', 'gpt-6.2-sol')]);
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, writers.writer),
@@ -1095,7 +1095,7 @@ const drafting = (candidate: Record<string, unknown>): IWriter => ({ *write(inpu
 /** Runs the item of `setUp` with `writer` (and `jev`), and gives its outcomes once one is noted. */
 const runItem = async (input: { readonly folders: WorkflowFolders; readonly writer: IWriter; readonly jev?: IJev; readonly added?: string[] }) => {
   const service = makeService(
-    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
+    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
     Layer.mergeAll(Layer.succeed(Jev, input.jev ?? fakeJev), Layer.succeed(Writer, input.writer), SkillFilesLive({
       root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: everySkillListed(input.folders),
       addToSynced: async (skill) => { input.added?.push(skill); },

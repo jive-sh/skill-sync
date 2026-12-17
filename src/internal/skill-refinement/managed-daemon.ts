@@ -24,17 +24,14 @@ export const managedDaemon = ({ home, machine, signal, skillSync }: {
       run ??= (await import('skill-sync-managed-runtime')).runManagedTurn;
       return credentials;
     },
-    workOnce: async ({ deployment, token, filesForRun, config, live }: TurnInput) => {
+    workOnce: async ({ deployment, token, filesForRun, config, writer }: TurnInput) => {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       return run({
         deployment, token, filesForRun, worker: machine, request: managedDeploymentFetch,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
         jev: { apiKey: config.typesafeApiKey, model: config.jevModel },
-        writer: {
-          claudeCommand: live.claudeCommand, claudeConfigDir: config.claudeConfigDir,
-          model: config.writerModel, scratch: join(config.folders.local, 'managed-worker', 'writer'),
-        },
+        writer,
       });
     },
   };

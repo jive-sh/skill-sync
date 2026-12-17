@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,12 +28,15 @@ const startGrantingDaemon = async (jive: string) => {
   return { grants, server };
 };
 
+/** These turns claim no run, so no step calls a model. */
+const unusedWriter = { runsOn: 'claude:.claude (fixture-claude)', write: async () => { throw new Error('the fixture claims no run'); } };
+
 /** These turns claim no run, so no step reads or installs a skill through skill-sync's service. */
 const noSkillSyncService = async (): Promise<Response> => { throw new Error('the fixture has no skill-sync service'); };
 
 const turnConfig = (home: string) => ({
   folders: { local: home, skills: home }, typesafeApiKey: () => '',
-  jevModel: 'fixture-jev', writerModel: 'fixture-claude', claudeConfigDir: home,
+  jevModel: 'fixture-jev',
   subscriptions: [{ provider: 'claude' as const, account: home, model: 'fixture-claude' }],
   opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
 });
@@ -61,7 +64,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home),
-      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} },
+      writer: unusedWriter,
     });
     expect(result).toEqual({ worked: false, installedTask: undefined });
     expect(requests).toEqual([
@@ -99,7 +102,7 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home),
-      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} },
+      writer: unusedWriter,
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
   } finally {
@@ -131,7 +134,7 @@ test.skipIf(process.platform === 'win32')("the organization's refusal of a take 
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home),
-      live: { claudeCommand: 'unused', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} },
+      writer: unusedWriter,
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: [Request ID: fixture] Server Error (WorkflowNotRegistered: workflow fixture is not installed in this organization)');
   } finally {
@@ -217,6 +220,70 @@ test('a managed turn that takes a step says so in the log, and an idle turn says
       '[skill refinement] the managed worker took a step of managed work and reported it',
       '[skill refinement] the managed worker took a step of managed work and reported it; it installed task task-1',
     ]);
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("the managed worker's runner gets the machine's order of subscriptions, and its calls follow it", async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-order-'));
+  const skill = join(home, '.claude', 'skills', 'autonomous-skill-refinement');
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, 'SKILL.md'), 'Fixture skill');
+  mkdirSync(join(home, '.jive'), { recursive: true });
+  writeFileSync(join(home, '.jive', 'skill-sync.json'), JSON.stringify({ inferenceSubscriptions: [
+    { provider: 'claude', account: '.claude-first', model: 'fixture-claude' },
+    { provider: 'claude', account: '.claude', model: 'fixture-claude' },
+  ] }));
+  // Both accounts signed in with room left; the first refuses every call for a usage limit, as a used-up account answers.
+  // Each call is logged as the account it ran on (its CLAUDE_CONFIG_DIR, none for the default account) and its request.
+  const claude = join(home, 'claude');
+  writeFileSync(claude, [
+    '#!/bin/sh',
+    `if [ "$1" = auth ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org","orgId":"org-fixture","subscriptionType":"max"}'; exit 0; fi`,
+    `if [ "$2" = /usage ]; then printf '%s\\n' 'Current session: 2% used'; exit 0; fi`,
+    'account=${CLAUDE_CONFIG_DIR:-.claude}; account=${account##*/}',
+    `printf '%s %s\\n' "$account" "$(cat)" >> "$HOME/calls"`,
+    'usage=\'"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":6}\'',
+    `if [ "$account" = .claude-first ]; then printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets 6am (UTC)","total_cost_usd":0,'"$usage"'}'; exit 0; fi`,
+    `printf '%s\\n' '{"is_error":false,"result":"answered on .claude","total_cost_usd":0.01,'"$usage"'}'`,
+  ].join('\n'));
+  chmodSync(claude, 0o700);
+  const service = JSON.stringify(join(import.meta.dir, 'service.ts'));
+  const child = Bun.spawn([process.execPath, '-e', [
+    'import { startSkillRefinement } from ' + service + ';',
+    'await startSkillRefinement({',
+    "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: " + JSON.stringify(claude) + ', syncedSkills: async () => [],',
+    '  managed: { signal: new AbortController().signal,',
+    "    connect: async () => ({ deployment: new URL('https://fixture.convex.cloud/'), site: new URL('https://fixture.convex.site'),",
+    "      workToken: async () => 'fixture', intakeToken: async () => 'fixture' }),",
+    // As the bundled runner's steps call the writer they are handed: twice, the second while the first account's limit holds.
+    '    workOnce: async ({ writer }) => {',
+    "      const first = await writer.write({ system: 'the rules', prompt: 'first' });",
+    "      const second = await writer.write({ system: 'the rules', prompt: 'second' });",
+    '      console.log(JSON.stringify({ runsOn: writer.runsOn, first, second }));',
+    '      process.exit(0);',
+    '    } },',
+    "  onState: state => { if ('notRunning' in state) throw new Error(state.notRunning); },",
+    '});',
+  ].join('\n')], {
+    env: { HOME: home, PATH: process.env['PATH'] ?? '/usr/bin:/bin', TYPESAFE_API_KEY: '' },
+    stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
+  });
+  try {
+    const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    const reported = output.split('\n').find((line) => line.startsWith('{"runsOn"'));
+    if (code !== 0 || reported === undefined) throw new Error(`the runner reported no turn (exit ${code}): ${error}`);
+    const turn: unknown = JSON.parse(reported);
+    const answer = { written: { text: 'answered on .claude', spend: {
+      model: 'claude:.claude (fixture-claude)', inputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 4, outputTokens: 6, costUsd: 0.01,
+    } } };
+    expect(turn).toEqual({ runsOn: 'claude:.claude-first (fixture-claude), claude:.claude (fixture-claude)', first: answer, second: answer });
+    // The first account was asked first, and once: its refusal's reset keeps it skipped until 6am UTC.
+    const calls = readFileSync(join(home, 'calls'), 'utf8').split('\n').filter((line) => / (first|second)$/.test(line));
+    expect(calls).toEqual(['.claude-first first', '.claude first', '.claude second']);
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;

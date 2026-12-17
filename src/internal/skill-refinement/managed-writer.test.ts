@@ -1,0 +1,88 @@
+/**
+ * The managed worker's steps call the machine's order of inference subscriptions through `managedWriter`: the first that
+ * may be tried answers, one refusing for a usage limit is skipped until its stated reset, and the runner is told when none
+ * could, until when, in its own terms.
+ */
+import { expect, test } from 'bun:test';
+import { Effect, Option } from 'effect';
+import { WriterError, type InferenceSubscription } from '../writer/interface';
+import { selectWriter, unavailable } from '../writer/selection';
+import { managedWriter } from './managed-writer';
+
+const utc = (iso: string) => Date.parse(iso) / 1000;
+const request = { system: 'the rules', prompt: 'the request' };
+
+/** A subscription that answers with its own name, or fails with `fails()`, counting its calls. */
+const subscription = (input: { readonly tool: string; readonly fails?: () => 'limit' | 'overload' | 'own' | null }) => {
+  let calls = 0;
+  const backend: InferenceSubscription = {
+    tool: input.tool, provider: 'claude', model: 'fixture-model',
+    async available() { return { available: true }; },
+    acpAgent: () => Option.none(),
+    *write() {
+      calls++;
+      const failure = input.fails?.() ?? null;
+      if (failure === 'limit') return yield* Effect.fail(unavailable(input.tool, "You've hit your weekly limit · resets 9pm (UTC)"));
+      if (failure === 'overload') return yield* Effect.fail(unavailable(input.tool, 'API Error: 529 overloaded'));
+      if (failure === 'own') return yield* Effect.fail(new WriterError({ reason: `${input.tool} failed: the request was malformed` }));
+      return { text: input.tool, spend: { tool: input.tool, model: 'fixture-model', inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 } };
+    },
+  };
+  return { backend, calls: () => calls };
+};
+
+/** The managed writer over `subscriptions`, in that order, on a clock the test moves. */
+const managed = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
+  let clock = utc('2026-12-01T19:00:00Z');
+  const writer = managedWriter({ writers: selectWriter(subscriptions, () => clock), runsOn: 'the order', now: () => clock });
+  return { writer, at: (iso: string) => { clock = utc(iso); } };
+};
+
+test('the first subscription in the order answers, and the answer names the subscription and model', async () => {
+  const first = subscription({ tool: 'claude:.claude-alex' });
+  const second = subscription({ tool: 'codex:.codex' });
+  const { writer } = managed([first.backend, second.backend]);
+  expect(writer.runsOn).toBe('the order');
+  expect(await writer.write(request)).toEqual({ written: { text: 'claude:.claude-alex', spend: {
+    model: 'claude:.claude-alex (fixture-model)', inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01,
+  } } });
+  expect(second.calls()).toBe(0);
+});
+
+test('a subscription that refuses for a usage limit is skipped until its stated reset, and the next one answers meanwhile', async () => {
+  let limited = true;
+  const first = subscription({ tool: 'claude:.claude-alex', fails: () => (limited ? 'limit' : null) });
+  const second = subscription({ tool: 'codex:.codex' });
+  const { writer, at } = managed([first.backend, second.backend]);
+  expect(await writer.write(request)).toMatchObject({ written: { text: 'codex:.codex' } });
+  // Before 21:00 UTC the first is not asked, though it would answer now.
+  limited = false;
+  at('2026-12-01T20:59:00Z');
+  expect(await writer.write(request)).toMatchObject({ written: { text: 'codex:.codex' } });
+  expect(first.calls()).toBe(1);
+  at('2026-12-01T21:00:00Z');
+  expect(await writer.write(request)).toMatchObject({ written: { text: 'claude:.claude-alex' } });
+});
+
+test('with no subscription free, the runner is told so and when the first stated reset falls, in milliseconds', async () => {
+  const first = subscription({ tool: 'claude:.claude-alex', fails: () => 'limit' });
+  const second = subscription({ tool: 'codex:.codex', fails: () => 'limit' });
+  const answer = await managed([first.backend, second.backend]).writer.write(request);
+  if (!('unavailable' in answer)) throw new Error(`expected no subscription free, got ${JSON.stringify(answer)}`);
+  expect(answer.unavailable.service).toBe('writer');
+  expect(answer.unavailable.reason).toContain('claude:.claude-alex You\'ve hit your weekly limit');
+  expect(answer.unavailable.reason).toContain('codex:.codex You\'ve hit your weekly limit');
+  expect(answer.unavailable.retryAt).toBe(Date.parse('2026-12-01T21:00:00Z'));
+});
+
+test('a refusal that states no reset leaves the time to the platform', async () => {
+  const only = subscription({ tool: 'claude:.claude-alex', fails: () => 'overload' });
+  expect(await managed([only.backend]).writer.write(request)).toMatchObject({ unavailable: { retryAt: null } });
+});
+
+test("a failure of the call's own is the step's, and the next subscription is not tried", async () => {
+  const first = subscription({ tool: 'claude:.claude-alex', fails: () => 'own' });
+  const second = subscription({ tool: 'codex:.codex' });
+  expect(await managed([first.backend, second.backend]).writer.write(request)).toEqual({ failed: 'claude:.claude-alex failed: the request was malformed' });
+  expect(second.calls()).toBe(0);
+});

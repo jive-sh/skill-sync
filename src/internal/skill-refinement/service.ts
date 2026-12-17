@@ -28,6 +28,7 @@ import { importLegacyFeedback } from './feedback/import-legacy';
 import { makeFeedbackOutbox, type FeedbackToSend } from './feedback/outbox';
 import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedWorkerFiles } from './managed-worker-files';
+import { managedWriter, type ManagedWriter } from './managed-writer';
 import { runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { writerJev } from '../jev/writer';
@@ -58,9 +59,6 @@ export interface ServiceConfig {
   readonly jevModel: string;
   /** The inference subscriptions the generative steps run on, in their order: what an item runs on, with Jev and the code. */
   readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>;
-  /** The Claude account and model the managed worker's runner calls, which takes no order of subscriptions yet. */
-  readonly claudeConfigDir: string;
-  readonly writerModel: string;
   /** The Opus judge's grades of the original replies, the bar Jev is calibrated against. */
   readonly opusJudgeGrades: ReadonlyArray<{ readonly case: string; readonly pass: boolean }>;
   /** The evals' original action-judge prompt's grades of the action originals, the bar the action judge is held to. */
@@ -214,9 +212,8 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, consolidation };
 };
 
-/** What the live modules need beyond the service's configuration: the `claude` CLI, and skill-sync's synced list. */
+/** What the live modules need beyond the service's configuration: skill-sync's synced list. */
 export interface LiveInputs {
-  readonly claudeCommand: string;
   readonly syncedSkills: SyncedSkills;
   /** The synced skills' names as the daemon last heard them, with no request to the server. */
   readonly syncedNames: SyncedNames;
@@ -317,7 +314,8 @@ export const startSkillRefinement = async (input: {
       readonly token: () => Promise<string>;
       readonly filesForRun: (run: string) => ReturnType<typeof makeManagedWorkerFiles>['forRun'] extends (run: string) => infer Files ? Files : never;
       readonly config: ServiceConfig;
-      readonly live: LiveInputs;
+      /** The machine's order of inference subscriptions, which the managed steps' generative calls go to (`managedWriter`). */
+      readonly writer: ManagedWriter;
     }) => Promise<{ readonly worked: boolean; readonly installedTask: string | undefined }>;
   };
 }): Promise<void> => {
@@ -338,8 +336,6 @@ export const startSkillRefinement = async (input: {
     typesafeApiKey: typesafeApiKeyFrom(copy.jevKeyFile),
     jevModel: JEV_MODEL,
     subscriptions: subscriptions.success,
-    claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] ?? copy.accountFolder,
-    writerModel: 'claude-opus-5-5',
     opusJudgeGrades: OPUS_JUDGE_ORIGINAL.grades,
     opusActionJudgeGrades: OPUS_ACTION_JUDGE_ORIGINAL.grades,
     intakes: machineIntakeFolders({ home: input.home, own: copy.folders }),
@@ -354,9 +350,10 @@ export const startSkillRefinement = async (input: {
   console.log(`[skill refinement] working from ${copy.skillFolder}; Jev key ${config.typesafeApiKey().length > 0 ? 'set' : 'NOT set: Classify fails until it is'}; generative writers: ${writers.tools.join(', ')}`);
   // The engine starts with the runtime; resumed runs continue from their records.
   await service.runtime.runPromise(Effect.void);
-  if (input.managed !== undefined && outbox !== undefined && input.claudeCommand !== undefined) {
+  if (input.managed !== undefined && outbox !== undefined) {
     const managed = input.managed;
-    const live = { claudeCommand: input.claudeCommand, syncedSkills: input.syncedSkills, syncedNames: input.syncedNames, addToSynced: input.addToSynced };
+    // The same selection the local workflows use: a subscription either finds limited, both skip until its reset.
+    const writer = managedWriter({ writers, runsOn: describeSubscriptions(config.subscriptions), now: () => Date.now() / 1000 });
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(MANAGED_WORKER_WAIT_SECONDS * 1000); },
@@ -374,7 +371,7 @@ export const startSkillRefinement = async (input: {
         return {
           sendFeedback,
           workOnce: async () => {
-            const result = await managed.workOnce({ deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config, live });
+            const result = await managed.workOnce({ deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config, writer });
             if (result.installedTask !== undefined) outbox.recordInstallation(result.installedTask);
             // An idle turn logs nothing; a step taken from the organization is the worker's only sign in the log that it works.
             if (result.worked) {

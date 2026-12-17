@@ -203,17 +203,19 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   each probability the model's own estimate. Their answers are recorded under the model `jev fallback: <subscription>
   (<model>)`. A step fails only when TypeSafe and every subscription refuse, and its outcome names each one's reason.
   What a usage limit is, in every provider's words and every recorded outcome, is read in one place:
-  `src/internal/writer/limit.ts`. The managed worker (below) still calls Claude alone, on the account that holds the copy,
-  until skill-sync bundles `jive-agentic-workflow-skill-refinement` 0.6.0, which takes the same order.
+  `src/internal/writer/limit.ts`. The managed worker's steps (below) call the same selection.
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
 - **Managed worker:** the daemon asks the sibling Jive daemon for short-lived grants for the configured `jive-sh`
   deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The worker bundles the
   managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files.
-  The bundled `jive-agentic-workflow-skill-refinement` and `@jive-sh/workflow-platform` are the versions the jive-sh
-  organization's server installs (0.5.0 and 2.5.0); a worker of another version offers steps the server doesn't have,
-  and every take fails. Its steps read and install the synced skills through skill-sync's service, signed in as this
+  The bundled `jive-agentic-workflow-skill-refinement` is the version the jive-sh organization's server installs
+  (0.6.0), on `@jive-sh/workflow-platform` 2.5.0 (the server runs 2.5.1). The server matches the steps a worker offers
+  by workflow and step name, so a worker offering a step the server doesn't have has every take fail. The steps'
+  generative calls go to the machine's inference subscriptions in the configured order, through the same selection as
+  the local workflow (`src/internal/skill-refinement/managed-writer.ts`): a subscription either one finds limited, both
+  skip until its reset. Its steps read and install the synced skills through skill-sync's service, signed in as this
   machine, never through a local skills folder. A confirmed
   managed installation of feedback acknowledged to this machine allows it to drain active local runs and copy the
   pending intake into the managed outbox in one transaction. The original intake files and SQLite history stay on

@@ -40,7 +40,7 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   run(() => store.recordTold({ id: delivery.id, at: 10 }));
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'first', at: 17 }));
   // No 👀 time: the clock starts when the comment was found, at 3 s, and Read is unknown.
-  const expected = Option.some({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
+  const expected = Option.some({ maybeAssignment: Option.some('t3' as const), durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
   expect(run(() => store.replyTiming({ id, at: 21 }))).toEqual(expected);
   run(() => store.recordPosting({ id, thereBefore: [], at: 21 }));
   run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));

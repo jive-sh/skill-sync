@@ -642,7 +642,8 @@ project files. Restart the daemon to load environment changes.
 **What runs.** Comment watch › Find comments evaluates the rule for each new conversation, then saves the source
 cursor, unique comment and winning assignment together in SQLite. Discord uses the thread starter or reply chain root,
 Slack uses the watched workspace and thread root, and Docs, Confluence and GitHub use their source conversation
-references. Conversations known before the experiment stay on T3. Comment watch › Deliver comments batches T3 requests by target and claims one turn at a time per drafting session. Its Tell step hands each delivery to its conversation's route through one interface
+references. Conversations known before the experiment stay on T3. Comment watch › Deliver comments batches T3 requests
+by target and claims one turn at a time per drafting session. Its Tell step uses one interface
 that each variant implements (`dispatch/interface.ts`), and branches on no variant itself.
 
 - `native` turns run on the account selected for skill refinement, with its default model, and follow-ups resume the
@@ -691,7 +692,8 @@ sqlite3 ~/.jive/comment-watch/harness-log.db "SELECT m.position, s.subscription,
 ```
 
 **Uncertain outcomes.** The watch checks the original delivery on retry. A T3 webhook success confirms handoff.
-After a lost webhook response, T3 batches retry with the same replay ID. A dedicated T3 turn claimed by an older version waits for the original draft. Native dispatch waits
+After a lost webhook response, the watch retries a T3 batch with the same replay ID. For a dedicated T3 turn
+claimed by an older version, it waits for the original draft. Native dispatch waits
 for a successful process exit and a result matching the saved session. A timeout (five minutes), a crash before saving
 the receipt, a missing session or an invalid result leaves the turn unresolved. The harness waits for its receipt, and a
 daemon stopped in the middle of a turn leaves none, so that turn stays unresolved too. Other conversations can proceed.

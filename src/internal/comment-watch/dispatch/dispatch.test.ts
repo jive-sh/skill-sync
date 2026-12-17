@@ -10,6 +10,7 @@ import { FeatureFlags } from '../flags/interface';
 import { FeatureFlagsLive } from '../flags/impl';
 import { SqliteFlagRules } from '../flags/rules';
 import { heldIn } from '../held';
+import { keyOf } from '../key';
 import type { SourceEvent } from '../source/interface';
 import { SqliteCommentStore } from '../store/impl';
 import { conversationKey } from './conversation';
@@ -175,7 +176,8 @@ test('a lost T3 acceptance on an existing dedicated queue holds the original cla
   const folder = scratch();
   const first = open(folder, fixed('t3'));
   await first.take(comment('a'));
-  first.db.run("UPDATE comments SET target_key = 'dedicated' WHERE key = 'a'");
+  const dedicated = keyOf({ of: 'conversation', id: conversationKey(source.id, comment('a')) });
+  first.db.run("UPDATE comments SET target_key = ? WHERE key = 'a'", [dedicated]);
   const delivery = await first.prepare('a');
   const told = new FakeT3();
   told.faults.push('lost');
@@ -185,6 +187,8 @@ test('a lost T3 acceptance on an existing dedicated queue holds the original cla
   expect(Result.isFailure(await Effect.runPromise(Effect.result(await attempt(first.store))))).toBe(true);
   const next = open(folder, fixed('native'));
   expect(await Effect.runPromise(await attempt(next.store))).toBe('waiting');
+  await next.take(comment('follow', 'a'));
+  expect(await run(() => next.store.toDeliver())).toEqual([dedicated]);
   await run(() => next.store.addPost({ key: 'a', purpose: 'reply', text: 'draft', at: 15 }));
   expect(await Effect.runPromise(await attempt(next.store))).toBe('accepted');
   expect(told.posts).toHaveLength(1);

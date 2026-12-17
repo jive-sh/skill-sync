@@ -149,8 +149,9 @@ export class SqliteDispatch {
     const choice = choices.get(conversation);
     if (choice !== undefined) this.sql.assign.run(conversation, choice, randomUUID());
     const route = this.sql.route.get(conversation)!;
-    // Keep existing queues, including dedicated T3 turns claimed by an older release.
-    return route.queue ?? (route.assignment === T3_VARIANT ? fallback : keyOf({ of: 'conversation', id: conversation }));
+    // Preserve dedicated T3 turns from older releases. Batched deliveries always use this event's own target.
+    const dedicated = keyOf({ of: 'conversation', id: conversation });
+    return route.assignment === T3_VARIANT && route.queue !== dedicated ? fallback : dedicated;
   }
 
   attach(source: string, event: SourceEvent) {

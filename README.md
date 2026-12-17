@@ -190,13 +190,18 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   database, else the first Claude account's. Its `.local/` holds the queue, run files and databases; skill-sync never
   syncs a name starting with a dot, so they stay on the machine. The intakes of every copy on the machine are read.
 - **Models:** Jev, with the key in `TYPESAFE_API_KEY` or the skill folder's `typesafe-api-key` file, classifies and
-  judges; Opus drafts and writes the A/B replies through the `claude` CLI, found as for account usage, on the account
-  that holds the copy. Each call that a model refuses (a usage limit, an overload), or whose CLI cannot be started, goes
-  to the next writer: the other Claude accounts on the machine, then Codex. A limit that `/usage` reads as used up does
-  not skip a writer; only a refusal does. Where TypeSafe cannot answer (no credit, a 408, 429 or 5xx, unreachable, an
-  unknown model), the same writers answer Jev's questions as JSON, with each probability the model's own estimate. Their
-  answers are recorded under the model `jev fallback: <writer> (<model>)`. A step fails only when TypeSafe and every
-  writer refuse, and its outcome names each one's reason.
+  judges. Draft, the A/B replies and the Opus judge run on the machine's inference subscriptions, in the order
+  `inferenceSubscriptions` gives them (see [Configuration](#configuration)), each through its provider's CLI, found as
+  for account usage. Code picks the subscription for each call, never a step: the first that may be tried answers. One
+  whose limit reading shows a limit on its model used up is skipped while the reading says so; one that refuses for a
+  usage limit is skipped until the reset its refusal states; one that cannot do the work for another reason outside the
+  step (an overload, a sign-in, a CLI that cannot start) passes the call to the next. Where TypeSafe cannot answer (no
+  credit, a 408, 429 or 5xx, unreachable, an unknown model), the same subscriptions answer Jev's questions as JSON, with
+  each probability the model's own estimate. Their answers are recorded under the model `jev fallback: <subscription>
+  (<model>)`. A step fails only when TypeSafe and every subscription refuse, and its outcome names each one's reason.
+  What a usage limit is, in every provider's words and every recorded outcome, is read in one place:
+  `src/internal/writer/limit.ts`. The managed worker (below) still calls Claude alone, on the account that holds the copy,
+  until skill-sync bundles `jive-agentic-workflow-skill-refinement` 0.6.0, which takes the same order.
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
@@ -269,7 +274,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   changes (its text, a skill, Draft or the judge, or the workflow's code). An item blocked after 10 failed tries goes
   back to its queue once each time the workflow's code changes, so a release that fixes the step it failed on gives it a
   run. A failure of a service outside it changes none of those, so it carries
-  a retry time instead: a Claude usage limit at the reset its message states (an hour on when it states none), any other
+  a retry time instead: a usage limit at the reset its message states (an hour on when it states none), any other
   failure of Jev or the generative model an hour on. The daemon checks every minute and runs the item again once that
   time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). An item no writer could take (a usage
   limit, or every writer unavailable) stays held until that time while still no writer is free, even when a skill it
@@ -327,6 +332,16 @@ daemon never deletes it.
   (`@clankers`, `x@clanker.io`), a quoted line, or code.
 - **In a Doc,** every comment and reply of yours on a watched subtab is for the agent too, with or without the tag. Text
   typed in the Doc itself is not read.
+- **Feedback for the skills.** A comment whose words open with the tag in any case (`@clanker`, `@Clanker`, or the bot's
+  own mention in Discord and Slack), then exactly one space, `FEEDBACK:` in capitals, exactly one space and the feedback,
+  gives feedback explicitly: **Comment watch › Hand over feedback** hands the words after the marker to this machine's
+  skill refinement, in code, with no agent judging them. A bare `FEEDBACK: `, any other spacing, or `feedback:` in another
+  case is an ordinary comment, a follow-up in a Discord or Slack thread that needs no tag included. A comment without the
+  marker that answers the agent's plan while it waits for a verdict goes to **Find lesson**, an agent step that compares
+  the comment with the plan and returns a lesson that would hold for other work too, with names, links and other
+  specifics left out, or none; only that lesson is handed over. Each comment is handed over once, whatever is retried:
+  its intake item is named by the comment. Neither kind approves anything, and the agent answering the comment is told
+  the watch hands its feedback over.
 - **On a Confluence page,** only a comment that tags the agent is for it, yours included, since a page is where you talk
   to colleagues too. A post starting with 🤖, with or without the colon, is an agent's: that is how
   `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
@@ -547,10 +562,14 @@ The task prompt uses the following fields to carry out the delivery.
 | `projectId` | the selected T3 project's ID |
 | `deliverTo` | `comment router` to answer here, or `pull request` to pass to the named PR thread |
 | `prUrl` | the pull request's link, or empty |
-| `agent` | the available agent for starting a PR thread, or empty |
+| `agent` | for starting a PR thread, the provider (`claude` or `codex`) of the first inference subscription in the configured order that may be tried now, read as the delivery is sent; empty where none may |
 
 If a project has no configured webhook or T3 is unavailable, its deliveries stay queued. If the settings file cannot be
 read or names an invalid source, `skill-sync watching` explains why the watch could not start.
+
+A Comment Router thread runs on the model T3 has set for it: skill-sync does not change it. T3 offers a thread's model
+selection only through its own MCP endpoint, which needs a T3 credential granted by OAuth consent, and skill-sync holds
+none.
 
 ### Compare T3 with native Claude Code
 
@@ -851,14 +870,31 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply**, **Review thread title** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled, and `settlement.ts` for the rule every source reads its posts by), and everything the settings, the watch
+comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled, and `settlement.ts` for the rule every source reads its posts by), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 
 ## Configuration
 
-`~/.jive/skill-sync.json` holds the endpoint and the machine name, written on first run, and what the machine watches (above)
-where you add it.
+`~/.jive/skill-sync.json` holds the endpoint and the machine name, written on first run, what the machine watches (above)
+where you add it, and `inferenceSubscriptions`: the order every agent step of the comment watch and skill refinement runs
+in. Each entry names a provider whose CLI runs it (`claude` or `codex`), the account it runs as (its folder's name in the
+home folder, as the dashboard names accounts, or an absolute path) and the model it asks for:
+
+```json
+{
+  "inferenceSubscriptions": [
+    { "provider": "codex", "account": ".codex", "model": "gpt-6.2-sol" },
+    { "provider": "claude", "account": ".claude-alex", "model": "claude-opus-5-5" }
+  ]
+}
+```
+
+Where the file names none, the daemon writes, as it starts, the order the machine ran in before: Claude on the account
+skill refinement works from, the machine's other Claude accounts, then Codex where its CLI is installed. From then on the
+file is the only source of the order. The daemon reads it when it starts, and the comment watch whenever it starts again
+on a watch command. A subscription whose CLI is not installed is left out; a key misspelled or an entry missing a field
+is refused, and the comment watch and skill refinement say why.
 `~/.jive/skill-sync-token.json` holds this machine's token while it is signed in. It is an ordinary file,
 so anything that can read your home directory can copy the token; signing out, or the server rejecting the
 token, deletes it.

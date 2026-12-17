@@ -104,6 +104,56 @@ const give = async (watch: Watch, key: string, text: string): Promise<Replied> =
   try { return await watch.reply({ key, text }); } finally { Date.now = realNow; await idle(watch, 'Post reply'); }
 };
 
+test('Docs reminders skip answered legacy comments and closed discussions before starting a run', async () => {
+  const place = docPlace();
+  const source = place.source();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const watch = await watchOn({ folder, sources: [source], told });
+  const { store } = watch;
+  const thread = place.doc.comment({ tab: 't.1', text: '@clanker first question' });
+  const key = await Effect.runPromise(Effect.gen(function* () {
+    const listing = yield* source.newSince(Option.none());
+    const event = listing.events[0]!.event;
+    const events = yield* store.take({ source: source.id, listing, classify: () => 'queued', at: 1 });
+    // Before dispatch tracking the delivery receipt was the only record of sending the request.
+    const original = yield* store.prepare({ target: event.target, events, sentBack: [], message: 'first question', at: 2 });
+    yield* store.recordTold({ id: original.id, at: 3 });
+    return event.key;
+  }));
+  const remind = async () => {
+    await watch.remind();
+    await idle(watch, 'Request missing replies');
+    await deliver(watch);
+  };
+  place.post('first question', '🤖: 👀');
+  place.post('first question', '...');
+  await find(folder, watch);
+  await remind();
+  expect(told.woken.at(-1)!.message).toContain(`skill-sync reply ${key}`);
+
+  place.reply('first question', 'second question');
+  await find(folder, watch);
+  const second = keyOfComment(told);
+  expect(second).not.toBe(key);
+  place.reply('first question', 'third question');
+  await find(folder, watch);
+  expect(await give(watch, keyOfComment(told), ANSWER)).toHaveProperty('posted');
+  await find(folder, watch);
+  ahead += 601;
+  const before = ended(folder, 'Ask again');
+  await remind();
+  expect(told.woken.at(-1)!.message).toContain(`skill-sync reply ${second}`);
+  await remind();
+  expect(ended(folder, 'Ask again')).toBe(before + 1);
+
+  thread.status = 'RESOLVED';
+  await find(folder, watch);
+  ahead += 601;
+  await remind();
+  expect(ended(folder, 'Ask again')).toBe(before + 1);
+}, 60_000);
+
 for (const { name, make, fromBefore } of PLACES) {
   const setUp = async (options?: { readonly unread?: true }) => {
     const place = make();

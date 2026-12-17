@@ -837,7 +837,8 @@ export class SqliteCommentStore implements ICommentStore {
       const words = this.held.has(heldEvent(key)) ? ['Original request:', quoted(decodeEvent(this.held.read(heldEvent(key))).text)] : [];
       const text = [request, ...words, ...reasons, ...(due.refusal === null ? [] : [due.refusal])].join('\n');
       // The third confirmed reminder has had its full interval to receive a response. The fourth and later prompts continue.
-      if (this.sql.delayed.get(key)) {
+      // A legacy delivery receipt alone cannot rule out an answer posted outside the tracked reply path.
+      if ((event.legacy !== 1 || words.length > 0) && this.sql.delayed.get(key)) {
         const id = keyOf({ of: key, id: 'delay' });
         if (!this.sql.post.get(id)) {
           this.held.write({ name: heldPost(id), text: asAgents({ text: DELAY_NOTICE, opening: event.opening, tag: tag ?? '' }) });

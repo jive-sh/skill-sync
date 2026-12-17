@@ -923,7 +923,8 @@ stays with Post reply. A posted answer, a verified result or a Blocked report en
 Each reminder quotes the original request when available. Earlier versions discarded the text after delivery.
 A reminder never authorizes another worker. If three delivered reminders go unanswered for ten minutes each,
 **Comment watch › Post reply** posts one notice in the conversation. The 👀 stays, and reminders continue
-every ten minutes. The notice leaves the request open.
+every ten minutes. The notice leaves the request open. If an older version discarded the original comment
+and kept only a delivery receipt, reminders continue privately because the watch cannot confirm a missing reply.
 
 Comment watch checks the current watch before queuing a reminder and again before sending it. For Google Docs,
 it skips resolved discussions and comments that no longer tag the agent. A reply to a later comment leaves an

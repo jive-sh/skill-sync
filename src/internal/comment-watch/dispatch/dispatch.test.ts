@@ -271,7 +271,7 @@ test.each(['native', 'harness'] as const)('a confirmed %s refusal survives resta
   expect(await attempt(store, original, 13)).toBe('accepted');
   expect(await run(() => store.toPost(14))).toEqual([]);
   await run(() => store.recordTold({ id: original.id, at: 15 }));
-  const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 615 })));
+  const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 615, sources: [{ id: source.id }] })));
   const next = open(folder, fixed(OUTSIDE)).store;
   const delivery = Option.getOrThrow(await run(() => next.untold(reminder.target)));
   expect(delivery.message).toContain('nonempty bullets');

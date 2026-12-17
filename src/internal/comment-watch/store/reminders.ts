@@ -12,6 +12,13 @@ export const REMINDER_SCHEMA = [
   'CREATE INDEX IF NOT EXISTS comments_latest_in_thread ON comments(source, ref, found)',
 ];
 
+/** A later reminder has its own dispatch. Only the original delivery tells us whether the watch tracked this comment. */
+export const LEGACY_COMMENT = `c.kind = 'comment'
+  AND NOT EXISTS (SELECT 1 FROM comment_dispatches d WHERE d.delivery = c.delivery)
+  AND NOT EXISTS (SELECT 1 FROM comment_draft_refusals f WHERE f.key = c.key)
+  AND NOT EXISTS (SELECT 1 FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
+    WHERE p.key = c.key AND s.verdict <> 'passes')`;
+
 const UNANSWERED = `SELECT c.key, d.told_at AS since FROM comments c JOIN comment_deliveries d ON d.id = c.delivery
   WHERE c.found = 'queued' AND d.told_at IS NOT NULL AND c.kind <> 'plan rejected'
     AND NOT (c.kind = 'plan approved' AND c.source IN ('discord','slack'))

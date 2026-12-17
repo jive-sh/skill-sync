@@ -22,6 +22,8 @@ export type Found = 'queued' | 'before' | 'agent';
 /** What was found, without its words: those are held only until it is delivered. */
 export type KnownEvent = Pick<SourceEvent, 'key' | 'kind' | 'post' | 'target' | 'ref' | 'url' | 'opening' | 'acknowledgementLine'> & { readonly source: string };
 
+export type ReminderSources = ReadonlyArray<Pick<ICommentSource, 'id' | 'acceptsReminder'>>;
+
 /**
  * A post an agent hands over: a reply in a conversation, the acknowledgement of an approved plan, or an update on an
  * approved plan's work (`progress.ts`), which answers nothing.
@@ -191,9 +193,9 @@ export interface ICommentStore {
   readonly feedback: IFeedback;
   readonly progress: IProgressUpdates;
   /** Each unanswered delivery stays eligible until the watch receives an actionable response. */
-  remindersDue(now: number, sources: ReadonlyArray<string>): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
-  remind(input: { readonly key: string; readonly now: number; readonly tag?: string }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError>;
-  cancelObsoleteReminder(id: string, now?: number, unwatched?: boolean): Effect.fn.Return<boolean, WatchStoreError>;
+  remindersDue(now: number, sources: ReminderSources): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  remind(input: { readonly key: string; readonly now: number; readonly tag?: string; readonly sources: ReminderSources }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError>;
+  cancelObsoleteReminder(input: { readonly id: string; readonly now: number; readonly sources: ReminderSources }): Effect.fn.Return<boolean, WatchStoreError>;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once

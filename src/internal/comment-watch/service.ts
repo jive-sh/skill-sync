@@ -185,7 +185,7 @@ export const makeCommentWatch = (input: {
   const settle = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(() => store.settlements.pending()));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
   const handOverRuns = keepGoing(FEEDBACK_WORKFLOW, 'comments with feedback', () => Effect.gen(() => store.feedback.pending()));
-  const remind = keepGoing(REMIND_WORKFLOW, 'missing replies', () => Effect.gen(() => store.remindersDue(now(), sources.map((s) => s.id))));
+  const remind = keepGoing(REMIND_WORKFLOW, 'missing replies', () => Effect.gen(() => store.remindersDue(now(), sources)));
   const askForProgress = keepGoing(PROGRESS_WORKFLOW, 'plans due a check-in', () => Effect.gen(() => store.progress.pending(now())));
 
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */

@@ -912,6 +912,12 @@ A lost delivery receipt retries the same request. A new reminder gets a new deli
 stays with Post reply. A posted answer, a verified result or a Blocked report ends the wait for that turn.
 A reminder never authorizes another worker or makes a public post.
 
+Comment watch checks the current watch before queuing a reminder and again before sending it. For Google Docs,
+it skips resolved discussions and comments that no longer tag the agent. A reply to a later comment leaves an
+earlier comment due until the agent answers its own reply key. For comments delivered before dispatch tracking
+began, Comment watch also accepts a later agent reply from the same account in the same discussion, unless a
+draft for that key failed review. Neither 👀 nor `...` counts as an answer.
+
 **Discord reply times.** Keep timing out of replies, plans and verified completion reports. After the draft passes the style check, Comment watch adds
 four lines to the end of the Discord reply. It rounds each duration to the nearest second.
 

@@ -18,12 +18,12 @@ import { updatesPlan } from '../source/discord-channel/approval';
 import { ACTIVE_POST } from './posts';
 import { CURRENT_REDRAFT } from './redrafts';
 import { approvalReminderMessage } from '../approval-reminders';
-import { DUE_REMINDERS, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
+import { DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
 import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
-import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict, type UpdateKind } from './interface';
+import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReminderSources, type ReplyTiming, type SentBack, type Style, type StyleVerdict, type UpdateKind } from './interface';
 
 /** What a reply to a comment is, each with how a refusal names one. An addendum adds to the comment's pending plan. */
 const REPLY_KINDS = { answer: 'an answer', plan: 'a plan', addendum: 'an addendum' } as const;
@@ -238,6 +238,12 @@ const heldPost = (id: string) => `post-${id}.md`;
 
 const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind: r.kind as EventKind, post: r.post, target: decodeTarget(r.target), ref: r.ref, url: r.url, opening: r.opening, acknowledgementLine: r.acknowledgement_line });
 
+type ReminderRow = EventRow & { readonly legacy: number };
+const acceptsReminder = (sources: ReminderSources, row: ReminderRow) => {
+  const source = sources.find((s) => s.id === row.source);
+  return source !== undefined && source.acceptsReminder?.({ ...known(row), legacyComment: row.legacy === 1 }) !== false;
+};
+
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
 export class SqliteCommentStore implements ICommentStore {
   readonly metrics: DispatchMetrics;
@@ -263,9 +269,12 @@ export class SqliteCommentStore implements ICommentStore {
     this.feedback = new SqliteFeedback(db, held);
     this.progress = new SqliteProgress(db);
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
+    const reminderEvent = `SELECT ${of}, (${LEGACY_COMMENT}) AS legacy FROM comments c`;
     this.sql = {
       read: db.query<null, [string, number, number]>('INSERT INTO comment_reads (key, message_at, eyes_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
-      remindersDue: db.query<{ key: string; source: string }, [number]>(`${DUE_REMINDERS} ORDER BY since, key`),
+      remindersDue: db.query<ReminderRow, [number]>(`${reminderEvent} JOIN (${DUE_REMINDERS}) due ON due.key = c.key ORDER BY due.since, c.key`),
+      reminderEvent: db.query<ReminderRow, [string]>(`${reminderEvent} WHERE c.key = ? AND c.found = 'queued'`),
+      queuedReminder: db.query<ReminderRow, [string]>(`${reminderEvent} JOIN comment_reminders m ON m.key = c.key WHERE m.delivery = ? AND m.cancelled_at IS NULL`),
       reminder: db.query<Reminder, [number, string]>(REMINDER_DETAIL),
       keepReminder: db.query<null, [string, string, number, number]>('INSERT INTO comment_reminders(delivery,key,sequence,since) VALUES(?,?,?,?)'),
       exclusiveRun: db.query<{ key: string }, [string]>(`SELECT r.key FROM comment_runs r JOIN comment_dispatches d ON d.delivery = r.delivery
@@ -790,16 +799,16 @@ export class SqliteCommentStore implements ICommentStore {
     for (const { id } of this.sql.refuseCheckIns.all('the worker turn ended before this check-in was posted', key)) this.held.remove(heldPost(id));
   }
 
-  *remindersDue(now: number, sources: ReadonlyArray<string>) {
+  *remindersDue(now: number, sources: ReminderSources) {
     return yield* this.attempt('list unanswered deliveries', () =>
-      this.sql.remindersDue.all(now).filter((r) => sources.includes(r.source)).map((r) => r.key));
+      this.sql.remindersDue.all(now).filter((row) => acceptsReminder(sources, row)).map((row) => row.key));
   }
 
-  *remind({ key, now, tag }: Parameters<ICommentStore['remind']>[0]) {
+  *remind({ key, now, tag, sources }: Parameters<ICommentStore['remind']>[0]) {
     return yield* this.attempt('request a missing reply', () => this.db.transaction(() => {
       const due = this.sql.reminder.get(now, key);
-      const event = this.sql.event.get(key);
-      if (!due || !event || this.sql.untold.get(due.target_key)) return Option.none();
+      const event = this.sql.reminderEvent.get(key);
+      if (!due || !event || !acceptsReminder(sources, event) || this.sql.untold.get(due.target_key)) return Option.none();
       const delivery = keyOf({ of: key, id: `reminder-${due.sequence}` });
       const { original } = due;
       const request = event.kind === 'plan approved' && isWorkerSource(event.source)
@@ -822,11 +831,12 @@ export class SqliteCommentStore implements ICommentStore {
     }).immediate());
   }
 
-  *cancelObsoleteReminder(id: string, now = Date.now() / 1000, unwatched = false) {
+  *cancelObsoleteReminder({ id, now, sources }: Parameters<ICommentStore['cancelObsoleteReminder']>[0]) {
     return yield* this.attempt('check a queued reminder', () => {
       const cancelled = this.db.transaction(() => {
-        if (this.sql.exclusiveRun.get(id)) return false;
-        return (unwatched ? this.sql.unwatched : this.sql.obsolete).get(id, now) !== null;
+        const event = this.sql.queuedReminder.get(id);
+        if (!event || this.sql.exclusiveRun.get(id)) return false;
+        return (acceptsReminder(sources, event) ? this.sql.obsolete : this.sql.unwatched).get(id, now) !== null;
       }).immediate();
       if (cancelled) this.held.remove(heldMessage(id));
       return cancelled;

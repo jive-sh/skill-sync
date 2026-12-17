@@ -29,15 +29,7 @@ export const defineRemind = (deps: {
   });
 
   const ask = (key: string) => Effect.gen(function* () {
-    const found = yield* store.event(key);
-    if (Option.isNone(found)) return 'comment no longer available';
-    const event = found.value;
-    const source = sources.find((s) => s.id === event.source);
-    if (!source || source.acceptsReminder?.(event) === false) {
-      deps.rests(key);
-      return 'outside the current watch';
-    }
-    const prompt = yield* store.remind({ key, now: now(), tag });
+    const prompt = yield* store.remind({ key, now: now(), tag, sources });
     if (Option.isNone(prompt)) {
       deps.rests(key);
       return 'no longer due or waiting for an earlier delivery';
@@ -52,7 +44,7 @@ export const defineRemind = (deps: {
     steps: () => [PICK, ASK],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
-      return { lines: [{ label: 'missing replies', items: yield* store.remindersDue(now(), sources.map((s) => s.id)) }], waits: [] };
+      return { lines: [{ label: 'missing replies', items: yield* store.remindersDue(now(), sources) }], waits: [] };
     }), () => ({ lines: [], waits: [] })),
     outcomes: (o) => o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: true }],
     graph: () => [

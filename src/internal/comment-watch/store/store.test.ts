@@ -4,7 +4,7 @@ import { Effect, Option, Result } from 'effect';
 import type { IHeld } from '../held';
 import { keyOf, targetKey } from '../key';
 import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
-import type { Listing, SettleSignal, SourceEvent, Target } from '../source/interface';
+import type { Listing, ReminderEvent, SettleSignal, SourceEvent, Target } from '../source/interface';
 import { timingFooter } from '../workflow/reply-timing';
 import type { Worker, WorkerReport } from '../worker';
 import type { KeptSignal } from './interface';
@@ -813,17 +813,17 @@ test('a delivered comment stays due through silence and restart, and a late answ
   take(store, listing('1', 'a'));
   const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'original', at: 1 }));
   run(() => store.recordTold({ id: original.id, at: 2 }));
-  const pending = (now: number) => run(() => store.remindersDue(now, ['s']));
+  const pending = (now: number) => run(() => store.remindersDue(now, [source]));
   expect(pending(601)).toEqual([]);
-  expect(run(() => store.remindersDue(602, ['other']))).toEqual([]);
+  expect(run(() => store.remindersDue(602, [{ id: 'other' }]))).toEqual([]);
   const ids = new Set([original.id]);
   for (let index = 1; index <= 5; index++) {
     const now = 2 + index * 600;
     expect(pending(now)).toEqual(['a']);
-    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', now })));
+    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', sources: [source], now })));
     expect(ids.has(prompt.delivery)).toBeFalse();
     ids.add(prompt.delivery);
-    expect(run(() => store.remind({ key: 'a', now }))).toEqual(Option.none());
+    expect(run(() => store.remind({ key: 'a', sources: [source], now }))).toEqual(Option.none());
     expect(pending(now + 1200)).toEqual([]);
     const reopened = new SqliteCommentStore(db, held);
     const before = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
@@ -831,16 +831,36 @@ test('a delivered comment stays due through silence and restart, and a late answ
     expect(before.message).toContain(original.id);
     expect(run(() => reopened.deliveryEvents(before.id)).map((e) => e.key)).toEqual(['a']);
     if (index < 5) {
-      expect(run(() => reopened.cancelObsoleteReminder(before.id))).toBeFalse();
+      expect(run(() => reopened.cancelObsoleteReminder({ id: before.id, now, sources: [source] }))).toBeFalse();
       run(() => reopened.recordTold({ id: before.id, at: now }));
       continue;
     }
     const id = run(() => reopened.addPost({ key: 'a', purpose: 'reply', text: 'Here it is.', at: now + 1 }));
-    expect(run(() => reopened.cancelObsoleteReminder(before.id))).toBeTrue();
+    expect(run(() => reopened.cancelObsoleteReminder({ id: before.id, now, sources: [source] }))).toBeTrue();
     expect(run(() => reopened.untold(prompt.target))).toEqual(Option.none());
     run(() => reopened.recordPosted({ id, post: 'answer', url: 'link', at: now + 2 }));
     expect(pending(now + 86400)).toEqual([]);
   }
+});
+
+test('a live answer can stop a legacy reminder until a draft for that key needs correction', () => {
+  const { store } = setUp();
+  take(store, listing('1', 'a', 'b', 'c'));
+  const original = run(() => store.prepare({ target: A, events: ['a', 'b', 'c'], sentBack: [], message: 'questions', at: 1 }));
+  const sources = [{ id: source.id, acceptsReminder: (event: ReminderEvent) => !event.legacyComment }];
+  expect(run(() => store.cancelObsoleteReminder({ id: original.id, now: 2, sources }))).toBeFalse();
+  run(() => store.recordTold({ id: original.id, at: 3 }));
+  expect(run(() => store.remindersDue(603, sources))).toEqual([]);
+  expect(run(() => store.remind({ key: 'a', now: 603, sources }))).toEqual(Option.none());
+  const queued = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 603, sources: [source] })));
+  expect(run(() => store.cancelObsoleteReminder({ id: queued.delivery, now: 604, sources }))).toBeTrue();
+
+  const draft = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fragment', at: 605 }));
+  run(() => store.recordStyle({ id: draft, style: { verdict: 'not posted', reasons: ['rewrite'] }, at: 606 }));
+  run(() => store.dispatch.refuseDraft({ key: 'b', delivery: original.id, reason: 'empty', at: 607 }));
+  expect(run(() => store.remindersDue(1206, sources))).toEqual(['b', 'a']);
+  const redraft = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 1206, sources })));
+  expect(run(() => store.cancelObsoleteReminder({ id: redraft.delivery, now: 1207, sources }))).toBeFalse();
 });
 
 test('old final style refusals recover with reasons and no held files, but withdrawn work stays closed', () => {
@@ -852,9 +872,9 @@ test('old final style refusals recover with reasons and no held files, but withd
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fragment', at: 5 }));
   run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['write a full sentence'] }, at: 8 }));
   const reopened = new SqliteCommentStore(db, held);
-  expect(run(() => reopened.remindersDue(607, ['s']))).toEqual([]);
-  expect(run(() => reopened.remindersDue(608, ['s']))).toEqual(['a']);
-  const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', now: 608 })));
+  expect(run(() => reopened.remindersDue(607, [source]))).toEqual([]);
+  expect(run(() => reopened.remindersDue(608, [source]))).toEqual(['a']);
+  const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', sources: [source], now: 608 })));
   const delivery = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
   expect(delivery.message).toContain('write a full sentence');
   expect(delivery.message).toContain(event('a').url);
@@ -921,11 +941,11 @@ test('a posted answer does not hide a separate plan still awaiting correction', 
   run(() => store.recordPosted({ id: answer, post: 'answer', url: 'link', at: 5 }));
   const plan = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change it.', at: 6 }));
   run(() => store.recordStyle({ id: plan, style: { verdict: 'sent back', reasons: ['include a link'] }, at: 7 }));
-  expect(run(() => store.remindersDue(900, ['s']))).toEqual([]);
+  expect(run(() => store.remindersDue(900, [source]))).toEqual([]);
   const back = run(() => store.prepare({ target: A, events: [], sentBack: [plan], message: 'redraft', at: 901 }));
   run(() => store.recordTold({ id: back.id, at: 902 }));
-  const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 1502 })));
+  const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', sources: [source], now: 1502 })));
   expect(Option.getOrThrow(run(() => store.untold(prompt.target))).message).toContain('Correct the plan');
   run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change the title.', at: 1503 }));
-  expect(run(() => store.cancelObsoleteReminder(prompt.delivery))).toBeTrue();
+  expect(run(() => store.cancelObsoleteReminder({ id: prompt.delivery, now: 1504, sources: [source] }))).toBeTrue();
 });

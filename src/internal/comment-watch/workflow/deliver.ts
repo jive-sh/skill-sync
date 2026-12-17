@@ -111,11 +111,7 @@ export const defineDeliver = (deps: DispatchServices & {
       const sentBack = (yield* store.sentBack(target, id)).filter((draft) => !stale.has(draft.event.key));
       message = deliveryMessage({ events, sentBack, tag });
     }
-    const unwatched = items.some((event) => {
-      const source = deps.sources.find((s) => s.id === event.source);
-      return source === undefined || source.acceptsReminder?.(event) === false;
-    });
-    if (yield* store.cancelObsoleteReminder(id, now(), unwatched)) return 'nothing: this reminder is no longer due';
+    if (yield* store.cancelObsoleteReminder({ id, now: now(), sources: deps.sources })) return 'nothing: this reminder is no longer due';
     const outcome = yield* pipe(
       send(deps)({ ...delivery.value, message }, items, () => deps.wake(target)),
       Effect.catchTag('ServiceUnavailable', (e) => Effect.fail(new OutsideServiceUnavailable({ service: e.service, reason: e.reason }))),

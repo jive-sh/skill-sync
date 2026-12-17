@@ -9,7 +9,7 @@ import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
-import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type ReminderEvent, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
@@ -162,7 +162,7 @@ export class GoogleDocSource implements ICommentSource {
 
   /** Only an open discussion in the last successful read can need a reminder. Recheck the exact addressed post, since a
    * person can edit out the tag or move the discussion to a different project's tab after the original delivery. */
-  acceptsReminder(event: Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'>): boolean {
+  acceptsReminder(event: ReminderEvent): boolean {
     const ref = Schema.decodeUnknownOption(Ref)(event.ref);
     if (this.last === null || Option.isNone(ref) || event.target.kind !== 'project') return false;
     const { doc, tabOf, covering } = this.last;
@@ -173,8 +173,10 @@ export class GoogleDocSource implements ICommentSource {
     if (this.set.tabs.find((t) => t.tab === listed)?.project !== event.target.id) return false;
     const thread = doc.comments?.find((t) => t.commentId === commentId);
     if (!thread || thread.status === 'RESOLVED' || event.key !== keyOf({ of: this.id, id: event.post })) return false;
-    return this.readingsOf(postsOf(thread)).some((reading) => {
+    const posts = postsOf(thread);
+    return this.readingsOf(posts).some((reading) => {
       if (reading.kind === 'reaction verdict' || `${commentId}/${reading.post.post.postId}` !== event.post) return false;
+      if (event.legacyComment && this.isReplied(posts, reading.post.i)) return false;
       return event.kind === (reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment');
     });
   }

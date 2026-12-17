@@ -214,10 +214,15 @@ export interface PreparedReply {
 /** How many of the service's own notices were removed, and why each that was not could not be. */
 export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
 
+export type ReminderEvent = Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'> & {
+  /** The original comment predates dispatch tracking and has no rejected draft to correct. */
+  readonly legacyComment?: boolean;
+};
+
 /** Each source is also the conversations it holds, their titles (`IConversationTitles`) and settlement (`IConversationSettlement`) included. */
 export interface ICommentSource extends IConversationTitles, IConversationSettlement {
   /** Check an old delivery against the current watch before asking about it again. */
-  acceptsReminder?(event: Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'>): boolean;
+  acceptsReminder?(event: ReminderEvent): boolean;
   /** Revalidate a stored event against the current watch before handing off work. */
   authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
   /** Names it in the store and in records: the same for as long as the settings name any of its places. */

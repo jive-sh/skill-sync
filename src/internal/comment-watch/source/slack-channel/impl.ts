@@ -7,6 +7,7 @@ import { readSettlement } from '../../settlement';
 import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { keptOpen } from '../kept-open';
+import { readsNoHistory } from '../no-history';
 import { untitled } from '../untitled';
 import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
 import { conversation, emojiOf, humanMessage, mentions, mine, planBlockId } from './messages';
@@ -55,6 +56,7 @@ export class SlackChannelSource implements ICommentSource {
   readonly applyTitle = untitled.applyTitle;
   /** Slack has no way to close a thread: a settled one is marked so and stays open for replies. */
   readonly settle = keptOpen.settle;
+  readonly unansweredSince = readsNoHistory("the sweep does not read Slack's history again").unansweredSince;
   private last: ReadonlyArray<Ref> = [];
   private readonly settled = new Set<string>();
   private readonly api: SlackApi;

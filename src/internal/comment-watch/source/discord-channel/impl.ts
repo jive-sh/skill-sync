@@ -1,7 +1,7 @@
 /**
  * THE WATCHED DISCORD CHANNELS AS ONE SOURCE OF COMMENTS, read and answered as this machine's bot (`api.ts`). Each read asks
  * each channel, and each thread the bot started in it, for the messages after the newest it read last; what was there when a
- * channel was first watched is not new.
+ * channel was first watched is not new. The hourly sweep reads what the reads passed again (`unansweredSince`).
  *
  * A message in a channel that mentions the bot starts a conversation: the bot answers it in a public thread it starts on that
  * message, and from then on every message a person writes in that thread is the next comment of the conversation, mention or
@@ -18,10 +18,10 @@ import { readSettlement } from '../../settlement';
 import type { WatchStoreError } from '../../store/interface';
 import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Said, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type PreparedReply, type RecentHistory, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
 import { titleKey, titleSuggestion, titleWords } from '../../title';
-import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
-import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
+import { compareSnowflakes, MESSAGE_CONTENT, PAGE, snowflakeBefore, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
+import { botPosts, botReplies, isComment, isPersons, isReadable, isThreadComment, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
 import { proposalBody, updatesPlan } from './approval';
 import { replyParts } from './reply-parts';
@@ -55,6 +55,11 @@ type Settling = typeof Settling.Type;
 const Cursor = Schema.fromJsonString(Schema.Struct({
   /** The newest message read in each watched channel: what is after it is new. */
   after: Schema.Record(Schema.String, Schema.String),
+  /**
+   * The newest message each watched channel held when it was first watched, which nothing after it is from before: the hourly
+   * sweep reads no further back. A channel watched before 0.31.12 has where its reads were when this version first read it.
+   */
+  since: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
   /** The newest message read in each thread the bot started, with the channel it is in. */
   threads: Schema.optionalKey(Schema.Record(Schema.String, Schema.Struct({ parent: Schema.String, after: Schema.String }))),
   /** Comments found earlier whose 👀 may still have to change, until a read sees it right. */
@@ -96,7 +101,13 @@ export class DiscordChannelSource implements ICommentSource {
   private last: ReadonlyArray<Looked> = [];
   /** Comments whose 👀 was right when last shown, so the next listing looks at them no more. */
   private readonly settled = new Set<string>();
-  private restored = false;
+  /**
+   * The comments this process has looked at for 👀, or tried to put back, by message id, from when Find committed the listing
+   * that did: an unanswered comment no listing looks at is put back only where this process never has.
+   */
+  private readonly lookedAt = new Set<string>();
+  /** The comments the last listing tried to put back. */
+  private restoring: ReadonlyArray<string> = [];
   /** The likes the last listing had seen: one not among them is feedback no event holds yet. None before the first listing. */
   private maybeSeenLikes: Option.Option<typeof ReactionCursor.Type> = Option.none();
 
@@ -109,6 +120,7 @@ export class DiscordChannelSource implements ICommentSource {
     const bot = yield* this.bot();
     const application = yield* this.api.application();
     const after: Record<string, string> = {};
+    const since: Record<string, string> = {};
     const threads: Record<string, { readonly parent: string; readonly after: string }> = {};
     const plans = new Map((was.plans ?? []).map((p) => [p.conversation, p]));
     const reactions = new DiscordReactions(this.api, bot, was.reactions);
@@ -142,17 +154,13 @@ export class DiscordChannelSource implements ICommentSource {
       const found = yield* this.channelOf(channel);
       if ('missing' in found) {
         if (was.after[channel] !== undefined) after[channel] = was.after[channel];
+        if (was.since?.[channel] !== undefined) since[channel] = was.since[channel];
         for (const [thread, kept] of Object.entries(was.threads ?? {})) if (kept.parent === channel) threads[thread] = kept;
         for (const [thread, kept] of Object.entries(was.settling ?? {})) if (kept.parent === channel) settling[thread] = kept;
         watched.push(this.place({ channel, found: null, missing: found.missing, threads: null }));
         continue;
       }
-      const guild = found.channel.guild_id;
-      let server: Server | null = guild === undefined ? null : servers.get(guild) ?? null;
-      if (guild !== undefined && server === null) {
-        server = { ...(yield* this.api.rolesInServer({ guild, bot })), threads: yield* this.api.activeThreads(guild) };
-        servers.set(guild, server);
-      }
+      const server = yield* this.serverOf({ channel: found.channel, bot, servers });
       const can = this.abilities({ channel: found.channel, server, bot, application });
       watched.push(this.place({ channel, found: found.channel, missing: null, threads: can.missing }));
       // Threads the bot started on messages in this channel: the conversations it answers there.
@@ -162,6 +170,7 @@ export class DiscordChannelSource implements ICommentSource {
         // Everything there now was there before the channel was first watched.
         const [newest] = yield* this.api.messages({ channel, after: Option.none() });
         after[channel] = newest?.id ?? '0';
+        since[channel] = after[channel];
         yield* reactions.read({ channel, parent: channel, through: after[channel], newer: [] });
         for (const t of own) {
           const through = t.last_message_id ?? (yield* this.api.messages({ channel: t.id, after: Option.none() }))[0]?.id ?? t.id;
@@ -170,6 +179,7 @@ export class DiscordChannelSource implements ICommentSource {
         }
         continue;
       }
+      since[channel] = was.since?.[channel] ?? previous;
       const messages = yield* this.everyAfter({ channel, after: previous });
       yield* reactions.read({ channel, parent: channel, through: previous, newer: messages });
       read += messages.length;
@@ -258,11 +268,14 @@ export class DiscordChannelSource implements ICommentSource {
       events.push({ before: false, event: yield* this.feedback({ like, bot, project, plans }) });
     }
 
-    // 0.27.0 dropped unanswered comments after a style refusal. Restore their references without replaying deliveries.
+    // An unanswered comment this process never looked at is put back without replaying its delivery: after a restart, one
+    // 0.27.0 dropped from the cursor after a style refusal; at any time, one the hourly sweep queued.
     const pending = new Map(was.looking.map((w) => [w.message, w]));
-    if (!this.restored) for (const event of unanswered()) {
+    const restoring: string[] = [];
+    for (const event of unanswered()) {
       const ref = yield* this.refOf(event);
-      if (pending.has(ref.message)) continue;
+      if (pending.has(ref.message) || this.lookedAt.has(ref.message)) continue;
+      restoring.push(ref.message);
       if (ref.thread !== ref.channel) pending.set(ref.message, { channel: ref.channel, message: ref.message });
       else {
         // An archived thread may no longer be in the cursor or the active threads.
@@ -272,6 +285,7 @@ export class DiscordChannelSource implements ICommentSource {
         }
       }
     }
+    this.restoring = restoring;
     // Keep checking each comment until its reply is posted and 👀 is gone.
     // One in a channel that could not be read now is kept for a read that can.
     const listed = new Set(comments.map((c) => c.message.id));
@@ -293,10 +307,10 @@ export class DiscordChannelSource implements ICommentSource {
       events: events.flatMap((listed) => {
         const verdict = decided.get(listed.event.key);
         return verdict === undefined ? [listed] : verdict === null ? [] : [{ before: false, event: verdict }];
-      }).map((listed) => ({ ...listed, conversation: conversationOf(Schema.decodeUnknownSync(Ref)(listed.event.ref)) })),
+      }).map((listed) => ({ ...listed, conversation: conversationOfEvent(listed.event) })),
       settles,
       cursor: JSON.stringify({
-        after, threads, reactions: reactions.cursor(stillWatched),
+        after, since, threads, reactions: reactions.cursor(stillWatched),
         looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))],
         plans: [...plans.values()],
         settling,
@@ -311,12 +325,73 @@ export class DiscordChannelSource implements ICommentSource {
   }
 
   /**
+   * The comments for the bot that the listings passed without queuing, made since `since` and after the channel was first
+   * watched: in each watched channel, a person's message that mentions the bot, and in each of the bot's threads under it that
+   * is not archived, a person's message the bot can read. One the bot answered, with a Discord reply to it or in the thread it
+   * started on it, is left out. So is a typed verdict, which only a listing decides, on the plan it keeps open, and anything
+   * newer than where the listings have read, which the next one lists.
+   */
+  *unansweredSince({ since, cursor, isKnown }: Parameters<ICommentSource['unansweredSince']>[0]): Effect.fn.Return<RecentHistory, SourceFailure> {
+    if (Option.isNone(cursor)) return { skipped: 'no listing has read a channel yet' };
+    const was = yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
+    const bot = yield* this.bot();
+    const application = yield* this.api.application();
+    const from = snowflakeBefore(since);
+    const servers = new Map<string, Server>();
+    const listed: Listed[] = [];
+    const notes: string[] = [];
+    let read = 0;
+    // A message the listings took has an event of its key. A verdict they took has one of its plan's, and a settle signal is no
+    // comment: both are left to the listings, which read them against what they keep.
+    const missed = (message: Message) => !isKnown(this.keyOf({ channel: message.channel_id, message: message.id })) && !this.completes({ message, bot }) &&
+      verdictOfText({ text: textOf({ message, bot, tag: this.set.tag }), tag: this.set.tag }) === null;
+    const answered = (input: { readonly messages: ReadonlyArray<Message>; readonly message: Message }) =>
+      input.messages.some((m) => m.author.id === bot && isWritten(m) && m.message_reference?.message_id === input.message.id);
+    const add = (event: SourceEvent) => { listed.push({ before: false, event, conversation: conversationOfEvent(event) }); };
+    for (const { channel, project } of this.set.channels) {
+      const first = was.since?.[channel];
+      const readTo = was.after[channel];
+      if (first === undefined || readTo === undefined) {
+        notes.push(`channel ${channel} is read again once a listing of this version has read it`);
+        continue;
+      }
+      const found = yield* this.channelOf(channel);
+      if ('missing' in found) {
+        notes.push(`not read: channel ${channel}: ${found.missing}`);
+        continue;
+      }
+      const server = yield* this.serverOf({ channel: found.channel, bot, servers });
+      const { startsThreads } = this.abilities({ channel: found.channel, server, bot, application });
+      const after = compareSnowflakes(from, first) > 0 ? from : first;
+      // A reply newer than where the reads have got to still answers a comment they passed.
+      const messages = yield* this.everyAfter({ channel, after });
+      read += messages.length;
+      const own = (server?.threads ?? []).filter((t) => t.parent_id === channel && t.owner_id === bot);
+      for (const message of messages.filter((m) => compareSnowflakes(m.id, readTo) <= 0 && isComment({ message: m, bot }) && missed(m))) {
+        if (answered({ messages, message }) || own.some((t) => t.id === message.id) || (yield* this.isBotThread({ thread: message.id, bot }))) continue;
+        add((yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads })).event);
+      }
+      for (const thread of own) {
+        const threadReadTo = was.threads?.[thread.id]?.after;
+        if (threadReadTo === undefined) continue;
+        const inThread = yield* this.everyAfter({ channel: thread.id, after: compareSnowflakes(after, thread.id) > 0 ? after : thread.id });
+        read += inThread.length;
+        for (const message of inThread.filter((m) => compareSnowflakes(m.id, threadReadTo) <= 0 && isThreadComment({ message: m, bot }) && missed(m))) {
+          if (answered({ messages: inThread, message })) continue;
+          add((yield* this.threadComment({ message, thread, channel: found.channel, project, bot })).event);
+        }
+      }
+    }
+    return { listed, notes: [`${read} message${read === 1 ? '' : 's'} read again, ${listed.length} for the bot with no reply`, ...notes] };
+  }
+
+  /**
    * Shows 👀, the bot's reaction, on each queued comment until a reply to it is recorded, and takes it off once one is. One
    * never queued here is left alone: only the bot's own reaction is ever changed.
    */
   *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
     // Find has now committed the restored cursor.
-    this.restored = true;
+    for (const message of [...this.last.map((c) => c.message.id), ...this.restoring]) this.lookedAt.add(message);
     const failed: string[] = [];
     let changed = 0;
     for (const { key, message } of this.last) {
@@ -780,6 +855,23 @@ export class DiscordChannelSource implements ICommentSource {
     if (Result.isFailure(started) && Option.isNone(yield* this.api.findChannel(ref.thread))) return yield* Effect.fail(started.failure);
   }
 
+  /** What a channel's server tells of the bot, read once a listing for each server (`servers`); none for a channel in no server. */
+  private *serverOf(input: { readonly channel: Channel; readonly bot: string; readonly servers: Map<string, Server> }): Effect.fn.Return<Server | null, SourceFailure> {
+    const guild = input.channel.guild_id;
+    if (guild === undefined) return null;
+    const known = input.servers.get(guild);
+    if (known !== undefined) return known;
+    const server = { ...(yield* this.api.rolesInServer({ guild, bot: input.bot })), threads: yield* this.api.activeThreads(guild) };
+    input.servers.set(guild, server);
+    return server;
+  }
+
+  /** Whether a thread of this id is one the bot started, archived or not: the bot starts one on a message only to answer it there. */
+  private *isBotThread(input: { readonly thread: string; readonly bot: string }): Effect.fn.Return<boolean, SourceFailure> {
+    const found = yield* this.api.findChannel(input.thread);
+    return Option.isSome(found) && found.value.owner_id === input.bot;
+  }
+
   /** What the bot may do in a channel: start threads and answer in them, read every message there. */
   private abilities(input: { readonly channel: Channel; readonly server: Server | null; readonly bot: string; readonly application: { readonly id: string; readonly flags?: number } }): Abilities {
     const { channel, server, bot, application } = input;
@@ -870,6 +962,7 @@ const CHECK = '✅';
 
 /** The conversation an event is in: its thread, or where it has none, the reply chain it ends or the message itself. */
 const conversationOf = (ref: Ref): string => ref.thread ?? ref.root ?? ref.message;
+const conversationOfEvent = (event: Pick<SourceEvent, 'ref'>): string => conversationOf(Schema.decodeUnknownSync(Ref)(event.ref));
 
 /** A conversation in a thread has the thread's name as its title, under the thread's id. */
 const conversationTitleOf = ({ ref, name, givenByWatch }: { ref: Ref; name: Channel['name']; givenByWatch: boolean }) =>

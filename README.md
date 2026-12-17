@@ -402,6 +402,26 @@ daemon never deletes it.
   request, a Confluence comment, a Slack message or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
+- **A comment with no reply is handed over again, and a miss is said.** A comment the watch hands over stays open until a
+  reply to it is posted. The watch can't see an agent's run end, only whether a draft came, so a run that failed and one
+  that stalled look the same: when the newest request for a draft has had none for 2 minutes after it was told,
+  **Comment watch › Hand over again** hands the comment over again a minute later. It goes through **Deliver comments**
+  like any delivery, with an ID of its own so T3's replay key keeps it, and the message says which try it is. That
+  happens up to 3 times, 4 tries in all. A reply, or one waiting for its style check or to be posted, holds the next try
+  back. When the last try goes unanswered too, the watch posts one note in the conversation: `🤖: No agent replied to
+  this after 4 tries, so it is still unanswered. Ask again to retry.` The note answers nothing, so 👀 stays and a later
+  reply is posted as usual. An approved plan keeps its own path (its acknowledgement, and the recovery of a failed
+  worker below), and a conversation in the dispatch experiment is never handed over again, since its turns are never
+  repeated. A comment handed over before 0.31.12, whose words were not kept, is not handed over again.
+- **Every hour, the last 7 days are read again.** **Comment watch › Find missed comments** asks each source for the
+  comments for the agent that its reads passed without queuing and that have no reply in their conversation, and
+  queues each as **Find comments** would have. The store keeps each comment once, by its key, so nothing is queued
+  twice. Discord reads each watched channel, and each of the bot's threads that is not archived, from the later of
+  7 days ago and the channel's first watch, up to where its reads have got: a mention edited into a message, or a
+  message in its thread it could read only once the Message Content intent was turned on. A typed verdict and a
+  `clanker COMPLETE` are left to Find, which reads them against the plan or Done it keeps. A Doc's, a Confluence
+  page's and a pull request's reads already list everything they hold, so the sweep reads nothing there and its record
+  says so; it doesn't read Slack's history again either.
 
 **Changing what is watched.** Run `skill-sync watch pr <owner/repo> <author> <project>` to follow current and future pull requests
 by that author in that repository. The T3 project ID selects the repository’s Comment Router. Watching the same repository
@@ -633,7 +653,9 @@ Discord footer below shows, in seconds before rounding, once at first send. An u
 Every 30 seconds the watch also measures dispatched draft requests across sources.
 
 - Compare `stalls` with `runs` over the same period. Each request counts once as stalled after 120 seconds without a draft,
-  including one still unfinished or one that finished late between samples. This operational threshold does not trigger retries.
+  including one still unfinished or one that finished late between samples. In an experiment conversation a stall
+  starts no retry. Outside the experiment, **Comment watch › Hand over again** hands the comment over again a minute after
+  it stalls (see Talking to it), and each such try is a request of its own here.
 - `unfinished` counts requests still awaiting drafts. `oldest_unfinished` gives their maximum age in seconds.
   `elapsed` measures dispatch to first draft in seconds for finished requests, including drafts that fail style checks.
   A stall measures waiting, without diagnosing the provider.
@@ -806,7 +828,8 @@ four lines to the end of the Discord reply. It rounds each duration to the neare
   a “yes” or `clanker APPROVED`), Read runs from when the watch read the approval to the first attempt to send the
   approved work to its agent, so it is never `unknown`.
 - **Waiting** is the time no agent was working on it: from the end of Read to each request to an agent, the first
-  one and each request to redraft a draft the style check sent back.
+  one, each request to redraft a draft the style check sent back and each try that hands the comment over again. A try
+  that got no draft adds its time to Waiting.
 - **Agentic** counts every draft an agent wrote, the ones the style check sent back included: the time leading up to
   each, from the request it answers or the draft before it.
 - **Total** runs from the comment, or from reading the approval, to just before the watch sends the reply, so it is
@@ -820,7 +843,8 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
 
 **What it makes sure of:**
 
-- **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
+- **Each comment once.** Every source is read every 30 seconds and as the daemon starts, and every hour **Find missed
+  comments** reads its last 7 days again where the source can (see Talking to it). In a Doc, each read queues every
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A
   reply in a thread whose first comment was answered is queued like any other, so a "yes" to a plan always reaches its
@@ -831,7 +855,9 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   that closes is read one last time.
 - **Each delivery once.** Outside the experiment a recorded delivery is sent again under the same replay ID until T3 takes it. An
   approved Discord or Slack plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
-  before delivery. A 👍 taken back and given again is the same approval.
+  before delivery. A 👍 taken back and given again is the same approval. A comment handed over again is a new delivery,
+  one for each try, whose ID is the same for that try however often it is prepared; a try waits until the one before
+  it is told, so tries are never spent while T3 is down.
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
   with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is
@@ -863,14 +889,18 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   feedback and keeps the thread open. Discord offers no atomic check of the last message and archive operation, so a
   message can race that final request.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
-  posted, the workflow engine's own, and, until each is told or posted, its words.
+  posted, the workflow engine's own, and, until each is told or posted, its words. A comment's own words stay until a reply
+  to it is posted or its note is queued, so it can be handed over again; each try is a row of `comment_tries`.
 
 **One page, two answering daemons.** `@ozyman42/confluence-review-loop` also answers `@clanker` on Confluence pages, from the
 same account. A page watched by both gets two replies to each comment, so watch each page with one of them. Neither
 checks the other.
 
-The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled, and `settlement.ts` for the rule every source reads its posts by), and everything the settings, the watch
+The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Find
+missed comments**, **Deliver comments**, **Hand over again**, **Post reply**, **Review thread title**, **Settle plan** and
+**Hand over feedback**. Find missed comments is a workflow of one step, **Re-read**, that the watch's runner starts every
+hour, first 5 minutes after the daemon starts, as it starts the platform's own workflows; Hand over again runs while
+comments with no reply wait in its queue, as Deliver and Post do. The rule for trying again, and the note's words, are in `tries.ts`. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`), how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled, and `settlement.ts` for the rule every source reads its posts by) and how its recent history is read again (`IRecentHistory`, with `no-history.ts` for those that read none), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 

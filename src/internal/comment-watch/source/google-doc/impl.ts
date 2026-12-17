@@ -10,6 +10,7 @@ import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
 import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { readsNoHistory } from '../no-history';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
@@ -56,6 +57,7 @@ export class GoogleDocSource implements ICommentSource {
   readonly maxPostBytes = Option.some(MAX_POST_BYTES);
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;
+  readonly unansweredSince = readsNoHistory('each read already lists every comment and reply no agent has replied to').unansweredSince;
   private readonly api: HttpApi;
   /** The listed top-level tabs: each covers itself and every tab underneath it, as the Doc nests them when it is read. */
   private readonly tabs: ReadonlyArray<string>;

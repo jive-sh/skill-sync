@@ -5,7 +5,7 @@ import { STALL_SECONDS, type Observation } from '../dispatch/metrics';
 import { conversationKey } from '../dispatch/conversation';
 import type { Assignment, DispatchFlag } from '../dispatch/flag';
 import { keyOf } from '../key';
-import { isOrderKind, Target, type Listing, type SourceEvent } from '../source/interface';
+import { isOrderKind, Target, type Listed, type SourceEvent } from '../source/interface';
 import { WatchStoreError } from './interface';
 
 export interface Run {
@@ -42,10 +42,12 @@ export class SqliteDispatch {
       route: db.query<{ assignment: Assignment }, [string]>('SELECT assignment FROM comment_conversations WHERE conversation = ?'),
       assign: db.query<null, [string, Assignment, string]>(`INSERT INTO comment_conversations VALUES (?, ?, ?) ON CONFLICT(conversation) DO NOTHING`),
       attach: db.query<null, [string, string]>('INSERT INTO comment_routes VALUES (?, ?)'),
+      // A delivery's runs: what it holds, the drafts it sends back, and a comment it hands over again (`comment_tries`).
       claim: db.query<null, [string]>(`INSERT INTO comment_runs(delivery,key)
         SELECT ?1, c.key FROM comments c JOIN comment_routes r ON r.key = c.key
         WHERE c.delivery = ?1 OR c.key IN (
-          SELECT p.key FROM comment_posts p JOIN comment_post_styles s ON p.id = s.id WHERE s.delivery = ?1)`),
+          SELECT p.key FROM comment_posts p JOIN comment_post_styles s ON p.id = s.id WHERE s.delivery = ?1)
+        OR c.key IN (SELECT t.key FROM comment_tries t WHERE t.delivery = ?1)`),
       run: db.query<Run, [string]>(`SELECT a.assignment, a.session, r.key, d.dispatched_at AS dispatched, r.answered,
         EXISTS(SELECT 1 FROM comment_runs prev JOIN comment_routes p ON p.key = prev.key
           WHERE p.conversation = a.conversation AND prev.answered IS NOT NULL AND prev.delivery <> r.delivery) AS resume
@@ -79,13 +81,13 @@ export class SqliteDispatch {
   }
 
   /** Remote calls before the write lock. Only the winning transaction can bind the conversation. */
-  *choices(source: string, listing: Listing): Effect.fn.Return<ReadonlyMap<string, Assignment>, WatchStoreError> {
+  *choices(source: string, events: ReadonlyArray<Listed>): Effect.fn.Return<ReadonlyMap<string, Assignment>, WatchStoreError> {
     const choices = new Map<string, Assignment>();
     if (!this.flag) return choices;
     const pending = yield* Effect.try({
       try: () => {
         const missing = new Set<string>();
-        for (const { event, before } of listing.events) {
+        for (const { event, before } of events) {
           if (before || !isOrderKind(event.kind) || this.sql.known.get(event.key)) continue;
           const conversation = conversationKey(source, event);
           if (!this.sql.route.get(conversation)) missing.add(conversation);

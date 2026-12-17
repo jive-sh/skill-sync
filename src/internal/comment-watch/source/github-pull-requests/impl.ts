@@ -11,6 +11,7 @@ import { isAgents, isOrder } from '../../protocol';
 import { readSettlement } from '../../settlement';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { keptOpen } from '../kept-open';
+import { readsNoHistory } from '../no-history';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { readConversations, updated, type Conversations, type PullRef } from './conversations';
@@ -59,6 +60,7 @@ export class GitHubPullRequestsSource implements ICommentSource {
   readonly maxPostBytes = Option.none<number>();
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;
+  readonly unansweredSince = readsNoHistory("each read lists all of a pull request's comments again whenever it changes").unansweredSince;
   private readonly api: HttpApi;
   private readonly repositories: ReadonlyArray<string>;
   private readonly authors: ReadonlyArray<string>;

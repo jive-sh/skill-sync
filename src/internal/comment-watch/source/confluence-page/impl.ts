@@ -14,6 +14,7 @@ import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } 
 import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { KEPT_OPEN, keptOpen } from '../kept-open';
+import { readsNoHistory } from '../no-history';
 import { untitled } from '../untitled';
 import { ConfluenceApi, SERVICE } from './api';
 import { Comment, CommentList, isDraft, PageMeta, pageWebLink, threadOf, type PagePost, type PageThread } from './page';
@@ -62,6 +63,7 @@ export class ConfluencePageSource implements ICommentSource {
   readonly maxPostBytes = Option.none<number>();
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;
+  readonly unansweredSince = readsNoHistory('each read already lists every open thread on its pages').unansweredSince;
   private readonly api: ConfluenceApi;
   /** What the last listing read, and as whom. */
   private last: { readonly me: string; readonly pages: ReadonlyArray<ReadPage> } | null = null;

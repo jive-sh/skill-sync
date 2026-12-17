@@ -1,6 +1,7 @@
 /**
  * DELIVER COMMENTS: one run a target (a pull request's T3 thread, a project's command thread), in code. What was found for it
- * since goes as one message, with each draft Post reply's Check style sent back to it since. Outside Discord and Slack, code first posts the acknowledgement, which stays when the agent later
+ * since goes as one message, with each draft Post reply's Check style sent back to it since; a comment Hand over again prepared
+ * another try of is told as a delivery of its own. Outside Discord and Slack, code first posts the acknowledgement, which stays when the agent later
  * replies with its "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
  * else does; one the place refused is recorded so, and is never delivered.
  *
@@ -16,6 +17,7 @@ import type { SourceEvent } from '../source/interface';
 import { send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
 import { FIND_WORKFLOW } from './find';
+import { MISSED_WORKFLOW } from './find-missed';
 import { postOnce } from './post-once';
 
 export const DELIVER_WORKFLOW = 'Deliver comments';
@@ -123,7 +125,7 @@ export const defineDeliver = (deps: DispatchServices & {
   const workflow = defineWorkflow<typeof DeliverOutcome.Type>({
     at, item: 'target', finishedWord: 'told', description: 'Hands each conversation to its assigned agent and preserves the separate approval path.',
     steps: () => [PICK, PREPARE, TELL],
-    fedBy: [FIND_WORKFLOW],
+    fedBy: [FIND_WORKFLOW, MISSED_WORKFLOW],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'targets to tell', items: yield* store.toDeliver() }], waits: [] }; }), () => ({ lines: [], waits: [] })),
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),

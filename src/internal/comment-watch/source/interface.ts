@@ -62,6 +62,25 @@ export interface IConversationTitles {
   applyTitle(suggested: SuggestedTitle): Effect.fn.Return<TitleApplied, SourceFailure>;
 }
 
+/** What the hourly sweep found in a source's recent history, with notes for the step's record, or why the source reads none. */
+export type RecentHistory =
+  | { readonly listed: ReadonlyArray<Listed>; readonly notes: ReadonlyArray<string> }
+  | { readonly skipped: string };
+
+/**
+ * A SOURCE'S RECENT HISTORY, AS THE HOURLY SWEEP READS IT ON EVERY SOURCE: the comments for the agent left in its places
+ * since a time that no listing queued and that have no reply in their conversation. Whether a source can read its places
+ * back that far, and how, is its own; one that reads no history says why (`no-history.ts`).
+ */
+export interface IRecentHistory {
+  /**
+   * The events for the agent left since `since` (unix seconds) that have no reply in their conversation, leaving out each one
+   * `isKnown` names; or why this source reads none. `cursor` is where its listing is now: the sweep reads it and never moves
+   * it, and what is past it is left to the next listing.
+   */
+  unansweredSince(input: { readonly since: number; readonly cursor: Option.Option<string>; readonly isKnown: (key: string) => boolean }): Effect.fn.Return<RecentHistory, SourceFailure>;
+}
+
 /** What was left for an agent, with everything its delivery says, so nothing is read again to make it. */
 export const SourceEvent = Schema.Struct({
   /** Names this event and no other, on every machine (`keyOf`). */
@@ -214,8 +233,11 @@ export interface PreparedReply {
 /** How many of the service's own notices were removed, and why each that was not could not be. */
 export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
 
-/** Each source is also the conversations it holds, their titles (`IConversationTitles`) and settlement (`IConversationSettlement`) included. */
-export interface ICommentSource extends IConversationTitles, IConversationSettlement {
+/**
+ * Each source is also the conversations it holds, their titles (`IConversationTitles`) and settlement
+ * (`IConversationSettlement`) included, and its recent history (`IRecentHistory`).
+ */
+export interface ICommentSource extends IConversationTitles, IConversationSettlement, IRecentHistory {
   /** Revalidate a stored event against the current watch before handing off work. */
   authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
   /** Names it in the store and in records: the same for as long as the settings name any of its places. */

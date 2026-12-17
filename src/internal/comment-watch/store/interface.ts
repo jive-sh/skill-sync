@@ -22,8 +22,17 @@ export type Found = 'queued' | 'before' | 'agent';
 /** What was found, without its words: those are held only until it is delivered. */
 export type KnownEvent = Pick<SourceEvent, 'key' | 'kind' | 'post' | 'target' | 'ref' | 'url' | 'opening' | 'acknowledgementLine'> & { readonly source: string };
 
-/** A post an agent hands over: a reply in a conversation, or the acknowledgement of an approved plan. */
-export type Purpose = 'reply' | 'acknowledgement';
+/**
+ * A post made in a conversation: a reply an agent hands over, the acknowledgement of an approved plan, or the note that no agent
+ * replied to a comment after every try (`tries.ts`). Only a reply answers a comment.
+ */
+export type Purpose = 'reply' | 'acknowledgement' | 'note';
+
+/** A comment still open under the rule for handing it over again: its words, and how many tries it has had. */
+export interface OpenComment {
+  readonly event: SourceEvent;
+  readonly tries: number;
+}
 export interface CommentRead {
   readonly key: string;
   readonly messageAt: number;
@@ -159,6 +168,8 @@ export interface ICommentStore {
    * or not at all. Gives the events it queued.
    */
   take(input: { readonly source: string; readonly listing: Listing; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  /** Takes what the hourly sweep found: each event not found before is kept as `take` keeps it, with no cursor moved. Gives the events it queued. */
+  takeMissed(input: { readonly source: string; readonly events: ReadonlyArray<Listed>; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   recordRead(read: CommentRead): Effect.fn.Return<void, WatchStoreError>;
   /** A source's listing failed: `why` for a record, `plain` for a person. Gives whether it had been working until now. */
   listingFailed(input: { readonly source: Taken; readonly why: string; readonly plain: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
@@ -180,7 +191,26 @@ export interface ICommentStore {
   /** A target's delivery that was prepared and has not been told, however often it was tried. */
   untold(target: string): Effect.fn.Return<Option.Option<Delivery>, WatchStoreError>;
   recordDispatch(input: { readonly id: string; readonly at: number; readonly exclusive?: boolean }): Effect.fn.Return<void, WatchStoreError>;
+  /**
+   * A delivery was told. Each comment it handed over the first time that the rule for trying again covers (`tries.ts`) has its
+   * first try, and its words are kept until a reply to it is posted or its note is queued; every other word in it goes.
+   */
   recordTold(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
+
+  /**
+   * The comments to hand over again or to note at `now`, oldest first: open, with the newest request for a draft told at least
+   * `TRY_UNANSWERED_AFTER_SECONDS` ago and no draft since.
+   */
+  toHandOverAgain(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  /** A comment's words and tries while it is open; none once a reply to it is posted, its note is queued or it is withdrawn. */
+  openComment(key: string): Effect.fn.Return<Option.Option<OpenComment>, WatchStoreError>;
+  /**
+   * Prepares a comment's next try, a delivery of its own that is told like any other, where the comment is still due at `at`:
+   * the delivery's id, the same for the same try again; none where it is due no longer.
+   */
+  handOverAgain(input: { readonly key: string; readonly try: number; readonly message: string; readonly at: number }): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
+  /** Keeps the note that no agent replied, as a post to be made, where the comment is still due at `at`, and lets its words go. */
+  noteNoReply(input: { readonly key: string; readonly text: string; readonly at: number }): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
 
   /**
    * Fence worker callbacks and save their post or recovery delivery in the same transaction. An approval gets one
@@ -193,7 +223,7 @@ export interface ICommentStore {
    * kind, an answer, a plan and an addendum (a reaction, one reply of any kind), from whichever agent hands it over first:
    * different words of a kind it already has fail with `ReplyKindTaken`.
    */
-  addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
+  addPost(input: { readonly key: string; readonly purpose: Exclude<Purpose, 'note'>; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;
@@ -219,6 +249,8 @@ export interface ICommentStore {
   postedHere(input: { readonly source: string; readonly post: string }): boolean;
   /** Whether an event is one to answer. */
   isQueued(key: string): boolean;
+  /** Whether an event was found before, queued or not. */
+  isKnown(key: string): boolean;
   /** Whether a reply to an event has been posted. */
   isAnswered(key: string): boolean;
   /** Queued comments with no posted reply, including those already delivered. */

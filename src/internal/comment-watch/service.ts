@@ -1,8 +1,8 @@
 /**
  * THE COMMENT WATCH'S RUNNER: hosts its workflows' engine inside the skill-sync daemon, on a machine whose settings name
- * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts. Deliver, Post,
- * Settle, Review thread title and Hand over feedback run while something waits in their queues: one run of each at a time,
- * the next as the last ends.
+ * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts; Find missed comments
+ * every hour, beside the platform's own workflows. Deliver, Hand over again, Post, Settle, Review thread title and Hand over
+ * feedback run while something waits in their queues: one run of each at a time, the next as the last ends.
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import {
@@ -37,6 +37,8 @@ import { defineCommentWatch } from './workflow/comment-watch';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FEEDBACK_WORKFLOW, handOverWith, type HandOverFeedback } from './workflow/feedback';
 import { FIND_WORKFLOW } from './workflow/find';
+import { MISSED_WORKFLOW } from './workflow/find-missed';
+import { HAND_OVER_WORKFLOW } from './workflow/hand-over-again';
 import { POST_WORKFLOW } from './workflow/post';
 import { SETTLE_WORKFLOW } from './workflow/settle';
 import { TITLE_WORKFLOW } from './workflow/thread-title';
@@ -66,7 +68,7 @@ const ensureLimits = (folder: string) => {
   const db = new Database(watchDatabase(folder), { create: true });
   try {
     db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW]) {
+    for (const workflow of [FIND_WORKFLOW, MISSED_WORKFLOW, DELIVER_WORKFLOW, HAND_OVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW]) {
       if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) !== null) continue;
       db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
       if (workflow === FEEDBACK_WORKFLOW) db.query(SET_WORKFLOW_BUDGET_SQL).run(workflow, 1, Date.now() / 1000);
@@ -147,6 +149,7 @@ export const makeCommentWatch = (input: {
     await start(workflow, { run: newRunId() });
   }, TURN_LIMIT_MS);
   const deliver = keepGoing(DELIVER_WORKFLOW, 'targets to tell', () => Effect.gen(() => store.toDeliver()));
+  const handOverAgain = keepGoing(HAND_OVER_WORKFLOW, 'comments with no reply', () => Effect.gen(() => store.toHandOverAgain(now())));
   const post = keepGoing(POST_WORKFLOW, 'posts to make', () => Effect.gen(() => store.toPost(now())));
   const settle = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(() => store.settlements.pending()));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
@@ -181,6 +184,9 @@ export const makeCommentWatch = (input: {
     reviewTitle: () => whileRunning(reviewTitle),
     handOverFeedback: () => whileRunning(handOverRuns),
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
+    handOverAgain: () => whileRunning(handOverAgain),
+    /** The watch's workflows started on a schedule, each `start` beginning one run, as its runner's timer does. */
+    scheduled: watch.scheduled.map((w) => ({ ...w, start: () => whileRunning(() => runtime.runPromise(w.start(Date.now()))) })),
     stop: async () => {
       stopped = true;
       try {
@@ -274,6 +280,7 @@ export const startCommentWatch = async (input: {
   const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
   const waiting = () => {
     void watch.deliver().catch(said('what was found could not be delivered'));
+    void watch.handOverAgain().catch(said('a comment with no reply could not be handed over again'));
     void watch.post().catch(said('what was handed over could not be posted'));
     void watch.settle().catch(said('a discussion could not be settled'));
     void watch.reviewTitle().catch(said('a suggested title could not be reviewed'));
@@ -288,8 +295,13 @@ export const startCommentWatch = async (input: {
   const timers = [setInterval(turn, FIND_EVERY_SECONDS * 1000)];
   let stopped = false;
   turn();
-  for (const w of watch.platform.system.workflows) {
-    const run = () => { void watch.runtime.runPromise(w.start(Date.now())).catch(said(`${w.name} did not start`)); };
+  // The platform's own workflows and the watch's, each on its schedule.
+  const scheduled = [
+    ...watch.platform.system.workflows.map((w) => ({ ...w, start: () => watch.runtime.runPromise(w.start(Date.now())) })),
+    ...watch.scheduled,
+  ];
+  for (const w of scheduled) {
+    const run = () => { void w.start().catch(said(`${w.name} did not start`)); };
     timers.push(setTimeout(() => {
       if (stopped) return;
       run();

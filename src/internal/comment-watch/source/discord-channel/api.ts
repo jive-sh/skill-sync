@@ -235,3 +235,16 @@ export const compareSnowflakes = (a: string, b: string): number => {
   const difference = BigInt(a) - BigInt(b);
   return difference === 0n ? 0 : difference < 0n ? -1 : 1;
 };
+
+/** Where Discord's snowflakes count from: the first moment of 2015, in unix milliseconds. */
+const DISCORD_EPOCH_MS = 1_420_070_400_000n;
+
+/**
+ * The last snowflake before a time, in unix seconds: a listing `after` it starts with the first message made then. A snowflake
+ * holds the milliseconds since Discord's epoch above its low 22 bits, and Discord's reference says paging may use one made for
+ * a time. Pure.
+ */
+export const snowflakeBefore = (unixSeconds: number): string => {
+  const sinceEpoch = BigInt(Math.floor(unixSeconds * 1000)) - DISCORD_EPOCH_MS;
+  return sinceEpoch <= 0n ? '0' : String((sinceEpoch << 22n) - 1n);
+};

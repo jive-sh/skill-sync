@@ -7,6 +7,8 @@ import type { Listing, SettleSignal, SourceEvent, Target } from '../source/inter
 import { timingFooter } from '../workflow/reply-timing';
 import type { KeptSignal } from './interface';
 import { titleKey } from '../title';
+import { TRY_UNANSWERED_AFTER_SECONDS } from '../tries';
+import type { DispatchFlag } from '../dispatch/flag';
 import type { NamedPlace } from '../watching';
 import { SqliteCommentStore } from './impl';
 
@@ -17,11 +19,11 @@ const place: NamedPlace = { id: 'd', kind: 'google-doc', name: 'A Doc', link: 'h
 const settings: ReadonlyArray<NamedPlace> = [{ ...place, name: null, entries: place.entries.map((e) => ({ ...e, name: null })) }];
 const source = { id: 's', settings };
 const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false, conversation: 'one' })), settles: [], watched: [place], notes: [] });
-const setUp = () => {
+const setUp = (flag?: DispatchFlag) => {
   const files = new Map<string, string>();
   const held: IHeld = { write: ({ name, text }) => { files.set(name, text); }, read: (name) => { const t = files.get(name); if (t === undefined) throw new Error(`no ${name}`); return t; }, remove: (name) => { files.delete(name); } };
   const db = new Database(':memory:');
-  return { db, held, files, store: new SqliteCommentStore(db, held) };
+  return { db, held, files, store: new SqliteCommentStore(db, held, flag) };
 };
 const run = <A, E>(f: () => Effect.fn.Return<A, E>): A => Effect.runSync(Effect.gen(f));
 const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailure(Effect.runSync(Effect.result(Effect.gen(f))));
@@ -389,7 +391,7 @@ test('words are kept only while they wait: none in the database, and none in a f
   expect([...files.keys()]).toEqual([]);
 });
 
-test("a reply sent back leaves the posts to make, waits for its target's next delivery with its words and why, and its words go once that is told", () => {
+test("a reply sent back leaves the posts to make, waits for its target's next delivery with its words and why, and its words go once that is told; the comment's stay until it is answered", () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a'));
   const told = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'm', at: 2 }));
@@ -406,7 +408,7 @@ test("a reply sent back leaves the posts to make, waits for its target's next de
   // In one delivery, it is in no other.
   expect(fails(() => store.prepare({ target: A, events: [], sentBack: [id], message: 'again', at: 7 }))).toBe(true);
   run(() => store.recordTold({ id: delivery.id, at: 8 }));
-  expect([...files.keys()]).toEqual([]);
+  expect([...files.keys()]).toEqual(['event-a.json']);
   expect(run(() => store.toDeliver())).toEqual([]);
 });
 
@@ -489,4 +491,133 @@ test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the 
   new SqliteCommentStore(db, held);
   expect(all('SELECT id FROM comment_title_suggestions ORDER BY rowid')).toEqual([{ id: 'renamed-once' }, { id: 'still-pending' }]);
   expect(run(() => reopened.titles.pending())).toEqual(['still-pending']);
+});
+
+// ------------------------------------------------------------------------------------------------- handing over again
+
+/** A delivery of the comments `keys`, prepared, dispatched and told at `at`. */
+const toldAt = (store: SqliteCommentStore, keys: ReadonlyArray<string>, at: number) => {
+  const delivery = run(() => store.prepare({ target: A, events: keys, sentBack: [], message: `the delivery of ${keys.join(', ')}`, at }));
+  run(() => store.recordDispatch({ id: delivery.id, at }));
+  run(() => store.recordTold({ id: delivery.id, at }));
+  return delivery.id;
+};
+const triesOf = (store: SqliteCommentStore, key: string) => Option.map(run(() => store.openComment(key)), (open) => open.tries);
+
+test('a comment told the first time is open, its words kept, until a reply to it is posted; an approval never is', () => {
+  const { store, files } = setUp();
+  take(store, listing('1', 'a', { ...event('b'), kind: 'plan approved' }));
+  toldAt(store, ['a', 'b'], 2);
+  expect([...files.keys()]).toEqual(['event-a.json']);
+  expect([triesOf(store, 'a'), triesOf(store, 'b')]).toEqual([Option.some(1), Option.none()]);
+  expect(Option.getOrThrow(run(() => store.openComment('a'))).event).toMatchObject({ key: 'a', text: 'the words of a' });
+  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 3 }));
+  run(() => store.recordPosted({ id, post: 'p', url: 'u', at: 4 }));
+  expect([...files.keys()]).toEqual([]);
+  expect(triesOf(store, 'a')).toEqual(Option.none());
+});
+
+test('a comment is due a minute after its newest request stalls, not before; a draft, a try not yet told or a reply waiting to be posted holds it back', () => {
+  const { store } = setUp();
+  take(store, listing('1', 'a', 'b'));
+  toldAt(store, ['a', 'b'], 10);
+  // b's run gave a draft, sent back: its redraft is asked for in a delivery not told yet.
+  const draft = run(() => store.addPost({ key: 'b', purpose: 'reply', text: 'a draft', at: 20 }));
+  run(() => store.recordStyle({ id: draft, style: { verdict: 'sent back', reasons: ['too long'] }, at: 21 }));
+  const due = 10 + TRY_UNANSWERED_AFTER_SECONDS;
+  expect(run(() => store.toHandOverAgain(due - 1))).toEqual([]);
+  expect(run(() => store.toHandOverAgain(due))).toEqual(['a']);
+  // Its next try is a delivery of its own, the same however often it is prepared.
+  const again = Option.getOrThrow(run(() => store.handOverAgain({ key: 'a', try: 2, message: 'a again', at: due })));
+  expect(run(() => store.handOverAgain({ key: 'a', try: 2, message: 'a again', at: due }))).toEqual(Option.some(again));
+  expect(run(() => store.handOverAgain({ key: 'a', try: 3, message: 'a again', at: due }))).toEqual(Option.none());
+  // Until it is told, it holds the comment back, however long that takes.
+  expect(run(() => store.toHandOverAgain(due + 10_000))).toEqual([]);
+  const [target] = run(() => store.toDeliver());
+  expect(run(() => store.untold(target!))).toEqual(Option.some({ id: again, target: A, message: 'a again' }));
+  expect(run(() => store.deliveryEvents(again)).map((e) => e.key)).toEqual(['a']);
+  run(() => store.recordDispatch({ id: again, at: due + 2 }));
+  run(() => store.recordTold({ id: again, at: due + 2 }));
+  expect(triesOf(store, 'a')).toEqual(Option.some(2));
+  expect(run(() => store.toHandOverAgain(due + 2 + TRY_UNANSWERED_AFTER_SECONDS - 1))).toEqual([]);
+  expect(run(() => store.toHandOverAgain(due + 2 + TRY_UNANSWERED_AFTER_SECONDS))).toEqual(['a']);
+  // A reply handed over just before the try was sent, and waiting to be posted, holds it back too.
+  run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'a late reply', at: due + 1 }));
+  expect(run(() => store.toHandOverAgain(due + 2 + TRY_UNANSWERED_AFTER_SECONDS + 1000))).toEqual([]);
+});
+
+test('after the last try the note is kept once, closes the comment and answers nothing: a reply after it is taken and posted', () => {
+  const { store, files } = setUp();
+  take(store, listing('1', 'a'));
+  toldAt(store, ['a'], 10);
+  const due = 10 + TRY_UNANSWERED_AFTER_SECONDS;
+  expect(run(() => store.noteNoReply({ key: 'a', text: '🤖: no reply', at: due - 1 }))).toEqual(Option.none());
+  const note = Option.getOrThrow(run(() => store.noteNoReply({ key: 'a', text: '🤖: no reply', at: due })));
+  expect(run(() => store.noteNoReply({ key: 'a', text: '🤖: no reply', at: due + 5 }))).toEqual(Option.some(note));
+  expect([...files.keys()]).toEqual([`post-${note}.md`]);
+  expect([triesOf(store, 'a'), run(() => store.toHandOverAgain(due + 10_000))]).toEqual([Option.none(), []]);
+  expect(run(() => store.toPost(due))).toEqual([note]);
+  expect(run(() => store.post({ id: note, now: due }))).toMatchObject({ purpose: 'note', text: '🤖: no reply' });
+  run(() => store.recordPosted({ id: note, post: 'p1', url: 'u1', at: due + 1 }));
+  expect([store.isAnswered('a'), store.unansweredComments('s').length]).toEqual([false, 1]);
+  const reply = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: due + 2 }));
+  run(() => store.recordPosted({ id: reply, post: 'p2', url: 'u2', at: due + 3 }));
+  expect(store.isAnswered('a')).toBe(true);
+});
+
+test('a comment in a conversation of the dispatch experiment gets no try: its turns are never repeated', () => {
+  const { store, files } = setUp({ evaluate: () => Effect.succeed('native' as const) });
+  take(store, listing('1', 'a'));
+  const [queue] = run(() => store.toDeliver());
+  const delivery = run(() => store.prepare({ queue: queue!, target: A, events: ['a'], sentBack: [], message: 'm', at: 2 }));
+  run(() => store.recordTold({ id: delivery.id, at: 3 }));
+  expect([triesOf(store, 'a'), run(() => store.toHandOverAgain(10_000)), [...files.keys()]]).toEqual([Option.none(), [], []]);
+});
+
+test('what the sweep finds is taken once, as a listing takes it, and moves no cursor', () => {
+  const { store } = setUp();
+  take(store, listing('1', 'a'));
+  const found = (key: string) => ({ event: event(key), before: false, conversation: 'one' });
+  const sweep = () => run(() => store.takeMissed({ source: 's', events: [found('a'), found('b')], classify: () => 'queued', at: 2 }));
+  expect(sweep()).toEqual(['b']);
+  expect(sweep()).toEqual([]);
+  expect(run(() => store.cursorOf('s'))).toEqual(Option.some('1'));
+  expect([store.isKnown('a'), store.isKnown('b'), store.isKnown('c')]).toEqual([true, true, false]);
+  expect(keysOf(store)).toEqual(['a', 'b']);
+});
+
+/** Makes the posts table again as 0.31.11 had it, its rows kept: a post is a reply, an acknowledgement or an edit. */
+const postsAsBefore = (db: Database) => {
+  db.transaction(() => {
+    db.run('DROP VIEW comment_completions');
+    db.run(`CREATE TABLE old_comment_posts (
+      id TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES comments (key), purpose TEXT NOT NULL CHECK (purpose IN ('reply', 'acknowledgement', 'edit')), -- 'edit': a "Done in" from before 0.15.0, which edited the acknowledgement
+      added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
+    )`);
+    db.run('INSERT INTO old_comment_posts SELECT * FROM comment_posts ORDER BY rowid');
+    db.run('DROP TABLE comment_posts');
+    db.run('ALTER TABLE old_comment_posts RENAME TO comment_posts');
+  })();
+};
+
+test.each([{ enforced: false }, { enforced: true }])('posts kept by 0.31.11 move whole into a table that allows a note, with its index, view and trigger, once (foreign keys enforced: $enforced)', ({ enforced }) => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a'));
+  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
+  run(() => store.recordStyle({ id: answer, style: { verdict: 'passes', reasons: [] }, at: 3 }));
+  const start = run(() => store.addPost({ key: 'a', purpose: 'acknowledgement', text: 'started', at: 4 }));
+  postsAsBefore(db);
+  const keepNote = () => db.query("INSERT INTO comment_posts (id, key, purpose, added_at) VALUES ('n', 'a', 'note', 5)").run();
+  expect(keepNote).toThrow('CHECK constraint failed');
+  db.run(`PRAGMA foreign_keys = ${enforced ? 'ON' : 'OFF'}`);
+  new SqliteCommentStore(db, held);
+  expect(db.query('SELECT id, purpose FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer, purpose: 'reply' }, { id: start, purpose: 'acknowledgement' }]);
+  expect(db.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND (tbl_name = 'comment_posts' OR type = 'view') ORDER BY name").all()).toEqual([
+    { name: 'comment_completions' }, { name: 'comment_posts' }, { name: 'comment_posts_posted' }, { name: 'comment_run_answer' },
+  ]);
+  expect([db.query('PRAGMA foreign_keys').get(), db.query('PRAGMA foreign_key_check').all()]).toEqual([{ foreign_keys: enforced ? 1 : 0 }, []]);
+  keepNote();
+  // Opening it again changes nothing.
+  new SqliteCommentStore(db, held);
+  expect(db.query('SELECT id FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer }, { id: start }, { id: 'n' }]);
 });

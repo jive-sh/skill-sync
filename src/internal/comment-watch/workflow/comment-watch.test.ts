@@ -16,6 +16,8 @@ import { acknowledgementLine } from '../protocol';
 import { handOver } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
 import { SENDS_BACK } from '../style';
+import { STALL_SECONDS } from '../dispatch/metrics';
+import { NO_REPLY_NOTE, TRIES, TRY_UNANSWERED_AFTER_SECONDS } from '../tries';
 import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
 import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
@@ -76,6 +78,13 @@ const find = async (folder: string, watch: Watch) => {
 };
 const deliver = async (watch: Watch) => { await idle(watch, 'Deliver comments'); await watch.deliver(); await idle(watch, 'Deliver comments'); };
 const post = async (watch: Watch) => { await watch.post(); await idle(watch, 'Post reply'); };
+/** One run of Hand over again, waited for to its end and to that of the delivery it may have prepared. */
+const handOverAgain = async (watch: Watch) => { await watch.handOverAgain(); await idle(watch, 'Hand over again'); await deliver(watch); };
+/** Sets the watch's clock to `seconds` after the newest delivery was told, by that clock. */
+const sinceTold = (folder: string, seconds: number) => {
+  const [told] = rows<{ at: number }>(folder, 'SELECT told_at AS at FROM comment_deliveries WHERE told_at IS NOT NULL ORDER BY told_at DESC LIMIT 1');
+  ahead = told!.at + seconds - Date.now() / 1000;
+};
 const lastFind = (folder: string) => rows<{ outcome: string; reason: string }>(folder, "SELECT outcome, reason FROM step_runs WHERE step = 'Find' AND outcome IS NOT NULL ORDER BY id DESC LIMIT 1")[0]!;
 const keyOfComment = (t3: FakeT3) => t3.keys().at(-1)!;
 const ANSWER = '- I can read messages in this channel.';
@@ -346,8 +355,10 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(t3.faults.length).toBe(18);
   }, 60_000);
 
-  test(`${name}: the words of what was delivered are kept no longer`, async () => {
-    const { folder } = await asked();
+  test(`${name}: the words of a comment are kept until a reply to it is posted, and no longer`, async () => {
+    const { folder, watch, key } = await asked();
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([`event-${key}.json`]);
+    await give(watch, key, ANSWER);
     expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
   }, 60_000);
 
@@ -478,8 +489,8 @@ for (const { name, make, fromBefore } of PLACES) {
     const told = t3.woken.at(-1)!.message;
     expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - ${FRAGMENT}\nAs with any reply, the redraft can suggest a title again with "threadTitle".\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
     expect(told).toContain('Use at most 2 sentences per bullet.');
-    // Its words are kept only until its thread is told.
-    expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
+    // The draft's words are kept only until its thread is told; the comment's, until a reply to it is posted.
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([`event-${key}.json`]);
     expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('these words were sent back to drafting already: Bullet 2') });
     const correction = '- Rename it.\n- The Discord test passed.';
     expect(await give(watch, key, correction)).toMatchObject({ posted: expect.any(String) });
@@ -513,6 +524,83 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(place.holding('Rename it')).toEqual([`🤖: ${correction}`]);
     expect(jev.asked).toEqual([...drafts, failed, stillWrong, correction]);
     expect(styles(folder)).toEqual(['sent back', 'sent back', 'not posted', 'not posted', 'passes']);
+  }, 60_000);
+
+  // -------------------------------------------------------------------------------------------------- handing over again
+
+  test(`${name}: a comment whose run ended with no reply is handed over again a minute after the run stalls, not before, as a delivery of its own`, async () => {
+    const { folder, t3, watch, key } = await asked();
+    // Stalled, but not yet a minute since.
+    sinceTold(folder, STALL_SECONDS + 5);
+    await handOverAgain(watch);
+    expect(t3.woken.length).toBe(1);
+    sinceTold(folder, TRY_UNANSWERED_AFTER_SECONDS + 1);
+    await handOverAgain(watch);
+    expect(t3.woken.length).toBe(2);
+    const [first, again] = t3.woken;
+    // A new id: T3's replay key drops nothing it has not seen.
+    expect(again!.id).not.toBe(first!.id);
+    expect(again!.message).toContain(`This is try 2 of ${TRIES}: no reply came after the last.`);
+    expect(again!.message).toContain('a question');
+    expect(t3.keys()).toEqual([key, key]);
+    // Its run is measured like any other.
+    expect(rows<{ n: number }>(folder, `SELECT COUNT(*) AS n FROM comment_runs WHERE delivery = '${again!.id}'`)[0]!.n).toBe(1);
+  }, 60_000);
+
+  test(`${name}: a request to redraft that gets no draft stalls too, and the comment is handed over again`, async () => {
+    const { folder, t3, jev, watch, key } = await asked();
+    jev.fragmentsIn.add(FRAGMENT);
+    expect(await give(watch, key, `- Rename it.\n- ${FRAGMENT}`)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+    await deliver(watch);
+    expect(t3.woken.length).toBe(2);
+    // The first run gave a draft; the request to redraft it is the newest, and gets none.
+    sinceTold(folder, TRY_UNANSWERED_AFTER_SECONDS + 1);
+    await handOverAgain(watch);
+    expect(t3.woken.length).toBe(3);
+    expect(t3.woken[2]!.message).toContain(`This is try 2 of ${TRIES}`);
+  }, 60_000);
+
+  test(`${name}: a comment answered in time, or an approved plan, is never handed over again`, async () => {
+    const { folder, t3, watch } = await approved();
+    await find(folder, watch);
+    const told = t3.woken.length;
+    sinceTold(folder, TRY_UNANSWERED_AFTER_SECONDS + 1000);
+    await handOverAgain(watch);
+    expect(t3.woken.length).toBe(told);
+    expect(rows(folder, 'SELECT key FROM comment_tries WHERE try > 1')).toEqual([]);
+  }, 60_000);
+
+  test(`${name}: after ${TRIES} tries with no reply, a note in its conversation says so, once; 👀 stays and a later reply still posts`, async () => {
+    const { place, folder, t3, watch, key } = await asked();
+    for (let tries = 2; tries <= TRIES; tries += 1) {
+      sinceTold(folder, TRY_UNANSWERED_AFTER_SECONDS + 1);
+      await handOverAgain(watch);
+      expect(t3.woken.length).toBe(tries);
+    }
+    sinceTold(folder, TRY_UNANSWERED_AFTER_SECONDS + 1);
+    await handOverAgain(watch);
+    await post(watch);
+    expect(place.holding(NO_REPLY_NOTE).length).toBe(1);
+    // Nothing more: no fifth try, no second note.
+    sinceTold(folder, TRY_UNANSWERED_AFTER_SECONDS + 1000);
+    await handOverAgain(watch);
+    await post(watch);
+    expect([t3.woken.length, place.holding(NO_REPLY_NOTE).length]).toEqual([TRIES, 1]);
+    // The note answers nothing.
+    place.later();
+    await find(folder, watch);
+    expect(place.eyes('a question')).toBe(1);
+    expect(await give(watch, key, ANSWER)).toMatchObject({ posted: expect.any(String) });
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
+  }, 90_000);
+
+  test(`${name}: a restart keeps a comment's tries and its words`, async () => {
+    const { folder, t3, key, restart } = await asked();
+    const next = await restart();
+    sinceTold(folder, TRY_UNANSWERED_AFTER_SECONDS + 1);
+    await handOverAgain(next);
+    expect(t3.woken.length).toBe(2);
+    expect(t3.woken[1]!.message).toContain(`skill-sync reply ${key}`);
   }, 60_000);
 
   // ------------------------------------------------------------------------------------------------------ plans
@@ -863,7 +951,29 @@ test("a Doc's comment ids that differ only in case are two comments", async () =
 test('a platform view draws the watch with each of its workflows', async () => {
   const watch = await watchOn({ folder: folderFor(), sources: [docPlace().source()], told: new FakeT3() });
   const view = await Effect.runPromise(watch.platform.view({ now: Date.now() / 1000, top: 'Comment watch' }));
-  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Comment watch']);
+  expect(view.workflows.map((w) => w.name)).toEqual([
+    'Retention', 'Find comments', 'Find missed comments', 'Deliver comments', 'Hand over again', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Comment watch',
+  ]);
+});
+
+test('the hourly sweep skips each source that reads no history again, says why, and fails nothing', async () => {
+  const place = docPlace();
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const watch = await watchOn({ folder, sources: [place.source(), slack.source(path.join(folder, 'tokens'))], told: t3 });
+  const [missed] = watch.scheduled;
+  expect([missed!.name, missed!.everySeconds]).toEqual(['Find missed comments', 3600]);
+  await missed!.start();
+  await until('the sweep to end', () => ended(folder, 'Re-read') === 1);
+  const [record] = rows<{ outcome: string; reason: string }>(folder, "SELECT outcome, reason FROM step_runs WHERE step = 'Re-read' AND outcome IS NOT NULL");
+  expect(record!.outcome).toBe('success');
+  expect(record!.reason).toBe([
+    '0 queued',
+    `google-doc:${place.doc.document}: skipped: each read already lists every comment and reply no agent has replied to`,
+    "slack: skipped: the sweep does not read Slack's history again",
+  ].join('; '));
+  expect(t3.woken).toEqual([]);
 });
 
 test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });

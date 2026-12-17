@@ -102,8 +102,19 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
     await idle(watch, 'Post reply');
     return replied;
   };
+  /** One run of Find missed comments, waited for to its end, then a run of Deliver comments for what it queued. */
+  const sweep = async () => {
+    const before = stepRecords(folder, 'Re-read').length;
+    // A turn is a millisecond: the next is another.
+    await Bun.sleep(2);
+    await watch.scheduled[0]!.start();
+    await until('a sweep to end', () => stepRecords(folder, 'Re-read').length > before);
+    await idle(watch, 'Find missed comments');
+    await watch.deliver();
+    await idle(watch, 'Deliver comments');
+  };
   await find();
-  return { folder, source, watch, find, reply, told };
+  return { folder, source, watch, find, reply, told, sweep };
 };
 
 // ------------------------------------------------------------------------------------------------------------- tests
@@ -1724,3 +1735,70 @@ test("the bot's own mention or its tag in any case starts explicit feedback, an 
     { post: nickname, explicitFeedback: 'nickname mention', pendingPlan: plan },
   ]);
 });
+
+// ---------------------------------------------------------------------------------------------------- the hourly sweep
+
+/** A message, as Discord gives no listing an edit, changed to mention the bot. */
+const editedToMention = (discord: FakeDiscord, input: { readonly message: string; readonly words: string }) => {
+  const message = discord.message(input.message)!;
+  message.content = `<@${BOT.id}> ${input.words}`;
+  message.mentions.push(BOT_AUTHOR);
+};
+
+test('the hourly sweep queues a mention the reads passed, once, and 👀 shows on it from the next read', async () => {
+  const discord = new FakeDiscord();
+  const { folder, find, told, sweep } = await watching(discord);
+  const asked = discord.say({ text: 'is the build green?' });
+  await find();
+  expect(told.keys()).toEqual([]);
+  editedToMention(discord, { message: asked, words: 'is the build green?' });
+  await sweep();
+  const key = commentKey({ channel: CHANNEL.id, message: asked });
+  expect(told.keys()).toEqual([key]);
+  expect(stepRecords(folder, 'Re-read').at(-1)!.reason).toBe('1 queued; discord: 1 message read again, 1 for the bot with no reply; discord: 1 queued');
+  await sweep();
+  expect(told.keys()).toEqual([key]);
+  await find();
+  expect([...discord.message(asked)!.bot_reactions]).toEqual(['👀']);
+}, 30_000);
+
+test('the sweep leaves out what was there before the channel was watched, what was answered, a verdict, a settle signal, what Find queued and what Find has not read yet', async () => {
+  const discord = new FakeDiscord();
+  discord.say({ text: `<@${BOT.id}> from before the watch` });
+  const { folder, find, told, sweep } = await watching(discord);
+  const queued = discord.say({ text: `<@${BOT.id}> a question` });
+  const answered = discord.say({ text: 'a second question' });
+  const yes = discord.say({ text: 'yes' });
+  const complete = discord.say({ text: 'that is all' });
+  await find();
+  const keys = (...messages: ReadonlyArray<string>) => messages.map((message) => commentKey({ channel: CHANNEL.id, message }));
+  await until('the delivery', () => told.keys().length === 1);
+  expect(told.keys()).toEqual(keys(queued));
+  editedToMention(discord, { message: answered, words: 'a second question' });
+  editedToMention(discord, { message: yes, words: 'yes' });
+  editedToMention(discord, { message: complete, words: 'COMPLETE' });
+  discord.say({ by: BOT_AUTHOR, text: '🤖: - It is.', replyTo: answered, ping: false });
+  const later = discord.say({ text: `<@${BOT.id}> a question after the last read` });
+  await sweep();
+  expect(told.keys()).toEqual(keys(queued));
+  expect(stepRecords(folder, 'Re-read').at(-1)!.reason).toEndWith('0 for the bot with no reply; discord: 0 queued');
+  await find();
+  await until('the delivery', () => told.keys().length === 2);
+  expect(told.keys()).toEqual(keys(queued, later));
+}, 30_000);
+
+test("a person's message in the bot's thread that the bot could not read is queued by the sweep once it can", async () => {
+  const discord = new FakeDiscord();
+  const { find, reply, told, sweep } = await watching(discord);
+  const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
+  await find();
+  await until('the delivery', () => told.keys().length === 1);
+  expect(await reply(commentKey({ channel: CHANNEL.id, message: asked }), '- It is green.')).toMatchObject({ posted: expect.any(String) });
+  // Without the Message Content intent, Discord gives the bot no words of a message in its thread that doesn't mention it.
+  const later = discord.say({ channel: asked, text: 'and the deploy?' });
+  await find();
+  expect(told.keys()).toHaveLength(1);
+  discord.readsEveryMessage = true;
+  await sweep();
+  expect(told.keys()).toEqual([commentKey({ channel: CHANNEL.id, message: asked }), commentKey({ channel: asked, message: later })]);
+}, 30_000);

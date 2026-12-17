@@ -19,6 +19,22 @@ const Read = Schema.Struct({ queued: Schema.Finite, notes: Schema.Array(Schema.S
 export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore }) => ({ event, before }: Listed): Found =>
   (isOrderKind(event.kind) && input.store.postedHere({ source: input.source.id, post: event.post }) ? 'agent' : before ? 'before' : 'queued');
 
+/** `read` on every source at once, each whatever becomes of the others: what each one read gave, and each one that failed, with its failure. */
+export const readEverySource = <A, E, R>(input: { readonly sources: ReadonlyArray<ICommentSource>; readonly read: (source: ICommentSource) => Effect.Effect<A, E, R> }) => Effect.gen(function* () {
+  const results = yield* Effect.forEach(input.sources, (source) => Effect.map(Effect.exit(input.read(source)), (exit) => ({ source, exit })), { concurrency: 4 });
+  const done: A[] = [];
+  const failed: Array<{ readonly source: ICommentSource; readonly failure: unknown }> = [];
+  for (const { source, exit } of results) {
+    if (Exit.isSuccess(exit)) {
+      done.push(exit.value);
+      continue;
+    }
+    if (Cause.hasInterrupts(exit.cause)) return yield* Effect.interrupt;
+    failed.push({ source, failure: Cause.squash(exit.cause) });
+  }
+  return { done, failed };
+});
+
 export const defineFind = (deps: {
   readonly platform: WorkflowPlatform<never>;
   readonly sources: ReadonlyArray<ICommentSource>;
@@ -48,22 +64,18 @@ export const defineFind = (deps: {
 
   /** Every source, each whatever becomes of the others; the step fails, once they are all done, naming the ones that did. */
   const find = Effect.gen(function* () {
-    const read = yield* Effect.forEach(deps.sources, (source) => Effect.map(Effect.exit(readSource(source)), (exit) => ({ source, exit })), { concurrency: 4 });
-    const failed: string[] = [];
-    for (const { source, exit } of read) {
-      if (Exit.isSuccess(exit)) continue;
-      if (Cause.hasInterrupts(exit.cause)) return yield* Effect.interrupt;
-      const failure = Cause.squash(exit.cause);
+    const { done, failed } = yield* readEverySource({ sources: deps.sources, read: readSource });
+    const notRead: string[] = [];
+    for (const { source, failure } of failed) {
       const why = describeFailure(failure);
       const plain = failure instanceof SignInExpired || failure instanceof ServiceUnavailable || failure instanceof Refused ? failure.plain : 'the daemon hit a fault of its own; its log says which';
-      failed.push(`${source.id}: ${why}`);
+      notRead.push(`${source.id}: ${why}`);
       const wasWorking = yield* deps.store.listingFailed({ source, why, plain, at: deps.now() });
       if (wasWorking) console.error(`[comment watch] ${source.id} could not be read, and is tried again each turn: ${why}`);
     }
-    const done = read.flatMap(({ exit }) => (Exit.isSuccess(exit) ? [exit.value] : []));
     const queued = done.reduce((n, d) => n + d.queued, 0);
     if (queued > 0) console.log(`[comment watch] queued ${queued} new comment${queued === 1 ? '' : 's'}`);
-    if (failed.length > 0) return yield* Effect.fail(`${queued} queued; not read: ${failed.join('; ')}`);
+    if (notRead.length > 0) return yield* Effect.fail(`${queued} queued; not read: ${notRead.join('; ')}`);
     return { queued, notes: done.flatMap((d) => d.notes) };
   });
 

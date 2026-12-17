@@ -10,6 +10,7 @@ import { SqliteThreadTitles } from './titles';
 import { overlongTitle } from '../title';
 import { replyDurations, threeLinesOf, type ReplyTimeline } from '../workflow/reply-timing';
 import { titleLengthFailure } from '../style';
+import { TRY_UNANSWERED_AFTER_SECONDS } from '../tries';
 import { keyOf, replyId, targetKey } from '../key';
 import { ACKNOWLEDGEMENT, asAgents, isPlan } from '../protocol';
 import { updatesPlan } from '../source/discord-channel/approval';
@@ -18,7 +19,7 @@ import { isWorkerSource, recoveryMessage, type Worker, type WorkerReport } from 
 import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
-import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict } from './interface';
+import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type OpenComment, type PartReceipt, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict } from './interface';
 
 /** What a reply to a comment is, each with how a refusal names one. An addendum adds to the comment's pending plan. */
 const REPLY_KINDS = { answer: 'an answer', plan: 'a plan', addendum: 'an addendum' } as const;
@@ -27,6 +28,24 @@ type ReplyKind = keyof typeof REPLY_KINDS;
 /** The reply kinds table as `CREATE TABLE` takes it, under `name`, allowing every kind. */
 const replyKindsTable = (name: string) =>
   `${name} (id TEXT PRIMARY KEY REFERENCES comment_posts (id), kind TEXT NOT NULL CHECK (kind IN (${Object.keys(REPLY_KINDS).map((kind) => `'${kind}'`).join(', ')})))`;
+
+/** What a post is (`Purpose`), and 'edit': a "Done in" from before 0.15.0, which edited the acknowledgement. */
+const PURPOSES = ['reply', 'acknowledgement', 'note', 'edit'] as const;
+const POST_COLUMNS = 'id, key, purpose, added_at, posting_at, there_before, posted_at, posted_post, posted_url, refused';
+
+/** The posts table as `CREATE TABLE` takes it, under `name`, allowing every purpose. */
+const postsTable = (name: string) => `${name} (
+    id TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES comments (key), purpose TEXT NOT NULL CHECK (purpose IN (${PURPOSES.map((purpose) => `'${purpose}'`).join(', ')})),
+    added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
+  )`;
+const POSTED_INDEX = 'CREATE INDEX IF NOT EXISTS comment_posts_posted ON comment_posts (posted_post)';
+// The exact verified draft must have landed. A start, failed draft or webhook has no completion receipt.
+const COMPLETIONS_VIEW = `CREATE VIEW IF NOT EXISTS comment_completions AS
+    SELECT c.key AS work_id, c.source, c.ref, a.run AS run_id, a.commit_url, a.evidence,
+           p.posted_post AS post, p.posted_url AS url, p.posted_at
+    FROM discord_attempts a JOIN comments c ON c.key = a.key
+    JOIN comment_posts p ON p.key = a.key AND p.id = a.verified_post
+    WHERE a.state = 'completed' AND p.purpose = 'reply' AND p.posted_post IS NOT NULL`;
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_sources (
@@ -46,11 +65,14 @@ const SCHEMA = [
     delivery TEXT NOT NULL REFERENCES comment_deliveries (id), key TEXT NOT NULL REFERENCES comments (key),
     whole INTEGER NOT NULL, withdrawn_at REAL NOT NULL, PRIMARY KEY (delivery, key)
   )`,
-  `CREATE TABLE IF NOT EXISTS comment_posts (
-    id TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES comments (key), purpose TEXT NOT NULL CHECK (purpose IN ('reply', 'acknowledgement', 'edit')), -- 'edit': a "Done in" from before 0.15.0, which edited the acknowledgement
-    added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
+  // Each try of a comment under the rule for handing it over again (`tries.ts`): its first handover, then each again, by the delivery that made it.
+  `CREATE TABLE IF NOT EXISTS comment_tries (
+    key TEXT NOT NULL REFERENCES comments (key), try INTEGER NOT NULL, delivery TEXT NOT NULL REFERENCES comment_deliveries (id),
+    PRIMARY KEY (key, try)
   )`,
-  'CREATE INDEX IF NOT EXISTS comment_posts_posted ON comment_posts (posted_post)',
+  'CREATE INDEX IF NOT EXISTS comment_tries_delivery ON comment_tries (delivery)',
+  `CREATE TABLE IF NOT EXISTS ${postsTable('comment_posts')}`,
+  POSTED_INDEX,
   // What Check style decided of each reply, beside it: `reasons` a JSON array; `delivery`, for one sent back, the delivery that told its drafting thread.
   `CREATE TABLE IF NOT EXISTS comment_post_styles (
     id TEXT PRIMARY KEY REFERENCES comment_posts (id), verdict TEXT NOT NULL CHECK (verdict IN ('passes', 'sent back', 'not posted')),
@@ -89,13 +111,7 @@ const SCHEMA = [
     state TEXT NOT NULL, claimed_at REAL, reported_at REAL NOT NULL, commit_url TEXT, evidence TEXT, verified_post TEXT REFERENCES comment_posts (id),
     PRIMARY KEY (key, attempt)
   )`,
-  // The exact verified draft must have landed. A start, failed draft or webhook has no completion receipt.
-  `CREATE VIEW IF NOT EXISTS comment_completions AS
-    SELECT c.key AS work_id, c.source, c.ref, a.run AS run_id, a.commit_url, a.evidence,
-           p.posted_post AS post, p.posted_url AS url, p.posted_at
-    FROM discord_attempts a JOIN comments c ON c.key = a.key
-    JOIN comment_posts p ON p.key = a.key AND p.id = a.verified_post
-    WHERE a.state = 'completed' AND p.purpose = 'reply' AND p.posted_post IS NOT NULL`,
+  COMPLETIONS_VIEW,
   // Since 0.16.0 a Doc has no comments from before: one no agent has replied to is queued, so one kept as from before is forgotten.
   "DELETE FROM comments WHERE found = 'before' AND source LIKE 'google-doc:%'",
 ];
@@ -115,9 +131,44 @@ const allowEveryReplyKind = (db: Database) => {
   }).immediate();
 };
 
+/**
+ * Before 0.31.12 a post was a reply or an acknowledgement. SQLite cannot change a table's CHECK, so the posts table is made
+ * again allowing a note, with its rows in their order, in one transaction, as SQLite's ALTER TABLE page describes. Its index
+ * and the view that reads it are made again with it, and its trigger by `SqliteDispatch`, which runs next. Where foreign keys
+ * are enforced, they are off while it is made, since the tables that refer to it keep their rows, and checked before it commits.
+ */
+const allowEveryPurpose = (db: Database) => {
+  const allowsEvery = () => {
+    const table = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'comment_posts'").get();
+    return table === null || PURPOSES.every((purpose) => table.sql.includes(`'${purpose}'`));
+  };
+  if (allowsEvery()) return;
+  // SQLite changes this setting only outside a transaction.
+  const enforced = db.query<{ foreign_keys: number }, []>('PRAGMA foreign_keys').get()?.foreign_keys === 1;
+  if (enforced) db.run('PRAGMA foreign_keys = OFF');
+  try {
+    db.transaction(() => {
+      if (allowsEvery()) return;
+      db.run('DROP VIEW IF EXISTS comment_completions');
+      db.run(`CREATE TABLE ${postsTable('new_comment_posts')}`);
+      db.run(`INSERT INTO new_comment_posts (${POST_COLUMNS}) SELECT ${POST_COLUMNS} FROM comment_posts ORDER BY rowid`);
+      db.run('DROP TABLE comment_posts');
+      db.run('ALTER TABLE new_comment_posts RENAME TO comment_posts');
+      db.run(POSTED_INDEX);
+      db.run(COMPLETIONS_VIEW);
+      if (enforced && db.query('PRAGMA foreign_key_check').all().length > 0) throw new Error('a row refers to a post the posts table no longer holds');
+    }).immediate();
+  } finally {
+    if (enforced) db.run('PRAGMA foreign_keys = ON');
+  }
+};
+
 /** Why different words are not posted where the comment already has a reply of their kind (`null`: any reply), naming that reply. */
 const alreadyHas = (input: { readonly kind: ReplyKind | null; readonly url: string | null }): string =>
   `this comment already has ${input.kind === null ? 'a reply' : REPLY_KINDS[input.kind]} ${input.url === null ? 'waiting to be posted' : `at ${input.url}`}`;
+
+/** A post to keep, of any purpose: `addPost`'s, or the note `noteNoReply` keeps. */
+type PostInput = Omit<Parameters<ICommentStore['addPost']>[0], 'purpose'> & { readonly purpose: Purpose };
 
 interface EventRow { readonly key: string; readonly source: string; readonly kind: string; readonly post: string; readonly target: string; readonly ref: string; readonly url: string; readonly opening: string | null; readonly acknowledgement_line: string | null }
 interface PostRow extends EventRow { readonly purpose: string; readonly posting_at: number | null; readonly there_before: string | null; readonly posted_post: string | null; readonly posted_url: string | null; readonly refused: string | null; readonly verdict: string | null; readonly reasons: string | null; readonly overlong_title_words: number | null }
@@ -141,7 +192,29 @@ const decodePosts = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(
 /** An approval whose acknowledgement was refused is never delivered: the agent could not say it is working on it. */
 const DELIVERABLE = `NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)`;
 
-const ANSWERED = `SELECT key FROM comment_posts WHERE purpose <> 'acknowledgement' AND posted_post IS NOT NULL`;
+/** The comments a reply was posted to: an agent's, or a "Done in" from before 0.15.0. An acknowledgement or a note answers none. */
+const ANSWERED = `SELECT key FROM comment_posts WHERE purpose IN ('reply', 'edit') AND posted_post IS NOT NULL`;
+
+/**
+ * Whether a comment, `c`, is open under the rule for handing it over again (`tries.ts`): it had a try, and since then no reply
+ * to it was posted, no note queued and no delivery of it withdrawn.
+ */
+const OPEN = `EXISTS (SELECT 1 FROM comment_tries t WHERE t.key = c.key) AND c.key NOT IN (${ANSWERED})
+  AND NOT EXISTS (SELECT 1 FROM comment_posts note WHERE note.key = c.key AND note.purpose = 'note')
+  AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)`;
+/**
+ * Whether comment `c` is due for another try or its note at ?1: it is open, no try of it waits to be told, no reply of it
+ * stands waiting to be checked or posted, and its newest request for a draft was told at least `TRY_UNANSWERED_AFTER_SECONDS`
+ * before ?1 with no draft since.
+ */
+const DUE = `${OPEN}
+  AND NOT EXISTS (SELECT 1 FROM comment_tries t JOIN comment_deliveries d ON d.id = t.delivery WHERE t.key = c.key AND d.told_at IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM comment_posts post WHERE post.key = c.key AND post.purpose = 'reply' AND ${ACTIVE_POST})
+  AND COALESCE((SELECT r.answered IS NULL AND d.told_at <= ?1 - ${TRY_UNANSWERED_AFTER_SECONDS}
+    FROM comment_runs r JOIN comment_deliveries d ON d.id = r.delivery
+    WHERE r.key = c.key AND d.told_at IS NOT NULL ORDER BY d.told_at DESC, d.rowid DESC LIMIT 1), 0)`;
+/** The comments whose conversation the rule for handing over again covers: those outside the dispatch experiment, whose turns are never repeated. */
+const UNDER_RULE = `SELECT r.key FROM comment_routes r JOIN comment_conversations a ON a.conversation = r.conversation WHERE a.assignment = 'off'`;
 
 /** The drafts sent back and in no delivery yet, `c` their events, `p` their posts and `s` their verdicts: a FROM clause and its WHERE. */
 const SENT_BACK = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOIN comments c ON c.key = p.key WHERE s.verdict = 'sent back'`;
@@ -167,6 +240,7 @@ export class SqliteCommentStore implements ICommentStore {
     db.run('PRAGMA busy_timeout = 5000');
     for (const statement of SCHEMA) db.run(statement);
     allowEveryReplyKind(db);
+    allowEveryPurpose(db);
     this.dispatch = new SqliteDispatch(db, flag);
     this.settlements = new SqliteSettlements(db);
     this.titles = new SqliteThreadTitles(db);
@@ -188,6 +262,7 @@ export class SqliteCommentStore implements ICommentStore {
           SELECT c.delivery UNION ALL
           SELECT s.delivery FROM comment_posts draft JOIN comment_post_styles s ON s.id = draft.id
           WHERE draft.key = c.key AND s.verdict = 'sent back'
+          UNION ALL SELECT t.delivery FROM comment_tries t WHERE t.key = c.key
         )
         WHERE p.id = ? AND p.purpose = 'reply' AND p.there_before IS NULL AND d.dispatched_at <= p.added_at
         ORDER BY d.rowid DESC LIMIT 1 ON CONFLICT (id) DO NOTHING`),
@@ -202,10 +277,11 @@ export class SqliteCommentStore implements ICommentStore {
         LEFT JOIN comment_routes cr ON cr.key = c.key LEFT JOIN comment_conversations a USING(conversation)
         WHERE t.id = ?`),
       dispatchOf: db.query<{ dispatched_at: number }, [string]>('SELECT dispatched_at FROM comment_dispatches WHERE delivery = ?'),
-      // Each request for the comment: its delivery, and each delivery of a draft of a reply to it sent back to be redrafted.
+      // Each request for the comment: its delivery, each delivery of a draft of a reply to it sent back to be redrafted, and each try that handed it over again.
       requests: db.query<{ at: number }, [string, number]>(`SELECT d.dispatched_at AS at FROM comment_dispatches d WHERE d.delivery IN (
           SELECT c.delivery FROM comments c WHERE c.key = ?1
           UNION SELECT s.delivery FROM comment_posts draft JOIN comment_post_styles s ON s.id = draft.id WHERE draft.key = ?1 AND s.verdict = 'sent back'
+          UNION SELECT t.delivery FROM comment_tries t WHERE t.key = ?1
         ) AND d.dispatched_at <= ?2 ORDER BY d.dispatched_at`),
       drafts: db.query<{ at: number }, [string, number]>(
         "SELECT added_at AS at FROM comment_posts WHERE key = ? AND purpose = 'reply' AND added_at <= ? ORDER BY added_at, rowid"),
@@ -242,8 +318,9 @@ export class SqliteCommentStore implements ICommentStore {
       prepare: db.query<null, [string, string, string, number]>('INSERT INTO comment_deliveries (id, target_key, target, prepared_at) VALUES (?, ?, ?, ?)'),
       untoldOne: db.query<{ id: string }, [string]>('SELECT id FROM comment_deliveries WHERE id = ? AND told_at IS NULL'),
       untold: db.query<DeliveryRow, [string]>(`SELECT id, target FROM comment_deliveries d WHERE target_key = ? AND ${UNTOLD} ORDER BY prepared_at LIMIT 1`),
-      deliveryEvents: db.query<EventRow, [string, string]>(`SELECT ${of} FROM comments c WHERE c.delivery = ?
-        UNION SELECT ${of} FROM ${SENT_BACK} AND s.delivery = ?`),
+      deliveryEvents: db.query<EventRow, [string]>(`SELECT ${of} FROM comments c WHERE c.delivery = ?1
+        UNION SELECT ${of} FROM ${SENT_BACK} AND s.delivery = ?1
+        UNION SELECT ${of} FROM comment_tries t JOIN comments c ON c.key = t.key WHERE t.delivery = ?1`),
       recoveries: db.query<EventRow & { run: string }, [string]>(`SELECT ${of}, a.run FROM discord_attempts a
         JOIN comments c ON a.key = c.key JOIN comment_deliveries d ON d.target_key = c.target_key
         WHERE d.id = ? AND a.state = 'failed' AND c.source = 'slack'`),
@@ -251,7 +328,22 @@ export class SqliteCommentStore implements ICommentStore {
       withdraw: db.query<null, [string, string, number, number]>(`INSERT INTO comment_withdrawals (delivery, key, whole, withdrawn_at)
         VALUES (?, ?, ?, ?) ON CONFLICT (delivery, key) DO UPDATE SET whole = excluded.whole`),
       told: db.query<null, [number, string]>('UPDATE comment_deliveries SET told_at = ? WHERE id = ? AND told_at IS NULL'),
-      keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?'),
+      keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?1 UNION SELECT key FROM comment_tries WHERE delivery = ?1'),
+      // Each comment a delivery handed over the first time, where the rule covers its conversation, has its first try.
+      firstTries: db.query<null, [string]>(`INSERT INTO comment_tries (key, try, delivery)
+        SELECT c.key, 1, ?1 FROM comments c WHERE c.delivery = ?1 AND c.found = 'queued' AND c.key IN (${UNDER_RULE})
+        ON CONFLICT (key, try) DO NOTHING`),
+      open: db.query<{ key: string }, [string]>(`SELECT c.key FROM comments c WHERE c.key = ? AND ${OPEN}`),
+      closedBy: db.query<{ key: string }, [string]>(`SELECT c.key FROM comment_posts p JOIN comments c ON c.key = p.key
+        WHERE p.id = ? AND EXISTS (SELECT 1 FROM comment_tries t WHERE t.key = c.key) AND NOT (${OPEN})`),
+      openTries: db.query<{ tries: number }, [string]>(`SELECT (SELECT MAX(t.try) FROM comment_tries t WHERE t.key = c.key) AS tries
+        FROM comments c WHERE c.key = ? AND ${OPEN}`),
+      due: db.query<{ key: string }, [number]>(`SELECT c.key FROM comments c WHERE ${DUE} ORDER BY c.found_at, c.rowid`),
+      dueOne: db.query<{ tries: number; target_key: string; target: string }, [number, string]>(`SELECT c.target_key, c.target,
+        (SELECT MAX(t.try) FROM comment_tries t WHERE t.key = c.key) AS tries FROM comments c WHERE c.key = ?2 AND ${DUE}`),
+      tryOf: db.query<{ delivery: string }, [string, number]>('SELECT delivery FROM comment_tries WHERE key = ? AND try = ?'),
+      addTry: db.query<null, [string, number, string]>('INSERT INTO comment_tries (key, try, delivery) VALUES (?, ?, ?)'),
+      noteOf: db.query<{ id: string }, [string]>("SELECT id FROM comment_posts WHERE key = ? AND purpose = 'note'"),
       worker: db.query<Worker & { readonly claimed_at: number | null }, [string]>('SELECT * FROM discord_attempts WHERE key = ? ORDER BY attempt DESC LIMIT 1'),
       bound: db.query<{ key: string }, [string, string, string, string]>(
         'SELECT key FROM discord_attempts WHERE (thread = ? AND key <> ?) OR task = ? OR run = ? LIMIT 1'),
@@ -305,31 +397,44 @@ export class SqliteCommentStore implements ICommentStore {
 
   *take(input: { readonly source: string; readonly listing: Listing; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
     const { source, listing, classify, at } = input;
-    const choices = yield* this.dispatch.choices(source, listing);
+    const choices = yield* this.dispatch.choices(source, listing.events);
     return yield* this.attempt('take a listing', () => this.db.transaction(() => {
-      const taken: string[] = [];
-      for (const { event, ...listed } of listing.events) {
-        if (this.sql.known.get(event.key) !== null) continue;
-        const found = classify({ event, ...listed });
-        // Written before its row is committed: a row without its words could not be delivered.
-        if (found === 'queued') this.held.write({ name: heldEvent(event.key), text: JSON.stringify(event) });
-        const route = found === 'queued' && isOrderKind(event.kind);
-        const queue = route ? this.dispatch.assign(source, event, choices, targetKey(event.target)) : targetKey(event.target);
-        const row = this.sql.insert.get(event.key, source, found, event.kind, event.post, queue, JSON.stringify(event.target), event.ref, event.url, event.opening, event.acknowledgementLine, at);
-        if (row !== null && found === 'queued') {
-          if (route) this.dispatch.attach(source, event);
-          taken.push(row.key);
-          if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
-          if (event.discordPlan !== undefined) this.sql.keepPendingPlan.run(row.key, event.discordPlan);
-          this.settlements.place({ key: row.key, source, conversation: listed.conversation });
-          this.feedback.capture({ event, at });
-        }
-      }
+      const taken = this.keep({ source, events: listing.events, classify, choices, at });
       for (const signal of listing.settles) this.settlements.capture({ source, signal, at });
       const kept = this.kept(source);
       this.sql.moved.run(source, listing.cursor, at, JSON.stringify(listing.watched.map((read) => afterRead({ kept: kept.find((k) => k.id === read.id) ?? null, read, at }))));
       return taken;
     }).immediate());
+  }
+
+  *takeMissed(input: { readonly source: string; readonly events: ReadonlyArray<Listed>; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
+    const { source, events, classify, at } = input;
+    const choices = yield* this.dispatch.choices(source, events);
+    return yield* this.attempt('take what the sweep found', () => this.db.transaction(() => this.keep({ source, events, classify, choices, at })).immediate());
+  }
+
+  /** Inside a transaction: each event not found before, kept with why it is or is not queued. Gives the events it queued. */
+  private keep(input: { readonly source: string; readonly events: ReadonlyArray<Listed>; readonly classify: (listed: Listed) => Found; readonly choices: ReadonlyMap<string, Assignment>; readonly at: number }): ReadonlyArray<string> {
+    const { source, classify, choices, at } = input;
+    const taken: string[] = [];
+    for (const { event, ...listed } of input.events) {
+      if (this.sql.known.get(event.key) !== null) continue;
+      const found = classify({ event, ...listed });
+      // Written before its row is committed: a row without its words could not be delivered.
+      if (found === 'queued') this.held.write({ name: heldEvent(event.key), text: JSON.stringify(event) });
+      const route = found === 'queued' && isOrderKind(event.kind);
+      const queue = route ? this.dispatch.assign(source, event, choices, targetKey(event.target)) : targetKey(event.target);
+      const row = this.sql.insert.get(event.key, source, found, event.kind, event.post, queue, JSON.stringify(event.target), event.ref, event.url, event.opening, event.acknowledgementLine, at);
+      if (row !== null && found === 'queued') {
+        if (route) this.dispatch.attach(source, event);
+        taken.push(row.key);
+        if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
+        if (event.discordPlan !== undefined) this.sql.keepPendingPlan.run(row.key, event.discordPlan);
+        this.settlements.place({ key: row.key, source, conversation: listed.conversation });
+        this.feedback.capture({ event, at });
+      }
+    }
+    return taken;
   }
 
   *recordRead({ key, messageAt, eyesAt }: CommentRead): Effect.fn.Return<void, WatchStoreError> {
@@ -469,7 +574,7 @@ export class SqliteCommentStore implements ICommentStore {
 
   *deliveryEvents(id: string) {
     return yield* this.attempt('read the events in a delivery', () => {
-      const rows = this.sql.deliveryEvents.all(id, id);
+      const rows = this.sql.deliveryEvents.all(id);
       // Recovery is a standalone delivery keyed by the failed run, not the approval's initial delivery.
       if (!rows.length) {
         const failed = this.sql.recoveries.all(id).find((r) => recoveryId(r.key, r.run) === id);
@@ -489,17 +594,68 @@ export class SqliteCommentStore implements ICommentStore {
     });
   }
 
+  /** The words of what a delivery held go, but a comment's that is open: it may be handed over again. */
   private releaseDelivery(id: string) {
-    for (const { key } of this.sql.keysTold.all(id)) this.held.remove(heldEvent(key));
+    for (const { key } of this.sql.keysTold.all(id)) if (this.sql.open.get(key) === null) this.held.remove(heldEvent(key));
     for (const { id: post } of this.sql.sentBackTold.all(id)) this.held.remove(heldPost(post));
     this.held.remove(heldMessage(id));
   }
 
   *recordTold({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record a delivery', () => {
-      this.sql.told.run(at, id);
-      // It is told: their words are kept no longer.
+      this.db.transaction(() => {
+        this.sql.told.run(at, id);
+        this.sql.firstTries.run(id);
+      }).immediate();
+      // It is told: its words are kept no longer, but those of a comment it leaves open.
       this.releaseDelivery(id);
+    });
+  }
+
+  *toHandOverAgain(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
+    return (yield* this.attempt('read the comments to hand over again', () => this.sql.due.all(now))).map((r) => r.key);
+  }
+
+  *openComment(key: string): Effect.fn.Return<Option.Option<OpenComment>, WatchStoreError> {
+    return yield* this.attempt('read an open comment', () => {
+      const row = this.sql.openTries.get(key);
+      return row === null ? Option.none() : Option.some({ event: decodeEvent(this.held.read(heldEvent(key))), tries: row.tries });
+    });
+  }
+
+  *handOverAgain({ key, try: next, message, at }: Parameters<ICommentStore['handOverAgain']>[0]): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
+    const id = keyOf({ of: key, id: `try ${next}` });
+    return yield* this.attempt('prepare a try', () => {
+      try {
+        return this.db.transaction((): Option.Option<string> => {
+          // Prepared before, as by a run cut off after it: the same delivery.
+          if (this.sql.tryOf.get(key, next) !== null) return Option.some(id);
+          const due = this.sql.dueOne.get(at, key);
+          if (due === null || due.tries + 1 !== next) return Option.none();
+          // Written before its row is committed, as `prepare` writes a delivery's.
+          this.held.write({ name: heldMessage(id), text: message });
+          this.sql.prepare.run(id, due.target_key, due.target, at);
+          this.sql.addTry.run(key, next, id);
+          this.dispatch.claim(id);
+          return Option.some(id);
+        }).immediate();
+      } catch (e) {
+        if (this.sql.untoldOne.get(id) === null) this.held.remove(heldMessage(id));
+        throw e;
+      }
+    });
+  }
+
+  *noteNoReply({ key, text, at }: Parameters<ICommentStore['noteNoReply']>[0]): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
+    return yield* this.attempt('keep the note that no agent replied', () => {
+      const kept = this.db.transaction((): Option.Option<string> => {
+        const noted = this.sql.noteOf.get(key);
+        if (noted !== null) return Option.some(noted.id);
+        return this.sql.dueOne.get(at, key) === null ? Option.none() : Option.some(this.keepPost({ key, purpose: 'note', text, at }));
+      }).immediate();
+      // It is no longer open: its words go.
+      if (Option.isSome(kept)) this.held.remove(heldEvent(key));
+      return kept;
     });
   }
 
@@ -589,14 +745,15 @@ export class SqliteCommentStore implements ICommentStore {
    * The post words are kept as: the one kept before with the same words, or, with a title too long to suggest, one of
    * their own, since a rejected title must not reserve the receipt for a corrected plan with identical words.
    */
-  private postFor({ key, purpose, text, threadTitle }: Omit<Parameters<ICommentStore['addPost']>[0], 'at'>): { readonly id: string; readonly maybeCount: Option.Option<number> } {
-    const post = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : replyId(key, text);
+  private postFor({ key, purpose, text, threadTitle }: Omit<PostInput, 'at'>): { readonly id: string; readonly maybeCount: Option.Option<number> } {
+    // A comment has one acknowledgement and one note, whatever their words.
+    const post = purpose === 'reply' ? replyId(key, text) : keyOf({ of: key, id: purpose });
     const maybeCount = threadTitle === undefined ? Option.none() : overlongTitle(threadTitle);
     if (this.sql.post.get(post) !== null || Option.isNone(maybeCount)) return { id: post, maybeCount };
     return { id: keyOf({ of: post, id: `title\n${threadTitle}` }), maybeCount };
   }
 
-  private keepPost(input: Parameters<ICommentStore['addPost']>[0]): string {
+  private keepPost(input: PostInput): string {
     const { key, purpose, text, at, threadTitle } = input;
     const { id, maybeCount } = this.postFor(input);
     if (this.sql.post.get(id) !== null) return id;
@@ -642,6 +799,9 @@ export class SqliteCommentStore implements ICommentStore {
     yield* this.attempt('record a post', () => {
       this.sql.posted.run(input.at, input.post, input.url, input.id);
       this.held.remove(heldPost(input.id));
+      // A reply that answers a comment kept open for another try closes it: its words go.
+      const closed = this.sql.closedBy.get(input.id);
+      if (closed !== null) this.held.remove(heldEvent(closed.key));
     });
   }
 
@@ -671,6 +831,10 @@ export class SqliteCommentStore implements ICommentStore {
 
   isQueued(key: string): boolean {
     return this.sql.event.get(key) !== null;
+  }
+
+  isKnown(key: string): boolean {
+    return this.sql.known.get(key) !== null;
   }
 
   isAnswered(key: string): boolean {

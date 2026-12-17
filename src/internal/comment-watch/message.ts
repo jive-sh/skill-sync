@@ -11,7 +11,13 @@ const quoted = (text: string) => (text.trim() === '' ? '> (no text)' : text.trim
 
 const replyWith = (key: string) => `skill-sync reply ${key} <file holding your words>`;
 
-export type DeliveryEvent = SourceEvent & { readonly workerSource?: WorkerSource };
+/** A comment handed over again (`tries.ts`): which try this is, of how many it gets. */
+export interface Retry {
+  readonly try: number;
+  readonly of: number;
+}
+
+export type DeliveryEvent = SourceEvent & { readonly workerSource?: WorkerSource; readonly retry?: Retry };
 
 const TITLE_LIMIT = `Suggest a plain title of 1–${MAX_TITLE_WORDS} words only if it describes this discussion noticeably more clearly. Otherwise omit "threadTitle". Never change the title yourself.`;
 
@@ -37,6 +43,9 @@ const item = (event: DeliveryEvent, i: number): string => {
   const earlier = (event.conversation ?? []).slice(0, -1);
   return [
     `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
+    ...(event.retry === undefined ? [] : [
+      `This is try ${event.retry.try} of ${event.retry.of}: no reply came after the last. A reply you already handed over is never posted twice.`,
+    ]),
     ...(earlier.length === 0 ? [] : ['Its conversation so far:', ...earlier.map((p) => quoted(`${p.author}: ${p.text}`)), 'And now:']),
     quoted(event.text),
     ...titleOffer(event),

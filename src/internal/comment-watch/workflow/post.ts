@@ -3,19 +3,22 @@
  * One that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
  * draft. After `SENDS_BACK` drafts of a reply are sent back, the next that fails is not posted, with why. A reply that
  * passes is posted, in code, in its comment's conversation (`post-once.ts`). Then what the service posted on its own about it
- * is removed: on Discord, its notice in the channel that the bot started a thread for the conversation.
+ * is removed: on Discord, its notice in the channel that the bot started a thread for the conversation. A post the watch writes
+ * itself, an acknowledgement or the note that no agent replied (`tries.ts`), is posted unjudged.
  */
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
 import { afterOpening } from '../protocol';
 import type { ICommentSource, SourceFailure } from '../source/interface';
-import type { ICommentStore, Style } from '../store/interface';
+import type { ICommentStore, Purpose, Style } from '../store/interface';
 import { judgeStyle, SENDS_BACK, titleLengthFailure } from '../style';
 import { Made, postOnce } from './post-once';
 
 export const POST_WORKFLOW = 'Post reply';
 
+/** What decided a post the watch writes itself, which Check style passes unjudged. */
+const FIXED_WORDS = { acknowledgement: 'fixed start message', note: 'fixed note that no agent replied' } as const satisfies Record<Exclude<Purpose, 'reply'>, string>;
 const NoticesRemoved = Schema.Struct({ removed: Schema.Finite, failed: Schema.Array(Schema.String) });
 const PostOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean, blocked: Schema.NullOr(Schema.String) });
 const Checked = Schema.Struct({
@@ -57,7 +60,8 @@ export const definePost = (deps: {
   /** Judges a reply once: a verdict recorded before stands, and one posted or refused already is not judged. */
   const check = (id: string) => Effect.gen(function* () {
     const post = yield* store.post({ id, now: now() });
-    if (post.purpose === 'acknowledgement') return { verdict: 'passes' as const, reasons: [], by: 'fixed start message' };
+    // Only an agent's reply is judged: the watch writes the rest.
+    if (post.purpose !== 'reply') return { verdict: 'passes' as const, reasons: [], by: FIXED_WORDS[post.purpose] };
     if (post.style !== null) return { ...post.style, by: 'its earlier check' };
     if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
     const { failures, by } = post.overlongTitleWords !== undefined

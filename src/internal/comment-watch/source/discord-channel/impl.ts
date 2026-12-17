@@ -3,11 +3,12 @@
  * each channel, and each thread the bot started in it, for the messages after the newest it read last; what was there when a
  * channel was first watched is not new.
  *
- * A message in a channel that mentions the bot starts a conversation: the bot answers it in a public thread it starts on that
- * message, and from then on every message a person writes in that thread is the next comment of the conversation, mention or
- * not (`messages.ts`). For a comment saved without a thread, the bot uses its own existing thread on that message or
- * answers with a Discord reply to the message. Which posts are verdicts on a plan is decided by
- * `verdicts.ts`, the same for every place. An update linked to an open plan belongs to the same decision.
+ * A message in a channel that is for the agent starts a conversation: the bot answers it in a public thread it starts on that
+ * message. In that thread, as in the channel, a message is the next comment of the conversation only where it mentions the bot
+ * or tags the agent (`messages.ts`); any other message there is people talking to each other. For a comment saved without a
+ * thread, the bot uses its own existing thread on that message or answers with a Discord reply to the message. Which posts
+ * are verdicts on a plan is decided by `verdicts.ts`, the same for every place. An update linked to an open plan belongs to
+ * the same decision.
  *
  * Discord's current reactions determine whether 👀 needs to change. Its timing is only for the reply.
  */
@@ -176,7 +177,7 @@ export class DiscordChannelSource implements ICommentSource {
       after[channel] = messages.at(-1)?.id ?? previous;
       // A reply among the same messages can decide a plan before reactions are considered.
       this.notePlans({ channel: found.channel, plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
-      for (const message of messages.filter((m) => isComment({ message: m, bot }) && !this.completes({ message: m, bot }))) {
+      for (const message of messages.filter((m) => isComment({ message: m, bot, tag: this.set.tag }) && !this.completes({ message: m, bot }))) {
         const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
         take(taken, found.channel);
       }
@@ -197,7 +198,7 @@ export class DiscordChannelSource implements ICommentSource {
             unreadable += 1;
             continue;
           }
-          if (this.completes({ message, bot })) continue;
+          if (this.completes({ message, bot }) || !isComment({ message, bot, tag: this.set.tag })) continue;
           const taken = yield* this.threadComment({ message, thread, channel: found.channel, project, bot });
           take(taken, found.channel);
         }
@@ -557,7 +558,7 @@ export class DiscordChannelSource implements ICommentSource {
     };
   }
 
-  /** Every decision on a proposal has the original plan's identity, including a “yes” or a like on an update. */
+  /** Every decision on a proposal has the original plan's identity, including a typed approval or a like on an update. */
   private *decision(input: {
     readonly plan: OpenPlan; readonly message: Message; readonly bot: string; readonly project: string;
     readonly channel: Channel; readonly rejected: boolean; readonly signal: HumanReaction | Taken;
@@ -656,12 +657,15 @@ export class DiscordChannelSource implements ICommentSource {
     return commandOf({ text: textOf({ message: input.message, bot: input.bot, tag: this.set.tag }), tag: this.set.tag }) === 'COMPLETE';
   }
 
-  /** Messages as the shared rules read them: the bot's replies are the agent's, a person's messages are for it, another bot's are no one's. */
+  /**
+   * Messages as the shared rules read them: the bot's replies are the agent's, a person's message that mentions the bot or tags
+   * the agent is for it, and anyone else's, another bot's included, is no one's.
+   */
   private said(input: { readonly messages: ReadonlyArray<BaseMessage>; readonly bot: string }): ReadonlyArray<Said<ConversationPost>> {
     return postsOf(input).map((post) => ({
       post, reactions: [],
       text: post.byBot ? wordsOf(post) : textOf({ message: post.first, bot: input.bot, tag: this.set.tag }),
-      role: post.byBot ? 'agent' : isPersons(post.first) ? 'order' : 'other',
+      role: post.byBot ? 'agent' : isComment({ message: post.first, bot: input.bot, tag: this.set.tag }) ? 'order' : 'other',
     }));
   }
 

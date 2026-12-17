@@ -12,17 +12,19 @@ export interface Place {
   readonly source: () => ICommentSource;
   /** Time passes. */
   readonly later: () => void;
-  /** The account's owner leaves a comment for the agent. Each is its own conversation. */
+  /** The account's owner leaves a comment for the agent, tagging it. Each is its own conversation. */
   readonly comment: (text: string) => void;
+  /** The owner leaves a comment holding exactly `text`, which doesn't tag the agent: words for people. */
+  readonly commentUntagged: (text: string) => void;
   /** Someone else leaves a comment holding exactly `text`, tagged or not. Each is its own conversation. */
   readonly commentBy: (who: string, text: string) => void;
   /** The owner does, where it is not watched. */
   readonly commentElsewhere: (text: string) => void;
-  /** The owner goes on in a comment's conversation. */
+  /** The owner goes on in a comment's conversation, tagging the agent. */
   readonly reply: (to: string, text: string) => void;
-  /** An agent, or the owner, posts in a comment's conversation from the account, not through the watch. */
+  /** An agent, or the owner, posts in a comment's conversation from the account, not through the watch, words as given. */
   readonly post: (to: string, text: string) => void;
-  /** The owner approves the plan that holds `text`. */
+  /** The owner approves the plan that holds `text`, as the place lets them: a 👍 where it shows reactions, else `clanker APPROVED`. */
   readonly approve: (text: string) => void;
   /** How many 👀 show on a comment. */
   readonly eyes: (text: string) => number;
@@ -48,12 +50,13 @@ export const docPlace = (): Place & { readonly doc: FakeGoogleDoc } => {
     service: doc, signIn, doc,
     source: () => new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn, now: () => doc.now }),
     later: () => undefined,
-    comment: (text) => { doc.comment({ tab: 't.1', text }); },
+    comment: (text) => { doc.comment({ tab: 't.1', text: `@clanker ${text}` }); },
+    commentUntagged: (text) => { doc.comment({ tab: 't.1', text }); },
     commentBy: (by, text) => { doc.comment({ tab: 't.1', text, by }); },
-    commentElsewhere: (text) => { doc.comment({ tab: 't.2', text }); },
-    reply: (to, text) => { doc.replyTo(threadOf(to), { text }); },
+    commentElsewhere: (text) => { doc.comment({ tab: 't.2', text: `@clanker ${text}` }); },
+    reply: (to, text) => { doc.replyTo(threadOf(to), { text: `@clanker ${text}` }); },
     post: (to, text) => { doc.replyTo(threadOf(to), { text }); },
-    approve: (text) => { doc.replyTo(threadOf(text), { text: 'yes' }); },
+    approve: (text) => { doc.replyTo(threadOf(text), { text: 'clanker APPROVED' }); },
     eyes: (text) => doc.posts(threadOf(text)).filter((p) => p === '🤖: 👀').length,
     holding: (text) => doc.holding(text),
     rewrite: (from, to) => { for (const t of doc.threads) for (const p of [t.headPost, ...t.replies]) if ((p.content ?? '').includes(from)) p.content = to; },
@@ -76,6 +79,7 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
     source: () => new GitHubPullRequestsSource({ pairs: [{ repository: github.repository, author: 'An-Author' }], tag: TAG }, { client: github.client(), signIn }),
     later: () => { github.now += 60; },
     comment: (text) => { github.note({ on: pull, text: `@clanker ${text}`, kind: 'line' }); },
+    commentUntagged: (text) => { github.note({ on: pull, text, kind: 'line' }); },
     commentBy: (by, text) => { github.note({ on: pull, text, kind: 'line', by }); },
     commentElsewhere: (text) => { github.note({ on: other, text: `@clanker ${text}`, kind: 'line' }); },
     reply: (to, text) => { github.note({ on: pull, text: `@clanker ${text}`, kind: 'line', thread: note(to).thread ?? note(to).id }); },

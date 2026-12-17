@@ -135,7 +135,7 @@ for (const { name, make, fromBefore } of PLACES) {
   };
   const ACK = '🤖: Plan is approved, working on it...';
 
-  test(`${name}: each comment of theirs, and anyone's that tags the agent, is delivered once; nothing from elsewhere or anyone else's untagged is, and what was there before only where the place delivers it`, async () => {
+  test(`${name}: each comment that tags the agent, theirs or anyone's, is delivered once; nothing from elsewhere or untagged is, theirs included, and what was there before only where the place delivers it`, async () => {
     const { place, folder, t3, watch } = await setUp({ unread: true });
     place.comment('from before');
     place.later();
@@ -143,6 +143,7 @@ for (const { name, make, fromBefore } of PLACES) {
     place.later();
     place.comment('first');
     place.comment('second');
+    place.commentUntagged('untagged by the owner');
     place.commentBy('a-reader', '@clanker tagged by a reader');
     place.commentBy('a-reader', 'untagged by a reader');
     place.commentElsewhere('from elsewhere');
@@ -154,7 +155,7 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(told.indexOf('first')).toBeLessThan(told.indexOf('second'));
     expect(told).toContain('clanker tagged by a reader');
     expect(told.includes('from before')).toBe(fromBefore);
-    for (const other of ['untagged by a reader', 'from elsewhere']) expect(told).not.toContain(other);
+    for (const other of ['untagged by the owner', 'untagged by a reader', 'from elsewhere']) expect(told).not.toContain(other);
   }, 60_000);
 
   test(`${name}: a restart delivers nothing twice and leaves nothing out`, async () => {
@@ -707,7 +708,7 @@ test('a Doc comment no agent has replied to is queued once, however long it was 
   expect(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM comments WHERE found = 'queued'")[0]!.n).toBe(1);
 }, 60_000);
 
-test('a "yes" in a Doc thread whose comment was answered before the watch reaches its project, and its answer is posted', async () => {
+test('a clanker APPROVED in a Doc thread whose comment was answered before the watch reaches its project, and its answer is posted', async () => {
   const place = docPlace();
   place.comment('make a logo');
   place.post('make a logo', '🤖: **Plan**\nDraw it.');
@@ -727,7 +728,7 @@ test('a "yes" in a Doc thread whose comment was answered before the watch reache
 
 test('a Doc comment an earlier version kept as from before is looked at again, and queued if no agent has replied to it', async () => {
   const place = docPlace();
-  const thread = place.doc.comment({ tab: 't.1', text: 'kept as from before' });
+  const thread = place.doc.comment({ tab: 't.1', text: '@clanker kept as from before' });
   const folder = folderFor();
   const t3 = new FakeT3();
   // As 0.15.0 left it: the comment taken as from before, and never told.
@@ -851,8 +852,8 @@ test("a Doc's comment ids that differ only in case are two comments", async () =
   const t3 = new FakeT3();
   const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
   await find(folder, watch);
-  place.doc.comment({ tab: 't.1', text: 'one' }).commentId = 'AAAAbC';
-  place.doc.comment({ tab: 't.1', text: 'two' }).commentId = 'AAAABc';
+  place.doc.comment({ tab: 't.1', text: '@clanker one' }).commentId = 'AAAAbC';
+  place.doc.comment({ tab: 't.1', text: '@clanker two' }).commentId = 'AAAABc';
   for (const t of place.doc.threads) t.headPost.postId = 'p';
   await find(folder, watch);
   expect(new Set(t3.keys()).size).toBe(2);
@@ -1093,7 +1094,12 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
     { said: '✅ on the first post', outcome: `already settled: ${KEPT_OPEN}`, settled: 0 },
   ]);
   expect([[...onPlan], [...onDone], [...onRequest], [...approval]]).toEqual([['UOTHER'], ['UOTHER'], ['UPERSON'], ['UPERSON']]);
-  slack.say({ thread_ts: root, text: 'What about the next tab?' });
+  // A follow-up there reaches the agent only where it mentions the bot again: the rest is people talking.
+  const toldBefore = told.woken.length;
+  slack.say({ thread_ts: root, text: 'Thanks, that looks right.' });
+  await find(folder, third.watch);
+  expect(told.woken.length).toBe(toldBefore);
+  slack.say({ thread_ts: root, text: MENTION + ' What about the next tab?' });
   await find(folder, third.watch);
   expect(told.woken.at(-1)!.message).toContain('What about the next tab?');
   expect(slack.posts).toHaveLength(3);

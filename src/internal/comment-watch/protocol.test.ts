@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, isYes, bulletsOf, partsOf, replyRefusal, sameWords, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, bulletsOf, partsOf, replyRefusal, sameWords, withoutTag } from './protocol';
 
 const TAG = 'clanker';
 
@@ -151,12 +151,10 @@ test('an acknowledgement is known by its hidden line, and where there is none by
 });
 
 test.each([
-  { text: 'yes', yes: true }, { text: 'Yes.', yes: true }, { text: ' YES! ', yes: true },
-  { text: '@clanker yes', yes: true }, { text: '@Clanker, yes!', yes: true }, { text: '@clanker: yes', yes: true },
-  { text: 'yes please', yes: false }, { text: 'yes, but rename it', yes: false }, { text: 'no', yes: false }, { text: '', yes: false },
-  { text: '@clanker', yes: false }, { text: '@clankeryes', yes: false }, { text: '@clankers yes', yes: false }, { text: 'yes @clanker', yes: false }, { text: '@robin yes', yes: false },
-])('"$text" approves a plan: $yes', ({ text, yes }) => {
-  expect(isYes({ text, tag: TAG })).toBe(yes);
+  { text: 'yes', order: false }, { text: 'Yes.', order: false }, { text: 'thanks, that works', order: false }, { text: 'clanker yes', order: false },
+  { text: '@clanker yes', order: true }, { text: 'clanker APPROVED', order: true }, { text: 'CLANKER COMPLETE', order: true },
+])('"$text" is for the agent by its words alone, a reply in its conversation included: $order', ({ text, order }) => {
+  expect(isOrder({ text, tag: TAG })).toBe(order);
 });
 
 test.each([

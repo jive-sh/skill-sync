@@ -368,29 +368,40 @@ test("a notice for the same thread by another author is never deleted", async ()
   expect(discord.requests.some((r) => r.method === 'DELETE')).toBe(false);
 });
 
-test("a person's later message in the bot's thread is the conversation's next comment, with no mention needed; a bot's message never is", async () => {
+test("a person's later message in the bot's thread is the conversation's next comment only where it tags the agent or pings the bot; people talking, and a bot's message, never are", async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const source = sourceOn(discord);
   const first = await list(source, null);
-  const { asked, cursor } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: - It is green.' });
-  const followUp = discord.say({ channel: asked, by: SAM, text: 'and the tests?' });
+  const { asked, reply, cursor } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: - It is green.' });
+  discord.say({ channel: asked, by: SAM, text: 'Alex, is that the main build?' });
+  discord.say({ channel: asked, by: SAM, text: 'thanks', replyTo: reply.post, ping: false });
+  const followUp = discord.say({ channel: asked, by: SAM, text: '@clanker and the tests?' });
+  const pinged = discord.say({ channel: asked, by: SAM, text: 'and the docs?', replyTo: reply.post });
   discord.say({ channel: asked, by: OTHER_BOT, text: `<@${BOT.id}> echo` });
   discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: - I received your message.' });
   const events = (await list(source, cursor)).events.map((e) => e.event);
-  expect(events.map((e) => ({ post: e.post, kind: e.kind, text: e.text, title: e.title, conversation: e.conversation }))).toEqual([{
-    post: followUp, kind: 'comment', text: 'and the tests?', title: '#agents › is the build',
-    conversation: [{ author: 'Alex', text: '@clanker is the build green?' }, { author: 'agent', text: '🤖: - It is green.' }, { author: 'Sam', text: 'and the tests?' }],
-  }]);
+  expect(events.map((e) => ({ post: e.post, kind: e.kind, text: e.text }))).toEqual([
+    { post: followUp, kind: 'comment', text: '@clanker and the tests?' },
+    { post: pinged, kind: 'comment', text: 'and the docs?' },
+  ]);
+  // What people said to each other is the conversation's context, never an order.
+  expect(events[0]).toMatchObject({
+    title: '#agents › is the build',
+    conversation: [
+      { author: 'Alex', text: '@clanker is the build green?' }, { author: 'agent', text: '🤖: - It is green.' }, { author: 'Sam', text: 'Alex, is that the main build?' },
+      { author: 'Sam', text: 'thanks' }, { author: 'Sam', text: '@clanker and the tests?' },
+    ],
+  });
 });
 
-test('in the thread, a "yes" or a 👍 on the bot\'s plan approves it, and a 👎 rejects it', async () => {
+test('in the thread, a clanker APPROVED or a 👍 on the bot\'s plan approves it and a 👎 rejects it; a bare "yes" approves nothing', async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const source = sourceOn(discord);
   let cursor = (await list(source, null)).cursor;
   const plans: Array<{ readonly thread: string; readonly plan: string }> = [];
-  for (const text of ['rename the channel', 'archive the channel', 'delete the channel']) {
+  for (const text of ['rename the channel', 'archive the channel', 'delete the channel', 'pin the channel']) {
     const answer = await answered({ discord, source, cursor, text, reply: `🤖: **Plan**\n- ${text[0]!.toUpperCase()}${text.slice(1)}.` });
     cursor = answer.cursor;
     plans.push({ thread: answer.asked, plan: answer.reply.post });
@@ -398,17 +409,21 @@ test('in the thread, a "yes" or a 👍 on the bot\'s plan approves it, and a �
   // The listing that reads the plans in their threads.
   const read = await list(source, cursor);
   expect(read.events).toEqual([]);
-  const [renamed, archived, deleted] = plans as [typeof plans[number], typeof plans[number], typeof plans[number]];
-  const yes = discord.say({ channel: renamed.thread, text: 'yes' });
+  const [renamed, archived, deleted, pinned] = plans as [typeof plans[number], typeof plans[number], typeof plans[number], typeof plans[number]];
+  const approved = discord.say({ channel: renamed.thread, text: 'clanker APPROVED' });
   discord.react({ message: archived.plan, emoji: '👍', by: ALEX });
   discord.react({ message: deleted.plan, emoji: '👎', by: SAM });
+  discord.say({ channel: pinned.thread, text: 'yes' });
+  const pingedYes = discord.say({ channel: pinned.thread, text: 'yes', replyTo: pinned.plan });
   const events = (await list(source, read.cursor)).events.map((e) => e.event);
-  const verdicts = events.map((e) => ({ post: e.post, kind: e.kind, text: e.text, ref: JSON.parse(e.ref) }));
+  const verdicts = events.filter((e) => e.kind !== 'comment').map((e) => ({ post: e.post, kind: e.kind, text: e.text, ref: JSON.parse(e.ref) }));
   expect(verdicts.sort((a, b) => a.text.localeCompare(b.text))).toEqual([
     { post: `${archived.plan}/approved`, kind: 'plan approved', text: '🤖: **Plan**\n- Archive the channel.', ref: { channel: archived.thread, message: archived.plan, thread: archived.thread } },
     { post: `${deleted.plan}/rejected`, kind: 'plan rejected', text: '🤖: **Plan**\n- Delete the channel.', ref: { channel: deleted.thread, message: deleted.plan, thread: deleted.thread } },
-    { post: yes, kind: 'plan approved', text: '🤖: **Plan**\n- Rename the channel.', ref: { channel: renamed.thread, message: renamed.plan, thread: renamed.thread } },
+    { post: approved, kind: 'plan approved', text: '🤖: **Plan**\n- Rename the channel.', ref: { channel: renamed.thread, message: renamed.plan, thread: renamed.thread } },
   ]);
+  // The "yes" that pings the bot is for it, as a comment; the one that doesn't is no one's.
+  expect(events.filter((e) => e.kind === 'comment').map((e) => ({ post: e.post, text: e.text }))).toEqual([{ post: pingedYes, text: 'yes' }]);
 });
 
 test("a restart restores 👀 after a style refusal dropped from Discord's cursor and a reply in the existing thread clears it", async () => {
@@ -498,7 +513,7 @@ test("refs are {channel, message, thread?}, and the bot's threads are the active
   const first = await list(source, null);
   const { asked, event, cursor } = await answered({ discord, source, cursor: first.cursor, text: 'is the build green?', reply: '🤖: - It is green.' });
   expect(JSON.parse(event.ref)).toEqual({ channel: CHANNEL.id, message: asked, thread: asked });
-  const inBots = discord.say({ channel: asked, by: SAM, text: 'and the tests?' });
+  const inBots = discord.say({ channel: asked, by: SAM, text: `<@${BOT.id}> and the tests?` });
   for (const other of ['800000000000000008', '900000000000000009']) discord.say({ channel: other, by: SAM, text: `<@${BOT.id}> not for the bot here` });
   const requests = discord.requests.length;
   const listing = await list(source, cursor);
@@ -778,7 +793,7 @@ const approvedThread = async (input: { otherRequestBeforeClaim?: boolean; thread
   await until('approval', () => current.told.keys().includes(approval));
   await idle(current.watch, 'Deliver comments');
   if (input.otherRequestBeforeClaim) {
-    const message = discord.say({ channel: thread, text: 'Please change the date as well.' });
+    const message = discord.say({ channel: thread, text: `<@${BOT.id}> Please change the date as well.` });
     await current.find();
     const key = commentKey({ channel: thread, message });
     await until('another request', () => current.told.keys().includes(key));
@@ -925,7 +940,7 @@ test('a later plan in the same thread wins over a delayed retry of the first sug
   const { discord, current, thread } = await titledReply();
   discord.faults.push({ on: patch, does: 'unreachable' });
   await review(current);
-  const message = discord.say({ channel: thread, text: 'Please include time spent reading.' });
+  const message = discord.say({ channel: thread, text: `<@${BOT.id}> Please include time spent reading.` });
   await current.find();
   const key = commentKey({ channel: thread, message });
   await until('follow-up', () => current.told.keys().includes(key));
@@ -997,7 +1012,7 @@ test('a human title set before approval or a follow-up plan survives both sugges
   await until('approval', () => current.told.keys().includes(approval));
   await idle(current.watch, 'Deliver comments');
   expect(await current.reply(approval, workerStatus({ threadTitle: suggested }))).toHaveProperty('posted');
-  const message = discord.say({ channel: thread, text: 'Please include reading time.' });
+  const message = discord.say({ channel: thread, text: `<@${BOT.id}> Please include reading time.` });
   await current.find();
   const key = commentKey({ channel: thread, message });
   await until('follow-up', () => current.told.keys().includes(key));
@@ -1062,9 +1077,9 @@ test('invalid metadata never changes a plan or claim', async () => {
   expect(claim.discord.posted).toHaveLength(2);
 }, 60_000);
 
-/** A question in a thread the bot started, delivered with the thread's title. */
+/** A question in a thread the bot started, mentioning the bot, delivered with the thread's title. */
 const followUp = async (live: Awaited<ReturnType<typeof titledReply>>, text: string) => {
-  const message = live.discord.say({ channel: live.thread, text });
+  const message = live.discord.say({ channel: live.thread, text: `<@${BOT.id}> ${text}` });
   await live.current.find();
   const key = commentKey({ channel: live.thread, message });
   await until('the follow-up', () => live.current.told.keys().includes(key));
@@ -1089,7 +1104,7 @@ test.each([{ titled: true }, { titled: false }])('an ordinary answer later in th
     await review(current);
     expect(jev.requests.at(-1)!.state).toMatchObject({
       current: 'Can we show', proposed: 'Reply timing', answer: expect.stringContaining(text),
-      discussion: [expect.stringContaining('how long'), expect.stringContaining(ANSWER_REPLY), 'Does that include time spent reading?'],
+      discussion: [expect.stringContaining('how long'), expect.stringContaining(ANSWER_REPLY), `<@${BOT.id}> Does that include time spent reading?`],
     });
   }
   expect(discord.channels.get(thread)!.channel.name).toBe(titled ? 'Reply timing' : 'Can we show');
@@ -1186,7 +1201,7 @@ test('an answer, an addendum to the pending plan and a new plan to one message e
   await current.find();
   const planned = await current.reply(commentKey({ channel: CHANNEL.id, message: thread }), '**Plan**\n- I will report elapsed time.');
   if (!('posted' in planned)) throw new Error(`the plan was not posted: ${JSON.stringify(planned)}`);
-  const message = discord.say({ channel: thread, text: 'Which unit would you use?' });
+  const message = discord.say({ channel: thread, text: `<@${BOT.id}> Which unit would you use?` });
   await current.find();
   const key = commentKey({ channel: thread, message });
   await until('the follow-up delivery', () => current.told.keys().includes(key));
@@ -1317,7 +1332,7 @@ test('a follow-up during a rate-limited archive keeps the thread open, including
   const done = discord.posted.at(-1)!.id;
   const closing = (r: Request) => r.method === 'PATCH';
   discord.faults.push({ on: closing, does: { answer: () => {
-    discord.say({ channel: thread, text: 'Wait, I have a new request.' });
+    discord.say({ channel: thread, text: `<@${BOT.id}> Wait, I have a new request.` });
     return Response.json({ message: 'Slow down' }, { status: 429, headers: { 'retry-after': '0' } });
   } } });
   discord.react({ message: done, emoji: '✅', by: SAM });
@@ -1364,10 +1379,10 @@ test.each(['new question', 'other plan', 'new like', 'lowercase complete', 'lock
   if (change === 'new like') discord.react({ message: plan, emoji: '👍', by: SAM });
   await current.reply(approval, completion('I showed elapsed time.'));
   const done = discord.posted.at(-1)!.id;
-  if (change === 'new question') discord.say({ channel: thread, text: 'Can you change the date too?' });
+  if (change === 'new question') discord.say({ channel: thread, text: `<@${BOT.id}> Can you change the date too?` });
   if (change === 'other plan') discord.say({ channel: thread, by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will change the date.' });
-  // The words of a command must be capitals: in lower case this is a comment for the agent.
-  if (change === 'lowercase complete') discord.say({ channel: thread, text: 'clanker complete' });
+  // The words of a command must be capitals: in lower case, with the tag, this is a comment for the agent.
+  if (change === 'lowercase complete') discord.say({ channel: thread, text: '@clanker complete' });
   const metadata = discord.channels.get(thread)!.channel.thread_metadata;
   if (change === 'locked') metadata.locked = true;
   if (change === 'missing time') delete discord.message(done)!.timestamp;
@@ -1392,6 +1407,21 @@ test.each(['new question', 'other plan', 'new like', 'lowercase complete', 'lock
   expect(discord.requests.some((r) => r.method === 'PATCH')).toBe(false);
 }, 60_000);
 
+test('people talking in the thread after the Done, without the tag or a ping, leave nothing open: a ✅ closes it', async () => {
+  const { discord, current, thread, approval } = await approvedThread();
+  await current.reply(approval, completion('I showed elapsed time.'));
+  const done = discord.posted.at(-1)!.id;
+  const woken = current.told.woken.length;
+  discord.say({ channel: thread, by: SAM, text: 'Looks good to me, Alex.' });
+  discord.say({ channel: thread, text: 'Thanks Sam.', replyTo: done, ping: false });
+  discord.react({ message: done, emoji: '✅', by: SAM });
+  await current.find();
+  await settleAll(current);
+  expect(current.told.woken).toHaveLength(woken);
+  expect(signals(current.folder)).toEqual([{ said: '✅ on the Done', outcome: 'closed the thread', settled: 1 }]);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(true);
+}, 60_000);
+
 test('one requester approves a plan, addendum, example and correction once through the real reply path', async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
@@ -1405,7 +1435,7 @@ test('one requester approves a plan, addendum, example and correction once throu
   if (!('posted' in posted)) throw new Error('plan missing');
   const planId = discord.posted[0]!.id;
   const revise = async (question: string, proposal: string, heading = '') => {
-    const message = discord.say({ channel: thread, text: question });
+    const message = discord.say({ channel: thread, text: `<@${BOT.id}> ${question}` });
     await first.find();
     const target = commentKey({ channel: thread, message });
     await until('a follow-up delivery', () => first.told.keys().includes(target));
@@ -1671,7 +1701,7 @@ test.each(['approve', 'reject', 'reject update', 'reject by reply', 'supersede',
   expect((await list(sourceOn(discord), listing.cursor)).events).toEqual([]);
 });
 
-test('an explicit yes on an older proposal cannot authorize a replacement, but a yes on its linked update can', async () => {
+test('a clanker APPROVED on an older proposal cannot authorize a replacement, but one on its linked update can', async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const source = sourceOn(discord);
@@ -1680,10 +1710,10 @@ test('an explicit yes on an older proposal cannot authorize a replacement, but a
   });
   const replacement = await run(() => source.reply(event, '🤖: **Plan**\n- I will show dates.'));
   const update = discord.say({ channel: asked, by: BOT_AUTHOR, text: `🤖: - For [this plan](${replacement.url}), I will use 1 June.` });
-  discord.say({ channel: asked, replyTo: reply.post, text: 'yes' });
+  discord.say({ channel: asked, replyTo: reply.post, text: 'clanker APPROVED' });
   const stale = await list(source, cursor);
   expect(stale.events.map(({ event }) => event.kind)).toEqual(['comment']);
-  discord.say({ channel: asked, replyTo: update, text: 'yes' });
+  discord.say({ channel: asked, replyTo: update, text: 'clanker APPROVED' });
   discord.react({ message: replacement.post, emoji: '👍', by: ALEX });
   const fresh = await list(sourceOn(discord), stale.cursor);
   expect(fresh.events.map(({ event }) => [event.kind, event.url])).toEqual([['plan approved', replacement.url]]);
@@ -1706,7 +1736,7 @@ test('an edited update or empty plan cannot turn a like into an approval', async
   expect((await list(source, changed.cursor)).events.map(({ event }) => event.kind)).toEqual(['reaction']);
 });
 
-test("the bot's own mention or its tag in any case starts explicit feedback, an untagged FEEDBACK: in the bot's thread does not, and a follow-up while its plan waits names the plan", async () => {
+test("the bot's own mention or its tag in any case starts explicit feedback, an untagged FEEDBACK: in the bot's thread is not for the agent at all, and a follow-up while its plan waits names the plan", async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
   const source = sourceOn(discord);
@@ -1717,12 +1747,11 @@ test("the bot's own mention or its tag in any case starts explicit feedback, an 
   // The listing that reads the plan in its thread.
   const noted = await list(source, cursor);
   expect(noted.events).toEqual([]);
-  const untagged = discord.say({ channel: asked, text: 'FEEDBACK: not tagged' });
+  discord.say({ channel: asked, text: 'FEEDBACK: not tagged' });
   const typed = discord.say({ channel: asked, text: '@Clanker FEEDBACK: typed tag' });
   const nickname = discord.say({ channel: asked, text: `<@!${BOT.id}> FEEDBACK: nickname mention` });
   const events = (await list(source, noted.cursor)).events.map((e) => e.event);
   expect(events.map((e) => ({ post: e.post, explicitFeedback: e.explicitFeedback, pendingPlan: e.pendingPlan }))).toEqual([
-    { post: untagged, explicitFeedback: undefined, pendingPlan: plan },
     { post: typed, explicitFeedback: 'typed tag', pendingPlan: plan },
     { post: nickname, explicitFeedback: 'nickname mention', pendingPlan: plan },
   ]);

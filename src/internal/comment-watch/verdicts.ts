@@ -1,10 +1,11 @@
 /**
  * WHAT A CONVERSATION ASKS OF THE AGENT, decided one way for every place comments are left. A place only says what happened:
- * who wrote each post, its words, and the reactions people left on it. This rule then decides, the same everywhere:
+ * who wrote each post, whether it is for the agent, its words, and the reactions people left on it. This rule then decides,
+ * the same everywhere:
  *
- *   a person's reply of "yes", 👍 or 👎 (any skin tone, alone or beside the agent's tag), or one starting `clanker APPROVED`,
- *   is a verdict on the plan above it: the agent's last post before it, past any 👀, where that is a plan no earlier reply
- *   decided;
+ *   a person's post for the agent whose words, the agent's tag aside, are 👍 or 👎 (any skin tone), or that start
+ *   `clanker APPROVED`, is a verdict on the plan above it: the agent's last post before it, past any 👀, where that is a plan
+ *   no earlier reply decided; no "yes" is a verdict;
  *   a person's 👍 on the newest plan approves it and 👎 rejects it, unless a reply decided that plan; a bot's reaction never
  *   counts, nor does any other emoji, the agent's own 👀 included;
  *   a post starting `clanker COMPLETE` is for the watch alone, never a comment (`settlement.ts` reads it);
@@ -13,7 +14,7 @@
  * All pure.
  */
 import { Option } from 'effect';
-import { commandOf, isPlan, isReceipt, isYes } from './protocol';
+import { commandOf, isPlan, isReceipt } from './protocol';
 
 export type Verdict = 'approved' | 'rejected';
 /** The kind of event each verdict is. */
@@ -22,11 +23,10 @@ export const VERDICT_KIND = { approved: 'plan approved', rejected: 'plan rejecte
 /**
  * Who wrote a post, as its place tells:
  * - `agent`: an agent of this watch, answering for the person;
- * - `order`: a person, for the agent: a comment, or a verdict where its words are one;
- * - `verdict only`: a person whose words count only as a verdict (on Confluence, the account's own untagged "yes");
- * - `other`: anyone else, or anything else.
+ * - `order`: a person, in a post that tags the agent or mentions its bot: a comment, or a verdict where its words are one;
+ * - `other`: anyone else, or anything else, a person's post that does neither included.
  */
-export type Role = 'agent' | 'order' | 'verdict only' | 'other';
+export type Role = 'agent' | 'order' | 'other';
 
 /** A reaction a person or a bot left on a post, by the emoji as the place gives it, skin tone and all. */
 export interface Reaction {
@@ -59,11 +59,11 @@ const EMOJI_VERDICTS: Readonly<Record<string, Verdict>> = { '👍': 'approved', 
 export const verdictOfEmoji = (emoji: string): Verdict | null => EMOJI_VERDICTS[emoji.replace(MODIFIERS, '').trim()] ?? null;
 
 /**
- * The verdict a post's words give: "yes", 👍 or 👎, alone or with the agent's tag before or after, or the APPROVED command at
- * its start; none for any other words.
+ * The verdict a post's words give: the APPROVED command at its start, or 👍 or 👎, alone or with the agent's tag before or
+ * after; none for any other words, "yes" included. Whether the post is for the agent at all is its role's to say.
  */
 export const verdictOfText = (input: { readonly text: string; readonly tag: string }): Verdict | null => {
-  if (isYes(input) || commandOf(input) === 'APPROVED') return 'approved';
+  if (commandOf(input) === 'APPROVED') return 'approved';
   const tag = new RegExp(`@${input.tag.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}[\\s,:]*`, 'giu');
   return verdictOfEmoji(input.text.replace(tag, ' ').trim());
 };
@@ -84,7 +84,7 @@ export const readConversation = <P>(input: { readonly posts: ReadonlyArray<Said<
     return plan === -1 || decided.has(plan) || (plan === newest && reactions.size > 0) ? Option.none() : Option.some(posts[plan]!.post);
   };
   posts.forEach((said, i) => {
-    if (said.role !== 'order' && said.role !== 'verdict only') return;
+    if (said.role !== 'order') return;
     if (commandOf({ text: said.text, tag: input.tag }) === 'COMPLETE') return;
     const verdict = verdictOfText({ text: said.text, tag: input.tag });
     if (verdict !== null) {
@@ -95,7 +95,7 @@ export const readConversation = <P>(input: { readonly posts: ReadonlyArray<Said<
         return;
       }
     }
-    if (said.role === 'order') readings.push({ kind: 'comment', post: said.post, pendingPlan: pendingBefore(i) });
+    readings.push({ kind: 'comment', post: said.post, pendingPlan: pendingBefore(i) });
   });
   if (newest !== -1 && !decided.has(newest)) {
     for (const verdict of (['approved', 'rejected'] as const).filter((v) => reactions.has(v))) readings.push({ kind: 'reaction verdict', verdict, plan: posts[newest]!.post });

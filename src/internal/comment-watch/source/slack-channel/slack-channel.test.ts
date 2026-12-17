@@ -126,7 +126,7 @@ test('unwatching even the last Slack channel invalidates its cursor, pending rep
   expect(next.events.map((e) => e.event.text)).toEqual(['@clanker after rewatch']);
 });
 
-test('Slack watches a channel from its first read, paginates, answers the root and resumes the thread without another tag', async () => {
+test('Slack watches a channel from its first read, paginates, answers the root, and takes a follow-up in the thread only where it tags the agent', async () => {
   const { slack, source, read, restart } = setup();
   slack.say({ text: MENTION + ' old' });
   expect(await read()).toEqual([]);
@@ -144,10 +144,11 @@ test('Slack watches a channel from its first read, paginates, answers the root a
   restart();
   slack.say({ text: 'ignored', thread_ts: root, bot_id: 'BOTHER' });
   slack.say({ text: 'ignored', thread_ts: root, user: 'UROBOT' });
-  slack.say({ text: 'And the tests?', thread_ts: root });
+  slack.say({ text: 'Sam, does that match what you saw?', thread_ts: root });
+  slack.say({ text: '@clanker And the tests?', thread_ts: root });
   const followups = await read();
-  expect(followups.map((e) => e.text)).toEqual(['And the tests?']);
-  expect(followups[0]!.conversation?.map((p) => p.text)).toEqual(['@clanker build?', text, 'And the tests?']);
+  expect(followups.map((e) => e.text)).toEqual(['@clanker And the tests?']);
+  expect(followups[0]!.conversation?.map((p) => p.text)).toEqual(['@clanker build?', text, 'Sam, does that match what you saw?', '@clanker And the tests?']);
   expect((await run(() => source.thread(event))).find((p) => p.mine)).toMatchObject({ post: posted.post, text });
   await run(() => source.reply(followups[0]!, '🤖: - The tests passed.'));
   expect(slack.posts[1]!.thread_ts).toBe(root);
@@ -214,24 +215,24 @@ test('only the author of the exact Slack request can approve, even with interven
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
   const request = (await read())[0]!;
-  slack.say({ user: 'UOTHER', thread_ts: root, text: 'Move the tab too.' });
+  slack.say({ user: 'UOTHER', thread_ts: root, text: MENTION + ' Move the tab too.' });
   const followup = (await read())[0]!;
-  expect(followup).toMatchObject({ kind: 'comment', text: 'Move the tab too.' });
+  expect(followup).toMatchObject({ kind: 'comment', text: '@clanker Move the tab too.' });
   await run(() => source.reply(request, plan));
   const original = slack.messages.at(-1)!.ts;
   const likes = slack.reactors({ ts: original, name: '+1' });
   likes.add('UOTHER');
-  slack.say({ user: 'UOTHER', thread_ts: root, text: 'yes' });
+  slack.say({ user: 'UOTHER', thread_ts: root, text: 'clanker APPROVED' });
   expect(await read()).toEqual([]);
   const resumed = restart();
   likes.add('UPERSON');
   expect((await read()).map((e) => e.kind)).toEqual(['plan approved']);
   await run(() => resumed.reply(followup, plan + ' And move it.'));
-  slack.say({ user: 'UPERSON', thread_ts: root, text: 'yes' });
-  slack.say({ user: 'UPERSON', thread_ts: root, text: 'What about the name?' });
-  slack.say({ user: 'UOTHER', thread_ts: root, text: 'yes' });
-  slack.say({ user: 'UOTHER', thread_ts: root, text: 'One more question.' });
-  expect((await read()).map((e) => e.text)).toEqual(['What about the name?', plan + ' And move it.', 'One more question.']);
+  slack.say({ user: 'UPERSON', thread_ts: root, text: 'clanker APPROVED' });
+  slack.say({ user: 'UPERSON', thread_ts: root, text: MENTION + ' What about the name?' });
+  slack.say({ user: 'UOTHER', thread_ts: root, text: 'clanker APPROVED' });
+  slack.say({ user: 'UOTHER', thread_ts: root, text: MENTION + ' One more question.' });
+  expect((await read()).map((e) => e.text)).toEqual(['@clanker What about the name?', plan + ' And move it.', '@clanker One more question.']);
   expect(await read()).toEqual([]);
 });
 
@@ -283,7 +284,7 @@ test('a missing Slack account cannot be mistaken for a bot veto or cached as one
   expect((await read()).map((e) => e.kind)).toEqual(['plan rejected']);
 });
 
-test.each(['reaction', 'yes'])('returning to the original Slack project never revives an old %s vote', async (vote) => {
+test.each(['reaction', 'clanker APPROVED'])('returning to the original Slack project never revives an old %s vote', async (vote) => {
   const slack = new FakeSlack();
   const file = path.join(root, crypto.randomUUID());
   Effect.runSync(saveSlackTokens({ file, tokens }));
@@ -300,32 +301,32 @@ test.each(['reaction', 'yes'])('returning to the original Slack project never re
   await run(() => first.reply(old.events[0]!.event, plan));
   redirect('B');
   if (vote === 'reaction') slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
-  else slack.say({ thread_ts: rootTs, text: 'yes' });
+  else slack.say({ thread_ts: rootTs, text: 'clanker APPROVED' });
   const again = redirect('A');
-  slack.say({ thread_ts: rootTs, text: 'Propose it again' });
+  slack.say({ thread_ts: rootTs, text: MENTION + ' Propose it again' });
   const next = await run(() => again.newSince(Option.some(old.cursor)));
-  expect(next.events.map((e) => e.event.text)).toEqual(['Propose it again']);
+  expect(next.events.map((e) => e.event.text)).toEqual(['@clanker Propose it again']);
   await run(() => again.reply(next.events[0]!.event, plan));
-  slack.say({ thread_ts: rootTs, text: 'yes' });
+  slack.say({ thread_ts: rootTs, text: 'clanker APPROVED' });
   const current = await run(() => again.newSince(Option.some(next.cursor)));
   expect(current.events.map((e) => e.event.kind)).toEqual(['plan approved']);
 });
 
-test.each(['reaction', 'yes'])('redirecting Slack before the first plan read blocks an old %s approval but keeps new requests', async (vote) => {
+test.each(['reaction', 'clanker APPROVED'])('redirecting Slack before the first plan read blocks an old %s approval but keeps new requests', async (vote) => {
   const { slack, source, read, restart } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
   const request = (await read())[0]!;
   await run(() => source.reply(request, plan));
   const redirected = restart('new-project');
-  if (vote === 'yes') slack.say({ thread_ts: root, text: 'yes' });
+  if (vote === 'clanker APPROVED') slack.say({ thread_ts: root, text: 'clanker APPROVED' });
   else slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
   expect(await read()).toEqual([]);
-  slack.say({ thread_ts: root, text: 'Please propose a new plan.' });
+  slack.say({ thread_ts: root, text: MENTION + ' Please propose a new plan.' });
   const next = (await read())[0]!;
   expect(next.target).toEqual({ kind: 'project', id: 'new-project' });
   await run(() => redirected.reply(next, plan));
-  slack.say({ thread_ts: root, text: 'yes' });
+  slack.say({ thread_ts: root, text: 'clanker APPROVED' });
   expect((await read()).map((e) => e.kind)).toEqual(['plan approved']);
 });
 
@@ -336,13 +337,13 @@ test('a Slack plan without a verifiable request cannot authorize work', async ()
   await read();
   const ts = slack.say({ thread_ts: root, user: 'UAGENT', bot_id: 'BAGENT', text: plan });
   slack.reactors({ ts, name: '+1' }).add('UPERSON');
-  slack.say({ thread_ts: root, text: 'yes' });
+  slack.say({ thread_ts: root, text: 'clanker APPROVED' });
   expect(await read()).toEqual([]);
 });
 
 test.each([
-  { text: 'yes', kind: 'plan approved' }, { text: MENTION + ' :+1::skin-tone-3:', kind: 'plan approved' },
-  { text: ':thumbsdown:', kind: 'plan rejected' }, { text: '👎🏽', kind: 'plan rejected' },
+  { text: 'clanker APPROVED', kind: 'plan approved' }, { text: MENTION + ' :+1::skin-tone-3:', kind: 'plan approved' },
+  { text: MENTION + ' :thumbsdown:', kind: 'plan rejected' }, { text: '@clanker 👎🏽', kind: 'plan rejected' },
 ])('a $text reply takes precedence over reactions on a Slack plan', async ({ text, kind }) => {
   const { slack, source, read } = setup();
   await read();
@@ -352,6 +353,18 @@ test.each([
   slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
   slack.say({ thread_ts: root, text });
   expect((await read()).map((e) => ({ kind: e.kind, text: e.text }))).toEqual([{ kind, text: plan }]);
+  expect(await read()).toEqual([]);
+});
+
+test.each(['yes', ':thumbsdown:', '👎🏽'])('an untagged %s reply is no verdict and no comment: the requester’s 👍 on the Slack plan decides it', async (text) => {
+  const { slack, source, read } = setup();
+  await read();
+  const root = slack.say({ text: MENTION + ' rename' });
+  const event = (await read())[0]!;
+  await run(() => source.reply(event, plan));
+  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  slack.say({ thread_ts: root, text });
+  expect((await read()).map((e) => ({ kind: e.kind, text: e.text }))).toEqual([{ kind: 'plan approved', text: plan }]);
   expect(await read()).toEqual([]);
 });
 
@@ -433,13 +446,13 @@ test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('af
   ]);
   expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: KEPT_OPEN });
   expect(slack.requests.some((r) => r.url.endsWith('/reactions.add') || r.url.includes('archive'))).toBe(false);
-  // Given again on the next read, a signal is the same one, and an answered follow-up still reaches the agent.
+  // Given again on the next read, a signal is the same one, and a follow-up that mentions the bot still reaches the agent.
   expect((await list()).settles.map((signal) => signal.key)).toEqual(settles.map((signal) => signal.key));
-  slack.say({ text: 'And the next tab?', thread_ts: root });
-  expect((await read()).map((e) => e.text)).toEqual(['And the next tab?']);
+  slack.say({ text: MENTION + ' And the next tab?', thread_ts: root });
+  expect((await read()).map((e) => e.text)).toEqual(['@clanker And the next tab?']);
 });
 
-test("the bot's own mention or the tag in any case starts explicit feedback, an untagged FEEDBACK: in its thread does not, and a comment while its plan waits names the plan", async () => {
+test("the bot's own mention or the tag in any case starts explicit feedback, an untagged FEEDBACK: in its thread is not for the agent at all, and a comment while its plan waits names the plan", async () => {
   const { slack, source, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' FEEDBACK: link the failing run' });
@@ -451,7 +464,6 @@ test("the bot's own mention or the tag in any case starts explicit feedback, an 
   slack.say({ text: '@CLANKER FEEDBACK: typed tag', thread_ts: root });
   const followups = await read();
   expect(followups.map((e) => ({ text: e.text, explicitFeedback: e.explicitFeedback, pendingPlan: e.pendingPlan }))).toEqual([
-    { text: 'FEEDBACK: not tagged', explicitFeedback: undefined, pendingPlan: plan },
     { text: '@CLANKER FEEDBACK: typed tag', explicitFeedback: 'typed tag', pendingPlan: plan },
   ]);
 });

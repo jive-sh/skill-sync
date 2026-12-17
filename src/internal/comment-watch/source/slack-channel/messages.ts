@@ -1,6 +1,6 @@
 import { Option } from 'effect';
 import { keyOf } from '../../key';
-import { isAgents, isPlan, isReceipt, ownWords } from '../../protocol';
+import { isAgents, isForTheAgent, isPlan, isReceipt, ownWords } from '../../protocol';
 import { verdictOfEmoji, verdictOfText, type Said } from '../../verdicts';
 import { firstBlockId, postedText, type Bot, type Message } from './api';
 import type { SlackChannelSettings } from './settings';
@@ -13,8 +13,15 @@ export const humanMessage = (m: Message) => !!m.user && m.user !== 'USLACKBOT' &
   (!m.subtype || ['thread_broadcast', 'file_share', 'me_message'].includes(m.subtype)) && !!m.text?.trim() && !isAgents(m.text.replace(/^:robot(?:_face)?:/, '🤖'));
 
 const mention = (bot: Bot) => new RegExp(`<@${bot.id}(?:\\|[^>]+)?>`, 'g');
-export const mentions = (input: { message: Message; bot: Bot }) =>
-  humanMessage(input.message) && !mine(input) && mention(input.bot).test(ownWords(input.message.text ?? ''));
+
+/**
+ * Whether a person's message is for the agent: it mentions the bot, or its words tag the agent or start with a command, the
+ * bot's mention shown as the tag (`protocol.ts`). The same for a thread's first message and every reply in it: any other
+ * message is people talking to each other.
+ */
+export const isForTheBot = (input: { message: Message; bot: Bot; tag: string }) =>
+  humanMessage(input.message) && !mine(input) &&
+  (mention(input.bot).test(ownWords(input.message.text ?? '')) || isForTheAgent({ text: wordsOf(input), tag: input.tag }));
 
 /** Slack returns emoji as names, including a double colon before skin-tone modifiers in reactions. */
 export const emojiOf = (name: string) => {
@@ -34,7 +41,7 @@ type Watch = Pick<SlackChannelSettings, 'project' | 'watchId' | 'generation'>;
 export const planBlockId = ({ project, watchId, generation, request, text }: Watch & { request: string; text: string }) =>
   `${request}/${keyOf({ of: JSON.stringify({ project, watchId, generation, request }), id: text })}`;
 
-/** Include earlier posts for context, but only people writing from the first mention onward give orders. */
+/** Include earlier posts for context, but only a message for the bot, from the thread's first one onward, gives an order. */
 export const conversation = (input: {
   messages: ReadonlyArray<Message>; bot: Bot; watch: Watch; tag: string; start: Option.Option<string>; after: string;
 }) => {
@@ -47,9 +54,10 @@ export const conversation = (input: {
   for (const message of input.messages) {
     const agent = mine({ message, bot });
     if (!agent && !humanMessage(message)) continue;
-    if (Option.isNone(start) && message.ts > after && mentions({ message, bot })) start = Option.some(message.ts);
+    const forTheBot = isForTheBot({ message, bot, tag });
+    if (Option.isNone(start) && message.ts > after && forTheBot) start = Option.some(message.ts);
     const text = agent ? postedText(message) : wordsOf({ message, bot, tag });
-    let role: Said<Message>['role'] = agent ? 'agent' : Option.isSome(start) && message.ts >= start.value ? 'order' : 'other';
+    let role: Said<Message>['role'] = agent ? 'agent' : Option.isSome(start) && message.ts >= start.value && forTheBot ? 'order' : 'other';
     if (agent && !isReceipt(text)) {
       pending = Option.none();
       if (isPlan(text)) {

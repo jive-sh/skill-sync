@@ -148,6 +148,22 @@ test('a plan in a line thread is approved there', async () => {
   ]);
 });
 
+test('in a thread the agent answered, a reply counts only where it tags the agent; a "yes", bare or tagged, approves nothing, and clanker APPROVED does', async () => {
+  const { github, pull, read } = await setUp();
+  const top = github.note({ on: pull, text: '@clanker rename this', kind: 'line' });
+  github.note({ on: pull, text: PLAN, kind: 'line', thread: top.id });
+  github.note({ on: pull, text: 'Sam, is this the name we agreed?', kind: 'line', thread: top.id });
+  github.note({ on: pull, text: 'yes', kind: 'line', thread: top.id, by: 'a-reader' });
+  github.note({ on: pull, text: 'yes', kind: 'line', thread: top.id });
+  github.note({ on: pull, text: '@clanker yes', kind: 'line', thread: top.id });
+  github.note({ on: pull, text: 'clanker APPROVED', kind: 'line', thread: top.id });
+  expect((await read()).events.map((e) => ({ kind: e.event.kind, text: e.event.text }))).toEqual([
+    { kind: 'line comment', text: '@clanker rename this' },
+    { kind: 'line comment', text: '@clanker yes' },
+    { kind: 'plan approved', text: PLAN },
+  ]);
+});
+
 // ------------------------------------------------------------------------------------------------ the cheap poll
 
 test('a poll costs 1 point, reads a pull request in full only when its updatedAt changed, and asks about open plans each time', async () => {

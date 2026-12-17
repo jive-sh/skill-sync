@@ -1,6 +1,7 @@
 /**
  * Every place decides plan verdicts by the one rule in `verdicts.ts`: each kind is shown reaching it, with a 👍 or 👎 (any skin
- * tone, tagged or not) in reply, and where the place has reactions, a person's reaction on the newest plan.
+ * tone) in a reply that tags the agent or mentions its bot, and where the place has reactions, a person's reaction on the
+ * newest plan. An untagged reply decides nothing.
  */
 import { afterAll, expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
@@ -25,20 +26,23 @@ const verdicts = (l: Listing) => l.events.map((e) => e.event).filter((e) => e.ki
 const root = path.join(import.meta.dir, '../../../../.synctest', `shared-verdicts-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
-test("a Google Doc: the owner's 👍 or 👎 in reply, untagged or tagged, decides the plan above it", async () => {
+test("a Google Doc: the owner's 👍 or 👎 in a reply that tags the agent decides the plan above it; an untagged one decides nothing", async () => {
   const { doc, source } = docPlace();
   const read = reader(source());
   await read();
-  const approved = doc.comment({ tab: 't.1', text: 'change this' });
+  const approved = doc.comment({ tab: 't.1', text: '@clanker change this' });
   doc.replyTo(approved, { text: PLAN });
-  doc.replyTo(approved, { text: '👍🏽' });
-  const rejected = doc.comment({ tab: 't.1', text: 'and that' });
+  doc.replyTo(approved, { text: '@clanker 👍🏽' });
+  const rejected = doc.comment({ tab: 't.1', text: '@clanker and that' });
   doc.replyTo(rejected, { text: OTHER_PLAN });
   doc.replyTo(rejected, { text: ' @clanker 👎 ' });
+  const untagged = doc.comment({ tab: 't.1', text: '@clanker and this' });
+  doc.replyTo(untagged, { text: '🤖: **Plan**\n- Do this.' });
+  doc.replyTo(untagged, { text: '👍' });
   expect(verdicts(await read())).toEqual([{ kind: 'plan approved', text: PLAN }, { kind: 'plan rejected', text: OTHER_PLAN }]);
 });
 
-test("a Confluence page: the account's untagged 👎 in reply rejects the plan above it, and its 👍 on the newest plan approves it", async () => {
+test("a Confluence page: the account's 👎 in a reply that tags the agent rejects the plan above it, and its 👍 on the newest plan approves it", async () => {
   const site = FakeSite.recorded();
   const source = new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [{ page: DRAFT, project: 'a-project' }], tag: 'clanker' }, { session: site });
   const read = reader(source);
@@ -46,7 +50,9 @@ test("a Confluence page: the account's untagged 👎 in reply rejects the plan a
   // The recorded threads whose first posts ask for a change, and ask a question.
   const [fox, minutes] = ['5748031525', '5747638275'];
   site.post({ page: DRAFT, parent: minutes, text: '🤖: **Plan**\n- Say every two minutes.' });
-  site.post({ page: DRAFT, parent: minutes, text: '👎🏻' });
+  // Its untagged 👎 is the account's words for people: only the tagged one is a verdict.
+  site.post({ page: DRAFT, parent: minutes, text: '👎' });
+  site.post({ page: DRAFT, parent: minutes, text: '@clanker 👎🏻' });
   const plan = site.post({ page: DRAFT, parent: fox, text: '🤖: **Plan**\n- Make it a red fox.' });
   // Its 👍, beside the 👀 it shows on what it has seen.
   site.reactions.set(plan, new Set(['1f44d', '1f440']));
@@ -94,10 +100,12 @@ const discordWithPlans = async (plans: ReadonlyArray<string>) => {
   return { discord, read, posted };
 };
 
-test("a Discord channel: a person's 👎 in the bot's thread rejects its plan, and their 👍 on it approves one; a bot's and the bot's own 👀 count for nothing", async () => {
+test("a Discord channel: a person's 👎 in the bot's thread that mentions it rejects its plan, and their 👍 on it approves one; a bot's and the bot's own 👀 count for nothing", async () => {
   const { discord, read, posted } = await discordWithPlans([PLAN, OTHER_PLAN]);
   const [rejected, approved] = posted;
-  discord.say({ channel: rejected!.thread, text: '👎🏽' });
+  // An untagged 👎 in the thread is people talking; the one that mentions the bot is the verdict.
+  discord.say({ channel: rejected!.thread, text: '👎' });
+  discord.say({ channel: rejected!.thread, text: `<@${BOT.id}> 👎🏽` });
   discord.react({ message: approved!.plan, emoji: '👍🏻', by: ALEX });
   discord.react({ message: approved!.plan, emoji: '👎', by: OTHER_BOT });
   discord.message(approved!.plan)!.bot_reactions.add('👀');
@@ -107,7 +115,7 @@ test("a Discord channel: a person's 👎 in the bot's thread rejects its plan, a
 test('a Discord plan a reply decided is not decided again by a reaction, though both came before the plan was first read', async () => {
   const { discord, read, posted } = await discordWithPlans([PLAN]);
   const [{ thread, plan }] = posted as [{ readonly thread: string; readonly plan: string }];
-  discord.say({ channel: thread, text: '👎' });
+  discord.say({ channel: thread, text: `<@${BOT.id}> 👎` });
   discord.react({ message: plan, emoji: '👍', by: ALEX });
   expect(verdicts(await read())).toEqual([{ kind: 'plan rejected', text: PLAN }]);
   discord.react({ message: plan, emoji: '👍🏽', by: ALEX });

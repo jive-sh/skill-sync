@@ -9,7 +9,7 @@ import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type 
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
-import { conversation, emojiOf, humanMessage, mentions, mine, planBlockId } from './messages';
+import { conversation, emojiOf, humanMessage, isForTheBot, mine, planBlockId } from './messages';
 import { ChannelId, type SlackChannelSettings } from './settings';
 
 const WatchId = Schema.optionalKey(Schema.NonEmptyString);
@@ -141,7 +141,7 @@ export class SlackChannelSource implements ICommentSource {
         if (m.latest_reply && m.latest_reply > tracked.after) read.set(root, tracked.after);
         continue;
       }
-      if (m.ts > before.after && mentions({ message: m, bot })) read.set(root, root === m.ts ? '0' : before.since);
+      if (m.ts > before.after && isForTheBot({ message: m, bot, tag: this.input.tag })) read.set(root, root === m.ts ? '0' : before.since);
       else if (m.latest_reply && m.latest_reply > (inspected[root] ?? before.since) && !read.has(root)) read.set(root, inspected[root] ?? before.since);
     }
     // Keep a fair rotation. A long-lived channel need not read every completed conversation on every turn.

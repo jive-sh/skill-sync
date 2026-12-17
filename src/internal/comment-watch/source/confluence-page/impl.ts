@@ -225,13 +225,13 @@ export class ConfluencePageSource implements ICommentSource {
   }
 
   /**
-   * Who wrote each post of a thread, for `verdicts.ts`: an agent of this account; anyone, for the agent, where it tags it; this
-   * account's own untagged words count only as a verdict; what an agent of another account wrote is no one's.
+   * Who wrote each post of a thread, for `verdicts.ts`: an agent of this account; anyone, for the agent, where it tags it, this
+   * account included; what an agent of another account wrote, or a post that doesn't tag the agent, is no one's.
    */
   private said(input: { readonly posts: ReadonlyArray<PagePost>; readonly me: string }): ReadonlyArray<Said<PagePost>> {
     return input.posts.map((post) => {
       const mine = post.authorId === input.me;
-      const role = isAgentsHere(post.text) ? (mine ? 'agent' : 'other') : isForTheAgent({ text: post.text, tag: this.set.tag }) ? 'order' : mine ? 'verdict only' : 'other';
+      const role = isAgentsHere(post.text) ? (mine ? 'agent' : 'other') : isForTheAgent({ text: post.text, tag: this.set.tag }) ? 'order' : 'other';
       return { post, role, text: post.text, reactions: [] };
     });
   }

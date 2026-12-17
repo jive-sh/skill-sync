@@ -51,22 +51,27 @@ test('a new comment that tags the agent is one event, with its thread so far; on
   expect(event!.conversation!.map((p) => p.author)).toEqual(['Alex Leung', 'agent', 'Alex Leung', 'agent', 'agent', 'Someone Else']);
 });
 
-test('a "yes" to a plan approves it, from the reviewer untagged or anyone tagged, and only the plan before it', async () => {
+test('a clanker APPROVED to a plan approves it, from the reviewer or anyone, and only the plan before it; a "yes", tagged or not, approves nothing', async () => {
   const { site, source } = make();
   const first = await list(source, null);
   site.post({ page: DRAFT, parent: MINUTES, text: '@clanker make it every two minutes' });
   site.post({ page: DRAFT, parent: MINUTES, text: '🤖: **Plan**\n- Change Section B to say every two minutes.' });
-  const yes = site.post({ page: DRAFT, parent: MINUTES, text: 'yes' });
+  // The reviewer's untagged "yes" is words for people, as anyone's is.
+  site.post({ page: DRAFT, parent: MINUTES, text: 'yes' });
+  const approved = site.post({ page: DRAFT, parent: MINUTES, text: 'clanker APPROVED' });
   const events = fresh(await list(source, first.cursor), first);
   expect(events.map((e) => [e.kind, e.text])).toEqual([['comment', '@clanker make it every two minutes'], ['plan approved', '🤖: **Plan**\n- Change Section B to say every two minutes.']]);
-  expect(events[1]!.post).toBe(yes);
+  expect(events[1]!.post).toBe(approved);
 
   const other = make();
   const otherFirst = await list(other.source, null);
   other.site.post({ page: DRAFT, parent: MINUTES, text: '🤖: **Plan**\n- I will change the timing.' });
   other.site.post({ page: DRAFT, parent: MINUTES, author: SOMEONE, text: 'yes' });
   other.site.post({ page: DRAFT, parent: MINUTES, author: SOMEONE, text: '@clanker yes' });
-  expect(fresh(await list(other.source, otherFirst.cursor), otherFirst).map((e) => [e.kind, e.text])).toEqual([['plan approved', '🤖: **Plan**\n- I will change the timing.']]);
+  other.site.post({ page: DRAFT, parent: MINUTES, author: SOMEONE, text: 'clanker APPROVED' });
+  expect(fresh(await list(other.source, otherFirst.cursor), otherFirst).map((e) => [e.kind, e.text])).toEqual([
+    ['comment', '@clanker yes'], ['plan approved', '🤖: **Plan**\n- I will change the timing.'],
+  ]);
 });
 
 test('a resolved thread is never answered', async () => {

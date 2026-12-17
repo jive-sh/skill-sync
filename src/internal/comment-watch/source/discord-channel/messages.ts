@@ -1,12 +1,13 @@
 /**
- * DISCORD MESSAGES AS THE WATCH READS THEM. In a watched channel a message is for the agent when it mentions the bot, an
- * @mention or a reply that pings it. In a thread the bot started, every message a person writes is: the conversation lives
- * there. A bot's message never is, so no bot, this one included, can set off a reply. Without the Message Content intent
- * Discord gives a bot the words only of a message that mentions it or is its own, so a person's message in a thread that
- * doesn't mention it can't be read then. The bot's replies are split to Discord's length, the first part starting with 🤖:,
- * and read back as one post. All pure.
+ * DISCORD MESSAGES AS THE WATCH READS THEM. A message is for the agent only where a person says so in it: it mentions the bot,
+ * an @mention or a reply that pings it, which Discord lists in the message's `mentions`, or its words tag the agent or start
+ * with a command (`protocol.ts`). That holds in a watched channel and in a thread the bot started alike: any other message
+ * there is people talking to each other. A bot's message never is, so no bot, this one included, can set off a reply. Without
+ * the Message Content intent Discord gives a bot the words only of a message that mentions it or is its own, so a tag or a
+ * command typed without a mention can't be read then. The bot's replies are split to Discord's length, the first part
+ * starting with 🤖:, and read back as one post. All pure.
  */
-import { AGENT_PREFIX } from '../../protocol';
+import { AGENT_PREFIX, isForTheAgent } from '../../protocol';
 import type { BaseMessage } from './api';
 import { MAX_TITLE_WORDS, titleTokens } from '../../title';
 
@@ -26,14 +27,15 @@ const mentionsBot = (input: { readonly message: BaseMessage; readonly bot: strin
 /** Whether a person, not a bot, wrote a message. */
 export const isPersons = (message: BaseMessage): boolean => message.author.bot !== true && isWritten(message);
 
-/** Whether a message in a watched channel is for the agent: someone, not a bot, wrote it, and it mentions the bot. */
-export const isComment = (input: { readonly message: BaseMessage; readonly bot: string }): boolean => isPersons(input.message) && mentionsBot(input);
+/**
+ * Whether a message, in a watched channel or in one of the bot's threads, is for the agent: someone, not a bot, wrote it, and
+ * it mentions the bot or its words are for the agent, the bot's mention shown as the tag.
+ */
+export const isComment = (input: { readonly message: BaseMessage; readonly bot: string; readonly tag: string }): boolean =>
+  isPersons(input.message) && (mentionsBot(input) || isForTheAgent({ text: textOf(input), tag: input.tag }));
 
 /** Whether Discord gave the bot a person's words: it may read them all, or this message mentions it. */
 export const isReadable = (input: { readonly message: BaseMessage; readonly bot: string }): boolean => input.message.content !== '' || mentionsBot(input);
-
-/** Whether a message in a thread the bot started is for the agent: a person wrote it, and the bot can read it. */
-export const isThreadComment = (input: { readonly message: BaseMessage; readonly bot: string }): boolean => isPersons(input.message) && isReadable(input);
 
 /** A thread's name from the words of the message it is started on, without the bot's tag: its first words, cut at a word. */
 export const threadNameOf = (input: { readonly text: string; readonly tag: string }): string => {

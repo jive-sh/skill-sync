@@ -203,8 +203,8 @@ export class GoogleDocSource implements ICommentSource {
   }
 
   /**
-   * What each post of a thread asks (`verdicts.ts`). This account's posts are the person's but for what an agent wrote;
-   * anyone else's is for the agent where it tags it. What an agent wrote from another account is no one's.
+   * What each post of a thread asks (`verdicts.ts`). This account's posts are the person's but for what an agent wrote; a post
+   * is for the agent only where it tags it, the person's own included. What an agent wrote from another account is no one's.
    */
   private readingsOf(posts: ReadonlyArray<Post>): ReadonlyArray<Reading<{ readonly post: Post; readonly i: number }>> {
     return readConversation({ tag: this.set.tag, posts: this.said(posts) });
@@ -214,7 +214,7 @@ export class GoogleDocSource implements ICommentSource {
   private said(posts: ReadonlyArray<Post>): ReadonlyArray<Said<{ readonly post: Post; readonly i: number }>> {
     return posts.map((post, i) => {
       const text = post.content ?? '';
-      const role = post.author?.me === true ? (isAgents(text) ? 'agent' : 'order') : isOrder({ text, tag: this.set.tag }) ? 'order' : 'other';
+      const role = post.author?.me === true && isAgents(text) ? 'agent' : isOrder({ text, tag: this.set.tag }) ? 'order' : 'other';
       return { post: { post, i }, role, text, reactions: [] };
     });
   }

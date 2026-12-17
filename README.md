@@ -29,7 +29,7 @@ skill-sync watch page <page-link> <project>  watch a Confluence page's comments,
 skill-sync unwatch page <page-link>          stop watching that Confluence page (or give its ID to stop on every site)
 skill-sync watch channel <channel-link> <project>  watch a Discord channel for messages that mention this machine's bot, answered by that T3 project
 skill-sync unwatch channel <channel-link>    stop watching that Discord channel (its link or its ID)
-skill-sync watch slack <channel-link> <project>  watch a Slack channel for bot mentions and followups in their threads
+skill-sync watch slack <channel-link> <project>  watch a Slack channel for messages that mention the bot, in its threads too
 skill-sync unwatch slack <channel-link>      stop watching that Slack channel (its link or its ID)
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
@@ -331,51 +331,57 @@ post starts with `🤖:`, and a post that does is never for the agent, whoever w
 an agent's too: another automation on your account posts it to say it saw a comment, so it is never an order, and the
 daemon never deletes it.
 
-- **A comment that tags `@clanker` is for the agent, whoever wrote it,** on a watched pull request (a comment, review or line
-  comment), on a watched Doc subtab and on a watched Confluence page (an inline or a footer comment, or a reply in its
-  thread) alike. Any capitals and any place in the words count. Not in a longer name
-  (`@clankers`, `x@clanker.io`), a quoted line, or code.
-- **In a Doc,** every comment and reply of yours on a watched subtab is for the agent too, with or without the tag. Text
-  typed in the Doc itself is not read.
-- **On a Confluence page,** only a comment that tags the agent is for it, yours included, since a page is where you talk
-  to colleagues too. A post starting with 🤖, with or without the colon, is an agent's: that is how
+- **A message is for the agent only where it addresses the agent, the same everywhere:** it tags `@clanker`, or in
+  Discord and Slack it mentions this machine's bot. That holds for every message, replies in a conversation the agent is
+  already in included: people in a thread talk to each other too, and the agent never answers a message that wasn't
+  addressed to it. It holds whoever wrote the message, on a watched pull request (a comment, review or line comment), on a
+  watched Doc subtab, on a watched Confluence page (an inline or a footer comment, or a reply in its thread), and in a
+  watched Discord or Slack channel and the bot's threads there. Any capitals and any place in the words count. Not in a
+  longer name (`@clankers`, `x@clanker.io`), a quoted line, or code. A message that starts with a command, such as
+  `clanker APPROVED`, addresses the agent by itself, with or without the @.
+- **In a Doc,** your own comments and replies on a watched subtab need the tag too. Text typed in the Doc itself is not
+  read.
+- **On a Confluence page,** a post starting with 🤖, with or without the colon, is an agent's: that is how
   `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
-- **In a Discord channel,** a message that mentions the machine's bot (an @mention of the bot, or a reply to one of its
-  messages that pings it) starts a conversation. The bot skips its own mention and uses up to the first three
-  words of the opening message to name a new public thread, or `Question` if no words remain. The agent answers
-  there. **Comment watch › Post reply › Remove notices** removes Discord's announcement from the channel.
-  From then on every message a person writes in that thread is
-  the next comment of the conversation, with or without a mention, "yes" to a plan included. A message any bot wrote is
-  never for the agent, so no bot, this one included, can set off a reply. The bot splits long answers into messages of
+- **In a Discord channel,** a message for the agent starts a conversation: an @mention of the machine's bot, a reply to
+  one of its messages that pings it (Discord then lists the bot in the message's mentions), or the tag typed in its words.
+  The bot skips its own mention and uses up to the first three words of the opening message to name a new public thread,
+  or `Question` if no words remain. The agent answers there. **Comment watch › Post reply › Remove notices** removes
+  Discord's announcement from the channel. In that thread, a message is the next comment of the conversation only where it
+  addresses the agent the same way; a reply that neither pings the bot nor holds the tag is left alone. A message any bot
+  wrote is never for the agent, so no bot, this one included, can set off a reply. The bot splits long answers into messages of
   up to 2,000 characters. It keeps each Markdown link or bare URL together if it fits in one message. Links stay
   clickable without preview cards in every part. A direct reply can ping only the person it answers. The first
   answer in a new thread pings no one.
   For older comments and where the bot may not start threads, the bot uses its existing thread on the message if it has
   one. Otherwise it replies directly to the message. Discord lets a bot read the words of a message that doesn't mention
-  it only with its Message Content intent; without it, such a message in the bot's thread is not read, and
+  it only with its Message Content intent; without it, a tag or a command typed in such a message is not read, and
   `skill-sync watching` says so.
-- **In a Slack channel,** mention the bot in a new message or in a thread. The bot answers in that thread.
-  Anyone in the thread can follow up without tagging it again. The bot ignores earlier messages when the watch
-  starts and ignores bots. Only the author of the request a plan answers can approve it with “yes” or 👍.
+- **In a Slack channel,** mention the bot, or tag `@clanker`, in a new message or in a thread. The bot answers in that
+  thread. A follow-up there needs the mention or the tag too; the bot leaves any other message alone. The bot ignores
+  earlier messages when the watch starts and ignores bots. Only the author of the request a plan answers can approve it,
+  with 👍 or `clanker APPROVED`.
   A follow-up can have its own plan and requester. A typed verdict takes precedence over reactions in the
   same read. Among simultaneous reactions, a person’s 👎 overrides 👍. The thread stays open for follow-ups.
 - **Feedback for the skills.** A comment whose words open with the tag in any case (`@clanker`, `@Clanker`, or the bot's
   own mention in Discord and Slack), then exactly one space, `FEEDBACK:` in capitals, exactly one space and the feedback,
   gives feedback explicitly: **Comment watch › Hand over feedback** hands the words after the marker to this machine's
   skill refinement, in code, with no agent judging them. A bare `FEEDBACK: `, any other spacing, or `feedback:` in another
-  case is an ordinary comment, a follow-up in a Discord or Slack thread that needs no tag included. A comment without the
+  case is no explicit feedback: in a message that addresses the agent it is an ordinary comment, and in any other message
+  it is nothing for the agent. A comment without the
   marker that answers the agent's plan while it waits for a verdict goes to **Find lesson**, an agent step that compares
   the comment with the plan and returns a lesson that would hold for other work too, with names, links and other
   specifics left out, or none; only that lesson is handed over. Each comment is handed over once, whatever is retried:
   its intake item is named by the comment. Neither kind approves anything, and the agent answering the comment is told
   the watch hands its feedback over.
-- **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A reply of “yes” or 👍
-  approves the plan immediately above it, and so does one starting `clanker APPROVED`. A 👎 rejects it. On pull
-  requests and Confluence pages, only your own reactions on the latest plan count. Google Docs requires a reply
-  because the Docs and Drive APIs omit reactions. The daemon acknowledges an approval before delivery on these
+- **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A 👍 approves the plan
+  immediately above it, as a reaction on the plan or in a reply that addresses the agent, and so does a reply starting
+  `clanker APPROVED`. A 👎 rejects it. No “yes” approves anything, tagged or not: it is an ordinary comment where it
+  addresses the agent. On pull requests and Confluence pages, only your own reactions on the latest plan count. Google
+  Docs requires a reply, `clanker APPROVED`, because the Docs and Drive APIs omit reactions. The daemon acknowledges an approval before delivery on these
   services. The agent reports the result separately, as a reply starting `- Done in <commit link>.`: its **Done**.
 - **Two commands work everywhere.** A comment starting `clanker APPROVED` approves the pending plan in its
-  conversation, as “yes” does, and one starting `clanker COMPLETE` settles the discussion after the agent's Done.
+  conversation, as a 👍 does, and one starting `clanker COMPLETE` settles the discussion after the agent's Done.
   The tag matches in any case, with or without its @, and the word must be in capitals, as `clanker FEEDBACK`'s is:
   `clanker complete` is an ordinary comment. A command is for the watch, so no agent is asked to answer a COMPLETE.
 - **Anyone settles a discussion after the agent's Done**, with a `clanker COMPLETE` or a fresh ✅ (🎉 on GitHub, which
@@ -511,7 +517,8 @@ and the watch commands reload it. Check what is active with `skill-sync watching
 }
 ```
 
-- **`tag`** (optional, `clanker`) is the name that tags the agent on a pull request or in a Doc, without its @.
+- **`tag`** (optional, `clanker`) is the name that tags the agent wherever comments are watched, without its @. In Discord
+  and Slack, a mention of the machine's bot tags it too.
 - **`document`** and **`tabs`**: open a top-level tab and copy both from its address,
   `https://docs.google.com/document/d/<document>/edit?tab=<tab>`. Each entry names a top-level tab, and every tab underneath
   it, at any depth, is watched, tabs made after the daemon started included: each read works out what is underneath from the
@@ -868,8 +875,8 @@ four lines to the end of the Discord reply. It rounds each duration to the neare
 ```
 
 - **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
-  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. After an approval (a 👍,
-  a “yes” or `clanker APPROVED`), Read runs from when the watch read the approval to the first attempt to send the
+  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. After an approval (a 👍 or
+  `clanker APPROVED`), Read runs from when the watch read the approval to the first attempt to send the
   approved work to its agent, so it is never `unknown`.
 - **Waiting** is the time no agent was working on it: from the end of Read to each request to an agent, the first
   one and each request to redraft a draft the style check sent back.
@@ -889,8 +896,8 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
 - **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A
-  reply in a thread whose first comment was answered is queued like any other, so a "yes" to a plan always reaches its
-  project. What was there when a pull request author, a Confluence page or a Discord or Slack channel was first watched is not new: a channel
+  reply in a thread whose first comment was answered is queued like any other, so a `clanker APPROVED` to a plan always
+  reaches its project. What was there when a pull request author, a Confluence page or a Discord or Slack channel was first watched is not new: a channel
   is read from the newest message it held then. A read that fails (no answer, a limit reached, an expired sign-in)
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request

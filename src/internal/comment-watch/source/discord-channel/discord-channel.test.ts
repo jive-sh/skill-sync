@@ -95,18 +95,20 @@ test("a conversation reads up its chain of replies, and says so of a message the
   expect(events[0]!.conversation![0]!.text).toBe("(the bot can't read this message: it doesn't mention the bot)");
 });
 
-test('a "yes" in reply to the bot\'s plan approves that plan; a "yes" to anything else is a comment', async () => {
+test('a clanker APPROVED in reply to the bot\'s plan approves that plan; a "yes", in a reply that pings the bot or beside its mention, is a comment', async () => {
   const { discord, source } = make();
   const first = await list(source, null);
   const asked = discord.say({ text: `<@${BOT.id}> rename the channel` });
   const plan = discord.say({ by: { ...BOT, global_name: null, bot: true }, text: '🤖: **Plan**\n- Rename #agents to #bots.' });
   discord.message(plan)!.message_reference = { message_id: asked };
   const yes = discord.say({ text: 'yes', replyTo: plan });
+  const approved = discord.say({ text: 'clanker APPROVED', replyTo: plan });
   const other = discord.say({ text: `<@${BOT.id}> yes` });
   const events = (await list(source, first.cursor)).events.map((e) => e.event);
   expect(events.map((e) => ({ post: e.post, kind: e.kind, text: e.text }))).toEqual([
     { post: asked, kind: 'comment', text: '@clanker rename the channel' },
-    { post: yes, kind: 'plan approved', text: '🤖: **Plan**\n- Rename #agents to #bots.' },
+    { post: yes, kind: 'comment', text: 'yes' },
+    { post: approved, kind: 'plan approved', text: '🤖: **Plan**\n- Rename #agents to #bots.' },
     { post: other, kind: 'comment', text: '@clanker yes' },
   ]);
 });

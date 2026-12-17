@@ -153,7 +153,7 @@ export const skillSync = Cli.make("skill-sync", {
       },
     }),
     slack: Cli.command({
-      description: "watch a Slack channel for mentions of this machine's bot and followups in their threads",
+      description: "watch a Slack channel for messages that mention this machine's bot, in its threads too",
       *run({ args }) {
         const [link, project] = args;
         if (!link || !project || args.length > 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch slack <channel link or id> <T3 project id>", exitCode: 2 });

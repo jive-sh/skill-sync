@@ -46,7 +46,7 @@ test('a command is for the agent with no @, so a place that needs a tag reads it
   expect(isOrder({ text: 'clanker complete', tag: TAG })).toBe(false);
 });
 
-test('APPROVED is a verdict like "yes", on the plan above it; COMPLETE is never a comment', () => {
+test('APPROVED is a verdict like a 👍, on the plan above it; COMPLETE is never a comment', () => {
   expect(verdictOfText({ text: 'Clanker APPROVED', tag: TAG })).toBe('approved');
   expect(verdictOfText({ text: 'clanker approved', tag: TAG })).toBeNull();
   expect(readConversation({ tag: TAG, posts: [person({ post: 'asked', text: 'rename it' }), agent({ post: 'plan', text: PLAN }), person({ post: 'yes', text: '@CLANKER APPROVED' })] }))
@@ -98,6 +98,11 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   {
     name: "someone the place doesn't count as a person gives no command",
     posts: [agent({ post: 'done', text: DONE }), someoneElse({ post: 'bot', text: 'clanker COMPLETE' })],
+    settlement: { done: 'done', commands: [], open: null },
+  },
+  {
+    name: 'people talking after the Done in a post not for the agent leave nothing open',
+    posts: [agent({ post: 'done', text: DONE }), someoneElse({ post: 'chat', text: 'thanks Sam, that works' })],
     settlement: { done: 'done', commands: [], open: null },
   },
 ])('$name', ({ posts, settlement }) => {

@@ -16,7 +16,7 @@ import { KINDS } from './source/kinds';
 
 export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings;
 export interface CommentWatchSettings {
-  /** The name that tags the agent in a pull request, Doc or page comment, without its @. In Discord and Slack the bot is tagged by its own mention. */
+  /** The name that tags the agent wherever comments are watched, without its @. In Discord and Slack a mention of the bot tags it too. */
   readonly tag: string;
   readonly google?: GoogleSignIn;
   readonly sources: ReadonlyArray<SourceSettings>;

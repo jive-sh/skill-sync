@@ -29,21 +29,24 @@ const SUGGEST_TITLE = 'To suggest one with any reply, an answer or a plan, use a
 const TITLE_LIMIT = 'Suggest a plain title of 1–3 words only if it describes this discussion noticeably more clearly. Otherwise omit "threadTitle". Never change the title yourself.';
 /** What an item says of a conversation that has no title, on any source. */
 const UNTITLED = `This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE} ${TITLE_LIMIT}`;
+/** How a thread is told a plan is approved, on every source. */
+const APPROVAL = 'They approve it with 👍 or a reply starting "clanker APPROVED" and reject it with 👎, and you are told which.';
 
 test("a delivery holds each comment's link, words, file and line, and the command that replies there", () => {
   const text = message(event({}), event({ key: 'b'.repeat(24), kind: 'comment', url: 'https://example.invalid/2', text: 'and @Clanker this\nover lines', where: null }));
   expect(text).toContain('New comments for you on "A change" (https://github.com/some-owner/some-repo/pull/1)');
   expect(text).toContain(`1. line comment on src/a.ts line 6: https://example.invalid/1\n> clanker why is this here?\n${UNTITLED}\nReply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
   expect(text).toContain(`2. comment: https://example.invalid/2\n> and Clanker this\n> over lines\n${UNTITLED}\nReply with: skill-sync reply ${'b'.repeat(24)} <file holding your words>`);
-  expect(text).toContain('React'.toLowerCase());
+  expect(text).toContain(APPROVAL);
   expect(text).not.toContain('approved:');
 });
 
 test('a Doc comment carries its conversation, since whoever answers cannot read it', () => {
   const text = message(event({ kind: 'comment', target: { kind: 'project', id: 'p' }, where: 'some words', text: 'and this?', conversation: [{ author: 'The owner', text: 'a question' }, { author: 'agent', text: '🤖: - The build passed.' }, { author: 'The owner', text: 'and this?' }] }));
   expect(text).toContain(`1. comment on some words: https://example.invalid/1\nIts conversation so far:\n> The owner: a question\n> agent: 🤖: - The build passed.\nAnd now:\n> and this?\n${UNTITLED}\nReply with:`);
-  expect(text).toContain('They reply "yes" to approve it');
-  expect(text).not.toContain('👍');
+  // The same words as on a pull request: how a plan is approved is no place's own.
+  expect(text).toContain(APPROVAL);
+  expect(text).not.toContain('"yes"');
 });
 
 test('an approval says to leave the acknowledgement, make the change and reply; a rejection, to do nothing', () => {

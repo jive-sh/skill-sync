@@ -82,7 +82,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<Delivery
     `Each item is one conversation, and several can go on at once.${onPulls ? " Read the item's whole conversation on GitHub first, with your earlier replies in it." : ''} Then:`,
     ...(events.some((e) => isOrderKind(e.kind) && e.kind !== 'reaction') ? [
       '- Answer questions directly and concisely. For a test or a request for confirmation, one bullet can be enough.',
-      `- For a change, leave the work untouched until approval. Put ${PLAN} on its own line, list the proposed changes in bullets below it and stop. ${onPulls ? 'They react 👍 to approve it or 👎 to reject it' : 'They reply "yes" to approve it'}, and you are told which.`,
+      `- For a change, leave the work untouched until approval. Put ${PLAN} on its own line, list the proposed changes in bullets below it and stop. They approve it with 👍 or a reply starting "${tag} APPROVED" and reject it with 👎, and you are told which.`,
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
     ] : []),
     ...(events.some((e) => e.kind === 'plan approved' && e.workerSource === undefined) ? [

@@ -1,4 +1,7 @@
-/** The one rule every place decides plan verdicts by: a person's 👍, 👎 or "yes", as a reply or as a reaction on the newest plan. */
+/**
+ * The one rule every place decides plan verdicts by: a person's 👍 or 👎 or the APPROVED command, in a reply for the agent or
+ * as a reaction on the newest plan. No "yes" is a verdict, tagged or not.
+ */
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { newestPlan, readConversation, verdictOfEmoji, verdictOfText, type Reaction, type Reading, type Role, type Said } from './verdicts';
@@ -18,7 +21,6 @@ const TONES = [
 const by = (role: Role) => (input: { readonly post: string; readonly text: string; readonly reactions?: ReadonlyArray<Reaction> }): Said<string> => ({ role, reactions: [], ...input });
 const agent = by('agent');
 const person = by('order');
-const verdictOnly = by('verdict only');
 const other = by('other');
 const fromPerson = (emoji: string): Reaction => ({ emoji, byBot: false });
 const fromBot = (emoji: string): Reaction => ({ emoji, byBot: true });
@@ -47,13 +49,8 @@ test.each([
 });
 
 test.each([
-  { name: '"yes"', text: 'yes', verdict: 'approved' },
-  { name: '"Yes!"', text: 'Yes!', verdict: 'approved' },
-  { name: '"YES."', text: 'YES.', verdict: 'approved' },
-  { name: '"yes" in whitespace', text: '  yes \n', verdict: 'approved' },
-  { name: '"yes" after the tag', text: '@clanker yes', verdict: 'approved' },
-  { name: '"yes" after the tag and a comma', text: '@Clanker, yes!', verdict: 'approved' },
-  { name: '"yes" after the tag and a colon', text: '@clanker: yes', verdict: 'approved' },
+  { name: 'the APPROVED command', text: 'clanker APPROVED', verdict: 'approved' },
+  { name: 'the APPROVED command with the @ and words after it', text: '@Clanker APPROVED, go ahead', verdict: 'approved' },
   ...TONES.flatMap(({ tone, modifier }) => [
     { name: `👍 with ${tone}`, text: `👍${modifier}`, verdict: 'approved' },
     { name: `👎 with ${tone}`, text: `👎${modifier}`, verdict: 'rejected' },
@@ -71,6 +68,14 @@ test.each([
 
 test.each([
   { name: '"no"', text: 'no' },
+  { name: '"yes"', text: 'yes' },
+  { name: '"Yes!"', text: 'Yes!' },
+  { name: '"YES."', text: 'YES.' },
+  { name: '"yes" in whitespace', text: '  yes \n' },
+  { name: '"yes" after the tag', text: '@clanker yes' },
+  { name: '"yes" after the tag and a comma', text: '@Clanker, yes!' },
+  { name: '"yes" after the tag and a colon', text: '@clanker: yes' },
+  { name: '"approved" in lower case', text: 'clanker approved' },
   { name: 'more than a "yes"', text: 'yes, but rename it' },
   { name: '"yes please"', text: 'yes please' },
   { name: '"ok"', text: 'ok' },
@@ -91,7 +96,8 @@ test.each([
 
 test('a tag holding what a pattern would read as syntax is matched as written', () => {
   expect(verdictOfText({ text: '@c.l+ 👍', tag: 'c.l+' })).toBe('approved');
-  expect(verdictOfText({ text: '@c.l+ yes', tag: 'c.l+' })).toBe('approved');
+  expect(verdictOfText({ text: 'c.l+ APPROVED', tag: 'c.l+' })).toBe('approved');
+  expect(verdictOfText({ text: '@c.l+ yes', tag: 'c.l+' })).toBeNull();
   expect(verdictOfText({ text: '@cxl 👍', tag: 'c.l+' })).toBeNull();
   expect(verdictOfText({ text: '@cllll 👍', tag: 'c.l+' })).toBeNull();
 });
@@ -109,8 +115,13 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
     readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'verdict', plan: 'plan' }],
   },
   {
-    name: 'a "yes" after a plan approves it',
-    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'Yes!' })],
+    name: 'a tagged "yes" after a plan approves nothing: it is a comment that answers the plan',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: '@clanker Yes!' })],
+    readings: [comment({ post: 'verdict', pendingPlan: 'plan' })],
+  },
+  {
+    name: 'a reply starting the APPROVED command after a plan approves it',
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'clanker APPROVED' })],
     readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
   },
   {
@@ -150,7 +161,7 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   },
   {
     name: 'a 👍 after an acknowledgement is a comment',
-    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'yes' }), agent({ post: 'ack', text: '🤖: Plan is approved, working on it...' }), person({ post: 'thumb', text: '👍' })],
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'clanker APPROVED' }), agent({ post: 'ack', text: '🤖: Plan is approved, working on it...' }), person({ post: 'thumb', text: '👍' })],
     readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }, comment({ post: 'thumb' })],
   },
   {
@@ -164,21 +175,6 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
       agent({ post: 'first plan', text: PLAN }), person({ post: 'no', text: '👎' }), agent({ post: 'next plan', text: '🤖: **Plan**\nDo that.' }), person({ post: 'yes', text: '👍🏻' }),
     ],
     readings: [{ kind: 'reply verdict', verdict: 'rejected', post: 'no', plan: 'first plan' }, { kind: 'reply verdict', verdict: 'approved', post: 'yes', plan: 'next plan' }],
-  },
-  {
-    name: "a 👍 of the account's own, untagged, where only its verdicts count, approves it",
-    posts: [agent({ post: 'plan', text: PLAN }), verdictOnly({ post: 'verdict', text: '👍' })],
-    readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }],
-  },
-  {
-    name: 'words that are no verdict, where only verdicts count, are nothing',
-    posts: [agent({ post: 'plan', text: PLAN }), verdictOnly({ post: 'words', text: 'a note to myself' })],
-    readings: [],
-  },
-  {
-    name: 'a verdict with no plan above it, where only verdicts count, is nothing',
-    posts: [verdictOnly({ post: 'thumb', text: '👍' })],
-    readings: [],
   },
   {
     name: "someone's 👍 that is not for the agent is nothing",
@@ -286,7 +282,7 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   },
   {
     name: 'a comment after a reply decided the plan answers none',
-    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: 'yes' }), person({ post: 'asked', text: '@clanker and this' })],
+    posts: [agent({ post: 'plan', text: PLAN }), person({ post: 'verdict', text: '👍' }), person({ post: 'asked', text: '@clanker and this' })],
     readings: [{ kind: 'reply verdict', verdict: 'approved', post: 'verdict', plan: 'plan' }, comment({ post: 'asked' })],
   },
   {

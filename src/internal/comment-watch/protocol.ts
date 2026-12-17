@@ -3,8 +3,10 @@
  * as one account, so what a post says is the only way to tell who wrote it:
  *
  *   an agent's post starts with 🤖:, and is never an order, whatever else it says;
- *   a post that tags the agent (`@clanker`) is for it, whoever wrote it; in a Google Doc, so is every other post of theirs;
- *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it;
+ *   a post is for the agent only where it says so: it tags the agent (`@clanker`), or mentions the agent's bot where the
+ *   place has one, whoever wrote it, a reply in a conversation the agent is in included; any other post is people talking;
+ *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it with 👍 or
+ *   `clanker APPROVED`; no "yes" approves anything;
  *   a post starting with the tag and a command in capitals, `clanker APPROVED` or `clanker COMPLETE`, is a command for the
  *   watch on every platform: it approves the pending plan, or settles the discussion after the agent's **Done**;
  *   a post that opens with the tag and `FEEDBACK: ` gives feedback explicitly, which the watch hands to skill refinement; it
@@ -74,10 +76,6 @@ export const isPlan = (text: string): boolean => isAgents(text) && !isAcknowledg
 /** Whether a post is the agent's **Done**: its words, after any opening, start with "- Done in". */
 export const isDone = (text: string): boolean => isAgents(text) && afterOpening(text).startsWith(DONE);
 
-/** Whether a reply approves the plan above it, where the place has no 👍: "yes", with nothing before it but the agent's tag. */
-export const isYes = (input: { readonly text: string; readonly tag: string }): boolean =>
-  new RegExp(`^(?:@${escaped(input.tag)}[\\s,:]+)?yes[.!]*$`, 'iu').test(input.text.trim());
-
 const escaped = (s: string) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
 
 /** The commands a person can give the watch on any platform: approve the pending plan, or settle the discussion after the agent's **Done**. */
@@ -141,7 +139,10 @@ const lastWordsAreAList = (lines: ReadonlyArray<string>): boolean => {
 export const isTagged = (input: { readonly text: string; readonly tag: string }): boolean =>
   new RegExp(`(?<![\\p{L}\\p{N}/@]|[\\p{L}\\p{N}]_)@${escaped(input.tag)}(?![\\p{L}\\p{N}]|[-_./@][\\p{L}\\p{N}])`, 'iu').test(ownWords(input.text));
 
-/** Whether text is for the agent where it has to say so: it tags the agent, or starts with a command, whose tag needs no @. */
+/**
+ * Whether text is for the agent by its words: it tags the agent, or starts with a command, whose tag needs no @. A place where
+ * the agent has a bot of its own also counts that place's mention of the bot, which only its source can read.
+ */
 export const isForTheAgent = (input: { readonly text: string; readonly tag: string }): boolean =>
   isTagged(input) || commandOf(input) !== null;
 
@@ -162,7 +163,7 @@ export const explicitFeedbackOf = (input: { readonly text: string; readonly tag:
   return marked !== null && marked[1]!.toLowerCase() === input.tag.toLowerCase() ? Option.some(marked[2]!.trimEnd()) : Option.none();
 };
 
-/** Whether a comment of theirs is for the agent, where it has to say so. An agent's post never is. */
+/** Whether a post is for the agent by its words (`isForTheAgent`). An agent's post never is. */
 export const isOrder = (input: { readonly text: string; readonly tag: string }): boolean =>
   !isAgents(input.text) && isForTheAgent(input);
 

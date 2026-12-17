@@ -533,3 +533,12 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** the Discord source turns the intent on itself, through the same API and the bot's own token, the
   first time a read finds it off, and records that it did.
 - **Belongs in:** skill-sync's Discord comment source (`src/internal/comment-watch/source/discord-channel/`).
+
+## Mutation checks run on throwaway CI branches
+- **By hand:** to show that a test catches the defect it guards, an agent commits a deliberate break to a branch of its
+  own (`ci/<change>-mutation-<what>`), pushes it, and reads the failing tests off its run, one branch per break. On
+  2026-12-17 the comment watch's explicit-tag rule was checked this way on every source.
+- **Should be:** each guarded rule declares its breaks and the tests that must fail; CI applies each break to a copy of
+  the source, requires those tests to fail, and keeps the copy out of what is built and published.
+- **Belongs in:** skill-sync's `jive:cicd:audit` script first; the shared pipeline (jive-sh/jive) once a second package
+  needs it, which changes what every Jive package runs and needs Alex's approval.

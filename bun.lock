@@ -28,7 +28,7 @@
       "dependencies": {
         "@jive-sh/workflow-platform": "2.5.0",
         "effect": "4.1.7",
-        "jive-agentic-workflow-skill-refinement": "0.6.0",
+        "jive-agentic-workflow-skill-refinement": "0.6.1",
       },
     },
   },
@@ -149,6 +149,6 @@
 
     "skill-sync-managed-runtime/effect": ["effect@4.1.7", "", {}, "sha512-8QUe2XO3auHF5r7+bfIDWxyXlLA0sso4Sia1QYP+vrYA7qb3sq1u2eJmhyXGmKc8yZ+TY2SNxPozeMdyKmWing=="],
 
-    "skill-sync-managed-runtime/jive-agentic-workflow-skill-refinement": ["jive-agentic-workflow-skill-refinement@0.6.0", "", { "peerDependencies": { "@jive-sh/workflow-platform": "^2.5.0", "effect": "^4.1.7" } }, "sha512-mj5xCAFZ4k9HDBDzdfx0qBtOOlf2IcujQ0e0l4oD0IP+idmMZlLQZaEOrAEzzT501z0Ss68JlBaeAK4xoOfUBQ=="],
+    "skill-sync-managed-runtime/jive-agentic-workflow-skill-refinement": ["jive-agentic-workflow-skill-refinement@0.6.1", "", { "peerDependencies": { "@jive-sh/workflow-platform": "^2.5.0", "effect": "^4.1.7" } }, "sha512-iXxmByKec1aOBLAanIUM7IeX63OPHpAavCBU8sKELrh0RvK0YTOYoKJbj2dwvE/l876uygQ75J3lYp5VqBWbqw=="],
   }
 }

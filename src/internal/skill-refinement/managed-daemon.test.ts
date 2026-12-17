@@ -237,8 +237,11 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     { provider: 'claude', account: '.claude-first', model: 'fixture-claude' },
     { provider: 'claude', account: '.claude', model: 'fixture-claude' },
   ] }));
-  // Both accounts signed in with room left; the first refuses every call for a usage limit, as a used-up account answers.
+  // Both accounts signed in with room left; the first refuses every call for a usage limit, as a used-up account answers,
+  // with a reset half a year off in Claude's words, so the clock never reaches it while the test runs.
   // Each call is logged as the account it ran on (its CLAUDE_CONFIG_DIR, none for the default account) and its request.
+  const reset = new Date(Date.now() + 182 * 24 * 60 * 60 * 1000);
+  const month = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][reset.getUTCMonth()];
   const claude = join(home, 'claude');
   writeFileSync(claude, [
     '#!/bin/sh',
@@ -247,7 +250,7 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     'account=${CLAUDE_CONFIG_DIR:-.claude}; account=${account##*/}',
     `printf '%s %s\\n' "$account" "$(cat)" >> "$HOME/calls"`,
     'usage=\'"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":6}\'',
-    `if [ "$account" = .claude-first ]; then printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets 6am (UTC)","total_cost_usd":0,'"$usage"'}'; exit 0; fi`,
+    `if [ "$account" = .claude-first ]; then printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets ${month} ${reset.getUTCDate()}, 6am (UTC)","total_cost_usd":0,'"$usage"'}'; exit 0; fi`,
     `printf '%s\\n' '{"is_error":false,"result":"answered on .claude","total_cost_usd":0.01,'"$usage"'}'`,
   ].join('\n'));
   chmodSync(claude, 0o700);
@@ -281,7 +284,7 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
       model: 'claude:.claude (fixture-claude)', inputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 4, outputTokens: 6, costUsd: 0.01,
     } } };
     expect(turn).toEqual({ runsOn: 'claude:.claude-first (fixture-claude), claude:.claude (fixture-claude)', first: answer, second: answer });
-    // The first account was asked first, and once: its refusal's reset keeps it skipped until 6am UTC.
+    // The first account was asked first, and once: its refusal's reset keeps it skipped until then.
     const calls = readFileSync(join(home, 'calls'), 'utf8').split('\n').filter((line) => / (first|second)$/.test(line));
     expect(calls).toEqual(['.claude-first first', '.claude first', '.claude second']);
   } finally {

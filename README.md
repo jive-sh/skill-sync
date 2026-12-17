@@ -211,7 +211,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The worker bundles the
   managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files.
   The bundled `jive-agentic-workflow-skill-refinement` is the version the jive-sh organization's server installs
-  (0.6.0), on `@jive-sh/workflow-platform` 2.5.0 (the server runs 2.5.1). The server matches the steps a worker offers
+  (0.6.1), on `@jive-sh/workflow-platform` 2.5.0 (the server runs 2.5.1). The server matches the steps a worker offers
   by workflow and step name, so a worker offering a step the server doesn't have has every take fail. The steps'
   generative calls go to the machine's inference subscriptions in the configured order, through the same selection as
   the local workflow (`src/internal/skill-refinement/managed-writer.ts`): a subscription either one finds limited, both

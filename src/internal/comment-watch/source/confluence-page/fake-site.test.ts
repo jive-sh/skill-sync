@@ -111,8 +111,11 @@ export class FakeSite implements ISiteSession {
       const page = [...this.pages.values()].find((p) => [...p.inline, ...p.footer].some((c) => c.id === m![2]));
       if (found === undefined || page?.status === 'draft') return notFound;
       if (body.version.number !== found.version + 1) return ok({ errors: [{ status: 409, title: 'Version must be incremented' }] }, 409);
+      if (body.resolved !== undefined && m[1] !== 'inline') return ok({ errors: [{ status: 400, title: 'Only an inline comment is resolved' }] }, 400);
       found.version = body.version.number;
-      found.storage = body.body.value;
+      // An update takes new words, a resolved state, or both (`UpdateInlineCommentModel`).
+      if (body.body !== undefined) found.storage = body.body.value;
+      if (body.resolved !== undefined) found.resolution = body.resolved ? 'resolved' : 'reopened';
       return ok({ id: found.id });
     }
     if (request.method === 'POST' && url.pathname === '/gateway/api/graphql') return ok(this.graphql(body));

@@ -111,3 +111,14 @@ export const MORE_REVIEWS = `query MoreReviews($id: ID!, $before: String!) { ${R
 export const MORE_REVIEW_COMMENTS = `query MoreReviewComments($id: ID!, $after: String!) { ${RATE_LIMIT} found: node(id: $id) { ... on PullRequestReview { comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ${REVIEW_COMMENT} } } } } }`;
 export const ADD_EYES = 'mutation AddEyes($id: ID!) { addReaction(input: { subjectId: $id, content: EYES }) { clientMutationId } }';
 export const REMOVE_EYES = 'mutation RemoveEyes($id: ID!) { removeReaction(input: { subjectId: $id, content: EYES }) { clientMutationId } }';
+
+/** A pull request's review threads, a page at a time: which one a line comment starts, and whether it is resolved. */
+export const ReviewThreads = Schema.NullOr(Schema.Struct({ pullRequest: Schema.NullOr(Schema.Struct({ reviewThreads: Schema.Struct({
+  pageInfo: After,
+  nodes: Schema.Array(Schema.Struct({ id: Schema.String, isResolved: Schema.Boolean, comments: Schema.Struct({ nodes: Schema.Array(Schema.Struct({ fullDatabaseId: RestId })) }) })),
+}) })) }));
+export const REVIEW_THREADS = `query ReviewThreads($owner: String!, $name: String!, $number: Int!, $after: String) { ${RATE_LIMIT} found: repository(owner: $owner, name: $name) {
+  pullRequest(number: $number) { reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved comments(first: 1) { nodes { fullDatabaseId } } } } }
+} }`;
+export const Resolved = Schema.Struct({ resolveReviewThread: Schema.NullOr(Schema.Struct({ thread: Schema.NullOr(Schema.Struct({ id: Schema.String, isResolved: Schema.Boolean })) })) });
+export const RESOLVE_THREAD = 'mutation ResolveThread($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }';

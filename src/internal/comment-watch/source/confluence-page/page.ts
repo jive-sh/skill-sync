@@ -48,6 +48,8 @@ export interface PageThread {
   readonly location: Location;
   /** An inline thread someone resolved: nothing in it is answered. */
   readonly resolved: boolean;
+  /** The version of its first post, which a change to it names the next of. */
+  readonly rootVersion: number;
   /** The highlighted text an inline thread is on. */
   readonly where: string | null;
   /** Its posts that hold words, oldest first. */
@@ -71,6 +73,7 @@ export const threadOf = (input: { readonly site: string; readonly location: Loca
     root: input.root.id,
     location: input.location,
     resolved: input.root.resolutionStatus === 'resolved',
+    rootVersion: input.root.version.number,
     where: input.root.properties?.inlineOriginalSelection ?? null,
     posts: [input.root, ...input.replies].map(post).filter((p) => p.text.trim() !== ''),
   };

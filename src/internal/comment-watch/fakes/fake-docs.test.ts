@@ -2,7 +2,7 @@
 import { FakeService } from './fake-fetch.test';
 
 interface FakePost { postId: string; content?: string; deleted?: boolean; author?: { displayName: string; me: boolean }; commentAction?: string }
-export interface FakeThread { commentId: string; anchorId?: string; headPost: FakePost; replies: FakePost[]; plainTextQuote?: string }
+export interface FakeThread { commentId: string; anchorId?: string; headPost: FakePost; replies: FakePost[]; plainTextQuote?: string; status?: 'OPEN' | 'RESOLVED' }
 interface FakeTab { id: string; title: string; anchors: Set<string>; children: FakeTab[] }
 
 const ORIGIN = 'https://docs.googleapis.com';
@@ -74,7 +74,7 @@ export class FakeGoogleDoc extends FakeService {
       documentId: DOCUMENT, title: this.title, revisionId: 'r1', suggestionsViewMode: 'SUGGESTIONS_INLINE',
       commentsViewMode: comments ? 'COMMENTS_VIEW_MODE_INCLUDED' : 'COMMENTS_VIEW_MODE_OMITTED',
       tabs: this.tabs.map((t) => this.tabJson({ tab: t, comments })),
-      ...(comments ? { comments: this.threads.map((t) => ({ ...t, status: 'OPEN' })) } : {}),
+      ...(comments ? { comments: this.threads.map((t) => ({ ...t, status: t.status ?? 'OPEN' })) } : {}),
     });
   }
 
@@ -107,6 +107,18 @@ export class FakeGoogleDoc extends FakeService {
   private one(r: Record<string, any>, replies: object[]): string | null {
     const content: string | undefined = r['addCommentReply']?.post?.content ?? r['updateCommentPost']?.content;
     if (content !== undefined && (content === '' || Buffer.byteLength(content) > 2048)) return 'content must be 1 to 2048 UTF-8 code units';
+    // "Required to be non-empty if commentAction is not RESOLVE or REOPEN" (`Post.content`): a reply can only resolve.
+    const action: string | undefined = r['addCommentReply']?.post?.commentAction;
+    if (r['addCommentReply'] !== undefined && action !== undefined) {
+      const thread = this.threads.find((t) => t.commentId === r['addCommentReply'].commentId);
+      if (thread === undefined) return 'no such comment';
+      if (action !== 'RESOLVE' && action !== 'REOPEN') return 'unknown comment action';
+      thread.status = action === 'RESOLVE' ? 'RESOLVED' : 'OPEN';
+      const post: FakePost = { postId: `p${this.next()}`, author: { displayName: 'The owner', me: true }, commentAction: action, ...(content === undefined ? {} : { content }) };
+      thread.replies.push(post);
+      replies.push({ addCommentReply: { post } });
+      return null;
+    }
     if (r['addCommentReply'] !== undefined) {
       const thread = this.threads.find((t) => t.commentId === r['addCommentReply'].commentId);
       if (thread === undefined) return 'no such comment';

@@ -4,7 +4,9 @@
  *
  *   an agent's post starts with 🤖:, and is never an order, whatever else it says;
  *   a post that tags the agent (`@clanker`) is for it, whoever wrote it; in a Google Doc, so is every other post of theirs;
- *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it.
+ *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it;
+ *   a post starting with the tag and a command in capitals, `clanker APPROVED` or `clanker COMPLETE`, is a command for the
+ *   watch on every platform: it approves the pending plan, or settles the discussion after the agent's **Done**.
  *
  * Nothing this posts or delivers holds the bare tag: on GitHub it notifies whoever has that login, and in a post it would be
  * an order to itself. All of it is pure.
@@ -14,6 +16,8 @@
 export const AGENT_PREFIX = '🤖:';
 /** What a plan's text starts with, after its opening. */
 export const PLAN = '**Plan**';
+/** What the agent's **Done**, the report of work it finished, starts with after its opening. */
+export const DONE = '- Done in ';
 /** What code posts, after the opening, where a plan is approved; it stays, and the agent's "Done in" is a reply of its own. */
 export const ACKNOWLEDGEMENT = 'Plan is approved, working on it...';
 /** What code shows on a comment as soon as it is queued, until it is answered: a reaction, or where there is none a reply. */
@@ -40,10 +44,16 @@ export const isAcknowledgement = (text: string): boolean =>
 /** Whether an agent wrote a post: one that starts with 🤖:, or is exactly another automation's "...". */
 export const isAgents = (text: string): boolean => text.trimStart().startsWith(AGENT_PREFIX) || text.trim() === SEEN_ELSEWHERE;
 
+/** The link an agent's post opens with, to what it answers, where it opens with one: on a place that doesn't thread replies. */
+export const openingOf = (text: string): string | null => {
+  const words = text.trimStart().slice(AGENT_PREFIX.length).trimStart();
+  return text.trimStart().startsWith(AGENT_PREFIX) && words.startsWith('https://') ? /^\S+/.exec(words)![0] : null;
+};
+
 /** An agent's words, without the 🤖: and, where it opens with one, the link to what it answers. */
 export const afterOpening = (text: string): string => {
   const words = text.trimStart().slice(AGENT_PREFIX.length).trimStart();
-  return text.trimStart().startsWith(AGENT_PREFIX) ? (words.startsWith('https://') ? words.replace(/^\S+\s*/, '') : words) : '';
+  return text.trimStart().startsWith(AGENT_PREFIX) ? (openingOf(text) !== null ? words.replace(/^\S+\s*/, '') : words) : '';
 };
 
 /** Whether a post is this watch's 👀 reply: one only it posts, and deletes. */
@@ -58,11 +68,27 @@ export const isReceipt = (text: string): boolean => isEyes(text) || text.trim() 
  */
 export const isPlan = (text: string): boolean => isAgents(text) && !isAcknowledgement(text) && afterOpening(text).split('\n').some((line) => line.startsWith(PLAN));
 
+/** Whether a post is the agent's **Done**: its words, after any opening, start with "- Done in". */
+export const isDone = (text: string): boolean => isAgents(text) && afterOpening(text).startsWith(DONE);
+
 /** Whether a reply approves the plan above it, where the place has no 👍: "yes", with nothing before it but the agent's tag. */
 export const isYes = (input: { readonly text: string; readonly tag: string }): boolean =>
   new RegExp(`^(?:@${escaped(input.tag)}[\\s,:]+)?yes[.!]*$`, 'iu').test(input.text.trim());
 
 const escaped = (s: string) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
+
+/** The commands a person can give the watch on any platform: approve the pending plan, or settle the discussion after the agent's **Done**. */
+export type Command = 'APPROVED' | 'COMPLETE';
+
+/**
+ * The command a post starts with, in its own words: the agent's tag in any case, with or without its @, then APPROVED or
+ * COMPLETE in capitals, as a word of its own. None for any other post, an agent's included.
+ */
+export const commandOf = (input: { readonly text: string; readonly tag: string }): Command | null => {
+  if (isAgents(input.text)) return null;
+  const match = /^\s*@?(\S+?)[\s,:]+(APPROVED|COMPLETE)(?![\p{L}\p{N}_])/u.exec(ownWords(input.text));
+  return match !== null && match[1]!.toLowerCase() === input.tag.toLowerCase() ? match[2] as Command : null;
+};
 
 /**
  * A comment's own words as Markdown shows them: no quoted line, no code (fenced, indented, in backticks, in `<code>` or
@@ -112,9 +138,13 @@ const lastWordsAreAList = (lines: ReadonlyArray<string>): boolean => {
 export const isTagged = (input: { readonly text: string; readonly tag: string }): boolean =>
   new RegExp(`(?<![\\p{L}\\p{N}/@]|[\\p{L}\\p{N}]_)@${escaped(input.tag)}(?![\\p{L}\\p{N}]|[-_./@][\\p{L}\\p{N}])`, 'iu').test(ownWords(input.text));
 
+/** Whether text is for the agent where it has to say so: it tags the agent, or starts with a command, whose tag needs no @. */
+export const isForTheAgent = (input: { readonly text: string; readonly tag: string }): boolean =>
+  isTagged(input) || commandOf(input) !== null;
+
 /** Whether a comment of theirs is for the agent, where it has to say so. An agent's post never is. */
 export const isOrder = (input: { readonly text: string; readonly tag: string }): boolean =>
-  !isAgents(input.text) && isTagged(input);
+  !isAgents(input.text) && isForTheAgent(input);
 
 /** Text with the agent's name in place of its tag, however the @ is written: what is posted, and what is delivered. */
 export const withoutTag = (input: { readonly text: string; readonly tag: string }): string =>

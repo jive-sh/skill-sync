@@ -440,3 +440,48 @@ test('a 👀 Google refused is tried again after the next read', async () => {
   expect(await find()).toEqual({ changed: 1, failed: [] });
   expect(said()).toEqual(['a question', '🤖: 👀']);
 });
+
+const settle = (source: ICommentSource, signal: Listing['settles'][number]) => Effect.runPromise(Effect.gen(() => source.settle(signal)));
+const DONE = '🤖: - Done in https://github.com/o/r/commit/0123. I renamed it.';
+
+test('a COMPLETE after the Done, whoever gives it, resolves the comment once, the way the editor does', async () => {
+  const { doc } = docPlace();
+  const source = on(doc, 't.1');
+  const read = reader(source);
+  await read();
+  const thread = doc.comment({ tab: 't.1', text: 'rename it' });
+  doc.replyTo(thread, { text: '🤖: **Plan**\n- I will rename it.' });
+  doc.replyTo(thread, { text: 'yes' });
+  const done = doc.replyTo(thread, { text: DONE });
+  // Google shows programs no reactions: only the text command settles a comment.
+  expect((await read()).settles).toEqual([]);
+  doc.replyTo(thread, { text: 'CLANKER COMPLETE', by: 'A reader' });
+  const { events, settles } = await read();
+  expect(events).toEqual([]);
+  expect(settles.map(({ said, open, discussion, conversation }) => ({ said, open, discussion, conversation }))).toEqual([
+    { said: 'clanker COMPLETE after the Done', open: null, discussion: `${thread.commentId}/${done.postId}`, conversation: thread.commentId },
+  ]);
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
+  expect(thread.status).toBe('RESOLVED');
+  expect(thread.replies.at(-1)).toMatchObject({ commentAction: 'RESOLVE', author: { me: true } });
+  expect(thread.replies.at(-1)!.content).toBeUndefined();
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'the comment was resolved already' });
+  expect(thread.replies.filter((p) => p.commentAction === 'RESOLVE')).toHaveLength(1);
+  expect((await read()).settles).toEqual([]);
+});
+
+test('a question after the Done leaves a COMPLETE open and the comment unresolved', async () => {
+  const { doc } = docPlace();
+  const source = on(doc, 't.1');
+  const read = reader(source);
+  await read();
+  const thread = doc.comment({ tab: 't.1', text: 'rename it' });
+  doc.replyTo(thread, { text: DONE });
+  doc.replyTo(thread, { text: 'and the date?' });
+  doc.replyTo(thread, { text: 'clanker COMPLETE' });
+  const { events, settles } = await read();
+  expect(events.map((e) => e.event.text)).toEqual(['and the date?']);
+  expect(settles.map((signal) => signal.open)).toEqual(['feedback after the Done has no answer yet']);
+  expect(await settle(source, settles[0]!)).toEqual({ open: 'feedback after the Done has no answer yet' });
+  expect(thread.status).toBeUndefined();
+});

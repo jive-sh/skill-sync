@@ -131,7 +131,7 @@ export const makeCommentWatch = (input: {
   }, TURN_LIMIT_MS);
   const deliver = keepGoing(DELIVER_WORKFLOW, 'targets to tell', () => Effect.gen(() => store.toDeliver()));
   const post = keepGoing(POST_WORKFLOW, 'posts to make', () => Effect.gen(() => store.toPost(now())));
-  const settle = keepGoing(SETTLE_WORKFLOW, 'completed plans', () => Effect.gen(() => store.settlements.pending()));
+  const settle = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(() => store.settlements.pending()));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
 
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
@@ -247,7 +247,7 @@ export const startCommentWatch = async (input: { readonly home: string; readonly
   const waiting = () => {
     void watch.deliver().catch(said('what was found could not be delivered'));
     void watch.post().catch(said('what was handed over could not be posted'));
-    void watch.settle().catch(said('a completed plan could not be settled'));
+    void watch.settle().catch(said('a discussion could not be settled'));
     void watch.reviewTitle().catch(said('a suggested title could not be reviewed'));
   };
   const turn = () => {

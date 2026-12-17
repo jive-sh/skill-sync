@@ -8,6 +8,7 @@ import { acknowledgementLine } from '../../protocol';
 import type { ICommentSource, Listing } from '../interface';
 import { GitHubPullRequestsSource, nextPage } from './impl';
 import { PLANS_A_QUERY } from './queries';
+import { KEPT_OPEN } from '../kept-open';
 
 const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor))));
 /** Shows 👀, with the events in `answered` taken as having a reply recorded, as the store keeps them. */
@@ -158,7 +159,7 @@ test('a poll costs 1 point, reads a pull request in full only when its updatedAt
   github.asked.length = 0;
   const quiet = await read();
   expect(github.asked.map((a) => ({ name: a.name, cost: a.cost, plans: a.variables.plans }))).toEqual([{ name: 'Poll', cost: 1, plans: [github.nodeId(plan)] }]);
-  expect(quiet.notes).toEqual(['1 point, 4000 left this hour; 0 of 10 pull requests read in full, 1 open plans checked']);
+  expect(quiet.notes).toEqual(['1 point, 4000 left this hour; 0 of 10 pull requests read in full, 1 plans and discussions checked for reactions']);
   github.asked.length = 0;
   github.now += 60;
   github.note({ on: 3, text: 'chatter' });
@@ -507,4 +508,57 @@ test('a reply in a line thread goes to its first comment, and in the conversatio
   for (const { event } of events) await Effect.runPromise(Effect.gen(() => source.reply(event, `🤖: - I answered the ${event.kind}.`)));
   expect(github.notes.filter((n) => n.body.startsWith('🤖: - I answered')).map((n) => ({ body: n.body, thread: n.thread })).sort((a, b) => a.body.localeCompare(b.body))).toEqual([{ body: '🤖: - I answered the comment.', thread: undefined }, { body: '🤖: - I answered the line comment.', thread: top.id }]);
   for (const { event } of events) expect((await Effect.runPromise(Effect.gen(() => source.thread(event)))).some((p) => p.text === `🤖: - I answered the ${event.kind}.` && p.mine)).toBe(true);
+});
+
+const settle = (source: ICommentSource, signal: Listing['settles'][number]) => Effect.runPromise(Effect.gen(() => source.settle(signal)));
+const DONE = '- Done in https://github.com/o/r/commit/0123. I renamed it.';
+
+test("in a review thread, anyone's 🎉 after the Done resolves the thread once, and the pull request stays open", async () => {
+  const { github, pull, read, source } = await setUp();
+  const top = github.note({ on: pull, text: '@clanker rename this', kind: 'line' });
+  // A 🎉 given before the Done is no fresh one.
+  github.react(top, 'HOORAY', 'a-reader');
+  github.now += 10;
+  const done = github.note({ on: pull, text: `🤖: ${DONE}`, kind: 'line', thread: top.id });
+  github.now += 10;
+  expect((await read()).settles).toEqual([]);
+  github.react(done, 'HOORAY', 'a-reader');
+  const { settles } = await read();
+  expect(settles.map(({ said, open, discussion }) => ({ said, open, discussion }))).toEqual([{ said: '🎉 on the Done', open: null, discussion: `${REPO}#${pull}/${top.id}/${github.nodeId(done)}` }]);
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the review thread' });
+  expect([...github.resolved]).toEqual([top.id]);
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'the review thread was resolved already' });
+  expect(github.asked.filter((a) => a.name === 'ResolveThread')).toHaveLength(1);
+  expect(github.pulls.find((p) => p.number === pull)!.open).toBe(true);
+});
+
+test("a question after the Done keeps a review thread open, whoever gives the COMPLETE", async () => {
+  const { github, pull, read, source } = await setUp();
+  const top = github.note({ on: pull, text: '@clanker rename this', kind: 'line' });
+  github.note({ on: pull, text: `🤖: ${DONE}`, kind: 'line', thread: top.id });
+  github.note({ on: pull, text: '@clanker and the other file?', kind: 'line', thread: top.id, by: 'a-reader' });
+  github.note({ on: pull, text: 'CLANKER COMPLETE', kind: 'line', thread: top.id });
+  const { settles } = await read();
+  expect(settles.map((signal) => signal.open)).toEqual(['feedback after the Done has no answer yet']);
+  expect(await settle(source, settles[0]!)).toEqual({ open: 'feedback after the Done has no answer yet' });
+  expect(github.resolved.size).toBe(0);
+});
+
+test("in a pull request's own conversation, a COMPLETE marks the comment the Done answers settled, and GitHub is left as it is", async () => {
+  const { github, pull, read, source } = await setUp();
+  const asked = github.note({ on: pull, text: '@clanker rename this' });
+  github.note({ on: pull, text: `🤖: ${github.url(asked)} **Plan**\n- I will rename it.` });
+  const approved = github.note({ on: pull, text: 'clanker APPROVED' });
+  github.now += 10;
+  const done = github.note({ on: pull, text: `🤖: ${github.url(approved)} ${DONE}` });
+  github.now += 10;
+  github.note({ on: pull, by: 'a-reader', text: 'Clanker COMPLETE' });
+  const listing = await read();
+  expect(kinds(listing)).toEqual(['comment', 'plan approved']);
+  expect(listing.settles.map(({ said, open, discussion }) => ({ said, open, discussion }))).toEqual([
+    { said: 'clanker COMPLETE after the Done', open: null, discussion: `${REPO}#${pull}/${github.nodeId(asked)}/${github.nodeId(done)}` },
+  ]);
+  const asking = github.asked.length;
+  expect(await settle(source, listing.settles[0]!)).toEqual({ settled: KEPT_OPEN });
+  expect(github.asked.length).toBe(asking);
 });

@@ -7,6 +7,7 @@ import type { Assignment, DispatchFlag } from '../dispatch/flag';
 import { SqliteSettlements } from './settlements';
 import { SqliteThreadTitles } from './titles';
 import { overlongTitle } from '../title';
+import { replyDurations, threeLinesOf, type ReplyTimeline } from '../workflow/reply-timing';
 import { titleLengthFailure } from '../style';
 import { keyOf, replyId, targetKey } from '../key';
 import { ACKNOWLEDGEMENT, asAgents, isPlan } from '../protocol';
@@ -70,6 +71,12 @@ const SCHEMA = [
     id TEXT PRIMARY KEY REFERENCES comment_posts (id), delivery TEXT NOT NULL REFERENCES comment_dispatches (delivery),
     read_key TEXT REFERENCES comment_reads (key), sending_at REAL NOT NULL
   )`,
+  // Since 0.31.10 the parts of a reply's time are frozen with it, in seconds, Read none where unknown. One frozen before has
+  // none, and keeps the three lines it was first tried with.
+  `CREATE TABLE IF NOT EXISTS comment_reply_durations (
+    id TEXT PRIMARY KEY REFERENCES comment_reply_times (id), read REAL, waiting REAL NOT NULL, agentic REAL NOT NULL,
+    posting REAL NOT NULL, total REAL NOT NULL
+  )`,
   `CREATE TABLE IF NOT EXISTS comment_reply_parts (
     id TEXT NOT NULL REFERENCES comment_reply_times (id), part INTEGER NOT NULL, post TEXT NOT NULL UNIQUE, url TEXT NOT NULL,
     PRIMARY KEY (id, part)
@@ -116,10 +123,14 @@ interface PostRow extends EventRow { readonly purpose: string; readonly posting_
 interface SentBackRow extends EventRow { readonly post_id: string; readonly reasons: string }
 interface DeliveryRow { readonly id: string; readonly target: string }
 interface TimingRow {
-  readonly assignment: Assignment;
   readonly key: string; readonly message_at: number | null; readonly eyes_at: number | null;
   readonly dispatched_at: number; readonly added_at: number; readonly found_at: number; readonly sending_at: number;
 }
+interface TimelineRow {
+  readonly assignment: Assignment; readonly key: string; readonly kind: string; readonly delivery: string | null;
+  readonly found_at: number; readonly message_at: number | null; readonly eyes_at: number | null; readonly added_at: number; readonly sending_at: number;
+}
+interface DurationsRow { readonly read: number | null; readonly waiting: number; readonly agentic: number; readonly posting: number; readonly total: number }
 
 const decodeKept = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(KeptPlace)));
 const decodeTarget = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
@@ -177,12 +188,27 @@ export class SqliteCommentStore implements ICommentStore {
         )
         WHERE p.id = ? AND p.purpose = 'reply' AND p.there_before IS NULL AND d.dispatched_at <= p.added_at
         ORDER BY d.rowid DESC LIMIT 1 ON CONFLICT (id) DO NOTHING`),
-      timing: db.query<TimingRow, [string]>(`
-        SELECT c.key, COALESCE(a.assignment, 'off') AS assignment, r.message_at, r.eyes_at, d.dispatched_at, p.added_at, c.found_at, t.sending_at
+      threeLines: db.query<TimingRow, [string]>(`
+        SELECT c.key, r.message_at, r.eyes_at, d.dispatched_at, p.added_at, c.found_at, t.sending_at
         FROM comment_reply_times t JOIN comment_posts p ON p.id = t.id JOIN comments c ON c.key = p.key
         JOIN comment_dispatches d ON d.delivery = t.delivery LEFT JOIN comment_reads r ON r.key = t.read_key
+        WHERE t.id = ?`),
+      timeline: db.query<TimelineRow, [string]>(`
+        SELECT c.key, c.kind, c.delivery, c.found_at, COALESCE(a.assignment, 'off') AS assignment, r.message_at, r.eyes_at, p.added_at, t.sending_at
+        FROM comment_reply_times t JOIN comment_posts p ON p.id = t.id JOIN comments c ON c.key = p.key LEFT JOIN comment_reads r ON r.key = t.read_key
         LEFT JOIN comment_routes cr ON cr.key = c.key LEFT JOIN comment_conversations a USING(conversation)
         WHERE t.id = ?`),
+      dispatchOf: db.query<{ dispatched_at: number }, [string]>('SELECT dispatched_at FROM comment_dispatches WHERE delivery = ?'),
+      // Each request for the comment: its delivery, and each delivery of a draft of a reply to it sent back to be redrafted.
+      requests: db.query<{ at: number }, [string, number]>(`SELECT d.dispatched_at AS at FROM comment_dispatches d WHERE d.delivery IN (
+          SELECT c.delivery FROM comments c WHERE c.key = ?1
+          UNION SELECT s.delivery FROM comment_posts draft JOIN comment_post_styles s ON s.id = draft.id WHERE draft.key = ?1 AND s.verdict = 'sent back'
+        ) AND d.dispatched_at <= ?2 ORDER BY d.dispatched_at`),
+      drafts: db.query<{ at: number }, [string, number]>(
+        "SELECT added_at AS at FROM comment_posts WHERE key = ? AND purpose = 'reply' AND added_at <= ? ORDER BY added_at, rowid"),
+      keepDurations: db.query<null, [string, number | null, number, number, number, number]>(
+        'INSERT INTO comment_reply_durations (id, read, waiting, agentic, posting, total) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
+      durations: db.query<DurationsRow, [string]>('SELECT read, waiting, agentic, posting, total FROM comment_reply_durations WHERE id = ?'),
       cursor: db.query<{ cursor: string | null }, [string]>('SELECT cursor FROM comment_sources WHERE source = ?'),
       known: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE key = ?'),
       insert: db.query<{ key: string }, [string, string, Found, string, string, string, string, string, string, string | null, string | null, number]>(
@@ -292,8 +318,10 @@ export class SqliteCommentStore implements ICommentStore {
           taken.push(row.key);
           if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
           if (event.discordPlan !== undefined) this.sql.keepPendingPlan.run(row.key, event.discordPlan);
+          this.settlements.place({ key: row.key, source, conversation: listed.conversation });
         }
       }
+      for (const signal of listing.settles) this.settlements.capture({ source, signal, at });
       const kept = this.kept(source);
       this.sql.moved.run(source, listing.cursor, at, JSON.stringify(listing.watched.map((read) => afterRead({ kept: kept.find((k) => k.id === read.id) ?? null, read, at }))));
       return taken;
@@ -320,17 +348,44 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *replyTiming({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError> {
-    const { first, row } = yield* this.attempt('record reply timing', () => ({
-      first: this.sql.freezeTiming.run(at, id).changes === 1,
-      row: this.sql.timing.get(id),
-    }));
+    const { frozen, timing } = yield* this.attempt('record reply timing', () => this.db.transaction(() => {
+      const first = this.sql.freezeTiming.run(at, id).changes === 1;
+      const row = first ? this.sql.timeline.get(id) : null;
+      const frozen = row === null ? null : { assignment: row.assignment, durations: replyDurations(this.timelineOf(row)) };
+      if (frozen !== null) {
+        const { maybeRead, waiting, agentic, posting, total } = frozen.durations;
+        this.sql.keepDurations.run(id, Option.getOrNull(maybeRead), waiting, agentic, posting, total);
+      }
+      return { frozen, timing: this.frozenTiming(id) };
+    }).immediate());
+    if (frozen !== null) yield* this.metrics.observeReply(frozen.assignment, frozen.durations);
+    return timing;
+  }
+
+  /** What a reply's times are worked out from: an approval's clock starts when the watch read it, and its Read ends as its work is requested. */
+  private timelineOf(row: TimelineRow): ReplyTimeline {
+    const approval = row.kind === 'plan approved';
+    const read = row.message_at === null || row.eyes_at === null ? null : { messageAt: row.message_at, eyesAt: row.eyes_at };
+    const firstRequest = row.delivery === null ? null : this.sql.dispatchOf.get(row.delivery)?.dispatched_at ?? null;
+    return {
+      startedAt: approval || read === null ? row.found_at : read.messageAt,
+      maybeReadEnd: approval ? Option.fromNullishOr(firstRequest) : read === null ? Option.none() : Option.some(read.eyesAt),
+      requests: this.sql.requests.all(row.key, row.added_at).map((r) => r.at),
+      drafts: this.sql.drafts.all(row.key, row.added_at).map((r) => r.at),
+      sendingAt: row.sending_at,
+    };
+  }
+
+  /** A reply's frozen times: the parts, or for one first tried before 0.31.10, the three lines it was tried with; none untimed. */
+  private frozenTiming(id: string): Option.Option<ReplyTiming> {
+    const kept = this.sql.durations.get(id);
+    if (kept !== null) return Option.some({ durations: { maybeRead: Option.fromNullishOr(kept.read), waiting: kept.waiting, agentic: kept.agentic, posting: kept.posting, total: kept.total } });
+    const row = this.sql.threeLines.get(id);
     if (row === null) return Option.none();
-    const timing: ReplyTiming = {
+    return Option.some(threeLinesOf({
       maybeRead: row.message_at === null || row.eyes_at === null ? Option.none() : Option.some({ key: row.key, messageAt: row.message_at, eyesAt: row.eyes_at }),
       dispatchedAt: row.dispatched_at, repliedAt: row.added_at, receivedAt: row.found_at, sendingAt: row.sending_at,
-    };
-    if (first) yield* this.metrics.observeReply(row.assignment, timing);
-    return Option.some(timing);
+    }));
   }
 
   *listingFailed({ source, why, plain, at }: { readonly source: Pick<ICommentSource, 'id' | 'settings'>; readonly why: string; readonly plain: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError> {

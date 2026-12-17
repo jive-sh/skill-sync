@@ -2,15 +2,17 @@
  * WHAT A CONVERSATION ASKS OF THE AGENT, decided one way for every place comments are left. A place only says what happened:
  * who wrote each post, its words, and the reactions people left on it. This rule then decides, the same everywhere:
  *
- *   a person's reply of "yes", 👍 or 👎 (any skin tone, alone or beside the agent's tag) is a verdict on the plan above it:
- *   the agent's last post before it, past any 👀, where that is a plan no earlier reply decided;
+ *   a person's reply of "yes", 👍 or 👎 (any skin tone, alone or beside the agent's tag), or one starting `clanker APPROVED`,
+ *   is a verdict on the plan above it: the agent's last post before it, past any 👀, where that is a plan no earlier reply
+ *   decided;
  *   a person's 👍 on the newest plan approves it and 👎 rejects it, unless a reply decided that plan; a bot's reaction never
  *   counts, nor does any other emoji, the agent's own 👀 included;
+ *   a post starting `clanker COMPLETE` is for the watch alone, never a comment (`settlement.ts` reads it);
  *   any other post for the agent is a comment.
  *
  * All pure.
  */
-import { isPlan, isReceipt, isYes } from './protocol';
+import { commandOf, isPlan, isReceipt, isYes } from './protocol';
 
 export type Verdict = 'approved' | 'rejected';
 /** The kind of event each verdict is. */
@@ -54,9 +56,12 @@ const EMOJI_VERDICTS: Readonly<Record<string, Verdict>> = { '👍': 'approved', 
 /** The verdict an emoji gives, whatever its skin tone; none for any other. */
 export const verdictOfEmoji = (emoji: string): Verdict | null => EMOJI_VERDICTS[emoji.replace(MODIFIERS, '').trim()] ?? null;
 
-/** The verdict a post's whole words give: "yes", 👍 or 👎, alone or with the agent's tag before or after; none for any other words. */
+/**
+ * The verdict a post's words give: "yes", 👍 or 👎, alone or with the agent's tag before or after, or the APPROVED command at
+ * its start; none for any other words.
+ */
 export const verdictOfText = (input: { readonly text: string; readonly tag: string }): Verdict | null => {
-  if (isYes(input)) return 'approved';
+  if (isYes(input) || commandOf(input) === 'APPROVED') return 'approved';
   const tag = new RegExp(`@${input.tag.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}[\\s,:]*`, 'giu');
   return verdictOfEmoji(input.text.replace(tag, ' ').trim());
 };
@@ -68,6 +73,7 @@ export const readConversation = <P>(input: { readonly posts: ReadonlyArray<Said<
   const decided = new Set<number>();
   posts.forEach((said, i) => {
     if (said.role !== 'order' && said.role !== 'verdict only') return;
+    if (commandOf({ text: said.text, tag: input.tag }) === 'COMPLETE') return;
     const verdict = verdictOfText({ text: said.text, tag: input.tag });
     if (verdict !== null) {
       const above = posts.slice(0, i).findLastIndex((p) => p.role === 'agent' && !isReceipt(p.text));

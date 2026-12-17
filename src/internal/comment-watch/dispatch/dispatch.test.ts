@@ -14,6 +14,7 @@ import { conversationKey } from './conversation';
 import { EXPERIMENT, OfrepDispatchFlag, type Assignment, type DispatchFlag } from './flag';
 import { ClaudeSession } from './native';
 import { send } from './send';
+import { timingFooter } from '../workflow/reply-timing';
 
 const folders: string[] = [];
 const connections: Database[] = [];
@@ -39,7 +40,7 @@ const open = (folder: string, flag?: DispatchFlag) => {
   const store = new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), flag);
   const take = (...events: SourceEvent[]) => run(() => store.take({
     source: source.id, at: 10, classify: () => 'queued',
-    listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false })) },
+    listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false, conversation: event.ref })), settles: [] },
   }));
   const prepare = async (key: string) => {
     const queue = (await run(() => store.toDeliver()))[0]!;
@@ -192,12 +193,17 @@ test.each(['native', 't3'] as const)('frozen %s durations emit once, with only b
     await Effect.runPromise(Effect.provideService(Effect.gen(() => store.replyTiming({ id, at })), Metric.CurrentMetricAttributes, { session: 'sensitive' }));
   }
   const samples = metrics(store);
-  expect(samples).toHaveLength(3);
-  for (const [name, sum] of [['read', 3], ['agentic', 12], ['total', 18]] as const) {
+  // Maple gets the numbers the footer shows, unrounded: from the comment at 9 s, Read 3 s to 👀, Waiting 3 s to the request at
+  // 15 s, Agentic 12 s to the draft at 27 s, and Total 19 s to the send at 28 s, posting's 1 s included.
+  const footer = timingFooter(Option.getOrThrow(await run(() => store.replyTiming({ id, at: 999 }))));
+  expect(footer).toBe('**Read**: 3s\n**Waiting**: 3s\n**Agentic**: 12s\n**Total**: 19s');
+  expect(samples).toHaveLength(4);
+  for (const [name, sum] of [['read', 3], ['waiting', 3], ['agentic', 12], ['total', 19]] as const) {
     const sample = samples.find((s) => s.id === `skill_sync.comment.${name}`);
     expect(sample?.type).toBe('Histogram');
     expect(sample?.attributes).toEqual({ experiment: EXPERIMENT, variant, unit: 's' });
     expect(sample?.state).toMatchObject({ sum, count: 1 });
+    expect(footer).toContain(`${sum}s`);
   }
 
   const requests: Array<{ path: string; type: string | null; data: string }> = [];

@@ -3,7 +3,9 @@ import { Database } from 'bun:sqlite';
 import { Effect, Option, Result } from 'effect';
 import type { IHeld } from '../held';
 import { keyOf } from '../key';
-import type { Listing, SourceEvent, Target } from '../source/interface';
+import type { Listing, SettleSignal, SourceEvent, Target } from '../source/interface';
+import { timingFooter } from '../workflow/reply-timing';
+import type { KeptSignal } from './interface';
 import { titleKey } from '../title';
 import type { NamedPlace } from '../watching';
 import { SqliteCommentStore } from './impl';
@@ -14,7 +16,7 @@ const event = (key: string, target: Target = A): SourceEvent => ({ key, kind: 'c
 const place: NamedPlace = { id: 'd', kind: 'google-doc', name: 'A Doc', link: 'https://example.invalid/d', missing: null, entries: [{ id: 't.1', name: 'A tab', link: 'https://example.invalid/d/t.1', missing: null, pulls: null, coveredBy: null }] };
 const settings: ReadonlyArray<NamedPlace> = [{ ...place, name: null, entries: place.entries.map((e) => ({ ...e, name: null })) }];
 const source = { id: 's', settings };
-const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false })), watched: [place], notes: [] });
+const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false, conversation: 'one' })), settles: [], watched: [place], notes: [] });
 const setUp = () => {
   const files = new Map<string, string>();
   const held: IHeld = { write: ({ name, text }) => { files.set(name, text); }, read: (name) => { const t = files.get(name); if (t === undefined) throw new Error(`no ${name}`); return t; }, remove: (name) => { files.delete(name); } };
@@ -34,7 +36,8 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   run(() => store.recordDispatch({ id: delivery.id, at: 9 }));
   run(() => store.recordTold({ id: delivery.id, at: 10 }));
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'first', at: 17 }));
-  const expected = Option.some({ maybeRead: Option.none(), receivedAt: 3, dispatchedAt: 5, repliedAt: 17, sendingAt: 21 });
+  // No 👀 time: the clock starts when the comment was found, at 3 s, and Read is unknown.
+  const expected = Option.some({ durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
   expect(run(() => store.replyTiming({ id, at: 21 }))).toEqual(expected);
   run(() => store.recordPosting({ id, thereBefore: [], at: 21 }));
   run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));
@@ -44,9 +47,96 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   const read = { key: 'b', messageAt: 1, eyesAt: 4 };
   run(() => restarted.recordRead(read));
   run(() => restarted.recordRead({ ...read, eyesAt: 122 }));
+  // From the comment at 1 s: Read 3 s to 👀 at 4 s, Waiting 1 s to the request at 5 s, Agentic 116 s to the draft, posting 2 s.
   expect(run(() => restarted.replyTiming({ id: second, at: 123 }))).toEqual(Option.some({
-    maybeRead: Option.some(read), receivedAt: 3, dispatchedAt: 5, repliedAt: 121, sendingAt: 123,
+    durations: { maybeRead: Option.some(3), waiting: 1, agentic: 116, posting: 2, total: 122 },
   }));
+});
+
+test('Agentic counts every draft, the ones sent back included, and Read, Waiting, Agentic and posting add up to Total', () => {
+  const { store } = setUp();
+  take(store, listing('1', 'a'), 1);
+  run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));
+  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
+  run(() => store.recordTold({ id: delivery.id, at: 5 }));
+  const draft = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - A draft.', at: 8 }));
+  run(() => store.recordStyle({ id: draft, style: { verdict: 'sent back', reasons: ['x'] }, at: 9 }));
+  const redraft = run(() => store.prepare({ target: A, events: [], sentBack: [draft], message: 'redraft', at: 11 }));
+  run(() => store.recordDispatch({ id: redraft.id, at: 12 }));
+  run(() => store.recordTold({ id: redraft.id, at: 12 }));
+  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 20 }));
+  const timing = run(() => store.replyTiming({ id, at: 23 }));
+  // Read 3; Waiting 2 to the request and 4 from the draft sent back to the redraft's; Agentic 3 and 8, one a draft; posting 3.
+  expect(timing).toEqual(Option.some({ durations: { maybeRead: Option.some(3), waiting: 6, agentic: 11, posting: 3, total: 23 } }));
+  const frozen = Option.getOrThrow(timing);
+  if (!('durations' in frozen)) throw new Error('a reply first tried now has its parts');
+  const { maybeRead, waiting, agentic, posting, total } = frozen.durations;
+  expect(Option.getOrThrow(maybeRead) + waiting + agentic + posting).toBe(total);
+});
+
+test('after an approval, Read runs from reading it to requesting its work, and is never unknown', () => {
+  const { store } = setUp();
+  take(store, listing('1', { ...event('approval'), kind: 'plan approved' }), 10);
+  const delivery = run(() => store.prepare({ target: A, events: ['approval'], sentBack: [], message: 'approved', at: 12 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 14 }));
+  run(() => store.recordTold({ id: delivery.id, at: 14 }));
+  const id = run(() => store.addPost({ key: 'approval', purpose: 'reply', text: '🤖: - Done in https://example.invalid/commit. It is done.', at: 30 }));
+  expect(run(() => store.replyTiming({ id, at: 31 }))).toEqual(Option.some({ durations: { maybeRead: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 } }));
+});
+
+test('a reply first tried before 0.31.10 keeps the three lines it was tried with, so a retry posts the same words', () => {
+  const { store, db } = setUp();
+  take(store, listing('1', 'a'), 3);
+  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
+  run(() => store.recordTold({ id: delivery.id, at: 5 }));
+  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 17 }));
+  // As 0.31.9 froze it: the reply's dispatch and send time, and no parts.
+  db.query('INSERT INTO comment_reply_times (id, delivery, read_key, sending_at) VALUES (?, ?, NULL, 21)').run(id, delivery.id);
+  expect(run(() => store.replyTiming({ id, at: 99 }))).toEqual(Option.some({ threeLines: { maybeRead: Option.none(), maybeAgentic: Option.some(12), maybeTotal: Option.some(18) } }));
+  expect(timingFooter(Option.getOrThrow(run(() => store.replyTiming({ id, at: 100 }))))).toBe('**Read**: unknown\n**Agentic**: 12s\n**Total**: 18s');
+});
+
+test('a settle signal is taken once with its listing, and its discussion is settled by one signal at most', () => {
+  const { store } = setUp();
+  const signal = (key: string): SettleSignal => ({ key, discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'https://example.invalid', said: '✅ on the Done', open: null });
+  const signalled = (cursor: string, ...keys: ReadonlyArray<string>): Listing => ({ ...listing(cursor), settles: keys.map(signal) });
+  take(store, signalled('1', 'first'));
+  take(store, signalled('2', 'first', 'second'));
+  expect(run(() => store.settlements.pending())).toEqual(['first', 'second']);
+  const first = Option.getOrThrow(run(() => store.settlements.get('first')));
+  expect(first).toEqual({ ...signal('first'), source: 's' });
+  expect(run(() => store.settlements.settledBy(first))).toEqual(Option.none());
+  run(() => store.settlements.finish({ key: 'first', outcome: 'closed it', settled: true, at: 3 }));
+  expect(run(() => store.settlements.get('first'))).toEqual(Option.none());
+  const second = Option.getOrThrow(run(() => store.settlements.get('second')));
+  expect(run(() => store.settlements.settledBy(second))).toEqual(Option.some('closed it'));
+  // Whatever runs or retries, the database holds a discussion to one settling signal.
+  expect(fails(() => store.settlements.finish({ key: 'second', outcome: 'closed it again', settled: true, at: 4 }))).toBe(true);
+  run(() => store.settlements.finish({ key: 'second', outcome: 'already settled: closed it', settled: false, at: 4 }));
+  expect(run(() => store.settlements.pending())).toEqual([]);
+});
+
+test('a discussion stays open while an event in its conversation wants a reply and has none', () => {
+  const { store } = setUp();
+  const signal: KeptSignal = { key: 'k', source: 's', discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'u', said: '✅ on the Done', open: null };
+  const other: Listing = { ...listing('2', 'elsewhere'), events: [{ event: event('elsewhere'), before: false, conversation: 'two' }] };
+  take(store, listing('1', 'a', { ...event('approval'), kind: 'plan approved' }, { ...event('rejected'), kind: 'plan rejected' }));
+  take(store, other);
+  const answer = (key: string) => {
+    const id = run(() => store.addPost({ key, purpose: 'reply', text: `🤖: - An answer to ${key}.`, at: 2 }));
+    run(() => store.recordPosted({ id, post: `posted ${key}`, url: `https://example.invalid/${key}`, at: 3 }));
+  };
+  expect(run(() => store.settlements.unfinished(signal))).toEqual(Option.some('https://example.invalid has no answer yet'));
+  answer('a');
+  expect(Option.isSome(run(() => store.settlements.unfinished(signal)))).toBe(true);
+  const acknowledged = run(() => store.addPost({ key: 'approval', purpose: 'acknowledgement', text: '🤖: Plan is approved, working on it...', at: 2 }));
+  run(() => store.recordPosted({ id: acknowledged, post: 'ack', url: 'https://example.invalid/ack', at: 3 }));
+  expect(Option.isSome(run(() => store.settlements.unfinished(signal)))).toBe(true);
+  answer('approval');
+  // A rejected plan wants no reply, and an unanswered comment in another conversation is not this one's.
+  expect(run(() => store.settlements.unfinished(signal))).toEqual(Option.none());
 });
 
 test('legacy delivery and posting records cannot supply missing timestamps', () => {
@@ -344,7 +434,7 @@ test('a style refusal leaves the comment unanswered until a reply is posted', ()
 test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the tables every source shares, once', () => {
   const { store, db, held } = setUp();
   const discord = (key: string, post: string, thread: string): SourceEvent => ({ ...event(key, B), post, ref: JSON.stringify({ channel: 'C', message: post, thread }) });
-  run(() => store.take({ source: 'discord', listing: { cursor: '1', events: [discord('starter', 'T1', 'T1'), discord('later', 'M2', 'T1'), discord('older', 'T2', 'T2')].map((e) => ({ event: e, before: false })), watched: [], notes: [] }, classify: () => 'queued', at: 1 }));
+  run(() => store.take({ source: 'discord', listing: { cursor: '1', events: [discord('starter', 'T1', 'T1'), discord('later', 'M2', 'T1'), discord('older', 'T2', 'T2')].map((e) => ({ event: e, before: false, conversation: e.post })), settles: [], watched: [], notes: [] }, classify: () => 'queued', at: 1 }));
   const posted = (key: string, text: string, post: string) => {
     const id = run(() => store.addPost({ key, purpose: 'reply', text, at: 2 }));
     run(() => store.recordPosted({ id, post, url: `https://example.invalid/${post}`, at: 3 }));

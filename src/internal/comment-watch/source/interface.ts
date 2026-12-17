@@ -3,7 +3,7 @@
  * only this; each kind of place is one implementation of it, in a folder of its own.
  */
 import { Data, Schema, type Effect, type Option } from 'effect';
-import type { CommentRead, ICommentStore, WatchStoreError } from '../store/interface';
+import type { CommentRead, WatchStoreError } from '../store/interface';
 import type { NamedPlace } from '../watching';
 
 /** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
@@ -97,11 +97,50 @@ export interface Listed {
   readonly event: SourceEvent;
   /** It was there before its place was first watched. */
   readonly before: boolean;
+  /** The source's own id for the conversation the event is in: a discussion settles only once every event in it is answered. */
+  readonly conversation: string;
+}
+
+/**
+ * A person's signal, after the agent's **Done**, that a discussion is settled, as its source read it: a fresh ✅ (🎉 on
+ * GitHub) on the discussion's first post or on that Done, or a post starting `clanker COMPLETE`. Whoever gave it, it counts.
+ */
+export interface SettleSignal {
+  /** Names this signal and no other, on every machine, so it is taken once. */
+  readonly key: string;
+  /** The source's own id for the discussion and the Done the signal follows: it is settled once, whatever signals it gets. */
+  readonly discussion: string;
+  /** The conversation the discussion is in, as its events name it (`Listed.conversation`). */
+  readonly conversation: string;
+  /** What its source needs to settle the discussion, which nothing else reads. */
+  readonly ref: string;
+  readonly target: Target;
+  /** Where a person sees the discussion. */
+  readonly url: string;
+  /** What the signal was, for the step's record: `✅ on the Done`, `clanker COMPLETE`. */
+  readonly said: string;
+  /** Why the discussion stayed open when the signal came; none where it could be settled. */
+  readonly open: string | null;
+}
+
+/** What settling a discussion did: what the source changed, or why the discussion stays open. */
+export type Settled = { readonly settled: string } | { readonly open: string };
+
+/**
+ * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reads the signals in its listing and carries
+ * out a settle. What settling changes (a thread closed, a comment resolved, nothing but the watch's record) is each source's
+ * own behaviour, rechecked inside it.
+ */
+export interface IConversationSettlement {
+  /** Settles the discussion a signal is for, after reading again whatever its change depends on; or says why it stays open. */
+  settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure>;
 }
 
 /** What a source found. It may give an event again, and gives each until its place no longer holds it: the store takes each once. */
 export interface Listing {
   readonly events: ReadonlyArray<Listed>;
+  /** Each settle signal it read, given again on later listings like an event: the store takes each once. */
+  readonly settles: ReadonlyArray<SettleSignal>;
   /** Where the next listing starts, which nothing but this source reads. */
   readonly cursor: string;
   /** Each place and each entry the settings name in it, by the names the service gives them now. */
@@ -158,37 +197,10 @@ export interface PreparedReply {
 /** How many of the service's own notices were removed, and why each that was not could not be. */
 export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
 
-/** A verified implementation and the receipt for its exact completion reply. */
-export interface CompletedPlan {
-  readonly verifiedPost?: string;
-  readonly key: string;
-  readonly source: string;
-  readonly target: Target;
-  readonly ref: string;
-  readonly post: string;
-  readonly marked: boolean;
-}
-
-/** One queued event and its posted replies, including any verified completion. */
-export interface ThreadActivity {
-  readonly kind: EventKind;
-  readonly url: string;
-  readonly event: string;
-  readonly message: string;
-  readonly reply: string | null;
-  readonly completion: string | null;
-  readonly marked: number | null;
-  readonly purpose: string | null;
-}
-
-/** Each source is also the conversations it holds, titles included (`IConversationTitles`). */
-export interface ICommentSource extends IConversationTitles {
+/** Each source is also the conversations it holds, their titles (`IConversationTitles`) and settlement (`IConversationSettlement`) included. */
+export interface ICommentSource extends IConversationTitles, IConversationSettlement {
   /** Revalidate a stored event against the current watch before handing off work. */
   authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
-  /** Ensure the bot's checkmark is on this plan. */
-  markPlan?(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure>;
-  /** Recheck current ownership, history and outstanding work before archiving. */
-  closePlanThread?(input: { plan: CompletedPlan; store: ICommentStore }): Effect.fn.Return<string, SourceFailure | WatchStoreError>;
   /** Names it in the store and in records: the same for as long as the settings name any of its places. */
   readonly id: string;
   /** Its places and their entries as the settings alone name them, for what no read has come to. */

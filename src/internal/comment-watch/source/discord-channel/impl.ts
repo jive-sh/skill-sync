@@ -13,11 +13,12 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
-import { afterOpening, EYES, isAcknowledgement, isPlan, isReceipt } from '../../protocol';
-import type { ICommentStore, WatchStoreError } from '../../store/interface';
-import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Verdict } from '../../verdicts';
+import { afterOpening, commandOf, EYES, isAcknowledgement, isDone, isPlan, isReceipt } from '../../protocol';
+import { readSettlement } from '../../settlement';
+import type { WatchStoreError } from '../../store/interface';
+import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Said, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type CompletedPlan, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
+import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
 import { titleKey, titleSuggestion, titleWords } from '../../title';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
@@ -26,7 +27,6 @@ import { proposalBody, updatesPlan } from './approval';
 import { replyParts } from './reply-parts';
 import { channelPermissions, DISCORD_PERMISSION, holds } from './permissions';
 import { discordLink, Snowflake, type DiscordChannelSettings } from './settings';
-import { checked, threadComplete } from './settlement';
 
 /** How far back a comment's conversation is read for the agent. */
 const CONVERSATION_DEPTH = 10;
@@ -49,6 +49,9 @@ const OpenPlan = Schema.Struct({ channel: Schema.String, message: Schema.String,
   updates: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 type OpenPlan = typeof OpenPlan.Type;
+/** A thread of the bot's with the agent's Done in it: the latest Done, and who had put ✅ on the message the thread was started on when the watch first saw that Done. */
+const Settling = Schema.Struct({ parent: Schema.String, done: Schema.String, checkedBefore: Schema.Array(Schema.String) });
+type Settling = typeof Settling.Type;
 const Cursor = Schema.fromJsonString(Schema.Struct({
   /** The newest message read in each watched channel: what is after it is new. */
   after: Schema.Record(Schema.String, Schema.String),
@@ -58,6 +61,8 @@ const Cursor = Schema.fromJsonString(Schema.Struct({
   looking: Schema.Array(Waiting),
   plans: Schema.optionalKey(Schema.Array(OpenPlan)),
   reactions: Schema.optionalKey(ReactionCursor),
+  /** Each thread of the bot's whose discussion a person can now settle, by its id. */
+  settling: Schema.optionalKey(Schema.Record(Schema.String, Settling)),
 }));
 type Cursor = (typeof Cursor)['Type'];
 const Ref = Schema.fromJsonString(Schema.Struct({
@@ -92,6 +97,8 @@ export class DiscordChannelSource implements ICommentSource {
   /** Comments whose 👀 was right when last shown, so the next listing looks at them no more. */
   private readonly settled = new Set<string>();
   private restored = false;
+  /** The likes the last listing had seen: one not among them is feedback no event holds yet. None before the first listing. */
+  private maybeSeenLikes: Option.Option<typeof ReactionCursor.Type> = Option.none();
 
   constructor(private readonly set: { readonly channels: ReadonlyArray<DiscordChannelSettings>; readonly tag: string }, private readonly api: DiscordApi) {
     this.settings = set.channels.map((c) => this.place({ channel: c.channel, found: null, missing: null, threads: null }));
@@ -109,7 +116,9 @@ export class DiscordChannelSource implements ICommentSource {
     const decided = new Map<string, SourceEvent | null>();
     const servers = new Map<string, Server>();
     const watched: NamedPlace[] = [];
-    const events: Listed[] = [];
+    const events: Array<Omit<Listed, 'conversation'>> = [];
+    const settles: SettleSignal[] = [];
+    const settling: Record<string, Settling> = {};
     const comments: Looked[] = [];
     let read = 0;
     let unreadable = 0;
@@ -132,6 +141,7 @@ export class DiscordChannelSource implements ICommentSource {
       if ('missing' in found) {
         if (was.after[channel] !== undefined) after[channel] = was.after[channel];
         for (const [thread, kept] of Object.entries(was.threads ?? {})) if (kept.parent === channel) threads[thread] = kept;
+        for (const [thread, kept] of Object.entries(was.settling ?? {})) if (kept.parent === channel) settling[thread] = kept;
         watched.push(this.place({ channel, found: null, missing: found.missing, threads: null }));
         continue;
       }
@@ -164,7 +174,7 @@ export class DiscordChannelSource implements ICommentSource {
       after[channel] = messages.at(-1)?.id ?? previous;
       // A reply among the same messages can decide a plan before reactions are considered.
       this.notePlans({ channel: found.channel, plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
-      for (const message of messages.filter((m) => isComment({ message: m, bot }))) {
+      for (const message of messages.filter((m) => isComment({ message: m, bot }) && !this.completes({ message: m, bot }))) {
         const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
         take(taken, found.channel);
       }
@@ -185,9 +195,13 @@ export class DiscordChannelSource implements ICommentSource {
             unreadable += 1;
             continue;
           }
+          if (this.completes({ message, bot })) continue;
           const taken = yield* this.threadComment({ message, thread, channel: found.channel, project, bot });
           take(taken, found.channel);
         }
+        const checked = yield* this.settleSignals({ thread, channel: found.channel, project, bot, newer: inThread, kept: was.settling?.[thread.id] });
+        settles.push(...checked.signals);
+        if (Option.isSome(checked.maybeKept)) settling[thread.id] = checked.maybeKept.value;
       }
     }
 
@@ -271,16 +285,19 @@ export class DiscordChannelSource implements ICommentSource {
     const looking = [...earlier, ...comments.filter((c) => !decided.has(c.key))];
     this.last = looking;
     this.settled.clear();
+    this.maybeSeenLikes = Option.some(reactions.cursor(stillWatched));
     const readChannels = this.set.channels.length - missing.length;
     return {
       events: events.flatMap((listed) => {
         const verdict = decided.get(listed.event.key);
         return verdict === undefined ? [listed] : verdict === null ? [] : [{ before: false, event: verdict }];
-      }),
+      }).map((listed) => ({ ...listed, conversation: conversationOf(Schema.decodeUnknownSync(Ref)(listed.event.ref)) })),
+      settles,
       cursor: JSON.stringify({
         after, threads, reactions: reactions.cursor(stillWatched),
         looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))],
         plans: [...plans.values()],
+        settling,
       } satisfies Cursor),
       watched,
       notes: [
@@ -629,73 +646,111 @@ export class DiscordChannelSource implements ICommentSource {
     return changed.id === thread && changed.name === suggested.suggestion ? { applied: true } : { declined: 'rename not confirmed' };
   }
 
-  private *planTarget(plan: CompletedPlan): Effect.fn.Return<{ channel: Channel; ref: Ref; bot: string }, SourceFailure> {
-    const decoded = Schema.decodeUnknownOption(Ref)(plan.ref);
-    const refused = new Refused({ service: 'Discord', reason: 'the original plan is outside this watch', status: null, plain: 'the plan target changed' });
-    const id = Schema.is(Snowflake);
-    if (Option.isNone(decoded)) return yield* Effect.fail(refused);
-    const ref = decoded.value;
-    if (!id(ref.channel) || !id(ref.message) || !id(plan.post) || ref.reactor !== undefined ||
-        (ref.thread !== undefined && ref.thread !== ref.channel)) return yield* Effect.fail(refused);
-    const channel = yield* this.api.channel(ref.channel);
-    const bot = yield* this.bot();
-    const parent = ref.thread === undefined ? channel.id : channel.parent_id;
-    if (channel.id !== ref.channel || !this.set.channels.some((c) => c.channel === parent && plan.target.kind === 'project' && c.project === plan.target.id) ||
-        (ref.thread === undefined ? channel.type !== 0 : channel.type !== 11 || channel.owner_id !== bot || !channel.thread_metadata)) {
-      return yield* Effect.fail(refused);
-    }
-    return { channel, ref, bot };
+  /** Whether a person's message is a COMPLETE: a command for the watch, which no agent is asked to answer. */
+  private completes(input: { readonly message: BaseMessage; readonly bot: string }): boolean {
+    return commandOf({ text: textOf({ message: input.message, bot: input.bot, tag: this.set.tag }), tag: this.set.tag }) === 'COMPLETE';
   }
 
-  *markPlan(plan: CompletedPlan): Effect.fn.Return<void, SourceFailure> {
-    const { ref, bot, channel } = yield* this.planTarget(plan);
-    const original = yield* this.api.message(ref);
-    const reply = yield* this.api.message({ channel: ref.channel, message: plan.post });
-    if (Option.isNone(original) || Option.isNone(reply) || original.value.id !== ref.message || original.value.channel_id !== ref.channel ||
-        original.value.author.id !== bot || !isPlan(original.value.content) || reply.value.id !== plan.post ||
-        reply.value.channel_id !== ref.channel || reply.value.author.id !== bot || reply.value.message_reference?.message_id !== ref.message) {
-      return yield* Effect.fail(this.gone(ref));
-    }
-    if (checked(original.value)) return;
-    if (channel.thread_metadata?.archived) return yield* Effect.fail(new Refused({
-      service: 'Discord', reason: 'the thread is already archived', plain: 'cannot add a checkmark to an archived thread', status: null,
+  /** Messages as the shared rules read them: the bot's replies are the agent's, a person's messages are for it, another bot's are no one's. */
+  private said(input: { readonly messages: ReadonlyArray<BaseMessage>; readonly bot: string }): ReadonlyArray<Said<ConversationPost>> {
+    return postsOf(input).map((post) => ({
+      post, reactions: [],
+      text: post.byBot ? wordsOf(post) : textOf({ message: post.first, bot: input.bot, tag: this.set.tag }),
+      role: post.byBot ? 'agent' : isPersons(post.first) ? 'order' : 'other',
     }));
-    yield* this.api.react({ ...ref, emoji: '✅', reacted: true });
   }
 
-  *closePlanThread({ plan, store }: { plan: CompletedPlan; store: ICommentStore }): Effect.fn.Return<string, SourceFailure | WatchStoreError> {
-    const { ref, channel, bot } = yield* this.planTarget(plan);
+  /** Who put ✅ on a message, the bot apart; Discord is asked only where the message shows someone's. */
+  private *checkedBy(input: { readonly message: BaseMessage; readonly bot: string }): Effect.fn.Return<ReadonlyArray<string>, SourceFailure> {
+    const { message, bot } = input;
+    const shown = (message.reactions ?? []).find((r) => r.emoji.id == null && r.emoji.name === CHECK);
+    if (shown === undefined || (shown.count ?? 0) <= (shown.me ? 1 : 0)) return [];
+    const users = new Set<string>();
+    for (const burst of (shown.count_details?.burst ?? 0) > 0 ? [false, true] : [false]) {
+      for (const user of yield* this.api.reactors({ channel: message.channel_id, message: message.id, emoji: CHECK, burst })) if (user.id !== bot) users.add(user.id);
+    }
+    return [...users];
+  }
+
+  /**
+   * What settles a thread of the bot's after the agent's latest Done, whoever gives it: a `clanker COMPLETE` after it, or a
+   * fresh ✅ on the Done or on the message the thread was started on. Discord dates no reaction, so a ✅ on that message
+   * counts only if it was not there when the watch first saw the Done.
+   */
+  private *settleSignals(input: {
+    readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string;
+    readonly newer: ReadonlyArray<Message>; readonly kept: Settling | undefined;
+  }): Effect.fn.Return<{ readonly signals: ReadonlyArray<SettleSignal>; readonly maybeKept: Option.Option<Settling> }, SourceFailure> {
+    const { thread, channel, project, bot, newer, kept } = input;
+    const from = newer.findLast((m) => m.author.id === bot && isDone(m.content))?.id ?? kept?.done;
+    if (from === undefined) return { signals: [], maybeKept: Option.none() };
+    const first = yield* this.api.message({ channel: thread.id, message: from });
+    if (Option.isNone(first)) return { signals: [], maybeKept: Option.none() };
+    const settlement = readSettlement({ posts: this.said({ messages: [first.value, ...yield* this.everyAfter({ channel: thread.id, after: from })], bot }), tag: this.set.tag });
+    if (settlement === null) return { signals: [], maybeKept: Option.none() };
+    const done = settlement.done.first;
+    const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
+    const onDone = yield* this.checkedBy({ message: done, bot });
+    const onStarter = Option.isSome(starter) ? yield* this.checkedBy({ message: starter.value, bot }) : [];
+    const checkedBefore = kept?.done === done.id ? kept.checkedBefore : onStarter;
+    const ref = JSON.stringify({ channel: thread.id, message: done.id, thread: thread.id } satisfies Ref);
+    const url = this.link({ channel, at: thread.id, message: done.id });
+    const signal = (given: { readonly id: string; readonly said: string }): SettleSignal => ({
+      key: this.keyOf({ channel: thread.id, message: `settle/${given.id}` }), discussion: `${thread.id}/${done.id}`, conversation: thread.id,
+      ref, target: { kind: 'project', id: project }, url, said: given.said, open: settlement.open,
+    });
+    return {
+      signals: [
+        ...onDone.map((user) => signal({ id: `${done.id}/${user}`, said: '✅ on the Done' })),
+        ...onStarter.filter((user) => !checkedBefore.includes(user)).map((user) => signal({ id: `${thread.id}/${user}`, said: '✅ on the first post' })),
+        ...settlement.commands.map((post) => signal({ id: post.first.id, said: `${this.set.tag} COMPLETE after the Done` })),
+      ],
+      maybeKept: Option.some({ parent: channel.id, done: done.id, checkedBefore }),
+    };
+  }
+
+  /**
+   * Closes the bot's own thread a discussion is in, after reading it again: one archived already is settled, and a locked one,
+   * one with a plan, unanswered feedback or a like no listing has seen after the Done, or one that changed meanwhile stays open.
+   * Discord has no conditional archive, so the thread is read again right before the request, on every retry too.
+   */
+  *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
+    const ref = yield* this.refOf(signal);
     const thread = ref.thread;
-    if (!thread) return 'marked in channel';
-    if (channel.thread_metadata?.archived) return 'already archived';
-    if (channel.thread_metadata?.locked) return 'left locked thread alone';
+    const outside = new Refused({ service: 'Discord', reason: 'the discussion is in no thread of the bot\'s under a watched channel', status: null, plain: 'the discussion is in no thread of the bot\'s' });
+    if (thread === undefined || thread !== ref.channel || !Schema.is(Snowflake)(thread)) return yield* Effect.fail(outside);
+    const channel = yield* this.api.channel(thread);
+    const bot = yield* this.bot();
+    const parent = channel.parent_id;
+    const metadata = channel.thread_metadata;
+    if (channel.id !== thread || channel.type !== 11 || channel.owner_id !== bot || !parent || metadata === undefined ||
+        !this.set.channels.some((c) => c.channel === parent && signal.target.kind === 'project' && c.project === signal.target.id)) return yield* Effect.fail(outside);
+    if (metadata.archived) return { settled: 'the thread was closed already' };
+    if (metadata.locked) return { open: 'the thread is locked, and is left as it is' };
     const messages = yield* this.everyAfter({ channel: thread, after: thread });
-    // Likes do not change last_message_id. Check even those outside the rotating history window without advancing it.
-    const cursor = yield* store.cursorOf(this.id);
-    if (Option.isNone(cursor)) return 'left open without a watch cursor';
-    // Find commits events with its cursor. Read events second so a newly seen like cannot escape both checks.
-    const activity = yield* store.settlements.discordThread(thread);
-    if (!threadComplete({ messages, activity, bot, thread, plan: ref.message })) return 'left open for other work';
-    const was = yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
-    const reactions = new DiscordReactions(this.api, bot, was.reactions);
-    yield* reactions.read({ channel: thread, parent: channel.parent_id!, through: '0', newer: messages });
-    if ((yield* reactions.remaining(new Set([ref.message]))).length > 0) return 'left open for new feedback';
-    // Discord has no conditional archive. Check fresh metadata immediately before every PATCH, including retries.
-    const latest = (yield* this.planTarget(plan)).channel;
-    const metadata = latest.thread_metadata;
-    const last = messages.at(-1)!;
-    if (metadata?.archived) return 'already archived';
-    // Use the post's Discord time, not the later time a lost receipt was recovered on this machine.
-    if (!metadata || metadata.locked || latest.parent_id !== channel.parent_id || latest.last_message_id !== last.id ||
-        metadata.archive_timestamp !== channel.thread_metadata?.archive_timestamp ||
-        !last.timestamp || !(Date.parse(metadata.archive_timestamp) <= Date.parse(last.timestamp))) {
-      return 'left open after the thread changed';
+    const starter = yield* this.api.message({ channel: parent, message: thread });
+    const settlement = readSettlement({ posts: this.said({ messages: [...Option.toArray(starter), ...messages], bot }), tag: this.set.tag });
+    if (settlement === null) return { open: 'the Done is no longer in the thread' };
+    if (settlement.open !== null) return { open: settlement.open };
+    // A like doesn't change the thread's last message. One the last listing had not seen is feedback no event holds yet.
+    if (Option.isNone(this.maybeSeenLikes)) return yield* Effect.fail(new ServiceUnavailable({ service: 'Discord', reason: 'no listing since the daemon started', plain: 'the watch has not read Discord since it started' }));
+    const likes = new DiscordReactions(this.api, bot, this.maybeSeenLikes.value);
+    yield* likes.read({ channel: thread, parent, through: '0', newer: messages });
+    if ((yield* likes.remaining(new Set())).length > 0) return { open: 'a like after the Done waits for an answer' };
+    const latest = yield* this.api.channel(thread);
+    const current = latest.thread_metadata;
+    const last = messages.at(-1);
+    if (current?.archived) return { settled: 'the thread was closed already' };
+    // The last post's Discord time, not when this machine saw it: a thread reopened after it was changed by someone.
+    if (last === undefined || current === undefined || current.locked || latest.parent_id !== parent || latest.last_message_id !== last.id ||
+        current.archive_timestamp !== metadata.archive_timestamp || !last.timestamp || !(Date.parse(current.archive_timestamp) <= Date.parse(last.timestamp))) {
+      return { open: 'the thread changed while it was checked' };
     }
     const closed = yield* this.api.archive(thread);
     if (closed.id !== thread || closed.thread_metadata?.archived !== true) return yield* Effect.fail(new Refused({
       service: 'Discord', reason: 'archive was not confirmed', plain: 'the thread may still be open', status: null,
     }));
-    return 'archived';
+    return { settled: 'closed the thread' };
   }
 
   /** A legacy reference can predate a thread the bot started on that message. Never start one for such a reference. */
@@ -804,6 +859,12 @@ export class DiscordChannelSource implements ICommentSource {
     };
   }
 }
+
+/** ✅, which settles a discussion. */
+const CHECK = '✅';
+
+/** The conversation an event is in: its thread, or where it has none, the reply chain it ends or the message itself. */
+const conversationOf = (ref: Ref): string => ref.thread ?? ref.root ?? ref.message;
 
 /** A conversation in a thread has the thread's name as its title, under the thread's id. */
 const conversationTitleOf = ({ ref, name, givenByWatch }: { ref: Ref; name: Channel['name']; givenByWatch: boolean }) =>

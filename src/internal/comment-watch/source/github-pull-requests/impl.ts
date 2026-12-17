@@ -7,7 +7,10 @@ import type { HttpClient } from 'effect/http';
 import type { RepositoryAuthor } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { isAgents, isOrder } from '../../protocol';
+import { readSettlement } from '../../settlement';
+import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { readConversations, updated, type Conversations, type PullRef } from './conversations';
@@ -61,7 +64,8 @@ export class GitHubPullRequestsSource implements ICommentSource {
   private readonly authors: ReadonlyArray<string>;
   /** Each open pull request as it was last read in full, by node id. */
   private readonly read = new Map<string, Read>();
-  private openPlans: ReadonlyArray<string> = [];
+  /** The posts whose reactions every poll reads: open plans, and each discussion's Done and first post. */
+  private polled: ReadonlyArray<string> = [];
   private eyes: Conversations['eyes'] = [];
 
   constructor(private readonly set: { readonly pairs: ReadonlyArray<RepositoryAuthor>; readonly tag: string }, deps: { readonly client: HttpClient.HttpClient; readonly signIn: ISignIn }) {
@@ -74,7 +78,7 @@ export class GitHubPullRequestsSource implements ICommentSource {
   *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
     const was = Option.isNone(cursor) ? { since: {}, open: {} } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const spent: Spent = { cost: 0, remaining: null };
-    const plans = this.openPlans;
+    const plans = this.polled;
     const poll = q.pollQuery({ repositories: this.repositories, authors: this.authors, pairs: this.set.pairs, plans: plans.slice(0, q.PLANS_A_QUERY) });
     const asked = yield* this.ask(poll.query, poll.variables, spent);
     const me = (yield* this.part(q.Viewer, asked.data['viewer'])).login;
@@ -125,11 +129,12 @@ export class GitHubPullRequestsSource implements ICommentSource {
 
     const said = readConversations({ pulls: [...this.read.values()], me, tag: this.set.tag });
     const saidLast = readConversations({ pulls: closed, me, tag: this.set.tag });
-    this.openPlans = said.openPlans;
+    this.polled = [...new Set([...said.openPlans, ...said.settling])];
     this.eyes = [...said.eyes, ...saidLast.eyes];
     const keptOpen = Object.entries(was.open).filter(([, pair]) => unread.has(pair));
     return {
-      events: [...said.events, ...saidLast.events].map((event) => ({ event, before: false })),
+      events: [...said.events, ...saidLast.events].map(({ event, conversation }) => ({ event, before: false, conversation })),
+      settles: [...said.settles, ...saidLast.settles],
       cursor: JSON.stringify({ since, open: Object.fromEntries([...keptOpen, ...[...open.values()].map((p) => [p.id, p.pair] as const)]) } satisfies (typeof Cursor)['Type']),
       watched: repositories.map(({ repository, found, missing }) => this.place({
         repository, name: found?.nameWithOwner ?? repository, link: found?.url ?? `https://github.com/${repository}`, missing,
@@ -143,7 +148,7 @@ export class GitHubPullRequestsSource implements ICommentSource {
           };
         },
       })),
-      notes: [`${spent.cost} point${spent.cost === 1 ? '' : 's'}${spent.remaining === null ? '' : `, ${spent.remaining} left this hour`}; ${changed.length + closed.length} of ${open.size} pull requests read in full, ${plans.length} open plans checked`],
+      notes: [`${spent.cost} point${spent.cost === 1 ? '' : 's'}${spent.remaining === null ? '' : `, ${spent.remaining} left this hour`}; ${changed.length + closed.length} of ${open.size} pull requests read in full, ${plans.length} plans and discussions checked for reactions`],
     };
   }
 
@@ -178,6 +183,38 @@ export class GitHubPullRequestsSource implements ICommentSource {
   /** GitHub posts nothing of its own in a conversation when a comment is answered. */
   *removeNotices(): Effect.fn.Return<Removed, SourceFailure> {
     return { removed: 0, failed: [] };
+  }
+
+  /**
+   * Resolves the review thread a discussion is, and leaves the pull request open. A discussion in the pull request's own
+   * conversation is a comment, which GitHub cannot resolve, so it is only marked settled. Read again first: a thread resolved
+   * already is settled, and a plan or unanswered feedback after the Done leaves it open.
+   */
+  *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
+    const ref = yield* this.refOf(signal);
+    if (ref.thread === null) return yield* keptOpen.settle(signal);
+    const posts = yield* this.thread(signal);
+    const said = posts.map((p) => ({ post: p, text: p.text, reactions: [], role: p.mine && isAgents(p.text) ? 'agent' as const : isOrder({ text: p.text, tag: this.set.tag }) ? 'order' as const : 'other' as const }));
+    const settlement = readSettlement({ posts: said, tag: this.set.tag });
+    if (settlement === null) return { open: 'the Done is no longer in the review thread' };
+    if (settlement.open !== null) return { open: settlement.open };
+    const [owner, name] = ref.repository.split('/') as [string, string];
+    const spent: Spent = { cost: 0, remaining: null };
+    for (let after: string | null = null; ;) {
+      const asked: Asked = yield* this.ask(q.REVIEW_THREADS, { owner, name, number: ref.pull, after }, spent);
+      const found: typeof q.ReviewThreads.Type = yield* this.part(q.ReviewThreads, asked.data['found'] ?? null);
+      const page = found?.pullRequest?.reviewThreads;
+      if (page === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${ref.repository}#${ref.pull}: ${NOT_THERE}`, status: 404, plain: NOT_THERE }));
+      const thread = page.nodes.find((t) => t.comments.nodes.some((c) => String(c.fullDatabaseId) === ref.thread));
+      if (thread !== undefined) {
+        if (thread.isResolved) return { settled: 'the review thread was resolved already' };
+        const resolved = yield* this.part(q.Resolved, (yield* this.ask(q.RESOLVE_THREAD, { id: thread.id }, spent)).data);
+        if (resolved.resolveReviewThread?.thread?.isResolved !== true) return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: 'the review thread was not confirmed resolved', plain: 'GitHub did not confirm the thread is resolved' }));
+        return { settled: 'resolved the review thread' };
+      }
+      if (!page.pageInfo.hasNextPage || page.pageInfo.endCursor === null) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `review thread ${ref.thread} is not on ${ref.repository}#${ref.pull}`, status: 404, plain: 'the review thread is no longer on the pull request' }));
+      after = page.pageInfo.endCursor;
+    }
   }
 
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {

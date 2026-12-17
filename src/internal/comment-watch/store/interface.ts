@@ -1,6 +1,6 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
-import type { CompletedPlan, ICommentSource, Listed, Listing, SourceEvent, SuggestedTitle, Target, ThreadActivity } from '../source/interface';
+import type { ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
 import type { WorkerReport } from '../worker';
 import type { Run } from './dispatch';
 import type { Delivery } from '../t3';
@@ -30,13 +30,27 @@ export interface CommentRead {
   readonly eyesAt: number;
 }
 
-export interface ReplyTiming {
-  readonly maybeRead: Option.Option<CommentRead>;
-  readonly dispatchedAt: number;
-  readonly repliedAt: number;
-  readonly receivedAt: number;
-  readonly sendingAt: number;
+/** How long a reply took, in seconds: Read, Waiting, Agentic and posting add up to Total. */
+export interface ReplyDurations {
+  /** From the comment to 👀 on it, or from reading an approval to starting its work; none where the comment's time or 👀 is unknown. */
+  readonly maybeRead: Option.Option<number>;
+  /** Time no agent was working on it: after Read, up to each request to an agent. */
+  readonly waiting: number;
+  /** Every draft an agent wrote for it, those sent back included: the time leading up to each. */
+  readonly agentic: number;
+  /** From the reply's own draft to sending it: its style check and posting. */
+  readonly posting: number;
+  /** From the comment, or the reading of an approval, to sending the reply. */
+  readonly total: number;
 }
+
+/**
+ * What a reply's footer shows, frozen at its first send so a retry posts the same words. A reply first tried before 0.31.10
+ * keeps the three lines it was tried with, Read, Agentic and Total, each `unknown` where it was.
+ */
+export type ReplyTiming =
+  | { readonly durations: ReplyDurations }
+  | { readonly threeLines: { readonly maybeRead: Option.Option<number>; readonly maybeAgentic: Option.Option<number>; readonly maybeTotal: Option.Option<number> } };
 
 /** One confirmed message of a split reply. Its words stay only in the held draft. */
 export interface PartReceipt {
@@ -80,12 +94,22 @@ export interface SentBack {
 
 type Taken = Pick<ICommentSource, 'id' | 'settings'>;
 
+/** A settle signal as the watch keeps it: with the source that gave it. */
+export interface KeptSignal extends SettleSignal {
+  readonly source: string;
+}
+
 export interface ISettlements {
+  /** The signals not yet acted on, oldest first, by key. */
   pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
-  get(key: string): Effect.fn.Return<Option.Option<CompletedPlan>, WatchStoreError>;
-  marked(input: { plan: CompletedPlan; at: number }): Effect.fn.Return<void, WatchStoreError>;
-  finish(input: { plan: CompletedPlan; at: number; outcome: string }): Effect.fn.Return<void, WatchStoreError>;
-  discordThread(thread: string): Effect.fn.Return<ReadonlyArray<ThreadActivity>, WatchStoreError>;
+  /** A signal not yet acted on; none once it is. */
+  get(key: string): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError>;
+  /** What settled the signal's discussion already; none while it is not settled. */
+  settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
+  /** Why the watch's own records keep the discussion open: an event in its conversation that wants a reply and has none; none where every one has one. */
+  unfinished(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
+  /** Ends a signal with what became of it, once; one that settled its discussion is the one signal that ever does. */
+  finish(input: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 }
 
 export interface IThreadTitles {

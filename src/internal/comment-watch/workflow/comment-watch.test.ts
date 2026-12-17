@@ -19,6 +19,7 @@ import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied 
 import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
 import type { ICommentSource } from '../source/interface';
+import { KEPT_OPEN } from '../source/kept-open';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
 
@@ -73,6 +74,12 @@ const RENAME_PLAN = '**Plan**\n- I will rename the tab.';
 const SUGGEST_TITLE = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text.';
 const KEPT = 'kept: its source does not change this title';
 const TOO_LONG = 'The suggested title has 5 words. Shorten it to 3 or fewer words or omit the title and resubmit.';
+/** One run of Settle plan, waited for until every settle signal has its outcome. */
+const settleAll = async (folder: string, watch: Watch) => {
+  await watch.settle();
+  await until('every settle signal acted on', () => rows<{ n: number }>(folder, 'SELECT COUNT(*) AS n FROM comment_settle_signals WHERE finished_at IS NULL')[0]!.n === 0);
+  await idle(watch, 'Settle plan');
+};
 /** One run of Review thread title, waited for until every suggestion has its outcome. */
 const reviewTitles = async (folder: string, watch: Watch) => {
   await watch.reviewTitle();
@@ -927,7 +934,7 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   const { task, thread, run } = slackTask(key);
   const other = { ...event, key: keyOf({ of: 'another', id: key }), kind: 'comment' as const, text: 'Keep this request.' };
   const takeOther = () => Effect.runPromise(Effect.gen(() => first.store.take({ source: 'other',
-    listing: { ...listing, events: [{ event: other, before: false }] }, classify: () => 'queued', at: 2 })));
+    listing: { ...listing, events: [{ event: other, before: false, conversation: other.ref }] }, classify: () => 'queued', at: 2 })));
   await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, classify: () => 'queued', at: 1 })));
   if (stage === 'recovery') {
     await deliver(first);
@@ -964,7 +971,7 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   expect(await Effect.runPromise(Effect.gen(() => next.store.toDeliver()))).toEqual([]);
 }, 60_000);
 
-test('Slack settles only the claimed worker’s posted result, recovering lost post and checkmark responses across restarts', async () => {
+test('Slack posts only the claimed worker’s result, recovering a lost post across a restart, and a person settles it once, leaving it open', async () => {
   const slack = new FakeSlack();
   const folder = folderFor();
   const told = new FakeT3();
@@ -1032,8 +1039,6 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   expect(told.woken.at(-1)!.message).toContain('owning topical thread owner');
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
 
-  const checks = slack.reactors({ ts: plan, name: 'white_check_mark' });
-  checks.add('UOTHER');
   const handed = await Effect.runPromise(handOver({
     store: first.watch.store, sources: [first.source], tag: TAG, now: () => Date.now() / 1000,
   })({ key, text: done }));
@@ -1045,8 +1050,6 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   const completion = slack.messages.at(-1)!.ts;
   expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: ' + verified });
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
-  await first.watch.settle();
-  expect([...checks]).toEqual(['UOTHER']);
   await stop(first.watch);
 
   ahead += 61;
@@ -1058,25 +1061,29 @@ test('Slack settles only the claimed worker’s posted result, recovering lost p
   ]);
   expect(await second.watch.reply({ key, text: done })).toHaveProperty('posted');
   expect(slack.posts).toHaveLength(3);
-  const before = slack.requests.length;
-  slack.faults.push({ on: (r) => r.url.endsWith('/reactions.add'), does: 'lost' });
-  await second.watch.settle();
-  await until('lost checkmark', () => ended(folder, 'Mark plan') === 1);
-  await idle(second.watch, 'Settle plan');
-  expect([...checks]).toEqual(['UOTHER', 'UAGENT']);
-  expect(rows(folder, 'SELECT * FROM comment_settlements')).toEqual([]);
+  // The workflow never adds a ✅ of its own: the Done settles nothing until a person says so, and a ✅ on the plan is no signal.
+  const onPlan = slack.reactors({ ts: plan, name: 'white_check_mark' });
+  onPlan.add('UOTHER');
+  await find(folder, second.watch);
+  await settleAll(folder, second.watch);
+  expect(rows(folder, 'SELECT * FROM comment_settle_signals')).toEqual([]);
+  const onDone = slack.reactors({ ts: completion, name: 'white_check_mark' });
+  onDone.add('UOTHER');
+  await find(folder, second.watch);
+  await settleAll(folder, second.watch);
   await stop(second.watch);
-
+  // A restart takes no signal twice, and another person's fresh ✅ on the request finds the discussion settled already.
   const third = await start();
-  await third.watch.settle();
-  await until('recorded checkmark', () => ended(folder, 'Check thread') === 1);
-  await idle(third.watch, 'Settle plan');
-  await third.watch.settle();
-  expect(rows(folder, 'SELECT work_id FROM comment_settlements WHERE finished_at IS NOT NULL')).toEqual([{ work_id: key }]);
-  const writes = slack.requests.slice(before).filter((r) => r.method !== 'GET' && !r.url.endsWith('/auth.test'));
-  expect(writes.map((r) => new URL(r.url).pathname)).toEqual(['/api/reactions.add']);
-  expect(await writes[0]!.json()).toEqual({ channel: CHANNEL, timestamp: plan, name: 'white_check_mark' });
-  expect([...approval]).toEqual(['UPERSON']);
+  await find(folder, third.watch);
+  const onRequest = slack.reactors({ ts: root, name: 'white_check_mark' });
+  onRequest.add('UPERSON');
+  await find(folder, third.watch);
+  await settleAll(folder, third.watch);
+  expect(rows(folder, 'SELECT said, outcome, settled FROM comment_settle_signals ORDER BY rowid')).toEqual([
+    { said: '✅ on the Done', outcome: KEPT_OPEN, settled: 1 },
+    { said: '✅ on the first post', outcome: `already settled: ${KEPT_OPEN}`, settled: 0 },
+  ]);
+  expect([[...onPlan], [...onDone], [...onRequest], [...approval]]).toEqual([['UOTHER'], ['UOTHER'], ['UPERSON'], ['UPERSON']]);
   slack.say({ thread_ts: root, text: 'What about the next tab?' });
   await find(folder, third.watch);
   expect(told.woken.at(-1)!.message).toContain('What about the next tab?');

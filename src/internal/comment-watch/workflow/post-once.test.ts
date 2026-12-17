@@ -19,7 +19,7 @@ const setUp = async () => {
   const held: IHeld = { write: ({ name, text }) => { files.set(name, text); }, read: (name) => files.get(name)!, remove: (name) => { files.delete(name); } };
   const store = new SqliteCommentStore(new Database(':memory:'), held);
   const event = { key: 'a'.repeat(24), kind: 'line comment' as const, post: 'line:102', target: { kind: 'pull request' as const, url: 'u' }, ref: JSON.stringify({ repository: 'some-owner/some-repo', pull: 1, thread: String(place.github.notes.find((n) => n.body.includes('a question'))!.id) }), url: 'u', title: 't', text: 'x', where: null, conversation: null, opening: null, acknowledgementLine: null };
-  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { ...listing, events: [{ event, before: false }] }, classify: () => 'queued', at: 0 })));
+  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { ...listing, events: [{ event, before: false, conversation: event.ref }] }, classify: () => 'queued', at: 0 })));
   let now = 1000;
   const id = Effect.runSync(Effect.gen(() => store.addPost({ key: event.key, purpose: 'acknowledgement', text: '🤖: an answer', at: now })));
   const make = () => Effect.runPromise(Effect.result(postOnce({ sources: [source], store, now: () => now })(id)));

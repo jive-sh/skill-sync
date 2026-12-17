@@ -3,12 +3,13 @@ import { Effect, Option, Result, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
 import { keyOf } from '../../key';
 import { EYES_REPLY, isAgents, isEyes, isOrder, isReceipt } from '../../protocol';
-import { readConversation, VERDICT_KIND, type Reading } from '../../verdicts';
+import { readConversation, VERDICT_KIND, type Reading, type Said } from '../../verdicts';
+import { readSettlement } from '../../settlement';
 import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi } from '../http-api';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
@@ -99,11 +100,20 @@ export class GoogleDocSource implements ICommentSource {
 
     const tabOf = threadTabs({ doc, known: was.threads });
     const events: Listed[] = [];
+    const settles: SettleSignal[] = [];
     for (const thread of doc.comments ?? []) {
       const tab = tabOf.get(thread.commentId);
       const listed = tab === undefined ? undefined : covering.get(tab);
       if (tab === undefined || listed === undefined) continue;
       const posts = postsOf(thread);
+      const project = this.set.tabs.find((t) => t.tab === listed)!.project;
+      const ref = JSON.stringify({ commentId: thread.commentId } satisfies (typeof Ref)['Type']);
+      // Google's APIs show no reactions on comments, so only a COMPLETE settles one; a resolved comment is settled already.
+      const settlement = thread.status === 'RESOLVED' ? null : readSettlement({ posts: this.said(posts), tag: this.set.tag });
+      for (const { post } of settlement?.commands ?? []) settles.push({
+        key: keyOf({ of: this.id, id: `settle/${thread.commentId}/${post.postId}` }), discussion: `${thread.commentId}/${settlement!.done.post.postId}`, conversation: thread.commentId,
+        ref, target: { kind: 'project', id: project }, url: this.url(tab), said: `${this.set.tag} COMPLETE after the Done`, open: settlement!.open,
+      });
       for (const reading of this.readingsOf(posts)) {
         // Google's APIs show no reactions on comments, so every verdict here is a reply.
         if (reading.kind === 'reaction verdict') continue;
@@ -111,10 +121,10 @@ export class GoogleDocSource implements ICommentSource {
         if (this.isReplied(posts, i)) continue;
         const plan = reading.kind === 'reply verdict' ? reading.plan.post : undefined;
         const id = `${thread.commentId}/${post.postId}`;
-        events.push({ before: false, event: {
+        events.push({ before: false, conversation: thread.commentId, event: {
           key: keyOf({ of: this.id, id }), post: id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment', title: title(tab), where: thread.plainTextQuote ?? null,
-          text: (plan ?? post).content ?? '', ref: JSON.stringify({ commentId: thread.commentId } satisfies (typeof Ref)['Type']), url: this.url(tab),
-          target: { kind: 'project', id: this.set.tabs.find((t) => t.tab === listed)!.project }, opening: null, acknowledgementLine: null,
+          text: (plan ?? post).content ?? '', ref, url: this.url(tab),
+          target: { kind: 'project', id: project }, opening: null, acknowledgementLine: null,
           conversation: posts.slice(0, i + 1).filter((p) => !isReceipt(p.content ?? '')).map((p) => ({ author: isAgents(p.content ?? '') ? 'agent' : p.author?.displayName ?? 'someone anonymous', text: p.content ?? '' })),
         } });
       }
@@ -128,6 +138,7 @@ export class GoogleDocSource implements ICommentSource {
     };
     return {
       events,
+      settles,
       cursor: JSON.stringify({
         covered: Object.fromEntries(covering),
         threads: Object.fromEntries([...tabOf].filter(([, tab]) => covering.has(tab))),
@@ -195,14 +206,33 @@ export class GoogleDocSource implements ICommentSource {
    * anyone else's is for the agent where it tags it. What an agent wrote from another account is no one's.
    */
   private readingsOf(posts: ReadonlyArray<Post>): ReadonlyArray<Reading<{ readonly post: Post; readonly i: number }>> {
-    return readConversation({
-      tag: this.set.tag,
-      posts: posts.map((post, i) => {
-        const text = post.content ?? '';
-        const role = post.author?.me === true ? (isAgents(text) ? 'agent' : 'order') : isOrder({ text, tag: this.set.tag }) ? 'order' : 'other';
-        return { post: { post, i }, role, text, reactions: [] };
-      }),
+    return readConversation({ tag: this.set.tag, posts: this.said(posts) });
+  }
+
+  /** Who wrote each post of a thread, as `readingsOf` says. */
+  private said(posts: ReadonlyArray<Post>): ReadonlyArray<Said<{ readonly post: Post; readonly i: number }>> {
+    return posts.map((post, i) => {
+      const text = post.content ?? '';
+      const role = post.author?.me === true ? (isAgents(text) ? 'agent' : 'order') : isOrder({ text, tag: this.set.tag }) ? 'order' : 'other';
+      return { post: { post, i }, role, text, reactions: [] };
     });
+  }
+
+  /**
+   * Resolves the comment a COMPLETE was given in, the way the Docs editor does: a reply that only resolves it. Read again
+   * first: one resolved already is settled, and a plan or unanswered feedback after the Done leaves it open.
+   */
+  *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
+    const doc = yield* this.read();
+    const { commentId } = yield* this.refOf(signal);
+    const thread = (doc.comments ?? []).find((t) => t.commentId === commentId);
+    if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
+    if (thread.status === 'RESOLVED') return { settled: 'the comment was resolved already' };
+    const settlement = readSettlement({ posts: this.said(postsOf(thread)), tag: this.set.tag });
+    if (settlement === null) return { open: 'the Done is no longer in the comment' };
+    if (settlement.open !== null) return { open: settlement.open };
+    yield* this.batch({ requests: [{ addCommentReply: { commentId, post: { commentAction: 'RESOLVE' } } }] });
+    return { settled: 'resolved the comment' };
   }
 
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {

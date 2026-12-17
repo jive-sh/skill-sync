@@ -2,7 +2,6 @@ import { afterAll, expect, test } from 'bun:test';
 import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { replyId } from '../../key';
 import { changeSettings, readSettings } from '../../settings';
 import { watchedPlace, watchingLines } from '../../watched';
 import { afterRead } from '../../watching';
@@ -10,6 +9,7 @@ import { replaceSlackTokens, slackBotOf } from './bot';
 import { readSlackTokens, saveSlackTokens } from './credentials';
 import { CHANNEL, FakeSlack, MENTION, tokens } from './fake-slack.test';
 import { isSlackChannel, slackChannelOfLink } from './settings';
+import { KEPT_OPEN } from '../kept-open';
 
 const root = path.join(import.meta.dir, '../../../../../.synctest', 'slack-' + crypto.randomUUID());
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -19,12 +19,13 @@ const setup = () => {
   const file = path.join(root, crypto.randomUUID());
   let source = slack.source(file);
   let cursor = Option.none<string>();
-  const read = async () => {
+  const list = async () => {
     const listing = await run(() => source.newSince(cursor));
     cursor = Option.some(listing.cursor);
-    return listing.events.map((l) => l.event);
+    return listing;
   };
-  return { slack, source, read, restart: (project = 'project') => { source = slack.source(file, project); return source; } };
+  const read = async () => (await list()).events.map((l) => l.event);
+  return { slack, source, list, read, restart: (project = 'project') => { source = slack.source(file, project); return source; } };
 };
 
 test('Slack accepts copied channel links, message links, web client URLs and bare public or private channel IDs', () => {
@@ -166,7 +167,7 @@ const plan = '🤖: **Plan**\n- I will rename the tab.';
 
 test.each([
   { is_member: false }, { is_archived: true }, { is_mpim: true }, { is_im: true }, { id: 'COTHER' },
-])('Slack checks current bot access before reconciliation, retry and settlement: %j', async (change) => {
+])('Slack checks current bot access before reconciliation and retry: %j', async (change) => {
   const { slack, source, read } = setup();
   await read();
   slack.say({ text: MENTION + ' rename' });
@@ -175,15 +176,13 @@ test.each([
   slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
   const decision = (await read())[0]!;
   const receipt = await run(() => source.reply(decision, '🤖: - I renamed the tab.'));
-  const completed = { ...decision, post: receipt.post, source: source.id, marked: false, verifiedPost: replyId(decision.key, receipt.text) };
   const before = slack.requests.length;
   Object.assign(slack.channel, change);
   const refused = async <A, E>(action: () => Effect.fn.Return<A, E>) =>
     expect(Result.isFailure(await Effect.runPromise(Effect.result(Effect.gen(action))))).toBe(true);
   await refused(() => source.thread(decision));
   await refused(() => source.reply(decision, receipt.text));
-  await refused(() => source.markPlan(completed));
-  expect(slack.requests.slice(before).map((r) => new URL(r.url).pathname)).toEqual(Array(3).fill('/api/conversations.info'));
+  expect(slack.requests.slice(before).map((r) => new URL(r.url).pathname)).toEqual(Array(2).fill('/api/conversations.info'));
 });
 
 test('Slack checks membership between thread pages and before retrying a rate-limited read', async () => {
@@ -410,34 +409,32 @@ test('an older page is revisited even when no new top-level message appears', as
   expect((await read()).map((e) => e.text)).toEqual(['@clanker in an old thread']);
 });
 
-test.each(['yes', 'reaction'])('a verified %s approval marks only the specific Slack plan and keeps its thread open', async (approval) => {
-  const { slack, source, read } = setup();
+test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('after the Done anyone’s %s settles the thread, which stays open, and the watch adds no ✅', async (given) => {
+  const { slack, source, list, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
   const event = (await read())[0]!;
   await run(() => source.reply(event, plan));
-  const original = slack.messages.at(-1)!.ts;
-  if (approval === 'yes') slack.say({ text: 'yes', thread_ts: root });
-  else slack.reactors({ ts: original, name: '+1' }).add('UPERSON');
+  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
   const decision = (await read())[0]!;
   expect(decision.kind).toBe('plan approved');
-  const receipt = await run(() => source.reply(decision, '🤖: - I renamed the tab.'));
-  await run(() => source.reply(event, plan + ' Again.'));
-  const completed = { ...decision, post: receipt.post, source: source.id, marked: false, verifiedPost: replyId(decision.key, receipt.text) };
-  for (const index of [slack.messages.findIndex((m) => m.ts === original), slack.messages.length - 2]) {
-    const kept = slack.messages[index]!;
-    slack.messages[index] = { ...kept, blocks: [], text: kept.text + ' Edited.' };
-    expect(Result.isFailure(await Effect.runPromise(Effect.result(Effect.gen(() => source.markPlan(completed)))))).toBe(true);
-    slack.messages[index] = kept;
-  }
-  expect(slack.requests.some((r) => r.url.endsWith('/reactions.add'))).toBe(false);
-  await run(() => source.markPlan(completed));
-  await run(() => source.markPlan(completed));
-  const writes = slack.requests.filter((r) => r.url.endsWith('/reactions.add'));
-  expect(writes).toHaveLength(1);
-  expect(await writes[0]!.json()).toEqual({ channel: CHANNEL, timestamp: original, name: 'white_check_mark' });
-  expect(slack.posts).toHaveLength(3);
-  expect(slack.requests.some((r) => r.url.includes('archive'))).toBe(false);
-  const missing = await Effect.runPromise(Effect.result(Effect.gen(() => source.markPlan({ ...completed, post: 'other' }))));
-  expect(Result.isFailure(missing)).toBe(true);
+  // Someone's ✅ on the request before the Done is no fresh one.
+  slack.reactors({ ts: root, name: 'white_check_mark' }).add('UOTHER');
+  await run(() => source.reply(decision, `🤖: - Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.`));
+  const done = slack.messages.at(-1)!.ts;
+  expect((await list()).settles).toEqual([]);
+  if (given === '✅ on the Done') slack.reactors({ ts: done, name: 'white_check_mark' }).add('UOTHER');
+  if (given === '✅ on the first post') slack.reactors({ ts: root, name: 'white_check_mark' }).add('UPERSON');
+  if (given === 'COMPLETE') slack.say({ text: 'Clanker COMPLETE', thread_ts: root, user: 'UOTHER' });
+  const { events, settles } = await list();
+  expect(events).toEqual([]);
+  expect(settles.map(({ said, open, discussion }) => ({ said, open, discussion }))).toEqual([
+    { said: given === 'COMPLETE' ? 'clanker COMPLETE after the Done' : given, open: null, discussion: `TONE/${CHANNEL}/${root}/${done}` },
+  ]);
+  expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: KEPT_OPEN });
+  expect(slack.requests.some((r) => r.url.endsWith('/reactions.add') || r.url.includes('archive'))).toBe(false);
+  // Given again on the next read, a signal is the same one, and an answered follow-up still reaches the agent.
+  expect((await list()).settles.map((signal) => signal.key)).toEqual(settles.map((signal) => signal.key));
+  slack.say({ text: 'And the next tab?', thread_ts: root });
+  expect((await read()).map((e) => e.text)).toEqual(['And the next tab?']);
 });

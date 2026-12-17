@@ -21,6 +21,8 @@ const CommentThread = Schema.Struct({
   headPost: Post,
   replies: Schema.optionalKey(Schema.Array(Post)),
   plainTextQuote: Schema.optionalKey(Schema.String),
+  /** `OPEN` or `RESOLVED`. */
+  status: Schema.optionalKey(Schema.String),
 });
 export type CommentThread = typeof CommentThread.Type;
 

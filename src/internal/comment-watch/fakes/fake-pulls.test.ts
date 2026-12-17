@@ -16,6 +16,8 @@ export class FakeGitHub extends FakeService {
   readonly accounts = new Set(['An-Author', 'Another-Author']);
   readonly pulls: Pull[] = [];
   readonly notes: Note[] = [];
+  /** The review threads resolved, by their first comment's id. */
+  readonly resolved = new Set<number>();
   /** The operations asked of GraphQL, oldest first, with what each cost. */
   readonly asked: Array<{ readonly name: string; readonly cost: number; readonly variables: any }> = [];
   /** GitHub's clock, unix seconds: a test moves it. */
@@ -55,7 +57,7 @@ export class FakeGitHub extends FakeService {
   edit(note: Note, text: string): void { note.body = text; this.touch(note.pull); }
   close(number: number): void { this.at(number).open = false; this.touch(number); }
   /** Someone reacts. It changes no pull request's `updatedAt`. */
-  react(note: Note, content: 'THUMBS_UP' | 'THUMBS_DOWN' | 'HEART' | 'EYES', by: string = ACCOUNT): Reaction {
+  react(note: Note, content: 'THUMBS_UP' | 'THUMBS_DOWN' | 'HEART' | 'EYES' | 'HOORAY', by: string = ACCOUNT): Reaction {
     this.ids += 1;
     const reaction = { id: `REA_${this.ids}`, content, user: by, at: this.now };
     note.reactions.push(reaction);
@@ -137,6 +139,18 @@ export class FakeGitHub extends FakeService {
     if (name === 'MoreComments') return ok({ found: { comments: this.comments(Number(v.id.slice(3)), 100, v.before) } });
     if (name === 'MoreReviews') return ok({ found: { reviews: this.reviews(Number(v.id.slice(3)), 30, v.before) } });
     if (name === 'MoreReviewComments') return ok({ found: { comments: this.lines(Number(v.id.split('_')[1]), 100, v.after) } });
+    if (name === 'ReviewThreads') {
+      const pull = this.pulls.find((p) => p.number === v.number && p.repo.toLowerCase() === `${v.owner}/${v.name}`.toLowerCase());
+      if (pull === undefined) return ok({ found: null });
+      const roots = this.notes.filter((n) => n.kind === 'line' && n.pull === pull.number && n.thread === undefined && !n.pending);
+      return ok({ found: { pullRequest: { reviewThreads: this.after(roots.map((n) => ({ id: `PRRT_${n.id}`, isResolved: this.resolved.has(n.id), comments: { nodes: [{ fullDatabaseId: String(n.id) }] } })), 100, v.after ?? null) } } });
+    }
+    if (name === 'ResolveThread') {
+      const root = this.notes.find((n) => `PRRT_${n.id}` === v.id);
+      if (root === undefined) return { data: { resolveReviewThread: null }, errors: [{ type: 'NOT_FOUND', path: ['resolveReviewThread'], message: 'Could not resolve to a node.' }] };
+      this.resolved.add(root.id);
+      return ok({ resolveReviewThread: { thread: { id: v.id, isResolved: true } } });
+    }
     const subject = this.noteNode(v.id);
     if (subject === undefined) return { data: { addReaction: null }, errors: [{ type: 'NOT_FOUND', path: ['addReaction'], message: 'Could not resolve to a node.' }] };
     if (name === 'AddEyes' && this.eyes(subject) === 0) this.react(subject, 'EYES');

@@ -348,12 +348,34 @@ daemon never deletes it.
   Anyone in the thread can follow up without tagging it again. The bot ignores earlier messages when the watch
   starts and ignores bots. Only the author of the request a plan answers can approve it with “yes” or 👍.
   A follow-up can have its own plan and requester. A typed verdict takes precedence over reactions in the
-  same read. Among simultaneous reactions, a person’s 👎 overrides 👍. **Comment watch › Settle plan** adds
-  ✅ to the approved plan after the verified completion reply lands. The thread stays open for follow-ups.
+  same read. Among simultaneous reactions, a person’s 👎 overrides 👍. The thread stays open for follow-ups.
 - **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A reply of “yes” or 👍
-  approves the plan immediately above it. A 👎 rejects it. On pull requests and Confluence pages, only your own
-  reactions on the latest plan count. Google Docs requires a reply because the Docs and Drive APIs omit reactions.
-  The daemon acknowledges an approval before delivery on these services. The agent reports the result separately.
+  approves the plan immediately above it, and so does one starting `clanker APPROVED`. A 👎 rejects it. On pull
+  requests and Confluence pages, only your own reactions on the latest plan count. Google Docs requires a reply
+  because the Docs and Drive APIs omit reactions. The daemon acknowledges an approval before delivery on these
+  services. The agent reports the result separately, as a reply starting `- Done in <commit link>.`: its **Done**.
+- **Two commands work everywhere.** A comment starting `clanker APPROVED` approves the pending plan in its
+  conversation, as “yes” does, and one starting `clanker COMPLETE` settles the discussion after the agent's Done.
+  The tag matches in any case, with or without its @, and the word must be in capitals, as `clanker FEEDBACK`'s is:
+  `clanker complete` is an ordinary comment. A command is for the watch, so no agent is asked to answer a COMPLETE.
+- **Anyone settles a discussion after the agent's Done**, with a `clanker COMPLETE` or a fresh ✅ (🎉 on GitHub, which
+  has no ✅ reaction) on the discussion's first post or on the latest Done. The watch never adds a ✅ of its own and
+  never checks who gave the signal. **Comment watch › Settle plan** settles each discussion once per Done, however
+  many signals it gets and however often a run is retried. It leaves the discussion open, and records why, while any
+  event in its conversation has no reply, a plan posted after the Done isn't rejected, or a comment after the Done
+  has no agent post after it: a signal given then settles nothing, and a new one is needed once the work is done.
+  - **Discord:** the bot closes (archives) its own thread, after checking it again just before the request.
+  - **Slack:** the discussion is marked settled in the watch's records and the thread stays open for replies.
+  - **GitHub:** a review thread is resolved; a comment in the pull request's own conversation, which GitHub can't
+    resolve, is marked settled. The pull request stays open.
+  - **Google Docs:** the original comment is resolved, by a reply that only resolves it, as the editor does. Only
+    `clanker COMPLETE` works there, since Google shows programs no reactions.
+  - **Confluence:** an inline comment is resolved; a footer discussion is marked settled, and so is an inline comment
+    on an unpublished draft. A ✅ settles nothing yet: the reaction query tells only whether this account reacted,
+    and it counts once that query is shown to give how many people did. `clanker COMPLETE` always works.
+
+  Discord and Slack date no reaction, so a ✅ on the first post counts only if it wasn't there when the watch first saw
+  the Done; a ✅ on the Done itself always counts. On GitHub a 🎉 counts once it was given after the Done.
 - **On Discord, the requester can approve a proposal or a linked update with 👍.** An example, correction or addendum
   beginning with `For [this plan](…),` links to the pending plan. Approval covers that plan and its linked updates in
   order. Further likes by the requester on those messages count toward the same work, even after a restart.
@@ -587,8 +609,8 @@ apply to one shared database. Separate machines watching the same source have in
 
 **Comparing results.** Filter Maple to service `@jive-sh/skill-sync`, experiment `skill-sync-dispatch-v1` and
 variant `t3` or `native`. Nonparticipants carry `experiment=off`. Metrics have the prefix `skill_sync.comment.`
-and no session or comment identifiers. The `read`, `agentic` and `total` histograms use the Discord intervals below,
-in seconds before rounding, once at first send. An unknown interval contributes no sample.
+and no session or comment identifiers. The `read`, `waiting`, `agentic` and `total` histograms get the numbers the
+Discord footer below shows, in seconds before rounding, once at first send. An unknown Read contributes no sample.
 Every 30 seconds the watch also measures dispatched draft requests across sources.
 
 - Compare `stalls` with `runs` over the same period. Each request counts once as stalled after 120 seconds without a draft,
@@ -697,8 +719,6 @@ or an interrupt request cannot safely authorize another worker.
 The read-only SQLite view `comment_completions` joins the work ID, source and original reference to the verified run,
 commit, evidence and exact posted reply. For Discord, `ref` contains the channel, original plan message and optional
 thread. For Slack, it identifies the workspace, bot, channel, thread root and original plan message.
-Before adding ✅, the daemon compares both Slack messages with the saved fingerprints of the approved plan
-and the verified reply. A missing or changed message leaves the plan unmarked.
 No row appears for a claim, an unchecked result, a rejected draft or an unconfirmed post.
 
 **Checking it.** `skill-sync watching` asks the running daemon what it is really watching, whatever the file says now:
@@ -753,24 +773,31 @@ the reply text unchanged. To submit a correction, edit the file and run
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
 **Discord reply times.** Keep timing out of replies, plans and verified completion reports. After the draft passes the style check, Comment watch adds
-three lines to the end of the Discord reply. It rounds each duration to the nearest second.
+four lines to the end of the Discord reply. It rounds each duration to the nearest second.
 
 ```
 **Read**: 3s
-**Agentic**: 12s
-**Total**: 18s
+**Waiting**: 3s
+**Agentic**: 13s
+**Total**: 21s
 ```
 
 - **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
-  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment.
-- **Agentic** runs from the first attempt to send this draft's request to its assigned agent until the agent hands over the draft.
-  A request to redraft starts a new Agentic interval.
-- **Total** runs from when the watch first queues the tag to just before it sends the reply. It includes redrafts,
-  style checks and the time to start a thread.
+  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. After an approval (a 👍,
+  a “yes” or `clanker APPROVED`), Read runs from when the watch read the approval to the first attempt to send the
+  approved work to its agent, so it is never `unknown`.
+- **Waiting** is the time no agent was working on it: from the end of Read to each request to an agent, the first
+  one and each request to redraft a draft the style check sent back.
+- **Agentic** counts every draft an agent wrote, the ones the style check sent back included: the time leading up to
+  each, from the request it answers or the draft before it.
+- **Total** runs from the comment, or from reading the approval, to just before the watch sends the reply, so it is
+  the largest number. Read, Waiting, Agentic and posting add up to it. Posting, from the reply's own draft to sending
+  it (its style check and the time to start a thread), has no line of its own. Where Read is `unknown`, Total starts
+  when the watch read the comment.
 
-The watch saves the times before the first send and uses the same lines to recognize the reply after a retry or
-restart. It leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside
-Discord unchanged.
+The watch saves the parts before the first send, in `comment_reply_durations`, and uses the same lines to recognize the
+reply after a retry or restart. A reply first tried before 0.31.10 keeps the three lines it was tried with. The watch
+leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside Discord unchanged.
 
 **What it makes sure of:**
 
@@ -805,16 +832,17 @@ Discord unchanged.
   page per channel and active bot thread each turn. It asks Discord who reacted, including when the count stays the same.
   Discord does not date reactions. On first watch or upgrade, the first scan of each historical page records existing
   likes without answering them. New likes on older pages can take a full pass through the history to reach the agent.
-- **A checkmark means the work was verified.** **Comment watch › Settle plan** reads only verified receipts from
-  `comment_completions`. After the completion reply lands, the bot adds ✅ to the original plan. The approval,
-  conversation and replies stay intact. A start message or an ordinary reply saying “done” cannot trigger this.
-- **Discord Close Thread.** The bot [archives](https://docs.discord.com/developers/topics/threads#editing--deleting-threads)
-  its own unlocked public thread only after every approved plan has a recorded checkmark and a verified reply
-  is the latest message. It leaves channels, other owners’ threads and conversations with new or unfinished work
-  alone. It never locks or deletes a thread. The creator can archive with Send Messages in Threads.
-  If Discord refuses a write or the connection drops, the workflow records the failure and retries from the
-  last recorded action, including after a restart. It checks the live thread again before each archive request.
-  Discord offers no atomic check of the last message and archive operation, so a message can race that final request.
+- **Each discussion settled once per Done, by a person.** **Find comments** takes each settle signal once, with its
+  source's cursor, in `comment_settle_signals`; **Comment watch › Settle plan** acts on each once and records what became
+  of it. The database holds a discussion to one settling signal per Done, so a retry, a restart or a second signal
+  changes nothing more. Before a source changes anything it reads the discussion again. A service that refuses
+  (Discord without permission to archive) leaves the discussion open, recorded so, and is not asked again; one that
+  can't answer now is asked again from the step, after a restart too.
+- **Discord closes only its own thread.** The bot [archives](https://docs.discord.com/developers/topics/threads#editing--deleting-threads)
+  its own unlocked public thread under a watched channel, never a channel, another owner's thread or one that changed
+  while it was checked, and never locks or deletes one. A like on its messages that no listing has seen yet is
+  feedback and keeps the thread open. Discord offers no atomic check of the last message and archive operation, so a
+  message can race that final request.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
   posted, the workflow engine's own, and, until each is told or posted, its words.
 
@@ -823,7 +851,7 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply**, **Review thread title** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`), and everything the settings, the watch
+comments**, **Post reply**, **Review thread title** and **Settle plan**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled, and `settlement.ts` for the rule every source reads its posts by), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 

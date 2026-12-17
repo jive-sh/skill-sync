@@ -165,11 +165,6 @@ export class SlackApi {
     return human;
   }
 
-  *markPlan(input: Location): Effect.fn.Return<void, SourceFailure> {
-    yield* this.call({ method: 'reactions.add', writeTo: input.channel, schema: Schema.Struct(Success),
-      body: { channel: input.channel, timestamp: input.message, name: 'white_check_mark' } });
-  }
-
   *eyes(input: Location & { show: boolean }): Effect.fn.Return<void, SourceFailure> {
     yield* this.call({ method: input.show ? 'reactions.add' : 'reactions.remove', writeTo: input.channel, schema: Schema.Struct(Success),
       body: { channel: input.channel, timestamp: input.message, name: 'eyes' } });

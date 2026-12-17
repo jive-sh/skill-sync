@@ -8,10 +8,12 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
-import { isAgents, isTagged } from '../../protocol';
+import { isAgents, isForTheAgent } from '../../protocol';
+import { readSettlement } from '../../settlement';
 import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { KEPT_OPEN, keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import { ConfluenceApi, SERVICE } from './api';
 import { Comment, CommentList, isDraft, PageMeta, pageWebLink, threadOf, type PagePost, type PageThread } from './page';
@@ -45,6 +47,9 @@ const Cursor = Schema.fromJsonString(Schema.Struct({
   pages: Schema.Array(Schema.String),
 }));
 const Ref = Schema.fromJsonString(Schema.Struct({ page: Schema.String, root: Schema.String, location: Schema.Literals(['inline', 'footer']) }));
+
+/** A thread's own id, as its events and settle signals name its conversation. */
+const conversationOf = (input: { readonly page: string; readonly thread: PageThread }): string => `${input.page}/${input.thread.location}/${input.thread.root}`;
 
 /** Whether an agent wrote a post: one starting with 🤖, with this watch's colon or without it. */
 const isAgentsHere = (text: string): boolean => isAgents(text) || text.trimStart().startsWith('🤖');
@@ -86,6 +91,7 @@ export class ConfluencePageSource implements ICommentSource {
     }
 
     const events: Listed[] = [];
+    const settles: SettleSignal[] = [];
     for (const { page, meta, threads } of read) {
       const project = this.set.pages.find((p) => p.page === page)!.project;
       const open = threads.filter((t) => !t.resolved);
@@ -96,17 +102,25 @@ export class ConfluencePageSource implements ICommentSource {
       });
       const reactions = plans.length === 0 ? new Map<string, ReadonlyArray<Reaction>>() : yield* this.verdictReactionsOn({ page, posts: plans });
       for (const thread of open) {
+        const conversation = conversationOf({ page, thread });
         const common = {
           title: meta.title, where: thread.where, ref: JSON.stringify({ page, root: thread.root, location: thread.location } satisfies (typeof Ref)['Type']),
           target: { kind: 'project' as const, id: project }, opening: null, acknowledgementLine: null,
         };
         const said = this.said({ posts: thread.posts, me }).map((s) => ({ ...s, reactions: reactions.get(s.post.id) ?? [] }));
+        // Reactions settle nothing here until the reaction query is shown to give how many people left each: it says only
+        // whether this account did. A COMPLETE always settles.
+        const settlement = readSettlement({ posts: said, tag: this.set.tag });
+        if (was.pages.includes(page)) for (const post of settlement?.commands ?? []) settles.push({
+          key: keyOf({ of: this.id, id: `settle/${page}/${post.id}` }), discussion: `${conversation}/${settlement!.done.id}`, conversation, ref: common.ref,
+          target: common.target, url: post.link, said: `${this.set.tag} COMPLETE after the Done`, open: settlement!.open,
+        });
         for (const reading of readConversation({ posts: said, tag: this.set.tag })) {
           if (reading.kind === 'reaction verdict') {
             const { plan } = reading;
             // Taken back and given again, it is the same verdict on the same plan.
             const id = `${plan.id}/${reading.verdict}`;
-            events.push({ before: !was.pages.includes(page), event: {
+            events.push({ before: !was.pages.includes(page), conversation, event: {
               ...common, key: keyOf({ of: this.id, id: `${page}/${id}` }), post: id, kind: VERDICT_KIND[reading.verdict], text: plan.text, url: plan.link,
               conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(plan) + 1), me }),
             } });
@@ -114,7 +128,7 @@ export class ConfluencePageSource implements ICommentSource {
           }
           const { post } = reading;
           const plan = reading.kind === 'reply verdict' ? reading.plan : undefined;
-          events.push({ before: !was.pages.includes(page), event: {
+          events.push({ before: !was.pages.includes(page), conversation, event: {
             ...common, key: keyOf({ of: this.id, id: `${page}/${post.id}` }), post: post.id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment',
             text: (plan ?? post).text, url: post.link, conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(post) + 1), me }),
           } });
@@ -126,6 +140,7 @@ export class ConfluencePageSource implements ICommentSource {
     const missing = entries.filter((e) => e.missing !== null).map((e) => e.id);
     return {
       events,
+      settles,
       // A page that could not be read was not read: what is on it when it can be is from before.
       cursor: JSON.stringify({ pages: this.set.pages.map((p) => p.page).filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
       watched: [this.place(entries)],
@@ -180,6 +195,26 @@ export class ConfluencePageSource implements ICommentSource {
     return { removed: 0, failed: [] };
   }
 
+  /**
+   * Resolves an inline comment a COMPLETE was given in, through REST v2's update of it. A footer discussion has nothing to
+   * resolve, so it is only marked settled, and so is a draft's inline comment, which the watch writes on through the editor's
+   * GraphQL alone. Read again first: one resolved already is settled, and a plan or unanswered feedback after the Done leaves it open.
+   */
+  *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
+    const { ref, meta, thread } = yield* this.threadOf(signal);
+    if (thread.resolved) return { settled: 'the inline comment was resolved already' };
+    const settlement = readSettlement({ posts: this.said({ posts: thread.posts, me: yield* this.me() }), tag: this.set.tag });
+    if (settlement === null) return { open: 'the Done is no longer in the discussion' };
+    if (settlement.open !== null) return { open: settlement.open };
+    if (ref.location === 'footer') return yield* keptOpen.settle(signal);
+    if (isDraft(meta)) return { settled: `${KEPT_OPEN}: the page is an unpublished draft, whose inline comments this watch does not resolve` };
+    yield* this.api.send({
+      method: 'PUT', path: `/wiki/api/v2/inline-comments/${encodeURIComponent(ref.root)}`,
+      maybeBody: Option.some({ version: { number: thread.rootVersion + 1 }, resolved: true }),
+    }, Created);
+    return { settled: 'resolved the inline comment' };
+  }
+
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
     const ref = yield* this.refOf(event);
     const meta = yield* this.existingPage(ref.page);
@@ -195,7 +230,7 @@ export class ConfluencePageSource implements ICommentSource {
   private said(input: { readonly posts: ReadonlyArray<PagePost>; readonly me: string }): ReadonlyArray<Said<PagePost>> {
     return input.posts.map((post) => {
       const mine = post.authorId === input.me;
-      const role = isAgentsHere(post.text) ? (mine ? 'agent' : 'other') : isTagged({ text: post.text, tag: this.set.tag }) ? 'order' : mine ? 'verdict only' : 'other';
+      const role = isAgentsHere(post.text) ? (mine ? 'agent' : 'other') : isForTheAgent({ text: post.text, tag: this.set.tag }) ? 'order' : mine ? 'verdict only' : 'other';
       return { post, role, text: post.text, reactions: [] };
     });
   }

@@ -1,81 +1,85 @@
 import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
-import { Target, type CompletedPlan, type ThreadActivity } from '../source/interface';
-import { WatchStoreError, type ISettlements } from './interface';
+import { Target, type SettleSignal } from '../source/interface';
+import { WatchStoreError, type ISettlements, type KeptSignal } from './interface';
 
-// Approval owns the view. Neither a reply's words nor a settlement checkpoint can create a receipt.
-const receipts = `SELECT v.work_id, v.source, v.ref, v.post, v.posted_at, c.target, s.marked_at, s.finished_at, a.verified_post
-  FROM comment_completions v JOIN comments c ON c.key = v.work_id AND c.source = v.source AND c.ref = v.ref
-  JOIN discord_attempts a ON a.key = v.work_id AND a.run = v.run_id
-  LEFT JOIN comment_settlements s ON s.work_id = v.work_id AND s.post = v.post
-  WHERE c.kind = 'plan approved' AND c.found = 'queued' AND v.posted_at IS NOT NULL
-    AND length(trim(v.post)) > 0 AND length(trim(v.url)) > 0 AND length(trim(v.run_id)) > 0
-    AND length(trim(v.commit_url)) > 0 AND length(trim(v.evidence)) > 0`;
-
-interface Receipt {
-  verified_post: string;
-  work_id: string;
-  source: string;
-  ref: string;
-  post: string;
-  target: string;
-  posted_at: number;
-  marked_at: number | null;
+interface SignalRow {
+  key: string; source: string; discussion: string; conversation: string; ref: string; target: string; url: string; said: string; open: string | null;
 }
 
 const targetOf = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
 
+/**
+ * Each settle signal a source gave, once, with what became of it, and the conversation each event found is in. A discussion
+ * is settled by one signal at most: the database holds that, whatever runs or retries.
+ */
 export class SqliteSettlements implements ISettlements {
   private readonly sql;
 
   constructor(db: Database) {
-    db.run(`CREATE TABLE IF NOT EXISTS comment_settlements (
-      work_id TEXT NOT NULL REFERENCES comments (key), post TEXT NOT NULL, marked_at REAL NOT NULL,
-      finished_at REAL, outcome TEXT, PRIMARY KEY (work_id, post)
+    db.run(`CREATE TABLE IF NOT EXISTS comment_settle_signals (
+      key TEXT PRIMARY KEY, source TEXT NOT NULL, discussion TEXT NOT NULL, conversation TEXT NOT NULL, ref TEXT NOT NULL,
+      target TEXT NOT NULL, url TEXT NOT NULL, said TEXT NOT NULL, open TEXT, found_at REAL NOT NULL,
+      finished_at REAL, outcome TEXT, settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1))
     )`);
-    const pending = receipts + ' AND s.finished_at IS NULL';
+    db.run('CREATE UNIQUE INDEX IF NOT EXISTS comment_discussions_settled ON comment_settle_signals (source, discussion) WHERE settled = 1');
+    // Events found before 0.31.10 have no conversation here, and hold no settlement open.
+    db.run(`CREATE TABLE IF NOT EXISTS comment_event_conversations (
+      key TEXT PRIMARY KEY REFERENCES comments (key), source TEXT NOT NULL, conversation TEXT NOT NULL
+    )`);
+    db.run('CREATE INDEX IF NOT EXISTS comment_event_conversations_of ON comment_event_conversations (source, conversation)');
+    const columns = 'key, source, discussion, conversation, ref, target, url, said, open';
     this.sql = {
-      waiting: db.query<Receipt, []>(pending + ' ORDER BY v.posted_at, v.work_id'),
-      receipt: db.query<Receipt, [string]>(pending + ' AND v.work_id = ?'),
-      mark: db.query<null, [string, string, number]>(
-        'INSERT INTO comment_settlements (work_id, post, marked_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING'),
-      finish: db.query<null, [number, string, string, string]>(
-        'UPDATE comment_settlements SET finished_at = ?, outcome = ? WHERE work_id = ? AND post = ? AND finished_at IS NULL'),
-      // The original question has the parent channel as its channel and the starter message as its thread.
-      thread: db.query<ThreadActivity, [string]>(`WITH receipts AS (${receipts})
-        SELECT c.kind, c.url, c.post AS event, json_extract(c.ref, '$.message') AS message, p.posted_post AS reply,
-          r.post AS completion, r.marked_at AS marked, p.purpose
-        FROM comments c LEFT JOIN receipts r ON r.work_id = c.key
-        LEFT JOIN comment_posts p ON p.key = c.key AND p.refused IS NULL AND NOT EXISTS
-          (SELECT 1 FROM comment_post_styles style WHERE style.id = p.id AND style.verdict <> 'passes')
-        WHERE c.source = 'discord' AND c.found = 'queued' AND json_extract(c.ref, '$.thread') = ?`),
+      signal: db.query<null, [string, string, string, string, string, string, string, string, string | null, number]>(
+        `INSERT INTO comment_settle_signals (${columns}, found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING`),
+      place: db.query<null, [string, string, string]>('INSERT INTO comment_event_conversations (key, source, conversation) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
+      pending: db.query<{ key: string }, []>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL ORDER BY found_at, rowid'),
+      get: db.query<SignalRow, [string]>(`SELECT ${columns} FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL`),
+      settledBy: db.query<{ key: string; outcome: string }, [string, string]>(
+        'SELECT key, outcome FROM comment_settle_signals WHERE source = ? AND discussion = ? AND settled = 1'),
+      // An approval whose acknowledgement was refused is never worked on, and a rejected plan or a withdrawn event wants no reply.
+      unfinished: db.query<{ url: string }, [string, string]>(`SELECT c.url FROM comment_event_conversations e JOIN comments c ON c.key = e.key
+        WHERE e.source = ?1 AND e.conversation = ?2 AND c.found = 'queued' AND c.kind <> 'plan rejected'
+          AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose <> 'acknowledgement' AND p.posted_post IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
+        ORDER BY c.found_at, c.rowid LIMIT 1`),
+      finish: db.query<null, [number, string, number, string]>(
+        'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = ? WHERE key = ? AND finished_at IS NULL'),
     };
   }
 
+  /** These writes join the transaction that takes a listing, with its events and its cursor. */
+  capture({ source, signal, at }: { readonly source: string; readonly signal: SettleSignal; readonly at: number }) {
+    const { key, discussion, conversation, ref, target, url, said, open } = signal;
+    this.sql.signal.run(key, source, discussion, conversation, ref, JSON.stringify(target), url, said, open, at);
+  }
+
+  place({ key, source, conversation }: { readonly key: string; readonly source: string; readonly conversation: string }) {
+    this.sql.place.run(key, source, conversation);
+  }
+
   *pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.waiting.all().map((r) => r.work_id));
+    return yield* this.attempt(() => this.sql.pending.all().map((r) => r.key));
   }
 
-  *get(key: string): Effect.fn.Return<Option.Option<CompletedPlan>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.receipt.get(key)), (r) => ({
-      key, source: r.source, ref: r.ref, post: r.post, target: targetOf(r.target), marked: r.marked_at !== null,
-      ...(r.source === 'slack' ? { verifiedPost: r.verified_post } : {}),
-    })));
+  *get(key: string): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError> {
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key)), (r) => ({ ...r, target: targetOf(r.target) })));
   }
 
-  *marked(input: { plan: CompletedPlan; at: number }): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.mark.run(input.plan.key, input.plan.post, input.at));
+  *settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.settledBy.get(signal.source, signal.discussion)), (r) => r.outcome));
   }
 
-  *finish(input: { plan: CompletedPlan; at: number; outcome: string }): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.finish.run(input.at, input.outcome, input.plan.key, input.plan.post));
+  *unfinished(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.unfinished.get(signal.source, signal.conversation)), (r) => `${r.url} has no answer yet`));
   }
 
-  *discordThread(thread: string): Effect.fn.Return<ReadonlyArray<ThreadActivity>, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.thread.all(thread));
+  *finish({ key, outcome, settled, at }: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt(() => this.sql.finish.run(at, outcome, settled ? 1 : 0, key));
   }
 
   private attempt<A>(work: () => A) {
-    return Effect.try({ try: work, catch: (e) => new WatchStoreError({ reason: `plan settlement: ${String(e)}` }) });
+    return Effect.try({ try: work, catch: (e) => new WatchStoreError({ reason: `discussion settlement: ${String(e)}` }) });
   }
 }

@@ -5,6 +5,7 @@ import type { Listing } from '../interface';
 import { ChromeTab } from './chrome-tab';
 import { DRAFT, FakeSite, ME, SITE, SOMEONE } from './fake-site.test';
 import { ConfluencePageSource } from './impl';
+import { KEPT_OPEN } from '../kept-open';
 import { storageToText, textToAdf, textToStorage } from './storage-text';
 
 const PROJECT = 'a-project';
@@ -170,4 +171,44 @@ test('a recorded reply decodes to its words', () => {
   expect(storageToText('<p>🤖 Done. Section A now reads &quot;The slow red fox jumps over the lazy dog&quot;. The rest of the sentence is unchanged.</p>'))
     .toBe('🤖 Done. Section A now reads "The slow red fox jumps over the lazy dog". The rest of the sentence is unchanged.');
   expect(ME).not.toBe(SOMEONE);
+});
+
+const DONE = '🤖: - Done in https://github.com/o/r/commit/0123. I renamed it.';
+
+test.each(['inline', 'footer'] as const)("a COMPLETE after the Done settles a published page's %s discussion once: an inline comment is resolved, a footer one only marked", async (location) => {
+  const { site, source } = make();
+  site.pages.get(DRAFT)!.status = 'current';
+  const first = await list(source, null);
+  const root = site.post({ page: DRAFT, location, text: '@clanker rename it', selection: 'the text' });
+  const done = site.post({ page: DRAFT, location, parent: root, text: DONE });
+  const afterDone = await list(source, first.cursor);
+  expect(afterDone.settles).toEqual([]);
+  site.post({ page: DRAFT, location, parent: root, author: SOMEONE, text: 'Clanker COMPLETE' });
+  const { settles } = await list(source, afterDone.cursor);
+  expect(settles.map(({ said, open, discussion }) => ({ said, open, discussion }))).toEqual([{ said: 'clanker COMPLETE after the Done', open: null, discussion: `${DRAFT}/${location}/${root}/${done}` }]);
+  const writes = () => site.requests.filter((r) => r.method !== 'GET' && r.path !== '/gateway/api/graphql').map((r) => `${r.method} ${r.path}`);
+  expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: location === 'inline' ? 'resolved the inline comment' : KEPT_OPEN });
+  expect(site.comment(root)!.resolution).toBe(location === 'inline' ? 'resolved' : null);
+  expect(writes()).toEqual(location === 'inline' ? [`PUT /wiki/api/v2/inline-comments/${root}`] : []);
+  if (location === 'inline') {
+    expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: 'the inline comment was resolved already' });
+    expect(writes()).toHaveLength(1);
+  }
+});
+
+test("a draft's inline discussion is only marked settled, and a ✅ settles nothing until the reaction query is shown to give counts", async () => {
+  const { site, source } = make();
+  const first = await list(source, null);
+  const root = site.post({ page: DRAFT, text: '@clanker rename it', selection: 'the text' });
+  const done = site.post({ page: DRAFT, parent: root, text: DONE });
+  await list(source, first.cursor);
+  site.reactions.set(done, new Set(['2705']));
+  site.reactions.set(root, new Set(['2705']));
+  const later = await list(source, first.cursor);
+  expect(later.settles).toEqual([]);
+  site.post({ page: DRAFT, parent: root, text: 'clanker COMPLETE' });
+  const { settles } = await list(source, later.cursor);
+  expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: `${KEPT_OPEN}: the page is an unpublished draft, whose inline comments this watch does not resolve` });
+  expect(site.comment(root)!.resolution).toBe('open');
+  expect(site.requests.some((r) => r.method === 'PUT')).toBe(false);
 });

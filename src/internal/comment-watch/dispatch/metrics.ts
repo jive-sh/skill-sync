@@ -1,8 +1,7 @@
 import { Effect, Layer, Metric, Option, pipe } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { OtlpMetrics, OtlpSerialization } from 'effect/observability';
-import type { ReplyTiming } from '../store/interface';
-import { replyDurations } from '../workflow/reply-timing';
+import type { ReplyDurations } from '../store/interface';
 import { EXPERIMENT, type Assignment } from './flag';
 
 export const STALL_SECONDS = 120;
@@ -14,7 +13,7 @@ const labels = (assignment: Assignment) => ({
 const seconds = (name: string) => Metric.histogram(`skill_sync.comment.${name}`, {
   attributes: { unit: 's' }, boundaries: [0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, STALL_SECONDS, 300, 600, 1800, 3600],
 });
-const reply = { read: seconds('read'), agentic: seconds('agentic'), total: seconds('total') };
+const reply = { read: seconds('read'), waiting: seconds('waiting'), agentic: seconds('agentic'), total: seconds('total') };
 const runs = Metric.counter('skill_sync.comment.runs', { incremental: true });
 const stalls = Metric.counter('skill_sync.comment.stalls', { incremental: true });
 const unfinished = Metric.gauge('skill_sync.comment.unfinished');
@@ -41,11 +40,12 @@ export class DispatchMetrics {
     Layer.catchCause(() => Layer.effectDiscard(Effect.logWarning('Comment metrics exporter configuration failed'))),
   );
 
-  observeReply(assignment: Assignment, timing: ReplyTiming) {
-    const durations = replyDurations(timing);
+  /** The numbers a reply's footer shows, unrounded, once, at its first send. A Read that is unknown gives no sample. */
+  observeReply(assignment: Assignment, durations: ReplyDurations) {
+    const values = { read: durations.maybeRead, waiting: Option.some(durations.waiting), agentic: Option.some(durations.agentic), total: Option.some(durations.total) };
     return pipe(Effect.gen(function* () {
-      for (const name of ['read', 'agentic', 'total'] as const) {
-        const value = durations[name];
+      for (const name of ['read', 'waiting', 'agentic', 'total'] as const) {
+        const value = values[name];
         if (Option.isSome(value)) yield* Metric.update(Metric.withAttributes(reply[name], labels(assignment)), value.value);
       }
     }), Effect.provideService(Metric.MetricRegistry, this.registry), Effect.provideService(Metric.CurrentMetricAttributes, {}));

@@ -345,7 +345,7 @@ export const startSkillRefinement = async (input: {
     intakes: machineIntakeFolders({ home: input.home, own: copy.folders }),
   };
   const writers = liveWriters({ home: input.home, scratch: runFolder(config.folders, 'writer-scratch'), claudeCommand: input.claudeCommand, subscriptions: config.subscriptions });
-  if (writers === undefined) return input.onState({ notRunning: `no configured inference subscription can run on this machine: ${describeSubscriptions(config.subscriptions)}` });
+  if (writers === undefined) return input.onState({ notRunning: `no configured inference subscription can run on this machine (${describeSubscriptions(config.subscriptions)})` });
   const service = makeService(config, liveModules(config, input, writers), () => outbox?.cutOver() ?? false, writers);
   const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
   const outboxDb = input.managed !== undefined || fs.existsSync(outboxPath) ? new Database(outboxPath) : undefined;

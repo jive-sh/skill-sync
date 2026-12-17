@@ -32,7 +32,7 @@ export const subscriptionName = (setting: InferenceSubscriptionSetting): string 
 
 /** The order as a step's record names its model: each subscription with its model, first choice first. Pure. */
 export const describeSubscriptions = (settings: ReadonlyArray<InferenceSubscriptionSetting>): string =>
-  settings.map((s) => `${subscriptionName(s)} (${s.model})`).join(', ');
+  settings.length === 0 ? 'no inference subscription' : settings.map((s) => `${subscriptionName(s)} (${s.model})`).join(', ');
 
 const readFile = (file: string) => Effect.try({
   try: () => JSON.parse(fs.readFileSync(file, 'utf8')) as unknown,

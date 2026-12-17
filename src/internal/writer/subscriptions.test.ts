@@ -23,6 +23,7 @@ test('the order is read as the settings give it, first choice first', async () =
   const file = settingsFile({ endpoint: 'https://skill-sync.jive.sh', [SUBSCRIPTIONS_KEY]: CODEX_FIRST });
   expect(await Effect.runPromise(readInferenceSubscriptions(file))).toEqual(CODEX_FIRST);
   expect(describeSubscriptions(CODEX_FIRST)).toBe('codex:.codex (gpt-6.2-sol), claude:.claude-alex (claude-opus-5-5)');
+  expect(describeSubscriptions([])).toBe('no inference subscription');
 });
 
 test.each([

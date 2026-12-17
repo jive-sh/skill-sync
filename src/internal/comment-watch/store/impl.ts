@@ -19,7 +19,7 @@ import { ACTIVE_POST } from './posts';
 import { CURRENT_REDRAFT } from './redrafts';
 import { approvalReminderMessage } from '../approval-reminders';
 import { DUE_REMINDERS, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
-import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, type Worker, type WorkerReport } from '../worker';
+import { AT_WORK, confirmsAssignment, isWorkerSource, laterFailure, progressRequestMessage, recoveryMessage, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
@@ -656,7 +656,9 @@ export class SqliteCommentStore implements ICommentStore {
             previous.provider !== worker.provider || previous.node !== worker.node || (worker.run === report.firstRun && previous.run !== worker.run)) {
           return { refused: 'another worker owns this attempt' };
         }
-        if (['failed', 'cancelled', 'interrupted', 'completed'].includes(previous.state) && previous.state !== worker.state && !reopens) {
+        // The same child can exhaust its provider before the owner sees it running. No Claim or start post is implied.
+        const failedBeforeClaim = previous.state === 'completed' && previous.verified_post === null && laterFailure(previous.run, report);
+        if (['failed', 'cancelled', 'interrupted', 'completed'].includes(previous.state) && previous.state !== worker.state && !reopens && !failedBeforeClaim) {
           return { refused: 'this attempt already ended' };
         }
         if (previous.state === 'failed') return { waiting: 'recovery was already requested' };

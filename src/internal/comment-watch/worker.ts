@@ -70,6 +70,17 @@ const matchesAssignment = (source: WorkerSource, key: string, task: Pick<typeof 
     task.childNodeId === task.taskId && task.childThreadId === 'thread:' + match[1];
 };
 
+/** A terminal follow-up can arrive before its Claim. Both ordinals must belong to this child. */
+export const laterFailure = (previousRun: string, { worker, firstRun }: WorkerReport): boolean => {
+  if (worker.state !== 'failed' || worker.run === firstRun) return false;
+  const prefix = `run:thread:${encodeURIComponent(worker.thread)}:ordinal:`;
+  const ordinal = (id: string) => id.startsWith(prefix) && /^[1-9]\d*$/.test(id.slice(prefix.length))
+    ? Number(id.slice(prefix.length)) : NaN;
+  const previous = ordinal(previousRun);
+  const current = ordinal(worker.run);
+  return Number.isSafeInteger(previous) && Number.isSafeInteger(current) && current > previous;
+};
+
 /**
  * A task can finish before the parent reports its Claim. Accept that result only for the exact delegation this approval
  * requested, with both runs in that child. This never turns a completed worker into a running one or invents a start time.

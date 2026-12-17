@@ -145,3 +145,30 @@ test('a failed worker is reminded only after recovery delivery, reusing the reco
   expect(pending()).toEqual([]);
   db.close();
 });
+
+test.each(['discord', 'slack'] as const)('%s: a resumed turn that fails before its Claim gets one recovery without a fake start', (source) => {
+  const { task, thread } = terminal(source);
+  const runId = (n: number) => task.childRunId.replace('ordinal:1', 'ordinal:' + n);
+  const result = (id: string, status: 'completed' | 'failed') => decode(source, {
+    task: { ...task, latestTerminalRunId: id, latestTerminalStatus: status },
+    thread: { ...thread, latestRunId: id, status, settled: false },
+  });
+  const { db, store, send } = approved(source);
+  expect(send(result(runId(2), 'completed'), 5)).toHaveProperty('waiting');
+  for (const wrong of [runId(1), runId(2), runId(3).replace('run:thread:', 'run:other:')]) {
+    expect(send(result(wrong, 'failed'), 6)).toHaveProperty('refused');
+  }
+  const failure = result(runId(3), 'failed');
+  expect(send(failure, 7)).toEqual({ waiting: 'recovery was queued for the owning thread' });
+  expect(send(failure, 8)).toEqual({ waiting: 'recovery was already requested' });
+  expect(db.query('SELECT run, state, claimed_at FROM discord_attempts').all()).toEqual([{ run: runId(3), state: 'failed', claimed_at: null }]);
+  expect(db.query('SELECT delivery FROM comment_approval_recoveries').all()).toEqual([{ delivery: keyOf({ of: KEY, id: runId(3) }) }]);
+  expect(run(() => store.toPost(9))).toEqual([]);
+  db.close();
+
+  const done = approved(source);
+  expect(done.send(decode(source, { verified: VERIFIED }), 5)).toHaveProperty('id');
+  expect(done.send(failure, 6)).toHaveProperty('refused');
+  expect(done.db.query('SELECT delivery FROM comment_approval_recoveries').all()).toEqual([]);
+  done.db.close();
+});

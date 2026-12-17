@@ -22,7 +22,7 @@ import { unavailable, type WriterSelection } from '../writer/selection';
 import { describeSubscriptions, readInferenceSubscriptions } from '../writer/subscriptions';
 import { locateSkillCopy } from '../skill-refinement/paths';
 import { DraftingDispatcher } from './dispatch/drafting';
-import { DispatchExperiment, startingRule } from './dispatch/experiment';
+import { DispatchExperiment, startingRule, T3_VARIANT, type Assignment } from './dispatch/experiment';
 import type { DispatchRoutes, IDispatcher } from './dispatch/interface';
 import { ClaudeSession } from './dispatch/native';
 import { T3Dispatcher } from './dispatch/t3';
@@ -67,8 +67,8 @@ const HARNESS_TURN_MS = 300_000;
 
 /** One variant of the dispatch experiment, by its name: the route that runs it on this machine, or why none can. */
 export type ExperimentVariant =
-  | { readonly name: string; readonly route: IDispatcher }
-  | { readonly name: string; readonly unavailable: string };
+  | { readonly name: Assignment; readonly route: IDispatcher }
+  | { readonly name: Assignment; readonly unavailable: string };
 
 /** What `skill-sync flag` changed, or why it changed nothing. */
 export type ChangedFlag = { readonly flag: ShownFlag } | { readonly refused: string };
@@ -101,9 +101,9 @@ const ensureLimits = (folder: string) => {
 export const makeCommentWatch = (input: {
   readonly folder: string;
   readonly sources: ReadonlyArray<ICommentSource>;
-  /** Who answers what is outside the dispatch experiment: an approval, a recovery and every conversation assigned `off`. */
+  /** T3 handles its assigned conversations and all workflow control messages. */
   readonly told: ITold;
-  /** The dispatch experiment's variants, in order; none, no experiment. */
+  /** Additional drafting routes and their availability. */
   readonly variants?: ReadonlyArray<ExperimentVariant>;
   /** What gives each new conversation its variant; OpenFeature on the watch's own flag rules where a test gives none. */
   readonly flags?: IFeatureFlags;
@@ -125,15 +125,14 @@ export const makeCommentWatch = (input: {
   const database = new Database(watchDatabase(folder));
   const variants = input.variants ?? [];
   const routes: DispatchRoutes = {
-    outside: new T3Dispatcher(told),
-    variants: new Map(variants.flatMap((v) => ('route' in v ? [[v.name, v.route] as const] : []))),
+    variants: new Map<string, IDispatcher>([[T3_VARIANT, new T3Dispatcher(told)], ...variants.flatMap((v) => ('route' in v ? [[v.name, v.route] as const] : []))]),
     unavailable: new Map(variants.flatMap((v) => ('unavailable' in v ? [[v.name, v.unavailable] as const] : []))),
   };
   const rules = new SqliteFlagRules(database, now);
-  if (variants.length > 0) Effect.runSync(Effect.gen(() => rules.define(startingRule(variants.map((v) => v.name)))));
+  Effect.runSync(Effect.gen(() => rules.define(startingRule)));
   // One OpenFeature domain for each watch database, so two watches in one process never read each other's rules.
   const flags = input.flags ?? Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))));
-  const experiment = variants.length === 0 ? undefined : new DispatchExperiment({ flags, variants: new Set(routes.variants.keys()) });
+  const experiment = new DispatchExperiment({ flags, variants: new Set(routes.variants.keys()) });
   const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)), experiment);
   let stopped = false;
   const pending = new Set<Promise<unknown>>();
@@ -212,7 +211,7 @@ export const makeCommentWatch = (input: {
   const shown = (rule: FlagRule): ShownFlag => ({
     ...rule,
     unavailable: rule.split.flatMap(({ variant }) => {
-      const reason = routes.unavailable.get(variant);
+      const reason = rule.flag === startingRule.flag ? routes.unavailable.get(variant) : undefined;
       return reason === undefined ? [] : [{ variant, reason }];
     }),
   });
@@ -287,30 +286,26 @@ export const startedCommentWatch = (starting: Promise<CommentWatch>): Pick<Comme
 };
 
 /**
- * The dispatch experiment's variants on this machine, in their order: `t3`, the T3 Comment Router; `native`, Claude Code
- * run directly; and `harness`, the agent harness on the inference subscriptions' ACP agents. A variant that cannot run
- * here says why, and a conversation the flag gives it goes off instead.
+ * The optional drafting routes. New conversations assigned an unavailable variant use T3.
  */
 const experimentVariants = (input: {
   readonly folder: string;
-  readonly told: ITold;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly claudeCommand: string | undefined;
   readonly account: string;
   readonly agents: WriterSelection | undefined;
 }): ReadonlyArray<ExperimentVariant> => {
-  const { folder, told, sources, claudeCommand, account, agents } = input;
+  const { folder, sources, claudeCommand, account, agents } = input;
   const drafting = (session: ConstructorParameters<typeof DraftingDispatcher>[0]['session']) => new DraftingDispatcher({ session, sources });
   const withAcp = agents?.backends.filter((backend) => Option.isSome(backend.acpAgent())) ?? [];
   return [
-    { name: 't3', route: new T3Dispatcher(told) },
     claudeCommand === undefined
       ? { name: 'native', unavailable: 'no claude CLI was found on this machine' }
       : { name: 'native', route: drafting(new ClaudeSession({ folder: path.join(folder, 'native'), command: claudeCommand, account })) },
     agents === undefined || withAcp.length === 0
-      ? { name: 'harness', unavailable: 'no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)' }
+      ? { name: 'custom', unavailable: 'no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)' }
       : {
-        name: 'harness', route: drafting(new AgentHarness({
+        name: 'custom', route: drafting(new AgentHarness({
           folder: harnessFolder(folder), log: new SqliteHarnessLog(harnessLog(folder), () => Date.now() / 1000), acp: new SubprocessAcpClient(),
           selection: agents, timeoutMs: HARNESS_TURN_MS,
         })),
@@ -354,7 +349,7 @@ export const startCommentWatch = async (input: {
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', 'no configured inference subscription can run on this machine'); } },
     writerModel: describeSubscriptions(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
-    variants: experimentVariants({ folder, told, sources, claudeCommand: input.claudeCommand, account, agents }),
+    variants: experimentVariants({ folder, sources, claudeCommand: input.claudeCommand, account, agents }),
   });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {

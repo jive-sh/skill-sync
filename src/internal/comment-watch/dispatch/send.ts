@@ -3,7 +3,8 @@ import { handOver } from '../replies';
 import { ServiceUnavailable, type ICommentSource } from '../source/interface';
 import type { ICommentStore, KnownEvent, WatchStoreError } from '../store/interface';
 import type { Delivery } from '../t3';
-import { OUTSIDE } from './experiment';
+import { targetKey } from '../key';
+import { T3_VARIANT } from './experiment';
 import { Dispatched, type DispatchRoutes } from './interface';
 
 export interface DispatchServices {
@@ -16,7 +17,7 @@ export interface DispatchServices {
 
 /** Lets every route go of what it kept for a delivery, once Tell has recorded it as told; a route that kept nothing ignores it. */
 export const release = (routes: DispatchRoutes, delivery: string) => {
-  for (const dispatcher of new Set([routes.outside, ...routes.variants.values()])) dispatcher.release(delivery);
+  for (const dispatcher of new Set(routes.variants.values())) dispatcher.release(delivery);
 };
 
 /**
@@ -29,11 +30,12 @@ export const send = (deps: DispatchServices) => (delivery: Delivery, items: Read
     const { store, routes, now } = deps;
     const { id } = delivery;
     const run = yield* store.dispatch.original(id);
-    const assignment = Option.match(run, { onNone: () => OUTSIDE, onSome: (r) => r.assignment });
-    const exclusive = assignment !== OUTSIDE;
+    const assignment = Option.match(run, { onNone: () => T3_VARIANT, onSome: (r) => r.assignment });
+    // Controls and batched webhooks replay by delivery ID. A dedicated turn must reconcile its original claim.
+    const exclusive = Option.isSome(run) && run.value.queue !== targetKey(delivery.target);
     const failed = (reason: string) => new ServiceUnavailable({ service: assignment, reason, plain: `${assignment} has no confirmed result` });
     if (exclusive && Option.isSome(run) && run.value.answered !== null) return 'accepted';
-    const dispatcher = exclusive ? routes.variants.get(assignment) : routes.outside;
+    const dispatcher = routes.variants.get(assignment);
     if (dispatcher === undefined) {
       const why = routes.unavailable.get(assignment);
       return yield* Effect.fail(failed(`the conversation is assigned to ${assignment}, which cannot run on this machine${why === undefined ? '' : `: ${why}`}`));

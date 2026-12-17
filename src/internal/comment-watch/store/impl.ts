@@ -3,7 +3,7 @@ import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
 import { SqliteDispatch } from './dispatch';
 import { DispatchMetrics } from '../dispatch/metrics';
-import { OUTSIDE, type IDispatchExperiment } from '../dispatch/experiment';
+import { T3_VARIANT, type Assignment, type IDispatchExperiment } from '../dispatch/experiment';
 import { SqliteSettlements } from './settlements';
 import { SqliteFeedback } from './feedback';
 import { SqliteThreadTitles } from './titles';
@@ -98,7 +98,7 @@ const SCHEMA = [
   // none, and keeps the three lines it was first tried with.
   `CREATE TABLE IF NOT EXISTS comment_reply_durations (
     id TEXT PRIMARY KEY REFERENCES comment_reply_times (id), read REAL, waiting REAL NOT NULL, agentic REAL NOT NULL,
-    posting REAL NOT NULL, total REAL NOT NULL
+    posting REAL NOT NULL, total REAL NOT NULL, assignment TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS comment_reply_parts (
     id TEXT NOT NULL REFERENCES comment_reply_times (id), part INTEGER NOT NULL, post TEXT NOT NULL UNIQUE, url TEXT NOT NULL,
@@ -184,10 +184,10 @@ interface TimingRow {
   readonly dispatched_at: number; readonly added_at: number; readonly found_at: number; readonly sending_at: number;
 }
 interface TimelineRow {
-  readonly assignment: string; readonly key: string; readonly kind: string; readonly purpose: string; readonly delivery: string | null;
+  readonly assignment: Assignment; readonly key: string; readonly kind: string; readonly purpose: string; readonly delivery: string | null;
   readonly found_at: number; readonly message_at: number | null; readonly eyes_at: number | null; readonly added_at: number; readonly sending_at: number;
 }
-interface DurationsRow { readonly read: number | null; readonly waiting: number; readonly agentic: number; readonly posting: number; readonly total: number }
+interface DurationsRow { readonly assignment: Assignment | null; readonly read: number | null; readonly waiting: number; readonly agentic: number; readonly posting: number; readonly total: number }
 
 const decodeKept = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(KeptPlace)));
 const decodeTarget = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
@@ -256,14 +256,20 @@ export class SqliteCommentStore implements ICommentStore {
   readonly progress: SqliteProgress;
   private readonly sql;
 
-  constructor(private readonly db: Database, private readonly held: IHeld, experiment?: IDispatchExperiment) {
+  constructor(private readonly db: Database, private readonly held: IHeld, experiment: IDispatchExperiment) {
     db.run('PRAGMA busy_timeout = 5000');
     for (const statement of SCHEMA) db.run(statement);
+    // A null assignment identifies a four-line footer already frozen by 0.31.10–0.31.21. Never backfill those rows.
+    db.transaction(() => {
+      if (db.query("SELECT 1 FROM pragma_table_info('comment_reply_durations') WHERE name = 'assignment'").get() === null) {
+        db.run('ALTER TABLE comment_reply_durations ADD COLUMN assignment TEXT');
+      }
+    }).immediate();
     allowEveryReplyKind(db);
     allowEveryPurpose(db);
     db.run("CREATE INDEX IF NOT EXISTS comment_styles_pending ON comment_post_styles (id) WHERE verdict = 'sent back' AND delivery IS NULL");
     db.run('CREATE INDEX IF NOT EXISTS comment_posts_by_key ON comment_posts (key, purpose)');
-    this.metrics = new DispatchMetrics(experiment?.assignments ?? [OUTSIDE]);
+    this.metrics = new DispatchMetrics();
     for (const statement of REMINDER_SCHEMA) db.run(statement);
     this.dispatch = new SqliteDispatch(db, experiment);
     this.settlements = new SqliteSettlements(db);
@@ -282,9 +288,8 @@ export class SqliteCommentStore implements ICommentStore {
       closeNotice: db.query<{ id: string }, [string]>(`UPDATE comment_posts SET refused = 'already answered'
         WHERE key = ? AND purpose = 'delay' AND posted_at IS NULL AND refused IS NULL RETURNING id`),
       keepReminder: db.query<null, [string, string, number, number]>('INSERT INTO comment_reminders(delivery,key,sequence,since) VALUES(?,?,?,?)'),
-      exclusiveRun: db.query<{ key: string }, [string]>(`SELECT r.key FROM comment_runs r JOIN comment_dispatches d ON d.delivery = r.delivery
-        JOIN comment_routes route ON route.key = r.key JOIN comment_conversations a ON route.conversation = a.conversation
-        WHERE r.delivery = ? AND a.assignment <> '${OUTSIDE}'`),
+      exclusiveRun: db.query<{ key: string }, [string, string]>(`SELECT r.key FROM comment_runs r JOIN comment_dispatches d ON d.delivery = r.delivery
+        JOIN comment_deliveries q ON q.id = r.delivery WHERE r.delivery = ? AND q.target_key <> ?`),
       obsolete: db.query<{ key: string }, [string, number]>(OBSOLETE_REMINDER),
       unwatched: db.query<{ key: string }, [string, number]>('UPDATE comment_reminders SET cancelled_at = ?2 WHERE delivery = ?1 AND cancelled_at IS NULL RETURNING key'),
       dispatch: db.query<null, [string, number]>('INSERT INTO comment_dispatches (delivery, dispatched_at) VALUES (?, ?) ON CONFLICT (delivery) DO NOTHING'),
@@ -311,7 +316,7 @@ export class SqliteCommentStore implements ICommentStore {
         JOIN comment_dispatches d ON d.delivery = t.delivery LEFT JOIN comment_reads r ON r.key = t.read_key
         WHERE t.id = ?`),
       timeline: db.query<TimelineRow, [string]>(`
-        SELECT c.key, c.kind, p.purpose, c.delivery, c.found_at, COALESCE(a.assignment, '${OUTSIDE}') AS assignment, r.message_at, r.eyes_at, p.added_at, t.sending_at
+        SELECT c.key, c.kind, p.purpose, c.delivery, c.found_at, COALESCE(a.assignment, '${T3_VARIANT}') AS assignment, r.message_at, r.eyes_at, p.added_at, t.sending_at
         FROM comment_reply_times t JOIN comment_posts p ON p.id = t.id JOIN comments c ON c.key = p.key LEFT JOIN comment_reads r ON r.key = t.read_key
         LEFT JOIN comment_routes cr ON cr.key = c.key LEFT JOIN comment_conversations a USING(conversation)
         WHERE t.id = ?`),
@@ -325,9 +330,9 @@ export class SqliteCommentStore implements ICommentStore {
       // Each draft an agent handed over for the event: its replies, and the check-ins on its plan's work.
       drafts: db.query<{ at: number }, [string, number]>(
         `SELECT p.added_at AS at FROM comment_posts p WHERE p.key = ? AND ${TIMED} AND p.added_at <= ? ORDER BY p.added_at, p.rowid`),
-      keepDurations: db.query<null, [string, number | null, number, number, number, number]>(
-        'INSERT INTO comment_reply_durations (id, read, waiting, agentic, posting, total) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
-      durations: db.query<DurationsRow, [string]>('SELECT read, waiting, agentic, posting, total FROM comment_reply_durations WHERE id = ?'),
+      keepDurations: db.query<null, [string, number | null, number, number, number, number, Assignment]>(
+        'INSERT INTO comment_reply_durations (id, read, waiting, agentic, posting, total, assignment) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
+      durations: db.query<DurationsRow, [string]>('SELECT read, waiting, agentic, posting, total, assignment FROM comment_reply_durations WHERE id = ?'),
       cursor: db.query<{ cursor: string | null }, [string]>('SELECT cursor FROM comment_sources WHERE source = ?'),
       known: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE key = ?'),
       insert: db.query<{ key: string }, [string, string, Found, string, string, string, string, string, string, string | null, string | null, number]>(
@@ -506,7 +511,7 @@ export class SqliteCommentStore implements ICommentStore {
       const frozen = row === null ? null : { assignment: row.assignment, reply: row.purpose === 'reply', durations: replyDurations(this.timelineOf(row)) };
       if (frozen !== null) {
         const { maybeRead, waiting, agentic, posting, total } = frozen.durations;
-        this.sql.keepDurations.run(id, Option.getOrNull(maybeRead), waiting, agentic, posting, total);
+        this.sql.keepDurations.run(id, Option.getOrNull(maybeRead), waiting, agentic, posting, total, frozen.assignment);
       }
       return { frozen, timing: this.frozenTiming(id) };
     }).immediate());
@@ -532,7 +537,7 @@ export class SqliteCommentStore implements ICommentStore {
   /** A reply's frozen times: the parts, or for one first tried before 0.31.10, the three lines it was tried with; none untimed. */
   private frozenTiming(id: string): Option.Option<ReplyTiming> {
     const kept = this.sql.durations.get(id);
-    if (kept !== null) return Option.some({ durations: { maybeRead: Option.fromNullishOr(kept.read), waiting: kept.waiting, agentic: kept.agentic, posting: kept.posting, total: kept.total } });
+    if (kept !== null) return Option.some({ maybeAssignment: Option.fromNullishOr(kept.assignment), durations: { maybeRead: Option.fromNullishOr(kept.read), waiting: kept.waiting, agentic: kept.agentic, posting: kept.posting, total: kept.total } });
     const row = this.sql.threeLines.get(id);
     if (row === null) return Option.none();
     return Option.some(threeLinesOf({
@@ -866,7 +871,7 @@ export class SqliteCommentStore implements ICommentStore {
     return yield* this.attempt('check a queued reminder', () => {
       const cancelled = this.db.transaction(() => {
         const event = this.sql.queuedReminder.get(id);
-        if (!event || this.sql.exclusiveRun.get(id)) return false;
+        if (!event || this.sql.exclusiveRun.get(id, targetKey(decodeTarget(event.target)))) return false;
         return (acceptsReminder(sources, event) ? this.sql.obsolete : this.sql.unwatched).get(id, now) !== null;
       }).immediate();
       if (cancelled) this.held.remove(heldMessage(id));

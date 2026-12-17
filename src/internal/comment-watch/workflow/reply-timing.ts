@@ -53,16 +53,32 @@ export const threeLinesOf = (input: {
 } });
 
 const seconds = (value: number): string => `${Math.round(value)}s`;
-const elapsed = (maybe: Option.Option<number>): string => Option.match(maybe, { onNone: () => 'unknown', onSome: seconds });
 
-/** The lines under a reply. Display alone rounds, to whole seconds; the metrics take the same parts unrounded. */
-export const timingFooter = (timing: ReplyTiming): string => ('durations' in timing ? [
-  `**Read**: ${elapsed(timing.durations.maybeRead)}`,
-  `**Waiting**: ${seconds(timing.durations.waiting)}`,
-  `**Agentic**: ${seconds(timing.durations.agentic)}`,
-  `**Total**: ${seconds(timing.durations.total)}`,
-] : [
-  `**Read**: ${elapsed(timing.threeLines.maybeRead)}`,
-  `**Agentic**: ${elapsed(timing.threeLines.maybeAgentic)}`,
-  `**Total**: ${elapsed(timing.threeLines.maybeTotal)}`,
-]).join('\n');
+export const compactDuration = (value: number): string => {
+  let remaining = Math.round(value);
+  const parts: string[] = [];
+  for (const [unit, size] of [['d', 86400], ['h', 3600], ['m', 60], ['s', 1]] as const) {
+    const count = Math.floor(remaining / size);
+    if (count > 0) parts.push(`${count}${unit}`);
+    remaining %= size;
+  }
+  return parts.length === 0 ? '0s' : parts.join(' ');
+};
+
+/** Only the display rounds. A retry must reproduce the original footer, down to Discord's message boundaries. */
+export const timingFooter = (timing: ReplyTiming): string => {
+  const assignment = 'durations' in timing ? timing.maybeAssignment : Option.none();
+  const format = Option.isSome(assignment) ? compactDuration : seconds;
+  const elapsed = (maybe: Option.Option<number>) => Option.match(maybe, { onNone: () => 'unknown', onSome: format });
+  return ('durations' in timing ? [
+    ...(Option.isSome(assignment) ? [`**Harness:** ${assignment.value}`] : []),
+    `**Read**: ${elapsed(timing.durations.maybeRead)}`,
+    `**Waiting**: ${format(timing.durations.waiting)}`,
+    `**Agentic**: ${format(timing.durations.agentic)}`,
+    `**Total**: ${format(timing.durations.total)}`,
+  ] : [
+    `**Read**: ${elapsed(timing.threeLines.maybeRead)}`,
+    `**Agentic**: ${elapsed(timing.threeLines.maybeAgentic)}`,
+    `**Total**: ${elapsed(timing.threeLines.maybeTotal)}`,
+  ]).join('\n');
+};

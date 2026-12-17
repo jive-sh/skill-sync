@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { Effect, Option } from 'effect';
+import { DISPATCH_FLAG, dispatchAlwaysOn, T3_VARIANT } from '../dispatch/experiment';
 import { FlagChangeRefused, FlagRulesError, type FlagChange, type FlagRule, type IFlagRules, type VariantShare } from './interface';
 
 const SCHEMA = [
@@ -73,6 +74,14 @@ export class SqliteFlagRules implements IFlagRules {
     const refused = refusalOf({ flag: rule.flag, variants: rule.split.map((share) => share.variant), shares: rule.split });
     if (refused !== null) return yield* Effect.fail(new FlagRulesError({ reason: `the rule defined for ${rule.flag} is not a split: ${refused}` }));
     yield* this.attempt('define a flag rule', () => this.db.transaction(() => {
+      if (rule.flag === DISPATCH_FLAG) {
+        // Preserve bucket positions on enabled watches. A disabled watch sent every conversation to T3.
+        this.db.query("UPDATE flag_shares SET variant = 'custom' WHERE flag = ? AND variant = 'harness'").run(rule.flag);
+        if (this.sql.one.all(rule.flag)[0]?.enabled === 0) {
+          this.db.query('UPDATE flag_shares SET percent = CASE WHEN variant = ? THEN 100 ELSE 0 END WHERE flag = ?').run(T3_VARIANT, rule.flag);
+          this.sql.turn.run(1, this.now(), rule.flag);
+        }
+      }
       const fresh = this.sql.one.all(rule.flag).length === 0;
       this.sql.addRule.run(rule.flag, Number(rule.on), this.now());
       // A variant added to a kept rule starts at 0%, so the shares it was given still add up to 100.
@@ -85,6 +94,7 @@ export class SqliteFlagRules implements IFlagRules {
       const kept = this.sql.one.all(change.flag);
       if (kept.length === 0) return `there is no flag ${change.flag}`;
       if (change.kind === 'turn') {
+        if (change.flag === DISPATCH_FLAG) return dispatchAlwaysOn;
         this.sql.turn.run(Number(change.on), this.now(), change.flag);
       } else {
         const variants = kept.map((row) => row.variant);

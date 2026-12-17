@@ -1,5 +1,5 @@
 /**
- * THE AGENT HARNESS: the drafting session of the dispatch experiment's `harness` variant, run by skill-sync itself. A
+ * THE AGENT HARNESS: the drafting session of the dispatch experiment's `custom` variant, run by skill-sync itself. A
  * draft runs on the inference subscriptions in their configured order, through the one selection the watch's writers and
  * Jev also use (`writer/selection.ts`). Each subscription's agent is driven over the Agent Client Protocol (`acp.ts`). A
  * usage limit moves the draft to the next subscription, and the selection skips the limited one until its reset. Every

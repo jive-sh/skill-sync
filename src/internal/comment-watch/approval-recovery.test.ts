@@ -4,6 +4,7 @@ import { Effect } from 'effect';
 import { APPROVAL_REMINDERS, approvalReminderMessage } from './approval-reminders';
 import type { IHeld } from './held';
 import { keyOf } from './key';
+import { t3Only } from './fakes/fake-t3.test';
 import { SqliteCommentStore } from './store/impl';
 import { workerReport, type WorkerReport, type WorkerSource } from './worker';
 
@@ -48,7 +49,7 @@ const approved = (source: WorkerSource) => {
     has: (name) => files.has(name),
     read: (name) => files.get(name)!, write: ({ name, text }) => { files.set(name, text); }, remove: (name) => { files.delete(name); },
   };
-  const store = new SqliteCommentStore(db, held);
+  const store = new SqliteCommentStore(db, held, t3Only);
   const target = { kind: 'project', id: 'p' } as const;
   const event = {
     key: KEY, kind: 'plan approved' as const, post: 'plan', target, ref: '{}', url: 'https://example.invalid', title: 'A plan',
@@ -110,12 +111,12 @@ test('an inherited Claim needs a fresh report before any public hourly check-in,
   send(running, 5);
   db.run('DROP TABLE comment_progress_inherited');
   for (let i = 0; i < 2; i++) {
-    const restarted = new SqliteCommentStore(db, held);
+    const restarted = new SqliteCommentStore(db, held, t3Only);
     expect(run(() => restarted.progress.pending(7200))).toEqual([]);
     expect(pending()).toEqual([{ key: KEY, since: 5 }]);
   }
   send(running, 7201);
-  const restarted = new SqliteCommentStore(db, held);
+  const restarted = new SqliteCommentStore(db, held, t3Only);
   expect(run(() => restarted.progress.pending(7202))).toEqual([KEY]);
   send(decode('discord', { blocked: BLOCKED }), 7203);
   expect(pending()).toEqual([]);

@@ -4,7 +4,7 @@
  * replies with its "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
  * else does; one the place refused is recorded so, and is never delivered.
  *
- * The ordinary T3 path replays a delivery ID. Experiment conversations have separate queues and a durable claim
+ * T3 batches replay a delivery ID. Dedicated conversation queues have a durable claim
  * for each turn. A retry checks for the original result before the next turn can proceed.
  */
 import { describeFailure, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
@@ -73,7 +73,7 @@ export const defineDeliver = (deps: DispatchServices & {
     const first = ready[0]?.target ?? sentBack[0]?.event.target;
     if (first === undefined) return { delivery: null, events: 0, sentBack: 0, waiting };
     if (target !== targetKey(first)) {
-      // An experiment turn always belongs to exactly one comment or one explicitly requested redraft.
+      // A dedicated turn always belongs to exactly one comment or one explicitly requested redraft.
       if (sentBack.length) { sentBack = sentBack.slice(0, 1); ready.length = 0; }
       else ready.splice(1);
     }

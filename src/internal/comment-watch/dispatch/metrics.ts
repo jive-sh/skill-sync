@@ -2,12 +2,11 @@ import { Effect, Layer, Metric, Option, pipe } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { OtlpMetrics, OtlpSerialization } from 'effect/observability';
 import type { ReplyDurations } from '../store/interface';
-import { DISPATCH_FLAG, OUTSIDE } from './experiment';
+import { DISPATCH_FLAG, DISPATCH_VARIANTS } from './experiment';
 
 export const STALL_SECONDS = 120;
 
-/** A run's tags: the experiment it is in (`off` outside it) and its variant, which is its conversation's assignment. */
-const labels = (assignment: string) => ({ experiment: assignment === OUTSIDE ? OUTSIDE : DISPATCH_FLAG, variant: assignment });
+const labels = (assignment: string) => ({ experiment: DISPATCH_FLAG, variant: assignment });
 const seconds = (name: string) => Metric.histogram(`skill_sync.comment.${name}`, {
   attributes: { unit: 's' }, boundaries: [0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, STALL_SECONDS, 300, 600, 1800, 3600],
 });
@@ -38,9 +37,6 @@ export class DispatchMetrics {
     Layer.catchCause(() => Layer.effectDiscard(Effect.logWarning('Comment metrics exporter configuration failed'))),
   );
 
-  /** `assignments` are every assignment a run can carry here: each gets its gauges on every sample, zero included. */
-  constructor(private readonly assignments: ReadonlyArray<string>) {}
-
   /** The numbers a reply's footer shows, unrounded, once, at its first send. A Read that is unknown gives no sample. */
   observeReply(assignment: string, durations: ReplyDurations) {
     const values = { read: durations.maybeRead, waiting: Option.some(durations.waiting), agentic: Option.some(durations.agentic), total: Option.some(durations.total) };
@@ -54,7 +50,7 @@ export class DispatchMetrics {
 
   observeRuns(observations: ReadonlyArray<Observation>) {
     // A run whose assignment can no longer run here still counts, under its own variant.
-    const assignments = [...new Set([...this.assignments, ...observations.map((run) => run.assignment)])];
+    const assignments = [...new Set([...DISPATCH_VARIANTS, ...observations.map((run) => run.assignment)])];
     return pipe(Effect.gen(function* () {
       for (const assignment of assignments) {
         const tags = labels(assignment);

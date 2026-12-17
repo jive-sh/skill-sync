@@ -16,7 +16,7 @@ export interface DispatchTurn {
   readonly items: ReadonlyArray<KnownEvent>;
   /** The experiment run the delivery claims; none for a delivery of no routed comment (an approval, a recovery). */
   readonly run: Option.Option<Run>;
-  /** Whether the run belongs to the experiment: claimed once, so a retry checks the original turn instead of sending again. */
+  /** Whether the delivery claims a single turn: claimed once, so a retry checks the original turn instead of sending again. */
   readonly exclusive: boolean;
   /** Records the dispatch, immediately before anything leaves the watch. An exclusive run that was already claimed fails here. */
   readonly beforeSend: Effect.Effect<void, WatchStoreError>;
@@ -43,10 +43,8 @@ export interface IDispatcher {
 
 /** Every route a delivery can take on this machine. */
 export interface DispatchRoutes {
-  /** Hands over what is outside the experiment: a conversation assigned `off`, and a delivery of no routed comment. */
-  readonly outside: IDispatcher;
   /** The experiment's variants that can run here, by name. */
   readonly variants: ReadonlyMap<string, IDispatcher>;
-  /** The experiment's variants that cannot run here, each with why: a new conversation the flag gives one goes off. */
+  /** The experiment's variants that cannot run here, each with why: new conversations use t3 in their place. */
   readonly unavailable: ReadonlyMap<string, string>;
 }

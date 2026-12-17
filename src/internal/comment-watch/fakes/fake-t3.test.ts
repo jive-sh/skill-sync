@@ -3,6 +3,9 @@ import { ServiceUnavailable } from '../source/interface';
 import type { Delivery, Dispatch, ITold } from '../t3';
 import type { WatchStoreError } from '../store/interface';
 import { Effect } from 'effect';
+import { DispatchExperiment, T3_VARIANT } from '../dispatch/experiment';
+
+export const t3Only = new DispatchExperiment({ flags: { *variant() { return T3_VARIANT; } }, variants: new Set([T3_VARIANT]) });
 
 export class FakeT3 implements ITold {
   /** What each thread was woken with, oldest first. */

@@ -2,6 +2,7 @@
 import { Data, type Effect, type Option } from 'effect';
 import type { ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
 import type { WorkerReport } from '../worker';
+import type { Assignment } from '../dispatch/experiment';
 import type { Run } from './dispatch';
 import type { Delivery } from '../t3';
 import type { KeptPlace } from '../watching';
@@ -56,10 +57,10 @@ export interface ReplyDurations {
 
 /**
  * What a reply's footer shows, frozen at its first send so a retry posts the same words. A reply first tried before 0.31.10
- * keeps the three lines it was tried with, Read, Agentic and Total, each `unknown` where it was.
+ * keeps its three lines. A reply first tried from 0.31.10 through 0.31.21 has durations but no saved footer assignment.
  */
 export type ReplyTiming =
-  | { readonly durations: ReplyDurations }
+  | { readonly maybeAssignment: Option.Option<Assignment>; readonly durations: ReplyDurations }
   | { readonly threeLines: { readonly maybeRead: Option.Option<number>; readonly maybeAgentic: Option.Option<number>; readonly maybeTotal: Option.Option<number> } };
 
 /** One confirmed message of a split reply. Its words stay only in the held draft. */

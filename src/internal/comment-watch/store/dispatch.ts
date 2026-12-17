@@ -3,14 +3,15 @@ import { Effect, Option, Schema } from 'effect';
 import { randomUUID } from 'node:crypto';
 import { STALL_SECONDS, type Observation } from '../dispatch/metrics';
 import { conversationKey } from '../dispatch/conversation';
-import { OUTSIDE, type IDispatchExperiment } from '../dispatch/experiment';
+import { T3_VARIANT, type Assignment, type IDispatchExperiment } from '../dispatch/experiment';
 import { keyOf } from '../key';
 import { isOrderKind, Target, type Listing, type SourceEvent } from '../source/interface';
 import { WatchStoreError } from './interface';
 
 export interface Run {
-  /** The conversation's route: `off`, or the name of the experiment variant it was given first. */
-  readonly assignment: string;
+  readonly assignment: Assignment;
+  /** A target queue can batch T3 deliveries. A conversation queue claims a single turn. */
+  readonly queue: string;
   readonly session: string;
   readonly key: string;
   readonly dispatched: number | null;
@@ -28,22 +29,33 @@ const conversationsTable = (name: string) => `${name} (conversation TEXT PRIMARY
  * An older daemon's table allows only `off`, `t3` and `native`, in a CHECK. SQLite cannot drop a table's CHECK, so the
  * table is made again without it, with its rows, in one transaction, as SQLite's ALTER TABLE page describes.
  */
-const allowEveryAssignment = (db: Database) => {
-  db.transaction(() => {
-    const table = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'comment_conversations'").get();
-    if (table === null || !table.sql.includes('CHECK')) return;
-    db.run(`CREATE TABLE ${conversationsTable('new_comment_conversations')}`);
-    db.run('INSERT INTO new_comment_conversations (conversation, assignment, session) SELECT conversation, assignment, session FROM comment_conversations ORDER BY rowid');
-    db.run('DROP TABLE comment_conversations');
-    db.run('ALTER TABLE new_comment_conversations RENAME TO comment_conversations');
-  }).immediate();
+const upgradeAssignments = (db: Database) => {
+  // A populated comment_routes references this table. SQLite ignores changes to foreign_keys inside a transaction.
+  const enforced = db.query<{ foreign_keys: number }, []>('PRAGMA foreign_keys').get()?.foreign_keys === 1;
+  if (enforced) db.run('PRAGMA foreign_keys = OFF');
+  try {
+    db.transaction(() => {
+      const table = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'comment_conversations'").get();
+      if (table !== null && /\bCHECK\b/i.test(table.sql)) {
+        db.run(`CREATE TABLE ${conversationsTable('new_comment_conversations')}`);
+        db.run('INSERT INTO new_comment_conversations SELECT conversation, assignment, session FROM comment_conversations ORDER BY rowid');
+        db.run('DROP TABLE comment_conversations');
+        db.run('ALTER TABLE new_comment_conversations RENAME TO comment_conversations');
+        if (enforced && db.query('PRAGMA foreign_key_check').all().length > 0) throw new Error('a conversation migration left a broken reference');
+      }
+      db.run("UPDATE comment_conversations SET assignment = 't3' WHERE assignment = 'off'");
+      db.run("UPDATE comment_conversations SET assignment = 'custom' WHERE assignment = 'harness'");
+    }).immediate();
+  } finally {
+    if (enforced) db.run('PRAGMA foreign_keys = ON');
+  }
 };
 
 export class SqliteDispatch {
   private readonly sql;
-  constructor(private readonly db: Database, private readonly experiment?: IDispatchExperiment) {
+  constructor(private readonly db: Database, private readonly experiment: IDispatchExperiment) {
     db.run(`CREATE TABLE IF NOT EXISTS ${conversationsTable('comment_conversations')}`);
-    allowEveryAssignment(db);
+    upgradeAssignments(db);
     db.run(`CREATE TABLE IF NOT EXISTS comment_routes (
       key TEXT PRIMARY KEY REFERENCES comments(key), conversation TEXT NOT NULL REFERENCES comment_conversations(conversation))`);
     db.run('CREATE INDEX IF NOT EXISTS comment_routes_conversation ON comment_routes(conversation)');
@@ -62,7 +74,9 @@ export class SqliteDispatch {
           AND delivery IN (SELECT delivery FROM comment_dispatches WHERE dispatched_at <= NEW.added_at);
       END`);
     this.sql = {
-      route: db.query<{ assignment: string }, [string]>('SELECT assignment FROM comment_conversations WHERE conversation = ?'),
+      route: db.query<{ assignment: Assignment; queue: string | null }, [string]>(`SELECT assignment,
+        (SELECT c.target_key FROM comment_routes r JOIN comments c ON c.key = r.key WHERE r.conversation = a.conversation LIMIT 1) AS queue
+        FROM comment_conversations a WHERE conversation = ?`),
       assign: db.query<null, [string, string, string]>(`INSERT INTO comment_conversations VALUES (?, ?, ?) ON CONFLICT(conversation) DO NOTHING`),
       attach: db.query<null, [string, string]>('INSERT INTO comment_routes VALUES (?, ?)'),
       claim: db.query<null, [string]>(`INSERT INTO comment_runs(delivery,key)
@@ -74,12 +88,12 @@ export class SqliteDispatch {
         VALUES (?, ?, ?) ON CONFLICT(delivery) DO NOTHING`),
       finish: db.query<null, [number, string, string]>(`UPDATE comment_runs SET answered = COALESCE(answered, ?)
         WHERE delivery = ? AND key = ?`),
-      run: db.query<Run, [string]>(`SELECT a.assignment, a.session, r.key, d.dispatched_at AS dispatched, r.answered,
+      run: db.query<Run, [string]>(`SELECT a.assignment, a.session, r.key, q.target_key AS queue, d.dispatched_at AS dispatched, r.answered,
         EXISTS(SELECT 1 FROM comment_reminders m WHERE m.delivery = r.delivery) AS reminder,
         EXISTS(SELECT 1 FROM comment_runs prev JOIN comment_routes p ON p.key = prev.key
           WHERE p.conversation = a.conversation AND prev.answered IS NOT NULL AND prev.delivery <> r.delivery) AS resume
         FROM comment_runs r JOIN comment_routes c ON r.key = c.key JOIN comment_conversations a USING(conversation)
-        LEFT JOIN comment_dispatches d ON r.delivery = d.delivery WHERE r.delivery = ?`),
+        JOIN comment_deliveries q ON q.id = r.delivery LEFT JOIN comment_dispatches d ON r.delivery = d.delivery WHERE r.delivery = ?`),
       sample: db.query<{
         delivery: string; key: string; assignment: string; dispatched_at: number;
         measured: number | null; stalled: number | null; answered: number | null;
@@ -101,17 +115,16 @@ export class SqliteDispatch {
     db.transaction(() => {
       for (const row of this.sql.legacy.all()) {
         const conversation = conversationKey(row.source, { target: target(row.target), ref: row.ref });
-        this.sql.assign.run(conversation, OUTSIDE, randomUUID());
+        this.sql.assign.run(conversation, T3_VARIANT, randomUUID());
         this.sql.attach.run(row.key, conversation);
       }
     }).immediate();
   }
 
   /** Evaluated before the write lock. Only the winning transaction can bind the conversation. */
-  *choices(source: string, listing: Listing): Effect.fn.Return<ReadonlyMap<string, string>, WatchStoreError> {
-    const choices = new Map<string, string>();
+  *choices(source: string, listing: Listing): Effect.fn.Return<ReadonlyMap<string, Assignment>, WatchStoreError> {
+    const choices = new Map<string, Assignment>();
     const { experiment } = this;
-    if (experiment === undefined) return choices;
     const pending = yield* Effect.try({
       try: () => {
         const missing = new Set<string>();
@@ -131,11 +144,13 @@ export class SqliteDispatch {
   }
 
   /** Called inside take's immediate transaction, before the event, route and source cursor commit together. */
-  assign(source: string, event: SourceEvent, choices: ReadonlyMap<string, string>, fallback: string) {
+  assign(source: string, event: SourceEvent, choices: ReadonlyMap<string, Assignment>, fallback: string) {
     const conversation = conversationKey(source, event);
-    this.sql.assign.run(conversation, choices.get(conversation) ?? OUTSIDE, randomUUID());
-    // A separate queue serializes an experiment conversation's turns and keeps an uncertain run from blocking other conversations.
-    return this.sql.route.get(conversation)!.assignment === OUTSIDE ? fallback : keyOf({ of: 'conversation', id: conversation });
+    const choice = choices.get(conversation);
+    if (choice !== undefined) this.sql.assign.run(conversation, choice, randomUUID());
+    const route = this.sql.route.get(conversation)!;
+    // Keep existing queues, including dedicated T3 turns claimed by an older release.
+    return route.queue ?? (route.assignment === T3_VARIANT ? fallback : keyOf({ of: 'conversation', id: conversation }));
   }
 
   attach(source: string, event: SourceEvent) {

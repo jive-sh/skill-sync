@@ -11,6 +11,7 @@ import { acknowledgementLine } from './protocol';
 import { handOver } from './replies';
 import { STYLE_GUIDE } from './style';
 import type { SourceEvent } from './source/interface';
+import { t3Only } from './fakes/fake-t3.test';
 import { SqliteCommentStore } from './store/impl';
 import { CommentRouterWebhooks, readT3Settings, T3 } from './t3';
 
@@ -179,7 +180,7 @@ let folders = 0;
 const setUp = (over: Partial<SourceEvent>) => {
   folders += 1;
   const db = new Database(':memory:');
-  const store = new SqliteCommentStore(db, heldIn(path.join(root, `held-${folders}`)));
+  const store = new SqliteCommentStore(db, heldIn(path.join(root, `held-${folders}`)), t3Only);
   const pulls = pullsPlace().source();
   const doc = docPlace().source();
   const e = event(over);

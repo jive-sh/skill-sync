@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { Effect, Option, pipe, Result } from 'effect';
-import { DISPATCH_FLAG, DispatchExperiment, OUTSIDE, startingRule } from '../dispatch/experiment';
+import { DISPATCH_FLAG, DispatchExperiment, DISPATCH_VARIANTS, startingRule } from '../dispatch/experiment';
 import { FeatureFlagsLive } from './impl';
 import { FeatureFlags, type FlagChange, type IFeatureFlags } from './interface';
 import { bucketOf } from './provider';
@@ -53,61 +53,75 @@ test('a subject keeps its variant while the shares stay the same, and the shares
   }
 });
 
-test('the dispatch rule starts off, splitting its variants evenly, so every conversation is assigned off until it is turned on', async () => {
+test('dispatch always evaluates the split, with only ready variants eligible for new conversations', async () => {
   const { rules, flags } = setUp();
-  expect(startingRule(['t3', 'native', 'harness'])).toEqual({
-    flag: DISPATCH_FLAG, on: false, split: [{ variant: 't3', percent: 34 }, { variant: 'native', percent: 33 }, { variant: 'harness', percent: 33 }],
-  });
-  run(() => rules.define(startingRule(['t3', 'native', 'harness'])));
-  const experiment = new DispatchExperiment({ flags, variants: new Set(['t3', 'native', 'harness']) });
-  const conversations = Array.from({ length: 50 }, (_, i) => `conversation-${i}`);
-  expect(new Set(await Promise.all(conversations.map((c) => runAsync(() => experiment.assignmentOf(c)))))).toEqual(new Set([OUTSIDE]));
-  expect(Result.isSuccess(change(rules, { kind: 'turn', flag: DISPATCH_FLAG, on: true }))).toBe(true);
-  expect(new Set(await Promise.all(conversations.map((c) => runAsync(() => experiment.assignmentOf(c)))))).toEqual(new Set(['t3', 'native', 'harness']));
-  // A variant that cannot run on this machine is never assigned: its share goes off.
-  const withoutHarness = new DispatchExperiment({ flags, variants: new Set(['t3', 'native']) });
-  const assigned = await Promise.all(conversations.map((c) => runAsync(() => withoutHarness.assignmentOf(c))));
-  expect(assigned).toContain(OUTSIDE);
-  expect(assigned).not.toContain('harness');
+  run(() => rules.define(startingRule));
+  expect(run(() => rules.rules())).toEqual([{
+    flag: DISPATCH_FLAG, on: true, changedAt: 100,
+    split: [{ variant: 't3', percent: 100 }, { variant: 'native', percent: 0 }, { variant: 'custom', percent: 0 }],
+  }]);
+  const experiment = new DispatchExperiment({ flags, variants: new Set(DISPATCH_VARIANTS) });
+  const onlyT3 = new DispatchExperiment({ flags, variants: new Set(['t3']) });
+  expect(await runAsync(() => experiment.assignmentOf('start'))).toBe('t3');
+  for (const variant of DISPATCH_VARIANTS) {
+    run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant, percent: 100 }] }));
+    expect(await runAsync(() => experiment.assignmentOf('next'))).toBe(variant);
+    expect(await runAsync(() => onlyT3.assignmentOf('next'))).toBe('t3');
+  }
 });
 
-test('a kept rule stays as it was changed when it is defined again, and gains a new variant at 0%', () => {
-  const { rules, tick } = setUp();
-  run(() => rules.define(startingRule(['t3', 'native'])));
+test.each([true, false])('upgrade preserves effective dispatch shares and bucket order when enabled is %s', (on) => {
+  const { rules, db, tick } = setUp();
+  db.run('INSERT INTO flag_rules VALUES (?, ?, 90)', [DISPATCH_FLAG, Number(on)]);
+  db.run("INSERT INTO flag_shares VALUES (?1, 't3', 10, 1), (?1, 'native', 30, 2), (?1, 'harness', 60, 3)", [DISPATCH_FLAG]);
+  run(() => rules.define({ flag: 'other', on: false, split: [{ variant: 'harness', percent: 100 }] }));
+  run(() => rules.define(startingRule));
   tick(5);
-  change(rules, { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 10 }, { variant: 'native', percent: 90 }] });
-  change(rules, { kind: 'turn', flag: DISPATCH_FLAG, on: true });
-  run(() => rules.define(startingRule(['t3', 'native', 'harness'])));
+  run(() => rules.define(startingRule));
   expect(Option.getOrThrow(run(() => rules.rule(DISPATCH_FLAG)))).toEqual({
-    flag: DISPATCH_FLAG, on: true, changedAt: 105,
-    split: [{ variant: 't3', percent: 10 }, { variant: 'native', percent: 90 }, { variant: 'harness', percent: 0 }],
+    flag: DISPATCH_FLAG, on: true, changedAt: on ? 90 : 100,
+    split: on ? [{ variant: 't3', percent: 10 }, { variant: 'native', percent: 30 }, { variant: 'custom', percent: 60 }] : startingRule.split,
   });
+  expect(Option.getOrThrow(run(() => rules.rule('other')))).toMatchObject({ on: false, split: [{ variant: 'harness', percent: 100 }] });
+  expect(Result.isSuccess(change(rules, { kind: 'turn', flag: 'other', on: true }))).toBe(true);
+});
+
+test('an enabled two-variant rule gains custom at zero and keeps its shares', () => {
+  const { rules } = setUp();
+  run(() => rules.define({ flag: DISPATCH_FLAG, on: true, split: [{ variant: 't3', percent: 10 }, { variant: 'native', percent: 90 }] }));
+  run(() => rules.define(startingRule));
+  expect(Option.getOrThrow(run(() => rules.rule(DISPATCH_FLAG))).split).toEqual([
+    { variant: 't3', percent: 10 }, { variant: 'native', percent: 90 }, { variant: 'custom', percent: 0 },
+  ]);
 });
 
 test.each([
   { name: 'an unknown flag', change: { kind: 'turn', flag: 'missing', on: true }, says: 'there is no flag missing' },
-  { name: 'an unknown variant', change: { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 'gpt', percent: 100 }] }, says: `${DISPATCH_FLAG} has no variant gpt: its variants are t3, native, harness` },
+  { name: 'an unknown variant', change: { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 'gpt', percent: 100 }] }, says: `${DISPATCH_FLAG} has no variant gpt: its variants are t3, native, custom` },
   { name: 'shares under 100%', change: { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 60 }, { variant: 'native', percent: 30 }] }, says: 'the shares add up to 90%, not 100%' },
   { name: 'a variant given twice', change: { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 50 }, { variant: 't3', percent: 50 }] }, says: 't3 is given twice' },
   { name: 'a share that is not a whole percent', change: { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 50.5 }, { variant: 'native', percent: 49.5 }] }, says: 't3=50.5 is not a whole percent from 0 to 100' },
 ] satisfies ReadonlyArray<{ name: string; change: FlagChange; says: string }>)('a change naming $name is refused with why, and changes nothing', ({ change: refusedChange, says }) => {
   const { rules } = setUp();
-  run(() => rules.define(startingRule(['t3', 'native', 'harness'])));
+  run(() => rules.define(startingRule));
   const before = run(() => rules.rules());
   const result = change(rules, refusedChange);
   expect(Result.isFailure(result) && result.failure).toMatchObject({ _tag: 'FlagChangeRefused', reason: says });
   expect(run(() => rules.rules())).toEqual(before);
 });
 
-test('a split leaves out a variant to give it no share, and a turn keeps the shares', () => {
+test('a split omits zero shares and a control client cannot disable dispatch or use former variant names', () => {
   const { rules, tick } = setUp();
-  run(() => rules.define(startingRule(['t3', 'native', 'harness'])));
+  run(() => rules.define(startingRule));
   tick(10);
-  const split = change(rules, { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 'harness', percent: 60 }, { variant: 't3', percent: 40 }] });
-  expect(Result.isSuccess(split) && split.success).toEqual({
-    flag: DISPATCH_FLAG, on: false, changedAt: 110,
-    split: [{ variant: 't3', percent: 40 }, { variant: 'native', percent: 0 }, { variant: 'harness', percent: 60 }],
+  const split = run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 'custom', percent: 60 }, { variant: 't3', percent: 40 }] }));
+  expect(split).toEqual({
+    flag: DISPATCH_FLAG, on: true, changedAt: 110,
+    split: [{ variant: 't3', percent: 40 }, { variant: 'native', percent: 0 }, { variant: 'custom', percent: 60 }],
   });
-  const turned = change(rules, { kind: 'turn', flag: DISPATCH_FLAG, on: true });
-  expect(Result.isSuccess(turned) && turned.success.split).toEqual([{ variant: 't3', percent: 40 }, { variant: 'native', percent: 0 }, { variant: 'harness', percent: 60 }]);
+  for (const variant of ['off', 'harness']) {
+    expect(Result.isFailure(change(rules, { kind: 'split', flag: DISPATCH_FLAG, split: [{ variant, percent: 100 }] }))).toBe(true);
+  }
+  expect(Result.isFailure(change(rules, { kind: 'turn', flag: DISPATCH_FLAG, on: false }))).toBe(true);
+  expect(run(() => rules.rules())).toEqual([split]);
 });

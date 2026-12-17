@@ -46,7 +46,7 @@ export const draftingUnavailable = (input: { readonly service: string; readonly 
 /**
  * Has a drafting session draft the reply to the one comment an experiment turn claims. The session supplies only text:
  * the watch binds the comment, validates the draft, checks its style and posts it as usual (`send.ts`). Approvals,
- * rejections, worker recovery and verified completion never come here; they stay on the route outside the experiment.
+ * rejections, worker recovery and verified completion never come here; they stay on the T3 route.
  */
 export class DraftingDispatcher implements IDispatcher {
   constructor(private readonly input: { readonly session: IDraftingSession; readonly sources: ReadonlyArray<ICommentSource> }) {}

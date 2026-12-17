@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { docPlace } from '../fakes/places.test';
-import { FakeT3 } from '../fakes/fake-t3.test';
+import { FakeT3, t3Only } from '../fakes/fake-t3.test';
 import { FeatureFlags } from '../flags/interface';
 import { FeatureFlagsLive } from '../flags/impl';
 import { SqliteFlagRules } from '../flags/rules';
@@ -14,7 +14,7 @@ import type { SourceEvent } from '../source/interface';
 import { SqliteCommentStore } from '../store/impl';
 import { conversationKey } from './conversation';
 import { DraftingDispatcher, type IDraftingSession } from './drafting';
-import { DISPATCH_FLAG, DispatchExperiment, OUTSIDE, startingRule, type IDispatchExperiment } from './experiment';
+import { DISPATCH_FLAG, DISPATCH_VARIANTS as VARIANTS, DispatchExperiment, startingRule, type Assignment, type IDispatchExperiment } from './experiment';
 import type { DispatchRoutes, IDispatcher } from './interface';
 import { ClaudeSession } from './native';
 import { send } from './send';
@@ -40,8 +40,7 @@ const comment = (key: string, root = key): SourceEvent => ({
   title: 'Test', text: 'A question', where: null, conversation: null, opening: null, acknowledgementLine: null,
 });
 const run = <A, E>(f: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(f));
-const VARIANTS = ['t3', 'native', 'harness'] as const;
-const open = (folder: string, experiment?: IDispatchExperiment) => {
+const open = (folder: string, experiment: IDispatchExperiment = t3Only) => {
   const db = new Database(path.join(folder, 'watch.db'), { create: true });
   connections.push(db);
   const store = new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), experiment);
@@ -56,12 +55,11 @@ const open = (folder: string, experiment?: IDispatchExperiment) => {
   return { store, db, take, prepare };
 };
 /** An experiment that gives every new conversation `assignment`. */
-const fixed = (assignment: string): IDispatchExperiment => ({ assignments: [OUTSIDE, ...VARIANTS], *assignmentOf() { return assignment; } });
+const fixed = (assignment: Assignment): IDispatchExperiment => ({ *assignmentOf() { return assignment; } });
 /** The routes on a machine where `t3` and `native` can run: T3 told by `told`, and `native` drafting in `session`. */
 const routesOf = (told: FakeT3, session?: IDraftingSession): DispatchRoutes => ({
-  outside: new T3Dispatcher(told),
   variants: new Map<string, IDispatcher>([['t3', new T3Dispatcher(told)], ...(session === undefined ? [] : [['native', new DraftingDispatcher({ session, sources: [source] })] as const])]),
-  unavailable: new Map([['harness', 'no inference subscription here has an Agent Client Protocol agent installed']]),
+  unavailable: new Map([['custom', 'no inference subscription here has an Agent Client Protocol agent installed']]),
 });
 
 test('Discord threads and Slack roots share an assignment across messages but never across projects', () => {
@@ -75,35 +73,33 @@ test('Discord threads and Slack roots share an assignment across messages but ne
   }
 });
 
-test('a new conversation is off while the dispatch rule starts off, follows its percentages once on, and keeps its first assignment', async () => {
+test('a new conversation starts on t3 and keeps its assignment through changes to the split', async () => {
   const folder = scratch();
   const db = new Database(path.join(folder, 'watch.db'), { create: true });
   connections.push(db);
   const rules = new SqliteFlagRules(db, () => 10);
-  await run(() => rules.define(startingRule([...VARIANTS])));
+  await run(() => rules.define(startingRule));
   const flags = Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: path.join(folder, 'watch.db') }))));
   const { take } = open(folder, new DispatchExperiment({ flags, variants: new Set(VARIANTS) }));
   const assignments = () => Object.fromEntries((db.query('SELECT key, assignment FROM comment_routes JOIN comment_conversations USING(conversation)').all() as Array<{ key: string; assignment: string }>)
     .map((row) => [row.key, row.assignment]));
   await take(...Array.from({ length: 12 }, (_, i) => comment(`before-${i}`)));
-  expect(new Set(Object.values(assignments()))).toEqual(new Set([OUTSIDE]));
-  await run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 50 }, { variant: 'harness', percent: 50 }] }));
-  await run(() => rules.change({ kind: 'turn', flag: DISPATCH_FLAG, on: true }));
+  expect(new Set(Object.values(assignments()))).toEqual(new Set(['t3']));
+  await run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 50 }, { variant: 'custom', percent: 50 }] }));
   await take(...Array.from({ length: 40 }, (_, i) => comment(`on-${i}`)));
   const on = assignments();
   const given = Array.from({ length: 40 }, (_, i) => on[`on-${i}`]);
-  expect(new Set(given)).toEqual(new Set(['t3', 'harness']));
+  expect(new Set(given)).toEqual(new Set(['t3', 'custom']));
   // A later comment in a conversation keeps that conversation's first assignment, whatever the rule says now.
   await run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 'native', percent: 100 }] }));
   await take(...Array.from({ length: 40 }, (_, i) => comment(`follow-${i}`, `on-${i}`)), comment('before-follow', 'before-0'), comment('new'));
   const later = assignments();
   for (let i = 0; i < 40; i++) expect(later[`follow-${i}`]).toBe(given[i]);
-  expect(later['before-follow']).toBe(OUTSIDE);
+  expect(later['before-follow']).toBe('t3');
   expect(later['new']).toBe('native');
-  // Turned off, new conversations are off again, and every assignment made stays.
-  await run(() => rules.change({ kind: 'turn', flag: DISPATCH_FLAG, on: false }));
-  await take(comment('after-off'), comment('after-off-follow', 'new'));
-  expect(assignments()).toMatchObject({ 'after-off': OUTSIDE, 'after-off-follow': 'native', new: 'native' });
+  await run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 100 }] }));
+  await take(comment('reset'), comment('follow', 'new'));
+  expect(assignments()).toMatchObject({ reset: 't3', follow: 'native', new: 'native' });
 });
 
 test('a conversation table from before the harness, whose CHECK allowed only off, t3 and native, is made again with its rows', async () => {
@@ -111,14 +107,43 @@ test('a conversation table from before the harness, whose CHECK allowed only off
   const db = new Database(path.join(folder, 'watch.db'), { create: true });
   db.run(`CREATE TABLE comment_conversations (
     conversation TEXT PRIMARY KEY, assignment TEXT NOT NULL CHECK (assignment IN ('off','t3','native')), session TEXT NOT NULL UNIQUE)`);
-  db.run("INSERT INTO comment_conversations VALUES ('kept', 'native', 's1')");
+  db.run("INSERT INTO comment_conversations VALUES ('kept', 'native', 's1'), ('legacy', 'off', 's2')");
+  db.run('CREATE TABLE legacy_routes (conversation TEXT REFERENCES comment_conversations(conversation))');
+  db.run("INSERT INTO legacy_routes VALUES ('legacy')");
+  db.run('PRAGMA foreign_keys = ON');
+  new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), t3Only);
+  expect(db.query('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+  expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
+  expect(db.query('SELECT * FROM legacy_routes JOIN comment_conversations USING(conversation)').get())
+    .toEqual({ conversation: 'legacy', assignment: 't3', session: 's2' });
   db.close();
-  const { take, db: reopened } = open(folder, fixed('harness'));
+  const { take, db: reopened } = open(folder, fixed('custom'));
   expect(reopened.query("SELECT sql FROM sqlite_master WHERE name = 'comment_conversations'").get()).toEqual({ sql: expect.not.stringContaining('CHECK') });
   await take(comment('a'));
   expect(reopened.query('SELECT conversation, assignment FROM comment_conversations ORDER BY rowid').all()).toEqual([
-    { conversation: 'kept', assignment: 'native' }, { conversation: expect.any(String), assignment: 'harness' },
+    { conversation: 'kept', assignment: 'native' }, { conversation: 'legacy', assignment: 't3' }, { conversation: expect.any(String), assignment: 'custom' },
   ]);
+});
+
+test.each([
+  { saved: 'off', assignment: 't3' }, { saved: 'harness', assignment: 'custom' },
+] as const)('upgrade of $saved keeps the session and original dispatch and freezes the raw $assignment footer', async ({ saved, assignment }) => {
+  const folder = scratch();
+  const first = open(folder, fixed(assignment));
+  await first.take(comment('a'));
+  const delivery = await first.prepare('a');
+  await run(() => first.store.recordDispatch({ id: delivery.id, at: 12 }));
+  const original = Option.getOrThrow(await run(() => first.store.dispatch.original(delivery.id)));
+  first.db.run('UPDATE comment_conversations SET assignment = ?', [saved]);
+  const next = open(folder, fixed('native'));
+  expect(Option.getOrThrow(await run(() => next.store.dispatch.original(delivery.id)))).toEqual(original);
+  expect(await run(() => next.store.untold(original.queue))).toEqual(Option.some(delivery));
+  const id = await run(() => next.store.addPost({ key: 'a', purpose: 'reply', text: 'draft', at: 74.25 }));
+  const footer = timingFooter(Option.getOrThrow(await run(() => next.store.replyTiming({ id, at: 75 }))));
+  expect(footer).toBe(`**Harness:** ${assignment}\n**Read**: unknown\n**Waiting**: 2s\n**Agentic**: 1m 2s\n**Total**: 1m 5s`);
+  expect(metrics(next.store).find((s) => s.id === 'skill_sync.comment.agentic')?.state).toMatchObject({ sum: 62.25, count: 1 });
+  const again = open(folder, fixed('native'));
+  expect(timingFooter(Option.getOrThrow(await run(() => again.store.replyTiming({ id, at: 120 }))))).toBe(footer);
 });
 
 test('racing connections commit one conversation assignment with the cursor and deduplicate comments', async () => {
@@ -128,7 +153,6 @@ test('racing connections commit one conversation assignment with the cursor and 
   let entered!: () => void;
   const started = new Promise<void>((resolve) => { entered = resolve; });
   const first = open(folder, {
-    assignments: [OUTSIDE, ...VARIANTS],
     *assignmentOf() { yield* Effect.promise(async () => { entered(); await gate; }); return 't3'; },
   });
   const second = open(folder, fixed('native'));
@@ -140,17 +164,18 @@ test('racing connections commit one conversation assignment with the cursor and 
   const restarted = open(folder);
   await restarted.take(comment('c', 'a'), comment('d'));
   expect(first.db.query('SELECT key, assignment FROM comment_routes JOIN comment_conversations USING(conversation) ORDER BY key').all()).toEqual([
-    { key: 'a', assignment: 'native' }, { key: 'b', assignment: 'native' }, { key: 'c', assignment: 'native' }, { key: 'd', assignment: 'off' },
+    { key: 'a', assignment: 'native' }, { key: 'b', assignment: 'native' }, { key: 'c', assignment: 'native' }, { key: 'd', assignment: 't3' },
   ]);
   const delivery = await first.prepare('a');
   expect(await second.prepare('a').then(() => true, () => false)).toBe(false);
   expect(Option.getOrThrow(await run(() => restarted.store.dispatch.original(delivery.id))).assignment).toBe('native');
 });
 
-test('lost experimental T3 acceptance holds the same claim until the original draft arrives', async () => {
+test('a lost T3 acceptance on an existing dedicated queue holds the original claim through upgrade', async () => {
   const folder = scratch();
   const first = open(folder, fixed('t3'));
   await first.take(comment('a'));
+  first.db.run("UPDATE comments SET target_key = 'dedicated' WHERE key = 'a'");
   const delivery = await first.prepare('a');
   const told = new FakeT3();
   told.faults.push('lost');
@@ -167,7 +192,7 @@ test('lost experimental T3 acceptance holds the same claim until the original dr
 
 test('a conversation assigned a variant that cannot run here waits, naming why, and is never moved to another route', async () => {
   const folder = scratch();
-  const { store, take, prepare } = open(folder, fixed('harness'));
+  const { store, take, prepare } = open(folder, fixed('custom'));
   await take(comment('a'));
   const delivery = await prepare('a');
   const told = new FakeT3();
@@ -175,7 +200,7 @@ test('a conversation assigned a variant that cannot run here waits, naming why, 
     delivery, await run(() => store.deliveryEvents(delivery.id)), () => {},
   )));
   expect(Result.isFailure(result) && result.failure).toMatchObject({
-    _tag: 'ServiceUnavailable', reason: 'the conversation is assigned to harness, which cannot run on this machine: no inference subscription here has an Agent Client Protocol agent installed',
+    _tag: 'ServiceUnavailable', reason: 'the conversation is assigned to custom, which cannot run on this machine: no inference subscription here has an Agent Client Protocol agent installed',
   });
   expect(told.posts).toEqual([]);
   expect(Option.getOrThrow(await run(() => store.dispatch.original(delivery.id))).dispatched).toBeNull();
@@ -222,7 +247,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   }
   if (mode === 'success') {
     await run(() => restarted.store.recordTold({ id: delivery.id, at: 13 }));
-    const followUp = open(folder, fixed('off'));
+    const followUp = open(folder, fixed('t3'));
     await followUp.take(comment('b', 'a'));
     const next = await followUp.prepare('b');
     const resumed = new Promise<void>((resolve) => { wake = resolve; });
@@ -239,7 +264,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   }
 }, 10_000);
 
-test.each(['native', 'harness'] as const)('a confirmed %s refusal survives restart and prompts its own route for a new draft', async (assignment) => {
+test.each(['native', 'custom'] as const)('a confirmed %s refusal survives restart and prompts its own route for a new draft', async (assignment) => {
   const folder = scratch();
   const first = open(folder, fixed(assignment));
   const thread = place.doc.comment({ tab: 't.1', text: 'Which release fixed this?' });
@@ -258,28 +283,28 @@ test.each(['native', 'harness'] as const)('a confirmed %s refusal survives resta
   };
   const told = new FakeT3();
   const routes: DispatchRoutes = {
-    outside: new T3Dispatcher(told), unavailable: new Map(),
-    variants: new Map([[assignment, new DraftingDispatcher({ session, sources: [source] })]]),
+    unavailable: new Map(),
+    variants: new Map<string, IDispatcher>([['t3', new T3Dispatcher(told)], [assignment, new DraftingDispatcher({ session, sources: [source] })]]),
   };
   const attempt = async (store: SqliteCommentStore, delivery: typeof original, at: number) =>
     Effect.runPromise(send({ store, routes, sources: [source], tag: 'tag', now: () => at })(
       delivery, await run(() => store.deliveryEvents(delivery.id)), () => {},
     ));
   expect(await attempt(first.store, original, 12)).toBe('accepted');
-  const { store } = open(folder, fixed(OUTSIDE));
+  const { store } = open(folder, fixed('t3'));
   // Tell crashed before recording the delivery. Recover the refused turn without launching it again.
   expect(await attempt(store, original, 13)).toBe('accepted');
   expect(await run(() => store.toPost(14))).toEqual([]);
   await run(() => store.recordTold({ id: original.id, at: 15 }));
   const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 615, sources: [{ id: source.id }] })));
-  const next = open(folder, fixed(OUTSIDE)).store;
+  const next = open(folder, fixed('t3')).store;
   const delivery = Option.getOrThrow(await run(() => next.untold(reminder.target)));
   expect(delivery.message).toContain('nonempty bullets');
   expect(await attempt(next, delivery, 616)).toBe('accepted');
   expect(await attempt(next, delivery, 617)).toBe('accepted');
   expect(turns).toHaveLength(2);
   expect(turns[1]).toMatchObject({ id: reminder.delivery, session: turns[0]!.session, resume: 1 });
-  if (assignment === 'harness') {
+  if (assignment === 'custom') {
     expect(turns[1]!.message).toContain('Which release fixed this?');
     expect(turns[1]!.message).not.toContain('Unrelated follow-up');
   }
@@ -304,7 +329,7 @@ test.each(VARIANTS)('frozen %s durations emit once, tagged with the experiment a
   // Maple gets the numbers the footer shows, unrounded: from the comment at 9 s, Read 3 s to 👀, Waiting 3 s to the request at
   // 15 s, Agentic 12 s to the draft at 27 s, and Total 19 s to the send at 28 s, posting's 1 s included.
   const footer = timingFooter(Option.getOrThrow(await run(() => store.replyTiming({ id, at: 999 }))));
-  expect(footer).toBe('**Read**: 3s\n**Waiting**: 3s\n**Agentic**: 12s\n**Total**: 19s');
+  expect(footer).toBe(`**Harness:** ${variant}\n**Read**: 3s\n**Waiting**: 3s\n**Agentic**: 12s\n**Total**: 19s`);
   expect(samples).toHaveLength(4);
   for (const [name, sum] of [['read', 3], ['waiting', 3], ['agentic', 12], ['total', 19]] as const) {
     const sample = samples.find((s) => s.id === `skill_sync.comment.${name}`);
@@ -332,26 +357,25 @@ test.each(VARIANTS)('frozen %s durations emit once, tagged with the experiment a
   } finally { server.stop(true); }
 });
 
-test('every assignment gets its own run gauges on each sample, zero included, a conversation outside the experiment tagged off', async () => {
+test('every assignment gets its own run gauges on each sample, including zero for a variant with no runs', async () => {
   const folder = scratch();
-  const { store, take, prepare } = open(folder, fixed('harness'));
+  const { store, take, prepare } = open(folder, fixed('custom'));
   await take(comment('a'));
   const inExperiment = await prepare('a');
   await run(() => store.recordDispatch({ id: inExperiment.id, at: 15 }));
   await run(() => store.recordTold({ id: inExperiment.id, at: 16 }));
-  const outside = open(folder, fixed(OUTSIDE));
-  await outside.take(comment('b'));
-  const outsideDelivery = await outside.prepare('b');
-  await run(() => store.recordDispatch({ id: outsideDelivery.id, at: 15 }));
+  const t3 = open(folder, fixed('t3'));
+  await t3.take(comment('b'));
+  const t3Delivery = await t3.prepare('b');
+  await run(() => store.recordDispatch({ id: t3Delivery.id, at: 15 }));
   await run(function* () { yield* store.metrics.observeRuns(yield* store.dispatch.sample(20)); });
   const unfinished = metrics(store).filter((s) => s.id === 'skill_sync.comment.unfinished').map((s) => ({ attributes: s.attributes, state: s.state }));
   expect(unfinished).toEqual(expect.arrayContaining([
-    { attributes: { experiment: OUTSIDE, variant: OUTSIDE }, state: expect.objectContaining({ value: 1 }) },
-    { attributes: { experiment: DISPATCH_FLAG, variant: 'harness' }, state: expect.objectContaining({ value: 1 }) },
+    { attributes: { experiment: DISPATCH_FLAG, variant: 'custom' }, state: expect.objectContaining({ value: 1 }) },
     { attributes: { experiment: DISPATCH_FLAG, variant: 'native' }, state: expect.objectContaining({ value: 0 }) },
-    { attributes: { experiment: DISPATCH_FLAG, variant: 't3' }, state: expect.objectContaining({ value: 0 }) },
+    { attributes: { experiment: DISPATCH_FLAG, variant: 't3' }, state: expect.objectContaining({ value: 1 }) },
   ]));
-  expect(unfinished).toHaveLength(4);
+  expect(unfinished).toHaveLength(3);
 });
 
 test('unfinished runs count one stall across restart, then report elapsed seconds separately on a late reply', async () => {

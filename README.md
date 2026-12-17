@@ -34,7 +34,7 @@ skill-sync unwatch slack <channel-link>      stop watching that Slack channel (i
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
 skill-sync flag show                   print the comment watch's flag rules: on or off, and each variant's share
-skill-sync flag on|off <flag>          turn a flag rule on or off for new conversations
+skill-sync flag on|off <flag>          turn a switchable flag on or off (dispatch is always on)
 skill-sync flag split <flag> <variant>=<percent>…  give a flag's variants new shares, adding up to 100
 skill-sync upgrade   upgrade with the package manager that installed it
 skill-sync version   print the installed version
@@ -589,7 +589,7 @@ The dispatch experiment compares three ways a draft reply to a comment gets writ
 
 - `t3`: the existing T3 webhook, whose Comment Router thread answers with `skill-sync reply`.
 - `native`: a Claude Code session the daemon starts directly.
-- `harness`: skill-sync's own agent harness, which drives an agent over the
+- `custom`: skill-sync's own agent harness, which drives an agent over the
   [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/overview) (ACP) on the inference subscriptions
   in their order, and keeps every message of every session in a log of its own (below).
 
@@ -598,35 +598,38 @@ including a separate request when the style check sends a draft back.
 
 **The rule.** Which variant a new conversation gets is the flag rule `skill-sync-dispatch-v1`, kept in the watch's own
 database, `~/.jive/comment-watch/comment-watch.db` (tables `flag_rules` and `flag_shares`). [OpenFeature](https://openfeature.dev)
-evaluates it, through a provider that reads those tables at every evaluation. The rule starts off, with shares of 34%
-for `t3` and 33% each for `native` and `harness`. While it is off, every new conversation is outside the experiment and
-goes to T3. Show and change it from the command line:
+reads those tables for every new conversation. Dispatch is always on. By default, `t3` gets 100% of new
+conversations. Set the split in whole percentages that add up to 100. Omitted variants get 0%.
 
-```
-skill-sync flag show                                       each rule: on or off since when, and each variant's share
-skill-sync flag on skill-sync-dispatch-v1                  split new conversations among the variants by their shares
-skill-sync flag off skill-sync-dispatch-v1                 send new conversations outside the experiment again
-skill-sync flag split skill-sync-dispatch-v1 t3=50 harness=50  new shares in whole percents adding up to 100; a variant left out gets none
+```sh
+skill-sync flag show
+skill-sync flag split skill-sync-dispatch-v1 t3=50 custom=50
+skill-sync flag split skill-sync-dispatch-v1 t3=100
 ```
 
+With the default split, the output of `skill-sync flag show` looks like this.
+
 ```
-skill-sync-dispatch-v1  off since 17/12/2026, 09:00:00
-  t3        34%
-  native    33%
-  harness   33%  cannot run here, so its share goes off: no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)
+skill-sync-dispatch-v1  on since 17/12/2026, 09:00:00
+  t3      100%
+  native    0%
+  custom    0%  cannot run here, so its share goes to t3: no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)
 ```
+
+On upgrade, a disabled rule becomes 100% `t3`. An enabled rule keeps its percentages and bucket order.
+Saved assignments change from `off` to `t3` and from `harness` to `custom`. Sessions and pending deliveries keep their IDs.
 
 A change reaches the next new conversation, with no restart. The split is by conversation: a hash of the flag's name and
 the conversation's key picks one of 100 buckets, and the shares, laid end to end in their order, cover the buckets. A
-conversation keeps the first variant it is given, through later changes to the rule, the rule turned off, and restarts.
+conversation keeps the first variant it is given, through changes to the split and restarts.
 Nothing about the evaluation leaves the machine.
 
-**Which variants can run here.** `t3` always can. `native` needs the `claude` CLI, found as for account usage. `harness`
+**Which variants can run here.** `t3` always can. `native` needs the `claude` CLI, found as for account usage. `custom`
 needs at least one inference subscription whose ACP agent is installed: Claude Code's
 [`claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) or Codex's
 [`codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp), found the same way as the CLIs, when the
 daemon starts. skill-sync does not install them. A variant that cannot run here is named by `skill-sync flag show`
-with why, and a new conversation the rule gives it goes outside the experiment instead. A conversation already assigned
+with why. New conversations in its share get `t3`. A conversation already assigned
 to a variant that can no longer run here waits for it, and Comment watch › Deliver comments › Tell's step record says
 why. It is never moved to another variant.
 
@@ -639,14 +642,13 @@ project files. Restart the daemon to load environment changes.
 **What runs.** Comment watch › Find comments evaluates the rule for each new conversation, then saves the source
 cursor, unique comment and winning assignment together in SQLite. Discord uses the thread starter or reply chain root,
 Slack uses the watched workspace and thread root, and Docs, Confluence and GitHub use their source conversation
-references. Conversations known before the experiment stay on T3. Comment watch › Deliver comments claims a single
-experiment turn before dispatch. Its Tell step hands each delivery to its conversation's route through one interface
+references. Conversations known before the experiment stay on T3. Comment watch › Deliver comments batches T3 requests by target and claims one turn at a time per drafting session. Its Tell step hands each delivery to its conversation's route through one interface
 that each variant implements (`dispatch/interface.ts`), and branches on no variant itself.
 
 - `native` turns run on the account selected for skill refinement, with its default model, and follow-ups resume the
   original Claude Code session. Claude Code receives the conversation on standard input in a private directory, without
   built-in or MCP tools.
-- `harness` starts a fresh ACP session for each draft. The delivery's message carries the conversation so far.
+- `custom` starts a fresh ACP session for each draft. The delivery's message carries the conversation so far.
 - Either way the agent can only draft. The daemon binds the original comment key and applies the usual validation,
   style, posting and readback rules. Approval and rejection events, worker recovery and verified completion remain on
   the T3 path. A proposal by an agent grants no permission to implement it.
@@ -689,7 +691,7 @@ sqlite3 ~/.jive/comment-watch/harness-log.db "SELECT m.position, s.subscription,
 ```
 
 **Uncertain outcomes.** The watch checks the original delivery on retry. A T3 webhook success confirms handoff.
-After an ambiguous webhook failure the experiment waits for a draft on the original comment. Native dispatch waits
+After a lost webhook response, T3 batches retry with the same replay ID. A dedicated T3 turn claimed by an older version waits for the original draft. Native dispatch waits
 for a successful process exit and a result matching the saved session. A timeout (five minutes), a crash before saving
 the receipt, a missing session or an invalid result leaves the turn unresolved. The harness waits for its receipt, and a
 daemon stopped in the middle of a turn leaves none, so that turn stays unresolved too. Other conversations can proceed.
@@ -700,7 +702,7 @@ subscription, and only within its turn, on a usage limit. These guarantees apply
 machines watching the same source have independent records.
 
 **Comparing results.** Filter Maple to service `@jive-sh/skill-sync`, experiment `skill-sync-dispatch-v1` and
-variant `t3`, `native` or `harness`. Nonparticipants carry `experiment=off` and `variant=off`. Metrics have the prefix `skill_sync.comment.`
+variant `t3`, `native` or `custom`. Metrics have the prefix `skill_sync.comment.`
 and no session or comment identifiers. The `read`, `waiting`, `agentic` and `total` histograms get the numbers the
 Discord footer below shows, in seconds before rounding, once at first send. An unknown Read contributes no sample.
 Every 30 seconds the watch also measures dispatched draft requests across sources.
@@ -719,7 +721,7 @@ and [prompt turns](https://agentclientprotocol.com/protocol/v1/prompt-turn) coul
 agent's `loadSession` capability before loading history and offer model selection only when that agent advertises a
 [model configuration option](https://agentclientprotocol.com/protocol/v1/session-config-options).
 A session ID stays with its provider. Brain would still need the durable dispatch and permission checks described above.
-The `harness` variant drives agents this way (`harness/acp.ts`), and the `native` variant uses Claude Code's CLI directly.
+The `custom` variant drives agents this way (`harness/acp.ts`), and the `native` variant uses Claude Code's CLI directly.
 
 ### Reply handling
 
@@ -933,15 +935,18 @@ began, Comment watch also accepts a later agent reply from the same account in t
 draft for that key failed review. Neither 👀 nor `...` counts as an answer.
 
 **Discord reply times.** Keep timing out of replies, plans and verified completion reports. After the draft passes the style check, Comment watch adds
-four lines to the end of the Discord reply. It rounds each duration to the nearest second.
+the saved dispatch assignment and four durations to the Discord reply. It rounds each duration to the nearest
+second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 seconds reads as `1d 2h 3m 4s`.
 
 ```
-**Read**: 3s
-**Waiting**: 3s
-**Agentic**: 13s
-**Total**: 21s
+**Harness:** t3
+**Read**: 6s
+**Waiting**: 13h 12m 8s
+**Agentic**: 8m 31s
+**Total**: 13h 20m 47s
 ```
 
+- **Harness** shows the request's saved variant (`t3`, `native` or `custom`). Approvals and worker updates use `t3`.
 - **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
   timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. After an approval (a 👍 or
   `clanker APPROVED`), Read runs from when the watch read the approval to the first attempt to send the
@@ -955,8 +960,9 @@ four lines to the end of the Discord reply. It rounds each duration to the neare
   it (its style check and the time to start a thread), has no line of its own. Where Read is `unknown`, Total starts
   when the watch read the comment.
 
-The watch saves the parts before the first send, in `comment_reply_durations`, and uses the same lines to recognize the
-reply after a retry or restart. A reply first tried before 0.31.10 keeps the three lines it was tried with. The watch
+Before sending, the watch saves the assignment and unrounded seconds in `comment_reply_durations`. Retries reuse
+the original footer and message boundaries, even if the last receipt was lost during an upgrade. Replies first tried
+before 0.31.22 keep their four lines in seconds, or three lines for versions before 0.31.10. The watch
 leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside Discord unchanged.
 
 **What it makes sure of:**
@@ -1018,7 +1024,7 @@ commands and `skill-sync watching` know of it is one implementation of `ISourceK
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 How a delivery reaches an agent is one implementation of `IDispatcher` (`dispatch/interface.ts`) for each route, supplied
 where the watch starts (`service.ts`): `dispatch/t3.ts` for T3, and `dispatch/drafting.ts` over a drafting session for
-`native` (`dispatch/native.ts`) and `harness` (`harness/`). Which route a conversation takes is the dispatch experiment's
+`native` (`dispatch/native.ts`) and `custom` (`harness/`). Which route a conversation takes is the dispatch experiment's
 (`dispatch/experiment.ts`), evaluated through the feature flags service (`flags/`), which is all the dispatch code depends on.
 
 ## Configuration

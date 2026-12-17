@@ -19,9 +19,9 @@ const listed: ReadonlyArray<ListedSkill> = [
 ];
 
 const dispatchRule: ShownFlag = {
-  flag: "skill-sync-dispatch-v1", on: false, changedAt: Date.UTC(2026, 11, 17) / 1000,
-  split: [{ variant: "t3", percent: 34 }, { variant: "native", percent: 33 }, { variant: "harness", percent: 33 }],
-  unavailable: [{ variant: "harness", reason: "no inference subscription here has an Agent Client Protocol agent installed" }],
+  flag: "skill-sync-dispatch-v1", on: true, changedAt: Date.UTC(2026, 11, 17) / 1000,
+  split: [{ variant: "t3", percent: 100 }, { variant: "native", percent: 0 }, { variant: "custom", percent: 0 }],
+  unavailable: [{ variant: "custom", reason: "no inference subscription here has an Agent Client Protocol agent installed" }],
 };
 
 function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
@@ -305,10 +305,10 @@ const since = new Date(dispatchRule.changedAt * 1000).toLocaleString();
 
 test("flag show prints each rule, whether it is on, each variant's share, and why a variant cannot run here", async () => {
   expect(await invoke(["flag", "show"])).toEqual({
-    stdout: `skill-sync-dispatch-v1  off since ${since}\n`
-      + "  t3        34%\n"
-      + "  native    33%\n"
-      + "  harness   33%  cannot run here, so its share goes off: no inference subscription here has an Agent Client Protocol agent installed\n",
+    stdout: `skill-sync-dispatch-v1  on since ${since}\n`
+      + "  t3      100%\n"
+      + "  native    0%\n"
+      + "  custom    0%  cannot run here, so its share goes to t3: no inference subscription here has an Agent Client Protocol agent installed\n",
     stderr: "",
     exitCode: 0,
   });
@@ -316,7 +316,7 @@ test("flag show prints each rule, whether it is on, each variant's share, and wh
     .toBe("No flag rules: this machine's comment watch is not running, or it runs no experiment\n");
 });
 
-test("flag on, off and split send the change to the daemon and print the rule as it reads now", async () => {
+test("only a split can change dispatch, and switchable flags still accept on and off", async () => {
   const changes: FlagChange[] = [];
   const daemon = fakeDaemon({
     *changeFlag(change) {
@@ -324,15 +324,19 @@ test("flag on, off and split send the change to the daemon and print the rule as
       return { flag: { ...dispatchRule, on: change.kind === "turn" ? change.on : dispatchRule.on, split: change.kind === "split" ? [...change.split, { variant: "native", percent: 0 }] : dispatchRule.split, unavailable: [] } };
     },
   });
-  expect((await invoke(["flag", "on", "skill-sync-dispatch-v1"], daemon)).stdout).toStartWith(`skill-sync-dispatch-v1  on since ${since}\n  t3        34%\n`);
-  expect((await invoke(["flag", "off", "skill-sync-dispatch-v1"], daemon)).stdout).toStartWith(`skill-sync-dispatch-v1  off since ${since}\n`);
-  expect(await invoke(["flag", "split", "skill-sync-dispatch-v1", "t3=50", "harness=50"], daemon)).toEqual({
-    stdout: `skill-sync-dispatch-v1  off since ${since}\n  t3        50%\n  harness   50%\n  native     0%\n`, stderr: "", exitCode: 0,
+  for (const action of ["on", "off"]) {
+    const refused = await invoke(["flag", action, "skill-sync-dispatch-v1"], daemon);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr).toContain("always on");
+    expect((await invoke(["flag", action, "other"], daemon)).exitCode).toBe(0);
+  }
+  expect(await invoke(["flag", "split", "skill-sync-dispatch-v1", "t3=50", "custom=50"], daemon)).toEqual({
+    stdout: `skill-sync-dispatch-v1  on since ${since}\n  t3       50%\n  custom   50%\n  native    0%\n`, stderr: "", exitCode: 0,
   });
   expect(changes).toEqual([
-    { kind: "turn", flag: "skill-sync-dispatch-v1", on: true },
-    { kind: "turn", flag: "skill-sync-dispatch-v1", on: false },
-    { kind: "split", flag: "skill-sync-dispatch-v1", split: [{ variant: "t3", percent: 50 }, { variant: "harness", percent: 50 }] },
+    { kind: "turn", flag: "other", on: true },
+    { kind: "turn", flag: "other", on: false },
+    { kind: "split", flag: "skill-sync-dispatch-v1", split: [{ variant: "t3", percent: 50 }, { variant: "custom", percent: 50 }] },
   ]);
 });
 
@@ -354,7 +358,8 @@ test.each([
   expect({ asked, exitCode: result.exitCode }).toEqual({ asked: 0, exitCode: 2 });
 });
 
-test("Tab after flag on, off and split offers the running watch's flags", async () => {
-  for (const action of ["on", "off", "split"]) expect((await invoke(["--compgen", "flag", action, "skill"])).stdout).toBe("skill-sync-dispatch-v1\n");
+test("Tab offers dispatch only for split", async () => {
+  expect((await invoke(["--compgen", "flag", "split", "skill"])).stdout).toBe("skill-sync-dispatch-v1\n");
+  for (const action of ["on", "off"]) expect((await invoke(["--compgen", "flag", action, "skill"])).stdout).toBe("");
   expect((await invoke(["--compgen", "flag", ""])).stdout.split("\n").filter((line) => line !== "").map((line) => line.split("\t")[0])).toEqual(["off", "on", "show", "split"]);
 });

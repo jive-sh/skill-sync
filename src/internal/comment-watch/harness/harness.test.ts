@@ -8,8 +8,8 @@ import path from 'node:path';
 import { WriterError, type AcpLaunch, type InferenceSubscription } from '../../writer/interface';
 import { selectWriter } from '../../writer/selection';
 import { DraftingDispatcher, DRAFTING_INSTRUCTIONS } from '../dispatch/drafting';
-import { OUTSIDE, type IDispatchExperiment } from '../dispatch/experiment';
-import type { DispatchRoutes } from '../dispatch/interface';
+import type { IDispatchExperiment } from '../dispatch/experiment';
+import type { DispatchRoutes, IDispatcher } from '../dispatch/interface';
 import { send } from '../dispatch/send';
 import { T3Dispatcher } from '../dispatch/t3';
 import { docPlace } from '../fakes/places.test';
@@ -41,7 +41,7 @@ const comment = (key: string, text = 'Which petals of the quincunx are fused?'):
   key, kind: 'comment', post: key, target, ref: JSON.stringify({ commentId: key }), url: 'https://example.invalid/doc',
   title: 'Test', text, where: null, conversation: null, opening: null, acknowledgementLine: null,
 });
-const harnessOnly: IDispatchExperiment = { assignments: [OUTSIDE, 'harness'], *assignmentOf() { return 'harness'; } };
+const harnessOnly: IDispatchExperiment = { *assignmentOf() { return 'custom'; } };
 
 /** A subscription whose ACP agent is the fake, run with `env`, or `launch` where given. It never writes: the harness only drives its agent. */
 const subscription = (tool: string, env: Readonly<Record<string, string>> = {}, launch?: { readonly command: string; readonly args: ReadonlyArray<string> }): InferenceSubscription => ({
@@ -65,7 +65,7 @@ const setUp = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
   });
   const told = new FakeT3();
   const routes: DispatchRoutes = {
-    outside: new T3Dispatcher(told), variants: new Map([['harness', new DraftingDispatcher({ session: harness, sources: [source] })]]), unavailable: new Map(),
+    variants: new Map<string, IDispatcher>([['t3', new T3Dispatcher(told)], ['custom', new DraftingDispatcher({ session: harness, sources: [source] })]]), unavailable: new Map(),
   };
   let taken = 0;
   /** A new comment, delivered: its first Tell starts the harness turn, and the Tell it wakes hands the draft over. */

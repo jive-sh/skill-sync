@@ -1,7 +1,7 @@
 /** The parts of a reply's time: Read, Waiting, Agentic and posting add up to Total, and the footer shows them. */
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
-import { replyDurations, threeLinesOf, timingFooter, type ReplyTimeline } from './reply-timing';
+import { compactDuration, replyDurations, threeLinesOf, timingFooter, type ReplyTimeline } from './reply-timing';
 
 const timeline = (input: Partial<ReplyTimeline>): ReplyTimeline => ({ startedAt: 0, maybeReadEnd: Option.some(3), requests: [5], drafts: [20], sendingAt: 23, ...input });
 
@@ -37,11 +37,26 @@ test.each<{ readonly name: string; readonly timeline: ReplyTimeline; readonly pa
   expect(Option.getOrElse(durations.maybeRead, () => 0) + durations.waiting + durations.agentic + durations.posting).toBe(durations.total);
 });
 
+test.each([
+  [0, '0s'], [0.49, '0s'], [0.5, '1s'], [59.49, '59s'], [59.5, '1m'], [61, '1m 1s'],
+  [3599.5, '1h'], [3601, '1h 1s'], [86399.5, '1d'], [86460, '1d 1m'], [93784, '1d 2h 3m 4s'],
+] as const)('%s seconds displays as %s', (value, expected) => {
+  expect(compactDuration(value)).toBe(expected);
+});
+
+test('the raw dispatch assignment precedes compact times, including a wait of more than thirteen hours', () => {
+  const durations = { maybeRead: Option.some(6), waiting: 47528, agentic: 511, posting: 2, total: 48047 };
+  expect(timingFooter({ maybeAssignment: Option.some('custom'), durations }))
+    .toBe('**Harness:** custom\n**Read**: 6s\n**Waiting**: 13h 12m 8s\n**Agentic**: 8m 31s\n**Total**: 13h 20m 47s');
+  expect(timingFooter({ maybeAssignment: Option.none(), durations }))
+    .toBe('**Read**: 6s\n**Waiting**: 47528s\n**Agentic**: 511s\n**Total**: 48047s');
+});
+
 test('the footer shows Read, Waiting, Agentic and Total, rounded to whole seconds, and Read unknown where it is', () => {
-  expect(timingFooter({ durations: { maybeRead: Option.some(2.6), waiting: 0.4, agentic: 12.5, posting: 1, total: 16.5 } }))
-    .toBe('**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 13s\n**Total**: 17s');
-  expect(timingFooter({ durations: { maybeRead: Option.none(), waiting: 1, agentic: 2, posting: 0, total: 3 } }))
-    .toBe('**Read**: unknown\n**Waiting**: 1s\n**Agentic**: 2s\n**Total**: 3s');
+  expect(timingFooter({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(2.6), waiting: 0.4, agentic: 12.5, posting: 1, total: 16.5 } }))
+    .toBe('**Harness:** t3\n**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 13s\n**Total**: 17s');
+  expect(timingFooter({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.none(), waiting: 1, agentic: 2, posting: 0, total: 3 } }))
+    .toBe('**Harness:** t3\n**Read**: unknown\n**Waiting**: 1s\n**Agentic**: 2s\n**Total**: 3s');
 });
 
 test('a reply first tried before 0.31.10 keeps the three lines that version worked out', () => {

@@ -13,6 +13,7 @@ import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
 import { channelOfLink } from "./comment-watch/source/discord-channel/settings";
 import { slackChannelOfLink } from "./comment-watch/source/slack-channel/settings";
 import { watchingLines } from "./comment-watch/watched";
+import { DISPATCH_FLAG, dispatchAlwaysOn } from "./comment-watch/dispatch/experiment";
 import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 
@@ -281,7 +282,7 @@ export const skillSync = Cli.make("skill-sync", {
         *run({ args }) {
           const split = args.map((arg) => /^([^=\s]+)=(\d+)$/.exec(arg));
           if (args.length === 0 || split.some((share) => share === null)) {
-            return yield* new Cli.CliError({ message: `usage: skill-sync flag split ${flag} <variant>=<percent>…, for example t3=50 harness=50`, exitCode: 2 });
+            return yield* new Cli.CliError({ message: `usage: skill-sync flag split ${flag} <variant>=<percent>…, for example t3=50 custom=50`, exitCode: 2 });
           }
           yield* changeFlagRule({ kind: "split", flag, split: split.map((share) => ({ variant: share![1]!, percent: Number(share![2]) })) });
         },
@@ -380,7 +381,7 @@ function flagLines(flag: ShownFlag): ReadonlyArray<string> {
     `${flag.flag}  ${flag.on ? "on" : "off"} since ${new Date(flag.changedAt * 1000).toLocaleString()}`,
     ...flag.split.map(({ variant, percent }) => {
       const reason = flag.unavailable.find((entry) => entry.variant === variant)?.reason;
-      return `  ${variant.padEnd(width)}  ${String(percent).padStart(3)}%${reason === undefined ? "" : `  cannot run here, so its share goes off: ${reason}`}`;
+      return `  ${variant.padEnd(width)}  ${String(percent).padStart(3)}%${reason === undefined ? "" : `  cannot run here, so its share goes to t3: ${reason}`}`;
     }),
   ];
 }
@@ -389,13 +390,14 @@ function flagLines(flag: ShownFlag): ReadonlyArray<string> {
 function turnFlag(on: boolean) {
   return Cli.choose({
     description: on
-      ? "turn a flag rule on: new conversations are split among its variants by their shares, and each keeps the first variant it gets"
-      : "turn a flag rule off: new conversations go outside the experiment; conversations already assigned keep their variant",
-    *choices() { return (yield* flagsForTab).map((flag) => flag.flag); },
+      ? "turn a switchable flag rule on"
+      : "turn a switchable flag rule off",
+    *choices() { return (yield* flagsForTab).map((flag) => flag.flag).filter((flag) => flag !== DISPATCH_FLAG); },
     next: (flag) => Cli.command({
       description: `turn ${flag} ${on ? "on" : "off"}`,
       *run({ args }) {
         if (args.length !== 0) return yield* new Cli.CliError({ message: `usage: skill-sync flag ${on ? "on" : "off"} <flag>`, exitCode: 2 });
+        if (flag === DISPATCH_FLAG) return yield* new FlagNotChanged({ message: `not changed: ${dispatchAlwaysOn}` });
         yield* changeFlagRule({ kind: "turn", flag, on });
       },
     }),

@@ -10,6 +10,7 @@ import type { Worker, WorkerReport } from '../worker';
 import type { KeptSignal } from './interface';
 import { titleKey } from '../title';
 import type { NamedPlace } from '../watching';
+import { t3Only } from '../fakes/fake-t3.test';
 import { SqliteCommentStore } from './impl';
 
 const A: Target = { kind: 'pull request', url: 'https://example.invalid/pull/1' };
@@ -23,7 +24,7 @@ const setUp = () => {
   const files = new Map<string, string>();
   const held: IHeld = { has: (name) => files.has(name), write: ({ name, text }) => { files.set(name, text); }, read: (name) => { const t = files.get(name); if (t === undefined) throw new Error(`no ${name}`); return t; }, remove: (name) => { files.delete(name); } };
   const db = new Database(':memory:');
-  return { db, held, files, store: new SqliteCommentStore(db, held) };
+  return { db, held, files, store: new SqliteCommentStore(db, held, t3Only) };
 };
 const run = <A, E>(f: () => Effect.fn.Return<A, E>): A => Effect.runSync(Effect.gen(f));
 const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailure(Effect.runSync(Effect.result(Effect.gen(f))));
@@ -39,11 +40,11 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   run(() => store.recordTold({ id: delivery.id, at: 10 }));
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'first', at: 17 }));
   // No 👀 time: the clock starts when the comment was found, at 3 s, and Read is unknown.
-  const expected = Option.some({ durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
+  const expected = Option.some({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
   expect(run(() => store.replyTiming({ id, at: 21 }))).toEqual(expected);
   run(() => store.recordPosting({ id, thereBefore: [], at: 21 }));
   run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));
-  const restarted = new SqliteCommentStore(db, held);
+  const restarted = new SqliteCommentStore(db, held, t3Only);
   expect(run(() => restarted.replyTiming({ id, at: 120 }))).toEqual(expected);
   const second = run(() => restarted.addPost({ key: 'b', purpose: 'reply', text: 'second', at: 121 }));
   const read = { key: 'b', messageAt: 1, eyesAt: 4 };
@@ -51,7 +52,7 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   run(() => restarted.recordRead({ ...read, eyesAt: 122 }));
   // From the comment at 1 s: Read 3 s to 👀 at 4 s, Waiting 1 s to the request at 5 s, Agentic 116 s to the draft, posting 2 s.
   expect(run(() => restarted.replyTiming({ id: second, at: 123 }))).toEqual(Option.some({
-    durations: { maybeRead: Option.some(3), waiting: 1, agentic: 116, posting: 2, total: 122 },
+    maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(3), waiting: 1, agentic: 116, posting: 2, total: 122 },
   }));
 });
 
@@ -70,7 +71,7 @@ test('Agentic counts every draft, the ones sent back included, and Read, Waiting
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 20 }));
   const timing = run(() => store.replyTiming({ id, at: 23 }));
   // Read 3; Waiting 2 to the request and 4 from the draft sent back to the redraft's; Agentic 3 and 8, one a draft; posting 3.
-  expect(timing).toEqual(Option.some({ durations: { maybeRead: Option.some(3), waiting: 6, agentic: 11, posting: 3, total: 23 } }));
+  expect(timing).toEqual(Option.some({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(3), waiting: 6, agentic: 11, posting: 3, total: 23 } }));
   const frozen = Option.getOrThrow(timing);
   if (!('durations' in frozen)) throw new Error('a reply first tried now has its parts');
   const { maybeRead, waiting, agentic, posting, total } = frozen.durations;
@@ -84,7 +85,7 @@ test('after an approval, Read runs from reading it to requesting its work, and i
   run(() => store.recordDispatch({ id: delivery.id, at: 14 }));
   run(() => store.recordTold({ id: delivery.id, at: 14 }));
   const id = run(() => store.addPost({ key: 'approval', purpose: 'reply', text: '🤖: - Done in https://example.invalid/commit. It is done.', at: 30 }));
-  expect(run(() => store.replyTiming({ id, at: 31 }))).toEqual(Option.some({ durations: { maybeRead: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 } }));
+  expect(run(() => store.replyTiming({ id, at: 31 }))).toEqual(Option.some({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 } }));
 });
 
 test('a reply first tried before 0.31.10 keeps the three lines it was tried with, so a retry posts the same words', () => {
@@ -204,7 +205,7 @@ test('what is watched is kept with the read that found it, and outlives the stor
   take(store, listing('1'), 10);
   run(() => store.listingFailed({ source, why: 'HTTP 500', plain: 'it is at fault', at: 20 }));
   run(() => store.listingFailed({ source, why: 'HTTP 500', plain: 'it is at fault', at: 30 }));
-  const again = new SqliteCommentStore(db, held);
+  const again = new SqliteCommentStore(db, held, t3Only);
   expect(run(() => again.watched(source))).toMatchObject([{ name: 'A Doc', readAt: 10, failing: { since: 20, reason: 'it is at fault' }, entries: [{ name: 'A tab', readAt: 10, missing: null }] }]);
   take(again, listing('2'), 40);
   expect(run(() => again.watched(source))).toMatchObject([{ readAt: 40, failing: null }]);
@@ -334,12 +335,12 @@ test('reply kinds kept by 0.31.3 to 0.31.8 move whole into a table that allows a
   expect(() => db.query('INSERT INTO comment_reply_kinds (id, kind) VALUES (?, ?)').run('another', 'addendum')).toThrow('CHECK constraint failed');
   const kinds = () => db.query('SELECT id, kind FROM comment_reply_kinds ORDER BY rowid').all();
 
-  const reopened = new SqliteCommentStore(db, held);
+  const reopened = new SqliteCommentStore(db, held, t3Only);
   expect(kinds()).toEqual([{ id: answer, kind: 'answer' }, { id: plan, kind: 'plan' }]);
   const addendum = run(() => reopened.addPost({ key: 'a', purpose: 'reply', text: `🤖: - For [this plan](${pending}), I propose seconds.`, at: 3 }));
   expect(kinds()).toEqual([{ id: answer, kind: 'answer' }, { id: plan, kind: 'plan' }, { id: addendum, kind: 'addendum' }]);
   // Opening it again changes nothing.
-  new SqliteCommentStore(db, held);
+  new SqliteCommentStore(db, held, t3Only);
   expect(kinds()).toHaveLength(3);
 });
 
@@ -466,7 +467,7 @@ test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the 
     overflows: db.query('SELECT post_id, words FROM discord_overlong_titles').all(),
   };
 
-  const reopened = new SqliteCommentStore(db, held);
+  const reopened = new SqliteCommentStore(db, held, t3Only);
   const all = (sql: string) => db.query(sql).all();
   expect(all("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'discord%' ORDER BY name")).toEqual([{ name: 'discord_attempts' }]);
   expect(all('SELECT id, post_id, attempt, suggestion, finished_at, outcome FROM comment_title_suggestions ORDER BY rowid')).toEqual(before.suggestions);
@@ -488,7 +489,7 @@ test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the 
   }));
   expect(run(() => reopened.post({ id: draft, now: 5 }))).toMatchObject({ overlongTitleWords: 5 });
   // Opening it again changes nothing.
-  new SqliteCommentStore(db, held);
+  new SqliteCommentStore(db, held, t3Only);
   expect(all('SELECT id FROM comment_title_suggestions ORDER BY rowid')).toEqual([{ id: 'renamed-once' }, { id: 'still-pending' }]);
   expect(run(() => reopened.titles.pending())).toEqual(['still-pending']);
 });
@@ -796,7 +797,7 @@ test.each([{ enforced: false }, { enforced: true }])('posts kept by 0.31.14 move
   const keepUpdate = () => db.query("INSERT INTO comment_posts (id, key, purpose, added_at) VALUES ('u', 'a', 'progress', 5)").run();
   expect(keepUpdate).toThrow('CHECK constraint failed');
   db.run(`PRAGMA foreign_keys = ${enforced ? 'ON' : 'OFF'}`);
-  new SqliteCommentStore(db, held);
+  new SqliteCommentStore(db, held, t3Only);
   expect(db.query('SELECT id, purpose FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer, purpose: 'reply' }, { id: start, purpose: 'acknowledgement' }]);
   expect(db.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND (tbl_name = 'comment_posts' OR type = 'view') ORDER BY name").all()).toEqual([
     { name: 'comment_completions' }, { name: 'comment_posts' }, { name: 'comment_posts_by_key' }, { name: 'comment_posts_posted' }, { name: 'comment_run_answer' },
@@ -804,7 +805,7 @@ test.each([{ enforced: false }, { enforced: true }])('posts kept by 0.31.14 move
   expect([db.query('PRAGMA foreign_keys').get(), db.query('PRAGMA foreign_key_check').all()]).toEqual([{ foreign_keys: enforced ? 1 : 0 }, []]);
   keepUpdate();
   // Opening it again changes nothing.
-  new SqliteCommentStore(db, held);
+  new SqliteCommentStore(db, held, t3Only);
   expect(db.query('SELECT id FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer }, { id: start }, { id: 'u' }]);
 });
 
@@ -825,7 +826,7 @@ test('a delivered comment stays due through silence and restart, and a late answ
     ids.add(prompt.delivery);
     expect(run(() => store.remind({ key: 'a', sources: [source], now }))).toEqual(Option.none());
     expect(pending(now + 1200)).toEqual([]);
-    const reopened = new SqliteCommentStore(db, held);
+    const reopened = new SqliteCommentStore(db, held, t3Only);
     const before = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
     expect(before.id).toBe(prompt.delivery);
     expect(before.message).toContain(original.id);
@@ -860,7 +861,7 @@ test('a legacy receipt with no retained request keeps retrying privately across 
   run(() => store.recordTold({ id: original.id, at: 2 }));
   held.remove('event-a.json');
   for (const now of [602, 1202, 1802, 2402, 3002]) {
-    const reopened = new SqliteCommentStore(db, held);
+    const reopened = new SqliteCommentStore(db, held, t3Only);
     const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', sources: [source], now })));
     expect(Option.getOrThrow(run(() => reopened.untold(prompt.target))).message).toContain(original.id);
     run(() => reopened.recordTold({ id: prompt.delivery, at: now }));
@@ -949,7 +950,7 @@ test('old final style refusals recover with reasons and no held files, but withd
   held.remove('event-a.json'); // Simulate a request delivered by a version that discarded its text.
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fragment', at: 5 }));
   run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['write a full sentence'] }, at: 8 }));
-  const reopened = new SqliteCommentStore(db, held);
+  const reopened = new SqliteCommentStore(db, held, t3Only);
   expect(run(() => reopened.remindersDue(607, [source]))).toEqual([]);
   expect(run(() => reopened.remindersDue(608, [source]))).toEqual(['a']);
   const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', sources: [source], now: 608 })));
@@ -978,7 +979,7 @@ test('style returns follow the newest draft of each reply kind, even when correc
   const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - It works.', at: 8 }));
   expect(run(() => store.sentBack(target))).toEqual([]);
   run(() => store.recordPosted({ id: answer, post: 'answer', url: 'url', at: 9 }));
-  const restarted = new SqliteCommentStore(db, held);
+  const restarted = new SqliteCommentStore(db, held, t3Only);
   expect(Option.getOrThrow(run(() => restarted.untold(target)))).toEqual(prepared);
   expect(run(() => restarted.sentBack(target, prepared.id))).toMatchObject([{ post: plan, draft: '🤖: **Plan**\n- Rename it.' }]);
   run(() => restarted.recordTold({ id: prepared.id, at: 10 }));

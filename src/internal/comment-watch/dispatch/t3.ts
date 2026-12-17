@@ -5,9 +5,9 @@ import type { ITold } from '../t3';
 import { Dispatched, type DispatchTurn, type IDispatcher } from './interface';
 
 /**
- * Hands a delivery to its project's T3 Comment Router (`t3.ts`), whose thread replies through `skill-sync reply`. Outside
- * the experiment a delivery is sent again under the same replay ID until T3 takes it. An experiment turn is claimed once:
- * after an ambiguous webhook failure it waits for a draft on the original comment instead of sending again.
+ * Hands a delivery to its project's T3 Comment Router (`t3.ts`), whose thread replies through `skill-sync reply`.
+ * A target queue retries under the webhook's replay ID. A dedicated conversation queue waits for the original draft
+ * after an ambiguous webhook failure.
  */
 export class T3Dispatcher implements IDispatcher {
   constructor(private readonly told: ITold) {}

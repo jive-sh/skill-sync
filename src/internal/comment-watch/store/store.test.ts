@@ -853,6 +853,22 @@ test('a delivered comment stays due through silence and restart, and a late answ
   }
 });
 
+test('a legacy receipt with no retained request keeps retrying privately across restarts', () => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a'));
+  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'question', at: 1 }));
+  run(() => store.recordTold({ id: original.id, at: 2 }));
+  held.remove('event-a.json');
+  for (const now of [602, 1202, 1802, 2402, 3002]) {
+    const reopened = new SqliteCommentStore(db, held);
+    const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', sources: [source], now })));
+    expect(Option.getOrThrow(run(() => reopened.untold(prompt.target))).message).toContain(original.id);
+    run(() => reopened.recordTold({ id: prompt.delivery, at: now }));
+    expect(run(() => reopened.toPost(now))).toEqual([]);
+  }
+  expect(store.isAnswered('a')).toBeFalse();
+});
+
 test('cancelled prompts do not count towards a notice and an answer overtaking the notice cancels it', () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a', 'b'));

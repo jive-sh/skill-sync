@@ -605,14 +605,17 @@ test('a like gets one reviewed answer even after a failed draft, a reworded retr
   const key = told.keys()[0]!;
   expect(await reply(key, '- All green.')).toMatchObject({ refused: expect.stringContaining('sent back') });
   const made = await reply(key, '- I am glad the build passed.');
-  expect(made).toMatchObject({ posted: expect.any(String) });
-  expect(await reply(key, '- I see the build passed.')).toEqual(made);
+  if (!('posted' in made)) throw new Error(`the reply to the like was not posted: ${JSON.stringify(made)}`);
+  // A like gets one reply: reworded, it is refused with that reply's link, never given the link as its own.
+  const taken = { refused: `this comment already has a reply at ${made.posted}` };
+  expect(await reply(key, '- I see the build passed.')).toEqual(taken);
   expect(discord.posted).toHaveLength(1);
   expect(discord.message(discord.posted[0]!.id)!.message_reference?.message_id).toBe(target);
   open.splice(open.indexOf(watch), 1);
   await watch.stop();
   const restarted = await watching(discord, jev, folder);
-  expect(await restarted.reply(key, '- The build passed.')).toEqual(made);
+  expect(await restarted.reply(key, '- The build passed.')).toEqual(taken);
+  expect(await restarted.reply(key, '- I am glad the build passed.')).toEqual(made);
   expect(discord.posted).toHaveLength(1);
   expect(discord.message(target)!.bot_reactions.size).toBe(0);
   expect(rows(folder, 'SELECT kind FROM comments')).toEqual([{ kind: 'reaction' }]);
@@ -1101,8 +1104,8 @@ test('a reply to a like in the thread shows the title and can rename it once', a
   for (const words of ['Alex reacted 👍', 'The conversation\'s title is "Can we show". A new title is optional.', 'Only the first title suggested for this message is reviewed.']) expect(told).toContain(words);
   const text = '- I am glad the timing helps.';
   const posted = await current.reply(like, JSON.stringify({ text, threadTitle: 'Reply timing' }));
-  expect(posted).toHaveProperty('posted');
-  expect(await current.reply(like, JSON.stringify({ text: '- Thanks for checking it.', threadTitle: 'Other title' }))).toEqual(posted);
+  if (!('posted' in posted)) throw new Error(`the reply to the like was not posted: ${JSON.stringify(posted)}`);
+  expect(await current.reply(like, JSON.stringify({ text: '- Thanks for checking it.', threadTitle: 'Other title' }))).toEqual({ refused: `this comment already has a reply at ${posted.posted}` });
   expect(discord.message(discord.posted[1]!.id)!.message_reference?.message_id).toBe(liked);
   await review(current);
   expect(jev.requests.at(-1)!.state).toMatchObject({ current: 'Can we show', proposed: 'Reply timing', answer: expect.stringContaining(text) });
@@ -1134,9 +1137,10 @@ test('the first of two agents answering one message keeps its answer and title c
   ];
   const receipts = await Promise.all(answers.map((answer) => current.watch.reply({ key: raced.key, text: JSON.stringify(answer) })));
   await idle(current.watch, 'Post reply');
+  // The answer handed over first is posted. The other is refused while that one waits to be posted, never given its link.
   const receipt = receipts[0]!;
-  expect(receipt).toHaveProperty('posted');
-  expect(receipts[1]).toEqual(receipt);
+  if (!('posted' in receipt)) throw new Error(`the first answer was not posted: ${JSON.stringify(receipts)}`);
+  expect(receipts[1]).toEqual({ refused: 'this comment already has an answer waiting to be posted' });
   expect(discord.posted).toHaveLength(1);
   const first = answers.find((answer) => discord.message(discord.posted[0]!.id)!.content.startsWith(`🤖: ${answer.text}`))!;
   expect(rows(current.folder, 'SELECT suggestion FROM comment_title_suggestions')).toEqual([{ suggestion: first.threadTitle }]);
@@ -1147,7 +1151,9 @@ test('the first of two agents answering one message keeps its answer and title c
   expect(await run(() => current.watch.store.titles.pending())).toHaveLength(1);
   await review(current);
   expect(discord.channels.get(raced.thread)!.channel.name).toBe(first.threadTitle);
-  for (const answer of answers) expect(await current.reply(raced.key, JSON.stringify(answer))).toEqual(receipt);
+  for (const answer of answers) {
+    expect(await current.reply(raced.key, JSON.stringify(answer))).toEqual(answer === first ? receipt : { refused: `this comment already has an answer at ${receipt.posted}` });
+  }
   expect(await current.reply(raced.key, plan)).toEqual(planned);
   await current.watch.reviewTitle();
   await idle(current.watch, TITLE_WORKFLOW);
@@ -1158,12 +1164,48 @@ test('the first of two agents answering one message keeps its answer and title c
   // Leaving threadTitle out is the first agent's choice too: a later answer cannot add a title.
   const kept = await ask('Did the deploy finish?');
   const plain = await current.reply(kept.key, '- The deploy finished.');
-  expect(plain).toHaveProperty('posted');
-  expect(await current.reply(kept.key, JSON.stringify({ text: '- The deploy is live.', threadTitle: 'Deploy status' }))).toEqual(plain);
+  if (!('posted' in plain)) throw new Error(`the answer was not posted: ${JSON.stringify(plain)}`);
+  expect(await current.reply(kept.key, JSON.stringify({ text: '- The deploy is live.', threadTitle: 'Deploy status' }))).toEqual({ refused: `this comment already has an answer at ${plain.posted}` });
   expect(discord.posted).toHaveLength(3);
   expect(await run(() => current.watch.store.titles.pending())).toEqual([]);
   expect(discord.channels.get(kept.thread)!.channel.name).toBe('Did the deploy');
   expect(discord.requests.filter(patch)).toHaveLength(1);
+}, 60_000);
+
+test('an answer, an addendum to the pending plan and a new plan to one message each post with their own link; other words of a kind it has are refused with that reply’s link', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const current = await watching(discord);
+  const thread = discord.say({ text: `<@${BOT.id}> Show elapsed time.` });
+  await current.find();
+  const planned = await current.reply(commentKey({ channel: CHANNEL.id, message: thread }), '**Plan**\n- I will report elapsed time.');
+  if (!('posted' in planned)) throw new Error(`the plan was not posted: ${JSON.stringify(planned)}`);
+  const message = discord.say({ channel: thread, text: 'Which unit would you use?' });
+  await current.find();
+  const key = commentKey({ channel: thread, message });
+  await until('the follow-up delivery', () => current.told.keys().includes(key));
+  await idle(current.watch, 'Deliver comments');
+  const opening = `- For [this plan](${planned.posted}), `;
+  expect(current.told.woken.at(-1)!.message).toContain(opening);
+  // As the delivery asks: the answer first, then the addendum to the pending plan.
+  const answer = await current.reply(key, '- Seconds are the clearest unit for short runs.');
+  const addendum = await current.reply(key, `${opening}I propose seconds.`);
+  if (!('posted' in answer) || !('posted' in addendum)) throw new Error(`not posted: ${JSON.stringify({ answer, addendum })}`);
+  expect(addendum.posted).not.toBe(answer.posted);
+  expect(discord.posted.map((p) => discord.message(p.id)!.content)).toEqual([
+    expect.stringContaining('I will report elapsed time.'),
+    expect.stringContaining('Seconds are the clearest unit for short runs.'),
+    expect.stringContaining(`${opening}I propose seconds.`),
+  ]);
+  expect(await current.reply(key, '- The clearest unit is seconds.')).toEqual({ refused: `this comment already has an answer at ${answer.posted}` });
+  expect(await current.reply(key, `${opening}I propose minutes.`)).toEqual({ refused: `this comment already has an addendum at ${addendum.posted}` });
+  expect(await current.reply(key, '- Seconds are the clearest unit for short runs.')).toEqual(answer);
+  expect(discord.posted).toHaveLength(3);
+  // A plan is a kind of its own beside the answer and the addendum.
+  const replacement = await current.reply(key, '**Plan**\n- I will report elapsed time in seconds.');
+  if (!('posted' in replacement)) throw new Error(`the new plan was not posted: ${JSON.stringify(replacement)}`);
+  expect(new Set([answer.posted, addendum.posted, replacement.posted]).size).toBe(3);
+  expect(discord.posted).toHaveLength(4);
 }, 60_000);
 
 test('a person’s name for the thread survives an ordinary answer’s suggestion made before or after it', async () => {
@@ -1393,8 +1435,10 @@ test('one requester approves a plan, addendum, example and correction once throu
   await until('redraft', () => second.told.woken.length === 2);
   expect(second.told.woken.at(-1)!.message).toContain('verified');
   const result = await second.reply(approval, done);
-  expect(result).toHaveProperty('posted');
-  expect(await second.reply(approval, completion('I changed the suffix.'))).toEqual(result);
+  if (!('posted' in result)) throw new Error(`the completion was not posted: ${JSON.stringify(result)}`);
+  // The same completion again gives its link. Another is refused with that link, never given it as its own.
+  expect(await second.reply(approval, done)).toEqual(result);
+  expect(await second.reply(approval, completion('I changed the suffix.'))).toEqual({ refused: `this comment already has a reply at ${result.posted}` });
   expect(second.watch.store.isAnswered(approval)).toBe(true);
   expect(rows(first.folder, 'SELECT * FROM comment_completions')).toMatchObject([{
     work_id: approval, source: 'discord', ref: JSON.stringify({ channel: thread, message: planId, thread }),

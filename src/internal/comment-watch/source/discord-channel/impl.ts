@@ -22,7 +22,7 @@ import { titleKey, titleSuggestion, titleWords } from '../../title';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
 import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
-import { proposalBody, proposalPrefix } from './approval';
+import { proposalBody, updatesPlan } from './approval';
 import { replyParts } from './reply-parts';
 import { channelPermissions, DISCORD_PERMISSION, holds } from './permissions';
 import { discordLink, Snowflake, type DiscordChannelSettings } from './settings';
@@ -470,14 +470,13 @@ export class DiscordChannelSource implements ICommentSource {
       const conversation = input.conversationOf(post.first);
       const words = wordsOf(post);
       // The author names the exact proposal. Proximity, a shared display name or the word “example” is insufficient.
-      const update = proposalBody(words);
       const root = [...input.plans.values()].find((p) => p.channel === post.first.channel_id &&
-        update.startsWith(proposalPrefix(this.link({ channel: input.channel, at: p.channel, message: p.message }))));
+        updatesPlan({ words, plan: this.link({ channel: input.channel, at: p.channel, message: p.message }) }));
       if (root !== undefined) {
         // Cursors from before the upgrade have no digest for the original plan.
         const digest = root.digest === undefined ? {} : { digest: post.parts.reduce((of, m) => keyOf({ of, id: m.content }), root.digest) };
         input.plans.set(root.conversation, { ...root, ...digest, updates: [...root.updates ?? [], ...post.parts.map((m) => m.id)] });
-      } else if (conversation !== null && isPlan(words) && !update.startsWith('- For [this plan](')) {
+      } else if (conversation !== null && isPlan(words) && !proposalBody(words).startsWith('- For [this plan](')) {
         input.plans.set(conversation, {
           channel: post.first.channel_id, message: post.first.id, parent: input.parent, conversation,
           digest: keyOf({ of: post.first.id, id: words }),

@@ -2,7 +2,7 @@ import { isPlan } from '../../protocol';
 import type { ThreadActivity } from '../interface';
 import { compareSnowflakes, type BaseMessage } from './api';
 import { isWritten, postsOf, wordsOf } from './messages';
-import { proposalBody, proposalPrefix } from './approval';
+import { updatesPlan } from './approval';
 
 export const checked = (message: BaseMessage): boolean =>
   message.reactions?.some((r) => r.me && r.emoji.id == null && r.emoji.name === '✅') === true;
@@ -44,8 +44,7 @@ export const threadComplete = (input: {
   for (const post of posts) {
     if (!post.byBot || plans.has(post.first.id)) continue;
     const words = wordsOf(post);
-    const body = proposalBody(words);
-    if (starts.some((a) => compareSnowflakes(post.first.id, a.reply!) < 0 && body.startsWith(proposalPrefix(a.url)))) {
+    if (starts.some((a) => compareSnowflakes(post.first.id, a.reply!) < 0 && updatesPlan({ words, plan: a.url }))) {
       related.add(post.first.id);
     } else if (isPlan(words)) return false;
   }

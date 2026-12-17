@@ -10,12 +10,21 @@ import { overlongTitle } from '../title';
 import { titleLengthFailure } from '../style';
 import { keyOf, replyId, targetKey } from '../key';
 import { ACKNOWLEDGEMENT, asAgents, isPlan } from '../protocol';
+import { updatesPlan } from '../source/discord-channel/approval';
 import { ACTIVE_POST } from './posts';
 import { isWorkerSource, recoveryMessage, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
-import { THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict } from './interface';
+import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReplyTiming, type SentBack, type Style, type StyleVerdict } from './interface';
+
+/** What a reply to a comment is, each with how a refusal names one. An addendum adds to the comment's pending plan. */
+const REPLY_KINDS = { answer: 'an answer', plan: 'a plan', addendum: 'an addendum' } as const;
+type ReplyKind = keyof typeof REPLY_KINDS;
+
+/** The reply kinds table as `CREATE TABLE` takes it, under `name`, allowing every kind. */
+const replyKindsTable = (name: string) =>
+  `${name} (id TEXT PRIMARY KEY REFERENCES comment_posts (id), kind TEXT NOT NULL CHECK (kind IN (${Object.keys(REPLY_KINDS).map((kind) => `'${kind}'`).join(', ')})))`;
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_sources (
@@ -45,9 +54,11 @@ const SCHEMA = [
     id TEXT PRIMARY KEY REFERENCES comment_posts (id), verdict TEXT NOT NULL CHECK (verdict IN ('passes', 'sent back', 'not posted')),
     reasons TEXT NOT NULL, checked_at REAL NOT NULL, delivery TEXT
   )`,
-  // A message gets one answer and one plan. A reply kept before 0.31.3 has no kind and limits neither.
-  `CREATE TABLE IF NOT EXISTS comment_reply_kinds (
-    id TEXT PRIMARY KEY REFERENCES comment_posts (id), kind TEXT NOT NULL CHECK (kind IN ('answer', 'plan'))
+  // A message gets one reply of each kind. A reply kept before 0.31.3 has no kind and limits none.
+  `CREATE TABLE IF NOT EXISTS ${replyKindsTable('comment_reply_kinds')}`,
+  // The link to the plan pending when a comment was found, which its addendum names. Its event's file goes once it is told.
+  `CREATE TABLE IF NOT EXISTS comment_pending_plans (
+    key TEXT PRIMARY KEY REFERENCES comments (key), plan_url TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS comment_reads (
     key TEXT PRIMARY KEY REFERENCES comments (key), message_at REAL NOT NULL, eyes_at REAL NOT NULL
@@ -81,6 +92,25 @@ const SCHEMA = [
   "DELETE FROM comments WHERE found = 'before' AND source LIKE 'google-doc:%'",
 ];
 
+/**
+ * Before 0.31.9 a reply's kind was an answer or a plan. SQLite cannot change a table's CHECK, so the table is made again
+ * allowing every kind, with its rows, in one transaction, as SQLite's ALTER TABLE page describes.
+ */
+const allowEveryReplyKind = (db: Database) => {
+  db.transaction(() => {
+    const table = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'comment_reply_kinds'").get();
+    if (table === null || Object.keys(REPLY_KINDS).every((kind) => table.sql.includes(`'${kind}'`))) return;
+    db.run(`CREATE TABLE ${replyKindsTable('new_comment_reply_kinds')}`);
+    db.run('INSERT INTO new_comment_reply_kinds (id, kind) SELECT id, kind FROM comment_reply_kinds ORDER BY rowid');
+    db.run('DROP TABLE comment_reply_kinds');
+    db.run('ALTER TABLE new_comment_reply_kinds RENAME TO comment_reply_kinds');
+  }).immediate();
+};
+
+/** Why different words are not posted where the comment already has a reply of their kind (`null`: any reply), naming that reply. */
+const alreadyHas = (input: { readonly kind: ReplyKind | null; readonly url: string | null }): string =>
+  `this comment already has ${input.kind === null ? 'a reply' : REPLY_KINDS[input.kind]} ${input.url === null ? 'waiting to be posted' : `at ${input.url}`}`;
+
 interface EventRow { readonly key: string; readonly source: string; readonly kind: string; readonly post: string; readonly target: string; readonly ref: string; readonly url: string; readonly opening: string | null; readonly acknowledgement_line: string | null }
 interface PostRow extends EventRow { readonly purpose: string; readonly posting_at: number | null; readonly there_before: string | null; readonly posted_post: string | null; readonly posted_url: string | null; readonly refused: string | null; readonly verdict: string | null; readonly reasons: string | null; readonly overlong_title_words: number | null }
 interface SentBackRow extends EventRow { readonly post_id: string; readonly reasons: string }
@@ -110,9 +140,6 @@ const heldEvent = (key: string) => `event-${key}.json`;
 const heldMessage = (id: string) => `delivery-${id}.md`;
 const heldPost = (id: string) => `post-${id}.md`;
 
-type ReplyKind = 'answer' | 'plan';
-const replyKind = (text: string): ReplyKind => (isPlan(text) ? 'plan' : 'answer');
-
 const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind: r.kind as EventKind, post: r.post, target: decodeTarget(r.target), ref: r.ref, url: r.url, opening: r.opening, acknowledgementLine: r.acknowledgement_line });
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
@@ -126,6 +153,7 @@ export class SqliteCommentStore implements ICommentStore {
   constructor(private readonly db: Database, private readonly held: IHeld, flag?: DispatchFlag) {
     db.run('PRAGMA busy_timeout = 5000');
     for (const statement of SCHEMA) db.run(statement);
+    allowEveryReplyKind(db);
     this.dispatch = new SqliteDispatch(db, flag);
     this.settlements = new SqliteSettlements(db);
     this.titles = new SqliteThreadTitles(db);
@@ -210,11 +238,13 @@ export class SqliteCommentStore implements ICommentStore {
          state = excluded.state, claimed_at = COALESCE(claimed_at, excluded.claimed_at), reported_at = excluded.reported_at`),
       verified: db.query<null, [string, string, string, string, string, number]>(
         'UPDATE discord_attempts SET run = ?, commit_url = ?, evidence = ?, verified_post = ? WHERE key = ? AND attempt = ?'),
-      activeReply: db.query<{ id: string }, [string, ReplyKind | null]>(
-        `SELECT post.id FROM comment_posts post LEFT JOIN comment_reply_kinds k ON k.id = post.id
+      activeReply: db.query<{ id: string; posted_url: string | null }, [string, ReplyKind | null]>(
+        `SELECT post.id, post.posted_url FROM comment_posts post LEFT JOIN comment_reply_kinds k ON k.id = post.id
          WHERE post.key = ?1 AND post.purpose = 'reply' AND (?2 IS NULL OR k.kind = ?2) AND ${ACTIVE_POST} ORDER BY post.rowid LIMIT 1`),
       addPost: db.query<null, [string, string, string, number]>('INSERT INTO comment_posts (id, key, purpose, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (id) DO NOTHING'),
       addKind: db.query<null, [string, ReplyKind]>('INSERT INTO comment_reply_kinds (id, kind) VALUES (?, ?) ON CONFLICT (id) DO NOTHING'),
+      keepPendingPlan: db.query<null, [string, string]>('INSERT INTO comment_pending_plans (key, plan_url) VALUES (?, ?)'),
+      pendingPlan: db.query<{ plan_url: string }, [string]>('SELECT plan_url FROM comment_pending_plans WHERE key = ?'),
       post: db.query<PostRow, [string]>(`SELECT ${of}, p.purpose, p.posting_at, p.there_before, p.posted_post, p.posted_url, p.refused,
         s.verdict, s.reasons, t.words AS overlong_title_words FROM comment_posts p JOIN comments c ON c.key = p.key
         LEFT JOIN comment_post_styles s ON s.id = p.id LEFT JOIN comment_title_overflows t ON t.post_id = p.id WHERE p.id = ?`),
@@ -261,6 +291,7 @@ export class SqliteCommentStore implements ICommentStore {
           if (route) this.dispatch.attach(source, event);
           taken.push(row.key);
           if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
+          if (event.discordPlan !== undefined) this.sql.keepPendingPlan.run(row.key, event.discordPlan);
         }
       }
       const kept = this.kept(source);
@@ -460,36 +491,59 @@ export class SqliteCommentStore implements ICommentStore {
         return { id };
       }
       if (!verified) return { waiting: `the worker is ${worker.state} without verified completion` };
-      const existing = this.sql.activeReply.get(key, null);
-      if (existing) return { id: existing.id };
       const text = asAgents({ text: verified.words, opening: null, tag });
+      const existing = this.sql.activeReply.get(key, null);
+      if (existing !== null) {
+        return existing.id === this.postFor({ key, purpose: 'reply', text }).id ? { id: existing.id } : { refused: alreadyHas({ kind: null, url: existing.posted_url }) };
+      }
       const id = this.keepPost({ key, purpose: 'reply', text, at });
       this.sql.verified.run(worker.run, verified.commit, verified.evidence, id, key, worker.attempt);
       return { id };
     }).immediate());
   }
 
-  *addPost(input: Parameters<ICommentStore['addPost']>[0]): Effect.fn.Return<string, WatchStoreError> {
-    return yield* this.attempt('keep a post to be made', () => this.db.transaction(() => {
+  *addPost(input: Parameters<ICommentStore['addPost']>[0]): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken> {
+    const kept = yield* this.attempt('keep a post to be made', () => this.db.transaction((): { readonly id: string } | { readonly taken: string } => {
       const event = this.sql.event.get(input.key);
       if (event === null) throw new Error(`${input.key} is no comment in the queue`);
-      // A like gets one reply. Any other message gets one answer and one plan, from whichever agent hands each over first.
-      const first = input.purpose === 'reply' ? this.sql.activeReply.get(input.key, event.kind === 'reaction' ? null : replyKind(input.text)) : null;
-      if (first !== null) return first.id;
-      return this.keepPost(input);
+      if (input.purpose === 'reply') {
+        // A like gets one reply. Any other message gets one reply of each kind, from whichever agent hands each over first.
+        const kind = event.kind === 'reaction' ? null : this.replyKindOf(input);
+        const first = this.sql.activeReply.get(input.key, kind);
+        // The same words again are that reply, as a retry is. Other words never get its link: they are refused.
+        if (first !== null && first.id !== this.postFor(input).id) return { taken: alreadyHas({ kind, url: first.posted_url }) };
+      }
+      return { id: this.keepPost(input) };
     }).immediate());
+    if ('taken' in kept) return yield* Effect.fail(new ReplyKindTaken({ plain: kept.taken }));
+    return kept.id;
   }
 
-  private keepPost({ key, purpose, text, at, threadTitle }: Parameters<ICommentStore['addPost']>[0]): string {
+  /** A reply's kind: an addendum where its words open with the prefix for the plan pending when its comment was found, else a plan or an answer. */
+  private replyKindOf({ key, text }: { readonly key: string; readonly text: string }): ReplyKind {
+    const pending = this.sql.pendingPlan.get(key);
+    if (pending !== null && updatesPlan({ words: text, plan: pending.plan_url })) return 'addendum';
+    return isPlan(text) ? 'plan' : 'answer';
+  }
+
+  /**
+   * The post words are kept as: the one kept before with the same words, or, with a title too long to suggest, one of
+   * their own, since a rejected title must not reserve the receipt for a corrected plan with identical words.
+   */
+  private postFor({ key, purpose, text, threadTitle }: Omit<Parameters<ICommentStore['addPost']>[0], 'at'>): { readonly id: string; readonly maybeCount: Option.Option<number> } {
     const post = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : replyId(key, text);
-    // A rejected title must not reserve the receipt for a corrected plan with identical words.
-    if (this.sql.post.get(post) !== null) return post;
     const maybeCount = threadTitle === undefined ? Option.none() : overlongTitle(threadTitle);
-    const id = Option.isSome(maybeCount) ? keyOf({ of: post, id: `title\n${threadTitle}` }) : post;
-    if (id !== post && this.sql.post.get(id) !== null) return id;
+    if (this.sql.post.get(post) !== null || Option.isNone(maybeCount)) return { id: post, maybeCount };
+    return { id: keyOf({ of: post, id: `title\n${threadTitle}` }), maybeCount };
+  }
+
+  private keepPost(input: Parameters<ICommentStore['addPost']>[0]): string {
+    const { key, purpose, text, at, threadTitle } = input;
+    const { id, maybeCount } = this.postFor(input);
+    if (this.sql.post.get(id) !== null) return id;
     this.held.write({ name: heldPost(id), text });
     this.sql.addPost.run(id, key, purpose, at);
-    if (purpose === 'reply') this.sql.addKind.run(id, replyKind(text));
+    if (purpose === 'reply') this.sql.addKind.run(id, this.replyKindOf({ key, text }));
     if (Option.isSome(maybeCount)) this.titles.recordOverflow({ id, words: maybeCount.value });
     else if (threadTitle !== undefined) this.titles.suggest({ id, name: threadTitle, attempt: 0 });
     return id;

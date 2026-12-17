@@ -206,8 +206,9 @@ test('a source whose conversations have no title keeps the suggestion with the w
   expect(give(text)).toEqual(handed);
   const answer = give(JSON.stringify({ text: '- A normal answer.', threadTitle: 'A title' }));
   expect('id' in answer && kept(answer.id).text).toBe('🤖: - A normal answer.');
-  // Any source: a second answer to the same comment is the first one's.
-  expect(give(JSON.stringify({ text: '- Another answer to the same comment.' }))).toEqual(answer);
+  // Any source: a second answer to the same comment, in other words, is refused, never given the first one's link.
+  expect(give(JSON.stringify({ text: '- Another answer to the same comment.' }))).toEqual({ refused: 'this comment already has an answer waiting to be posted' });
+  expect(give('- A normal answer.')).toEqual(answer);
   expect(give(JSON.stringify({ text: '**Plan**\nNo bullets.' }))).toHaveProperty('refused');
   expect(db.query('SELECT suggestion FROM comment_title_suggestions ORDER BY rowid').all()).toEqual([{ suggestion: 'Totals tab' }, { suggestion: 'A title' }]);
   // Neither reply is posted yet, so neither title is reviewed.

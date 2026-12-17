@@ -13,6 +13,8 @@ import type { KeptPlace } from '../watching';
 export const THREAD_SHOWS_A_POST_AFTER_SECONDS = 60;
 
 export class WatchStoreError extends Data.TaggedError('WatchStoreError')<{ readonly reason: string }> {}
+/** Different words of a reply kind the comment already has: they are not posted, and `plain` says so to the agent, naming that reply. */
+export class ReplyKindTaken extends Data.TaggedError('ReplyKindTaken')<{ readonly plain: string }> {}
 
 /** Why something found is or is not queued: it is for an agent; it was there before its place was watched; an agent wrote it. */
 export type Found = 'queued' | 'before' | 'agent';
@@ -128,11 +130,18 @@ export interface ICommentStore {
   recordDispatch(input: { readonly id: string; readonly at: number; readonly exclusive?: boolean }): Effect.fn.Return<void, WatchStoreError>;
   recordTold(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 
-  /** Fence worker callbacks and save their post or recovery delivery in the same transaction. */
+  /**
+   * Fence worker callbacks and save their post or recovery delivery in the same transaction. An approval gets one
+   * completion reply: the same verified words again give it, and other words are refused, naming it.
+   */
   reportWorker(input: { readonly key: string; readonly report: WorkerReport; readonly tag: string; readonly at: number }):
     Effect.fn.Return<{ readonly id: string } | { readonly refused: string } | { readonly waiting: string }, WatchStoreError>;
-  /** Keeps a post to be made. The same again changes nothing and gives the same id. */
-  addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError>;
+  /**
+   * Keeps a post to be made. The same words again change nothing and give the same id. A comment keeps one reply of each
+   * kind, an answer, a plan and an addendum (a reaction, one reply of any kind), from whichever agent hands it over first:
+   * different words of a kind it already has fail with `ReplyKindTaken`.
+   */
+  addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;

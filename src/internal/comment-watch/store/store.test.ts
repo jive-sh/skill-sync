@@ -194,16 +194,61 @@ test('only what is queued takes a post: what was there before, or an agent wrote
   for (const key of ['a', 'b', 'nothing']) expect(fails(() => store.addPost({ key, purpose: 'reply', text: 'x', at: 2 }))).toBe(true);
 });
 
-test('the same words are one post however often they are handed over; a message gets one answer and one plan', () => {
+test('the same words are one post however often they are handed over; a message gets one answer, one plan and one addendum', () => {
   const { store } = setUp();
-  take(store, listing('1', 'a', 'b'));
+  const pending = 'https://example.invalid/plan';
+  take(store, listing('1', { ...event('a'), discordPlan: pending }, 'b', { ...event('liked'), kind: 'reaction' }));
   const add = (key: string, text: string, purpose: 'reply' | 'acknowledgement' = 'reply') => run(() => store.addPost({ key, purpose, text, at: 2 }));
-  const plan = '🤖: **Plan**\n- I will rename it.';
-  expect(add('a', 'y')).toBe(add('a', 'x'));
-  expect(add('a', '🤖: **Plan**\n- I will remove it.')).toBe(add('a', plan));
-  expect(new Set([add('a', 'x'), add('a', plan), add('b', 'x')]).size).toBe(3);
+  /** Why other words of a kind the message has are not kept; none where they are. */
+  const refusal = (key: string, text: string) => {
+    const kept = Effect.runSync(Effect.result(Effect.gen(() => store.addPost({ key, purpose: 'reply', text, at: 2 }))));
+    return Result.isFailure(kept) && kept.failure._tag === 'ReplyKindTaken' ? kept.failure.plain : null;
+  };
+  const answer = add('a', 'x');
+  const plan = add('a', '🤖: **Plan**\n- I will rename it.');
+  const addendum = add('a', `🤖: - For [this plan](${pending}), I will rename it to y.`);
+  expect([add('a', 'x'), add('a', '🤖: **Plan**\n- I will rename it.'), add('a', `🤖: - For [this plan](${pending}), I will rename it to y.`)]).toEqual([answer, plan, addendum]);
+  expect(new Set([answer, plan, addendum, add('b', 'x')]).size).toBe(4);
+  expect(refusal('a', 'y')).toBe('this comment already has an answer waiting to be posted');
+  expect(refusal('a', '🤖: **Plan**\n- I will remove it.')).toBe('this comment already has a plan waiting to be posted');
+  // An addendum stays one, under a **Plan** line too.
+  expect(refusal('a', `🤖: **Plan**\n- For [this plan](${pending}), I will rename it to z.`)).toBe('this comment already has an addendum waiting to be posted');
+  run(() => store.recordPosted({ id: answer, post: 'p1', url: 'https://example.invalid/answer', at: 3 }));
+  expect(refusal('a', 'y')).toBe('this comment already has an answer at https://example.invalid/answer');
+  // Another plan's opening, or one where the message had no pending plan, adds to nothing: it is an answer.
+  expect(refusal('a', '🤖: - For [this plan](https://example.invalid/another), I will rename it.')).toBe('this comment already has an answer at https://example.invalid/answer');
+  expect(refusal('b', `🤖: - For [this plan](${pending}), I will rename it.`)).toBe('this comment already has an answer waiting to be posted');
+  // A like gets one reply of any kind.
+  const liked = add('liked', 'thanks');
+  expect(refusal('liked', '🤖: **Plan**\n- I will rename it.')).toBe('this comment already has a reply waiting to be posted');
+  expect(add('liked', 'thanks')).toBe(liked);
   expect(add('a', 'one', 'acknowledgement')).toBe(add('a', 'another', 'acknowledgement'));
-  expect(run(() => store.toPost(10)).length).toBe(3);
+  expect(run(() => store.toPost(10))).toEqual([plan, addendum, add('b', 'x'), liked]);
+});
+
+test('reply kinds kept by 0.31.3 to 0.31.8 move whole into a table that allows an addendum, once', () => {
+  const { store, db, held } = setUp();
+  const pending = 'https://example.invalid/plan';
+  take(store, listing('1', { ...event('a'), discordPlan: pending }));
+  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
+  const plan = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will rename it.', at: 2 }));
+  // As 0.31.8 left it: a kind is an answer or a plan.
+  db.run('DROP TABLE comment_reply_kinds');
+  db.run(`CREATE TABLE comment_reply_kinds (
+    id TEXT PRIMARY KEY REFERENCES comment_posts (id), kind TEXT NOT NULL CHECK (kind IN ('answer', 'plan'))
+  )`);
+  db.query('INSERT INTO comment_reply_kinds (id, kind) VALUES (?, ?)').run(answer, 'answer');
+  db.query('INSERT INTO comment_reply_kinds (id, kind) VALUES (?, ?)').run(plan, 'plan');
+  expect(() => db.query('INSERT INTO comment_reply_kinds (id, kind) VALUES (?, ?)').run('another', 'addendum')).toThrow('CHECK constraint failed');
+  const kinds = () => db.query('SELECT id, kind FROM comment_reply_kinds ORDER BY rowid').all();
+
+  const reopened = new SqliteCommentStore(db, held);
+  expect(kinds()).toEqual([{ id: answer, kind: 'answer' }, { id: plan, kind: 'plan' }]);
+  const addendum = run(() => reopened.addPost({ key: 'a', purpose: 'reply', text: `🤖: - For [this plan](${pending}), I propose seconds.`, at: 3 }));
+  expect(kinds()).toEqual([{ id: answer, kind: 'answer' }, { id: plan, kind: 'plan' }, { id: addendum, kind: 'addendum' }]);
+  // Opening it again changes nothing.
+  new SqliteCommentStore(db, held);
+  expect(kinds()).toHaveLength(3);
 });
 
 test('a post tried a moment ago is not one to make, until its conversation is sure to show it or the service said it would not', () => {

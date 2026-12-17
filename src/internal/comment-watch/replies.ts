@@ -1,5 +1,5 @@
 /** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
-import { Effect, Option, Result } from 'effect';
+import { Effect, Option, pipe, Result } from 'effect';
 import { asAgents, replyRefusal } from './protocol';
 import { isWorkerSource, workerReport } from './worker';
 import type { ICommentSource } from './source/interface';
@@ -38,8 +38,14 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     if (source === undefined) return { refused: `this machine no longer watches ${event.url}` };
     const bytes = Buffer.byteLength(text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return { refused: `it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be` };
-    const id = yield* store.addPost({ key: event.key, purpose: 'reply', text, at: now(),
-      ...(Option.isSome(maybeTitled) && typeof maybeTitled.value.threadTitle === 'string' ? { threadTitle: maybeTitled.value.threadTitle } : {}) });
+    const handed = yield* pipe(
+      Effect.gen(() => store.addPost({ key: event.key, purpose: 'reply', text, at: now(),
+        ...(Option.isSome(maybeTitled) && typeof maybeTitled.value.threadTitle === 'string' ? { threadTitle: maybeTitled.value.threadTitle } : {}) })),
+      Effect.map((id): Handed => ({ id })),
+      Effect.catchTag('ReplyKindTaken', (taken) => Effect.succeed<Handed>({ refused: taken.plain })),
+    );
+    if (!('id' in handed)) return handed;
+    const { id } = handed;
     // Retrying the same draft returns its earlier verdict.
     const kept = yield* store.post({ id, now: now() });
     if (kept.refused !== null) return { refused: kept.refused };

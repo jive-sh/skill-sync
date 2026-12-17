@@ -22,8 +22,16 @@ export type Found = 'queued' | 'before' | 'agent';
 /** What was found, without its words: those are held only until it is delivered. */
 export type KnownEvent = Pick<SourceEvent, 'key' | 'kind' | 'post' | 'target' | 'ref' | 'url' | 'opening' | 'acknowledgementLine'> & { readonly source: string };
 
-/** A post an agent hands over: a reply in a conversation, or the acknowledgement of an approved plan. */
-export type Purpose = 'reply' | 'acknowledgement';
+/**
+ * A post an agent hands over: a reply in a conversation, the acknowledgement of an approved plan, or an update on an
+ * approved plan's work (`progress.ts`), which answers nothing.
+ */
+export type Purpose = 'reply' | 'acknowledgement' | 'progress';
+/**
+ * What an update on an approved plan's work is (`progress.ts`): a check-in its owning parent reported, the check-in for a
+ * parent that gave no update in time, or a Blocked post.
+ */
+export type UpdateKind = 'check-in' | 'no update' | 'blocked';
 export interface CommentRead {
   readonly key: string;
   readonly messageAt: number;
@@ -72,6 +80,10 @@ export interface Post {
   readonly refused: string | null;
   /** What Check style decided of it; none before it is checked. */
   readonly style: Style | null;
+  /** What it is where its words are the watch's own, which Check style never judges: the start message, or a check-in for a parent that gave no update. */
+  readonly fixed: string | null;
+  /** Whether the timing footer follows it where its place times replies: a reply does, and an update its parent reported. */
+  readonly timed: boolean;
 }
 
 /** What Check style decided of a reply: it may be posted, it goes back to drafting, or, sent back too often, it is not posted. */
@@ -90,6 +102,8 @@ export interface SentBack {
   /** The agent's words as posted, 🤖: and any opening included. */
   readonly draft: string;
   readonly reasons: ReadonlyArray<string>;
+  /** The update on an approved plan's work it is, which its parent redrafts as a worker report's "progress" or "blocked"; absent for a reply. */
+  readonly update?: Exclude<UpdateKind, 'no update'>;
 }
 
 type Taken = Pick<ICommentSource, 'id' | 'settings'>;
@@ -146,6 +160,27 @@ export interface IFeedback {
   finish(input: { readonly key: string; readonly item: Option.Option<string>; readonly outcome: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 }
 
+/**
+ * What is due for an approved plan's hourly check-in (`progress.ts`): asking its owning parent for a progress report of its
+ * attempt, or, where that report did not come in time, the check-in that says the parent gave no update.
+ */
+export interface ProgressDue {
+  readonly due: 'ask' | 'fall back';
+  readonly attempt: number;
+}
+
+export interface IProgressUpdates {
+  /**
+   * The approved plans due their hourly check-in now, by approval key, the one due longest first: a plan whose worker has been
+   * claimed and still runs or waits, an hour after its Claim or its last update; or one whose request had no report in time.
+   */
+  pending(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  /** What is due for one plan now; none where nothing is. */
+  due(input: { readonly key: string; readonly now: number }): Effect.fn.Return<Option.Option<ProgressDue>, WatchStoreError>;
+  /** No update is asked for an attempt from now on: its place is no longer watched. Once; a later call changes nothing. */
+  stop(input: { readonly key: string; readonly attempt: number; readonly now: number }): Effect.fn.Return<void, WatchStoreError>;
+}
+
 export interface ICommentStore {
   readonly dispatch: {
     original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
@@ -153,6 +188,7 @@ export interface ICommentStore {
   readonly titles: IThreadTitles;
   readonly settlements: ISettlements;
   readonly feedback: IFeedback;
+  readonly progress: IProgressUpdates;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once
@@ -184,16 +220,27 @@ export interface ICommentStore {
 
   /**
    * Fence worker callbacks and save their post or recovery delivery in the same transaction. An approval gets one
-   * completion reply: the same verified words again give it, and other words are refused, naming it.
+   * completion reply: the same verified words again give it, and other words are refused, naming it. A worker turn that
+   * ends with no Done, such as one a Blocked post ends, leaves the attempt open: a later turn in the same child reopens it.
    */
   reportWorker(input: { readonly key: string; readonly report: WorkerReport; readonly tag: string; readonly at: number }):
     Effect.fn.Return<{ readonly id: string } | { readonly refused: string } | { readonly waiting: string }, WatchStoreError>;
+  /**
+   * Asks an approved plan's owning parent for the hour's progress report, where it is due: keeps the request and queues its
+   * delivery for the plan's target, whose key it gives, together or not at all. None where nothing is due any more.
+   */
+  askForProgress(input: { readonly key: string; readonly now: number }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError>;
+  /**
+   * Keeps the check-in that says the parent gave no update, as the hour's check-in of a plan whose request had no report in time, and closes the request,
+   * together. None where a report, or the end of the work, closed it first.
+   */
+  fallBackProgress(input: { readonly key: string; readonly tag: string; readonly now: number }): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
    * Keeps a post to be made. The same words again change nothing and give the same id. A comment keeps one reply of each
    * kind, an answer, a plan and an addendum (a reaction, one reply of any kind), from whichever agent hands it over first:
    * different words of a kind it already has fail with `ReplyKindTaken`.
    */
-  addPost(input: { readonly key: string; readonly purpose: Purpose; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
+  addPost(input: { readonly key: string; readonly purpose: Exclude<Purpose, 'progress'>; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;
@@ -211,8 +258,11 @@ export interface ICommentStore {
    * one not posted is refused with why.
    */
   recordStyle(input: { readonly id: string; readonly style: Style; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
-  /** How many drafts of replies to an event Check style has sent back. */
-  sentBackCount(key: string): Effect.fn.Return<number, WatchStoreError>;
+  /**
+   * How many drafts Check style has sent back of what the post `id` is a draft of: every draft of its event's replies, or of
+   * one update, the hour's check-in or the Blocked post of the worker turn that ended, so each update has its own sends back.
+   */
+  sentBackCount(id: string): Effect.fn.Return<number, WatchStoreError>;
   /** It never will be made: the service, or the protocol, won't have it. */
   recordRefused(input: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError>;
   /** Whether a post of a source is one this machine made, whatever its text says now. */

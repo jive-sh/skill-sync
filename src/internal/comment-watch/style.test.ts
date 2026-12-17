@@ -218,3 +218,28 @@ test('a question Jev left unanswered fails the reply, saying which', () => {
   delete answers['plain_2'];
   expect(styleFailures({ words: PLAN_TEXT, answers })).toEqual(['Bullet 2 ("Delete the empty bullet above Product."): Jev gave no answer to plain_2']);
 });
+
+test("an update's heading, its labels and the watch's own bullet are left out of what Jev judges; the parent's words are judged", () => {
+  const checkIn = '1 hour check-in:\n- Done: I added the elapsed time.\n- Remaining: CI is running on the branch now.';
+  expect(judgedParts(checkIn).map((p) => p.text)).toEqual(['I added the elapsed time.', 'CI is running on the branch now.']);
+  const blocked = [
+    '**Blocked**',
+    '- Done:',
+    '  - I shipped 0.31.17.',
+    '- Remaining: The format is yours to choose, so the work stops here.',
+    '- Which format should the footer use?',
+    '  - Show seconds, as replies do now (recommended).',
+    '  - Show minutes and seconds.',
+    "- Answer by replying with @clanker: a reply without the tag doesn't reach the agent.",
+  ].join('\n');
+  expect(judgedParts(blocked).map((p) => p.label)).toEqual([
+    'Bullet 1 ("I shipped 0.31.17.")',
+    'Bullet 2 ("The format is yours to choose, so the work stops here.")',
+    'Bullet 3 ("Which format should the footer use?")',
+    'Bullet 4 ("Show seconds, as replies do now.")',
+    'Bullet 5 ("Show minutes and seconds.")',
+  ]);
+  // Words that only look like an update's are a reply's, judged whole.
+  const reply = '- Done: I added the elapsed time.\n- Keep it (recommended).';
+  expect(judgedParts(reply).map((p) => p.text)).toEqual(['Done: I added the elapsed time.', 'Keep it (recommended).']);
+});

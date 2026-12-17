@@ -864,7 +864,7 @@ test("a Doc's comment ids that differ only in case are two comments", async () =
 test('a platform view draws the watch with each of its workflows', async () => {
   const watch = await watchOn({ folder: folderFor(), sources: [docPlace().source()], told: new FakeT3() });
   const view = await Effect.runPromise(watch.platform.view({ now: Date.now() / 1000, top: 'Comment watch' }));
-  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Comment watch']);
+  expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Ask for progress', 'Comment watch']);
 });
 
 test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });
@@ -1103,6 +1103,117 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   await find(folder, third.watch);
   expect(told.woken.at(-1)!.message).toContain('What about the next tab?');
   expect(slack.posts).toHaveLength(3);
+}, 90_000);
+
+/** A Slack plan approved and its worker claimed, with the turns its updates need. */
+const claimedInSlack = async () => {
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const watch = await watchOn({ folder, told, sources: [slack.source(path.join(folder, 'tokens'))] });
+  await find(folder, watch);
+  const root = slack.say({ text: MENTION + ' rename the tab' });
+  await find(folder, watch);
+  expect(await watch.reply({ key: keyOfComment(told), text: RENAME_PLAN })).toHaveProperty('posted');
+  await idle(watch, 'Post reply');
+  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  await find(folder, watch);
+  const key = keyOfComment(told);
+  const { task, thread, run } = slackTask(key);
+  expect(await watch.reply({ key, text: JSON.stringify({ attempt: 1, task, thread }) })).toHaveProperty('posted');
+  await idle(watch, 'Post reply');
+  /** One turn: Ask for progress, the delivery it queues and the post it keeps, each waited for to its end. */
+  const turn = async () => {
+    await watch.askForProgress();
+    await idle(watch, 'Ask for progress');
+    await deliver(watch);
+    await post(watch);
+  };
+  // As T3 shows them once the first run has ended: the task keeps that end, whatever later runs do in its child.
+  const ended = {
+    task: { ...task, status: 'completed', workState: 'result_available', latestTerminalRunId: run, latestTerminalStatus: 'completed' },
+    thread: { ...thread, status: 'completed', activeRunId: null },
+  };
+  return { slack, folder, told, watch, root, key, task, thread, run, ended, turn };
+};
+const SLACK_VERIFIED = `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.\n- The [checks](https://github.com/example/project/actions/runs/123) passed.`;
+
+test("a Slack plan's thread gets a check-in each hour its worker turn runs, by Slack's own reply, from its owning parent or saying it gave no update, and none after the Done", async () => {
+  const { slack, told, watch, root, key, task, thread, ended, turn } = await claimedInSlack();
+  const woken = told.woken.length;
+  // A minute before the hour nothing is asked; at the hour the owning parent is.
+  ahead += 3600 - 60;
+  await turn();
+  expect(told.woken).toHaveLength(woken);
+  ahead += 60;
+  await turn();
+  await until('the request for a check-in', () => told.woken.length === woken + 1);
+  expect(told.woken.at(-1)!.message).toContain('Forward this progress request to the owning topical thread owner');
+  const update = '- Done: I renamed the tab in the code.\n- Remaining: CI is running on the branch now.';
+  expect(await watch.reply({ key, text: JSON.stringify({ attempt: 1, task, thread, progress: update }) })).toHaveProperty('posted');
+  await idle(watch, 'Post reply');
+  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: `🤖: 1 hour check-in:\n${update}` });
+  // With no report within two minutes of the next hour's request, the check-in says the parent gave no update.
+  ahead += 3600;
+  await turn();
+  await until('the second request', () => told.woken.length === woken + 2);
+  ahead += 2 * 60;
+  await turn();
+  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: "🤖: 2 hour check-in: (@clanker didn't give an update)" });
+  // The Done ends the turn: no request and no check-in follows it.
+  expect(await watch.reply({ key, text: JSON.stringify({ attempt: 1, ...ended, verified: SLACK_VERIFIED }) })).toHaveProperty('posted');
+  await idle(watch, 'Post reply');
+  const posts = slack.posts.length;
+  for (let hours = 1; hours <= 3; hours += 1) {
+    ahead += 3600;
+    await turn();
+  }
+  expect([slack.posts.length, told.woken.length]).toEqual([posts, woken + 2]);
+  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: ' + SLACK_VERIFIED });
+}, 90_000);
+
+test("a Slack plan's Blocked post ends its worker's turn, and the person's tagged answer starts the child's next turn, whose check-ins count from its start", async () => {
+  const { slack, folder, told, watch, root, key, thread, run, ended, turn } = await claimedInSlack();
+  const blocked = [
+    '- Done: I renamed the tab in the code.',
+    '- Remaining: The old name is still linked from the docs, so you choose what happens to it.',
+    '- Should the old name keep working?',
+    '  - Redirect the old name to the new one (recommended).',
+    '  - Remove the old name.',
+  ].join('\n');
+  expect(await watch.reply({ key, text: JSON.stringify({ attempt: 1, ...ended, blocked }) })).toHaveProperty('posted');
+  await idle(watch, 'Post reply');
+  expect(slack.posts.at(-1)).toMatchObject({
+    thread_ts: root, text: `🤖: **Blocked**\n${blocked}\n- Answer by replying with @clanker: a reply without the tag doesn't reach the agent.`,
+  });
+  // No check-in is asked while no turn runs.
+  const woken = told.woken.length;
+  ahead += 2 * 3600;
+  await turn();
+  expect(told.woken).toHaveLength(woken);
+  // The person answers in the thread, tagging the agent: an ordinary comment, which the owning thread is told of.
+  slack.say({ thread_ts: root, text: MENTION + ' Redirect it.' });
+  await find(folder, watch);
+  await until('the answer', () => told.woken.length === woken + 1);
+  expect(told.woken.at(-1)!.message).toContain('Redirect it.');
+  // The owning thread sends it into the same child: T3 shows the turn it starts as the ended task's pending child run.
+  const second = run.replace(':ordinal:1', ':ordinal:2');
+  const going = { attempt: 1, task: { ...ended.task, hasPendingChildRuns: true }, thread: { ...thread, latestRunId: second, activeRunId: second } };
+  expect(await watch.reply({ key, text: JSON.stringify(going) })).toHaveProperty('posted');
+  ahead += 3600 - 60;
+  await turn();
+  expect(told.woken).toHaveLength(woken + 1);
+  ahead += 60;
+  await turn();
+  await until('the request for a check-in', () => told.woken.length === woken + 2);
+  const update = '- Done: I redirected the old name.\n- Remaining: CI is running on the branch now.';
+  expect(await watch.reply({ key, text: JSON.stringify({ ...going, progress: update }) })).toHaveProperty('posted');
+  await idle(watch, 'Post reply');
+  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: `🤖: 1 hour check-in:\n${update}` });
+  // That turn's Done is the plan's.
+  const done = { attempt: 1, task: { ...ended.task, latestTerminalRunId: second }, thread: { ...ended.thread, latestRunId: second } };
+  expect(await watch.reply({ key, text: JSON.stringify({ ...done, verified: SLACK_VERIFIED }) })).toHaveProperty('posted');
+  expect(rows(folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: second }]);
 }, 90_000);
 
 test('a title suggested with a Slack reply is taken, posted without it, and changes nothing', async () => {

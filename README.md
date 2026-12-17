@@ -780,16 +780,59 @@ There is no historical replay or inference from the topic of an older answer.
    to the number in the delivery, starting at 1. Set `task` to the structured `task_status` result and `thread` to
    the `thread` object from a fresh `t3_thread_read` of that child. Use the same command on a state change or terminal
    notification. The first running report queues one start acknowledgement. A retry returns the same post.
-   A follow-up sent into the same child, such as a corrected scope, starts a later run in its thread. When that run
-   ends, report the original task's `task_status` again, never the follow-up's own. The daemon accepts it when the
-   task's latest terminal run is the thread's latest run and no run is active, and the attempt then holds that run.
-   A running report must still be of the task's first run.
-3. **Recover a failed run.** When the task and thread agree that the latest run failed and no work or human request
+   A follow-up sent into the same child, such as a corrected scope or the person's answer to a Blocked post, starts a
+   later run in its thread. Report the original task's `task_status` and a fresh `t3_thread_read` for it, never the
+   follow-up's own task. T3 never reopens a task: while the later run goes on, `task_status` still shows the first run's
+   end, with `hasPendingChildRuns`, and the thread shows the later run as its active and latest run. The daemon takes
+   that run, in the thread's state, as the worker's. Once it ends, the task's latest terminal run is the thread's latest
+   run, no run is active, and the daemon takes that run with its own status. Either way the attempt then holds that run.
+3. **Post the updates.** An approved plan's conversation gets two kinds of update between the start message and the
+   Done. The parent writes each one from the worker's real state and reports it with the same command. The bot posts
+   it in the plan's conversation with the same reply code as every other post there, after
+   **Comment watch › Post reply › Check style** and with the timing footer where the source shows one. Check style
+   judges the parent's words: the heading, the `Done:` and `Remaining:` labels, the `(recommended)` mark and the
+   watch's own last bullet are left out. A draft it sends back goes back to the parent to redraft, with sends back of
+   its own. The daemon refuses an update in any other shape, a plan, a `Done in` line and an update it did not ask for,
+   and says why.
+
+   - **Check-ins.** While a worker turn runs, or waits on a request, **Comment watch › Ask for progress** asks the
+     parent for a check-in an hour after the turn starts, and again an hour after each check-in. A turn starts at the
+     Claim, or at the report of a later run that reopened the attempt. The request reaches the parent through the
+     Comment Router, as a recovery does. The parent checks `task_status` and `t3_thread_read` again and adds
+     `progress`: two bullets, `- Done:` what was finished and `- Remaining:` what remains, in at most three sentences
+     in all. The post reads `🤖: <N> hour check-in:` with those bullets below it, N counting whole hours since the turn
+     started. If no report comes within 2 minutes of the request, the hour's check-in is
+     `🤖: <N> hour check-in: (@clanker didn't give an update)`, with the configured tag, and a later report is
+     refused. That line and the start message are the watch's own words: neither is judged or timed.
+
+     ```text
+     {"attempt":1,"task":<task_status result>,"thread":<t3_thread_read.thread>,"progress":"- Done: I added the progress table and its tests.\n- Remaining: CI is running on the branch now."}
+     ```
+
+   - **Blocked.** When the work needs the person's decision, the parent ends the worker's turn and reports the ended
+     turn with `blocked`: three bullets in order, `- Done:` what has shipped so far, with versions or commit links,
+     `- Remaining:` what is left and why it can't go on without the person, and the question, with each option a
+     bullet of its own under it and the recommended one ending `(recommended)`. The post opens with `**Blocked**`, and
+     the watch adds its last bullet: `- Answer by replying with @clanker: a reply without the tag doesn't reach the
+     agent.` A Blocked post is no Done. It ends the turn, so no check-in is asked until the next one, and the plan
+     stays open. The person's answer is an ordinary comment that addresses the agent, as every message for it does:
+     the parent sends it into the same child with `t3_thread_send`, and reports the run it starts as in step 2, which
+     starts the next turn and its check-ins. Each
+     turn has one Blocked post: the same words again return it, and other words are refused while it stands.
+
+     ```text
+     {"attempt":1,"task":<task_status result>,"thread":<t3_thread_read.thread>,"blocked":"- Done: I shipped 0.31.17 with the new footer.\n- Remaining: The date format is yours to choose, so the work stops here.\n- Which date format should the footer use?\n  - Keep ISO dates as they are now (recommended).\n  - Switch to the reader's local format."}
+     ```
+
+   The end of a turn ends its check-ins: none is asked for after a Blocked post or the terminal report, and a check-in
+   not posted yet is never posted. The dispatch experiment's reply metrics count replies only, never an update's
+   footer. A plan whose place is no longer watched, or that its source no longer allows, gets no more requests.
+4. **Recover a failed run.** When the task and thread agree that the latest run failed and no work or human request
    remains active, the daemon queues one recovery delivery to the same parent through the Comment Router. The parent
    checks the current state again and uses `t3_thread_send` in queue mode with the supplied request ID on the same child.
    It reports the new task and run under the next attempt. SQLite retains earlier attempts and refuses stale reports.
    Waiting, running, cancelled and interrupted tasks do not trigger recovery. Quiet CI can run indefinitely.
-4. **Verify the result.** After checking the completed worker’s actual changes and passing checks, the parent adds a
+5. **Verify the result.** After checking the completed worker’s actual changes and passing checks, the parent adds a
    `verified` string to the report. Use two bullets separated by a newline, replacing the placeholders below.
    For a style correction, change the wording in the same report. The daemon posts the result separately from the
    start and records completion only after the service returns the post or the daemon finds it on retry. Once a

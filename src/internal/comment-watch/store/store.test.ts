@@ -2,9 +2,11 @@ import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { Effect, Option, Result } from 'effect';
 import type { IHeld } from '../held';
-import { keyOf } from '../key';
+import { keyOf, targetKey } from '../key';
+import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
 import type { Listing, SettleSignal, SourceEvent, Target } from '../source/interface';
 import { timingFooter } from '../workflow/reply-timing';
+import type { Worker, WorkerReport } from '../worker';
 import type { KeptSignal } from './interface';
 import { titleKey } from '../title';
 import type { NamedPlace } from '../watching';
@@ -398,7 +400,7 @@ test("a reply sent back leaves the posts to make, waits for its target's next de
   run(() => store.recordStyle({ id, style: { verdict: 'sent back', reasons: ['too long'] }, at: 5 }));
   expect(run(() => store.toPost(1000))).toEqual([]);
   expect(run(() => store.post({ id, now: 6 }))).toMatchObject({ text: '', style: { verdict: 'sent back', reasons: ['too long'] }, refused: null });
-  expect(run(() => store.sentBackCount('a'))).toBe(1);
+  expect(run(() => store.sentBackCount(id))).toBe(1);
   const [target] = run(() => store.toDeliver());
   expect(run(() => store.sentBack(target!))).toMatchObject([{ post: id, event: { key: 'a' }, draft: '🤖: a draft', reasons: ['too long'] }]);
   const delivery = run(() => store.prepare({ target: A, events: [], sentBack: [id], message: 'sent back', at: 6 }));
@@ -422,7 +424,7 @@ test('a style refusal leaves the comment unanswered until a reply is posted', ()
   run(() => store.recordStyle({ id: fails3, style: { verdict: 'not posted', reasons: ['sent back twice', 'too long'] }, at: 6 }));
   expect(run(() => store.post({ id: fails3, now: 7 }))).toMatchObject({ refused: 'sent back twice; too long', style: { verdict: 'not posted' } });
   expect(store.isAnswered('a')).toBe(false);
-  expect(run(() => store.sentBackCount('a'))).toBe(0);
+  expect(run(() => store.sentBackCount(fails3))).toBe(0);
   expect([...files.keys()].filter((name) => name.startsWith('post-'))).toEqual([`post-${passes}.md`]);
   // A verdict, once recorded, stands.
   run(() => store.recordStyle({ id: passes, style: { verdict: 'sent back', reasons: ['x'] }, at: 8 }));
@@ -489,4 +491,319 @@ test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the 
   new SqliteCommentStore(db, held);
   expect(all('SELECT id FROM comment_title_suggestions ORDER BY rowid')).toEqual([{ id: 'renamed-once' }, { id: 'still-pending' }]);
   expect(run(() => reopened.titles.pending())).toEqual(['still-pending']);
+});
+
+// ---------------------------------------------------------------------------------- updates on an approved plan's work
+
+const PROJECT: Target = { kind: 'project', id: 'a-project' };
+const HOUR = PROGRESS_EVERY_SECONDS;
+const WINDOW = PROGRESS_REPORT_WITHIN_SECONDS;
+const APPROVED_AT = 10;
+const CLAIM_AT = 1000;
+const UPDATE = '- Done: I added the progress table and its tests.\n- Remaining: CI is running on the branch now.';
+const BLOCKED = [
+  '- Done: I shipped 0.31.17 with the new footer.',
+  '- Remaining: The date format is yours to choose, so the work stops here.',
+  '- Which date format should the footer use?',
+  '  - Keep ISO dates as they are now (recommended).',
+  '  - Switch to the reader’s local format.',
+].join('\n');
+const ANSWER_LINE = "- Answer by replying with @clanker: a reply without the tag doesn't reach the agent.";
+const VERIFIED = {
+  words: `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I changed it.\n- The [checks](https://github.com/example/project/actions/runs/1) passed.`,
+  commit: `https://github.com/example/project/commit/${'a'.repeat(40)}`, evidence: 'https://github.com/example/project/actions/runs/1',
+};
+
+/** A plan approved on Discord at `APPROVED_AT` and handed to its owning parent: what a worker's reports are for. */
+const approvedPlan = () => {
+  const up = setUp();
+  const approval: SourceEvent = { ...event('p', PROJECT), kind: 'plan approved' };
+  run(() => up.store.take({ source: 'discord', listing: listing('1', approval), classify: () => 'queued', at: APPROVED_AT }));
+  const delivery = run(() => up.store.prepare({ target: PROJECT, events: ['p'], sentBack: [], message: 'the approval', at: APPROVED_AT }));
+  run(() => up.store.recordTold({ id: delivery.id, at: APPROVED_AT }));
+  return up;
+};
+/** What the owning parent reports of attempt `attempt`'s worker in `run`: its state, and the update or result it gives. */
+const workerIs = (state: Worker['state'], input: {
+  readonly attempt?: number; readonly run?: string; readonly progress?: string; readonly blocked?: string; readonly verified?: WorkerReport['verified'];
+} = {}): WorkerReport => {
+  const attempt = input.attempt ?? 1;
+  return {
+    worker: { attempt, owner: 'owner', task: `task-${attempt}`, node: 'node', provider: 'provider', thread: 'worker-thread', run: input.run ?? `run-${attempt}`, state },
+    firstRun: `run-${attempt}`,
+    ...(input.progress === undefined ? {} : { progress: input.progress }),
+    ...(input.blocked === undefined ? {} : { blocked: input.blocked }),
+    ...(input.verified === undefined ? {} : { verified: input.verified }),
+  };
+};
+const report = (store: SqliteCommentStore, worker: WorkerReport, at: number) => run(() => store.reportWorker({ key: 'p', report: worker, tag: 'clanker', at }));
+const idOf = (reported: { readonly id: string } | { readonly refused: string } | { readonly waiting: string }) => {
+  if (!('id' in reported)) throw new Error(`no post: ${JSON.stringify(reported)}`);
+  return reported.id;
+};
+/** The plan's Claim at `CLAIM_AT`, its acknowledgement posted. */
+const claimed = (store: SqliteCommentStore) => {
+  const start = idOf(report(store, workerIs('running'), CLAIM_AT));
+  run(() => store.recordPosted({ id: start, post: 'start', url: 'https://example.invalid/start', at: CLAIM_AT }));
+};
+const dueAt = (store: SqliteCommentStore, now: number) => run(() => store.progress.pending(now));
+
+test("a plan's check-in is asked for an hour after its worker turn starts, then an hour after each one, its parent's bullets or that it gave no update", () => {
+  const { store, files } = approvedPlan();
+  claimed(store);
+  expect(dueAt(store, CLAIM_AT + HOUR - 1)).toEqual([]);
+  expect(dueAt(store, CLAIM_AT + HOUR)).toEqual(['p']);
+  expect(run(() => store.progress.due({ key: 'p', now: CLAIM_AT + HOUR }))).toEqual(Option.some({ due: 'ask', attempt: 1 }));
+  const asked = Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: CLAIM_AT + HOUR })));
+  expect(run(() => store.askForProgress({ key: 'p', now: CLAIM_AT + HOUR }))).toEqual(Option.none());
+  // The request is a delivery of its own for the plan's target, telling the owning parent what to report.
+  expect(asked.target).toBe(targetKey(PROJECT));
+  expect(run(() => store.toDeliver())).toEqual([targetKey(PROJECT)]);
+  const request = Option.getOrThrow(run(() => store.untold(targetKey(PROJECT))));
+  expect(request.id).toBe(asked.delivery);
+  for (const words of ['owning topical thread owner', 'task_status for task-1', 't3_thread_read on worker-thread', 'skill-sync reply p <file>', '{"attempt":1,', '"- Done: "', '"- Remaining: "', 'at most 3 sentences in all', '"<N> hour check-in:"', 'report "blocked" instead', 'within 2 minutes']) {
+    expect(request.message).toContain(words);
+  }
+  expect(dueAt(store, CLAIM_AT + HOUR + WINDOW - 1)).toEqual([]);
+  // The parent's bullets are the hour's check-in, under its line, and a request answered is no delivery to tell any more.
+  const reportedAt = CLAIM_AT + HOUR + 100;
+  const update = idOf(report(store, workerIs('running', { progress: UPDATE }), reportedAt));
+  expect(run(() => store.post({ id: update, now: reportedAt }))).toMatchObject({ purpose: 'progress', text: `🤖: 1 hour check-in:\n${UPDATE}`, refused: null, fixed: null, timed: true });
+  expect([run(() => store.toDeliver()), files.has(`delivery-${asked.delivery}.md`)]).toEqual([[], false]);
+  // Sent again, the same words give the same check-in, and other words none.
+  expect(report(store, workerIs('running', { progress: UPDATE }), reportedAt + 1)).toEqual({ id: update });
+  expect(report(store, workerIs('running', { progress: '- Done: The tests pass.\n- Remaining: The docs are next.' }), reportedAt + 1))
+    .toEqual({ refused: "this hour's check-in is already waiting to be posted" });
+  // The next hour counts from the check-in, not from the request.
+  expect(dueAt(store, reportedAt + HOUR - 1)).toEqual([]);
+  expect(dueAt(store, reportedAt + HOUR)).toEqual(['p']);
+  // A worker turn waiting on one of its own requests still runs.
+  expect(report(store, workerIs('waiting'), reportedAt + 2)).toEqual({ waiting: 'the worker is waiting without verified completion' });
+  expect(dueAt(store, reportedAt + HOUR)).toEqual(['p']);
+  // With no report within two minutes of the ask, the hour's check-in says so, in the line Alex worded.
+  const second = Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: reportedAt + HOUR })));
+  expect(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: reportedAt + HOUR + WINDOW - 1 }))).toEqual(Option.none());
+  expect(dueAt(store, reportedAt + HOUR + WINDOW - 1)).toEqual([]);
+  const fellBackAt = reportedAt + HOUR + WINDOW;
+  expect(dueAt(store, fellBackAt)).toEqual(['p']);
+  expect(run(() => store.progress.due({ key: 'p', now: fellBackAt }))).toEqual(Option.some({ due: 'fall back', attempt: 1 }));
+  const fallback = Option.getOrThrow(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: fellBackAt })));
+  expect(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: fellBackAt }))).toEqual(Option.none());
+  // Asked two hours and 100 seconds after the turn started: its 2 hour check-in.
+  expect(run(() => store.post({ id: fallback, now: fellBackAt }))).toMatchObject({ purpose: 'progress', text: "🤖: 2 hour check-in: (@clanker didn't give an update)" });
+  // The request it closed is told no more, and a report after its two minutes is refused.
+  expect([run(() => store.toDeliver()), files.has(`delivery-${second.delivery}.md`)]).toEqual([[], false]);
+  expect(report(store, workerIs('running', { progress: UPDATE }), fellBackAt + 1)).toEqual({ refused: expect.stringContaining("this hour's check-in says you gave no update, waiting to be posted") });
+  expect(dueAt(store, fellBackAt + HOUR - 1)).toEqual([]);
+  expect(dueAt(store, fellBackAt + HOUR)).toEqual(['p']);
+});
+
+test('the Done ends the check-ins: none is asked for, kept or posted after it, one posted before it stays, and no Blocked post follows it', () => {
+  const { store } = approvedPlan();
+  claimed(store);
+  // A check-in reported and posted, then an hour with no report, whose check-in is kept and not posted yet.
+  const firstAt = CLAIM_AT + HOUR;
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: firstAt })));
+  const posted = idOf(report(store, workerIs('running', { progress: UPDATE }), firstAt + 1));
+  run(() => store.recordPosted({ id: posted, post: 'update', url: 'https://example.invalid/update', at: firstAt + 2 }));
+  const secondAt = firstAt + 1 + HOUR;
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: secondAt })));
+  const fallback = Option.getOrThrow(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: secondAt + WINDOW })));
+  // A third request is open when the work ends, and would say the parent gave no update at the end of its two minutes.
+  const thirdAt = secondAt + WINDOW + HOUR;
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: thirdAt })));
+  expect(run(() => store.progress.due({ key: 'p', now: thirdAt + WINDOW }))).toEqual(Option.some({ due: 'fall back', attempt: 1 }));
+  const ended = thirdAt + 1;
+  const done = idOf(report(store, workerIs('completed', { verified: VERIFIED }), ended));
+  // Nothing is due any more, however long passes, and nothing can be kept.
+  for (const now of [ended + WINDOW, ended + 10 * HOUR]) {
+    expect(dueAt(store, now)).toEqual([]);
+    expect(run(() => store.askForProgress({ key: 'p', now }))).toEqual(Option.none());
+    expect(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now }))).toEqual(Option.none());
+  }
+  expect(report(store, workerIs('running', { progress: UPDATE }), ended + 1)).toEqual({ refused: 'this attempt already ended' });
+  expect(report(store, workerIs('running', { run: 'run-2' }), ended + 1)).toEqual({ refused: 'this attempt already ended' });
+  expect(report(store, workerIs('completed', { blocked: BLOCKED }), ended + 1)).toEqual({ refused: 'this plan has its Done already' });
+  // The check-in not posted when the work ended never is; the one posted before it stays posted.
+  expect(run(() => store.post({ id: fallback, now: ended + 1 })).refused).toBe('the worker turn ended before this check-in was posted');
+  expect(run(() => store.post({ id: posted, now: ended + 1 }))).toMatchObject({ refused: null, posted: Option.some({ post: 'update', url: 'https://example.invalid/update' }) });
+  expect(run(() => store.toPost(ended + 10 * HOUR))).toEqual([done]);
+  expect(run(() => store.toDeliver())).toEqual([]);
+});
+
+test("a Blocked post ends the worker's turn and is no Done; a later run in the same child reopens the attempt, and its check-ins count from that turn's start", () => {
+  const { store, db } = approvedPlan();
+  claimed(store);
+  // An hour's check-in is kept and not posted, and the next hour's request is open, when the turn ends.
+  const askedAt = CLAIM_AT + HOUR;
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: askedAt })));
+  const unposted = idOf(report(store, workerIs('running', { progress: UPDATE }), askedAt + 1));
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: askedAt + 1 + HOUR })));
+  const blockedAt = askedAt + 1 + HOUR + 10;
+  const blocked = idOf(report(store, workerIs('completed', { blocked: BLOCKED }), blockedAt));
+  expect(run(() => store.post({ id: blocked, now: blockedAt }))).toMatchObject({
+    purpose: 'progress', text: `🤖: **Blocked**\n${BLOCKED}\n${ANSWER_LINE}`, refused: null, fixed: null, timed: true,
+  });
+  // The check-in not posted when the turn ended never is; the Blocked post is, and the request open then is closed.
+  expect(run(() => store.post({ id: unposted, now: blockedAt })).refused).toBe('the worker turn ended before this check-in was posted');
+  expect(run(() => store.toPost(blockedAt))).toEqual([blocked]);
+  expect(run(() => store.toDeliver())).toEqual([]);
+  expect(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: blockedAt + WINDOW }))).toEqual(Option.none());
+  // It is no Done: nothing is complete, the plan stays unanswered, and no check-in is asked while no turn runs.
+  expect(db.query('SELECT * FROM comment_completions').all()).toEqual([]);
+  expect(store.isAnswered('p')).toBe(false);
+  expect(dueAt(store, blockedAt + 10 * HOUR)).toEqual([]);
+  // The same words again are its post; other words for the same turn are refused while it stands.
+  expect(report(store, workerIs('completed', { blocked: BLOCKED }), blockedAt + 1)).toEqual({ id: blocked });
+  expect(report(store, workerIs('completed', { blocked: BLOCKED.replace('stops here', 'waits') }), blockedAt + 1)).toEqual({ refused: "this turn's Blocked post is already waiting to be posted" });
+  // The first run going on again is stale.
+  expect(report(store, workerIs('running'), blockedAt + 2)).toEqual({ refused: 'this attempt already ended' });
+  // The person's answer started run-2 in the same child: its report reopens the attempt, and the turn's hour counts from it.
+  const answeredAt = blockedAt + 5 * HOUR;
+  expect(report(store, workerIs('running', { run: 'run-2' }), answeredAt)).toHaveProperty('id');
+  expect(db.query('SELECT run, state, claimed_at FROM discord_attempts').all()).toEqual([{ run: 'run-2', state: 'running', claimed_at: answeredAt }]);
+  expect(dueAt(store, answeredAt + HOUR - 1)).toEqual([]);
+  expect(dueAt(store, answeredAt + HOUR)).toEqual(['p']);
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: answeredAt + HOUR })));
+  const checkIn = idOf(report(store, workerIs('running', { run: 'run-2', progress: UPDATE }), answeredAt + HOUR + 1));
+  expect(run(() => store.post({ id: checkIn, now: answeredAt + HOUR + 1 })).text).toBe(`🤖: 1 hour check-in:\n${UPDATE}`);
+  // A later run reported while the turn goes on keeps the turn's hour.
+  expect(report(store, workerIs('running', { run: 'run-3' }), answeredAt + HOUR + 2)).toHaveProperty('id');
+  expect(db.query('SELECT run, claimed_at FROM discord_attempts').all()).toEqual([{ run: 'run-3', claimed_at: answeredAt }]);
+  // That turn may end Blocked again, in a post of its own for its own run.
+  const again = idOf(report(store, workerIs('completed', { run: 'run-3', blocked: BLOCKED }), answeredAt + HOUR + 3));
+  expect(again).not.toBe(blocked);
+  expect(run(() => store.post({ id: again, now: answeredAt + HOUR + 3 })).text).toBe(`🤖: **Blocked**\n${BLOCKED}\n${ANSWER_LINE}`);
+});
+
+test('a Blocked report needs the Claim, and each Blocked post, as each check-in, has its own sends back', () => {
+  const { store } = approvedPlan();
+  expect(report(store, workerIs('completed', { blocked: BLOCKED }), CLAIM_AT - 1)).toEqual({ refused: 'report the running worker before its Blocked post' });
+  claimed(store);
+  const draft = idOf(report(store, workerIs('completed', { blocked: BLOCKED }), CLAIM_AT + 10));
+  run(() => store.recordStyle({ id: draft, style: { verdict: 'sent back', reasons: ['Bullet 2: rewrite this fragment as a complete sentence'] }, at: CLAIM_AT + 11 }));
+  expect(run(() => store.sentBackCount(draft))).toBe(1);
+  const [target] = run(() => store.toDeliver());
+  expect(run(() => store.sentBack(target!))).toMatchObject([{ post: draft, update: 'blocked', reasons: ['Bullet 2: rewrite this fragment as a complete sentence'] }]);
+  // The same words again are that draft; a redraft stands for the same turn in its place, and counts its send back.
+  expect(report(store, workerIs('completed', { blocked: BLOCKED }), CLAIM_AT + 12)).toEqual({ id: draft });
+  const words = BLOCKED.replace('The date format is yours to choose', 'You choose the date format');
+  const redraft = idOf(report(store, workerIs('completed', { blocked: words }), CLAIM_AT + 20));
+  expect(run(() => store.sentBackCount(redraft))).toBe(1);
+  run(() => store.recordStyle({ id: redraft, style: { verdict: 'passes', reasons: [] }, at: CLAIM_AT + 21 }));
+  run(() => store.recordPosted({ id: redraft, post: 'blocked', url: 'https://example.invalid/blocked', at: CLAIM_AT + 22 }));
+  expect(report(store, workerIs('completed', { blocked: words.replace('stops here', 'waits') }), CLAIM_AT + 23)).toEqual({ refused: "this turn's Blocked post is already at https://example.invalid/blocked" });
+  // The next turn's check-in has sends back of its own.
+  const reopened = CLAIM_AT + 30;
+  expect(report(store, workerIs('running', { run: 'run-2' }), reopened)).toHaveProperty('id');
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: reopened + HOUR })));
+  const checkIn = idOf(report(store, workerIs('running', { run: 'run-2', progress: UPDATE }), reopened + HOUR + 1));
+  expect(run(() => store.sentBackCount(checkIn))).toBe(0);
+});
+
+test('a check-in waits for the acknowledgement of its Claim to be posted, and answers nothing in the conversation', () => {
+  const { store } = approvedPlan();
+  const start = idOf(report(store, workerIs('running'), CLAIM_AT));
+  run(() => store.askForProgress({ key: 'p', now: CLAIM_AT + HOUR }));
+  const update = idOf(report(store, workerIs('running', { progress: UPDATE }), CLAIM_AT + HOUR + 1));
+  expect(run(() => store.toPost(CLAIM_AT + 2 * HOUR))).toEqual([start]);
+  run(() => store.recordPosted({ id: start, post: 'start', url: 'https://example.invalid/start', at: CLAIM_AT + HOUR + 2 }));
+  expect(run(() => store.toPost(CLAIM_AT + 2 * HOUR))).toEqual([update]);
+  run(() => store.recordPosted({ id: update, post: 'update', url: 'https://example.invalid/update', at: CLAIM_AT + HOUR + 3 }));
+  expect(store.isAnswered('p')).toBe(false);
+  const signal: KeptSignal = { key: 's1', discussion: 'one', conversation: 'one', ref: '{}', target: PROJECT, url: 'https://example.invalid', said: '✅ on the Done', open: null, source: 'discord' };
+  expect(run(() => store.settlements.unfinished(signal))).toEqual(Option.some('https://example.invalid has no answer yet'));
+});
+
+test('no check-in is taken unasked, before the Claim, or for another request than the open one', () => {
+  const { store } = approvedPlan();
+  expect(report(store, workerIs('running', { progress: UPDATE }), CLAIM_AT - 1)).toEqual({ refused: 'report the running worker before its check-in' });
+  claimed(store);
+  expect(report(store, workerIs('running', { progress: UPDATE }), CLAIM_AT + 1)).toEqual({ refused: expect.stringContaining('no check-in is asked for now') });
+  expect(run(() => store.toPost(CLAIM_AT + 2 * HOUR))).toEqual([]);
+});
+
+test('a check-in Check style sends back is redrafted for its hour, and the next hour has sends back of its own', () => {
+  const { store } = approvedPlan();
+  claimed(store);
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: CLAIM_AT + HOUR })));
+  const draft = idOf(report(store, workerIs('running', { progress: UPDATE }), CLAIM_AT + HOUR + 10));
+  run(() => store.recordStyle({ id: draft, style: { verdict: 'sent back', reasons: ['Bullet 1: rewrite this fragment as a complete sentence'] }, at: CLAIM_AT + HOUR + 13 }));
+  expect(run(() => store.sentBackCount(draft))).toBe(1);
+  const [target] = run(() => store.toDeliver());
+  expect(run(() => store.sentBack(target!))).toMatchObject([{ post: draft, update: 'check-in', reasons: ['Bullet 1: rewrite this fragment as a complete sentence'] }]);
+  // The parent answered in time, so no check-in says it gave no update; its redraft stands for the same hour.
+  expect(dueAt(store, CLAIM_AT + HOUR + WINDOW)).toEqual([]);
+  const words = '- Done: I added the progress table, and its tests pass.\n- Remaining: CI is running on the branch now.';
+  const redraft = idOf(report(store, workerIs('running', { progress: words }), CLAIM_AT + HOUR + 20));
+  expect(run(() => store.post({ id: redraft, now: CLAIM_AT + HOUR + 20 }))).toMatchObject({ text: `🤖: 1 hour check-in:\n${words}`, refused: null });
+  expect(report(store, workerIs('running', { progress: words }), CLAIM_AT + HOUR + 21)).toEqual({ id: redraft });
+  expect(run(() => store.sentBackCount(redraft))).toBe(1);
+  run(() => store.recordStyle({ id: redraft, style: { verdict: 'passes', reasons: [] }, at: CLAIM_AT + HOUR + 22 }));
+  run(() => store.recordPosted({ id: redraft, post: 'redraft', url: 'https://example.invalid/redraft', at: CLAIM_AT + HOUR + 23 }));
+  const nextAt = CLAIM_AT + HOUR + 20 + HOUR;
+  Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: nextAt })));
+  const next = idOf(report(store, workerIs('running', { progress: UPDATE }), nextAt + 1));
+  expect(run(() => store.sentBackCount(next))).toBe(0);
+});
+
+test('the start message and a check-in for a parent that gave no update are the watch’s own words: neither judged nor timed', () => {
+  const { store } = approvedPlan();
+  const start = idOf(report(store, workerIs('running'), CLAIM_AT));
+  expect(run(() => store.post({ id: start, now: CLAIM_AT }))).toMatchObject({ fixed: 'fixed start message', timed: false });
+  run(() => store.askForProgress({ key: 'p', now: CLAIM_AT + HOUR }));
+  const none = Option.getOrThrow(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: CLAIM_AT + HOUR + WINDOW })));
+  expect(run(() => store.post({ id: none, now: CLAIM_AT + HOUR + WINDOW }))).toMatchObject({ fixed: 'fixed check-in for a parent that gave no update', timed: false });
+  expect(run(() => store.replyTiming({ id: none, at: CLAIM_AT + HOUR + WINDOW + 1 }))).toEqual(Option.none());
+});
+
+test("a place no longer watched gets no more requests for that attempt, and a new attempt's Claim starts its hours again", () => {
+  const { store } = approvedPlan();
+  claimed(store);
+  expect(dueAt(store, CLAIM_AT + HOUR)).toEqual(['p']);
+  run(() => store.progress.stop({ key: 'p', attempt: 1, now: CLAIM_AT + HOUR }));
+  run(() => store.progress.stop({ key: 'p', attempt: 1, now: CLAIM_AT + HOUR + 1 }));
+  expect(dueAt(store, CLAIM_AT + 10 * HOUR)).toEqual([]);
+  expect(report(store, workerIs('failed'), CLAIM_AT + 2 * HOUR)).toEqual({ waiting: 'recovery was queued for the owning thread' });
+  const reclaimed = CLAIM_AT + 3 * HOUR;
+  expect(report(store, workerIs('running', { attempt: 2 }), reclaimed)).toHaveProperty('id');
+  expect(dueAt(store, reclaimed + HOUR - 1)).toEqual([]);
+  expect(dueAt(store, reclaimed + HOUR)).toEqual(['p']);
+  expect(run(() => store.progress.due({ key: 'p', now: reclaimed + HOUR }))).toEqual(Option.some({ due: 'ask', attempt: 2 }));
+});
+
+/** Makes the posts table again as 0.31.14 had it, its rows kept: a post is a reply, an acknowledgement or an edit. */
+const postsAsBefore = (db: Database) => {
+  db.transaction(() => {
+    db.run('DROP VIEW comment_completions');
+    db.run(`CREATE TABLE old_comment_posts (
+      id TEXT PRIMARY KEY, key TEXT NOT NULL REFERENCES comments (key), purpose TEXT NOT NULL CHECK (purpose IN ('reply', 'acknowledgement', 'edit')), -- 'edit': a "Done in" from before 0.15.0, which edited the acknowledgement
+      added_at REAL NOT NULL, posting_at REAL, there_before TEXT, posted_at REAL, posted_post TEXT, posted_url TEXT, refused TEXT
+    )`);
+    db.run('INSERT INTO old_comment_posts SELECT * FROM comment_posts ORDER BY rowid');
+    db.run('DROP TABLE comment_posts');
+    db.run('ALTER TABLE old_comment_posts RENAME TO comment_posts');
+  })();
+};
+
+test.each([{ enforced: false }, { enforced: true }])('posts kept by 0.31.14 move whole into a table that allows an update on a plan’s work, with its index, view and trigger, once (foreign keys enforced: $enforced)', ({ enforced }) => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a'));
+  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
+  run(() => store.recordStyle({ id: answer, style: { verdict: 'passes', reasons: [] }, at: 3 }));
+  const start = run(() => store.addPost({ key: 'a', purpose: 'acknowledgement', text: 'started', at: 4 }));
+  postsAsBefore(db);
+  const keepUpdate = () => db.query("INSERT INTO comment_posts (id, key, purpose, added_at) VALUES ('u', 'a', 'progress', 5)").run();
+  expect(keepUpdate).toThrow('CHECK constraint failed');
+  db.run(`PRAGMA foreign_keys = ${enforced ? 'ON' : 'OFF'}`);
+  new SqliteCommentStore(db, held);
+  expect(db.query('SELECT id, purpose FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer, purpose: 'reply' }, { id: start, purpose: 'acknowledgement' }]);
+  expect(db.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND (tbl_name = 'comment_posts' OR type = 'view') ORDER BY name").all()).toEqual([
+    { name: 'comment_completions' }, { name: 'comment_posts' }, { name: 'comment_posts_posted' }, { name: 'comment_run_answer' },
+  ]);
+  expect([db.query('PRAGMA foreign_keys').get(), db.query('PRAGMA foreign_key_check').all()]).toEqual([{ foreign_keys: enforced ? 1 : 0 }, []]);
+  keepUpdate();
+  // Opening it again changes nothing.
+  new SqliteCommentStore(db, held);
+  expect(db.query('SELECT id FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer }, { id: start }, { id: 'u' }]);
 });

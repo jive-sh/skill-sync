@@ -38,9 +38,10 @@ export class SqliteSettlements implements ISettlements {
       settledBy: db.query<{ key: string; outcome: string }, [string, string]>(
         'SELECT key, outcome FROM comment_settle_signals WHERE source = ? AND discussion = ? AND settled = 1'),
       // An approval whose acknowledgement was refused is never worked on, and a rejected plan or a withdrawn event wants no reply.
+      // Only a reply answers an event: an acknowledgement or a check-in leaves it waiting for one.
       unfinished: db.query<{ url: string }, [string, string]>(`SELECT c.url FROM comment_event_conversations e JOIN comments c ON c.key = e.key
         WHERE e.source = ?1 AND e.conversation = ?2 AND c.found = 'queued' AND c.kind <> 'plan rejected'
-          AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose <> 'acknowledgement' AND p.posted_post IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose IN ('reply', 'edit') AND p.posted_post IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
         ORDER BY c.found_at, c.rowid LIMIT 1`),

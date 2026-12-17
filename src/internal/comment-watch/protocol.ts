@@ -13,7 +13,10 @@
  *   approves nothing.
  *
  * Nothing this posts or delivers holds the bare tag: on GitHub it notifies whoever has that login, and in a post it would be
- * an order to itself. All of it is pure.
+ * an order to itself. Two updates on an approved plan's work do (`progress.ts`): a check-in for a parent that gave no update
+ * names the agent by its tag in Alex's words, and a Blocked post's last bullet says to answer by replying with it. Updates go
+ * only to bot threads on Discord and Slack, where the bare tag pings no one, and a post starting 🤖: is never an order. All of
+ * it is pure.
  */
 import { Option } from 'effect';
 
@@ -171,7 +174,8 @@ export const isOrder = (input: { readonly text: string; readonly tag: string }):
 export const withoutTag = (input: { readonly text: string; readonly tag: string }): string =>
   input.text.replace(new RegExp(`(?:@|&#0*64;|&#x0*40;|&commat;)+(?=${escaped(input.tag)})`, 'gi'), '');
 
-const withoutAgentPrefix = (text: string): string => text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
+/** An agent's words without the 🤖: they may already start with, however often. */
+export const withoutAgentPrefix = (text: string): string => text.trim().replace(new RegExp(`^(?:${AGENT_PREFIX}\\s*)+`, 'u'), '');
 
 /** An agent's words as they are posted: 🤖:, the link to what they answer where the place doesn't thread replies, the words. */
 export const asAgents = (input: { readonly text: string; readonly opening: string | null; readonly tag: string }): string => {

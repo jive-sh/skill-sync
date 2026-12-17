@@ -17,6 +17,7 @@ import { release, send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
 import { FIND_WORKFLOW } from './find';
 import { postOnce } from './post-once';
+import { PROGRESS_WORKFLOW } from './progress';
 
 export const DELIVER_WORKFLOW = 'Deliver comments';
 
@@ -123,7 +124,7 @@ export const defineDeliver = (deps: DispatchServices & {
   const workflow = defineWorkflow<typeof DeliverOutcome.Type>({
     at, item: 'target', finishedWord: 'told', description: 'Hands each conversation to its assigned agent and preserves the separate approval path.',
     steps: () => [PICK, PREPARE, TELL],
-    fedBy: [FIND_WORKFLOW],
+    fedBy: [FIND_WORKFLOW, PROGRESS_WORKFLOW],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'targets to tell', items: yield* store.toDeliver() }], waits: [] }; }), () => ({ lines: [], waits: [] })),
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),

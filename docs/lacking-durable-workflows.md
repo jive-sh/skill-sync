@@ -537,7 +537,9 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 ## Mutation checks run on throwaway CI branches
 - **By hand:** to show that a test catches the defect it guards, an agent commits a deliberate break to a branch of its
   own (`ci/<change>-mutation-<what>`), pushes it, and reads the failing tests off its run, one branch per break. On
-  2026-12-17 the comment watch's explicit-tag rule was checked this way on every source.
+  2026-12-17 the comment watch's explicit-tag rule was checked this way on every source, and the check-ins and Blocked
+  posts of 0.31.19 with twelve breaks. Two of those ran twice: the build treats an unused import as an error, so the
+  first run of a break that left one unused failed before any test ran.
 - **Should be:** each guarded rule declares its breaks and the tests that must fail; CI applies each break to a copy of
   the source, requires those tests to fail, and keeps the copy out of what is built and published.
 - **Belongs in:** skill-sync's `jive:cicd:audit` script first; the shared pipeline (jive-sh/jive) once a second package

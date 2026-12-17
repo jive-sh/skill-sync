@@ -3,7 +3,9 @@
  * One that fails goes back to drafting: Deliver comments tells the thread that wrote it why, and it replies again with a new
  * draft. After `SENDS_BACK` drafts of a reply are sent back, the next that fails is not posted, with why. A reply that
  * passes is posted, in code, in its comment's conversation (`post-once.ts`). Then what the service posted on its own about it
- * is removed: on Discord, its notice in the channel that the bot started a thread for the conversation.
+ * is removed: on Discord, its notice in the channel that the bot started a thread for the conversation. An update a parent
+ * reported, a check-in or a Blocked post, is checked and posted as a reply is, each with its own sends back. The watch's own
+ * fixed words, the start message and a check-in for a parent that gave no update, are posted the same way without Jev.
  */
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Schema } from 'effect';
@@ -57,7 +59,7 @@ export const definePost = (deps: {
   /** Judges a reply once: a verdict recorded before stands, and one posted or refused already is not judged. */
   const check = (id: string) => Effect.gen(function* () {
     const post = yield* store.post({ id, now: now() });
-    if (post.purpose === 'acknowledgement') return { verdict: 'passes' as const, reasons: [], by: 'fixed start message' };
+    if (post.fixed !== null) return { verdict: 'passes' as const, reasons: [], by: post.fixed };
     if (post.style !== null) return { ...post.style, by: 'its earlier check' };
     if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
     const { failures, by } = post.overlongTitleWords !== undefined
@@ -68,7 +70,7 @@ export const definePost = (deps: {
         Effect.catchTag('JevError', (e) => Effect.fail(`Jev could not judge it: ${e.reason}`)),
       );
     const style: Style = failures.length === 0 ? { verdict: 'passes', reasons: [] }
-      : (yield* store.sentBackCount(post.event.key)) >= SENDS_BACK ? { verdict: 'not posted', reasons: [`${SENDS_BACK} drafts were sent back already, and this one still fails the style guide`, ...failures] }
+      : (yield* store.sentBackCount(id)) >= SENDS_BACK ? { verdict: 'not posted', reasons: [`${SENDS_BACK} drafts were sent back already, and this one still fails the style guide`, ...failures] }
       : { verdict: 'sent back', reasons: failures };
     yield* store.recordStyle({ id, style, at: now() });
     return { ...style, by };

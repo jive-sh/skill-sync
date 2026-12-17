@@ -1,6 +1,10 @@
-/** Which run a worker report is for, from T3 state as the owning thread copies it after a follow-up sent into the child. */
+/**
+ * Which run a worker report is for, and the update it may give, from T3 state as the owning thread copies it. T3 never
+ * reopens a task: after a follow-up is sent into the child, task_status still shows its first run's end, and the follow-up's
+ * run is the child thread's (T3's `readTask`, `hasPendingChildRuns` and `latestTerminalResultRun`).
+ */
 import { expect, test } from 'bun:test';
-import { workerReport, type WorkerSource } from './worker';
+import { workerReport, type Worker, type WorkerSource } from './worker';
 
 const KEY = '048cc4d09d9b0952ac330e34';
 const PROJECT = 'a-project';
@@ -13,51 +17,123 @@ const child = (source: WorkerSource) => {
   return { task, thread, run: (ordinal: number) => `run:thread:${encodeURIComponent(thread)}:ordinal:${ordinal}` };
 };
 
-/** The task's status and last ended run, and the latest and active runs of the thread read beside it, by ordinal. */
+/**
+ * The task's status and last ended run, and the latest and active runs of the thread read beside it, by ordinal. The thread's
+ * status is the task's unless given, as is the last ended run's; `pending` is a later run of the child going on.
+ */
 const report = (input: {
-  readonly source: WorkerSource; readonly status: string; readonly ended: number; readonly latest: number; readonly active: number | null;
-  readonly endedStatus?: string; readonly thread?: string;
+  readonly source: WorkerSource; readonly status: string; readonly ended: number | null; readonly latest: number; readonly active: number | null;
+  readonly endedStatus?: string; readonly threadStatus?: string; readonly thread?: string; readonly pending?: boolean; readonly requests?: number;
 }) => {
   const ids = child(input.source);
   const terminal = ['completed', 'failed', 'cancelled', 'interrupted'].includes(input.status);
-  return JSON.stringify({
+  return {
     attempt: 1,
     task: {
       taskId: ids.task, childNodeId: ids.task, childThreadId: ids.thread, childRunId: ids.run(1), providerInstanceId: 'claudeAgent',
       status: input.status, workState: terminal ? 'result_available' : 'working', hasPendingQuestion: false, pendingApproval: null,
-      hasPendingChildRuns: false, latestTerminalRunId: ids.run(input.ended),
-      latestTerminalStatus: input.endedStatus !== undefined ? input.endedStatus : input.status,
+      hasPendingChildRuns: input.pending ?? false, latestTerminalRunId: input.ended === null ? null : ids.run(input.ended),
+      latestTerminalStatus: input.ended === null ? null : input.endedStatus !== undefined ? input.endedStatus : input.status,
     },
     thread: {
       threadId: input.thread !== undefined ? input.thread : ids.thread, parentThreadId: 'owner', relationshipToParent: 'subagent',
-      projectId: PROJECT, providerInstanceId: 'claudeAgent', status: input.status, latestRunId: ids.run(input.latest),
-      activeRunId: input.active === null ? null : ids.run(input.active), pendingRequestCount: 0, archived: false, settled: false,
+      projectId: PROJECT, providerInstanceId: 'claudeAgent', status: input.threadStatus !== undefined ? input.threadStatus : input.status,
+      latestRunId: ids.run(input.latest), activeRunId: input.active === null ? null : ids.run(input.active),
+      pendingRequestCount: input.requests ?? 0, archived: false, settled: false,
     },
-  });
+  };
+};
+const reported = (input: { readonly source: WorkerSource; readonly state: ReturnType<typeof report>; readonly fields?: Readonly<Record<string, string>> }) =>
+  workerReport({ text: JSON.stringify({ ...input.state, ...input.fields }), project: PROJECT, source: input.source, key: KEY });
+const workerOf = (input: { readonly source: WorkerSource; readonly run: number; readonly state: Worker['state'] }) => {
+  const ids = child(input.source);
+  return { attempt: 1, owner: 'owner', task: ids.task, node: ids.task, provider: 'claudeAgent', thread: ids.thread, run: ids.run(input.run), state: input.state };
 };
 
+test.each(SOURCES.flatMap((source) => (['completed', 'failed'] as const).map((status) => ({ source, status }))))(
+  '$source: a follow-up run that $status in the child is the run the report is for, though the task still shows its first run’s end',
+  ({ source, status }) => {
+    const state = report({ source, status: 'completed', ended: 2, endedStatus: status, threadStatus: status, latest: 2, active: null });
+    expect(reported({ source, state })).toEqual({ worker: workerOf({ source, run: 2, state: status }), firstRun: child(source).run(1) });
+  },
+);
+
 test.each(SOURCES.flatMap((source) => [
-  { source, status: 'completed' as const },
-  { source, status: 'failed' as const },
-]))('$source: a follow-up run that $status in the child is the run the report is for', ({ source, status }) => {
-  const ids = child(source);
-  expect(workerReport({ text: report({ source, status, ended: 2, latest: 2, active: null }), project: PROJECT, source, key: KEY })).toEqual({
-    worker: { attempt: 1, owner: 'owner', task: ids.task, node: ids.task, provider: 'claudeAgent', thread: ids.thread, run: ids.run(2), state: status },
-    firstRun: ids.run(1),
+  { source, name: 'running', requests: 0, state: 'running' as const },
+  { source, name: 'waiting on a request in the child', requests: 1, state: 'waiting' as const },
+]))('$source: a follow-up run still $name is the run the report is for, with its own state', ({ source, requests, state }) => {
+  // The person's answer to a Blocked post started run 2: T3 shows it as a pending child run of the task that ended.
+  const going = report({ source, status: 'completed', ended: 1, latest: 2, active: 2, threadStatus: 'running', pending: true, requests });
+  expect(reported({ source, state: going })).toEqual({ worker: workerOf({ source, run: 2, state }), firstRun: child(source).run(1) });
+});
+
+test.each(SOURCES.flatMap((source) => [
+  { source, name: 'a later run going on that the task does not show', status: 'completed', ended: 1, latest: 2, active: 2, threadStatus: 'running' },
+  { source, name: 'the first run still going in a task that ended', status: 'completed', ended: 1, latest: 1, active: 1, threadStatus: 'running', pending: true },
+  { source, name: 'an ended run still marked active', status: 'completed', ended: 2, latest: 2, active: 2 },
+  { source, name: 'an ended run with a later one waiting to start', status: 'completed', ended: 1, latest: 2, active: null },
+  { source, name: 'a later run whose end the thread does not show', status: 'completed', ended: 2, endedStatus: 'failed', latest: 2, active: null },
+  { source, name: "another child's thread", status: 'completed', ended: 2, latest: 2, active: null, thread: 'thread:another-child' },
+]))('$source: $name is refused', ({ source, name: _, ...state }) => {
+  expect(reported({ source, state: report({ source, ...state }) })).toEqual({ refused: 'the task and current T3 worker run do not match' });
+});
+
+test('slack: a first run whose end the task does not confirm is refused', () => {
+  const state = report({ source: 'slack', status: 'completed', ended: 1, latest: 1, active: null, endedStatus: 'failed' });
+  expect(reported({ source: 'slack', state })).toEqual({ refused: 'the task does not confirm this worker run' });
+});
+
+/** The task's first run, at work or ended with `status`, as a report gives it. */
+const firstRun = (input: { readonly source: WorkerSource; readonly status: string }) => {
+  const terminal = ['completed', 'failed', 'cancelled', 'interrupted'].includes(input.status);
+  const state = report({ source: input.source, status: input.status === 'waiting' ? 'running' : input.status, ended: terminal ? 1 : null, latest: 1, active: terminal ? null : 1 });
+  return input.status === 'waiting' ? { ...state, task: { ...state.task, hasPendingQuestion: true } } : state;
+};
+const CHECK_IN = '- Done: I added the progress table and its tests.\n- Remaining: CI is running on the branch now.';
+const BLOCKED = [
+  '- Done: I shipped 0.31.17 with the new footer.',
+  '- Remaining: The date format is yours to choose, so the work stops here.',
+  '- Which date format should the footer use?',
+  '  - Keep ISO dates as they are now (recommended).',
+  '  - Switch to the reader’s local format.',
+].join('\n');
+
+test.each(SOURCES.flatMap((source) => (['running', 'waiting'] as const).map((status) => ({ source, status }))))('$source: a $status worker gives the hour’s check-in', ({ source, status }) => {
+  expect(reported({ source, state: firstRun({ source, status }), fields: { progress: `  ${CHECK_IN}\n` } })).toEqual({
+    worker: workerOf({ source, run: 1, state: status }), firstRun: child(source).run(1), progress: CHECK_IN,
+  });
+});
+
+test.each(SOURCES)('%s: a worker turn that ended gives a Blocked report, and so does a later one', (source) => {
+  expect(reported({ source, state: firstRun({ source, status: 'completed' }), fields: { blocked: `\n${BLOCKED}  ` } })).toEqual({
+    worker: workerOf({ source, run: 1, state: 'completed' }), firstRun: child(source).run(1), blocked: BLOCKED,
+  });
+  const later = report({ source, status: 'completed', ended: 2, latest: 2, active: null });
+  expect(reported({ source, state: later, fields: { blocked: BLOCKED } })).toEqual({
+    worker: workerOf({ source, run: 2, state: 'completed' }), firstRun: child(source).run(1), blocked: BLOCKED,
   });
 });
 
 test.each(SOURCES.flatMap((source) => [
-  { source, name: 'a run a follow-up started that is still going', status: 'running', ended: 1, latest: 2, active: 2, endedStatus: 'completed' },
-  { source, name: 'an ended run still marked active', status: 'completed', ended: 2, latest: 2, active: 2 },
-  { source, name: 'an ended run with a later one waiting to start', status: 'completed', ended: 1, latest: 2, active: null },
-  { source, name: "another child's thread", status: 'completed', ended: 2, latest: 2, active: null, thread: 'thread:another-child' },
-]))('$source: $name is refused', ({ source, ...state }) => {
-  expect(workerReport({ text: report({ source, ...state }), project: PROJECT, source, key: KEY }))
-    .toEqual({ refused: 'the task and current T3 worker run do not match' });
+  { source, name: 'an ended worker', status: 'completed', fields: { progress: CHECK_IN }, why: 'the worker is completed: report that without "progress"' },
+  { source, name: 'a failed worker', status: 'failed', fields: { progress: CHECK_IN }, why: 'the worker is failed: report that without "progress"' },
+  { source, name: 'four sentences', status: 'running', fields: { progress: '- Done: I added it. I tested it.\n- Remaining: I push it. CI runs.' }, why: 'at most 3 sentences in all its bullets' },
+  { source, name: 'bullets without the labels', status: 'running', fields: { progress: '- I added it.\n- CI runs.' }, why: 'a check-in is two bullets in order' },
+  { source, name: 'a result beside it', status: 'running', fields: { progress: CHECK_IN, verified: '- Done in x.' }, why: 'a report gives one of "progress", "blocked" and "verified" at most' },
+  { source, name: 'more than one Discord message', status: 'running', fields: { progress: `- Done: I pushed [the branch](https://example.invalid/${'a'.repeat(1700)}).\n- Remaining: CI is running.` }, why: 'a check-in holds at most 1700 characters' },
+]))('$source: a check-in from $name is refused', ({ source, status, fields, why }) => {
+  expect(reported({ source, state: firstRun({ source, status }), fields })).toEqual({ refused: expect.stringContaining(why) });
 });
 
-test('slack: a later run whose status differs from the task’s is refused', () => {
-  const text = report({ source: 'slack', status: 'completed', ended: 2, latest: 2, active: null, endedStatus: 'failed' });
-  expect(workerReport({ text, project: PROJECT, source: 'slack', key: KEY })).toEqual({ refused: 'the task does not confirm this worker run' });
+test.each(SOURCES.flatMap((source) => [
+  { source, name: 'a running worker', status: 'running', fields: { blocked: BLOCKED }, why: 'the worker is running: a Blocked report ends its turn' },
+  { source, name: 'a waiting worker', status: 'waiting', fields: { blocked: BLOCKED }, why: 'the worker is waiting: a Blocked report ends its turn' },
+  { source, name: 'a failed worker', status: 'failed', fields: { blocked: BLOCKED }, why: 'the worker is failed: a Blocked report ends its turn' },
+  { source, name: 'no question', status: 'completed', fields: { blocked: BLOCKED.split('\n').slice(0, 2).join('\n') }, why: 'a Blocked report is three bullets in order' },
+  { source, name: 'options on one bullet', status: 'completed', fields: { blocked: BLOCKED.split('\n').slice(0, 3).join('\n') }, why: 'put each option of the question on a bullet of its own' },
+  { source, name: 'no option recommended', status: 'completed', fields: { blocked: BLOCKED.replace(' (recommended)', '') }, why: 'mark the one option you recommend' },
+  { source, name: 'a check-in beside it', status: 'completed', fields: { blocked: BLOCKED, progress: CHECK_IN }, why: 'a report gives one of "progress", "blocked" and "verified" at most' },
+  { source, name: 'more than one Discord message', status: 'completed', fields: { blocked: BLOCKED.replace('the new footer', `[the new footer](https://example.invalid/${'a'.repeat(1700)})`) }, why: 'a Blocked report holds at most 1700 characters' },
+]))('$source: a Blocked report from $name is refused', ({ source, status, fields, why }) => {
+  expect(reported({ source, state: firstRun({ source, status }), fields })).toEqual({ refused: expect.stringContaining(why) });
 });

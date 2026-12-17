@@ -1,8 +1,8 @@
 /**
  * THE COMMENT WATCH'S RUNNER: hosts its workflows' engine inside the skill-sync daemon, on a machine whose settings name
  * something to watch, and starts their runs. Find runs each turn of its schedule and as the daemon starts. Deliver, Post,
- * Settle, Review thread title and Hand over feedback run while something waits in their queues: one run of each at a time,
- * the next as the last ends.
+ * Settle, Review thread title, Hand over feedback and Ask for progress run while something waits in their queues: one run of
+ * each at a time, the next as the last ends.
  */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
 import {
@@ -47,6 +47,7 @@ import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FEEDBACK_WORKFLOW, handOverWith, type HandOverFeedback } from './workflow/feedback';
 import { FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
+import { PROGRESS_WORKFLOW } from './workflow/progress';
 import { SETTLE_WORKFLOW } from './workflow/settle';
 import { TITLE_WORKFLOW } from './workflow/thread-title';
 import { CommentRouterWebhooks, readT3Settings, T3, type ITold } from './t3';
@@ -85,7 +86,7 @@ const ensureLimits = (folder: string) => {
   const db = new Database(watchDatabase(folder), { create: true });
   try {
     db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW]) {
+    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW]) {
       if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) !== null) continue;
       db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
       if (workflow === FEEDBACK_WORKFLOW) db.query(SET_WORKFLOW_BUDGET_SQL).run(workflow, 1, Date.now() / 1000);
@@ -183,6 +184,7 @@ export const makeCommentWatch = (input: {
   const settle = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(() => store.settlements.pending()));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
   const handOverRuns = keepGoing(FEEDBACK_WORKFLOW, 'comments with feedback', () => Effect.gen(() => store.feedback.pending()));
+  const askForProgress = keepGoing(PROGRESS_WORKFLOW, 'plans due a check-in', () => Effect.gen(() => store.progress.pending(now())));
 
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
   const reply = async (words: { readonly key: string; readonly text: string }): Promise<Replied> => {
@@ -230,6 +232,7 @@ export const makeCommentWatch = (input: {
     settle: () => whileRunning(settle),
     reviewTitle: () => whileRunning(reviewTitle),
     handOverFeedback: () => whileRunning(handOverRuns),
+    askForProgress: () => whileRunning(askForProgress),
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
       stopped = true;
@@ -364,6 +367,7 @@ export const startCommentWatch = async (input: {
     void watch.settle().catch(said('a discussion could not be settled'));
     void watch.reviewTitle().catch(said('a suggested title could not be reviewed'));
     void watch.handOverFeedback().catch(said('feedback could not be handed over'));
+    void watch.askForProgress().catch(said('a check-in could not be asked for'));
   };
   const turn = () => {
     void watch.measure().catch(said('could not measure comment runs'));

@@ -5,6 +5,7 @@
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect } from 'effect';
 import type { ChoiceAnswer, ChoiceQuestion, IJev, JevError } from '../jev/interface';
+import { isUpdateHeading, judgedUpdateWords } from './progress';
 import { partsOf, PLAN, SENTENCES_PER_BULLET, sentencesIn } from './protocol';
 import { MAX_TITLE_WORDS } from './title';
 
@@ -79,11 +80,18 @@ const hasCategoryLabelShape = (text: string): boolean => {
     && (/^(\*\*|__)(?:(?!\1).)+\1$/u.test(phrase) || phrase.split(/\s+/u).length <= MAX_LABEL_WORDS_WITHOUT_BOLD);
 };
 
-/** The parts of a reply Jev judges: every bullet and paragraph, the plan's heading left out. Pure. */
+/**
+ * The parts of a reply Jev judges: every bullet and paragraph, the plan's heading left out. Of an update on an approved
+ * plan's work, which opens with its heading (`progress.ts`), only the parent's words: the heading, the labels code requires
+ * and the bullet the watch adds are left out. Pure.
+ */
 export const judgedParts = (words: string): ReadonlyArray<JudgedPart> => {
   const counts = { bullet: 0, paragraph: 0 };
-  return partsOf(words).flatMap((part) => {
-    const text = part.bullet ? part.text.trim() : part.text.replace(PLAN, '').replace(/^[\s:.-]+/, '').trim();
+  const parts = partsOf(words);
+  const update = parts[0] !== undefined && !parts[0].bullet && isUpdateHeading(parts[0].text);
+  return parts.flatMap((part, i) => {
+    const whole = part.bullet ? part.text.trim() : part.text.replace(PLAN, '').replace(/^[\s:.-]+/, '').trim();
+    const text = !update ? whole : i === 0 ? '' : judgedUpdateWords(whole);
     if (text === '') return [];
     const kind = part.bullet ? 'bullet' : 'paragraph';
     counts[kind] += 1;

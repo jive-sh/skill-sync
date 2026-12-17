@@ -36,7 +36,7 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;
     const posts = yield* source.thread(post.event);
-    const prepared = post.purpose === 'reply' && source.prepareTimedReply !== undefined
+    const prepared = post.timed && source.prepareTimedReply !== undefined
       ? yield* source.prepareTimedReply(post.event) : undefined;
     const maybeTiming = prepared === undefined ? Option.none() : yield* store.replyTiming({ id, at: now() });
     const footer = Option.isSome(maybeTiming) ? `\n\n${timingFooter(maybeTiming.value)}` : '';

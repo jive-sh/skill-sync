@@ -62,7 +62,11 @@ const sentBackItem = (sent: SentBack, i: number): string => [
   quoted(afterOpening(sent.draft)),
   ...(isWorkerSource(sent.event.source) && sent.event.kind === 'plan approved' ? [
     ...(sent.owner === undefined ? [] : [`Return this draft to the owning topical thread ${sent.owner}.`]),
-    'Redraft only the verified bullets. Preserve the evidence and resubmit the same worker report with the corrected verified field. Do not repeat the work or start.',
+    sent.update === 'check-in'
+      ? 'Redraft only the bullets of "progress": the watch adds the check-in line above them. Send them in a worker report with fresh state. Do not repeat the work or start.'
+      : sent.update === 'blocked'
+        ? 'Redraft only the bullets of "blocked": the watch adds the Blocked line above them and the line on how to answer below them. Send them in a worker report with fresh state. Do not repeat the work or start.'
+        : 'Redraft only the verified bullets. Preserve the evidence and resubmit the same worker report with the corrected verified field. Do not repeat the work or start.',
   ] : ['As with any reply, the redraft can suggest a title again with "threadTitle".']),
   `Redraft it and reply with: ${replyWith(sent.event.key)}`,
 ].join('\n');

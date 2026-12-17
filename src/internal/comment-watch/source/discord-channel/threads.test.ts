@@ -718,9 +718,15 @@ test('a retry looks for its own reply on the liked message even if the bot said 
 
 const workerStatus = (input: {
   readonly threadTitle?: unknown;
-  readonly attempt?: number; readonly status?: string; readonly run?: string; readonly verified?: string;
+  readonly attempt?: number; readonly status?: string; readonly run?: string; readonly verified?: string; readonly progress?: string;
+  /** A Blocked report's bullets. */
+  readonly blockedReport?: string;
+  /** The worker waits on a question of its own. */
   readonly blocked?: boolean; readonly children?: boolean; readonly thread?: string;
-  /** A run that a follow-up sent into the same child started after the first one ended: still active, or ended with `status`. */
+  /**
+   * A run that a follow-up sent into the same child started after the first one ended, with `status`: still active, or
+   * ended. T3 never reopens the task, which shows its first run's end, and the later run as a pending child run while it goes.
+   */
   readonly later?: { readonly run: string; readonly active: boolean };
 } = {}) => {
   const attempt = input.attempt ?? 1;
@@ -728,17 +734,20 @@ const workerStatus = (input: {
   const run = input.run ?? `run-${attempt}`;
   const thread = input.thread ?? 'worker-thread';
   const terminal = ['completed', 'failed', 'cancelled', 'interrupted'].includes(status);
+  const later = input.later;
   // The thread's latest run, the one active in it and the last one that ended: the first run alone, or a later one after it.
-  const runs = input.later === undefined
-    ? { latest: run, active: terminal ? null : run, ended: terminal ? run : null }
-    : { latest: input.later.run, active: input.later.active ? input.later.run : null, ended: input.later.active ? run : input.later.run };
+  const runs = later === undefined
+    ? { latest: run, active: terminal ? null : run, ended: terminal ? run : null, endedStatus: terminal ? status : null }
+    : { latest: later.run, active: later.active ? later.run : null, ended: later.active ? run : later.run, endedStatus: later.active ? 'completed' : status };
+  const taskStatus = later === undefined ? status : 'completed';
   return JSON.stringify({
-    attempt, verified: input.verified, threadTitle: input.threadTitle,
+    attempt, verified: input.verified, progress: input.progress, blocked: input.blockedReport, threadTitle: input.threadTitle,
     task: {
       taskId: `task-${attempt}`, childNodeId: 'worker', childThreadId: thread, childRunId: run, providerInstanceId: 'provider',
-      status, workState: input.children ? 'waiting_for_children' : terminal ? 'result_available' : 'working',
-      hasPendingQuestion: input.blocked ?? false, pendingApproval: null, hasPendingChildRuns: input.children ?? false,
-      latestTerminalRunId: runs.ended,
+      status: taskStatus, workState: input.children ? 'waiting_for_children' : later !== undefined || terminal ? 'result_available' : 'working',
+      hasPendingQuestion: later === undefined && (input.blocked ?? false), pendingApproval: null,
+      hasPendingChildRuns: later !== undefined ? later.active : input.children ?? false,
+      latestTerminalRunId: runs.ended, latestTerminalStatus: runs.endedStatus,
     },
     thread: {
       threadId: thread, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: PROJECT, providerInstanceId: 'provider', status,
@@ -1564,19 +1573,22 @@ test('only a confirmed failure resumes the same child once and fences late repor
   expect(discord.posted).toHaveLength(2);
 }, 60_000);
 
-test("a follow-up's run in the claimed child can end the attempt; one still going, or another child's report, cannot", async () => {
-  const { current, approval } = await approvedThread();
+test("a follow-up's run in the claimed child is the attempt's run, going on or ended; another child's report is not", async () => {
+  const { discord, current, approval } = await approvedThread();
   const attempts = () => rows(current.folder, 'SELECT task, thread, run, state FROM discord_attempts');
   const claimed = { task: 'task-1', thread: 'worker-thread', run: 'run-1', state: 'running' };
   // The owning thread sent a correction into the same child, which started run-2 in its thread.
   const ended = workerStatus({ status: 'completed', verified: evidence('I showed elapsed time in seconds.'), later: { run: 'run-2', active: false } });
   for (const report of [
-    workerStatus({ later: { run: 'run-2', active: true } }),
     ended.replace('"threadId":"worker-thread"', '"threadId":"other-thread"'),
     ended.replaceAll('worker-thread', 'other-thread').replaceAll('task-1', 'other-task').replaceAll('"run-', '"other-run-'),
   ]) expect(await current.reply(approval, report)).toHaveProperty('refused');
   expect(attempts()).toEqual([claimed]);
   expect(rows(current.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  // While run-2 goes on, the attempt holds it, and the start message stays the one there is.
+  expect(await current.reply(approval, workerStatus({ later: { run: 'run-2', active: true } }))).toHaveProperty('posted');
+  expect(attempts()).toEqual([{ ...claimed, run: 'run-2' }]);
+  expect(discord.posted).toHaveLength(2);
   expect(await current.reply(approval, ended)).toHaveProperty('posted');
   expect(attempts()).toEqual([{ ...claimed, run: 'run-2', state: 'completed' }]);
   expect(rows(current.folder, 'SELECT run_id, commit_url, evidence FROM comment_completions')).toEqual([{
@@ -1676,6 +1688,144 @@ test.each(['cancelled', 'interrupted'])('a %s run cannot be reclaimed or reporte
   expect(rows(live.folder, 'SELECT * FROM comment_completions')).toEqual([]);
   expect(discord.posted).toHaveLength(1);
 }, 60_000);
+
+/** An approved plan's Discord thread, its worker claimed, on a clock the test moves, with the turns it needs and what the bot said there. */
+const claimedOnClock = async (jev = new FakeJev()) => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const clock = { now: messageTime + 3 };
+  const live = await watching(discord, jev, scratch('updates'), () => clock.now);
+  const thread = discord.say({ text: `<@${BOT.id}> Show elapsed time.` });
+  await live.find();
+  await live.reply(commentKey({ channel: CHANNEL.id, message: thread }), '**Plan**\n- I will show elapsed time.');
+  discord.react({ message: discord.posted[0]!.id, emoji: '👍', by: ALEX });
+  await live.find();
+  const approval = commentKey({ channel: thread, message: `${discord.posted[0]!.id}/approved` });
+  await until('approval', () => live.told.keys().includes(approval));
+  await idle(live.watch, 'Deliver comments');
+  expect(await live.reply(approval, workerStatus())).toHaveProperty('posted');
+  /** One turn: Ask for progress, the delivery it queues and the post it keeps, each waited for to its end. */
+  const turn = async () => {
+    await live.watch.askForProgress();
+    await idle(live.watch, 'Ask for progress');
+    await live.watch.deliver();
+    await idle(live.watch, 'Deliver comments');
+    await live.watch.post();
+    await idle(live.watch, 'Post reply');
+  };
+  const said = () => discord.messagesIn(thread).filter((m) => m.author.id === BOT.id && m.content !== '').map((m) => m.content);
+  return { discord, live, clock, thread, approval, turn, said, claimedAt: clock.now };
+};
+
+test("an approved plan's thread gets a check-in each hour its worker turn runs, from its owning parent or saying it gave no update, and none after the Done", async () => {
+  const jev = new FakeJev();
+  const { live, clock, approval, turn, said, claimedAt } = await claimedOnClock(jev);
+  clock.now = claimedAt + 3599;
+  await turn();
+  expect(live.told.woken).toHaveLength(2);
+  clock.now = claimedAt + 3600;
+  await turn();
+  await until('the request for a check-in', () => live.told.woken.length === 3);
+  const request = live.told.woken[2]!;
+  for (const words of ['Forward this progress request to the owning topical thread owner', 'task_status for task-1', 'worker-thread', `skill-sync reply ${approval} <file>`, '"- Done: "', '"- Remaining: "']) {
+    expect(request.message).toContain(words);
+  }
+  const update = '- Done: I added the elapsed time to the footer.\n- Remaining: CI is running on the branch now.';
+  for (const { progress, why } of [
+    { progress: '- Done: I added the elapsed time. I added its tests.\n- Remaining: CI is running now. The docs come next.', why: 'at most 3 sentences' },
+    { progress: '- I added the elapsed time to the footer.\n- CI is running on the branch now.', why: 'a check-in is two bullets in order' },
+  ]) expect(await live.reply(approval, workerStatus({ progress }))).toEqual({ refused: expect.stringContaining(why) });
+  expect(await live.reply(approval, workerStatus({ progress: update }))).toHaveProperty('posted');
+  // Check style judged it, and the footer times it as it times any reply: an hour of work since the approval.
+  expect(jev.asked.at(-1)).toBe(`1 hour check-in:\n${update}`);
+  expect(said().at(-1)).toBe(`🤖: 1 hour check-in:\n${update}\n\n**Read**: 0s\n**Waiting**: 0s\n**Agentic**: 3600s\n**Total**: 3600s`);
+  // The next hour counts from that check-in; with no report within two minutes of the ask, the check-in says so.
+  clock.now += 3600;
+  await turn();
+  await until('the second request', () => live.told.woken.length === 4);
+  clock.now += 2 * 60 - 1;
+  await turn();
+  expect(said().at(-1)!.startsWith(`🤖: 1 hour check-in:\n${update}`)).toBe(true);
+  const judged = jev.asked.length;
+  clock.now += 1;
+  await turn();
+  expect(said().at(-1)).toBe("🤖: 2 hour check-in: (@clanker didn't give an update)");
+  expect(jev.asked).toHaveLength(judged);
+  expect(await live.reply(approval, workerStatus({ progress: update }))).toEqual({ refused: expect.stringContaining("this hour's check-in says you gave no update") });
+  // The Done ends the turn: no request and no check-in follows it, however long the thread waits.
+  expect(await live.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
+  const after = said().length;
+  for (let hours = 1; hours <= 3; hours += 1) {
+    clock.now += 3600;
+    await turn();
+  }
+  expect([said().length, live.told.woken.length]).toEqual([after, 4]);
+  expect(said().at(-1)!.startsWith('🤖: - Done in')).toBe(true);
+}, 90_000);
+
+const BLOCKED_REPORT = [
+  '- Done: I added the elapsed time to the footer.',
+  '- Remaining: The format is yours to choose, so the work stops here.',
+  '- Which format should the footer use?',
+  '  - Show seconds, as replies do now (recommended).',
+  '  - Show minutes and seconds.',
+].join('\n');
+const ANSWER_LINE = "- Answer by replying with @clanker: a reply without the tag doesn't reach the agent.";
+
+test("a Blocked post ends the worker's turn and is no Done: the person's tagged answer starts the child's next turn, whose check-ins count from its start", async () => {
+  const jev = new FakeJev();
+  const { discord, live, clock, thread, approval, turn, said, claimedAt } = await claimedOnClock(jev);
+  // A Blocked report ends a turn: one from a turn still going is refused, as is one missing a part, each with why.
+  expect(await live.reply(approval, workerStatus({ blockedReport: BLOCKED_REPORT }))).toEqual({ refused: expect.stringContaining('a Blocked report ends its turn') });
+  expect(await live.reply(approval, workerStatus({ status: 'completed', blockedReport: BLOCKED_REPORT.split('\n').slice(0, 3).join('\n') })))
+    .toEqual({ refused: expect.stringContaining('put each option of the question on a bullet of its own') });
+  // Check style judges it as any reply: a draft it sends back goes back to the owning thread to redraft.
+  clock.now = claimedAt + 1800;
+  jev.fragmentsIn.add('The format is yours to choose');
+  expect(await live.reply(approval, workerStatus({ status: 'completed', blockedReport: BLOCKED_REPORT }))).toEqual({ refused: expect.stringContaining('sent back to drafting') });
+  await live.watch.deliver();
+  await until('the draft sent back', () => live.told.woken.length === 3);
+  expect(live.told.woken[2]!.message).toContain('Redraft only the bullets of "blocked"');
+  jev.fragmentsIn.clear();
+  const redrafted = BLOCKED_REPORT.replace('The format is yours to choose', 'You choose the format');
+  const ended = workerStatus({ status: 'completed', blockedReport: redrafted });
+  expect(await live.reply(approval, ended)).toHaveProperty('posted');
+  expect(jev.asked.at(-1)).toBe(`**Blocked**\n${redrafted}\n${ANSWER_LINE}`);
+  const posted = said().at(-1)!;
+  expect(posted.startsWith(`🤖: **Blocked**\n${redrafted}\n${ANSWER_LINE}\n\n**Read**: 0s\n`)).toBe(true);
+  expect(posted).toContain('\n**Total**: 1800s');
+  // The same words again are that post; other words for the same turn are refused while it stands.
+  expect(await live.reply(approval, ended)).toHaveProperty('posted');
+  expect(await live.reply(approval, workerStatus({ status: 'completed', blockedReport: redrafted.replace('so the work stops here', 'so I stopped') })))
+    .toEqual({ refused: expect.stringContaining("this turn's Blocked post is already at") });
+  // It is no Done: nothing is complete, and no check-in is asked while no turn runs.
+  expect(rows(live.folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  clock.now += 2 * 3600;
+  await turn();
+  expect(live.told.woken).toHaveLength(3);
+  // The person answers in the thread, tagging the bot: an ordinary comment, which the owning thread is told of.
+  discord.say({ channel: thread, text: `<@${BOT.id}> Show seconds.` });
+  await live.find();
+  await until('the answer', () => live.told.woken.length === 4);
+  expect(live.told.woken[3]!.message).toContain('Show seconds.');
+  // The owning thread sends it into the same child, and reports the turn it starts there, which reopens the attempt.
+  const answeredAt = clock.now;
+  expect(await live.reply(approval, workerStatus({ later: { run: 'run-2', active: true } }))).toHaveProperty('posted');
+  expect(rows(live.folder, 'SELECT run, state, claimed_at FROM discord_attempts')).toEqual([{ run: 'run-2', state: 'running', claimed_at: answeredAt }]);
+  clock.now = answeredAt + 3599;
+  await turn();
+  expect(live.told.woken).toHaveLength(4);
+  clock.now = answeredAt + 3600;
+  await turn();
+  await until('the request for a check-in', () => live.told.woken.length === 5);
+  const update = '- Done: I switched the footer to seconds.\n- Remaining: CI is running on the branch now.';
+  expect(await live.reply(approval, workerStatus({ progress: update, later: { run: 'run-2', active: true } }))).toHaveProperty('posted');
+  expect(said().at(-1)!.startsWith(`🤖: 1 hour check-in:\n${update}\n\n**Read**: `)).toBe(true);
+  // That turn's Done is the plan's.
+  const done = workerStatus({ status: 'completed', verified: evidence('I showed elapsed time in seconds.'), later: { run: 'run-2', active: false } });
+  expect(await live.reply(approval, done)).toHaveProperty('posted');
+  expect(rows(live.folder, 'SELECT run_id FROM comment_completions')).toEqual([{ run_id: 'run-2' }]);
+}, 90_000);
 
 test.each(['approve', 'reject', 'reject update', 'reject by reply', 'supersede', 'other requester', 'another thread', 'bot'])('two linked reactions in one poll with %s', async (scenario) => {
   const discord = new FakeDiscord();

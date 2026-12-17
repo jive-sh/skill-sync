@@ -74,12 +74,13 @@ test.each(['discord', 'slack'] as const)('%s: a settled child needs a verified r
     expect(pending()).toEqual([{ key: KEY, since: 5 }]);
     const final = decode(source, fields);
     const post = send(final, 6);
-    if (!('id' in post)) throw new Error(JSON.stringify(post));
+    if (post.id === undefined) throw new Error(JSON.stringify(post));
+    const id = post.id;
     expect(send(final, 7)).toEqual(post);
     expect(run(() => store.toPost(8))).toEqual([post.id]);
     expect(db.query('SELECT claimed_at FROM discord_attempts').get()).toEqual({ claimed_at: null });
     expect(pending()).toEqual([]);
-    run(() => store.recordStyle({ id: post.id, style: { verdict: 'not posted', reasons: ['shorten it'] }, at: 9 }));
+    run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['shorten it'] }, at: 9 }));
     expect(pending()).toHaveLength(1);
     db.close();
   }

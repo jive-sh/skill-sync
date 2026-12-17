@@ -15,9 +15,11 @@ export const REMINDER_SCHEMA = [
 const UNANSWERED = `SELECT c.key, d.told_at AS since FROM comments c JOIN comment_deliveries d ON d.id = c.delivery
   WHERE c.found = 'queued' AND d.told_at IS NOT NULL AND c.kind <> 'plan rejected'
     AND NOT (c.kind = 'plan approved' AND c.source IN ('discord','slack'))
-    AND NOT EXISTS (SELECT 1 FROM comment_posts post WHERE post.key = c.key AND post.purpose IN ('reply','edit')
+    AND (EXISTS (SELECT 1 FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
+      WHERE p.key = c.key AND s.verdict <> 'passes' AND ${CURRENT_REDRAFT})
+      OR NOT EXISTS (SELECT 1 FROM comment_posts post WHERE post.key = c.key AND post.purpose IN ('reply','edit')
       AND (post.posted_post IS NOT NULL OR (${ACTIVE_POST}) OR (post.refused IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM comment_post_styles style WHERE style.id = post.id AND style.verdict = 'not posted'))))`;
+        SELECT 1 FROM comment_post_styles style WHERE style.id = post.id AND style.verdict = 'not posted')))))`;
 
 /**
  * The same query drives discovery, the transactional enqueue and the check immediately before Tell. An active draft
@@ -54,6 +56,8 @@ export const OBSOLETE_REMINDER = `UPDATE comment_reminders AS r SET cancelled_at
 
 export const REMINDER_DETAIL = `SELECT due.*,
     (SELECT COALESCE(MAX(r.sequence),0) + 1 FROM comment_reminders r WHERE r.key = due.key) AS sequence,
+    (SELECT k.kind FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id JOIN comment_reply_kinds k ON k.id = p.id
+      WHERE p.key = c.key AND s.verdict <> 'passes' AND ${CURRENT_REDRAFT} ORDER BY s.rowid DESC LIMIT 1) AS correction,
     (SELECT s.reasons FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
       WHERE p.key = c.key AND s.verdict <> 'passes' AND ${CURRENT_REDRAFT} ORDER BY s.rowid DESC LIMIT 1) AS reasons,
     (SELECT reason FROM comment_draft_refusals f WHERE f.key = c.key ORDER BY f.rowid DESC LIMIT 1) AS refusal
@@ -61,5 +65,5 @@ export const REMINDER_DETAIL = `SELECT due.*,
 
 export interface Reminder {
   readonly key: string; readonly original: string; readonly target_key: string; readonly since: number;
-  readonly sequence: number; readonly reasons: string | null; readonly refusal: string | null;
+  readonly sequence: number; readonly correction: string | null; readonly reasons: string | null; readonly refusal: string | null;
 }

@@ -807,6 +807,7 @@ export class SqliteCommentStore implements ICommentStore {
         : [
           `The ${event.kind} at ${event.url} still needs a reply. Original delivery ${original}, post ${event.post}, reply key ${key}.`,
           'Return to the same conversation and owner. Read the original request and existing replies. Do not start duplicate work or repeat a posted answer.',
+          ...(due.correction ? [`Correct the ${due.correction} that failed review. Leave other posted replies alone.`] : []),
           event.kind === 'plan approved' ? 'Check the already approved work and supply its verified result.'
             : 'Preserve the original instructions. This reminder grants no approval to make changes.',
           `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence.`,

@@ -911,3 +911,21 @@ test('superseded check-ins and a Blocked draft from a previous worker turn never
   expect(outstanding()).toEqual([]);
   expect(run(() => store.toDeliver())).toEqual([]);
 });
+
+test('a posted answer does not hide a separate plan still awaiting correction', () => {
+  const { store } = setUp();
+  take(store, listing('1', 'a'));
+  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'both', at: 2 }));
+  run(() => store.recordTold({ id: original.id, at: 3 }));
+  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '- I checked it.', at: 4 }));
+  run(() => store.recordPosted({ id: answer, post: 'answer', url: 'link', at: 5 }));
+  const plan = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change it.', at: 6 }));
+  run(() => store.recordStyle({ id: plan, style: { verdict: 'sent back', reasons: ['include a link'] }, at: 7 }));
+  expect(run(() => store.remindersDue(900, ['s']))).toEqual([]);
+  const back = run(() => store.prepare({ target: A, events: [], sentBack: [plan], message: 'redraft', at: 901 }));
+  run(() => store.recordTold({ id: back.id, at: 902 }));
+  const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 1502 })));
+  expect(Option.getOrThrow(run(() => store.untold(prompt.target))).message).toContain('Correct the plan');
+  run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change the title.', at: 1503 }));
+  expect(run(() => store.cancelObsoleteReminder(prompt.delivery))).toBeTrue();
+});

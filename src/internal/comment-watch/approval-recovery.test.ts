@@ -150,7 +150,7 @@ test.each(['discord', 'slack'] as const)('%s: a resumed turn that fails before i
   const { task, thread } = terminal(source);
   const runId = (n: number) => task.childRunId.replace('ordinal:1', 'ordinal:' + n);
   const result = (id: string, status: 'completed' | 'failed') => decode(source, {
-    task: { ...task, latestTerminalRunId: id, latestTerminalStatus: status },
+    task: { ...task, status: id === task.childRunId ? status : task.status, latestTerminalRunId: id, latestTerminalStatus: status },
     thread: { ...thread, latestRunId: id, status, settled: false },
   });
   const { db, store, send } = approved(source);

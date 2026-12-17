@@ -8,8 +8,8 @@ import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { discordInviteLink } from '../../../wire';
-import type { NativeSession } from '../../dispatch/native';
-import type { DispatchFlag } from '../../dispatch/flag';
+import { DraftingDispatcher, type IDraftingSession } from '../../dispatch/drafting';
+import type { IFeatureFlags } from '../../flags/interface';
 import { FakeJev } from '../../fakes/fake-jev.test';
 import { FakeT3 } from '../../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../../fakes/fake-writer.test';
@@ -17,11 +17,11 @@ import { keyOf } from '../../key';
 import { deliveryMessage } from '../../message';
 import { watchDatabase } from '../../paths';
 import { handOver } from '../../replies';
-import { makeCommentWatch } from '../../service';
+import { makeCommentWatch, type ExperimentVariant } from '../../service';
 import { SENDS_BACK } from '../../style';
 import { watchedPlace } from '../../watched';
 import { afterRead, type WatchedDiscordChannel } from '../../watching';
-import type { Listing } from '../interface';
+import type { ICommentSource, Listing } from '../interface';
 import { DiscordApi } from './api';
 import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from './fake-discord.test';
 import { DiscordChannelSource } from './impl';
@@ -81,10 +81,11 @@ const messageTime = Date.parse('2026-12-15T10:00:00Z') / 1000;
 const instantFooter = '**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 0s\n**Total**: 3s';
 
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
-const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => messageTime + 3, dispatch: { flag?: DispatchFlag; native?: NativeSession } = {}) => {
+const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), now = () => messageTime + 3,
+  dispatch: (source: ICommentSource) => { readonly variants?: ReadonlyArray<ExperimentVariant>; readonly flags?: IFeatureFlags } = () => ({})) => {
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch });
+  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch(source) });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -117,7 +118,8 @@ test('a native draft passes through style and Discord timing, resumes for follow
   let enabled = true;
   const turns: Array<{ session: string; resume: number }> = [];
   const plan = '**Plan**\n- I will rename it.';
-  const native: NativeSession = {
+  const native: IDraftingSession = {
+    service: 'Claude Code',
     *turn({ run, beforeSend }) {
       yield* beforeSend;
       turns.push({ session: run.session, resume: run.resume });
@@ -125,9 +127,10 @@ test('a native draft passes through style and Discord timing, resumes for follow
     },
     release() {},
   };
-  const { watch, told, find, reply, folder } = await watching(discord, jev, scratch('native'), () => messageTime + 3, {
-    native, flag: { evaluate: () => Effect.succeed(enabled ? 'native' : 'off') },
-  });
+  const { watch, told, find, reply, folder } = await watching(discord, jev, scratch('native'), () => messageTime + 3, (source) => ({
+    variants: [{ name: 'native', route: new DraftingDispatcher({ session: native, sources: [source] }) }],
+    flags: { *variant() { return enabled ? 'native' : 'off'; } },
+  }));
   const asked = discord.say({ text: `<@${BOT.id}> rename it` });
   await find();
   await until('native plan', () => turns.length === 1);

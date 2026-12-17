@@ -4,7 +4,7 @@
  */
 import { expect, test } from 'bun:test';
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Layer, pipe } from 'effect';
+import { Effect, Layer, Option, pipe } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { WriterError, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../writer/selection';
@@ -24,7 +24,7 @@ const NO_CREDIT = () => new Response('{"detail":"no available TypeSafe API credi
 const scriptedWriter = (tool: string, replies: ReadonlyArray<string | 'refuse'>) => {
   const prompts: string[] = [];
   const backend: InferenceSubscription = {
-    tool, provider: 'claude', model: tool + '-model',
+    tool, provider: 'claude', model: tool + '-model', acpAgent: () => Option.none(),
     async available() { return { available: true }; },
     *write(input) {
       prompts.push(input.prompt);
@@ -132,7 +132,7 @@ test('TypeSafe and every writer refusing fails as an outside failure naming each
 
 test('a writer failing for another reason fails as JevError, without trying the next', async () => {
   const broken: InferenceSubscription = {
-    tool: 'claude', provider: 'claude', model: 'claude-model',
+    tool: 'claude', provider: 'claude', model: 'claude-model', acpAgent: () => Option.none(),
     async available() { return { available: true }; },
     *write() { return yield* Effect.fail(new WriterError({ reason: 'claude exited 1' })); },
   };

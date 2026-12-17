@@ -2,7 +2,7 @@ import { mkdirSync, watch, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { autoUpgrade, exitWhenUninstalled } from "jive-abstract-library";
-import { Effect } from "effect";
+import { Effect, Option, Schema } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { name, version } from "../../package.json";
 import {
@@ -24,6 +24,7 @@ import { describeSubscriptions, ensureInferenceSubscriptions, orderBeforeTheSett
 import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } from "../internal/skill-refinement/service";
 import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
+import { FlagChange } from "../internal/comment-watch/flags/interface";
 import { changeSettings, type WatchChange } from "../internal/comment-watch/settings";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
 import { replaceSlackTokens, slackBotOf } from "../internal/comment-watch/source/slack-channel/bot";
@@ -483,6 +484,27 @@ function postReply(words: { readonly key: string; readonly text: string }, reply
   );
 }
 
+/** The comment watch's flag rules, for `skill-sync flag show`. */
+function showFlags(reply: Reply): void {
+  useWatch((watch) => watch.flags()).then(
+    (flags) => reply.send({ type: "flags", flags }),
+    (cause) => reply.send({ type: "error", message: "the flag rules could not be read: " + describeError(cause) }),
+  );
+}
+
+/** A change to a flag rule, for `skill-sync flag on`, `off` and `split`; the running watch's next evaluation follows it. */
+function changeFlag(input: unknown, reply: Reply): void {
+  const decoded = Schema.decodeUnknownOption(FlagChange)(input);
+  if (Option.isNone(decoded)) {
+    reply.send({ type: "error", message: `not a flag change: ${JSON.stringify(input)}` });
+    return;
+  }
+  useWatch((watch) => watch.changeFlag(decoded.value)).then(
+    (changed) => reply.send({ type: "flagChanged", changed }),
+    (cause) => reply.send({ type: "error", message: "the flag rule could not be changed: " + describeError(cause) }),
+  );
+}
+
 // ── Sync cycles ─────────────────────────────────────────────────────────────────────────────────────
 
 let running = false;
@@ -800,6 +822,8 @@ function handleControl(message: ControlRequest, reply: Reply): void {
   }
   else if (message.type === "changeWatch") changeWatch(message.change, reply);
   else if (message.type === "reply") postReply(message, reply);
+  else if (message.type === "flags") showFlags(reply);
+  else if (message.type === "changeFlag") changeFlag(message.change, reply);
   else reply.send({ type: "error", message: `unknown request ${JSON.stringify(message)}` });
 }
 

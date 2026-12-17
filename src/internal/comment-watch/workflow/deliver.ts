@@ -13,7 +13,7 @@ import { deliveryMessage, type DeliveryEvent } from '../message';
 import { isWorkerSource } from '../worker';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import type { SourceEvent } from '../source/interface';
-import { send, type DispatchServices } from '../dispatch/send';
+import { release, send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
 import { FIND_WORKFLOW } from './find';
 import { postOnce } from './post-once';
@@ -115,7 +115,7 @@ export const defineDeliver = (deps: DispatchServices & {
     );
     if (outcome === 'waiting') { deps.rests(target); return 'waiting'; }
     yield* store.recordTold({ id, at: now() });
-    deps.native?.release(id);
+    release(deps.routes, id);
     console.log(`[comment watch] delivered ${delivery.value.id}`);
     return delivery.value.id;
   });

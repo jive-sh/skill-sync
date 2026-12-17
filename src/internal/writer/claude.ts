@@ -1,12 +1,16 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Schema } from 'effect';
+import { Effect, Option, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { WriterError, type InferenceSubscription, type Written } from './interface';
+import { WriterError, type AcpLaunch, type InferenceSubscription, type Written } from './interface';
 import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 import { claude, claudeConfigDirEnv } from '../agents/claude';
+import { findCommand, pathVariableFor } from '../agents/command';
 import { homedir } from 'node:os';
+
+/** Claude Code's Agent Client Protocol adapter (https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp). */
+const ACP_ADAPTER = 'claude-agent-acp';
 
 /**
  * Claude's own words where it could not do the work for a reason other than a usage limit (`isUsageLimit`): a 529, or "Not
@@ -55,6 +59,27 @@ class ClaudeCliWriter implements InferenceSubscription {
     return accountAvailability({ account, model: this.config.model, now });
   }
   constructor(private readonly config: WriterConfig) {}
+
+  /** Looked for once: finding a command can start the login shell. */
+  private adapter: Option.Option<string> | undefined;
+
+  /**
+   * The adapter, on the same account and the same Claude Code. It gets only what it needs to run (`HOME`, and a `PATH` with
+   * the `node` it is a script for), never the daemon's other variables, as `ClaudeSession` gives a native turn.
+   */
+  acpAgent(): Option.Option<AcpLaunch> {
+    this.adapter ??= Option.fromUndefinedOr(findCommand({ name: ACP_ADAPTER, home: homedir() }));
+    const { claudeCommand, claudeConfigDir } = this.config;
+    return Option.map(this.adapter, (command) => ({
+      command, args: [],
+      env: {
+        ...(process.env['HOME'] === undefined ? {} : { HOME: process.env['HOME'] }),
+        PATH: pathVariableFor(command),
+        ...claudeConfigDirEnv(claudeConfigDir, homedir()),
+        CLAUDE_CODE_EXECUTABLE: claudeCommand,
+      },
+    }));
+  }
 
   *write(input: { readonly system: string; readonly prompt: string }): Effect.fn.Return<Written, WriterError | OutsideServiceUnavailable> {
     const { config } = this;

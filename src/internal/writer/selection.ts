@@ -106,7 +106,7 @@ export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now
       return { ...written, earlierAttempts };
     },
   };
-  return { writer, run, available, tools: backends.map(backend => backend.tool) };
+  return { writer, run, available, tools: backends.map(backend => backend.tool), backends };
 }
 
 export type WriterSelection = ReturnType<typeof selectWriter>;

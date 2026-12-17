@@ -3,7 +3,7 @@ import { Effect, Option, Schema } from 'effect';
 import type { IHeld } from '../held';
 import { SqliteDispatch } from './dispatch';
 import { DispatchMetrics } from '../dispatch/metrics';
-import type { Assignment, DispatchFlag } from '../dispatch/flag';
+import { OUTSIDE, type IDispatchExperiment } from '../dispatch/experiment';
 import { SqliteSettlements } from './settlements';
 import { SqliteFeedback } from './feedback';
 import { SqliteThreadTitles } from './titles';
@@ -128,7 +128,7 @@ interface TimingRow {
   readonly dispatched_at: number; readonly added_at: number; readonly found_at: number; readonly sending_at: number;
 }
 interface TimelineRow {
-  readonly assignment: Assignment; readonly key: string; readonly kind: string; readonly delivery: string | null;
+  readonly assignment: string; readonly key: string; readonly kind: string; readonly delivery: string | null;
   readonly found_at: number; readonly message_at: number | null; readonly eyes_at: number | null; readonly added_at: number; readonly sending_at: number;
 }
 interface DurationsRow { readonly read: number | null; readonly waiting: number; readonly agentic: number; readonly posting: number; readonly total: number }
@@ -156,18 +156,19 @@ const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
 export class SqliteCommentStore implements ICommentStore {
-  readonly metrics = new DispatchMetrics();
+  readonly metrics: DispatchMetrics;
   readonly dispatch: SqliteDispatch;
   readonly titles: SqliteThreadTitles;
   readonly settlements: SqliteSettlements;
   readonly feedback: SqliteFeedback;
   private readonly sql;
 
-  constructor(private readonly db: Database, private readonly held: IHeld, flag?: DispatchFlag) {
+  constructor(private readonly db: Database, private readonly held: IHeld, experiment?: IDispatchExperiment) {
     db.run('PRAGMA busy_timeout = 5000');
     for (const statement of SCHEMA) db.run(statement);
     allowEveryReplyKind(db);
-    this.dispatch = new SqliteDispatch(db, flag);
+    this.metrics = new DispatchMetrics(experiment?.assignments ?? [OUTSIDE]);
+    this.dispatch = new SqliteDispatch(db, experiment);
     this.settlements = new SqliteSettlements(db);
     this.titles = new SqliteThreadTitles(db);
     this.feedback = new SqliteFeedback(db, held);
@@ -197,7 +198,7 @@ export class SqliteCommentStore implements ICommentStore {
         JOIN comment_dispatches d ON d.delivery = t.delivery LEFT JOIN comment_reads r ON r.key = t.read_key
         WHERE t.id = ?`),
       timeline: db.query<TimelineRow, [string]>(`
-        SELECT c.key, c.kind, c.delivery, c.found_at, COALESCE(a.assignment, 'off') AS assignment, r.message_at, r.eyes_at, p.added_at, t.sending_at
+        SELECT c.key, c.kind, c.delivery, c.found_at, COALESCE(a.assignment, '${OUTSIDE}') AS assignment, r.message_at, r.eyes_at, p.added_at, t.sending_at
         FROM comment_reply_times t JOIN comment_posts p ON p.id = t.id JOIN comments c ON c.key = p.key LEFT JOIN comment_reads r ON r.key = t.read_key
         LEFT JOIN comment_routes cr ON cr.key = c.key LEFT JOIN comment_conversations a USING(conversation)
         WHERE t.id = ?`),

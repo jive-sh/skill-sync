@@ -4,16 +4,21 @@ import { ConfigProvider, Effect, Layer, Metric, Option, Result, pipe } from 'eff
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FakeService } from '../fakes/fake-fetch.test';
 import { docPlace } from '../fakes/places.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
+import { FeatureFlags } from '../flags/interface';
+import { FeatureFlagsLive } from '../flags/impl';
+import { SqliteFlagRules } from '../flags/rules';
 import { heldIn } from '../held';
 import type { SourceEvent } from '../source/interface';
 import { SqliteCommentStore } from '../store/impl';
 import { conversationKey } from './conversation';
-import { EXPERIMENT, OfrepDispatchFlag, type Assignment, type DispatchFlag } from './flag';
+import { DraftingDispatcher, type IDraftingSession } from './drafting';
+import { DISPATCH_FLAG, DispatchExperiment, OUTSIDE, startingRule, type IDispatchExperiment } from './experiment';
+import type { DispatchRoutes, IDispatcher } from './interface';
 import { ClaudeSession } from './native';
 import { send } from './send';
+import { T3Dispatcher } from './t3';
 import { timingFooter } from '../workflow/reply-timing';
 
 const folders: string[] = [];
@@ -34,10 +39,11 @@ const comment = (key: string, root = key): SourceEvent => ({
   title: 'Test', text: 'A question', where: null, conversation: null, opening: null, acknowledgementLine: null,
 });
 const run = <A, E>(f: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(f));
-const open = (folder: string, flag?: DispatchFlag) => {
+const VARIANTS = ['t3', 'native', 'harness'] as const;
+const open = (folder: string, experiment?: IDispatchExperiment) => {
   const db = new Database(path.join(folder, 'watch.db'), { create: true });
   connections.push(db);
-  const store = new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), flag);
+  const store = new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), experiment);
   const take = (...events: SourceEvent[]) => run(() => store.take({
     source: source.id, at: 10, classify: () => 'queued',
     listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false, conversation: event.ref })), settles: [] },
@@ -48,28 +54,13 @@ const open = (folder: string, flag?: DispatchFlag) => {
   };
   return { store, db, take, prepare };
 };
-const fixed = (assignment: Assignment): DispatchFlag => ({ evaluate: () => Effect.succeed(assignment) });
-
-test('OFREP uses fresh opaque buckets and fails closed on disabled, invalid, or unreachable flags', async () => {
-  const origin = 'http://localhost:8016';
-  let answer = { key: EXPERIMENT, value: 'native', reason: 'TARGETING_MATCH' };
-  const service = new FakeService(origin, async () => Response.json(answer));
-  service.tokens.add('');
-  const flag = new OfrepDispatchFlag(service.client(), origin);
-  const read = () => Effect.runPromise(flag.evaluate());
-  expect(await read()).toBe('native');
-  answer = { ...answer, value: 't3' };
-  expect(await read()).toBe('t3');
-  expect(service.requests[0]!.url).toBe(`${origin}/ofrep/v1/evaluate/flags/${EXPERIMENT}`);
-  const buckets = await Promise.all(service.requests.map((r) => r.json()));
-  expect(buckets[0]).toEqual({ context: { targetingKey: expect.any(String) } });
-  expect(buckets[0]).not.toEqual(buckets[1]);
-  for (const bad of [{ value: 'off' }, { value: 'unknown' }, { key: 'other' }, { reason: 'DISABLED' }]) {
-    answer = { key: EXPERIMENT, value: 'native', reason: 'STATIC', ...bad };
-    expect(await read()).toBe('off');
-  }
-  service.faults.push({ on: () => true, does: 'unreachable' });
-  expect(await read()).toBe('off');
+/** An experiment that gives every new conversation `assignment`. */
+const fixed = (assignment: string): IDispatchExperiment => ({ assignments: [OUTSIDE, ...VARIANTS], *assignmentOf() { return assignment; } });
+/** The routes on a machine where `t3` and `native` can run: T3 told by `told`, and `native` drafting in `session`. */
+const routesOf = (told: FakeT3, session?: IDraftingSession): DispatchRoutes => ({
+  outside: new T3Dispatcher(told),
+  variants: new Map<string, IDispatcher>([['t3', new T3Dispatcher(told)], ...(session === undefined ? [] : [['native', new DraftingDispatcher({ session, sources: [source] })] as const])]),
+  unavailable: new Map([['harness', 'no inference subscription here has an Agent Client Protocol agent installed']]),
 });
 
 test('Discord threads and Slack roots share an assignment across messages but never across projects', () => {
@@ -83,13 +74,62 @@ test('Discord threads and Slack roots share an assignment across messages but ne
   }
 });
 
+test('a new conversation is off while the dispatch rule starts off, follows its percentages once on, and keeps its first assignment', async () => {
+  const folder = scratch();
+  const db = new Database(path.join(folder, 'watch.db'), { create: true });
+  connections.push(db);
+  const rules = new SqliteFlagRules(db, () => 10);
+  await run(() => rules.define(startingRule([...VARIANTS])));
+  const flags = Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: path.join(folder, 'watch.db') }))));
+  const { take } = open(folder, new DispatchExperiment({ flags, variants: new Set(VARIANTS) }));
+  const assignments = () => Object.fromEntries((db.query('SELECT key, assignment FROM comment_routes JOIN comment_conversations USING(conversation)').all() as Array<{ key: string; assignment: string }>)
+    .map((row) => [row.key, row.assignment]));
+  await take(...Array.from({ length: 12 }, (_, i) => comment(`before-${i}`)));
+  expect(new Set(Object.values(assignments()))).toEqual(new Set([OUTSIDE]));
+  await run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 't3', percent: 50 }, { variant: 'harness', percent: 50 }] }));
+  await run(() => rules.change({ kind: 'turn', flag: DISPATCH_FLAG, on: true }));
+  await take(...Array.from({ length: 40 }, (_, i) => comment(`on-${i}`)));
+  const on = assignments();
+  const given = Array.from({ length: 40 }, (_, i) => on[`on-${i}`]);
+  expect(new Set(given)).toEqual(new Set(['t3', 'harness']));
+  // A later comment in a conversation keeps that conversation's first assignment, whatever the rule says now.
+  await run(() => rules.change({ kind: 'split', flag: DISPATCH_FLAG, split: [{ variant: 'native', percent: 100 }] }));
+  await take(...Array.from({ length: 40 }, (_, i) => comment(`follow-${i}`, `on-${i}`)), comment('before-follow', 'before-0'), comment('new'));
+  const later = assignments();
+  for (let i = 0; i < 40; i++) expect(later[`follow-${i}`]).toBe(given[i]);
+  expect(later['before-follow']).toBe(OUTSIDE);
+  expect(later['new']).toBe('native');
+  // Turned off, new conversations are off again, and every assignment made stays.
+  await run(() => rules.change({ kind: 'turn', flag: DISPATCH_FLAG, on: false }));
+  await take(comment('after-off'), comment('after-off-follow', 'new'));
+  expect(assignments()).toMatchObject({ 'after-off': OUTSIDE, 'after-off-follow': 'native', new: 'native' });
+});
+
+test('a conversation table from before the harness, whose CHECK allowed only off, t3 and native, is made again with its rows', async () => {
+  const folder = scratch();
+  const db = new Database(path.join(folder, 'watch.db'), { create: true });
+  db.run(`CREATE TABLE comment_conversations (
+    conversation TEXT PRIMARY KEY, assignment TEXT NOT NULL CHECK (assignment IN ('off','t3','native')), session TEXT NOT NULL UNIQUE)`);
+  db.run("INSERT INTO comment_conversations VALUES ('kept', 'native', 's1')");
+  db.close();
+  const { take, db: reopened } = open(folder, fixed('harness'));
+  expect(reopened.query("SELECT sql FROM sqlite_master WHERE name = 'comment_conversations'").get()).toEqual({ sql: expect.not.stringContaining('CHECK') });
+  await take(comment('a'));
+  expect(reopened.query('SELECT conversation, assignment FROM comment_conversations ORDER BY rowid').all()).toEqual([
+    { conversation: 'kept', assignment: 'native' }, { conversation: expect.any(String), assignment: 'harness' },
+  ]);
+});
+
 test('racing connections commit one conversation assignment with the cursor and deduplicate comments', async () => {
   const folder = scratch();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   let entered!: () => void;
   const started = new Promise<void>((resolve) => { entered = resolve; });
-  const first = open(folder, { evaluate: () => Effect.promise(async () => { entered(); await gate; return 't3' as const; }) });
+  const first = open(folder, {
+    assignments: [OUTSIDE, ...VARIANTS],
+    *assignmentOf() { yield* Effect.promise(async () => { entered(); await gate; }); return 't3'; },
+  });
   const second = open(folder, fixed('native'));
   const losing = first.take(comment('a'), comment('b', 'a'));
   await started;
@@ -113,7 +153,7 @@ test('lost experimental T3 acceptance holds the same claim until the original dr
   const delivery = await first.prepare('a');
   const told = new FakeT3();
   told.faults.push('lost');
-  const attempt = async (store: SqliteCommentStore) => send({ store, told, sources: [source], tag: 'tag', now: () => 12 })(
+  const attempt = async (store: SqliteCommentStore) => send({ store, routes: routesOf(told), sources: [source], tag: 'tag', now: () => 12 })(
     delivery, await run(() => store.deliveryEvents(delivery.id)), () => {},
   );
   expect(Result.isFailure(await Effect.runPromise(Effect.result(await attempt(first.store))))).toBe(true);
@@ -122,6 +162,22 @@ test('lost experimental T3 acceptance holds the same claim until the original dr
   await run(() => next.store.addPost({ key: 'a', purpose: 'reply', text: 'draft', at: 15 }));
   expect(await Effect.runPromise(await attempt(next.store))).toBe('accepted');
   expect(told.posts).toHaveLength(1);
+});
+
+test('a conversation assigned a variant that cannot run here waits, naming why, and is never moved to another route', async () => {
+  const folder = scratch();
+  const { store, take, prepare } = open(folder, fixed('harness'));
+  await take(comment('a'));
+  const delivery = await prepare('a');
+  const told = new FakeT3();
+  const result = await Effect.runPromise(Effect.result(send({ store, routes: routesOf(told), sources: [source], tag: 'tag', now: () => 12 })(
+    delivery, await run(() => store.deliveryEvents(delivery.id)), () => {},
+  )));
+  expect(Result.isFailure(result) && result.failure).toMatchObject({
+    _tag: 'ServiceUnavailable', reason: 'the conversation is assigned to harness, which cannot run on this machine: no inference subscription here has an Agent Client Protocol agent installed',
+  });
+  expect(told.posts).toEqual([]);
+  expect(Option.getOrThrow(await run(() => store.dispatch.original(delivery.id))).dispatched).toBeNull();
 });
 
 test.each(['success', 'timeout', 'wrong session'] as const)('native %s checks only the claimed process after restart', async (mode) => {
@@ -141,7 +197,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   let wake!: () => void;
   const exited = new Promise<void>((resolve) => { wake = resolve; });
   const attempt = async (store: SqliteCommentStore, turn = delivery) => Effect.runPromise(Effect.result(send({
-    store, told, sources: [source], tag: 'tag', native, now: () => 12,
+    store, routes: routesOf(told, native), sources: [source], tag: 'tag', now: () => 12,
   })(turn, await run(() => store.deliveryEvents(turn.id)), wake)));
   const both = await Promise.all([attempt(first.store), attempt(open(folder).store)]);
   expect(both.some((r) => Result.isSuccess(r) && r.success === 'waiting')).toBe(true);
@@ -181,7 +237,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
 
 const metrics = (store: SqliteCommentStore) => Effect.runSync(Effect.provideService(Metric.snapshot, Metric.MetricRegistry, store.metrics.registry));
 
-test.each(['native', 't3'] as const)('frozen %s durations emit once, with only bounded attributes, through the OTLP exporter', async (variant) => {
+test.each(VARIANTS)('frozen %s durations emit once, tagged with the experiment and that variant, through the OTLP exporter', async (variant) => {
   const { store, take, prepare } = open(scratch(), fixed(variant));
   await take(comment('private-comment-id'));
   const delivery = await prepare('private-comment-id');
@@ -201,7 +257,7 @@ test.each(['native', 't3'] as const)('frozen %s durations emit once, with only b
   for (const [name, sum] of [['read', 3], ['waiting', 3], ['agentic', 12], ['total', 19]] as const) {
     const sample = samples.find((s) => s.id === `skill_sync.comment.${name}`);
     expect(sample?.type).toBe('Histogram');
-    expect(sample?.attributes).toEqual({ experiment: EXPERIMENT, variant, unit: 's' });
+    expect(sample?.attributes).toEqual({ experiment: DISPATCH_FLAG, variant, unit: 's' });
     expect(sample?.state).toMatchObject({ sum, count: 1 });
     expect(footer).toContain(`${sum}s`);
   }
@@ -217,10 +273,33 @@ test.each(['native', 't3'] as const)('frozen %s durations emit once, with only b
     expect(requests[0]?.path).toBe('/v1/metrics');
     expect(requests[0]?.type).toContain('protobuf');
     expect(requests[0]?.data).toContain('skill_sync.comment.agentic');
-    expect(requests[0]?.data).toContain(EXPERIMENT);
+    expect(requests[0]?.data).toContain(DISPATCH_FLAG);
+    expect(requests[0]?.data).toContain(variant);
     expect(requests[0]?.data).not.toContain('sensitive');
     expect(requests[0]?.data).not.toContain(key);
   } finally { server.stop(true); }
+});
+
+test('every assignment gets its own run gauges on each sample, zero included, a conversation outside the experiment tagged off', async () => {
+  const folder = scratch();
+  const { store, take, prepare } = open(folder, fixed('harness'));
+  await take(comment('a'));
+  const inExperiment = await prepare('a');
+  await run(() => store.recordDispatch({ id: inExperiment.id, at: 15 }));
+  await run(() => store.recordTold({ id: inExperiment.id, at: 16 }));
+  const outside = open(folder, fixed(OUTSIDE));
+  await outside.take(comment('b'));
+  const outsideDelivery = await outside.prepare('b');
+  await run(() => store.recordDispatch({ id: outsideDelivery.id, at: 15 }));
+  await run(function* () { yield* store.metrics.observeRuns(yield* store.dispatch.sample(20)); });
+  const unfinished = metrics(store).filter((s) => s.id === 'skill_sync.comment.unfinished').map((s) => ({ attributes: s.attributes, state: s.state }));
+  expect(unfinished).toEqual(expect.arrayContaining([
+    { attributes: { experiment: OUTSIDE, variant: OUTSIDE }, state: expect.objectContaining({ value: 1 }) },
+    { attributes: { experiment: DISPATCH_FLAG, variant: 'harness' }, state: expect.objectContaining({ value: 1 }) },
+    { attributes: { experiment: DISPATCH_FLAG, variant: 'native' }, state: expect.objectContaining({ value: 0 }) },
+    { attributes: { experiment: DISPATCH_FLAG, variant: 't3' }, state: expect.objectContaining({ value: 0 }) },
+  ]));
+  expect(unfinished).toHaveLength(4);
 });
 
 test('unfinished runs count one stall across restart, then report elapsed seconds separately on a late reply', async () => {

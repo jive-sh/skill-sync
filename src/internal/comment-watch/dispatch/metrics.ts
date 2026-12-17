@@ -2,14 +2,12 @@ import { Effect, Layer, Metric, Option, pipe } from 'effect';
 import { FetchHttpClient } from 'effect/http';
 import { OtlpMetrics, OtlpSerialization } from 'effect/observability';
 import type { ReplyDurations } from '../store/interface';
-import { EXPERIMENT, type Assignment } from './flag';
+import { DISPATCH_FLAG, OUTSIDE } from './experiment';
 
 export const STALL_SECONDS = 120;
 
-const labels = (assignment: Assignment) => ({
-  experiment: assignment === 'off' ? 'off' : EXPERIMENT,
-  variant: assignment === 'native' ? 'native' : 't3',
-});
+/** A run's tags: the experiment it is in (`off` outside it) and its variant, which is its conversation's assignment. */
+const labels = (assignment: string) => ({ experiment: assignment === OUTSIDE ? OUTSIDE : DISPATCH_FLAG, variant: assignment });
 const seconds = (name: string) => Metric.histogram(`skill_sync.comment.${name}`, {
   attributes: { unit: 's' }, boundaries: [0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, STALL_SECONDS, 300, 600, 1800, 3600],
 });
@@ -21,7 +19,7 @@ const oldest = Metric.gauge('skill_sync.comment.oldest_unfinished', { attributes
 const elapsed = seconds('elapsed');
 
 export interface Observation {
-  readonly assignment: Assignment;
+  readonly assignment: string;
   readonly started: boolean;
   readonly stalled: boolean;
   readonly finished: boolean;
@@ -40,8 +38,11 @@ export class DispatchMetrics {
     Layer.catchCause(() => Layer.effectDiscard(Effect.logWarning('Comment metrics exporter configuration failed'))),
   );
 
+  /** `assignments` are every assignment a run can carry here: each gets its gauges on every sample, zero included. */
+  constructor(private readonly assignments: ReadonlyArray<string>) {}
+
   /** The numbers a reply's footer shows, unrounded, once, at its first send. A Read that is unknown gives no sample. */
-  observeReply(assignment: Assignment, durations: ReplyDurations) {
+  observeReply(assignment: string, durations: ReplyDurations) {
     const values = { read: durations.maybeRead, waiting: Option.some(durations.waiting), agentic: Option.some(durations.agentic), total: Option.some(durations.total) };
     return pipe(Effect.gen(function* () {
       for (const name of ['read', 'waiting', 'agentic', 'total'] as const) {
@@ -52,8 +53,10 @@ export class DispatchMetrics {
   }
 
   observeRuns(observations: ReadonlyArray<Observation>) {
+    // A run whose assignment can no longer run here still counts, under its own variant.
+    const assignments = [...new Set([...this.assignments, ...observations.map((run) => run.assignment)])];
     return pipe(Effect.gen(function* () {
-      for (const assignment of ['off', 'native', 't3'] as const) {
+      for (const assignment of assignments) {
         const tags = labels(assignment);
         let active = 0;
         let age = 0;

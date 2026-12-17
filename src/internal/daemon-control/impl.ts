@@ -3,8 +3,9 @@ import { Effect, Layer, Option, Stream, pipe } from "effect";
 import { daemonStatuses } from "jive-abstract-library";
 import { name } from "../../../package.json";
 import { DaemonFailed, requestEvents, type ControlEvent, type ControlRequest } from "../control";
+import type { FlagChange, ShownFlag } from "../comment-watch/flags/interface";
 import type { WatchChange } from "../comment-watch/settings";
-import type { Replied } from "../comment-watch/service";
+import type { ChangedFlag, Replied } from "../comment-watch/service";
 import type { Watching } from "../comment-watch/watching";
 import type { ListedSkill } from "../wire";
 import { DaemonControl, type AddedSkill, type DaemonError, type IDaemonControl } from "./interface";
@@ -56,6 +57,18 @@ class DaemonControlImpl implements IDaemonControl {
     const event = yield* finalEvent({ type: "reply", ...words });
     if (event.type !== "replied") return yield* unexpected(event);
     return event.replied;
+  }
+
+  *flags(): Effect.fn.Return<ReadonlyArray<ShownFlag>, DaemonError> {
+    const event = yield* finalEvent({ type: "flags" });
+    if (event.type !== "flags") return yield* unexpected(event);
+    return event.flags;
+  }
+
+  *changeFlag(change: FlagChange): Effect.fn.Return<ChangedFlag, DaemonError> {
+    const event = yield* finalEvent({ type: "changeFlag", change });
+    if (event.type !== "flagChanged") return yield* unexpected(event);
+    return event.changed;
   }
 
   *startDaemon(): Effect.fn.Return<void> {

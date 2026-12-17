@@ -13,5 +13,9 @@ export const watchEngineDatabase = (folder: string) => path.join(folder, 'commen
 export const watchTexts = (folder: string) => path.join(folder, 'texts');
 /** What is held until it is delivered or posted: an event, a delivery, a reply, one file each, then deleted. */
 export const watchHeld = (folder: string) => path.join(folder, 'held');
+/** The agent harness's log of every agent session, verbatim, in a file of its own (`harness/log.ts`). */
+export const harnessLog = (folder: string) => path.join(folder, 'harness-log.db');
+/** The agent harness's receipts, until each is told, and each agent session's empty working folder. */
+export const harnessFolder = (folder: string) => path.join(folder, 'harness');
 /** Where T3 is told of what was found: webhook addresses, each its own credential, apart from the settings. */
 export const t3File = (home: string) => path.join(home, '.jive', 'comment-watch-t3.json');

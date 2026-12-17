@@ -1,7 +1,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, readlinkSync, statSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
-import { basename, delimiter, join } from "node:path";
+import { basename, delimiter, dirname, join } from "node:path";
 import { Schema } from "effect";
 import { parseJson } from "./agent-tool";
 
@@ -118,6 +118,16 @@ export function runningExecutables(name: string): string[] {
     });
   }
   return [];
+}
+
+/**
+ * The PATH to start `program` with, so a script whose first line names `node` finds one, though the service manager's
+ * PATH has none: the program's own folder first, where nvm, Volta and Homebrew put the node it was installed with, then
+ * the daemon's PATH, then the folders the user's login shell adds, where their terminal finds a node kept elsewhere.
+ */
+export function pathVariableFor(program: string): string {
+  const folders = [dirname(program), ...(process.env["PATH"] ?? "").split(delimiter), ...loginShellFolders()].filter((folder) => folder !== "");
+  return [...new Set(folders)].join(delimiter);
 }
 
 /** The login shell's PATH is read once per daemon process: starting the shell takes up to a second. */

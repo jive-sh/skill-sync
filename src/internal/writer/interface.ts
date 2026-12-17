@@ -3,7 +3,7 @@
  * version. Each call is a fresh, small request with only the text the step gives it: no tools, no settings, no history.
  */
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Context, Data, type Effect } from 'effect';
+import { Context, Data, type Effect, type Option } from 'effect';
 import type { InferenceSubscriptionSetting } from './subscriptions';
 
 /** What one call spent, as the model's API reported it, and its list price. */
@@ -46,6 +46,14 @@ export type WriterAvailability =
   | { readonly available: true }
   | { readonly available: false; readonly reason: string; readonly retryAt?: number };
 
+/** How to start an agent as an Agent Client Protocol agent over stdio (https://agentclientprotocol.com/protocol/v1/transports). */
+export interface AcpLaunch {
+  readonly command: string;
+  readonly args: ReadonlyArray<string>;
+  /** The agent's whole environment: the account it runs as, and nothing else of the daemon's. */
+  readonly env: Readonly<Record<string, string>>;
+}
+
 /**
  * ONE INFERENCE SUBSCRIPTION: one provider's CLI on one account, asking for one model. Every agent step reaches a model only
  * through one of these, picked by code in the configured order (`selectWriter`), never by the step.
@@ -58,4 +66,6 @@ export interface InferenceSubscription extends IWriter {
   readonly model: string;
   /** Whether it may be tried now: signed in, and no limit its account reports used up. */
   available(): Promise<WriterAvailability>;
+  /** The same account as an ACP agent, for the agent harness; none where its ACP agent is not installed. */
+  acpAgent(): Option.Option<AcpLaunch>;
 }

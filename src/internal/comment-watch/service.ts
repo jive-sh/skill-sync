@@ -9,7 +9,7 @@ import {
   describeFailure, newRunId, oneTurnAtATime, queueOrder, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL, START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
 } from '@jive-sh/workflow-platform';
 import { Database } from 'bun:sqlite';
-import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe } from 'effect';
+import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe, Result } from 'effect';
 import { ClusterWorkflowEngine, RunnerAddress, SingleRunner } from 'effect/cluster';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
@@ -18,15 +18,24 @@ import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { writerJev } from '../jev/writer';
 import type { IWriter } from '../writer/interface';
 import { liveWriters } from '../writer/live';
-import { unavailable } from '../writer/selection';
+import { unavailable, type WriterSelection } from '../writer/selection';
 import { describeSubscriptions, readInferenceSubscriptions } from '../writer/subscriptions';
 import { locateSkillCopy } from '../skill-refinement/paths';
-import { OfrepDispatchFlag, type DispatchFlag } from './dispatch/flag';
-import { ClaudeSession, type NativeSession } from './dispatch/native';
+import { DraftingDispatcher } from './dispatch/drafting';
+import { DispatchExperiment, startingRule } from './dispatch/experiment';
+import type { DispatchRoutes, IDispatcher } from './dispatch/interface';
+import { ClaudeSession } from './dispatch/native';
+import { T3Dispatcher } from './dispatch/t3';
+import { FeatureFlags, type FlagChange, type FlagRule, type IFeatureFlags, type ShownFlag } from './flags/interface';
+import { FeatureFlagsLive } from './flags/impl';
+import { SqliteFlagRules } from './flags/rules';
+import { SubprocessAcpClient } from './harness/acp';
+import { AgentHarness } from './harness/impl';
+import { SqliteHarnessLog } from './harness/log';
 import { heldIn } from './held';
 import { Recent } from './recent';
 import { commentWatchPlatform } from './platform';
-import { t3File, watchDatabase, watchEngineDatabase, watchFolder, watchHeld } from './paths';
+import { harnessFolder, harnessLog, t3File, watchDatabase, watchEngineDatabase, watchFolder, watchHeld } from './paths';
 import { handOver } from './replies';
 import { readSettings } from './settings';
 import type { ICommentSource } from './source/interface';
@@ -51,6 +60,16 @@ export const FIND_EVERY_SECONDS = 30;
 const REST_SECONDS = FIND_EVERY_SECONDS - 5;
 /** How long `skill-sync reply` waits for its post to be made before it says it is still waiting. */
 const REPLY_WAIT_MS = 25_000;
+/** How long one agent session of the harness may take to draft, as long as a native turn may. */
+const HARNESS_TURN_MS = 300_000;
+
+/** One variant of the dispatch experiment, by its name: the route that runs it on this machine, or why none can. */
+export type ExperimentVariant =
+  | { readonly name: string; readonly route: IDispatcher }
+  | { readonly name: string; readonly unavailable: string };
+
+/** What `skill-sync flag` changed, or why it changed nothing. */
+export type ChangedFlag = { readonly flag: ShownFlag } | { readonly refused: string };
 
 /** Bun's WebCrypto, as the cluster's message storage needs it. */
 const CryptoLive = Layer.succeed(Crypto.Crypto, Crypto.make({
@@ -80,9 +99,12 @@ const ensureLimits = (folder: string) => {
 export const makeCommentWatch = (input: {
   readonly folder: string;
   readonly sources: ReadonlyArray<ICommentSource>;
+  /** Who answers what is outside the dispatch experiment: an approval, a recovery and every conversation assigned `off`. */
   readonly told: ITold;
-  readonly flag?: DispatchFlag;
-  readonly native?: NativeSession;
+  /** The dispatch experiment's variants, in order; none, no experiment. */
+  readonly variants?: ReadonlyArray<ExperimentVariant>;
+  /** What gives each new conversation its variant; OpenFeature on the watch's own flag rules where a test gives none. */
+  readonly flags?: IFeatureFlags;
   /** What judges each reply against the style guide. */
   readonly jev: IJev;
   /** The inference subscriptions in their configured order, and what a step's record names as their model. */
@@ -95,10 +117,22 @@ export const makeCommentWatch = (input: {
   readonly now?: () => number;
 }) => {
   const { folder, sources, told, jev, tag, writer, writerModel } = input;
+  const now = input.now ?? (() => Date.now() / 1000);
   const platform = commentWatchPlatform(folder);
   ensureLimits(folder);
   const database = new Database(watchDatabase(folder));
-  const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)), input.flag);
+  const variants = input.variants ?? [];
+  const routes: DispatchRoutes = {
+    outside: new T3Dispatcher(told),
+    variants: new Map(variants.flatMap((v) => ('route' in v ? [[v.name, v.route] as const] : []))),
+    unavailable: new Map(variants.flatMap((v) => ('unavailable' in v ? [[v.name, v.unavailable] as const] : []))),
+  };
+  const rules = new SqliteFlagRules(database, now);
+  if (variants.length > 0) Effect.runSync(Effect.gen(() => rules.define(startingRule(variants.map((v) => v.name)))));
+  // One OpenFeature domain for each watch database, so two watches in one process never read each other's rules.
+  const flags = input.flags ?? Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))));
+  const experiment = variants.length === 0 ? undefined : new DispatchExperiment({ flags, variants: new Set(routes.variants.keys()) });
+  const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)), experiment);
   let stopped = false;
   const pending = new Set<Promise<unknown>>();
   const whileRunning = (work: () => Promise<unknown>) => {
@@ -107,14 +141,12 @@ export const makeCommentWatch = (input: {
     pending.add(running);
     return running;
   };
-  const now = input.now ?? (() => Date.now() / 1000);
   const said = (what: string) => (e: unknown) => console.error(`[comment watch] ${what}: ${describeFailure(e)}`);
   /** What could not be done a moment ago, and when: it is tried again once a turn, not as soon as its run ends. */
   const resting = new Recent(REST_SECONDS);
   const onQueued = () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); };
   const watch = defineCommentWatch({
-    platform, sources, store, jev, told, tag, now, onQueued, writer, writerModel, handOver: input.handOverFeedback,
-    ...(input.native ? { native: input.native } : {}),
+    platform, sources, store, jev, routes, tag, now, onQueued, writer, writerModel, handOver: input.handOverFeedback,
     rests: (item) => { resting.mark({ item, now: now() }); },
     wake: (target) => { resting.forget(target); onQueued(); },
   });
@@ -172,8 +204,26 @@ export const makeCommentWatch = (input: {
     }
   };
 
+  /** A rule as `skill-sync flag` shows it, with each of its variants this machine cannot run. */
+  const shown = (rule: FlagRule): ShownFlag => ({
+    ...rule,
+    unavailable: rule.split.flatMap(({ variant }) => {
+      const reason = routes.unavailable.get(variant);
+      return reason === undefined ? [] : [{ variant, reason }];
+    }),
+  });
+
   return {
     platform, store, runtime, reply,
+    /** The flag rules, for `skill-sync flag show`. */
+    flags: async (): Promise<ReadonlyArray<ShownFlag>> => (await Effect.runPromise(Effect.gen(() => rules.rules()))).map(shown),
+    /** Makes a change `skill-sync flag` asks for; new conversations follow it from their next evaluation, with no restart. */
+    changeFlag: async (change: FlagChange): Promise<ChangedFlag> => {
+      const changed = await Effect.runPromise(Effect.result(Effect.gen(() => rules.change(change))));
+      if (Result.isSuccess(changed)) return { flag: shown(changed.success) };
+      if (changed.failure._tag === 'FlagChangeRefused') return { refused: changed.failure.reason };
+      throw new Error(changed.failure.reason);
+    },
     measure: () => whileRunning(() => runtime.runPromise(Effect.gen(function* () {
       yield* store.metrics.observeRuns(yield* store.dispatch.sample(now()));
     }))),
@@ -203,23 +253,63 @@ export interface CommentWatch {
   readonly watching: () => Promise<Watching>;
   readonly stop?: () => Promise<void>;
   readonly reply: (words: { readonly key: string; readonly text: string }) => Promise<Replied>;
+  /** The flag rules as `skill-sync flag show` prints them. */
+  readonly flags: () => Promise<ReadonlyArray<ShownFlag>>;
+  readonly changeFlag: (change: FlagChange) => Promise<ChangedFlag>;
 }
 
 /** A watch that watches nothing, and why. */
 export const watchingNothing = (input: { readonly why: string; readonly watching: Watching }): CommentWatch => ({
   notWatching: input.why, watching: async () => input.watching, reply: async () => ({ refused: `this machine watches nothing: ${input.why}` }),
+  flags: async () => [],
+  changeFlag: async () => ({ refused: `this machine watches nothing, so no flag rule applies: ${input.why}` }),
 });
 
 /**
  * The watch as the daemon starts it. What is asked of it meanwhile waits for it: an agent was told a refusal is final, so a
  * reply sent as the daemon starts must not be refused for that. A start that fails watches nothing, and says why.
  */
-export const startedCommentWatch = (starting: Promise<CommentWatch>): Pick<CommentWatch, 'watching' | 'reply'> & { readonly started: Promise<CommentWatch> } => {
+export const startedCommentWatch = (starting: Promise<CommentWatch>): Pick<CommentWatch, 'watching' | 'reply' | 'flags' | 'changeFlag'> & { readonly started: Promise<CommentWatch> } => {
   const started = starting.catch((cause: unknown) => {
     const reason = `it could not start: ${describeFailure(cause)}`;
     return watchingNothing({ why: reason, watching: { state: 'not watching', reason } });
   });
-  return { started, watching: async () => (await started).watching(), reply: async (words) => (await started).reply(words) };
+  return {
+    started, watching: async () => (await started).watching(), reply: async (words) => (await started).reply(words),
+    flags: async () => (await started).flags(), changeFlag: async (change) => (await started).changeFlag(change),
+  };
+};
+
+/**
+ * The dispatch experiment's variants on this machine, in their order: `t3`, the T3 Comment Router; `native`, Claude Code
+ * run directly; and `harness`, the agent harness on the inference subscriptions' ACP agents. A variant that cannot run
+ * here says why, and a conversation the flag gives it goes off instead.
+ */
+const experimentVariants = (input: {
+  readonly folder: string;
+  readonly told: ITold;
+  readonly sources: ReadonlyArray<ICommentSource>;
+  readonly claudeCommand: string | undefined;
+  readonly account: string;
+  readonly agents: WriterSelection | undefined;
+}): ReadonlyArray<ExperimentVariant> => {
+  const { folder, told, sources, claudeCommand, account, agents } = input;
+  const drafting = (session: ConstructorParameters<typeof DraftingDispatcher>[0]['session']) => new DraftingDispatcher({ session, sources });
+  const withAcp = agents?.backends.filter((backend) => Option.isSome(backend.acpAgent())) ?? [];
+  return [
+    { name: 't3', route: new T3Dispatcher(told) },
+    claudeCommand === undefined
+      ? { name: 'native', unavailable: 'no claude CLI was found on this machine' }
+      : { name: 'native', route: drafting(new ClaudeSession({ folder: path.join(folder, 'native'), command: claudeCommand, account })) },
+    agents === undefined || withAcp.length === 0
+      ? { name: 'harness', unavailable: 'no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)' }
+      : {
+        name: 'harness', route: drafting(new AgentHarness({
+          folder: harnessFolder(folder), log: new SqliteHarnessLog(harnessLog(folder), () => Date.now() / 1000), acp: new SubprocessAcpClient(),
+          selection: agents, timeoutMs: HARNESS_TURN_MS,
+        })),
+      },
+  ];
 };
 
 /** Starts the watch on what the machine's settings file names. Nothing is made on a machine whose settings name nothing. */
@@ -253,16 +343,12 @@ export const startCommentWatch = async (input: {
   });
   // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
   const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
-  const origin = process.env['SKILL_SYNC_OFREP_ORIGIN'];
   const watch = makeCommentWatch({
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', 'no configured inference subscription can run on this machine'); } },
     writerModel: describeSubscriptions(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
-    ...(input.claudeCommand ? {
-      native: new ClaudeSession({ folder: path.join(folder, 'native'), command: input.claudeCommand, account }),
-      ...(origin ? { flag: new OfrepDispatchFlag(client, origin) } : {}),
-    } : {}),
+    variants: experimentVariants({ folder, told, sources, claudeCommand: input.claudeCommand, account, agents }),
   });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {
@@ -304,6 +390,8 @@ export const startCommentWatch = async (input: {
       await watch.stop();
     },
     reply: watch.reply,
+    flags: watch.flags,
+    changeFlag: watch.changeFlag,
     watching: () => Effect.runPromise(Effect.gen(function* () {
       const places: Array<ReturnType<typeof watchedPlace>> = [];
       for (const source of sources) places.push(...(yield* watch.store.watched(source)).map(watchedPlace));

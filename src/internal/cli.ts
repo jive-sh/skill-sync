@@ -13,15 +13,16 @@ import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
 import { channelOfLink } from "./comment-watch/source/discord-channel/settings";
 import { slackChannelOfLink } from "./comment-watch/source/slack-channel/settings";
 import { watchingLines } from "./comment-watch/watched";
+import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 
 /**
- * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `watch`, `unwatch`, `watching`, `reply`, `upgrade` and `version`. Which
+ * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `watch`, `unwatch`, `watching`, `reply`, `flag`, `upgrade` and `version`. Which
  * folders sync is chosen on the dashboard; skills are ticked there too, or added with `add` by the agent that
  * wrote one.
  *
  * The daemon owns the sync token and keeps it in `~/.jive/skill-sync-token.json`. `login`, `logout`, `list`,
- * `add`, `feedback`, `watch`, `unwatch`, `watching` and `reply` are requests to it over the control socket; the daemon claims the token from the server itself, so it
+ * `add`, `feedback`, `watch`, `unwatch`, `watching`, `reply` and `flag` are requests to it over the control socket; the daemon claims the token from the server itself, so it
  * never passes through here. Tab after `show` lists the synced skills and Tab after `add` the skills that could be
  * added, both asked of the daemon when Tab is pressed.
  */
@@ -38,6 +39,7 @@ const RETRIES = 20;
 class SkillNotOnThisMachine extends Data.TaggedError("SkillNotOnThisMachine")<{ readonly message: string }> {}
 class FeedbackNotRead extends Data.TaggedError("FeedbackNotRead")<{ readonly message: string }> {}
 class ReplyNotPosted extends Data.TaggedError("ReplyNotPosted")<{ readonly message: string }> {}
+class FlagNotChanged extends Data.TaggedError("FlagNotChanged")<{ readonly message: string }> {}
 class UpgradeFailed extends Data.TaggedError("UpgradeFailed")<{ readonly message: string }> {}
 
 export const skillSync = Cli.make("skill-sync", {
@@ -256,6 +258,37 @@ export const skillSync = Cli.make("skill-sync", {
     },
   }),
 
+  flag: {
+    show: Cli.command({
+      description: "print each of the comment watch's flag rules: whether it is on, and each variant's share of new conversations",
+      *run({ args }) {
+        if (args.length !== 0) return yield* new Cli.CliError({ message: "usage: skill-sync flag show", exitCode: 2 });
+        const flags = yield* withDaemon((daemon) => daemon.flags());
+        if (flags.length === 0) {
+          yield* Effect.log("No flag rules: this machine's comment watch is not running, or it runs no experiment");
+          return;
+        }
+        for (const line of flags.flatMap(flagLines)) yield* Effect.log(line);
+      },
+    }),
+    on: turnFlag(true),
+    off: turnFlag(false),
+    split: Cli.choose({
+      description: "give a flag's variants new shares of new conversations, in whole percents that add up to 100: `skill-sync flag split <flag> <variant>=<percent>…`; a variant left out gets none. Conversations already assigned keep their variant",
+      *choices() { return (yield* flagsForTab).map((flag) => flag.flag); },
+      next: (flag) => Cli.command({
+        description: `give ${flag}'s variants new shares: <variant>=<percent>…`,
+        *run({ args }) {
+          const split = args.map((arg) => /^([^=\s]+)=(\d+)$/.exec(arg));
+          if (args.length === 0 || split.some((share) => share === null)) {
+            return yield* new Cli.CliError({ message: `usage: skill-sync flag split ${flag} <variant>=<percent>…, for example t3=50 harness=50`, exitCode: 2 });
+          }
+          yield* changeFlagRule({ kind: "split", flag, split: split.map((share) => ({ variant: share![1]!, percent: Number(share![2]) })) });
+        },
+      }),
+    }),
+  },
+
   upgrade: Cli.command({
     description: "upgrade skill-sync to the latest version with the package manager that installed it",
     *run() {
@@ -283,6 +316,7 @@ export function runSkillSync() {
       SkillNotOnThisMachine: report,
       FeedbackNotRead: report,
       ReplyNotPosted: report,
+      FlagNotChanged: report,
       UpgradeFailed: report,
     }),
   );
@@ -336,6 +370,44 @@ const placesForTab = pipe(
   daemonForTab((daemon) => daemon.watching()),
   Effect.map((watching) => watching.state === "watching" ? watching.places : []),
 );
+
+const flagsForTab = daemonForTab((daemon) => daemon.flags());
+
+/** A flag rule as `skill-sync flag` prints it: its name, on or off and since when, then each variant's share, and why one cannot run here. */
+function flagLines(flag: ShownFlag): ReadonlyArray<string> {
+  const width = Math.max(...flag.split.map((share) => share.variant.length));
+  return [
+    `${flag.flag}  ${flag.on ? "on" : "off"} since ${new Date(flag.changedAt * 1000).toLocaleString()}`,
+    ...flag.split.map(({ variant, percent }) => {
+      const reason = flag.unavailable.find((entry) => entry.variant === variant)?.reason;
+      return `  ${variant.padEnd(width)}  ${String(percent).padStart(3)}%${reason === undefined ? "" : `  cannot run here, so its share goes off: ${reason}`}`;
+    }),
+  ];
+}
+
+/** `skill-sync flag on` or `off`, with Tab offering the running watch's flags. */
+function turnFlag(on: boolean) {
+  return Cli.choose({
+    description: on
+      ? "turn a flag rule on: new conversations are split among its variants by their shares, and each keeps the first variant it gets"
+      : "turn a flag rule off: new conversations go outside the experiment; conversations already assigned keep their variant",
+    *choices() { return (yield* flagsForTab).map((flag) => flag.flag); },
+    next: (flag) => Cli.command({
+      description: `turn ${flag} ${on ? "on" : "off"}`,
+      *run({ args }) {
+        if (args.length !== 0) return yield* new Cli.CliError({ message: `usage: skill-sync flag ${on ? "on" : "off"} <flag>`, exitCode: 2 });
+        yield* changeFlagRule({ kind: "turn", flag, on });
+      },
+    }),
+  });
+}
+
+/** Asks the daemon for a flag change and prints the rule as it reads now; a refusal prints why on stderr and exits 1. */
+function* changeFlagRule(change: FlagChange) {
+  const changed = yield* withDaemon((daemon) => daemon.changeFlag(change));
+  if ("refused" in changed) return yield* new FlagNotChanged({ message: `not changed: ${changed.refused}` });
+  for (const line of flagLines(changed.flag)) yield* Effect.log(line);
+}
 
 function daemonForTab<A>(use: (daemon: IDaemonControl) => Effect.fn.Return<A, DaemonError>) {
   return pipe(

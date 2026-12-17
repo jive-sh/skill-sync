@@ -33,6 +33,9 @@ skill-sync watch slack <channel-link> <project>  watch a Slack channel for bot m
 skill-sync unwatch slack <channel-link>      stop watching that Slack channel (its link or its ID)
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
+skill-sync flag show                   print the comment watch's flag rules: on or off, and each variant's share
+skill-sync flag on|off <flag>          turn a flag rule on or off for new conversations
+skill-sync flag split <flag> <variant>=<percent>…  give a flag's variants new shares, adding up to 100
 skill-sync upgrade   upgrade with the package manager that installed it
 skill-sync version   print the installed version
 ```
@@ -571,63 +574,124 @@ A Comment Router thread runs on the model T3 has set for it: skill-sync does not
 selection only through its own MCP endpoint, which needs a T3 credential granted by OAuth consent, and skill-sync holds
 none.
 
-### Compare T3 with native Claude Code
+### Compare T3, native Claude Code and the agent harness
 
-The optional experiment compares the time to answer a comment through the existing T3 webhook with the time to answer
-it in a directly spawned Claude Code session. The unit of assignment is a conversation on one watch database.
-The unit of measurement is one request for a draft, including a separate request when the style check sends a draft back.
+The dispatch experiment compares three ways a draft reply to a comment gets written, and how long each takes:
 
-1. Keep the T3 settings and replay key above. Verify that the daemon can use the intended signed-in Claude Code account
-   and a [CLI](https://code.claude.com/docs/en/cli-reference) with restricted mode, empty tools, strict MCP configuration,
-   session IDs and resume. Native turns use the account selected for skill refinement and its default model.
-   Account access, transcript retention and model usage apply. No agent runs to check availability.
-2. Configure a separate [flagd OFREP service](https://flagd.dev/reference/flagd-ofrep/) on a trusted loopback or HTTPS
-   origin. Set `SKILL_SYNC_OFREP_ORIGIN` in the daemon environment to that origin, for example `http://127.0.0.1:8016`.
-   The watch sends only a fresh random targeting key. This [fractional rule](https://flagd.dev/reference/custom-operations/fractional-operation/)
-   starts disabled. Enable it at the service only when both routes and telemetry are ready.
+- `t3`: the existing T3 webhook, whose Comment Router thread answers with `skill-sync reply`.
+- `native`: a Claude Code session the daemon starts directly.
+- `harness`: skill-sync's own agent harness, which drives an agent over the
+  [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/overview) (ACP) on the inference subscriptions
+  in their order, and keeps every message of every session in a log of its own (below).
 
-   ```json
-   {
-     "flags": {
-       "skill-sync-dispatch-v1": {
-         "state": "DISABLED",
-         "variants": { "off": "off", "t3": "t3", "native": "native" },
-         "defaultVariant": "off",
-         "targeting": { "fractional": [["t3", 50], ["native", 50]] }
-       }
-     }
-   }
-   ```
+The unit of assignment is a conversation on one watch database. The unit of measurement is one request for a draft,
+including a separate request when the style check sends a draft back.
 
-3. For [Maple](https://maple.dev/docs/reference/ingest/), set `OTEL_METRICS_EXPORTER=otlp` and
-   `OTEL_EXPORTER_OTLP_ENDPOINT` to the existing OpenTelemetry Collector origin forwarding metrics to Maple.
-   Effect exports OTLP/HTTP protobuf to `/v1/metrics`. A full `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` overrides the origin.
-   Direct ingestion requires the organization's Maple endpoint and its existing protected OTLP headers.
-   Keep credentials out of project files. Restart the daemon to load environment changes.
-4. Disable the flag to stop enrollment without restarting. Missing configuration, no detected CLI, an invalid flag,
-   an error or a two-second evaluation timeout puts a **new** conversation on T3 outside the experiment.
-   Previous assignments survive disablement, restarts and flag outages. Keep Claude Code available for native follow-ups.
+**The rule.** Which variant a new conversation gets is the flag rule `skill-sync-dispatch-v1`, kept in the watch's own
+database, `~/.jive/comment-watch/comment-watch.db` (tables `flag_rules` and `flag_shares`). [OpenFeature](https://openfeature.dev)
+evaluates it, through a provider that reads those tables at every evaluation. The rule starts off, with shares of 34%
+for `t3` and 33% each for `native` and `harness`. While it is off, every new conversation is outside the experiment and
+goes to T3. Show and change it from the command line:
 
-**What runs.** Comment watch › Find comments saves the source cursor, unique comment and winning assignment together
-in SQLite. Discord uses the thread starter or reply chain root, Slack uses the watched workspace and thread root,
-and Docs, Confluence and GitHub use their source conversation references. Conversations known before upgrade stay on T3.
-Comment watch › Deliver comments claims a single experiment turn before dispatch. Native follow-ups resume the original
-session. Native Claude receives the conversation on standard input in a private directory without built-in or MCP tools.
-It can only draft. The daemon binds the original comment key and applies the usual validation, style, posting and
-readback rules. Approval and rejection events, worker recovery and verified completion remain on the existing T3 path.
-A proposal by a native agent grants no permission to implement it.
+```
+skill-sync flag show                                       each rule: on or off since when, and each variant's share
+skill-sync flag on skill-sync-dispatch-v1                  split new conversations among the variants by their shares
+skill-sync flag off skill-sync-dispatch-v1                 send new conversations outside the experiment again
+skill-sync flag split skill-sync-dispatch-v1 t3=50 harness=50  new shares in whole percents adding up to 100; a variant left out gets none
+```
+
+```
+skill-sync-dispatch-v1  off since 17/12/2026, 09:00:00
+  t3        34%
+  native    33%
+  harness   33%  cannot run here, so its share goes off: no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)
+```
+
+A change reaches the next new conversation, with no restart. The split is by conversation: a hash of the flag's name and
+the conversation's key picks one of 100 buckets, and the shares, laid end to end in their order, cover the buckets. A
+conversation keeps the first variant it is given, through later changes to the rule, the rule turned off, and restarts.
+Nothing about the evaluation leaves the machine.
+
+**Which variants can run here.** `t3` always can. `native` needs the `claude` CLI, found as for account usage. `harness`
+needs at least one inference subscription whose ACP agent is installed: Claude Code's
+[`claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) or Codex's
+[`codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp), found the same way as the CLIs, when the
+daemon starts. skill-sync does not install them. A variant that cannot run here is named by `skill-sync flag show`
+with why, and a new conversation the rule gives it goes outside the experiment instead. A conversation already assigned
+to a variant that can no longer run here waits for it, and Comment watch › Deliver comments › Tell's step record says
+why. It is never moved to another variant.
+
+**Metrics.** For [Maple](https://maple.dev/docs/reference/ingest/), set `OTEL_METRICS_EXPORTER=otlp` and
+`OTEL_EXPORTER_OTLP_ENDPOINT` to the existing OpenTelemetry Collector origin forwarding metrics to Maple. Effect exports
+OTLP/HTTP protobuf to `/v1/metrics`. A full `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` overrides the origin. Direct
+ingestion requires the organization's Maple endpoint and its existing protected OTLP headers. Keep credentials out of
+project files. Restart the daemon to load environment changes.
+
+**What runs.** Comment watch › Find comments evaluates the rule for each new conversation, then saves the source
+cursor, unique comment and winning assignment together in SQLite. Discord uses the thread starter or reply chain root,
+Slack uses the watched workspace and thread root, and Docs, Confluence and GitHub use their source conversation
+references. Conversations known before the experiment stay on T3. Comment watch › Deliver comments claims a single
+experiment turn before dispatch. Its Tell step hands each delivery to its conversation's route through one interface
+that each variant implements (`dispatch/interface.ts`), and branches on no variant itself.
+
+- `native` turns run on the account selected for skill refinement, with its default model, and follow-ups resume the
+  original Claude Code session. Claude Code receives the conversation on standard input in a private directory, without
+  built-in or MCP tools.
+- `harness` starts a fresh ACP session for each draft. The delivery's message carries the conversation so far.
+- Either way the agent can only draft. The daemon binds the original comment key and applies the usual validation,
+  style, posting and readback rules. Approval and rejection events, worker recovery and verified completion remain on
+  the T3 path. A proposal by an agent grants no permission to implement it.
+
+**The agent harness.** Each draft runs on the inference subscriptions in the order `inferenceSubscriptions` gives them
+(see [Configuration](#configuration)), through the selection the watch's other agent steps and Jev use, so a limit one of
+them hits holds that subscription for the others too. For each subscription in turn, the harness:
+
+1. Skips it while it is held until a reset, without starting it.
+2. Starts its ACP agent as a subprocess over stdio, with only `HOME`, `PATH` and the account's settings in its
+   environment, and initializes it offering no file system and no terminal. Both adapters are Node.js scripts, and the
+   service manager's `PATH` has no `node`, so the agent's `PATH` is the adapter's own folder (where nvm, Volta and
+   Homebrew put the `node` it was installed with), then the daemon's `PATH`, then the folders the user's login shell adds.
+3. Opens a session in an empty private folder, `~/.jive/comment-watch/harness/sessions/<session>`, with the drafting
+   instructions as the session's system prompt where the agent takes one (ahead of the message where it does not), and
+   picks the subscription's model where the agent offers it by that name as its model option.
+4. Sends the delivery's message as one prompt turn, refuses every permission request the agent makes, and takes the text
+   of the agent's reply when its turn ends.
+
+A usage limit, which ACP reports as Quota exceeded (`-32003`, from its
+[Quotas and Limits RFD](https://agentclientprotocol.com/rfds/quotas-and-limits)), moves the draft to the next
+subscription, and the selection holds the limited one until the reset the agent gave. An agent that cannot start,
+exits before it initializes, or whose account is signed out moves it on too, with no hold. Any other failure, or a
+session over five minutes, ends the turn. The turn's result, its draft or why it has none with each subscription's reason, is kept as a receipt,
+`~/.jive/comment-watch/harness/<delivery>.json`, until the delivery is told. A retry reads it and never runs the turn again.
+
+**The harness log.** `~/.jive/comment-watch/harness-log.db` is a SQLite file of its own. It holds every message the
+harness and each agent exchanged, exactly as it crossed (`messages.message`), the session each belongs to (`sessions`:
+the delivery, the subscription and when it started), and a full-text index over every string in each message
+(`messages_search`, SQLite FTS5). Nothing is summarized or dropped as it is written: what matters is decided when the log
+is searched, as [The bitter lesson for agent memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory#deferring-compression-until-query-time)
+recommends. A message that cannot be written stops its session, so no turn runs unlogged. Nothing else is written to the
+file, so its size is the log's whole footprint. Deleting it loses only the log: the watch's queue and history are in
+`comment-watch.db`, and the next session makes the log again. To search it:
+
+```sh
+sqlite3 ~/.jive/comment-watch/harness-log.db "SELECT m.position, s.subscription, snippet(messages_search, 0, '[', ']', '…', 12)
+  FROM messages_search JOIN messages m ON m.position = messages_search.rowid JOIN sessions s USING (session)
+  WHERE messages_search MATCH 'quota' ORDER BY rank LIMIT 10"
+```
 
 **Uncertain outcomes.** The watch checks the original delivery on retry. A T3 webhook success confirms handoff.
 After an ambiguous webhook failure the experiment waits for a draft on the original comment. Native dispatch waits
 for a successful process exit and a result matching the saved session. A timeout (five minutes), a crash before saving
-the receipt, a missing session or an invalid result leaves the turn unresolved. Other conversations can proceed.
-Check the original T3 thread or Claude session against `comment_runs`, `comment_dispatches` and `comment_conversations`
-in `~/.jive/comment-watch/comment-watch.db`. Reconcile a confirmed draft with the original `skill-sync reply` key.
-Never clear a claim to retry an uncertain run. There is no automatic replacement or provider switch. These guarantees
-apply to one shared database. Separate machines watching the same source have independent records.
+the receipt, a missing session or an invalid result leaves the turn unresolved. The harness waits for its receipt, and a
+daemon stopped in the middle of a turn leaves none, so that turn stays unresolved too. Other conversations can proceed.
+Check the original T3 thread, Claude session or harness log against `comment_runs`, `comment_dispatches` and
+`comment_conversations` in `~/.jive/comment-watch/comment-watch.db`. Reconcile a confirmed draft with the original
+`skill-sync reply` key. Never clear a claim to retry an uncertain run. Only the harness moves a draft to another
+subscription, and only within its turn, on a usage limit. These guarantees apply to one shared database. Separate
+machines watching the same source have independent records.
 
 **Comparing results.** Filter Maple to service `@jive-sh/skill-sync`, experiment `skill-sync-dispatch-v1` and
-variant `t3` or `native`. Nonparticipants carry `experiment=off`. Metrics have the prefix `skill_sync.comment.`
+variant `t3`, `native` or `harness`. Nonparticipants carry `experiment=off` and `variant=off`. Metrics have the prefix `skill_sync.comment.`
 and no session or comment identifiers. The `read`, `waiting`, `agentic` and `total` histograms get the numbers the
 Discord footer below shows, in seconds before rounding, once at first send. An unknown Read contributes no sample.
 Every 30 seconds the watch also measures dispatched draft requests across sources.
@@ -646,7 +710,7 @@ and [prompt turns](https://agentclientprotocol.com/protocol/v1/prompt-turn) coul
 agent's `loadSession` capability before loading history and offer model selection only when that agent advertises a
 [model configuration option](https://agentclientprotocol.com/protocol/v1/session-config-options).
 A session ID stays with its provider. Brain would still need the durable dispatch and permission checks described above.
-This experiment uses the CLI directly.
+The `harness` variant drives agents this way (`harness/acp.ts`), and the `native` variant uses Claude Code's CLI directly.
 
 ### Reply handling
 
@@ -863,7 +927,8 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   feedback and keeps the thread open. Discord offers no atomic check of the last message and archive operation, so a
   message can race that final request.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
-  posted, the workflow engine's own, and, until each is told or posted, its words.
+  posted, with the flag rules; the workflow engine's own; the harness log, in a file of its own; and, until each is told or
+  posted, its words and each native or harness turn's receipt.
 
 **One page, two answering daemons.** `@ozyman42/confluence-review-loop` also answers `@clanker` on Confluence pages, from the
 same account. A page watched by both gets two replies to each comment, so watch each page with one of them. Neither
@@ -873,6 +938,10 @@ The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comme
 comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled, and `settlement.ts` for the rule every source reads its posts by), and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
+How a delivery reaches an agent is one implementation of `IDispatcher` (`dispatch/interface.ts`) for each route, supplied
+where the watch starts (`service.ts`): `dispatch/t3.ts` for T3, and `dispatch/drafting.ts` over a drafting session for
+`native` (`dispatch/native.ts`) and `harness` (`harness/`). Which route a conversation takes is the dispatch experiment's
+(`dispatch/experiment.ts`), evaluated through the feature flags service (`flags/`), which is all the dispatch code depends on.
 
 ## Configuration
 

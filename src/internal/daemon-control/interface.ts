@@ -1,7 +1,8 @@
 import { Context, type Effect } from "effect";
 import type { DaemonFailed, DaemonNotRunning } from "../control";
+import type { FlagChange, ShownFlag } from "../comment-watch/flags/interface";
 import type { WatchChange } from "../comment-watch/settings";
-import type { Replied } from "../comment-watch/service";
+import type { ChangedFlag, Replied } from "../comment-watch/service";
 import type { Watching } from "../comment-watch/watching";
 import type { ListedSkill } from "../wire";
 
@@ -41,6 +42,10 @@ export interface IDaemonControl {
   changeWatch(change: WatchChange): Effect.fn.Return<{ readonly changed: boolean; readonly unavailable: string | null }, DaemonError>;
   /** Hands over an agent's words for a comment it was told of; says what became of them. */
   reply(words: { readonly key: string; readonly text: string }): Effect.fn.Return<Replied, DaemonError>;
+  /** The comment watch's flag rules, with each variant this machine cannot run. */
+  flags(): Effect.fn.Return<ReadonlyArray<ShownFlag>, DaemonError>;
+  /** Changes a flag rule; says how it reads now, or why it was not changed. */
+  changeFlag(change: FlagChange): Effect.fn.Return<ChangedFlag, DaemonError>;
   /** Starts this package's registered daemon through its service manager (launchd, systemd or Task Scheduler). */
   startDaemon(): Effect.fn.Return<void>;
 }

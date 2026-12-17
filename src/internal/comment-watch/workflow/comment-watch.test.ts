@@ -788,7 +788,7 @@ test('a reply asked for while the watch starts waits for it, and is answered by 
   const watch = startedCommentWatch(new Promise<CommentWatch>((resolve) => { start = resolve; }));
   const replied = watch.reply({ key: 'k', text: 'words' });
   const watched = watch.watching();
-  start({ notWatching: null, watching: async () => ({ state: 'nothing set up' }), reply: async (words) => ({ posted: `posted ${words.text}` }) });
+  start({ notWatching: null, watching: async () => ({ state: 'nothing set up' }), reply: async (words) => ({ posted: `posted ${words.text}` }), flags: async () => [], changeFlag: async () => ({ refused: 'no flags' }) });
   expect([await replied, await watched]).toEqual([{ posted: 'posted words' }, { state: 'nothing set up' }]);
 });
 

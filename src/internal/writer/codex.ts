@@ -1,12 +1,14 @@
-import { Effect, Schema } from 'effect';
+import { Effect, Option, Schema } from 'effect';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { codex, extensionBinaries } from '../agents/codex';
-import { findCommand, runCommand } from '../agents/command';
-import { WriterError, type InferenceSubscription, type WriterInput } from './interface';
+import { findCommand, pathVariableFor, runCommand } from '../agents/command';
+import { WriterError, type AcpLaunch, type InferenceSubscription, type WriterInput } from './interface';
 import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 
+/** Codex's Agent Client Protocol adapter (https://www.npmjs.com/package/@agentclientprotocol/codex-acp). */
+const ACP_ADAPTER = 'codex-acp';
 const argsFor = (model: string) => [
   '-a', 'never', 'exec', '--model', model,
   '-c', 'model_reasoning_effort="high"', '-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0',
@@ -34,10 +36,19 @@ export const codexWriter = ({ home, scratch, account, model, tool, command = fin
   if (command === undefined) return undefined;
   const isolatedHome = join(scratch, 'codex-home');
   const env = { PATH: process.env['PATH'], HOME: isolatedHome, CODEX_HOME: account, TZ: 'UTC' };
+  // Looked for once: finding a command can start the login shell.
+  let adapter: Option.Option<string> | undefined;
   return {
     tool,
     provider: 'codex',
     model,
+    acpAgent(): Option.Option<AcpLaunch> {
+      adapter ??= Option.fromUndefinedOr(findCommand({ name: ACP_ADAPTER, home }));
+      return Option.map(adapter, (adapterCommand) => {
+        mkdirSync(isolatedHome, { recursive: true });
+        return { command: adapterCommand, args: [], env: { PATH: pathVariableFor(adapterCommand), HOME: isolatedHome, CODEX_HOME: account, TZ: 'UTC' } };
+      });
+    },
     async available() {
       mkdirSync(isolatedHome, { recursive: true });
       const now = Date.now();

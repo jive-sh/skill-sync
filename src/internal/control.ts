@@ -3,8 +3,9 @@ import { chmodSync, rmSync } from "node:fs";
 import { Cause, Data, Effect, Queue, Stream } from "effect";
 import { CONTROL_SOCKET } from "./config";
 import type { DriveDoc, ReadableDoc } from "./comment-watch/google-docs";
+import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
 import type { WatchChange } from "./comment-watch/settings";
-import type { Replied } from "./comment-watch/service";
+import type { ChangedFlag, Replied } from "./comment-watch/service";
 import type { Watching } from "./comment-watch/watching";
 import type { ListedSkill } from "./wire";
 
@@ -32,7 +33,11 @@ export type ControlRequest =
   | { readonly type: "readWatchDoc"; readonly document: string }
   | { readonly type: "changeWatch"; readonly change: WatchChange }
   /** An agent's words for a comment it was told of, to be posted once. */
-  | { readonly type: "reply"; readonly key: string; readonly text: string };
+  | { readonly type: "reply"; readonly key: string; readonly text: string }
+  /** The comment watch's flag rules (`skill-sync flag show`). */
+  | { readonly type: "flags" }
+  /** A change to a flag rule (`skill-sync flag on`, `off` and `split`). */
+  | { readonly type: "changeFlag"; readonly change: FlagChange };
 
 export type ControlEvent =
   /** Sign-in has started: the page that approves it with a passkey, from a browser on this computer or any other. */
@@ -58,6 +63,8 @@ export type ControlEvent =
   | { readonly type: "watchDocRead"; readonly doc: ReadableDoc }
   | { readonly type: "watchChanged"; readonly changed: boolean; readonly unavailable: string | null }
   | { readonly type: "replied"; readonly replied: Replied }
+  | { readonly type: "flags"; readonly flags: ReadonlyArray<ShownFlag> }
+  | { readonly type: "flagChanged"; readonly changed: ChangedFlag }
   | { readonly type: "error"; readonly message: string };
 
 const isFinal = (event: ControlEvent): boolean => event.type !== "open";

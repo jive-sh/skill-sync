@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { claudeWriter } from './claude';
 import { meetsActionBar } from '../skill-refinement/workflow/skill-refinement';
 import { canRetryWithAlternate, retryAt, retryInput } from '../skill-refinement/workflow/retry';
@@ -62,7 +62,7 @@ printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"
 const scripted = (input: { readonly tool: string; readonly refusal?: () => string | null }) => {
   let calls = 0;
   const backend: InferenceSubscription = {
-    tool: input.tool, provider: 'claude', model: input.tool + '-model',
+    tool: input.tool, provider: 'claude', model: input.tool + '-model', acpAgent: () => Option.none(),
     async available() { return { available: true }; },
     *write() {
       calls++;

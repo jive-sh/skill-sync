@@ -4,7 +4,7 @@
  */
 import { afterAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Layer, pipe } from 'effect';
+import { Effect, Layer, Option, pipe } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type IJev } from '../../jev/interface';
@@ -839,7 +839,7 @@ test('an item no writer could take stays held through skill edits until a writer
   const reset = clock + 5 * 3600;
   let limited = true;
   const claude: InferenceSubscription = {
-    tool: 'claude', provider: 'claude', model: 'claude-opus-5-5',
+    tool: 'claude', provider: 'claude', model: 'claude-opus-5-5', acpAgent: () => Option.none(),
     async available() { return limited ? { available: false, retryAt: reset, reason: 'usage limit' } : { available: true }; },
     *write(input) { return yield* fakeWriter.write(input); },
   };
@@ -938,7 +938,7 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
   const folders = setUp('alternate-writer');
   const made: Record<string, number> = {};
   const backend = (tool: string, model: string): InferenceSubscription => ({
-    tool, provider: tool === 'codex' ? 'codex' : 'claude', model,
+    tool, provider: tool === 'codex' ? 'codex' : 'claude', model, acpAgent: () => Option.none(),
     async available() { return { available: true }; },
     *write(input) {
       if (input.system.includes('These are your rules, loaded at the start')) {

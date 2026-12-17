@@ -214,6 +214,14 @@ export interface PreparedReply {
 /** How many of the service's own notices were removed, and why each that was not could not be. */
 export interface Removed { readonly removed: number; readonly failed: ReadonlyArray<string> }
 
+/** The window for incremental sources that can revisit history. Other sources keep their normal listing. Times are Unix seconds. */
+export interface HistoryWindow {
+  readonly now: number;
+  readonly since: number;
+  readonly dueBefore: number;
+  readonly known: (key: string) => boolean;
+}
+
 export type ReminderEvent = Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'> & {
   /** The original comment predates dispatch tracking and has no rejected draft to correct. */
   readonly legacyComment?: boolean;
@@ -230,7 +238,7 @@ export interface ICommentSource extends IConversationTitles, IConversationSettle
   /** Its places and their entries as the settings alone name them, for what no read has come to. */
   readonly settings: ReadonlyArray<NamedPlace>;
   /** A source that reads only new messages can also revisit unanswered comments for 👀 after a restart. */
-  newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>): Effect.fn.Return<Listing, SourceFailure>;
+  newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>, history?: HistoryWindow): Effect.fn.Return<Listing, SourceFailure>;
   /**
    * Shows 👀 on each queued comment the last listing found, until a reply to that comment is recorded. What shows is worked
    * out from the place itself each time. A saved time is only for the reply. A failed reaction is tried again after the

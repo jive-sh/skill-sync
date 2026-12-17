@@ -7,7 +7,7 @@ import { isOrderKind, type SourceEvent } from './source/interface';
 import type { SentBack } from './store/interface';
 import { STYLE_GUIDE } from './style';
 
-const quoted = (text: string) => (text.trim() === '' ? '> (no text)' : text.trim().split('\n').map((line) => `> ${line}`).join('\n'));
+export const quoted = (text: string) => (text.trim() === '' ? '> (no text)' : text.trim().split('\n').map((line) => `> ${line}`).join('\n'));
 
 const replyWith = (key: string) => `skill-sync reply ${key} <file holding your words>`;
 

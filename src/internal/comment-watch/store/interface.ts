@@ -19,7 +19,7 @@ export class ReplyKindTaken extends Data.TaggedError('ReplyKindTaken')<{ readonl
 /** Why something found is or is not queued: it is for an agent; it was there before its place was watched; an agent wrote it. */
 export type Found = 'queued' | 'before' | 'agent';
 
-/** What was found, without its words: those are held only until it is delivered. */
+/** What was found, without the request text held separately until the reply lands. */
 export type KnownEvent = Pick<SourceEvent, 'key' | 'kind' | 'post' | 'target' | 'ref' | 'url' | 'opening' | 'acknowledgementLine'> & { readonly source: string };
 
 export type ReminderSources = ReadonlyArray<Pick<ICommentSource, 'id' | 'acceptsReminder'>>;
@@ -28,7 +28,7 @@ export type ReminderSources = ReadonlyArray<Pick<ICommentSource, 'id' | 'accepts
  * A post an agent hands over: a reply in a conversation, the acknowledgement of an approved plan, or an update on an
  * approved plan's work (`progress.ts`), which answers nothing.
  */
-export type Purpose = 'reply' | 'acknowledgement' | 'progress';
+export type Purpose = 'reply' | 'acknowledgement' | 'progress' | 'delay';
 /**
  * What an update on an approved plan's work is (`progress.ts`): a check-in its owning parent reported, the check-in for a
  * parent that gave no update in time, or a Blocked post.
@@ -196,6 +196,8 @@ export interface ICommentStore {
   remindersDue(now: number, sources: ReminderSources): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   remind(input: { readonly key: string; readonly now: number; readonly tag?: string; readonly sources: ReminderSources }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError>;
   cancelObsoleteReminder(input: { readonly id: string; readonly now: number; readonly sources: ReminderSources }): Effect.fn.Return<boolean, WatchStoreError>;
+  /** Recheck silence and current source eligibility immediately before posting the one-time notice. */
+  delayNotice(key: string, sources: ReminderSources): Effect.fn.Return<'post' | 'wait' | 'obsolete', WatchStoreError>;
   cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once
@@ -247,7 +249,7 @@ export interface ICommentStore {
    * kind, an answer, a plan and an addendum (a reaction, one reply of any kind), from whichever agent hands it over first:
    * different words of a kind it already has fail with `ReplyKindTaken`.
    */
-  addPost(input: { readonly key: string; readonly purpose: Exclude<Purpose, 'progress'>; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
+  addPost(input: { readonly key: string; readonly purpose: 'reply' | 'acknowledgement'; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;

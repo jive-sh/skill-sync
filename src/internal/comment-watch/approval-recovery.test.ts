@@ -45,6 +45,7 @@ const approved = (source: WorkerSource) => {
   const db = new Database(':memory:');
   const files = new Map<string, string>();
   const held: IHeld = {
+    has: (name) => files.has(name),
     read: (name) => files.get(name)!, write: ({ name, text }) => { files.set(name, text); }, remove: (name) => { files.delete(name); },
   };
   const store = new SqliteCommentStore(db, held);

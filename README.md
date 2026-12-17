@@ -908,11 +908,22 @@ the reply text unchanged. To submit a correction, edit the file and run
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
-**Missing replies.** Every ten minutes, Comment watch asks again for a missing answer or worker report.
+**Missed Discord messages.** Once an hour, **Comment watch › Find comments** checks up to seven days of messages in
+each watched Discord channel and its active threads started by the bot. It skips messages from before the first
+read of each channel or thread. When you upgrade from a version that saved only the last read, the scan starts
+there. Discord must let the bot read the message. The same tag, mention and command rules apply on every pass.
+
+The scan skips messages already recorded or answered. It checks typed verdicts against the open plan and its
+requester, just as it does for new messages. It never reconstructs a closed plan or treats historical likes as new.
+
+**Missing replies.** Every ten minutes, **Comment watch › Request missing replies** asks again for a missing answer or worker report.
 It keeps asking after a restart and after a failed style check. The request keeps the original reply key and assignment.
 A lost delivery receipt retries the same request. A new reminder gets a new delivery ID. A draft waiting to post
 stays with Post reply. A posted answer, a verified result or a Blocked report ends the wait for that turn.
-A reminder never authorizes another worker or makes a public post.
+Each reminder quotes the original request when available. Earlier versions discarded the text after delivery.
+A reminder never authorizes another worker. If three delivered reminders go unanswered for ten minutes each,
+**Comment watch › Post reply** posts one notice in the conversation. The 👀 stays, and reminders continue
+every ten minutes. The notice leaves the request open.
 
 Comment watch checks the current watch before queuing a reminder and again before sending it. For Google Docs,
 it skips resolved discussions and comments that no longer tag the agent. A reply to a later comment leaves an
@@ -992,8 +1003,9 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   feedback and keeps the thread open. Discord offers no atomic check of the last message and archive operation, so a
   message can race that final request.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
-  posted, with the flag rules; the workflow engine's own; the harness log, in a file of its own; and, until each is told or
-  posted, its words and each native or harness turn's receipt.
+  posted, with the flag rules, the workflow engine's database and the harness log. It keeps unanswered requests in
+  separate files until a reply lands. Delivery text and native or harness receipts stay until delivery, and drafts stay
+  until posted or returned to the agent.
 
 **One page, two answering daemons.** `@ozyman42/confluence-review-loop` also answers `@clanker` on Confluence pages, from the
 same account. A page watched by both gets two replies to each comment, so watch each page with one of them. Neither

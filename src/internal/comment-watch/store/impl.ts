@@ -13,12 +13,13 @@ import { overlongTitle } from '../title';
 import { replyDurations, threeLinesOf, type ReplyTimeline } from '../workflow/reply-timing';
 import { titleLengthFailure } from '../style';
 import { keyOf, replyId, targetKey } from '../key';
-import { ACKNOWLEDGEMENT, asAgents, isPlan, withoutTag } from '../protocol';
+import { ACKNOWLEDGEMENT, asAgents, DELAY_NOTICE, isPlan, withoutTag } from '../protocol';
+import { quoted } from '../message';
 import { updatesPlan } from '../source/discord-channel/approval';
 import { ACTIVE_POST } from './posts';
 import { CURRENT_REDRAFT } from './redrafts';
 import { approvalReminderMessage } from '../approval-reminders';
-import { DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
+import { DELAYED, DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
 import { AT_WORK, confirmsAssignment, isWorkerSource, laterFailure, progressRequestMessage, recoveryMessage, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
 import type { Delivery } from '../t3';
@@ -34,7 +35,7 @@ const replyKindsTable = (name: string) =>
   `${name} (id TEXT PRIMARY KEY REFERENCES comment_posts (id), kind TEXT NOT NULL CHECK (kind IN (${Object.keys(REPLY_KINDS).map((kind) => `'${kind}'`).join(', ')})))`;
 
 /** What a post is (`Purpose`), and 'edit': a "Done in" from before 0.15.0, which edited the acknowledgement. */
-const PURPOSES = ['reply', 'acknowledgement', 'progress', 'edit'] as const satisfies ReadonlyArray<Purpose | 'edit'>;
+const PURPOSES = ['reply', 'acknowledgement', 'progress', 'delay', 'edit'] as const satisfies ReadonlyArray<Purpose | 'edit'>;
 const UPDATE_KINDS = ['check-in', 'no update', 'blocked'] as const satisfies ReadonlyArray<UpdateKind>;
 const POST_COLUMNS = 'id, key, purpose, added_at, posting_at, there_before, posted_at, posted_post, posted_url, refused';
 
@@ -79,7 +80,7 @@ const SCHEMA = [
   )`,
   // A message gets one reply of each kind. A reply kept before 0.31.3 has no kind and limits none.
   `CREATE TABLE IF NOT EXISTS ${replyKindsTable('comment_reply_kinds')}`,
-  // The link to the plan pending when a comment was found, which its addendum names. Its event's file goes once it is told.
+  // The link to the plan pending when a comment was found. An addendum can still name it after the request file is gone.
   `CREATE TABLE IF NOT EXISTS comment_pending_plans (
     key TEXT PRIMARY KEY REFERENCES comments (key), plan_url TEXT NOT NULL
   )`,
@@ -138,8 +139,8 @@ const allowEveryReplyKind = (db: Database) => {
 };
 
 /**
- * Before this version a post was a reply or an acknowledgement. SQLite cannot change a table's CHECK, so the posts table is made
- * again allowing a check-in, with its rows in their order, in one transaction, as SQLite's ALTER TABLE page describes.
+ * SQLite cannot change a table's CHECK, so the posts table is made again allowing every purpose, including a delay notice,
+ * with its rows in their order, in one transaction, as SQLite's ALTER TABLE page describes.
  * Its index and the view that reads it are made again with it, and its trigger by `SqliteDispatch`, which runs next. Where
  * foreign keys are enforced, they are off while it is made, since the tables that refer to it keep their rows, and checked
  * before it commits.
@@ -205,6 +206,7 @@ const UPDATE_KIND = '(SELECT u.kind FROM comment_updates u WHERE u.id = p.id)';
  * Check style never judges them and no timing footer follows them. None where its words are an agent's.
  */
 const FIXED = `CASE WHEN p.purpose = 'acknowledgement' THEN 'fixed start message'
+  WHEN p.purpose = 'delay' THEN 'missing reply notice'
   WHEN ${UPDATE_KIND} = 'no update' THEN 'fixed check-in for a parent that gave no update' END`;
 /** Whether post `p` is an agent's words, which carry the timing footer as any reply does: a reply, or an update its parent reported. */
 const TIMED = `(p.purpose = 'reply' OR (p.purpose = 'progress' AND (${FIXED}) IS NULL))`;
@@ -276,6 +278,9 @@ export class SqliteCommentStore implements ICommentStore {
       reminderEvent: db.query<ReminderRow, [string]>(`${reminderEvent} WHERE c.key = ? AND c.found = 'queued'`),
       queuedReminder: db.query<ReminderRow, [string]>(`${reminderEvent} JOIN comment_reminders m ON m.key = c.key WHERE m.delivery = ? AND m.cancelled_at IS NULL`),
       reminder: db.query<Reminder, [number, string]>(REMINDER_DETAIL),
+      delayed: db.query<{ key: string }, [string]>(DELAYED),
+      closeNotice: db.query<{ id: string }, [string]>(`UPDATE comment_posts SET refused = 'already answered'
+        WHERE key = ? AND purpose = 'delay' AND posted_at IS NULL AND refused IS NULL RETURNING id`),
       keepReminder: db.query<null, [string, string, number, number]>('INSERT INTO comment_reminders(delivery,key,sequence,since) VALUES(?,?,?,?)'),
       exclusiveRun: db.query<{ key: string }, [string]>(`SELECT r.key FROM comment_runs r JOIN comment_dispatches d ON d.delivery = r.delivery
         JOIN comment_routes route ON route.key = r.key JOIN comment_conversations a ON route.conversation = a.conversation
@@ -371,7 +376,8 @@ export class SqliteCommentStore implements ICommentStore {
       withdraw: db.query<null, [string, string, number, number]>(`INSERT INTO comment_withdrawals (delivery, key, whole, withdrawn_at)
         VALUES (?, ?, ?, ?) ON CONFLICT (delivery, key) DO UPDATE SET whole = excluded.whole`),
       told: db.query<null, [number, string]>('UPDATE comment_deliveries SET told_at = ? WHERE id = ? AND told_at IS NULL'),
-      keysTold: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE delivery = ?'),
+      releaseRequests: db.query<{ key: string }, [string]>(`SELECT c.key FROM comments c WHERE c.delivery = ?
+        AND (c.kind = 'plan rejected' OR c.key IN (${ANSWERED}) OR EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key))`),
       worker: db.query<Worker & { readonly claimed_at: number | null; readonly verified_post: string | null }, [string]>('SELECT * FROM discord_attempts WHERE key = ? ORDER BY attempt DESC LIMIT 1'),
       // When an attempt's worker turn started: its Claim, or the report of the later turn that reopened it.
       turnStart: db.query<{ claimed_at: number | null }, [string, number]>('SELECT claimed_at FROM discord_attempts WHERE key = ? AND attempt = ?'),
@@ -630,12 +636,15 @@ export class SqliteCommentStore implements ICommentStore {
       this.db.transaction(() => {
         for (const key of keys) this.sql.withdraw.run(id, key, Number(whole), at);
       }).immediate();
-      if (whole) this.releaseDelivery(id);
+      if (whole) {
+        for (const key of keys) this.held.remove(heldEvent(key));
+        this.releaseDelivery(id);
+      }
     });
   }
 
   private releaseDelivery(id: string) {
-    for (const { key } of this.sql.keysTold.all(id)) this.held.remove(heldEvent(key));
+    for (const { key } of this.sql.releaseRequests.all(id)) this.held.remove(heldEvent(key));
     for (const { id: post } of this.sql.sentBackTold.all(id)) this.held.remove(heldPost(post));
     this.held.remove(heldMessage(id));
   }
@@ -643,7 +652,7 @@ export class SqliteCommentStore implements ICommentStore {
   *recordTold({ id, at }: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record a delivery', () => {
       this.sql.told.run(at, id);
-      // It is told: their words are kept no longer.
+      // Discard the batch and any returned drafts. Each unanswered request stays available for its own reminders.
       this.releaseDelivery(id);
     });
   }
@@ -824,13 +833,32 @@ export class SqliteCommentStore implements ICommentStore {
           `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence.`,
         ].join('\n');
       const reasons = due.reasons === null ? [] : decodePosts(due.reasons);
-      const text = [request, ...reasons, ...(due.refusal === null ? [] : [due.refusal])].join('\n');
+      // Older releases deleted the request at Tell. Their reminders still have the link and original delivery ID.
+      const words = this.held.has(heldEvent(key)) ? ['Original request:', quoted(decodeEvent(this.held.read(heldEvent(key))).text)] : [];
+      const text = [request, ...words, ...reasons, ...(due.refusal === null ? [] : [due.refusal])].join('\n');
+      // The third confirmed reminder has had its full interval to receive a response. The fourth and later prompts continue.
+      if (this.sql.delayed.get(key)) {
+        const id = keyOf({ of: key, id: 'delay' });
+        if (!this.sql.post.get(id)) {
+          this.held.write({ name: heldPost(id), text: asAgents({ text: DELAY_NOTICE, opening: event.opening, tag: tag ?? '' }) });
+          this.sql.addPost.run(id, key, 'delay', now);
+        }
+      }
       this.sql.prepare.run(delivery, due.target_key, event.target, now);
       this.sql.keepReminder.run(delivery, key, due.sequence, due.since);
       this.dispatch.claim(delivery);
       this.held.write({ name: heldMessage(delivery), text: tag ? withoutTag({ text, tag }) : text });
       return Option.some({ target: due.target_key, delivery });
     }).immediate());
+  }
+
+  *delayNotice(key: string, sources: ReminderSources): Effect.fn.Return<'post' | 'wait' | 'obsolete', WatchStoreError> {
+    return yield* this.attempt('recheck the missing reply', () => {
+      const event = this.sql.reminderEvent.get(key);
+      if (!event || !this.sql.delayed.get(key)) return 'obsolete' as const;
+      // After a restart the source may still be waiting for its first successful listing.
+      return acceptsReminder(sources, event) ? 'post' as const : 'wait' as const;
+    });
   }
 
   *cancelObsoleteReminder({ id, now, sources }: Parameters<ICommentStore['cancelObsoleteReminder']>[0]) {
@@ -957,7 +985,12 @@ export class SqliteCommentStore implements ICommentStore {
 
   *recordPosted(input: { readonly id: string; readonly post: string; readonly url: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record a post', () => {
+      const row = this.sql.post.get(input.id);
       this.sql.posted.run(input.at, input.post, input.url, input.id);
+      if (row?.purpose === 'reply' || row?.purpose === 'edit') {
+        this.held.remove(heldEvent(row.key));
+        for (const notice of this.sql.closeNotice.all(row.key)) this.held.remove(heldPost(notice.id));
+      }
       this.held.remove(heldPost(input.id));
     });
   }

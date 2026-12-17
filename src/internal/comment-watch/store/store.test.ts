@@ -21,7 +21,7 @@ const source = { id: 's', settings };
 const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false, conversation: 'one' })), settles: [], watched: [place], notes: [] });
 const setUp = () => {
   const files = new Map<string, string>();
-  const held: IHeld = { write: ({ name, text }) => { files.set(name, text); }, read: (name) => { const t = files.get(name); if (t === undefined) throw new Error(`no ${name}`); return t; }, remove: (name) => { files.delete(name); } };
+  const held: IHeld = { has: (name) => files.has(name), write: ({ name, text }) => { files.set(name, text); }, read: (name) => { const t = files.get(name); if (t === undefined) throw new Error(`no ${name}`); return t; }, remove: (name) => { files.delete(name); } };
   const db = new Database(':memory:');
   return { db, held, files, store: new SqliteCommentStore(db, held) };
 };
@@ -408,7 +408,7 @@ test("a reply sent back leaves the posts to make, waits for its target's next de
   // In one delivery, it is in no other.
   expect(fails(() => store.prepare({ target: A, events: [], sentBack: [id], message: 'again', at: 7 }))).toBe(true);
   run(() => store.recordTold({ id: delivery.id, at: 8 }));
-  expect([...files.keys()]).toEqual([]);
+  expect([...files.keys()]).toEqual(['event-a.json']);
   expect(run(() => store.toDeliver())).toEqual([]);
 });
 
@@ -829,6 +829,16 @@ test('a delivered comment stays due through silence and restart, and a late answ
     const before = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
     expect(before.id).toBe(prompt.delivery);
     expect(before.message).toContain(original.id);
+    expect(before.message).toContain('> the words of a');
+    const notices = run(() => reopened.toPost(now));
+    expect(notices).toHaveLength(index === 4 ? 1 : 0);
+    if (index === 4) {
+      const id = notices[0]!;
+      expect(run(() => reopened.post({ id, now }))).toMatchObject({ purpose: 'delay', timed: false, fixed: 'missing reply notice' });
+      run(() => reopened.recordPosted({ id, post: 'notice', url: 'link', at: now }));
+      expect(reopened.isAnswered('a')).toBeFalse();
+      expect(reopened.unansweredComments('s')).toHaveLength(1);
+    }
     expect(run(() => reopened.deliveryEvents(before.id)).map((e) => e.key)).toEqual(['a']);
     if (index < 5) {
       expect(run(() => reopened.cancelObsoleteReminder({ id: before.id, now, sources: [source] }))).toBeFalse();
@@ -841,6 +851,56 @@ test('a delivered comment stays due through silence and restart, and a late answ
     run(() => reopened.recordPosted({ id, post: 'answer', url: 'link', at: now + 2 }));
     expect(pending(now + 86400)).toEqual([]);
   }
+});
+
+test('cancelled prompts do not count towards a notice and an answer overtaking the notice cancels it', () => {
+  const { store, files } = setUp();
+  take(store, listing('1', 'a', 'b'));
+  const original = run(() => store.prepare({ target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 1 }));
+  run(() => store.recordTold({ id: original.id, at: 2 }));
+  const ask = (now: number) => Option.getOrThrow(run(() => store.remind({ key: 'a', sources: [source], now })));
+  const stale = ask(602);
+  expect(run(() => store.cancelObsoleteReminder({ id: stale.delivery, now: 603, sources: [] }))).toBeTrue();
+  for (const now of [604, 1204, 1804]) {
+    const prompt = ask(now);
+    expect(Option.getOrThrow(run(() => store.untold(prompt.target))).message).not.toContain('the words of b');
+    run(() => store.recordTold({ id: prompt.delivery, at: now }));
+    expect(run(() => store.toPost(now))).toEqual([]);
+  }
+  ask(2404);
+  const [notice] = run(() => store.toPost(2404));
+  expect(notice).toBeDefined();
+  const reply = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'answered', at: 2405 }));
+  run(() => store.recordPosted({ id: reply, post: 'answer', url: 'link', at: 2406 }));
+  expect(run(() => store.toPost(2407))).toEqual([]);
+  expect(files.has('event-a.json')).toBeFalse();
+  expect(files.has('event-b.json')).toBeTrue();
+});
+
+test('a fresh worker report resets unanswered reminders without repeating the start or completing the plan', () => {
+  const { store, db } = approvedPlan();
+  const sources = [{ id: 'discord' }];
+  const remind = (now: number) => {
+    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'p', now, sources })));
+    const pending = Option.getOrThrow(run(() => store.untold(prompt.target)));
+    expect(pending.message).toContain('> the words of p');
+    run(() => store.recordTold({ id: pending.id, at: now }));
+  };
+  remind(APPROVED_AT + 600);
+  claimed(store);
+  for (const n of [1, 2, 3]) {
+    remind(CLAIM_AT + n * 600);
+    expect(run(() => store.toPost(CLAIM_AT + n * 600))).toEqual([]);
+  }
+  remind(CLAIM_AT + 2400);
+  expect(run(() => store.delayNotice('p', sources))).toBe('post');
+  expect(run(() => store.delayNotice('p', []))).toBe('wait');
+  const now = CLAIM_AT + 2401;
+  expect(report(store, workerIs('running'), now)).toHaveProperty('id');
+  expect(run(() => store.delayNotice('p', sources))).toBe('obsolete');
+  expect(db.query('SELECT purpose FROM comment_posts ORDER BY rowid').all()).toEqual([{ purpose: 'acknowledgement' }, { purpose: 'delay' }]);
+  expect(db.query('SELECT * FROM comment_completions').all()).toEqual([]);
+  expect(run(() => store.remindersDue(now + 600, sources))).toEqual(['p']);
 });
 
 test('a live answer can stop a legacy reminder until a draft for that key needs correction', () => {
@@ -869,6 +929,8 @@ test('old final style refusals recover with reasons and no held files, but withd
   const original = run(() => store.prepare({ target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 2 }));
   run(() => store.withdraw({ id: original.id, keys: ['b'], whole: false, at: 3 }));
   run(() => store.recordTold({ id: original.id, at: 4 }));
+  expect(held.has('event-b.json')).toBeFalse();
+  held.remove('event-a.json'); // Simulate a request delivered by a version that discarded its text.
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fragment', at: 5 }));
   run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['write a full sentence'] }, at: 8 }));
   const reopened = new SqliteCommentStore(db, held);

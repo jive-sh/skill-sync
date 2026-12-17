@@ -422,8 +422,10 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(t3.faults.length).toBe(18);
   }, 60_000);
 
-  test(`${name}: the words of what was delivered are kept no longer`, async () => {
-    const { folder } = await asked();
+  test(`${name}: only the request remains until the agent answers`, async () => {
+    const { folder, key, watch } = await asked();
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([`event-${key}.json`]);
+    expect(await give(watch, key, ANSWER)).toHaveProperty('posted');
     expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
   }, 60_000);
 
@@ -554,8 +556,8 @@ for (const { name, make, fromBefore } of PLACES) {
     const told = t3.woken.at(-1)!.message;
     expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - ${FRAGMENT}\nAs with any reply, the redraft can suggest a title again with "threadTitle".\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
     expect(told).toContain('Use at most 2 sentences per bullet.');
-    // Its words are kept only until its thread is told.
-    expect(fs.readdirSync(watchHeld(folder))).toEqual([]);
+    // The rejected draft is gone. The request still waits for its answer.
+    expect(fs.readdirSync(watchHeld(folder))).toEqual([`event-${key}.json`]);
     expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('these words were sent back to drafting already: Bullet 2') });
     const correction = '- Rename it.\n- The Discord test passed.';
     expect(await give(watch, key, correction)).toMatchObject({ posted: expect.any(String) });

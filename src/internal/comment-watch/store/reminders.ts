@@ -34,7 +34,7 @@ const UNANSWERED = `SELECT c.key, d.told_at AS since FROM comments c JOIN commen
  * even on older databases where no draft file or experiment run survives.
  */
 const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDERS})
-  SELECT c.key, c.source, c.target_key, c.delivery AS original,
+  SELECT c.key, c.source, c.target_key, c.delivery AS original, request.since AS reported,
     MAX(request.since,
       COALESCE((SELECT MAX(MAX(s.checked_at, COALESCE(d.told_at,0))) FROM comment_posts p
         JOIN comment_post_styles s ON s.id = p.id LEFT JOIN comment_deliveries d ON d.id = s.delivery
@@ -60,6 +60,14 @@ export const OBSOLETE_REMINDER = `UPDATE comment_reminders AS r SET cancelled_at
     SELECT 1 FROM (${WAITING}) waiting WHERE waiting.key = r.key AND waiting.since = r.since)
     AND NOT EXISTS (SELECT 1 FROM comment_deliveries d WHERE d.id = r.delivery AND d.told_at IS NOT NULL)
   RETURNING key`;
+
+/** Three reminders actually delivered since the last response. Cancelled deliveries and older worker turns do not count. */
+export const DELAYED = `SELECT waiting.key FROM (${WAITING}) waiting WHERE waiting.key = ?1
+  AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = waiting.key AND p.purpose IN ('reply','edit') AND p.posted_post IS NOT NULL)
+  AND (SELECT COUNT(*) FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
+    WHERE r.key = waiting.key AND r.cancelled_at IS NULL AND d.told_at IS NOT NULL
+      AND r.since >= waiting.reported AND NOT EXISTS (SELECT 1 FROM comment_post_styles s JOIN comment_posts p ON p.id = s.id
+        WHERE p.key = waiting.key AND s.checked_at > r.since)) >= 3`;
 
 export const REMINDER_DETAIL = `SELECT due.*,
     (SELECT COALESCE(MAX(r.sequence),0) + 1 FROM comment_reminders r WHERE r.key = due.key) AS sequence,

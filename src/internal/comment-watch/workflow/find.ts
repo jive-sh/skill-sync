@@ -33,7 +33,11 @@ export const defineFind = (deps: {
 
   /** One source read and taken, and 👀 shown for what it holds. */
   const readSource = (source: ICommentSource) => Effect.gen(function* () {
-    const listing = yield* source.newSince(yield* deps.store.cursorOf(source.id), () => deps.store.unansweredComments(source.id));
+    // The history pass shares the listing's cursor and verdicts. A failed transaction advances neither clock.
+    const now = deps.now();
+    const listing = yield* source.newSince(yield* deps.store.cursorOf(source.id), () => deps.store.unansweredComments(source.id), {
+      now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, known: (key) => deps.store.isQueued(key),
+    });
     const taken = yield* deps.store.take({ source: source.id, listing, classify: classify({ source, store: deps.store }), at: deps.now() });
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({

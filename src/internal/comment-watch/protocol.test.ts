@@ -131,6 +131,7 @@ test.each([
   { text: '...', agents: true, eyes: false, receipt: true },
   { text: ' ... \n', agents: true, eyes: false, receipt: true },
   { text: '🤖: 👀', agents: true, eyes: true, receipt: true },
+  { text: '🤖: https://example.invalid/1 I’m still waiting for a reply after three reminders. I’ll keep asking until I get one.', agents: true, eyes: false, receipt: true },
   { text: '🤖: ...', agents: true, eyes: false, receipt: false },
   { text: '....', agents: false, eyes: false, receipt: false },
   { text: '... and more', agents: false, eyes: false, receipt: false },

@@ -67,8 +67,10 @@ export const afterOpening = (text: string): string => {
 /** Whether a post is this watch's 👀 reply: one only it posts, and deletes. */
 export const isEyes = (text: string): boolean => afterOpening(text).trim() === EYES;
 
-/** Whether a post only says that a comment was received, by this watch or another automation: no answer to it. */
-export const isReceipt = (text: string): boolean => isEyes(text) || text.trim() === SEEN_ELSEWHERE;
+export const DELAY_NOTICE = 'I’m still waiting for a reply after three reminders. I’ll keep asking until I get one.';
+
+/** Neither a receipt nor a delay notice answers a question or changes which plan a verdict addresses. */
+export const isReceipt = (text: string): boolean => isEyes(text) || text.trim() === SEEN_ELSEWHERE || afterOpening(text).trim() === DELAY_NOTICE;
 
 /**
  * Whether a post is a plan. A plan is its own reply, starting **Plan**; a line starting so further down counts too, since an

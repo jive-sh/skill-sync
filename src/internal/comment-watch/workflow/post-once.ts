@@ -55,6 +55,12 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
       yield* store.recordPosted({ id, post: landed.post, url: landed.url, at: now() });
       return { outcome: 'already there', post: landed.post, url: landed.url, why: 'an earlier try posted it' };
     }
+    if (post.purpose === 'delay') {
+      const decision = yield* store.delayNotice(post.event.key, deps.sources);
+      if (decision === 'obsolete') return yield* refused('the response is no longer overdue');
+      if (decision === 'wait') return held('the current watch has not confirmed this request');
+      if (source.authorize) yield* source.authorize(post.event);
+    }
     yield* store.recordPosting({ id, thereBefore: same.map((p) => p.post), at: now() });
     const made = yield* pipe(
       Effect.gen(() => prepared === undefined || footer === '' ? source.reply(post.event, text) : prepared.send(text)),

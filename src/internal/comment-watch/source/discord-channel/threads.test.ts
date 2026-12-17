@@ -108,6 +108,136 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
 
 // ------------------------------------------------------------------------------------------------------------- tests
 
+test('hourly history recovers only explicitly addressed, unanswered messages within the watch, once', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const setup = sourceOn(discord);
+  const { asked } = await answered({ discord, source: setup, cursor: (await list(setup, null)).cursor, text: 'old root', reply: '🤖: - Done.' });
+  discord.say({ text: '@clanker before watching the channel' });
+  discord.say({ channel: asked, text: '@clanker before watching the thread' });
+  const old = discord.say({ by: BOT_AUTHOR, channel: asked, text: '🤖: - An earlier answer.' });
+  discord.react({ message: old, by: ALEX, emoji: '👍' });
+  let now = messageTime;
+  const { find, folder, watch, told } = await watching(discord, new FakeJev(), scratch('history'), () => now);
+  // The first pass advances both cursors without being able to see the tags.
+  discord.readsEveryMessage = false;
+  const root = discord.say({ text: '@clanker missed channel question' });
+  const follow = discord.say({ channel: asked, text: '@clanker missed follow-up' });
+  const done = discord.say({ channel: asked, text: '@clanker already answered' });
+  discord.say({ channel: asked, text: '🤖: - Answer.', by: BOT_AUTHOR, replyTo: done });
+  discord.say({ channel: asked, text: 'Someone else?' });
+  discord.say({ channel: asked, text: 'clanker COMPLETE' });
+  discord.say({ channel: asked, text: 'clanker APPROVED' });
+  for (let i = 0; i < 105; i++) discord.say({ text: 'untagged' });
+  const last = discord.say({ text: '@clanker second page' });
+  await find();
+  discord.readsEveryMessage = true;
+  now += 3599;
+  await find();
+  expect(told.woken).toHaveLength(0);
+  now++;
+  await find();
+  const expected = [root, follow, last].sort();
+  const found = () => rows<{ post: string }>(folder, 'SELECT post FROM comments ORDER BY post').map((r) => r.post);
+  expect(found()).toEqual(expected);
+  await until('recovered delivery', () => told.woken.length > 0);
+  await idle(watch, 'Deliver comments');
+  for (const id of expected) expect(discord.message(id)!.bot_reactions.has('👀')).toBeTrue();
+  now += 3600;
+  await find();
+  expect(found()).toEqual(expected);
+  expect([...told.keys()].sort()).toEqual([commentKey({ channel: asked, message: follow }),
+    ...[root, last].map((message) => commentKey({ channel: CHANNEL.id, message }))].sort());
+}, 60_000);
+
+test('a delay notice leaves 👀 and reminders in place until the answer arrives', async () => {
+  const discord = new FakeDiscord();
+  let now = messageTime;
+  const { watch, source, find, reply, told, folder } = await watching(discord, new FakeJev(), scratch('delay'), () => now);
+  const root = discord.say({ text: `<@${BOT.id}> Where is the build?` });
+  const key = commentKey({ channel: CHANNEL.id, message: root });
+  await find();
+  await until('the first delivery', () => told.woken.length === 1);
+  await idle(watch, 'Deliver comments');
+  const eyes = () => discord.message(root)!.bot_reactions.has('👀');
+  for (let i = 1; i <= 5; i++) {
+    now += 600;
+    await watch.remind();
+    await until('the next reminder', () => told.woken.length === i + 1);
+    await idle(watch, 'Request missing replies');
+    await idle(watch, 'Deliver comments');
+    expect(told.woken.at(-1)!.message).toContain('Where is the build?');
+    await watch.post();
+    if (i === 4) await until('the notice', () => discord.posted.length === 1);
+    await idle(watch, 'Post reply');
+    await find();
+    expect(discord.posted).toHaveLength(i < 4 ? 0 : 1);
+    expect(eyes()).toBeTrue();
+    expect(watch.store.isAnswered(key)).toBeFalse();
+  }
+  expect(discord.messagesIn(root).filter((m) => m.type === 0).map((m) => m.content)).toEqual([
+    '🤖: I’m still waiting for a reply after three reminders. I’ll keep asking until I get one.',
+  ]);
+  expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  expect(await reply(key, '- The build is in the queue.')).toHaveProperty('posted');
+  now += 3600;
+  await find();
+  expect(eyes()).toBeFalse();
+  expect(await run(() => watch.store.remindersDue(now, [source]))).toEqual([]);
+  expect(discord.posted).toHaveLength(2);
+}, 60_000);
+
+test('an unavailable history page leaves new deliveries intact and the next sweep recovers the gap', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const first = await list(source, null);
+  const missed = discord.say({ text: '@clanker missing' });
+  const through = await list(source, first.cursor);
+  discord.readsEveryMessage = true;
+  const fresh = discord.say({ text: '@clanker new' });
+  discord.faults.push({ on: (r) => r.url.endsWith(`/channels/${missed}`), does: 'unreachable' });
+  const sweep = (cursor: string, now: number) => run(() => source.newSince(Option.some(cursor), () => [], {
+    now, since: now - 7 * 86400, dueBefore: now - 3600, known: (key) => key === commentKey({ channel: CHANNEL.id, message: fresh }),
+  }));
+  const failed = await sweep(through.cursor, messageTime);
+  expect(failed.events.map((e) => e.event.post)).toEqual([fresh]);
+  expect(failed.notes.join(' ')).toContain('could not be read');
+  const retried = await sweep(failed.cursor, messageTime + 3600);
+  expect(retried.events.map((e) => e.event.post)).toEqual([missed]);
+});
+
+test('the seven-day cutoff excludes older messages even if the first read was earlier', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const first = await list(source, null);
+  discord.say({ text: '@clanker an old question' });
+  const passed = await list(source, first.cursor);
+  discord.readsEveryMessage = true;
+  const later = await run(() => source.newSince(Option.some(passed.cursor), () => [], {
+    now: messageTime + 8 * 86400, since: messageTime + 86400, dueBefore: messageTime + 7 * 86400, known: () => false,
+  }));
+  expect(later.events).toEqual([]);
+});
+
+test.each(['requester', 'other', 'edited', 'replaced'])('a missed typed approval uses the open plan and its original requester (%s)', async (scenario) => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const { asked, reply, cursor } = await answered({ discord, source, cursor: (await list(source, null)).cursor,
+    text: 'dates', reply: '🤖: **Plan**\n- I will show dates.' });
+  const noted = await list(source, cursor);
+  const verdict = discord.say({ channel: asked, text: 'clanker APPROVED', replyTo: reply.post, ping: false, by: scenario === 'other' ? SAM : ALEX });
+  const passed = await list(source, noted.cursor);
+  expect(passed.events).toEqual([]);
+  if (scenario === 'edited') discord.message(reply.post)!.content = '🤖: **Plan**\n- I will hide dates.';
+  if (scenario === 'replaced') discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will replace dates.' });
+  discord.readsEveryMessage = true;
+  const reread = await run(() => sourceOn(discord).newSince(Option.some(passed.cursor), () => [], {
+    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, known: () => false,
+  }));
+  expect(reread.events.map(({ event }) => [event.kind, event.post])).toEqual(scenario === 'requester' ? [['plan approved', verdict]] : []);
+  expect((await list(sourceOn(discord), reread.cursor)).events).toEqual([]);
+});
+
 /** 👀 and the request at 3 s, the draft at 15 s, sent at 21 s: Read, Waiting, Agentic and posting (6 s) add up to Total. */
 const footer = '**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 12s\n**Total**: 21s';
 

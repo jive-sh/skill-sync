@@ -230,6 +230,12 @@ export class DiscordApi {
   }
 }
 
+/** Discord stores milliseconds since 2015 above the low 22 bits. An exclusive read after this ID includes the cutoff. */
+export const snowflakeBefore = (unixSeconds: number): string => {
+  const ms = BigInt(Math.floor(unixSeconds * 1000)) - 1_420_070_400_000n;
+  return ms <= 0n ? '0' : String((ms << 22n) - 1n);
+};
+
 /** Snowflakes in the order they were made. Pure. */
 export const compareSnowflakes = (a: string, b: string): number => {
   const difference = BigInt(a) - BigInt(b);

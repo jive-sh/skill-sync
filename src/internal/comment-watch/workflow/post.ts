@@ -114,6 +114,7 @@ export const definePost = (deps: {
     // A replay can still read a final refusal recorded by a release that limited redrafts.
     if (checked.verdict === 'not posted') return { item: picked.value, outcome: `not posted: ${checked.reasons.join('; ')}`, finished: false, blocked: checked.reasons.join('; ') };
     const made = yield* orRest(POST.run(postOnce(deps)(picked.value)));
+    if (made.outcome === 'held') deps.rests(picked.value);
     const finished = made.outcome === 'posted' || made.outcome === 'already there';
     if (finished) yield* NOTICES.run(removeNotices(picked.value));
     return { item: picked.value, outcome: `${made.outcome}${made.why === '' ? '' : `: ${made.why}`}`, finished, blocked: made.outcome === 'refused' ? made.why : null };

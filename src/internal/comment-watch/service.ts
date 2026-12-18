@@ -33,6 +33,7 @@ import { SubprocessAcpClient } from './harness/acp';
 import { AgentHarness } from './harness/impl';
 import { SqliteHarnessLog } from './harness/log';
 import { heldIn } from './held';
+import type { CommentNotice } from './notice';
 import { Recent } from './recent';
 import { commentWatchPlatform } from './platform';
 import { harnessFolder, harnessLog, t3File, watchDatabase, watchEngineDatabase, watchFolder, watchHeld } from './paths';
@@ -220,6 +221,10 @@ export const makeCommentWatch = (input: {
 
   return {
     platform, store, runtime, reply,
+    receive: async (notice: CommentNotice) => {
+      if (stopped) throw new Error('watch stopped');
+      await whileRunning(() => runtime.runPromise(watch.receive(notice)));
+    },
     /** The flag rules, for `skill-sync flag show`. */
     flags: async (): Promise<ReadonlyArray<ShownFlag>> => (await Effect.runPromise(Effect.gen(() => rules.rules()))).map(shown),
     /** Makes a change `skill-sync flag` asks for; new conversations follow it from their next evaluation, with no restart. */
@@ -257,6 +262,7 @@ export type Replied = { readonly posted: string } | { readonly waiting: string }
 export interface CommentWatch {
   /** Why it watches nothing, in a line; none where it watches something. */
   readonly notWatching: string | null;
+  readonly receive?: (notice: CommentNotice) => Promise<void>;
   readonly watching: () => Promise<Watching>;
   readonly stop?: () => Promise<void>;
   readonly reply: (words: { readonly key: string; readonly text: string }) => Promise<Replied>;
@@ -396,6 +402,7 @@ export const startCommentWatch = async (input: {
       for (const timer of timers) clearTimeout(timer);
       await watch.stop();
     },
+    receive: watch.receive,
     reply: watch.reply,
     flags: watch.flags,
     changeFlag: watch.changeFlag,

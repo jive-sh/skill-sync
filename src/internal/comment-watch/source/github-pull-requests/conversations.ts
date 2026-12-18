@@ -38,7 +38,7 @@ export interface Conversations {
   /** Each discussion's Done and first post, whose 🎉 every poll reads: a reaction doesn't change its pull request's `updatedAt`. */
   readonly settling: ReadonlyArray<string>;
   /** Each comment for the agent, and whether it shows this account's 👀. */
-  readonly eyes: ReadonlyArray<{ readonly subject: string; readonly key: string; readonly shown: boolean }>;
+  readonly eyes: ReadonlyArray<{ readonly subject: string; readonly key: string; readonly shown: boolean; readonly messageAt: number }>;
   /** Plans with no 👍 or 👎 yet, whose reactions every poll reads. */
   readonly openPlans: ReadonlyArray<string>;
 }
@@ -132,7 +132,7 @@ export const readConversations = (input: {
           opening: opening(post), acknowledgementLine: null,
           ...feedbackFields({ words: post.body, tag: input.tag, pendingPlan: Option.map(reading.pendingPlan, (plan) => plan.body) }),
         } });
-        eyes.push({ subject: post.id, key: keyOf({ of: 'github', id: post.id }), shown: (post.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
+        eyes.push({ subject: post.id, messageAt: at(post.time) / 1000, key: keyOf({ of: 'github', id: post.id }), shown: (post.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
       }
       // Every plan of the account's without a verdict of its own yet is read again each poll, for one given later.
       for (const e of entries) {

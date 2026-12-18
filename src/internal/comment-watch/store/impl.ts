@@ -84,6 +84,9 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_pending_plans (
     key TEXT PRIMARY KEY REFERENCES comments (key), plan_url TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS comment_notices (id TEXT PRIMARY KEY, processed REAL NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS comment_discovery (key TEXT PRIMARY KEY, platform TEXT NOT NULL, fallback INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS comment_early_reads (key TEXT PRIMARY KEY, message_at REAL NOT NULL, eyes_at REAL NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comment_reads (
     key TEXT PRIMARY KEY REFERENCES comments (key), message_at REAL NOT NULL, eyes_at REAL NOT NULL
   )`,
@@ -279,6 +282,19 @@ export class SqliteCommentStore implements ICommentStore {
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
     const reminderEvent = `SELECT ${of}, (${LEGACY_COMMENT}) AS legacy FROM comments c`;
     this.sql = {
+      processed: db.query<{ id: string }, [string]>('SELECT id FROM comment_notices WHERE id = ?'),
+      notice: db.query('INSERT OR IGNORE INTO comment_notices VALUES (?, ?)'),
+      discover: db.query('INSERT OR IGNORE INTO comment_discovery VALUES (?, ?, ?)'),
+      early: db.query('INSERT OR IGNORE INTO comment_early_reads VALUES (?, ?, ?)'),
+      earlyRead: db.query<{ message_at: number; eyes_at: number }, [string]>('SELECT * FROM comment_early_reads WHERE key = ?'),
+      removeEarly: db.query('DELETE FROM comment_early_reads WHERE key = ?'),
+      origin: db.query<{ platform: string; fallback: number; assignment: string }, [string]>(`
+        SELECT d.platform, d.fallback, COALESCE(a.assignment, '${T3_VARIANT}') AS assignment FROM comment_discovery d
+        LEFT JOIN comment_routes cr ON cr.key = d.key LEFT JOIN comment_conversations a USING(conversation) WHERE d.key = ?`),
+      distribution: db.query<{ median: number; slowest: number }, [string]>(`
+        WITH readings AS (SELECT eyes_at - message_at AS seconds, row_number() OVER (ORDER BY eyes_at - message_at) AS n,
+          count(*) OVER () AS total FROM comment_reads JOIN comment_discovery USING(key) WHERE platform = ?)
+        SELECT avg(CASE WHEN n IN ((total + 1) / 2, (total + 2) / 2) THEN seconds END) AS median, max(seconds) AS slowest FROM readings`),
       read: db.query<null, [string, number, number]>('INSERT INTO comment_reads (key, message_at, eyes_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
       remindersDue: db.query<ReminderRow, [number]>(`${reminderEvent} JOIN (${DUE_REMINDERS}) due ON due.key = c.key ORDER BY due.since, c.key`),
       reminderEvent: db.query<ReminderRow, [string]>(`${reminderEvent} WHERE c.key = ? AND c.found = 'queued'`),
@@ -456,10 +472,17 @@ export class SqliteCommentStore implements ICommentStore {
     return Option.fromNullishOr((yield* this.attempt('read a cursor', () => this.sql.cursor.get(source)))?.cursor);
   }
 
-  *take(input: { readonly source: string; readonly listing: Listing; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
+  processed(id: string) { return this.sql.processed.get(id) !== null; }
+
+  earlyRead({ key, messageAt, eyesAt }: CommentRead) {
+    if (Number.isFinite(messageAt) && messageAt <= eyesAt) this.sql.early.run(key, messageAt, eyesAt);
+  }
+
+  *take(input: Parameters<ICommentStore['take']>[0]): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
     const { source, listing, classify, at } = input;
     const choices = yield* this.dispatch.choices(source, listing);
-    return yield* this.attempt('take a listing', () => this.db.transaction(() => {
+    const { pickup } = input;
+    const result = yield* this.attempt('take a listing', () => this.db.transaction(() => {
       const taken: string[] = [];
       for (const { event, ...listed } of listing.events) {
         if (this.sql.known.get(event.key) !== null) continue;
@@ -472,6 +495,9 @@ export class SqliteCommentStore implements ICommentStore {
         if (row !== null && found === 'queued') {
           if (route) this.dispatch.attach(source, event);
           taken.push(row.key);
+          if (pickup && route && event.kind !== 'reaction') {
+            this.sql.discover.run(event.key, pickup.platform, Number(pickup.fallback || pickup.key !== event.key));
+          }
           if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
           if (event.discordPlan !== undefined) this.sql.keepPendingPlan.run(row.key, event.discordPlan);
           this.settlements.place({ key: row.key, source, conversation: listed.conversation });
@@ -480,13 +506,33 @@ export class SqliteCommentStore implements ICommentStore {
       }
       for (const signal of listing.settles) this.settlements.capture({ source, signal, at });
       const kept = this.kept(source);
-      this.sql.moved.run(source, listing.cursor, at, JSON.stringify(listing.watched.map((read) => afterRead({ kept: kept.find((k) => k.id === read.id) ?? null, read, at }))));
+      if (pickup?.id) {
+        this.sql.notice.run(pickup.id, at);
+        this.db.query('UPDATE comment_sources SET cursor = ? WHERE source = ?').run(listing.cursor, source);
+      } else {
+        this.sql.moved.run(source, listing.cursor, at, JSON.stringify(listing.watched.map((read) => afterRead({ kept: kept.find((k) => k.id === read.id) ?? null, read, at }))));
+      }
       return taken;
     }).immediate());
+    for (const key of result) {
+      const origin = this.sql.origin.get(key);
+      if (origin?.fallback) yield* this.metrics.observeFallback(origin.platform);
+      const early = this.sql.earlyRead.get(key);
+      if (early) yield* this.recordRead({ key, messageAt: early.message_at, eyesAt: early.eyes_at });
+    }
+    return result;
   }
 
   *recordRead({ key, messageAt, eyesAt }: CommentRead): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt('record when the comment was read', () => this.sql.read.run(key, messageAt, eyesAt));
+    if (!Number.isFinite(messageAt) || !Number.isFinite(eyesAt) || messageAt > eyesAt) return;
+    const first = yield* this.attempt('record when the comment was read', () => this.sql.read.run(key, messageAt, eyesAt).changes);
+    if (!first) return;
+    this.sql.removeEarly.run(key);
+    const origin = this.sql.origin.get(key);
+    if (origin) {
+      const summary = this.sql.distribution.get(origin.platform)!;
+      yield* this.metrics.observeRead({ ...origin, fallback: !!origin.fallback, seconds: eyesAt - messageAt, ...summary });
+    }
   }
 
   *recordDispatch({ id, at, exclusive }: Parameters<ICommentStore['recordDispatch']>[0]): Effect.fn.Return<void, WatchStoreError> {
@@ -508,7 +554,7 @@ export class SqliteCommentStore implements ICommentStore {
     const { frozen, timing } = yield* this.attempt('record reply timing', () => this.db.transaction(() => {
       const first = this.sql.freezeTiming.run(at, id).changes === 1;
       const row = first ? this.sql.timeline.get(id) : null;
-      const frozen = row === null ? null : { assignment: row.assignment, reply: row.purpose === 'reply', durations: replyDurations(this.timelineOf(row)) };
+      const frozen = row === null ? null : { assignment: row.assignment, measured: this.sql.origin.get(row.key) !== null, reply: row.purpose === 'reply', durations: replyDurations(this.timelineOf(row)) };
       if (frozen !== null) {
         const { maybeRead, waiting, agentic, posting, total } = frozen.durations;
         this.sql.keepDurations.run(id, Option.getOrNull(maybeRead), waiting, agentic, posting, total, frozen.assignment);
@@ -516,7 +562,8 @@ export class SqliteCommentStore implements ICommentStore {
       return { frozen, timing: this.frozenTiming(id) };
     }).immediate());
     // The dispatch experiment measures replies: an update on a plan's work shows its footer, and is no sample.
-    if (frozen !== null && frozen.reply) yield* this.metrics.observeReply(frozen.assignment, frozen.durations);
+    if (frozen !== null && frozen.reply) yield* this.metrics.observeReply(frozen.assignment, frozen.measured
+      ? { ...frozen.durations, maybeRead: Option.none() } : frozen.durations);
     return timing;
   }
 

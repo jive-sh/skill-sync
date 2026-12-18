@@ -7,6 +7,9 @@ import type { HttpClient } from 'effect/http';
 import type { RepositoryAuthor } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
+import { keyOf } from '../../key';
+import { created, type Pickup } from '../../notice';
+import { verdictOfText } from '../../verdicts';
 import { isAgents, isOrder } from '../../protocol';
 import { readSettlement } from '../../settlement';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
@@ -75,9 +78,42 @@ export class GitHubPullRequestsSource implements ICommentSource {
     this.api = new HttpApi({ service: SERVICE, origin: ORIGIN, scheme: 'Bearer', headers: { accept: 'application/vnd.github+json', 'x-github-api-version': '2026-03-10', 'user-agent': 'comment-watch' }, ...deps });
   }
 
-  *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
     const was = Option.isNone(cursor) ? { since: {}, open: {} } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const spent: Spent = { cost: 0, remaining: null };
+    if (pickup) {
+      this.eyes = [];
+      const { notice } = pickup;
+      const empty = { events: [], settles: [], watched: [], notes: [], cursor: Option.getOrThrow(cursor) };
+      if (!this.repositories.some(repo => same(repo, notice.resource)) || !/^\d+$/.test(notice.conversation)) return empty;
+      const [owner, name] = notice.resource.split('/');
+      const candidate = yield* this.ask(q.CANDIDATE, { owner, name, number: Number(notice.conversation), id: notice.post }, spent);
+      const { repository, node, viewer } = yield* this.part(q.Candidate, candidate.data);
+      const pull = repository?.pullRequest;
+      if (!repository || !pull?.author || !node || node.id !== notice.post || String(repository.databaseId) !== notice.tenant ||
+          !same(repository.nameWithOwner, notice.resource) || repository.isArchived || pull.state !== 'OPEN' ||
+          !(node.url.startsWith(pull.url + '#') || node.url.startsWith(pull.url + '/'))) return empty;
+      const pair = this.set.pairs.find(p => same(p.repository, notice.resource) && same(p.author, pull.author!.login));
+      if (!pair) return empty;
+      const since = was.since[pairKey(pair)];
+      const at = created(node.submittedAt ?? node.createdAt);
+      if (!since || !(at >= created(since))) return empty;
+      const key = keyOf({ of: this.id, id: node.id });
+      const post = node.__typename === 'PullRequestReview' ? 'review:' + node.id :
+        (node.__typename === 'IssueComment' ? 'conversation:' : 'line:') + node.fullDatabaseId;
+      const words = { text: node.body, tag: this.set.tag };
+      if (isOrder(words) && verdictOfText(words) === null && pickup.eligible(key, post) &&
+          !node.reactionGroups?.some(g => g.content === 'EYES' && g.viewerHasReacted)) {
+        const done = yield* Effect.result(Effect.gen(() => this.ask(q.ADD_EYES, { id: node.id }, spent)));
+        if (Result.isSuccess(done)) pickup.seen(key, at);
+      }
+      const entries = yield* this.details([{ id: pull.id, pair: pairKey(pair), since, updatedAt: '' }], spent);
+      const valid = entries.filter(e => same(e.pull.repository.nameWithOwner, notice.resource) && e.pull.author &&
+        same(e.pull.author.login, pair.author) && e.pull.number === Number(notice.conversation));
+      const said = readConversations({ pulls: valid, me: viewer.login, tag: this.set.tag });
+      this.eyes = said.eyes;
+      return { ...empty, events: said.events.map(e => ({ ...e, before: false })), settles: said.settles };
+    }
     const plans = this.polled;
     const poll = q.pollQuery({ repositories: this.repositories, authors: this.authors, pairs: this.set.pairs, plans: plans.slice(0, q.PLANS_A_QUERY) });
     const asked = yield* this.ask(poll.query, poll.variables, spent);
@@ -152,19 +188,20 @@ export class GitHubPullRequestsSource implements ICommentSource {
     };
   }
 
-  *showReceived({ isQueued, isAnswered }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown> {
+  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
     // It shows from when it is queued until a reply to it is recorded; any other 👀 of this account's is left as it is.
     const changes = this.eyes.flatMap((e) => {
-      if (e.shown) return isAnswered(e.key) ? [{ subject: e.subject, eyes: false }] : [];
-      return isQueued(e.key) && !isAnswered(e.key) ? [{ subject: e.subject, eyes: true }] : [];
+      if (e.shown) return isAnswered(e.key) ? [{ ...e, eyes: false }] : [];
+      return isQueued(e.key) && !isAnswered(e.key) ? [{ ...e, eyes: true }] : [];
     });
     const failed: string[] = [];
-    for (const { subject, eyes } of changes) {
+    for (const { subject, eyes, key, messageAt } of changes) {
       const done = yield* Effect.result(Effect.gen(() => this.ask(eyes ? q.ADD_EYES : q.REMOVE_EYES, { id: subject }, { cost: 0, remaining: null })));
       if (Result.isFailure(done)) {
         failed.push(`👀 could not be ${eyes ? 'put on' : 'taken off'} a comment: ${done.failure.reason}`);
         continue;
       }
+      if (eyes && timing) yield* timing.record({ key, messageAt, eyesAt: timing.now() });
       // A reaction doesn't change its pull request's `updatedAt`, so it is not read again for this.
       for (const [pull, entry] of this.read) this.read.set(pull, { ...entry, pull: updated(entry.pull, subject, { eyes }) });
     }

@@ -26,6 +26,8 @@ import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { FlagChange } from "../internal/comment-watch/flags/interface";
 import { changeSettings, type WatchChange } from "../internal/comment-watch/settings";
+import { CommentNotice } from "../internal/comment-watch/notice";
+import { Schema as WireSchema } from "effect";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
 import { replaceSlackTokens, slackBotOf } from "../internal/comment-watch/source/slack-channel/bot";
 import { slackTokenFile } from "../internal/comment-watch/source/slack-channel/settings";
@@ -208,6 +210,15 @@ function connect(): void {
       return;
     }
     const message = JSON.parse(data) as HubToDaemon;
+    if (message.type === "commentEvent" && socket === ws && session === config && WireSchema.is(CommentNotice)(message)) {
+      void useWatch(async watch => {
+        if (!watch.receive) return;
+        await watch.receive(message);
+        if (socket === ws && session === config && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "commentAck", id: message.id } satisfies DaemonMessage));
+        }
+      }).catch(() => console.error("A comment notification could not be processed. The hub will retry it."));
+    }
     if (message.type === "prefs") applyPrefs(message.folders);
     if (message.type === "changed") void runCycle();
     if (message.type === "setLimit") setRefinementLimit(message);

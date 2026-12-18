@@ -9,6 +9,7 @@ import { Schema } from 'effect';
 
 const Post = Schema.Struct({
   postId: Schema.String,
+  createTime: Schema.optionalKey(Schema.String),
   content: Schema.optionalKey(Schema.String),
   deleted: Schema.optionalKey(Schema.Boolean),
   author: Schema.optionalKey(Schema.Struct({ displayName: Schema.optionalKey(Schema.String), me: Schema.optionalKey(Schema.Boolean), anonymous: Schema.optionalKey(Schema.Boolean) })),

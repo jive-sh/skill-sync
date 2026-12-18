@@ -35,6 +35,32 @@ const make = (input: { readonly discord?: FakeDiscord; readonly token?: string |
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
 const tried = <A, E>(effect: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.result(Effect.gen(effect)));
 const list = (source: DiscordChannelSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
+test('a Gateway wake validates the guild, bot, cursor and explicit mention before marking only that request', async () => {
+  const { discord, source } = make();
+  const old = discord.say({ text: '<@' + BOT.id + '> before the watch' });
+  const cursor = Option.some((await list(source, null)).cursor);
+  const chatter = discord.say({ text: 'just talking' });
+  const post = discord.say({ text: '<@' + BOT.id + '> please check' });
+  const seen: number[] = [];
+  const wake = (message: string, tenant = GUILD, bot = BOT.id) => run(() => source.newSince(cursor, undefined, undefined, {
+    notice: { type: 'commentEvent', platform: 'discord', bot, tenant, resource: CHANNEL.id, conversation: CHANNEL.id,
+      post: message, id: '1'.repeat(64), kind: 'comment', fallback: false },
+    eligible: () => true, seen: (_, messageAt) => { seen.push(messageAt); },
+  }));
+  await wake(post, 'other');
+  await wake(post, GUILD, 'other');
+  await wake(chatter);
+  await wake(old);
+  expect(seen).toEqual([]);
+  const read = await wake(post);
+  expect(read.events.map(e => e.event.post)).toEqual([post]);
+  expect(seen).toEqual([Date.parse(discord.message(post)!.timestamp!) / 1000]);
+  expect(discord.message(post)!.bot_reactions.has('👀')).toBe(true);
+  expect(discord.message(chatter)!.bot_reactions.size).toBe(0);
+  expect(discord.message(old)!.bot_reactions.size).toBe(0);
+  expect((await list(source, read.cursor)).events).toHaveLength(0);
+});
+
 /** The cursor of a channel read up to the message just before the documented page. */
 const beforeThePage = JSON.stringify({ after: { [CHANNEL.id]: '1582300000000000000' }, looking: [] });
 const link = (message: string) => `https://discord.com/channels/${GUILD}/${CHANNEL.id}/${message}`;

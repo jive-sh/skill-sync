@@ -146,6 +146,12 @@ export class SlackApi {
     return [...messages.values()].sort((a, b) => a.ts.localeCompare(b.ts));
   }
 
+  *message(at: Location) {
+    const result = yield* this.call({ method: 'reactions.get', query: { channel: at.channel, timestamp: at.message, full: 'true' },
+      schema: Schema.Struct({ ...Success, message: Schema.Struct({ ...Message.fields, reactions: Schema.optionalKey(Reactions) }) }) });
+    return result.message;
+  }
+
   *reactions(at: Location): Effect.fn.Return<typeof Reactions.Type, SourceFailure> {
     const result = yield* this.call({ method: 'reactions.get', query: { channel: at.channel, timestamp: at.message, full: 'true' }, schema: ReactionList });
     return result.message.reactions ?? [];

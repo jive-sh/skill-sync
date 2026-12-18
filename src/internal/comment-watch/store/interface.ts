@@ -206,7 +206,9 @@ export interface ICommentStore {
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once
    * or not at all. Gives the events it queued.
    */
-  take(input: { readonly source: string; readonly listing: Listing; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  take(input: { readonly source: string; readonly listing: Listing; readonly pickup?: { readonly id?: string; readonly key?: string; readonly platform: string; readonly fallback: boolean }; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  processed(id: string): boolean;
+  earlyRead(read: CommentRead): void;
   recordRead(read: CommentRead): Effect.fn.Return<void, WatchStoreError>;
   /** A source's listing failed: `why` for a record, `plain` for a person. Gives whether it had been working until now. */
   listingFailed(input: { readonly source: Taken; readonly why: string; readonly plain: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;

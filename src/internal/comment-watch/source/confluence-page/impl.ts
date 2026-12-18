@@ -7,6 +7,8 @@
  * `@ozyman42/confluence-review-loop` does, which answers `@clanker` from the same account.
  */
 import { Effect, Option, Result, Schema } from 'effect';
+import { created, type Pickup } from '../../notice';
+import { verdictOfText } from '../../verdicts';
 import { keyOf } from '../../key';
 import { isAgents, isForTheAgent } from '../../protocol';
 import { readSettlement } from '../../settlement';
@@ -75,18 +77,19 @@ export class ConfluencePageSource implements ICommentSource {
     this.settings = [this.place(set.pages.map((p) => ({ id: p.page, name: null, link: pageLink({ site: set.site, page: p.page }), missing: null, pulls: null, coveredBy: null })))];
   }
 
-  *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
     const was = Option.isNone(cursor) ? { pages: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const me = yield* this.me();
     const read: ReadPage[] = [];
     const entries: Array<NamedPlace['entries'][number]> = [];
     for (const { page } of this.set.pages) {
+      if (pickup && (pickup.notice.tenant !== this.set.site || pickup.notice.resource !== page || !was.pages.includes(page))) continue;
       const meta = yield* this.pageMeta(page);
       if (Option.isNone(meta)) {
         entries.push({ id: page, name: null, link: pageLink({ site: this.set.site, page }), missing: NOT_THERE, pulls: null, coveredBy: null });
         continue;
       }
-      read.push({ page, meta: meta.value, threads: yield* this.threads({ page, meta: meta.value }) });
+      read.push({ page, meta: meta.value, threads: pickup ? yield* this.changedThread({ page, meta: meta.value, me, pickup }) : yield* this.threads({ page, meta: meta.value }) });
       entries.push({ id: page, name: meta.value.title, link: pageWebLink({ site: this.set.site, page: meta.value }), missing: null, pulls: null, coveredBy: null });
     }
 
@@ -143,7 +146,7 @@ export class ConfluencePageSource implements ICommentSource {
       events,
       settles,
       // A page that could not be read was not read: what is on it when it can be is from before.
-      cursor: JSON.stringify({ pages: this.set.pages.map((p) => p.page).filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
+      cursor: pickup ? Option.getOrThrow(cursor) : JSON.stringify({ pages: this.set.pages.map((p) => p.page).filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
       watched: [this.place(entries)],
       notes: [
         `${read.length} page${read.length === 1 ? '' : 's'} read, ${threads} thread${threads === 1 ? '' : 's'}`,
@@ -156,7 +159,7 @@ export class ConfluencePageSource implements ICommentSource {
    * Shows 👀, the session account's reaction, on each queued comment until a reply to it is recorded, and takes it off once one
    * is. A 👀 on a comment never queued here is left alone: another automation on the account may have put it there.
    */
-  *showReceived({ isQueued, isAnswered }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown> {
+  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
     if (this.last === null) return { changed: 0, failed: [] };
     const { me } = this.last;
     const failed: string[] = [];
@@ -179,7 +182,13 @@ export class ConfluencePageSource implements ICommentSource {
         if (wanted === shown.success.has(post.id)) continue;
         const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: post.id, reacted: wanted })));
         if (Result.isFailure(done)) failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
-        else changed += 1;
+        else {
+          changed += 1;
+          const messageAt = created(post.createdAt);
+          if (wanted && timing && Number.isFinite(messageAt)) yield* timing.record({
+            key: keyOf({ of: this.id, id: page + '/' + post.id }), messageAt, eyesAt: timing.now(),
+          });
+        }
       }
     }
     return { changed, failed };
@@ -277,6 +286,35 @@ export class ConfluencePageSource implements ICommentSource {
     const meta = yield* this.pageMeta(page);
     if (Option.isNone(meta)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `page ${page}: ${NOT_THERE}`, status: 404, plain: NOT_THERE }));
     return meta.value;
+  }
+
+  private *changedThread(input: { page: string; meta: PageMeta; me: string; pickup: Pickup }): Effect.fn.Return<ReadonlyArray<PageThread>, SourceFailure> {
+    const { page, meta, me, pickup } = input;
+    const id = pickup.notice.post;
+    if (!/^\d+$/.test(id)) return [];
+    for (const location of ['inline', 'footer'] as const) {
+      const path = '/wiki/api/v2/' + location + '-comments/';
+      const item = yield* this.api.find(path + id + '?body-format=storage', Comment);
+      if (Option.isNone(item) || item.value.id !== id) continue;
+      const parent = item.value.parentCommentId;
+      const root = parent ? yield* this.api.find(path + encodeURIComponent(parent) + '?body-format=storage', Comment) : item;
+      if (Option.isNone(root) || root.value.pageId !== page || root.value.resolutionStatus === 'resolved' ||
+          (parent && parent !== root.value.id) || (item.value.pageId && item.value.pageId !== page)) return [];
+      const common = { site: this.set.site, location, root: root.value, fallbackLink: pageWebLink({ site: this.set.site, page: meta }) };
+      const candidate = threadOf({ ...common, replies: parent ? [item.value] : [] }).posts.find(p => p.id === id);
+      const key = keyOf({ of: this.id, id: page + '/' + id });
+      if (candidate && this.said({ posts: [candidate], me })[0]?.role === 'order' &&
+          verdictOfText({ text: candidate.text, tag: this.set.tag }) === null && pickup.eligible(key, id)) {
+        const shown = yield* this.eyesOn({ page, posts: [id] });
+        if (!shown.has(id)) {
+          const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: id, reacted: true })));
+          if (Result.isSuccess(done)) pickup.seen(key, created(candidate.createdAt));
+        }
+      }
+      const replies = yield* this.every(path + encodeURIComponent(root.value.id) + '/children?body-format=storage&sort=created-date&limit=' + LIMIT);
+      return [threadOf({ ...common, replies })];
+    }
+    return [];
   }
 
   /** Every thread on a page: its inline ones, then those below it. */

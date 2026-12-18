@@ -288,6 +288,7 @@ export interface AccountUsage {
 
 /** Daemon → hub, over the daemon's WebSocket. */
 export type DaemonMessage =
+  | { readonly type: "commentAck"; readonly id: string }
   | {
     readonly type: "status";
     readonly folder: string;
@@ -341,6 +342,7 @@ export const discordInviteLink = (applicationId: string): string =>
 
 /** Hub → daemon. `prefs` replaces what syncs; `changed` means another write landed on the server; `setLimit` comes from the dashboard. */
 export type HubToDaemon =
+  | import("./comment-watch/notice").CommentNotice
   | { readonly type: "prefs"; readonly folders: ReadonlyArray<FolderPrefs> }
   | { readonly type: "changed" }
   | ({ readonly type: "setLimit" } & LimitChange)

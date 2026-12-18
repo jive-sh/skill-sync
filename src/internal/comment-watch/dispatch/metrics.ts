@@ -11,6 +11,10 @@ const seconds = (name: string) => Metric.histogram(`skill_sync.comment.${name}`,
   attributes: { unit: 's' }, boundaries: [0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, STALL_SECONDS, 300, 600, 1800, 3600],
 });
 const reply = { read: seconds('read'), waiting: seconds('waiting'), agentic: seconds('agentic'), total: seconds('total') };
+const readResults = Metric.counter('skill_sync.comment.read_results', { incremental: true });
+const fallbackMisses = Metric.counter('skill_sync.comment.read_fallback_misses', { incremental: true });
+const median = Metric.gauge('skill_sync.comment.read_median', { attributes: { unit: 's' } });
+const slowest = Metric.gauge('skill_sync.comment.read_slowest', { attributes: { unit: 's' } });
 const runs = Metric.counter('skill_sync.comment.runs', { incremental: true });
 const stalls = Metric.counter('skill_sync.comment.stalls', { incremental: true });
 const unfinished = Metric.gauge('skill_sync.comment.unfinished');
@@ -45,6 +49,25 @@ export class DispatchMetrics {
         const value = values[name];
         if (Option.isSome(value)) yield* Metric.update(Metric.withAttributes(reply[name], labels(assignment)), value.value);
       }
+    }), Effect.provideService(Metric.MetricRegistry, this.registry), Effect.provideService(Metric.CurrentMetricAttributes, {}));
+  }
+
+  observeFallback(platform: string) {
+    return pipe(Metric.update(Metric.withAttributes(fallbackMisses, { platform }), 1),
+      Effect.provideService(Metric.MetricRegistry, this.registry), Effect.provideService(Metric.CurrentMetricAttributes, {}));
+  }
+
+  observeRead(input: { platform: string; assignment: string; fallback: boolean; seconds: number; median: number; slowest: number }) {
+    const { platform, seconds, fallback } = input;
+    const tags = { platform, ...labels(input.assignment) };
+    return pipe(Effect.gen(function* () {
+      yield* Metric.update(Metric.withAttributes(reply.read, tags), seconds);
+      yield* Metric.update(Metric.withAttributes(readResults, {
+        platform, goal: !fallback && seconds <= 1 ? 'met' : 'missed', deadline: seconds <= 5 ? 'met' : 'missed',
+        discovery: fallback ? 'fallback' : 'push',
+      }), 1);
+      yield* Metric.update(Metric.withAttributes(median, { platform }), input.median);
+      yield* Metric.update(Metric.withAttributes(slowest, { platform }), input.slowest);
     }), Effect.provideService(Metric.MetricRegistry, this.registry), Effect.provideService(Metric.CurrentMetricAttributes, {}));
   }
 

@@ -1,11 +1,14 @@
 /** Slack shares Find, Deliver and Post with the other comment sources. Only Slack's history and message format live here. */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
+import type { Pickup } from '../../notice';
+import { verdictOfText } from '../../verdicts';
+import { wordsOf } from './messages';
 import { isPlan } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Said } from '../../verdicts';
 import { readSettlement } from '../../settlement';
 import type { NamedPlace } from '../../watching';
-import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
@@ -64,11 +67,12 @@ export class SlackChannelSource implements ICommentSource {
     this.settings = input.channels.map(({ channel }) => place({ channel }));
   }
 
-  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => []): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => [], _history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
     const bot = yield* this.api.identity();
     const was = Option.isSome(cursor) ? yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value)) : undefined;
     const previous = was?.team === bot.team && was.bot === bot.id ? was.channels : {};
-    const channels: Record<string, Channel> = {};
+    const focus = pickup?.notice;
+    const channels: Record<string, Channel> = focus ? { ...previous } : {};
     const watched: NamedPlace[] = [];
     const events: Listed[] = [];
     const settles: SettleSignal[] = [];
@@ -77,8 +81,10 @@ export class SlackChannelSource implements ICommentSource {
       .filter((ref) => ref.team === bot.team && ref.bot === bot.id);
     for (const settings of this.input.channels) {
       const { channel } = settings;
+      if (focus && (focus.tenant !== bot.team || channel !== focus.resource || !Schema.is(Timestamp)(focus.post) || !Schema.is(Timestamp)(focus.conversation))) continue;
       const before = previous[channel]?.watchId === settings.watchId ? previous[channel] : undefined;
-      const read = yield* Effect.result(Effect.gen(() => this.readChannel({ settings, bot, before, pending })));
+      if (focus && !before) continue;
+      const read = yield* Effect.result(Effect.gen(() => this.readChannel({ settings, bot, before, pending, pickup })));
       if (Result.isFailure(read)) {
         if (read.failure._tag === 'ServiceUnavailable') return yield* Effect.fail(read.failure);
         if (before) channels[channel] = before;
@@ -93,6 +99,7 @@ export class SlackChannelSource implements ICommentSource {
       looking.push(...state.looking);
     }
     this.last = looking;
+    if (focus && !watched.length) return { watched, events, settles, notes: [], cursor: Option.getOrThrow(cursor) };
     this.settled.clear();
     return {
       watched, events, settles, cursor: JSON.stringify({ team: bot.team, bot: bot.id, channels } satisfies Cursor),
@@ -101,13 +108,14 @@ export class SlackChannelSource implements ICommentSource {
   }
 
   private *readChannel(input: {
-    settings: SlackChannelSettings; bot: Bot; before: Channel | undefined; pending: ReadonlyArray<Ref>;
+    settings: SlackChannelSettings; bot: Bot; before: Channel | undefined; pending: ReadonlyArray<Ref>; pickup: Pickup | undefined;
   }): Effect.fn.Return<{ state: Channel; name: string; found: Listed[]; signals: SettleSignal[] }, SourceFailure> {
     const { settings, bot, before } = input;
     const { channel, project } = settings;
     const name = yield* this.api.channel(channel);
     const since = (this.api.now() / 1000).toFixed(6);
-    let page = yield* this.api.history({ channel });
+    const pickup = input.pickup;
+    let page: { messages: readonly Message[]; has_more?: boolean; response_metadata?: { next_cursor?: string } } = pickup ? { messages: [] } : yield* this.api.history({ channel });
     const after = page.messages[0]?.ts ?? before?.after ?? '0';
     if (!before) {
       return { name, found: [], signals: [], state: { after, since, threads: [], looking: [], inspected: {} } };
@@ -128,7 +136,7 @@ export class SlackChannelSource implements ICommentSource {
       page = yield* this.api.history({ channel, latest: before.older });
       history.push(...page.messages);
     }
-    const older = more(page) ? page.messages.at(-1)?.ts : undefined;
+    const older = pickup ? before.older : more(page) ? page.messages.at(-1)?.ts : undefined;
     const threads = new Map(before.threads.map((t) => [t.root, t]));
     const inspected = { ...before.inspected };
     const waiting = new Map([...before.looking, ...input.pending].filter((r) => r.channel === channel &&
@@ -145,7 +153,26 @@ export class SlackChannelSource implements ICommentSource {
       else if (m.latest_reply && m.latest_reply > (inspected[root] ?? before.since) && !read.has(root)) read.set(root, inspected[root] ?? before.since);
     }
     // Keep a fair rotation. A long-lived channel need not read every completed conversation on every turn.
-    for (const t of before.threads.slice(0, THREADS_PER_TURN)) read.set(t.root, t.after);
+    if (pickup) {
+      const { notice } = pickup;
+      const message = yield* this.api.message({ channel, message: notice.post });
+      const root = message.thread_ts ?? message.ts;
+      if (message.ts === notice.post && (notice.kind === 'reaction' || root === notice.conversation)) {
+        const from = threads.get(root)?.after ?? inspected[root] ?? (root === message.ts ? before.after : before.since);
+        const candidate = { message, bot, tag: this.input.tag };
+        if (notice.kind === 'comment' && message.ts > from && isForTheBot(candidate) &&
+            verdictOfText({ text: wordsOf(candidate), tag: this.input.tag }) === null &&
+            (yield* this.api.person(message.user!)) === true) {
+          const ref = { channel, project, team: bot.team, bot: bot.id, root, message: message.ts };
+          const id = key(ref);
+          if (pickup.eligible(id, postId(ref)) && !message.reactions?.some(r => r.name === 'eyes' && r.users.includes(bot.id))) {
+            const shown = yield* Effect.result(Effect.gen(() => this.api.eyes({ ...ref, show: true })));
+            if (Result.isSuccess(shown)) pickup.seen(id, Number(message.ts));
+          }
+        }
+        read.set(root, from);
+      }
+    } else for (const t of before.threads.slice(0, THREADS_PER_TURN)) read.set(t.root, t.after);
     const found: Listed[] = [];
     const signals: SettleSignal[] = [];
     for (const [root, from] of read) {
@@ -274,7 +301,7 @@ export class SlackChannelSource implements ICommentSource {
     return missingReactor ? [] : reactions;
   }
 
-  *showReceived({ isQueued, isAnswered }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown> {
+  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
     const failed: string[] = [];
     let changed = 0;
     const api = this.api;
@@ -294,7 +321,10 @@ export class SlackChannelSource implements ICommentSource {
         if (done.failure._tag === 'Refused' && done.failure.status === 404) this.settled.add(id);
         else failed.push('👀: ' + done.failure.plain);
       } else {
-        if (done.success) changed++;
+        if (done.success) {
+          changed++;
+          if (show && timing) yield* timing.record({ key: id, messageAt: Number(ref.message), eyesAt: timing.now() });
+        }
         if (!show) this.settled.add(id);
       }
     }

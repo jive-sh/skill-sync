@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Option, Result } from 'effect';
+import { Effect, Metric, Option, Result } from 'effect';
 import type { IHeld } from '../held';
 import { keyOf, targetKey } from '../key';
 import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
@@ -30,6 +30,36 @@ const run = <A, E>(f: () => Effect.fn.Return<A, E>): A => Effect.runSync(Effect.
 const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailure(Effect.runSync(Effect.result(Effect.gen(f))));
 const take = (store: SqliteCommentStore, l: Listing, at = 1) => run(() => store.take({ source: 's', listing: l, classify: () => 'queued', at }));
 const keysOf = (store: SqliteCommentStore) => run(() => store.toDeliver()).flatMap((t) => run(() => store.undelivered(t)).map((u) => u.event.key));
+
+test('a confirmed receipt survives restart, records fallback separately, and measures the one and five second boundaries once', () => {
+  const { db, store, held } = setUp();
+  take(store, listing('initial'));
+  const samples = [
+    { key: 'goal', seconds: 1, fallback: false }, { key: 'middle', seconds: 3, fallback: false },
+    { key: 'deadline', seconds: 5, fallback: false }, { key: 'late', seconds: 6, fallback: false },
+    { key: 'missed', seconds: 0.2, fallback: true },
+  ];
+  for (const sample of samples) {
+    const { key, seconds, fallback } = sample;
+    store.earlyRead({ key, messageAt: 0, eyesAt: seconds });
+    run(() => store.take({ source: 's', listing: listing(key, key), at: 10, classify: () => 'queued',
+      pickup: { id: key, key, platform: 'discord', fallback } }));
+    run(() => store.recordRead({ key, messageAt: 0, eyesAt: 20 }));
+  }
+  const restarted = new SqliteCommentStore(db, held, t3Only);
+  expect(restarted.processed('middle')).toBe(true);
+  expect(run(() => restarted.cursorOf('s'))).toEqual(Option.some('missed'));
+  expect(take(restarted, listing('next', 'middle'))).toEqual([]);
+  const metrics = Effect.runSync(Effect.provideService(Metric.snapshot, Metric.MetricRegistry, store.metrics.registry));
+  const metric = (name: string) => metrics.filter(m => m.id === 'skill_sync.comment.' + name);
+  expect(metric('read')[0]?.state).toMatchObject({ count: 5, sum: 15.2 });
+  expect(metric('read_median')[0]?.state).toMatchObject({ value: 3 });
+  expect(metric('read_slowest')[0]?.state).toMatchObject({ value: 6 });
+  expect(metric('read_results').find(m => m.attributes?.['goal'] === 'missed' && m.attributes?.['deadline'] === 'met' &&
+    m.attributes?.['discovery'] === 'push')?.state).toMatchObject({ count: 2 });
+  expect(metric('read_fallback_misses')).toHaveLength(1);
+  db.close();
+});
 
 test('a replay keeps the first dispatch and each reply keeps the times available at its first send', () => {
   const { store, db, held } = setUp();

@@ -46,6 +46,7 @@ export const defineCommentWatch = (deps: DispatchServices & {
     graph: () => graphOfFeeds(parts.map((p) => p.name)),
   })(COMMENT_WATCH, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
   return {
+    receive: find.receive,
     layer: Layer.mergeAll(find.layer as Layer.Layer<never>, deliver.layer as Layer.Layer<never>, post.layer as Layer.Layer<never>, settle.layer as Layer.Layer<never>,
       title.layer as Layer.Layer<never>, feedback.layer as Layer.Layer<never>, progress.layer as Layer.Layer<never>, remind.layer as Layer.Layer<never>),
   };

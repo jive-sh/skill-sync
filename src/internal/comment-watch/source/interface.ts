@@ -3,6 +3,7 @@
  * only this; each kind of place is one implementation of it, in a folder of its own.
  */
 import { Data, Option, Schema, type Effect } from 'effect';
+import type { Pickup } from '../notice';
 import { explicitFeedbackOf } from '../protocol';
 import type { CommentRead, WatchStoreError } from '../store/interface';
 import type { NamedPlace } from '../watching';
@@ -240,7 +241,7 @@ export interface ICommentSource extends IConversationTitles, IConversationSettle
   /** Its places and their entries as the settings alone name them, for what no read has come to. */
   readonly settings: ReadonlyArray<NamedPlace>;
   /** A source that reads only new messages can also revisit unanswered comments for 👀 after a restart. */
-  newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>, history?: HistoryWindow): Effect.fn.Return<Listing, SourceFailure>;
+  newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure>;
   /**
    * Shows 👀 on each queued comment the last listing found, until a reply to that comment is recorded. What shows is worked
    * out from the place itself each time. A saved time is only for the reply. A failed reaction is tried again after the

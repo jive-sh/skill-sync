@@ -99,6 +99,29 @@ export const pollQuery = (input: { readonly repositories: ReadonlyArray<string>;
 
 export const searchOf = (p: RepositoryAuthor): string => `is:pr is:open archived:false repo:${p.repository} author:${p.author}`;
 
+/** Read only the candidate and its watch authority before requesting the review history. */
+export const CANDIDATE = `query Candidate($owner: String!, $name: String!, $number: Int!, $id: ID!) {
+  ${RATE_LIMIT}
+  viewer { login }
+  repository(owner: $owner, name: $name) { databaseId isArchived nameWithOwner pullRequest(number: $number) { id url state author { login } } }
+  node(id: $id) {
+    __typename
+    ... on IssueComment { id fullDatabaseId url body createdAt ${GROUPS} }
+    ... on PullRequestReviewComment { id fullDatabaseId url body createdAt ${GROUPS} }
+    ... on PullRequestReview { id url body submittedAt ${GROUPS} }
+  }
+}`;
+export const Candidate = Schema.Struct({
+  viewer: Viewer,
+  repository: Schema.NullOr(Schema.Struct({ databaseId: Schema.Finite, nameWithOwner: Schema.String, isArchived: Schema.Boolean,
+    pullRequest: Schema.NullOr(Schema.Struct({ id: Schema.String, url: Schema.String, state: Schema.String, author: Author })) })),
+  node: Schema.NullOr(Schema.Struct({
+    __typename: Schema.Literals(['IssueComment', 'PullRequestReviewComment', 'PullRequestReview']), id: Schema.String, url: Schema.String,
+    body: Schema.String, fullDatabaseId: Schema.optionalKey(RestId), submittedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    createdAt: Schema.optionalKey(Schema.String), reactionGroups: Schema.NullOr(ReactionGroups),
+  })),
+});
+
 export const MORE_OPEN = `query MoreOpen($q: String!, $after: String!) { ${RATE_LIMIT} found: search(query: $q, type: ISSUE, first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { ${OPEN_PULL} } } }`;
 export const PLANS = `query Plans($plans: [ID!]!) { ${RATE_LIMIT} plans: nodes(ids: $plans) { ... on IssueComment { id ${REACTIONS} } ... on PullRequestReviewComment { id ${REACTIONS} } } }`;
 export const DETAILS = `query Details($ids: [ID!]!) { ${RATE_LIMIT} found: nodes(ids: $ids) { ... on PullRequest {

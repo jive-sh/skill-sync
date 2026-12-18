@@ -7,7 +7,8 @@
  * twice adds nothing. What an agent wrote is never queued.
  */
 import { describeFailure, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Cause, Effect, Exit, Schema } from 'effect';
+import { watches, type CommentNotice, type Pickup } from '../notice';
+import { Cause, Effect, Exit, Option, Schema, Semaphore } from 'effect';
 import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type ICommentSource, type Listed } from '../source/interface';
 import type { Found, ICommentStore } from '../store/interface';
 
@@ -32,13 +33,31 @@ export const defineFind = (deps: {
   const at = import.meta.path;
 
   /** One source read and taken, and 👀 shown for what it holds. */
-  const readSource = (source: ICommentSource) => Effect.gen(function* () {
+  const locks = new Map(deps.sources.map(source => [source, Semaphore.makeUnsafe(1)]));
+  const readSource = (source: ICommentSource, notice?: CommentNotice) => locks.get(source)!.withPermit(Effect.gen(function* () {
+    const empty = { queued: 0, notes: [] as string[] };
+    if (notice && deps.store.processed(notice.id)) return empty;
+    const cursor = yield* deps.store.cursorOf(source.id);
+    // A push cannot establish a first-watch boundary or replace the initial listing.
+    if (notice && Option.isNone(cursor)) return empty;
+    let matched: string | undefined;
+    const pickup: Pickup | undefined = notice && {
+      notice,
+      eligible: (key, post) => {
+        matched = key;
+        return !deps.store.isQueued(key) && !deps.store.isAnswered(key) && !deps.store.postedHere({ source: source.id, post });
+      },
+      seen: (key, messageAt) => deps.store.earlyRead({ key, messageAt, eyesAt: deps.now() }),
+    };
     // The history pass shares the listing's cursor and verdicts. A failed transaction advances neither clock.
     const now = deps.now();
-    const listing = yield* source.newSince(yield* deps.store.cursorOf(source.id), () => deps.store.unansweredComments(source.id), {
+    const listing = yield* source.newSince(cursor, () => deps.store.unansweredComments(source.id), notice ? undefined : {
       now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, known: (key) => deps.store.isQueued(key),
-    });
-    const taken = yield* deps.store.take({ source: source.id, listing, classify: classify({ source, store: deps.store }), at: deps.now() });
+    }, pickup);
+    const platform = source.id.split(':')[0]!;
+    const taken = yield* deps.store.take({ source: source.id, listing,
+      pickup: { platform, fallback: notice?.fallback ?? true, ...(notice ? { id: notice.id } : {}), ...(matched ? { key: matched } : {}) },
+      classify: classify({ source, store: deps.store }), at: deps.now() });
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({
       shown: Effect.gen(() => source.showReceived({
@@ -48,6 +67,11 @@ export const defineFind = (deps: {
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });
     return { queued: taken.length, notes: [...listing.notes, ...(shown.changed === 0 ? [] : [`${shown.changed} 👀 changed`]), ...shown.failed].map((n) => `${source.id}: ${n}`) };
+  }));
+
+  const receive = (notice: CommentNotice) => Effect.gen(function* () {
+    const source = deps.sources.find(s => watches(s, notice));
+    if (source) yield* readSource(source, notice);
   });
 
   /** Every source, each whatever becomes of the others; the step fails, once they are all done, naming the ones that did. */
@@ -81,5 +105,5 @@ export const defineFind = (deps: {
     ],
   })(FIND_WORKFLOW, { payload: { turn: Schema.Finite }, idempotencyKey: ({ turn }) => String(turn), success: Read, error: Schema.String });
 
-  return { workflow, layer: workflow.toLayer(() => FIND.run(find)) };
+  return { workflow, receive, layer: workflow.toLayer(() => FIND.run(find)) };
 };

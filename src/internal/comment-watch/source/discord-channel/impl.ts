@@ -17,6 +17,7 @@ import { keyOf } from '../../key';
 import { afterOpening, commandOf, EYES, isAcknowledgement, isDone, isPlan, isReceipt } from '../../protocol';
 import { readSettlement } from '../../settlement';
 import type { WatchStoreError } from '../../store/interface';
+import { created, type Pickup } from '../../notice';
 import type { HistoryWindow } from '../interface';
 import { VERDICT_KIND, verdictOfEmoji, verdictOfText, type Said, type Verdict } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
@@ -126,17 +127,46 @@ export class DiscordChannelSource implements ICommentSource {
     return thread === undefined || thread === channel || thread === message;
   }
 
-  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => [], history?: HistoryWindow): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => [], history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
     const was: Cursor = Option.isNone(cursor) ? { after: {}, looking: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const bot = yield* this.bot();
+    const focus = pickup?.notice;
+    if (pickup && focus) {
+      this.last = [];
+      const skip = { events: [], settles: [], notes: [], watched: [], cursor: Option.getOrThrow(cursor) };
+      const previous = was.after[focus.resource];
+      if (focus.bot !== bot || previous === undefined || !Schema.is(Snowflake)(focus.conversation) || !Schema.is(Snowflake)(focus.post) ||
+          !this.set.channels.some(c => c.channel === focus.resource)) return skip;
+      const location = yield* this.channelOf(focus.conversation);
+      if ('missing' in location || location.channel.guild_id !== focus.tenant || location.channel.id !== focus.conversation) return skip;
+      const thread = focus.resource !== focus.conversation;
+      if (thread && (location.channel.owner_id !== bot || location.channel.parent_id !== focus.resource || location.channel.thread_metadata?.archived !== false)) return skip;
+      const from = thread ? was.threads?.[focus.conversation]?.after ??
+        (compareSnowflakes(focus.conversation, previous) < 0 ? previous : focus.conversation) : previous;
+      if (focus.kind === 'comment' && compareSnowflakes(focus.post, from) > 0) {
+        const at = { channel: focus.conversation, message: focus.post };
+        const found = yield* this.api.message(at);
+        if (Option.isSome(found)) {
+          const message = found.value;
+          const input = { message, bot, tag: this.set.tag };
+          const key = this.keyOf(at);
+          if (message.id === focus.post && message.channel_id === focus.conversation && isReadable(input) && isComment(input) &&
+              !this.completes(input) && verdictOfText({ text: textOf(input), tag: this.set.tag }) === null && pickup.eligible(key, message.id) &&
+              !message.reactions?.some(r => r.me && r.emoji.name === EYES)) {
+            const done = yield* Effect.result(Effect.gen(() => this.api.react({ ...at, emoji: EYES, reacted: true })));
+            if (Result.isSuccess(done)) pickup.seen(key, created(message.timestamp));
+          }
+        }
+      }
+    }
     const application = yield* this.api.application();
-    const after: Record<string, string> = {};
-    const first: Record<string, string> = {};
+    const after: Record<string, string> = focus ? { ...was.after } : {};
+    const first: Record<string, string> = focus ? { ...was.first } : {};
     const sweep = history && (was.sweptAt === undefined || was.sweptAt <= history.dueBefore) ? history : undefined;
     const sweptAt = sweep?.now ?? was.sweptAt;
     const historyNotes: string[] = [];
     let revisited = 0;
-    const threads: Record<string, { readonly parent: string; readonly after: string }> = {};
+    const threads: Record<string, { readonly parent: string; readonly after: string }> = focus ? { ...was.threads } : {};
     const plans = new Map((was.plans ?? []).map((p) => [p.conversation, p]));
     const reactions = new DiscordReactions(this.api, bot, was.reactions);
     const replies = new Map<string, Taken[]>();
@@ -146,7 +176,8 @@ export class DiscordChannelSource implements ICommentSource {
     const watched: NamedPlace[] = [];
     const events: Array<Omit<Listed, 'conversation'>> = [];
     const settles: SettleSignal[] = [];
-    const settling: Record<string, Settling> = {};
+    const settling: Record<string, Settling> = focus ? { ...was.settling } : {};
+    if (focus) delete settling[focus.conversation];
     const comments: Looked[] = [];
     let read = 0;
     let unreadable = 0;
@@ -188,6 +219,7 @@ export class DiscordChannelSource implements ICommentSource {
     });
 
     for (const { channel, project } of this.set.channels) {
+      if (focus && channel !== focus.resource) continue;
       const previous = was.after[channel];
       if (previous !== undefined) first[channel] = was.first?.[channel] ?? previous;
       for (const [id, kept] of Object.entries(was.threads ?? {})) {
@@ -227,8 +259,9 @@ export class DiscordChannelSource implements ICommentSource {
         }
         continue;
       }
-      const messages = yield* this.everyAfter({ channel, after: previous });
-      yield* reactions.read({ channel, parent: channel, through: previous, newer: messages });
+      const readParent = !focus || focus.conversation === channel;
+      const messages = readParent ? yield* this.everyAfter({ channel, after: previous }) : [];
+      if (readParent) yield* reactions.read({ channel, parent: channel, through: previous, newer: messages });
       read += messages.length;
       after[channel] = messages.at(-1)?.id ?? previous;
       // A reply among the same messages can decide a plan before reactions are considered.
@@ -243,6 +276,7 @@ export class DiscordChannelSource implements ICommentSource {
       // Keep the cursor while a thread is archived so reopening it cannot replay old messages or likes.
       for (const [thread, kept] of Object.entries(was.threads ?? {})) if (kept.parent === channel) threads[thread] = kept;
       for (const thread of own) {
+        if (focus && thread.id !== focus.conversation) continue;
         this.channels.set(thread.id, thread);
         // The old cursor omitted archived threads. On rediscovery, don't turn historical likes into new approvals.
         const from = was.threads?.[thread.id]?.after ?? (compareSnowflakes(thread.id, previous) < 0 ? previous : thread.id);
@@ -275,7 +309,7 @@ export class DiscordChannelSource implements ICommentSource {
     const open = new Map<OpenPlan, Message>();
     for (const [conversation, plan] of plans) {
       if (!stillWatched.has(plan.parent)) { plans.delete(conversation); continue; }
-      if (missing.includes(plan.parent)) continue;
+      if (missing.includes(plan.parent) || (focus && plan.channel !== focus.conversation)) continue;
       const message = yield* this.api.message(plan);
       if (Option.isNone(message) || message.value.author.id !== bot || !isWritten(message.value) || !isPlan(message.value.content)) {
         plans.delete(conversation);
@@ -316,7 +350,7 @@ export class DiscordChannelSource implements ICommentSource {
 
     // 0.27.0 dropped unanswered comments after a style refusal. Restore their references without replaying deliveries.
     const pending = new Map(was.looking.map((w) => [w.message, w]));
-    if (!this.restored) for (const event of unanswered()) {
+    if (!focus && !this.restored) for (const event of unanswered()) {
       const ref = yield* this.refOf(event);
       if (pending.has(ref.message)) continue;
       if (ref.thread !== ref.channel) pending.set(ref.message, { channel: ref.channel, message: ref.message });
@@ -334,6 +368,7 @@ export class DiscordChannelSource implements ICommentSource {
     const earlier: Looked[] = [];
     const unread: Array<typeof Waiting.Type> = [];
     for (const waiting of pending.values()) {
+      if (focus && waiting.channel !== focus.conversation) { unread.push(waiting); continue; }
       const parent = waiting.parent ?? waiting.channel;
       if (listed.has(waiting.message) || this.settled.has(waiting.message) || !stillWatched.has(parent)) continue;
       if (missing.includes(parent)) { unread.push(waiting); continue; }
@@ -342,7 +377,8 @@ export class DiscordChannelSource implements ICommentSource {
     }
     const looking = [...earlier, ...comments.filter((c) => !decided.has(c.key))];
     this.last = looking;
-    this.reminderProjects = reminderProjects;
+    if (!focus) this.reminderProjects = reminderProjects;
+    else this.reminderProjects = new Map([...this.reminderProjects, ...reminderProjects]);
     this.settled.clear();
     this.maybeSeenLikes = Option.some(reactions.cursor(stillWatched));
     const readChannels = this.set.channels.length - missing.length;
@@ -385,13 +421,13 @@ export class DiscordChannelSource implements ICommentSource {
         if (!wanted) this.settled.add(message.id);
         continue;
       }
-      const eyesAt = wanted ? timing?.now() : undefined;
       const done = yield* Effect.result(Effect.gen(() => this.api.react({ channel: message.channel_id, message: message.id, emoji: EYES, reacted: wanted })));
       if (Result.isFailure(done)) {
         failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         continue;
       }
       changed += 1;
+      const eyesAt = wanted ? timing?.now() : undefined;
       if (timing !== undefined && eyesAt !== undefined && typeof message.timestamp === 'string' &&
           /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(message.timestamp)) {
         const messageAt = Date.parse(message.timestamp) / 1000;

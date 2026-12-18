@@ -11,6 +11,9 @@ export type Location = 'inline' | 'footer';
 
 export const Comment = Schema.Struct({
   id: Schema.String,
+  createdAt: Schema.optionalKey(Schema.String),
+  pageId: Schema.optionalKey(Schema.String),
+  parentCommentId: Schema.optionalKey(Schema.String),
   version: Schema.Struct({ number: Schema.Finite, authorId: Schema.String, createdAt: Schema.String }),
   body: Schema.Struct({ storage: Schema.Struct({ value: Schema.String }) }),
   /** Only an inline comment's first post has one: `open`, `resolved`, `reopened` or `dangling`. */
@@ -39,6 +42,7 @@ export interface PagePost {
   readonly authorId: string;
   readonly text: string;
   readonly version: number;
+  readonly createdAt?: string;
   /** Where a person sees it, on the site. */
   readonly link: string;
 }
@@ -66,6 +70,7 @@ export const pageWebLink = (input: { readonly site: string; readonly page: PageM
 /** A thread from its first post and its replies. Pure. */
 export const threadOf = (input: { readonly site: string; readonly location: Location; readonly root: Comment; readonly replies: ReadonlyArray<Comment>; readonly fallbackLink: string }): PageThread => {
   const post = (c: Comment): PagePost => ({
+    ...(c.createdAt || c.version.number === 1 ? { createdAt: c.createdAt ?? c.version.createdAt } : {}),
     id: c.id, authorId: c.version.authorId, text: storageToText(c.body.storage.value), version: c.version.number,
     link: c._links.webui === undefined ? input.fallbackLink : `${input.site}/wiki${c._links.webui}`,
   });

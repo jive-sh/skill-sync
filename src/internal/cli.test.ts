@@ -363,3 +363,12 @@ test("Tab offers dispatch only for split", async () => {
   for (const action of ["on", "off"]) expect((await invoke(["--compgen", "flag", action, "skill"])).stdout).toBe("");
   expect((await invoke(["--compgen", "flag", ""])).stdout.split("\n").filter((line) => line !== "").map((line) => line.split("\t")[0])).toEqual(["off", "on", "show", "split"]);
 });
+test("watch project and unwatch project send a normalized link to the daemon", async () => {
+  const changes: unknown[] = [];
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  const link = "https://github.com/orgs/org/projects/3";
+  expect((await invoke(["watch", "project", link + "/views/9", "p"], daemon)).exitCode).toBe(0);
+  expect((await invoke(["unwatch", "project", link], daemon)).exitCode).toBe(0);
+  expect((await invoke(["watch", "project", "https://github.com/org/repo", "p"], daemon)).exitCode).toBe(2);
+  expect(changes).toEqual([{ action: "watch", kind: "project", link, project: "p" }, { action: "unwatch", kind: "project", link }]);
+});

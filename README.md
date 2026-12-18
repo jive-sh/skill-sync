@@ -390,8 +390,11 @@ daemon never deletes it.
   many signals it gets and however often a run is retried. It leaves the discussion open, and records why, while any
   event in its conversation has no reply, a plan posted after the Done isn't rejected, or a comment after the Done
   has no agent post after it: a signal given then settles nothing, and a new one is needed once the work is done.
-  - **Discord:** the bot archives its own thread, checks it again and permanently deletes the thread and its replies.
-    The original channel message stays. If Discord refuses deletion, the bot leaves the thread archived and records why.
+  - **Discord:** the bot posts “Marked as done. Resolving conversation…” in its own public thread and waits at least
+    five seconds. If the conversation is still settled, the bot archives and permanently deletes the thread and its
+    replies, then deletes the channel message that started it. If either management permission is missing at the
+    outset, the bot explains what’s missing once and leaves the conversation open. After granting both permissions,
+    send a new `clanker COMPLETE` in the thread.
   - **Slack:** the discussion is marked settled in the watch's records and the thread stays open for replies.
   - **GitHub:** a review thread is resolved; a comment in the pull request's own conversation, which GitHub can't
     resolve, is marked settled. The pull request stays open.
@@ -590,12 +593,15 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   the settings: set it on the [skill-sync dashboard](https://skill-sync.jive.sh/) in the machine's **Discord bot** field,
   which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
   `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
-  bot's name and a link that adds it to a server with what it needs (View Channel, Send Messages, Add Reactions, Read
-  Message History, Create Public Threads, Send Messages in Threads and Manage Threads).
-  If the bot is already installed, grant it **Manage Threads** in each watched parent channel where it should delete
-  settled threads. [Discord also lets the bot view all private threads](https://docs.discord.com/developers/topics/threads#permissions)
-  in those channels. Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
-  nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
+  bot's name and an invite link. The invite requests View Channel, Send Messages, Add Reactions, Read Message History,
+  Create Public Threads and Send Messages in Threads, plus two permissions for deleting settled conversations.
+  The bot can read and reply without either management permission.
+  For an existing installation, grant both only in watched parent channels where you want this cleanup.
+  [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) allows the bot to
+  delete any thread there and [view private threads](https://docs.discord.com/developers/topics/threads#permissions).
+  [Manage Messages](https://docs.discord.com/developers/resources/message#delete-message) allows it to delete other
+  people’s messages there. Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each
+  channel and nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
 Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
 `~/.jive/comment-watch-t3.json`. Each URL can wake its thread, so make the file readable by you alone.
@@ -1087,19 +1093,17 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
 - **Each discussion settled once per Done, by a person.** **Find comments** takes each settle signal once, with its
   source's cursor, in `comment_settle_signals`; **Comment watch › Settle plan** acts on each once and records what became
   of it. The database holds a discussion to one settling signal per Done, so a retry, a restart or a second signal
-  changes nothing more. Before a source changes anything it reads the discussion again. A service that refuses
-  (Discord without permission to archive) leaves the discussion open, recorded so, and is not asked again; one that
-  can't answer now is asked again from the step, after a restart too.
-- **Discord deletes only a thread the bot just archived for this settlement.** The bot needs
-  [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) to delete it.
-  It records Discord’s archive confirmation before attempting deletion. If Discord denies deletion, the bot records
-  the reason and leaves the thread archived. Granting permission later does not retry that deletion.
-  An existing archive or an archive whose confirmation was lost stays intact. A previously settled thread stays
-  protected even if someone reopens it.
-  Before each write, including a retry, the bot checks that it still owns the
-  unlocked public thread in the watched channel, the latest Done and human signal still match, and no work remains.
-  A new reply, an unseen like or a reopened thread stops deletion. Discord offers no conditional write, so activity
-  between the last check and the request can still race it.
+  changes nothing more. Before a source changes anything it reads the discussion again. The watch records a
+  refusal and stops processing that signal. If the service is temporarily unavailable, the watch retries the step,
+  even after a restart.
+- **Discord deletion is limited to the bot’s public thread and its original channel message.** Before archiving
+  or deleting the thread, the bot checks ownership, the watched parent channel, both management permissions,
+  the latest Done and the person’s signal. A new reply, an unseen like or a locked or reopened thread stops deletion.
+  The bot deletes a thread only after recording Discord’s confirmation that it archived the thread for this
+  settlement. An existing archive or an archive whose confirmation was lost stays intact. The bot checks the
+  original message in the watched channel again before deleting it. Discord handles the two deletions separately,
+  so the original message can remain if the second request fails. Discord offers no conditional deletion, so the
+  bot can miss activity between its final check and the request.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
   posted, with the flag rules, the workflow engine's database and the harness log. It keeps unanswered requests in
   separate files until a reply lands. Delivery text and native or harness receipts stay until delivery, and drafts stay

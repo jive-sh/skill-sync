@@ -55,7 +55,7 @@ export const defineSettle = (deps: {
 
   // Re-read the signal and the records inside each step, even on replay: a stored Pick or Check result settles nothing.
   const checkWork = (key: string) => Effect.gen(function* () {
-    const signal = yield* settlements.get(key);
+    const signal = yield* settlements.get(key, deps.now());
     if (Option.isNone(signal)) return { ready: false, why: 'it was acted on already' };
     const why = yield* keptOpen(signal.value);
     if (Option.isSome(why)) return { ready: false, why: yield* finished({ key, outcome: why.value, settled: false }) };
@@ -64,7 +64,7 @@ export const defineSettle = (deps: {
 
   const apply = (key: string) => Effect.gen(function* () {
     for (;;) {
-      const maybeSignal = yield* settlements.get(key);
+      const maybeSignal = yield* settlements.get(key, deps.now());
       if (Option.isNone(maybeSignal)) return 'it was acted on already';
       const signal = maybeSignal.value;
       const why = yield* keptOpen(signal);
@@ -79,10 +79,11 @@ export const defineSettle = (deps: {
         return yield* Effect.fail(new OutsideServiceUnavailable({ service: failure.service, reason: failure.reason }));
       }
       if ('open' in result.success) return yield* finished({ key, outcome: `left open: ${result.success.open}`, settled: false });
-      const { settled: outcome, resumeWith } = result.success;
+      const { settled: outcome, resumeWith, resumeAfterSeconds } = result.success;
       if (resumeWith === undefined) return yield* finished({ key, outcome, settled: true });
-      // A competing signal must not claim the archive while deletion waits for a retry.
-      if (!(yield* settlements.advance({ signal, ref: resumeWith, outcome }))) return 'the signal changed while settling';
+      const delay = resumeAfterSeconds === undefined ? {} : { resumeAt: deps.now() + resumeAfterSeconds };
+      if (!(yield* settlements.advance({ signal, ref: resumeWith, outcome, ...delay }))) return 'the signal changed while settling';
+      if (resumeAfterSeconds !== undefined) return outcome;
     }
   });
 
@@ -90,7 +91,7 @@ export const defineSettle = (deps: {
     at, item: 'discussion', finishedWord: 'settled', description: 'Settles each discussion a person signals is finished after the agent’s Done, once, where nothing in it is unfinished.',
     steps: () => [pick, check, settle], fedBy: [FIND_WORKFLOW], picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
-      return { lines: [{ label: 'settle signals', items: yield* settlements.pending() }], waits: [] };
+      return { lines: [{ label: 'settle signals', items: yield* settlements.pending(deps.now()) }], waits: [] };
     }), () => ({ lines: [], waits: [] })),
     outcomes: (o) => o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: true }],
     graph: () => [

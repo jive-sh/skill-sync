@@ -31,6 +31,9 @@ const MessageFields = {
   id: Schema.String,
   channel_id: Schema.String,
   timestamp: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  edited_timestamp: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  attachments: Schema.optionalKey(Schema.Array(Schema.Struct({ id: Schema.String, filename: Schema.String }))),
+  flags: Schema.optionalKey(Schema.Finite),
   author: User,
   /** Empty where the bot may not read it: one that neither mentions it nor is its own, without the Message Content intent. */
   content: Schema.String,
@@ -162,18 +165,21 @@ export class DiscordApi {
   }
 
   /** Posts a message that replies to none, pinging no one. */
-  *post(input: { readonly channel: string; readonly content: string }): Effect.fn.Return<Message, SourceFailure> {
+  *post(input: { readonly channel: string; readonly content: string; readonly nonce?: string }): Effect.fn.Return<Message, SourceFailure> {
     const { body } = yield* this.mapped(this.api.send({
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
-      body: { content: input.content, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [] } },
+      body: { content: input.content, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [] },
+        ...(input.nonce === undefined ? {} : { nonce: input.nonce, enforce_nonce: true }) },
+      // A retry of a settlement notice needs to check that the thread is still active.
+      retry: input.nonce === undefined,
     }, Message));
     return body;
   }
 
   /** Deletes a message; one already gone is no failure. */
-  *remove(input: { readonly channel: string; readonly message: string }): Effect.fn.Return<void, SourceFailure> {
+  *remove(input: { readonly channel: string; readonly message: string; readonly retry?: boolean }): Effect.fn.Return<void, SourceFailure> {
     yield* pipe(
-      Effect.gen(() => this.mapped(this.api.act({ method: 'DELETE', url: `${BASE}/channels/${input.channel}/messages/${input.message}` }))),
+      Effect.gen(() => this.mapped(this.api.act({ method: 'DELETE', url: `${BASE}/channels/${input.channel}/messages/${input.message}`, retry: input.retry ?? true }))),
       Effect.catchTag('Refused', (e) => (e.status === 404 ? Effect.void : Effect.fail(e))),
     );
   }

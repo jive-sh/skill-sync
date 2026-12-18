@@ -184,7 +184,19 @@ export const makeCommentWatch = (input: {
   }, TURN_LIMIT_MS);
   const deliver = keepGoing(DELIVER_WORKFLOW, 'targets to tell', () => Effect.gen(() => store.toDeliver()));
   const post = keepGoing(POST_WORKFLOW, 'posts to make', () => Effect.gen(() => store.toPost(now())));
-  const settle = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(() => store.settlements.pending()));
+  // A lone notice should not wait for another Discord event. Rebuild this wake from the queue after a restart.
+  let settlementWake: ReturnType<typeof setTimeout> | undefined;
+  const settle: () => Promise<void> = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(function* () {
+    const at = now();
+    const maybeNext = yield* store.settlements.nextResume(at);
+    if (settlementWake !== undefined) clearTimeout(settlementWake);
+    if (!stopped && Option.isSome(maybeNext)) {
+      settlementWake = setTimeout(() => {
+        void whileRunning(settle).catch(said('a discussion could not be settled'));
+      }, Math.ceil((maybeNext.value - at) * 1000));
+    }
+    return yield* store.settlements.pending(at);
+  }));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
   const handOverRuns = keepGoing(FEEDBACK_WORKFLOW, 'comments with feedback', () => Effect.gen(() => store.feedback.pending()));
   const remind = keepGoing(REMIND_WORKFLOW, 'missing replies', () => Effect.gen(() => store.remindersDue(now(), sources)));
@@ -245,6 +257,7 @@ export const makeCommentWatch = (input: {
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
       stopped = true;
+      if (settlementWake !== undefined) clearTimeout(settlementWake);
       try {
         await runtime.dispose();
       } finally {

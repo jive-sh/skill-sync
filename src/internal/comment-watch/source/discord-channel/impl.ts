@@ -24,7 +24,7 @@ import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type PreparedReply, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type SuggestedTitle, type ThreadPost, type TitleApplied, type TitleContext } from '../interface';
 import { titleKey, titleSuggestion, titleWords } from '../../title';
 import { compareSnowflakes, MESSAGE_CONTENT, PAGE, snowflakeBefore, type BaseMessage, type Channel, type DiscordApi, type Message } from './api';
-import { botPosts, botReplies, isComment, isPersons, isReadable, isWritten, nameOf, postsOf, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
+import { botPosts, botReplies, isComment, isPersons, isReadable, isSettlementNotice, isWritten, missingPermissionNotice, nameOf, postsOf, RESOLVING, splitForDiscord, textOf, THREAD_CREATED, threadNameOf, wordsOf, type ConversationPost } from './messages';
 import { DiscordReactions, ReactionCursor, type HumanReaction } from './reactions';
 import { proposalBody, updatesPlan } from './approval';
 import { replyParts } from './reply-parts';
@@ -38,6 +38,14 @@ const NOT_ALLOWED = "the bot can't read this channel: it needs View Channel and 
 const UNREADABLE = "(the bot can't read this message: it doesn't mention the bot)";
 /** The entry `skill-sync watching` shows under each channel for how the bot answers there. */
 const THREADS_ENTRY = 'threads';
+const REMOVED = 'archived and deleted the thread and its original channel message';
+const HAS_THREAD = 1 << 5;
+
+/** Keep the author's identity and edits, never the message text or a temporary attachment URL. */
+const revision = (message: BaseMessage) => keyOf({ of: message.channel_id, id: JSON.stringify({
+  id: message.id, author: message.author.id, type: message.type, content: message.content,
+  edited: message.edited_timestamp ?? null, attachments: message.attachments ?? [],
+}) });
 
 const Waiting = Schema.Struct({
   channel: Schema.String,
@@ -87,6 +95,13 @@ const Ref = Schema.fromJsonString(Schema.Struct({
   /** Only new settlement signals carry this snapshot. Only a confirmed archive advances it to archived. */
   settlement: Schema.optionalKey(Schema.Struct({
     parent: Snowflake, last: Snowflake, archiveTimestamp: Schema.String, archived: Schema.Boolean,
+    /** Only a new human signal can bind the starter to the bot and server that read it. */
+    cleanup: Schema.optionalKey(Schema.Struct({
+      bot: Snowflake, guild: Snowflake, starter: Schema.String, discussion: Schema.String,
+      stage: Schema.Literals(['new', 'notifying', 'announced', 'archived', 'deleting', 'deleted']),
+      notice: Schema.optionalKey(Snowflake),
+      checks: Schema.optionalKey(Schema.Number),
+    })),
   })),
 }));
 type Ref = (typeof Ref)['Type'];
@@ -269,7 +284,7 @@ export class DiscordChannelSource implements ICommentSource {
         historyNotes.push(`history for ${id} could not be read: ${result.failure.reason}`);
         return;
       }
-      const answered = new Set(result.success.filter((m) => m.author.id === bot && isWritten(m) && !isReceipt(m.content))
+      const answered = new Set(result.success.filter((m) => m.author.id === bot && isWritten(m) && !isReceipt(m.content) && !isSettlementNotice(m.content))
         .map((m) => m.message_reference?.message_id));
       for (const message of late ? [late] : result.success) {
         if (compareSnowflakes(message.id, place.through) > 0 || answered.has(message.id) ||
@@ -905,9 +920,15 @@ export class DiscordChannelSource implements ICommentSource {
     const onDone = yield* this.checkedBy({ message: done, bot });
     const onStarter = Option.isSome(starter) ? yield* this.checkedBy({ message: starter.value, bot }) : [];
     const checkedBefore = kept?.done === done.id ? kept.checkedBefore : onStarter;
+    const watchId = this.set.channels.find((c) => c.channel === channel.id)?.watchId;
+    const cleanup = Option.isSome(starter) && channel.guild_id !== undefined && thread.guild_id === channel.guild_id
+      ? { cleanup: { bot, guild: channel.guild_id, starter: revision(starter.value), stage: 'new' as const,
+        discussion: keyOf({ of: thread.id, id: messages.filter((m) => compareSnowflakes(m.id, done.id) >= 0).map(revision).join('/') }) } }
+      : {};
     const ref = JSON.stringify({
       channel: thread.id, message: done.id, thread: thread.id,
-      settlement: { parent: channel.id, last: messages.at(-1)!.id, archiveTimestamp: thread.thread_metadata?.archive_timestamp ?? '', archived: false },
+      ...(watchId === undefined ? {} : { watchId }),
+      settlement: { parent: channel.id, last: messages.at(-1)!.id, archiveTimestamp: thread.thread_metadata?.archive_timestamp ?? '', archived: false, ...cleanup },
     } satisfies Ref);
     const url = this.link({ channel, at: thread.id, message: done.id });
     const signal = (given: { readonly id: string; readonly said: string }): SettleSignal => ({
@@ -936,27 +957,70 @@ export class DiscordChannelSource implements ICommentSource {
     if (thread === undefined || thread !== ref.channel || !Schema.is(Snowflake)(thread)) return yield* Effect.fail(outside);
     const snapshot = ref.settlement;
     const found = yield* this.api.findChannel(thread);
-    if (Option.isNone(found)) return snapshot?.archived
-      ? { settled: 'archived the thread, which is no longer visible to the bot' }
-      : yield* Effect.fail(outside);
-    const channel = found.value;
     const bot = (yield* this.api.me()).id;
-    const parent = channel.parent_id;
-    const metadata = channel.thread_metadata;
-    const owned = (candidate: Channel) => candidate.id === thread && candidate.type === 11 && candidate.owner_id === bot && candidate.parent_id === parent;
-    if (!owned(channel) || !parent || parent === thread || metadata === undefined ||
-        !this.set.channels.some((c) => c.channel === parent && signal.target.kind === 'project' && c.project === signal.target.id)) return yield* Effect.fail(outside);
-    if (metadata.archived && !snapshot?.archived) return { settled: 'the thread was closed already' };
-    if (!snapshot || snapshot.parent !== parent || signal.conversation !== thread || signal.discussion !== `${thread}/${ref.message}` ||
-        snapshot.archived !== metadata.archived || snapshot.archiveTimestamp !== metadata.archive_timestamp) {
+    const parent = Option.isSome(found) ? found.value.parent_id : snapshot?.parent;
+    const owned = (candidate: Channel) => candidate.id === thread && candidate.type === 11 && candidate.owner_id === bot &&
+      candidate.parent_id === parent && candidate.guild_id === snapshot?.cleanup?.guild;
+    if (!parent || parent === thread || !this.set.channels.some((c) => c.channel === parent && c.watchId === ref.watchId &&
+        signal.target.kind === 'project' && c.project === signal.target.id)) return yield* Effect.fail(outside);
+    if (Option.isSome(found)) {
+      const channel = found.value;
+      if (channel.id !== thread || channel.type !== 11 || channel.owner_id !== bot || !channel.thread_metadata) return yield* Effect.fail(outside);
+      if (channel.thread_metadata.archived && !snapshot?.archived) return { settled: 'the thread was closed already' };
+    }
+    const cleanup = snapshot?.cleanup;
+    if (!snapshot || !cleanup || cleanup.bot !== bot || snapshot.parent !== parent ||
+        signal.conversation !== thread || signal.discussion !== `${thread}/${ref.message}`) {
       return { open: 'the thread changed or the signal predates archive confirmation' };
     }
-    if (metadata.locked) return { open: 'the thread is locked, and is left as it is' };
-    const messages = yield* this.everyAfter({ channel: thread, after: thread });
+    const checkpoint = (next: NonNullable<typeof cleanup>, archivedAt?: string) => JSON.stringify({ ...ref, settlement: {
+      ...snapshot, cleanup: next, ...(archivedAt === undefined ? {} : { archived: true, archiveTimestamp: archivedAt }),
+    } } satisfies Ref);
+    const watched = yield* this.api.channel(parent);
+    if (watched.id !== parent || watched.guild_id !== cleanup.guild || watched.thread_metadata) return yield* Effect.fail(outside);
+    const { member, roles } = yield* this.api.rolesInServer({ guild: cleanup.guild, bot });
+    const permissions = channelPermissions({ guild: cleanup.guild, member: { id: bot, roles: member }, roles, overwrites: watched.permission_overwrites ?? [] });
+    const can = (needed: bigint) => holds({ permissions, needed });
+    if (!can(DISCORD_PERMISSION.VIEW_CHANNEL | DISCORD_PERMISSION.READ_MESSAGE_HISTORY)) return yield* Effect.fail(outside);
+    const missing = [
+      ...(!can(DISCORD_PERMISSION.MANAGE_THREADS) ? ['Manage Threads'] : []),
+      ...(!can(DISCORD_PERMISSION.MANAGE_MESSAGES) ? ['Manage Messages'] : []),
+    ];
     const starter = yield* this.api.message({ channel: parent, message: thread });
-    if (Option.isNone(starter) || starter.value.channel_id !== parent || starter.value.id !== thread || !isPersons(starter.value)) {
+    const removingStarter = snapshot.archived && cleanup.notice !== undefined && (cleanup.stage === 'deleting' || cleanup.stage === 'deleted') && Option.isNone(found);
+    if (removingStarter && Option.isNone(starter)) return { settled: REMOVED };
+    if (Option.isNone(starter) || starter.value.channel_id !== parent || starter.value.id !== thread || !isPersons(starter.value) ||
+        revision(starter.value) !== cleanup.starter) {
+      if (removingStarter) return { settled: 'the thread is gone but its original channel message changed and was left in place' };
       return { open: 'the original channel message could not be confirmed' };
     }
+    // Discord may still show the deleted thread briefly. Never issue another thread DELETE on this path.
+    if ((removingStarter && ((starter.value.flags ?? 0) & HAS_THREAD) !== 0) || (cleanup.stage === 'deleted' && Option.isSome(found))) {
+      if (Option.isSome(found) && (!owned(found.value) || found.value.thread_metadata?.archived !== true ||
+          found.value.thread_metadata.locked || found.value.thread_metadata.archive_timestamp !== snapshot.archiveTimestamp ||
+          found.value.last_message_id !== cleanup.notice)) return { open: 'the thread changed after deletion was attempted' };
+      const checks = cleanup.checks ?? 0;
+      if (checks >= 3) return { settled: 'the thread still appears attached, so the original channel message was left in place' };
+      return { settled: 'waiting for Discord to confirm thread removal', resumeAfterSeconds: 5,
+        resumeWith: checkpoint({ ...cleanup, stage: 'deleted', checks: checks + 1 }) };
+    }
+    if (removingStarter) {
+      // A lost DELETE can look like lost visibility. A second, independent read must show no thread on this exact starter.
+      const flags = starter.value.flags;
+      if (flags === undefined || !can(DISCORD_PERMISSION.MANAGE_MESSAGES)) {
+        return { settled: 'the thread is no longer visible but removal of the original channel message could not be authorized' };
+      }
+      const removed = yield* Effect.result(Effect.gen(() => this.api.remove({ channel: parent, message: thread, retry: false })));
+      if (Result.isSuccess(removed)) return { settled: REMOVED };
+      if (removed.failure._tag === 'Refused') return { settled: `deleted the thread but Discord refused to delete the original channel message: ${removed.failure.reason}` };
+      return yield* Effect.fail(removed.failure);
+    }
+    if (Option.isNone(found)) return { open: 'the thread disappeared before a confirmed deletion attempt' };
+    const metadata = found.value.thread_metadata;
+    if (!owned(found.value) || metadata === undefined || snapshot.archived !== metadata.archived ||
+        snapshot.archiveTimestamp !== metadata.archive_timestamp || cleanup.stage === 'deleted') return { open: 'the thread changed while it was checked' };
+    if (metadata.locked) return { open: 'the thread is locked, and is left as it is' };
+    const messages = yield* this.everyAfter({ channel: thread, after: thread });
     const settlement = readSettlement({ posts: this.said({ messages: [starter.value, ...messages], bot }), tag: this.set.tag });
     if (settlement === null || settlement.done.first.id !== ref.message || settlement.done.first.channel_id !== thread) {
       return { open: 'the latest Done changed' };
@@ -975,18 +1039,45 @@ export class DiscordChannelSource implements ICommentSource {
     const latest = yield* this.api.channel(thread);
     const current = latest.thread_metadata;
     const last = messages.at(-1);
+    const noticeText = missing.length ? missingPermissionNotice(missing.join(' and ')) : RESOLVING;
+    const following = messages.filter((m) => compareSnowflakes(m.id, snapshot.last) > 0);
+    const notice = following.length === 1 && last?.author.id === bot && last.channel_id === thread && last.type === 0 &&
+      !last.edited_timestamp && isSettlementNotice(last.content) ? last : undefined;
+    const discussion = messages.filter((m) => compareSnowflakes(m.id, ref.message) >= 0 && compareSnowflakes(m.id, snapshot.last) <= 0);
+    const originalLast = discussion.at(-1);
     if (!owned(latest) || last === undefined || current === undefined || current.locked || current.archived !== snapshot.archived ||
-        current.archive_timestamp !== snapshot.archiveTimestamp || last.id !== snapshot.last || latest.last_message_id !== last.id) {
+        current.archive_timestamp !== snapshot.archiveTimestamp || latest.last_message_id !== last.id ||
+        originalLast?.id !== snapshot.last || (!snapshot.archived && (!originalLast.timestamp ||
+          !(Date.parse(current.archive_timestamp) <= Date.parse(originalLast.timestamp)))) ||
+        keyOf({ of: thread, id: discussion.map(revision).join('/') }) !== cleanup.discussion ||
+        (cleanup.notice === undefined ? last.id !== snapshot.last && !(cleanup.stage === 'notifying' && notice !== undefined)
+          : notice?.id !== cleanup.notice || notice?.content !== RESOLVING)) {
       return { open: 'the thread changed while it was checked' };
     }
+    if (cleanup.stage === 'new' || cleanup.stage === 'notifying') {
+      if (snapshot.archived || !can(DISCORD_PERMISSION.SEND_MESSAGES_IN_THREADS)) return { open: 'the bot cannot post a notice in this thread' };
+      if (cleanup.stage === 'new') {
+        return { settled: 'reserved the settlement notice', resumeWith: checkpoint({ ...cleanup, stage: 'notifying' }) };
+      }
+      // Reconcile a lost POST by its position and author, even when Discord's nonce has expired.
+      const posted = notice ?? (yield* this.api.post({ channel: thread, content: noticeText, nonce: keyOf({ of: thread, id: signal.key }) }));
+      if (posted.author.id !== bot || posted.channel_id !== thread || posted.type !== 0 || !isSettlementNotice(posted.content) ||
+          compareSnowflakes(posted.id, snapshot.last) <= 0) return { open: 'the settlement notice could not be confirmed' };
+      if (posted.content !== RESOLVING) return { open: posted.content };
+      return { settled: 'posted the settlement notice', resumeAfterSeconds: 5, resumeWith: checkpoint({ ...cleanup, stage: 'announced', notice: posted.id }) };
+    }
+    if (missing.length > 0 || !cleanup.notice) return { open: missing.length ? noticeText : 'the settlement notice could not be confirmed' };
     if (snapshot.archived) {
+      if (cleanup.stage === 'archived') return { settled: 'deletion pending', resumeWith: checkpoint({ ...cleanup, stage: 'deleting' }) };
+      if (cleanup.stage !== 'deleting') return { open: 'the archive was not confirmed' };
       const deleted = yield* Effect.result(Effect.gen(() => this.api.deleteThread(thread)));
-      if (Result.isSuccess(deleted)) return { settled: 'archived and deleted the thread' };
+      if (Result.isSuccess(deleted) || (deleted.failure._tag === 'Refused' && deleted.failure.status === 404)) {
+        return { settled: 'thread deletion attempted, original channel message pending', resumeWith: checkpoint({ ...cleanup, stage: 'deleted' }) };
+      }
       if (deleted.failure._tag === 'Refused') return { settled: `archived the thread but Discord refused deletion: ${deleted.failure.reason}` };
       return yield* Effect.fail(deleted.failure);
     }
-    // The last post's Discord time, not when this machine saw it: a thread reopened after it was changed by someone.
-    if (!last.timestamp || !(Date.parse(current.archive_timestamp) <= Date.parse(last.timestamp))) {
+    if (cleanup.stage !== 'announced') {
       return { open: 'the thread changed while it was checked' };
     }
     const closed = yield* this.api.archive(thread);
@@ -994,9 +1085,7 @@ export class DiscordChannelSource implements ICommentSource {
         closed.last_message_id !== last.id || !Number.isFinite(Date.parse(closed.thread_metadata.archive_timestamp))) return yield* Effect.fail(new Refused({
       service: 'Discord', reason: 'archive was not confirmed', plain: 'the thread may still be open', status: null,
     }));
-    return { settled: 'archived the thread, deletion pending', resumeWith: JSON.stringify({ ...ref, settlement: {
-      ...snapshot, archived: true, archiveTimestamp: closed.thread_metadata.archive_timestamp,
-    } } satisfies Ref) };
+    return { settled: 'archived the thread, deletion pending', resumeWith: checkpoint({ ...cleanup, stage: 'archived' }, closed.thread_metadata.archive_timestamp) };
   }
 
   /** A legacy reference can predate a thread the bot started on that message. Never start one for such a reference. */
@@ -1045,7 +1134,7 @@ export class DiscordChannelSource implements ICommentSource {
       if (thread.owner_id !== bot || thread.parent_id !== channel.id || thread.thread_metadata?.archived ||
           !place.own.some((t) => t.id === thread.id)) return Option.none();
       const replies = yield* this.everyAfter({ channel: thread.id, after: message.id });
-      if (replies.some((m) => m.author.id === bot && isWritten(m) && !m.message_reference?.message_id && !isReceipt(m.content))) return Option.none();
+      if (replies.some((m) => m.author.id === bot && isWritten(m) && !m.message_reference?.message_id && !isReceipt(m.content) && !isSettlementNotice(m.content))) return Option.none();
     }
     return Option.some(yield* this.channelComment({ message, channel, project, bot, startsThreads: place.startsThreads }));
   }

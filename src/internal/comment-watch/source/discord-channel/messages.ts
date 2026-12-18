@@ -21,6 +21,12 @@ const WRITTEN = new Set([0, 19]);
 /** Discord's notice in a channel that a thread was started on a message there. */
 export const THREAD_CREATED = 18;
 
+export const RESOLVING = 'Marked as done. Resolving conversation…';
+export const missingPermissionNotice = (permissions: string) =>
+  `Marked as done. I need ${permissions} in this channel to remove the conversation.`;
+const settlementNotices = new Set([RESOLVING, ...['Manage Threads', 'Manage Messages', 'Manage Threads and Manage Messages'].map(missingPermissionNotice)]);
+export const isSettlementNotice = (text: string) => settlementNotices.has(text);
+
 export const isWritten = (message: BaseMessage): boolean => WRITTEN.has(message.type);
 const mentionsBot = (input: { readonly message: BaseMessage; readonly bot: string }): boolean => input.message.mentions.some((u) => u.id === input.bot);
 
@@ -102,6 +108,7 @@ export const postsOf = (input: { readonly messages: ReadonlyArray<BaseMessage>; 
   const posts: Array<{ readonly first: BaseMessage; readonly parts: BaseMessage[]; readonly byBot: boolean }> = [];
   for (const m of input.messages.filter(isWritten)) {
     const byBot = m.author.id === input.bot;
+    if (byBot && isSettlementNotice(m.content)) continue;
     const last = posts.at(-1);
     if (byBot && last?.byBot === true && !m.content.trimStart().startsWith(AGENT_PREFIX)) last.parts.push(m);
     else posts.push({ first: m, parts: [m], byBot });

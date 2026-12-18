@@ -10,13 +10,14 @@ export const DISCORD_PERMISSION = {
   ADD_REACTIONS: 1n << 6n,
   VIEW_CHANNEL: 1n << 10n,
   SEND_MESSAGES: 1n << 11n,
+  MANAGE_MESSAGES: 1n << 13n,
   READ_MESSAGE_HISTORY: 1n << 16n,
   MANAGE_THREADS: 1n << 34n,
   CREATE_PUBLIC_THREADS: 1n << 35n,
   SEND_MESSAGES_IN_THREADS: 1n << 38n,
 } as const;
 
-/** Everything the watch's bot needs in a channel it watches. */
+/** The invite includes the two management permissions used only to delete settled conversations. */
 export const BOT_PERMISSIONS: bigint = Object.values(DISCORD_PERMISSION).filter((bit) => bit !== DISCORD_PERMISSION.ADMINISTRATOR).reduce((all, bit) => all | bit, 0n);
 
 export interface Overwrite {

@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Option, Schema } from 'effect';
 import { FakeService } from '../../fakes/fake-fetch.test';
-import { BOT_PERMISSIONS } from './permissions';
+import { BOT_PERMISSIONS, DISCORD_PERMISSION } from './permissions';
 
 const documented = (file: string): { readonly path: string; readonly json: any; readonly status?: number; readonly headers?: Record<string, string> } =>
   JSON.parse(fs.readFileSync(path.join(import.meta.dir, 'documented', file), 'utf8'));
@@ -27,6 +27,8 @@ export interface FakeMessage {
   id: string;
   channel_id: string;
   timestamp?: string | null;
+  edited_timestamp?: string;
+  attachments?: ReadonlyArray<{ readonly id: string; readonly filename: string }>;
   type: number;
   content: string;
   author: { id: string; username: string; global_name: string | null; bot?: boolean };
@@ -130,7 +132,9 @@ export class FakeDiscord extends FakeService {
         { id: BOT_ROLE, name: 'Jive', permissions: this.permissions, position: 1, color: 0, hoist: false, managed: true, mentionable: false, flags: 0 },
       ]);
       // Threads are ordered by id, newest first, as Discord gives them.
-      if (m[2] === 'threads/active') return json({ threads: [...this.channels.values()].map((c) => c.channel).filter((c) => c.type === 11 && !c.thread_metadata?.archived).reverse(), members: [] });
+      if (m[2] === 'threads/active') return json({ threads: [...this.channels.values()]
+        .filter(({ channel }) => channel.type === 11 && !channel.thread_metadata?.archived)
+        .map(({ channel, messages }) => ({ ...channel, last_message_id: messages.at(-1)?.id ?? null })).reverse(), members: [] });
       return notFound;
     }
     if ((m = /^\/api\/v10\/channels\/(\d+)(.*)$/.exec(p)) === null) return notFound;
@@ -192,7 +196,9 @@ export class FakeDiscord extends FakeService {
     if ((m = /^\/messages\/(\d+)$/.exec(rest)) !== null && request.method === 'DELETE') {
       const at = found.messages.findIndex((x) => x.id === m![1]);
       if (at < 0) return json({ message: 'Unknown Message', code: 10008 }, 404);
-      if (found.messages[at]!.author.id !== BOT.id) return json({ message: 'Missing Permissions', code: 50013 }, 403);
+      if (found.messages[at]!.author.id !== BOT.id && !this.allows(DISCORD_PERMISSION.MANAGE_MESSAGES)) {
+        return json({ message: 'Missing Permissions', code: 50013 }, 403);
+      }
       found.messages.splice(at, 1);
       return new Response(null, { status: 204 });
     }
@@ -235,8 +241,9 @@ export class FakeDiscord extends FakeService {
     const emoji = new Set([...message.bot_reactions, ...(message.reactions_by?.keys() ?? [])]);
     return {
       id: message.id, channel_id: message.channel_id, type: message.type, content: readable ? message.content : '', author: message.author,
-      mentions: message.mentions, mention_roles: [], mention_everyone: false, attachments: [], embeds: [], pinned: false, tts: false,
-      timestamp: message.timestamp, edited_timestamp: null, flags: 0, components: [],
+      mentions: message.mentions, mention_roles: [], mention_everyone: false, attachments: message.attachments ?? [], embeds: [], pinned: false, tts: false,
+      timestamp: message.timestamp, edited_timestamp: message.edited_timestamp ?? null,
+      flags: this.channels.get(message.id)?.channel.parent_id === message.channel_id ? 1 << 5 : 0, components: [],
       ...(emoji.size === 0 ? {} : { reactions: [...emoji].map((name) => {
         const count = (message.bot_reactions.has(name) ? 1 : 0) + (message.reactions_by?.get(name)?.length ?? 0);
         return { count, me: message.bot_reactions.has(name), me_burst: false, emoji: { id: null, name }, burst_colors: [], count_details: { burst: 0, normal: count } };

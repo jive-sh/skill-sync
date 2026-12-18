@@ -20,8 +20,11 @@ export class SqliteSettlements implements ISettlements {
     db.run(`CREATE TABLE IF NOT EXISTS comment_settle_signals (
       key TEXT PRIMARY KEY, source TEXT NOT NULL, discussion TEXT NOT NULL, conversation TEXT NOT NULL, ref TEXT NOT NULL,
       target TEXT NOT NULL, url TEXT NOT NULL, said TEXT NOT NULL, open TEXT, found_at REAL NOT NULL,
-      finished_at REAL, outcome TEXT, settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1))
+      finished_at REAL, outcome TEXT, settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)), resume_at REAL
     )`);
+    if (db.query("SELECT 1 FROM pragma_table_info('comment_settle_signals') WHERE name = 'resume_at'").get() === null) {
+      db.run('ALTER TABLE comment_settle_signals ADD COLUMN resume_at REAL');
+    }
     db.run('CREATE UNIQUE INDEX IF NOT EXISTS comment_discussions_settled ON comment_settle_signals (source, discussion) WHERE settled = 1');
     // Events found before 0.31.10 have no conversation here, and hold no settlement open.
     db.run(`CREATE TABLE IF NOT EXISTS comment_event_conversations (
@@ -33,8 +36,9 @@ export class SqliteSettlements implements ISettlements {
       signal: db.query<null, [string, string, string, string, string, string, string, string, string | null, number]>(
         `INSERT INTO comment_settle_signals (${columns}, found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING`),
       place: db.query<null, [string, string, string]>('INSERT INTO comment_event_conversations (key, source, conversation) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
-      pending: db.query<{ key: string }, []>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL ORDER BY found_at, rowid'),
-      get: db.query<SignalRow, [string]>(`SELECT ${columns} FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL`),
+      pending: db.query<{ key: string }, [number]>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?) ORDER BY found_at, rowid'),
+      next: db.query<{ at: number }, [number]>('SELECT resume_at AS at FROM comment_settle_signals WHERE finished_at IS NULL AND resume_at > ? ORDER BY resume_at LIMIT 1'),
+      get: db.query<SignalRow, [string, number]>(`SELECT ${columns} FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
       settledBy: db.query<{ outcome: string }, [string, string, string | null, string]>(`SELECT outcome FROM comment_settle_signals
         WHERE source = ? AND (discussion = ? OR conversation = ?) AND (key <> ? OR finished_at IS NOT NULL) AND settled = 1`),
       // An approval whose acknowledgement was refused is never worked on, and a rejected plan or a withdrawn event wants no reply.
@@ -45,8 +49,8 @@ export class SqliteSettlements implements ISettlements {
           AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
         ORDER BY c.found_at, c.rowid LIMIT 1`),
-      advance: db.query<null, [string, string, string, string]>(
-        'UPDATE comment_settle_signals SET ref = ?, outcome = ?, settled = 1 WHERE key = ? AND ref = ? AND finished_at IS NULL'),
+      advance: db.query<null, [string, string, number | null, string, string]>(
+        'UPDATE comment_settle_signals SET ref = ?, outcome = ?, resume_at = ?, settled = 1 WHERE key = ? AND ref = ? AND finished_at IS NULL'),
       finish: db.query<null, [number, string, number, string]>(
         'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = ? WHERE key = ? AND finished_at IS NULL'),
     };
@@ -62,12 +66,16 @@ export class SqliteSettlements implements ISettlements {
     this.sql.place.run(key, source, conversation);
   }
 
-  *pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.pending.all().map((r) => r.key));
+  *pending(now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
+    return yield* this.attempt(() => this.sql.pending.all(now).map((r) => r.key));
   }
 
-  *get(key: string): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key)), (r) => ({ ...r, target: targetOf(r.target) })));
+  *nextResume(now: number): Effect.fn.Return<Option.Option<number>, WatchStoreError> {
+    return yield* this.attempt(() => Option.fromNullishOr(this.sql.next.get(now)?.at));
+  }
+
+  *get(key: string, now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError> {
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key, now)), (r) => ({ ...r, target: targetOf(r.target) })));
   }
 
   *settledBy(signal: KeptSignal & { readonly wholeConversation?: boolean }): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
@@ -79,8 +87,8 @@ export class SqliteSettlements implements ISettlements {
     return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.unfinished.get(signal.source, signal.conversation)), (r) => `${r.url} has no answer yet`));
   }
 
-  *advance({ signal, ref, outcome }: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string }): Effect.fn.Return<boolean, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.advance.run(ref, outcome, signal.key, signal.ref).changes === 1);
+  *advance({ signal, ref, outcome, resumeAt }: Parameters<ISettlements['advance']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt(() => this.sql.advance.run(ref, outcome, resumeAt ?? null, signal.key, signal.ref).changes === 1);
   }
 
   *finish({ key, outcome, settled, at }: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {

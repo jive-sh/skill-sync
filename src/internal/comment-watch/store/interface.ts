@@ -117,16 +117,16 @@ export interface KeptSignal extends SettleSignal {
 }
 
 export interface ISettlements {
-  /** The signals not yet acted on, oldest first, by key. */
-  pending(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
-  /** A signal not yet acted on; none once it is. */
-  get(key: string): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError>;
+  /** Unfinished signals, oldest first. Providing the watch clock excludes signals still waiting. */
+  pending(now?: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  /** Recheck the due time on replay, even when a previous run picked this key before the wait began. */
+  get(key: string, now?: number): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError>;
   /** A previous settlement in the affected discussion or conversation, excluding this signal's own pending work. */
   settledBy(signal: KeptSignal & { readonly wholeConversation?: boolean }): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /** Why the watch's own records keep the discussion open: an event in its conversation that wants a reply and has none; none where every one has one. */
   unfinished(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /** Reserve this settlement for the signal that made the first confirmed change, even while its next write waits. */
-  advance(input: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string }): Effect.fn.Return<boolean, WatchStoreError>;
+  advance(input: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string; readonly resumeAt?: number }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Ends a signal with what became of it, once; one that settled its discussion is the one signal that ever does. */
   finish(input: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 }

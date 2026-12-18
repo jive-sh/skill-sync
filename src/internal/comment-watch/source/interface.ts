@@ -142,7 +142,7 @@ export interface SettleSignal {
 }
 
 /** A final outcome, or a confirmed change whose source reference must be saved before continuing. */
-export type Settled = { readonly settled: string; readonly resumeWith?: string } | { readonly open: string };
+export type Settled = { readonly settled: string; readonly resumeWith?: string; readonly resumeAfterSeconds?: number } | { readonly open: string };
 
 /**
  * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reads the signals in its listing and carries

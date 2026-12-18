@@ -811,6 +811,7 @@ test('a like gets one reviewed answer even after a failed draft, a reworded retr
   expect(await reply(key, '- I see the build passed.')).toEqual(taken);
   expect(discord.posted).toHaveLength(1);
   expect(discord.message(discord.posted[0]!.id)!.message_reference?.message_id).toBe(target);
+  expect(discord.message(discord.posted[0]!.id)!.content).toContain('**Read**: 0s\n**Waiting**: 0s');
   open.splice(open.indexOf(watch), 1);
   await watch.stop();
   const restarted = await watching(discord, jev, folder);

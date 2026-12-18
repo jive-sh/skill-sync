@@ -88,6 +88,19 @@ test('after an approval, Read runs from reading it to requesting its work, and i
   expect(run(() => store.replyTiming({ id, at: 31 }))).toEqual(Option.some({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 } }));
 });
 
+test('a reaction counts the delay before the first dispatch as Read exactly once, even on retry', () => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', { ...event('like', B), kind: 'reaction' }), 10);
+  const delivery = run(() => store.prepare({ target: B, events: ['like'], sentBack: [], message: '👍', at: 12 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 16 }));
+  run(() => store.recordTold({ id: delivery.id, at: 16 }));
+  const id = run(() => store.addPost({ key: 'like', purpose: 'reply', text: '🤖: - I saw your 👍.', at: 30 }));
+  const expected = '**Harness:** t3\n**Read**: 6s\n**Waiting**: 0s\n**Agentic**: 14s\n**Total**: 22s';
+  expect(timingFooter(Option.getOrThrow(run(() => store.replyTiming({ id, at: 32 }))))).toBe(expected);
+  const restarted = new SqliteCommentStore(db, held, t3Only);
+  expect(timingFooter(Option.getOrThrow(run(() => restarted.replyTiming({ id, at: 90 }))))).toBe(expected);
+});
+
 test('a reply first tried before 0.31.10 keeps the three lines it was tried with, so a retry posts the same words', () => {
   const { store, db } = setUp();
   take(store, listing('1', 'a'), 3);

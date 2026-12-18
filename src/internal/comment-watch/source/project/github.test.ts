@@ -16,6 +16,7 @@ export class FakeProject {
   active = true;
   changed = date(-100);
   error = false;
+  nextRepository = '41881900';
   private readonly comments = [note(1, 'ordinary context'), note(2, '@clanker answer this')];
   readonly written: string[] = [];
   readonly replies: ReturnType<typeof note>[] = [];
@@ -26,7 +27,7 @@ export class FakeProject {
       expect(query).toContain('projectV2');
       const item = { id: 'item', createdAt: date(-100), isArchived: false,
         content: { __typename: this.pull ? 'PullRequest' : 'Issue', id: 'issue', number: 1,
-          repository: { id: 'repo', nameWithOwner: 'o/r', visibility: 'PRIVATE' }, createdAt: date(-200), updatedAt: this.changed } };
+          repository: { id: 'repo', fullDatabaseId: '41881900', nameWithOwner: 'o/r', visibility: 'PRIVATE' }, createdAt: date(-200), updatedAt: this.changed } };
       const items = variables.after === null
         ? { nodes: [{ ...item, content: null }, { ...item, content: { __typename: 'DraftIssue' } }], pageInfo: { hasNextPage: true, endCursor: 'next' } }
         : { nodes: this.active ? [item] : [], pageInfo: { hasNextPage: false, endCursor: null } };
@@ -42,9 +43,9 @@ export class FakeProject {
       return Response.json(made);
     }
     if (url.pathname === '/repos/o/r/issues/1') return Response.json({ node_id: 'issue', title: 'A ticket', body: 'ticket context' });
-    if (url.pathname === '/repos/o/r/issues/1/comments') {
+    if (url.pathname === '/repos/o/r/issues/1/comments' || url.pathname === '/repositories/41881900/issues/1/comments') {
       if (!url.searchParams.has('page')) return Response.json(this.comments.slice(0, 1),
-        { headers: { link: '<https://api.github.com/repos/o/r/issues/1/comments?page=2>; rel="next"' } });
+        { headers: { link: `<https://api.github.com/repositories/${this.nextRepository}/issues/1/comments?per_page=100&page=2>; rel="next"` } });
       return Response.json([...this.comments.slice(1), ...this.replies]);
     }
     if (url.pathname.endsWith('/reviews')) return Response.json([{ ...this.review, submitted_at: this.review.created_at }]);
@@ -88,5 +89,18 @@ test('GitHub maps issue, review and inline IDs to the existing PR keys and repli
     expect((yield* source.newSince(Option.some(next.cursor))).events).toEqual([]);
     expect((yield* Effect.result(Effect.gen(() => source.reply(line, 'no'))))._tag).toBe('Failure');
     expect(fixture.written).toHaveLength(1);
+  }));
+});
+
+test('GitHub refuses a next page belonging to another repository before requesting it', async () => {
+  const fixture = new FakeProject();
+  const source = fixture.source();
+  await Effect.runPromise(Effect.gen(function* () {
+    const first = yield* source.newSince(Option.none());
+    fixture.changed = date(10);
+    fixture.nextRepository = '41881901';
+    const result = yield* Effect.result(Effect.gen(() => source.newSince(Option.some(first.cursor))));
+    expect(result._tag).toBe('Failure');
+    expect(fixture.service.requests.some((request) => request.url.includes('41881901'))).toBe(false);
   }));
 });

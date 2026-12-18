@@ -5,11 +5,15 @@ import type { SourceFailure, ThreadPost } from '../interface';
 import { denied, incomplete, PageInfo, type Comment, type Member, type Membership, type Project, type Ticket } from './interface';
 
 const origin = 'https://api.github.com';
-const fields = 'id number createdAt updatedAt repository { id nameWithOwner visibility }';
+const fields = 'id number createdAt updatedAt repository { id fullDatabaseId nameWithOwner visibility }';
+const Repository = Schema.Struct({
+  id: Schema.String, nameWithOwner: Schema.String.check(Schema.isPattern(/^[\w.-]+\/[\w.-]+$/)), visibility: Schema.String,
+  fullDatabaseId: Schema.NullOr(Schema.Union([Schema.Finite, Schema.String.check(Schema.isPattern(/^\d+$/))])),
+});
 const Content = Schema.Struct({
   __typename: Schema.Literals(['Issue', 'PullRequest']), id: Schema.NonEmptyString,
   number: Schema.Finite, createdAt: Schema.String, updatedAt: Schema.String,
-  repository: Schema.Struct({ id: Schema.String, nameWithOwner: Schema.String.check(Schema.isPattern(/^[\w.-]+\/[\w.-]+$/)), visibility: Schema.String }),
+  repository: Repository,
 });
 const Result = Schema.Struct({
   errors: Schema.optionalKey(Schema.Array(Schema.Unknown)),
@@ -87,11 +91,16 @@ export class GitHubProject implements Project {
     }
   }
 
-  private *all(first: string): Effect.fn.Return<Post[], SourceFailure> {
+  private *all({ repository, path }: { repository: typeof Repository.Type; path: string }): Effect.fn.Return<Post[], SourceFailure> {
     const posts: Post[] = [];
     const seen = new Set<string>();
-    for (let url: string | null = first + '?per_page=100'; url;) {
-      if (seen.has(url) || new URL(url).pathname !== new URL(first).pathname) return yield* Effect.fail(incomplete(service));
+    // GitHub can switch from owner/name to the repository's numeric ID in pagination links.
+    const named = '/repos/' + repository.nameWithOwner + path;
+    const numeric = repository.fullDatabaseId === null ? null : '/repositories/' + repository.fullDatabaseId + path;
+    for (let url: string | null = origin + named + '?per_page=100'; url;) {
+      const pageUrl = URL.parse(url);
+      if (!pageUrl || pageUrl.origin !== origin || seen.has(url) ||
+        (pageUrl.pathname !== named && pageUrl.pathname !== numeric)) return yield* Effect.fail(incomplete(service));
       seen.add(url);
       const page: Answer<ReadonlyArray<Post>> = yield* this.api.get(url, Schema.Array(Post));
       posts.push(...page.body);
@@ -105,14 +114,14 @@ export class GitHubProject implements Project {
     if (!c) return yield* Effect.fail(denied(service));
     const repo = c.repository.nameWithOwner;
     const base = `${origin}/repos/${repo}`;
-    const issue = `${base}/issues/${c.number}`;
-    const pull = `${base}/pulls/${c.number}`;
-    const { body } = yield* this.api.get(issue, Issue);
+    const issue = `/issues/${c.number}`;
+    const pull = `/pulls/${c.number}`;
+    const { body } = yield* this.api.get(base + issue, Issue);
     if (body.node_id !== member.id) return yield* Effect.fail(denied(service));
-    const comments = (yield* this.all(issue + '/comments')).map((p) => comment(p, membership.viewer, 'comment'));
+    const comments = (yield* this.all({ repository: c.repository, path: issue + '/comments' })).map((p) => comment(p, membership.viewer, 'comment'));
     if (c.__typename === 'PullRequest') {
-      const reviews = yield* this.all(pull + '/reviews');
-      const lines = yield* this.all(pull + '/comments');
+      const reviews = yield* this.all({ repository: c.repository, path: pull + '/reviews' });
+      const lines = yield* this.all({ repository: c.repository, path: pull + '/comments' });
       const submitted = new Set(reviews.filter((r) => r.submitted_at).map((r) => r.id));
       comments.push(...reviews.filter((r) => submitted.has(r.id)).map((p) => comment(p, membership.viewer, 'review')),
         ...lines.filter((p) => p.pull_request_review_id !== undefined && submitted.has(p.pull_request_review_id))
@@ -122,7 +131,7 @@ export class GitHubProject implements Project {
     return {
       title: `${repo}#${c.number} ${body.title}`, description: body.body ?? '', comments,
       *post(original, text): Effect.fn.Return<ThreadPost, SourceFailure> {
-        const url = original.thread ? `${pull}/comments/${original.thread}/replies` : issue + '/comments';
+        const url = base + (original.thread ? `${pull}/comments/${original.thread}/replies` : issue + '/comments');
         const made = yield* api.send({ method: 'POST', url, body: { body: text }, retry: false }, Post);
         const result = comment(made.body, membership.viewer, original.thread ? 'line comment' : 'comment');
         if (!result.mine || result.thread !== original.thread) return yield* Effect.fail(incomplete(service));

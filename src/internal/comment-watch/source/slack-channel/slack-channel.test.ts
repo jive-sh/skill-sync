@@ -28,6 +28,28 @@ const setup = () => {
   return { slack, source, list, read, restart: (project = 'project') => { source = slack.source(file, project); return source; } };
 };
 
+test('Slack checks the workspace and acknowledges the tagged reply before reading just its thread', async () => {
+  const { slack, source, list } = setup();
+  const root = slack.say({ text: 'discussion' });
+  const cursor = Option.some((await list()).cursor);
+  const post = slack.say({ text: MENTION + ' help please', thread_ts: root });
+  const seen: number[] = [];
+  const receive = (tenant: string) => run(() => source.newSince(cursor, undefined, undefined, {
+    notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'slack', tenant, resource: CHANNEL, conversation: root, post, kind: 'comment', fallback: false },
+    eligible: () => true, seen: (_, at) => { seen.push(at); },
+  }));
+  slack.requests.length = 0;
+  expect((await receive('TOTHER')).cursor).toBe(Option.getOrThrow(cursor));
+  expect(seen).toEqual([]);
+  const changed = await receive('TONE');
+  expect(changed.events).toHaveLength(1);
+  expect(seen).toEqual([Number(post)]);
+  const calls = slack.requests.map(r => new URL(r.url).pathname);
+  expect(calls).not.toContain('/api/conversations.history');
+  expect(calls.indexOf('/api/reactions.add')).toBeGreaterThan(-1);
+  expect(calls.indexOf('/api/reactions.add')).toBeLessThan(calls.indexOf('/api/conversations.replies'));
+});
+
 test('Slack accepts copied channel links, message links, web client URLs and bare public or private channel IDs', () => {
   for (const link of [CHANNEL, 'https://workspace.slack.com/archives/C123ABC', 'https://workspace.slack.com/archives/C123ABC/p1234?thread_ts=1', 'https://app.slack.com/client/TTEAM/C123ABC']) {
     expect(slackChannelOfLink(link)).toEqual(Option.some(CHANNEL));

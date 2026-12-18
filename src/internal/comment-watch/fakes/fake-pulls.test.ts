@@ -130,6 +130,15 @@ export class FakeGitHub extends FakeService {
       for (const [, i] of query.matchAll(/\bs(\d+): search/g)) data[`s${i}`] = this.search(v[`q${i}`], null);
       return ok(data);
     }
+    if (name === 'Candidate') {
+      const pull = this.at(v.number);
+      const note = this.noteNode(v.id)!;
+      return ok({ viewer: { login: ACCOUNT },
+        repository: { databaseId: 42, nameWithOwner: pull.repo, isArchived: false, pullRequest: {
+          id: 'PR_' + pull.number, url: 'https://github.com/' + pull.repo + '/pull/' + pull.number,
+          state: pull.open ? 'OPEN' : 'CLOSED', author: { login: pull.author },
+        } }, node: { __typename: 'IssueComment', ...this.comment(note) } });
+    }
     if (name === 'MoreOpen') return ok({ found: this.search(v.q, v.after) });
     if (name === 'Plans') return ok({ plans: this.plans(v.plans) });
     if (name === 'Details') return ok({ found: v.ids.map((id: string) => {

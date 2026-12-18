@@ -28,6 +28,27 @@ const setUp = async () => {
   place.github.asked.length = 0;
   return { ...place, source, read, names: () => place.github.asked.map((a) => a.name) };
 };
+test('the signed repository and watched author must match before GitHub gets an eyes mutation or a details query', async () => {
+  const { github, pull, source: make } = pullsPlace();
+  const source = make();
+  const cursor = Option.some((await list(source, null)).cursor);
+  github.now += 60;
+  const post = github.note({ on: pull, text: '@clanker please review' });
+  const seen: number[] = [];
+  const receive = (tenant: string) => Effect.runPromise(Effect.gen(() => source.newSince(cursor, undefined, undefined, {
+    notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'github', tenant, resource: REPO,
+      conversation: String(pull), post: github.nodeId(post), kind: 'comment', fallback: false },
+    eligible: () => true, seen: (_, at) => { seen.push(at); },
+  })));
+  github.asked.length = 0;
+  expect((await receive('43')).events).toHaveLength(0);
+  expect(github.eyes(post)).toBe(0);
+  expect((await receive('42')).events).toHaveLength(1);
+  expect(github.asked.map(a => a.name)).toEqual(['Candidate', 'Candidate', 'AddEyes', 'Details']);
+  expect(github.eyes(post)).toBe(1);
+  expect(seen).toHaveLength(1);
+});
+
 const PLAN = '🤖: **Plan**\n- Do it.';
 
 test("tagged comments, whoever wrote them, on the watched authors' open pull requests alone", async () => {

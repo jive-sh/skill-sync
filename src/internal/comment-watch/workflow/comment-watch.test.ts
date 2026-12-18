@@ -107,6 +107,34 @@ const give = async (watch: Watch, key: string, text: string): Promise<Replied> =
   try { return await watch.reply({ key, text }); } finally { Date.now = realNow; await idle(watch, 'Post reply'); }
 };
 
+test('one authenticated Docs wake survives duplicate delivery and restart without waking another source or posting a second receipt', async () => {
+  const place = docPlace();
+  const other = pullsPlace();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [place.source(), other.source()] });
+  const watch = await start();
+  await find(folder, watch);
+  const thread = place.doc.comment({ tab: 't.1', text: '@clanker check this edit' });
+  const notice = { type: 'commentEvent', id: 'a'.repeat(64), platform: 'google-doc', resource: place.doc.document, tenant: 'org',
+    conversation: thread.commentId, post: thread.headPost.postId, createdAt: Date.now() / 1000 - 3, kind: 'comment', fallback: false } as const;
+  other.github.asked.length = 0;
+  await Promise.all([watch.receive(notice), watch.receive(notice)]);
+  await deliver(watch);
+  expect(told.keys()).toHaveLength(1);
+  expect(thread.replies).toHaveLength(1);
+  expect(thread.replies[0]?.content).toContain('👀');
+  expect(other.github.asked).toHaveLength(0);
+  expect(rows(folder, 'SELECT fallback, platform FROM comment_discovery')).toEqual([{ fallback: 0, platform: 'google-doc' }]);
+  expect(rows(folder, 'SELECT key FROM comment_reads')).toHaveLength(1);
+  await stop(watch);
+  const restarted = await start();
+  await restarted.receive(notice);
+  await find(folder, restarted);
+  expect(thread.replies).toHaveLength(1);
+  expect(told.keys()).toHaveLength(1);
+}, 30000);
+
 test('Docs reminders skip answered legacy comments and closed discussions before starting a run', async () => {
   const place = docPlace();
   const source = place.source();

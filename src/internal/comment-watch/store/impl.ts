@@ -21,7 +21,7 @@ import { CURRENT_REDRAFT } from './redrafts';
 import { approvalReminderMessage } from '../approval-reminders';
 import { DELAYED, DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
 import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, runOrdinal, type Worker, type WorkerReport } from '../worker';
-import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource, type Listed, type Listing } from '../source/interface';
+import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
 import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReminderSources, type ReplyTiming, type SentBack, type Style, type StyleVerdict, type UpdateKind } from './interface';

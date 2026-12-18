@@ -83,7 +83,8 @@ export class FakeSlack extends FakeService {
     if (method === 'users.info') return Response.json({ ok: true, user: { is_bot: query.get('user') === 'UROBOT' } });
     if (method === 'reactions.get') {
       const reactions = [...(this.reactions.get(query.get('timestamp')!) ?? [])].map(([name, users]) => ({ name, users: [...users], count: users.size }));
-      return Response.json({ ok: true, message: { reactions } });
+      const message = this.messages.find(m => m.ts === query.get('timestamp'));
+      return message ? Response.json({ ok: true, message: { ...message, reactions } }) : error('message_not_found');
     }
     if (method === 'reactions.add' || method === 'reactions.remove') {
       const body = await request.json() as { name: string; timestamp: string };

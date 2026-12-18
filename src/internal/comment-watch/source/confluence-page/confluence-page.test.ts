@@ -17,6 +17,22 @@ const MINUTES = '5747638275';
 const make = (site = FakeSite.recorded()) => ({ site, source: new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [{ page: DRAFT, project: PROJECT }], tag: 'clanker' }, { session: site }) });
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
 const list = (source: ConfluencePageSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
+test('Confluence validates the parent page and acknowledges only the changed thread before reading its children', async () => {
+  const { site, source } = make();
+  const cursor = Option.some((await list(source, null)).cursor);
+  const post = site.post({ page: DRAFT, parent: FOX, text: '@clanker check this' });
+  site.requests.length = 0;
+  const seen: number[] = [];
+  const changed = await run(() => source.newSince(cursor, undefined, undefined, {
+    notice: { type: 'commentEvent', id: 'a'.repeat(64), platform: 'confluence', tenant: SITE, resource: DRAFT,
+      conversation: DRAFT, post, kind: 'comment', fallback: false },
+    eligible: () => true, seen: (_, at) => { seen.push(at); expect(site.requests.some(r => r.path.includes('/children'))).toBe(false); },
+  }));
+  expect(seen).toHaveLength(1);
+  expect(changed.events.some(e => e.event.post === post)).toBe(true);
+  expect(site.requests.filter(r => r.path.includes('/children')).every(r => r.path.includes(FOX))).toBe(true);
+});
+
 /** What a listing gives that an earlier one did not: a source gives each event again, and the store takes it once. */
 const fresh = (listing: Listing, since: Listing) => listing.events.filter((e) => !since.events.some((s) => s.event.key === e.event.key)).map((e) => e.event);
 

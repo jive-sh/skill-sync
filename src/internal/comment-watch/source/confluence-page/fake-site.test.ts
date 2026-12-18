@@ -91,6 +91,13 @@ export class FakeSite implements ISiteSession {
       if (page === undefined) return notFound;
       return ok({ results: this.list(page.id, m[2] as 'inline').filter((c) => c.parent === null).map((c) => this.shape(page, c)), _links: { base: `${SITE}/wiki` } });
     }
+    if (request.method === 'GET' && (m = /^\/wiki\/api\/v2\/(inline|footer)-comments\/(\d+)$/.exec(url.pathname)) !== null) {
+      for (const page of this.pages.values()) {
+        const item = this.list(page.id, m[1] as 'inline').find(c => c.id === m![2]);
+        if (item) return ok(this.shape(page, item));
+      }
+      return notFound;
+    }
     if (request.method === 'GET' && (m = /^\/wiki\/api\/v2\/(inline|footer)-comments\/(\d+)\/children$/.exec(url.pathname)) !== null) {
       const root = m[2]!;
       const page = [...this.pages.values()].find((p) => [...p.inline, ...p.footer].some((c) => c.id === root));

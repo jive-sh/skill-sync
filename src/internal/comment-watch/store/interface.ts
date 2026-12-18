@@ -1,6 +1,6 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
-import type { ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
+import type { HistoryWindow, ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
 import type { WorkerReport } from '../worker';
 import type { Assignment } from '../dispatch/experiment';
 import type { Run } from './dispatch';
@@ -117,6 +117,7 @@ export interface KeptSignal extends SettleSignal {
 }
 
 export interface ISettlements {
+  readonly verifiedDone: NonNullable<HistoryWindow['verifiedDone']>;
   /** Unfinished signals, oldest first. Providing the watch clock excludes signals still waiting. */
   pending(now?: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** Recheck the due time on replay, even when a previous run picked this key before the wait began. */

@@ -225,6 +225,8 @@ export interface HistoryWindow {
   readonly since: number;
   readonly dueBefore: number;
   readonly known: (key: string) => boolean;
+  /** Latest verified completion posted in this thread by the same watch. */
+  readonly verifiedDone?: (scope: { readonly thread: string; readonly project: string; readonly watchId: string | undefined }) => Option.Option<string>;
 }
 
 export type ReminderEvent = Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'> & {

@@ -72,7 +72,11 @@ const OpenPlan = Schema.Struct({ channel: Schema.String, message: Schema.String,
 });
 type OpenPlan = typeof OpenPlan.Type;
 /** A thread of the bot's with the agent's Done in it: the latest Done, and who had put ✅ on the message the thread was started on when the watch first saw that Done. */
-const Settling = Schema.Struct({ parent: Schema.String, done: Schema.String, checkedBefore: Schema.Array(Schema.String) });
+const Settling = Schema.Struct({
+  parent: Schema.String, done: Schema.String, checkedBefore: Schema.Array(Schema.String),
+  /** Recovery identifies the Done, never a historical instruction to delete anything. */
+  recovered: Schema.optionalKey(Schema.Struct({ through: Snowflake, checks: Schema.Array(Snowflake) })),
+});
 type Settling = typeof Settling.Type;
 const Cursor = Schema.fromJsonString(Schema.Struct({
   /** The newest message read in each watched channel: what is after it is new. */
@@ -399,7 +403,8 @@ export class DiscordChannelSource implements ICommentSource {
             if (this.completes({ message, bot }) || !isComment({ message, bot, tag: this.set.tag })) continue;
             readings.push(yield* this.threadComment({ message, thread, channel: found.channel, project, bot }));
           }
-          const checked = yield* this.settleSignals({ thread, channel: found.channel, project, bot, newer: inThread, kept });
+          const checked = yield* this.settleSignals({ thread, channel: found.channel, project, bot, newer: inThread, kept,
+            through: from, verifiedDone: history?.verifiedDone });
           yield* reactions.read({ channel: thread.id, parent: channel, through: from, newer: inThread });
           return { inThread, readings, checked };
         }));
@@ -917,21 +922,35 @@ export class DiscordChannelSource implements ICommentSource {
   private *settleSignals(input: {
     readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string;
     readonly newer: ReadonlyArray<Message>; readonly kept: Settling | undefined;
+    readonly through: string; readonly verifiedDone: HistoryWindow['verifiedDone'];
   }): Effect.fn.Return<{ readonly signals: ReadonlyArray<SettleSignal>; readonly maybeKept: Option.Option<Settling> }, SourceFailure> {
-    const { thread, channel, project, bot, newer, kept } = input;
-    const from = newer.findLast((m) => m.author.id === bot && isDone(m.content))?.id ?? kept?.done;
-    if (from === undefined) return { signals: [], maybeKept: Option.none() };
+    const { thread, channel, project, bot, newer, kept, through } = input;
+    const watchId = this.set.channels.find((c) => c.channel === channel.id)?.watchId;
+    const tracked = newer.findLast((m) => m.author.id === bot && isDone(m.content))?.id ?? kept?.done;
+    // The cursor can outlive its settlement entry after an archive or an upgrade. Recover only a posted receipt
+    // already behind that cursor. A new Done still goes through normal intake, including its first reactions.
+    const from = tracked ?? Option.getOrUndefined(input.verifiedDone?.({ thread: thread.id, project, watchId }) ?? Option.none());
+    if (from === undefined || !Schema.is(Snowflake)(from) || (tracked === undefined && compareSnowflakes(from, through) > 0)) {
+      return { signals: [], maybeKept: Option.none() };
+    }
     const first = yield* this.api.message({ channel: thread.id, message: from });
-    if (Option.isNone(first)) return { signals: [], maybeKept: Option.none() };
+    if (Option.isNone(first) || first.value.id !== from || first.value.channel_id !== thread.id || first.value.author.id !== bot ||
+        !isWritten(first.value) || !isDone(first.value.content) || ((tracked === undefined || kept?.recovered) && first.value.edited_timestamp)) {
+      return { signals: [], maybeKept: Option.none() };
+    }
     const messages = [first.value, ...yield* this.everyAfter({ channel: thread.id, after: from })];
     const settlement = readSettlement({ posts: this.said({ messages, bot }), tag: this.set.tag });
     if (settlement === null) return { signals: [], maybeKept: Option.none() };
     const done = settlement.done.first;
+    if (done.id !== from) return { signals: [], maybeKept: Option.none() };
     const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
     const onDone = yield* this.checkedBy({ message: done, bot });
     const onStarter = Option.isSome(starter) ? yield* this.checkedBy({ message: starter.value, bot }) : [];
     const checkedBefore = kept?.done === done.id ? kept.checkedBefore : onStarter;
-    const watchId = this.set.channels.find((c) => c.channel === channel.id)?.watchId;
+    const recovered = tracked === undefined ? { through, checks: onDone } : kept?.done === done.id ? kept.recovered : undefined;
+    const commands = recovered === undefined ? settlement.commands : settlement.commands.filter(({ first: command }) =>
+      compareSnowflakes(command.id, recovered.through) > 0 && command.timestamp &&
+      discordMillis(command.timestamp) >= discordMillis(thread.thread_metadata?.archive_timestamp ?? ''));
     const cleanup = Option.isSome(starter) && channel.guild_id !== undefined && thread.guild_id === channel.guild_id
       ? { cleanup: { bot, guild: channel.guild_id, starter: revision(starter.value), stage: 'new' as const,
         discussion: keyOf({ of: thread.id, id: messages.filter((m) => compareSnowflakes(m.id, done.id) >= 0).map(revision).join('/') }) } }
@@ -948,11 +967,11 @@ export class DiscordChannelSource implements ICommentSource {
     });
     return {
       signals: [
-        ...onDone.map((user) => signal({ id: `${done.id}/${user}`, said: '✅ on the Done' })),
+        ...onDone.filter((user) => !recovered?.checks.includes(user)).map((user) => signal({ id: `${done.id}/${user}`, said: '✅ on the Done' })),
         ...onStarter.filter((user) => !checkedBefore.includes(user)).map((user) => signal({ id: `${thread.id}/${user}`, said: '✅ on the first post' })),
-        ...settlement.commands.map((post) => signal({ id: post.first.id, said: `${this.set.tag} COMPLETE after the Done` })),
+        ...commands.map((post) => signal({ id: post.first.id, said: `${this.set.tag} COMPLETE after the Done` })),
       ],
-      maybeKept: Option.some({ parent: channel.id, done: done.id, checkedBefore }),
+      maybeKept: Option.some({ parent: channel.id, done: done.id, checkedBefore, ...(recovered && { recovered }) }),
     };
   }
 

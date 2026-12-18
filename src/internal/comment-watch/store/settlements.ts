@@ -9,6 +9,13 @@ interface SignalRow {
 
 const targetOf = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
 
+// Older completions can predate comment_event_conversations. The posted reply still names its exact thread.
+const verified = `SELECT d.post, json_extract(d.ref, '$.thread') AS thread, json_extract(d.ref, '$.watchId') AS watch,
+    json_extract(c.target, '$.id') AS project
+  FROM comment_completions d JOIN comments c ON c.key = d.work_id
+  WHERE d.source = 'discord' AND json_valid(d.ref) AND json_extract(c.target, '$.kind') = 'project'
+    AND json_extract(d.ref, '$.channel') = json_extract(d.ref, '$.thread')`;
+
 /**
  * Each settle signal a source gave, once, with what became of it, and the conversation each event found is in. A discussion
  * is settled by one signal at most: the database holds that, whatever runs or retries.
@@ -33,14 +40,24 @@ export class SqliteSettlements implements ISettlements {
     db.run('CREATE INDEX IF NOT EXISTS comment_event_conversations_of ON comment_event_conversations (source, conversation)');
     const columns = 'key, source, discussion, conversation, ref, target, url, said, open';
     this.sql = {
+      verifiedDone: db.query<{ post: string }, [string, string, string | null]>(`SELECT post FROM (${verified})
+        WHERE thread = ? AND project = ? AND watch IS ? ORDER BY length(post) DESC, post DESC LIMIT 1`),
       signal: db.query<null, [string, string, string, string, string, string, string, string, string | null, number]>(
         `INSERT INTO comment_settle_signals (${columns}, found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING`),
       place: db.query<null, [string, string, string]>('INSERT INTO comment_event_conversations (key, source, conversation) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
       pending: db.query<{ key: string }, [number]>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?) ORDER BY found_at, rowid'),
       next: db.query<{ at: number }, [number]>('SELECT resume_at AS at FROM comment_settle_signals WHERE finished_at IS NULL AND resume_at > ? ORDER BY resume_at LIMIT 1'),
       get: db.query<SignalRow, [string, number]>(`SELECT ${columns} FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
+      // Only legacy archive-only results can be superseded, and only by a later verified Done in that watch.
+      // A pending settlement or any deletion attempt still excludes the whole conversation.
       settledBy: db.query<{ outcome: string }, [string, string, string | null, string]>(`SELECT outcome FROM comment_settle_signals
-        WHERE source = ? AND (discussion = ? OR conversation = ?) AND (key <> ? OR finished_at IS NOT NULL) AND settled = 1`),
+        WHERE source = ?1 AND (discussion = ?2 OR conversation = ?3) AND (key <> ?4 OR finished_at IS NOT NULL) AND settled = 1
+        AND NOT (source = 'discord' AND finished_at IS NOT NULL AND outcome IS 'closed the thread'
+          AND CASE WHEN json_valid(ref) THEN json_type(ref, '$.settlement') IS NULL ELSE 0 END
+          AND (length(discussion), discussion) < (length(?2), ?2)
+          AND EXISTS (SELECT 1 FROM comment_settle_signals candidate JOIN (${verified}) done ON done.thread = candidate.conversation
+            WHERE candidate.key = ?4 AND candidate.source = 'discord' AND candidate.discussion = done.thread || '/' || done.post
+              AND done.watch IS json_extract(candidate.ref, '$.watchId') AND done.project = json_extract(candidate.target, '$.id')))`),
       // An approval whose acknowledgement was refused is never worked on, and a rejected plan or a withdrawn event wants no reply.
       // Only a reply answers an event: an acknowledgement or a check-in leaves it waiting for one.
       unfinished: db.query<{ url: string }, [string, string]>(`SELECT c.url FROM comment_event_conversations e JOIN comments c ON c.key = e.key
@@ -64,6 +81,10 @@ export class SqliteSettlements implements ISettlements {
 
   place({ key, source, conversation }: { readonly key: string; readonly source: string; readonly conversation: string }) {
     this.sql.place.run(key, source, conversation);
+  }
+
+  verifiedDone({ thread, project, watchId }: Parameters<ISettlements['verifiedDone']>[0]): Option.Option<string> {
+    return Option.fromNullishOr(this.sql.verifiedDone.get(thread, project, watchId ?? null)?.post);
   }
 
   *pending(now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {

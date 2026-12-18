@@ -1762,6 +1762,130 @@ const readyToSettle = async () => {
   return { discord, current, thread, done };
 };
 
+/** An older watch had read through these messages but lost the settlement entry while the thread was archived. */
+const saveWithoutSettlement = async (live: LiveWatch, resetBoundary = false) => {
+  const previous = Option.getOrThrow(await run(() => live.watch.store.cursorOf('discord')));
+  const listing = await list(live.source, resetBoundary ? null : previous);
+  expect(listing.events).toEqual([]);
+  const cursor = JSON.stringify({ ...JSON.parse(listing.cursor), settling: {} });
+  await run(() => live.watch.store.take({
+    source: 'discord', at: live.now(), classify: () => 'queued', listing: { ...listing, cursor, settles: [] },
+  }));
+};
+
+test('a fresh COMPLETE on reopening recovers a verified Done after archive confirmation failed', async () => {
+  const { discord, current, thread, done } = await readyToSettle();
+  discord.archiveTimes = { ...discord.archiveTimes, get: '2026-12-15T10:00:03.001000+00:00' };
+  await afterNotice(current);
+  const metadata = discord.channels.get(thread)!.channel.thread_metadata;
+  expect(metadata.archived).toBeTrue();
+  expect(signals(current.folder)).toEqual([{ said: '✅ on the Done', outcome: expect.stringMatching(/^left open:/), settled: 0 }]);
+  expect(rows(current.folder, 'SELECT post FROM comment_completions')).toEqual([{ post: done }]);
+  await saveWithoutSettlement(current);
+  const start = discord.requests.length;
+  metadata.archived = false;
+  metadata.archive_timestamp = '2026-12-15T10:00:09Z';
+  discord.archiveTimes = { patch: '2026-12-15T10:00:16.000134+00:00', get: '2026-12-15T10:00:16.000000+00:00' };
+  // A delayed read also returns an older command, sent before the thread was reopened.
+  const older = discord.say({ channel: thread, by: JO, text: 'clanker COMPLETE' });
+  discord.message(older)!.timestamp = '2026-12-15T10:00:02Z';
+  const command = discord.say({ channel: thread, by: SAM, text: 'clanker COMPLETE' });
+  discord.message(command)!.timestamp = '2026-12-15T10:00:10Z';
+  current.advance(3);
+  const restarted = await restart(discord, current);
+  expect(await pendingSignals(restarted)).toEqual([commentKey({ channel: thread, message: `settle/${command}` })]);
+  await settleAll(restarted);
+  expect(signals(current.folder).map(s => [s.said, s.settled])).toEqual([['✅ on the Done', 0], ['clanker COMPLETE after the Done', 1]]);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST', 'PATCH', 'DELETE', 'DELETE']);
+  expect(discord.channels.has(thread)).toBeFalse();
+  expect(discord.message(thread)).toBeUndefined();
+}, 60_000);
+
+test.each(['Done', 'starter'])('recovery ignores old commands and checks until a fresh check on the %s', async (on) => {
+  const { discord, current, thread, approval } = await approvedThread();
+  expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
+  const done = discord.posted.at(-1)!.id;
+  discord.say({ channel: thread, by: SAM, text: 'clanker COMPLETE' });
+  for (const message of [thread, done]) discord.react({ message, emoji: '✅', by: SAM });
+  // Rebuilding the cursor moves the first-read boundary beyond the verified Done.
+  await saveWithoutSettlement(current, true);
+  const start = discord.requests.length;
+  const restarted = await restart(discord, current);
+  await restarted.find();
+  expect(signals(current.folder)).toEqual([]);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET')).toEqual([]);
+  discord.react({ message: on === 'Done' ? done : thread, emoji: '✅', by: JO });
+  await restarted.find();
+  await settleAll(restarted);
+  expect(signals(current.folder)).toEqual([{ said: on === 'Done' ? '✅ on the Done' : '✅ on the first post', outcome: removed, settled: 1 }]);
+  expect(discord.channels.has(thread)).toBeFalse();
+  expect(discord.message(thread)).toBeUndefined();
+}, 60_000);
+
+test.each(['pre-watch Done', 'other owner', 'unverified Done', 'edited Done', 'missing starter'])('recovery cannot authorize deletion with a %s', async (scenario) => {
+  const { discord, current, thread, approval } = await approvedThread();
+  expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
+  const done = discord.posted.at(-1)!.id;
+  if (scenario === 'unverified Done') discord.say({ channel: thread, by: BOT_AUTHOR, text: discord.message(done)!.content });
+  await saveWithoutSettlement(current);
+  if (scenario === 'other owner') discord.channels.get(thread)!.channel.owner_id = SAM.id;
+  if (scenario === 'edited Done') discord.message(done)!.edited_timestamp = '2026-12-15T10:00:02Z';
+  if (scenario === 'missing starter') {
+    const parent = discord.channels.get(CHANNEL.id)!;
+    const at = parent.messages.findIndex(m => m.id === thread);
+    expect(at).toBeGreaterThanOrEqual(0);
+    parent.messages.splice(at, 1);
+  }
+  const watch = scenario === 'pre-watch Done' ? await watching(discord) : current;
+  const start = discord.requests.length;
+  discord.say({ channel: thread, by: JO, text: 'clanker COMPLETE' });
+  const restarted = await restart(discord, watch);
+  await restarted.find();
+  await settleAll(restarted);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET')).toEqual([]);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBeFalse();
+  expect(signals(watch.folder).some(s => s.settled === 1)).toBeFalse();
+}, 60_000);
+
+test.each(['archive only', 'deletion attempted', 'same Done'])('a recovered verified Done respects the earlier settlement (%s)', async (scenario) => {
+  const { discord, current, thread, approval } = await approvedThread();
+  const previous = discord.say({ channel: thread, by: BOT_AUTHOR, text: `🤖: ${evidence('I completed an earlier plan.')}` });
+  expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
+  const done = discord.posted.at(-1)!.id;
+  await saveWithoutSettlement(current);
+  const { settlements } = current.watch.store;
+  const scope = { thread, project: PROJECT, watchId: undefined };
+  expect(settlements.verifiedDone(scope)).toEqual(Option.some(done));
+  expect(settlements.verifiedDone({ ...scope, watchId: 'different-watch' })).toEqual(Option.none());
+  expect(settlements.verifiedDone({ ...scope, project: 'different-project' })).toEqual(Option.none());
+  expect(settlements.verifiedDone({ ...scope, thread: CHANNEL.id })).toEqual(Option.none());
+  const earlier = scenario === 'same Done' ? done : previous;
+  const outcome = scenario === 'deletion attempted' ? 'archived the thread but Discord refused deletion: HTTP 403' : 'closed the thread';
+  const key = commentKey({ channel: thread, message: `settle/${earlier}/${SAM.id}` });
+  settlements.capture({ source: 'discord', at: current.now(), signal: {
+    key, conversation: thread, discussion: `${thread}/${earlier}`, target: { kind: 'project', id: PROJECT },
+    ref: JSON.stringify({ channel: thread, thread, message: earlier }), url: `https://discord.com/channels/${GUILD}/${thread}/${earlier}`,
+    said: '✅ on the Done', open: null,
+  } });
+  await run(() => settlements.finish({ key, outcome, at: current.now(), settled: true }));
+  const start = discord.requests.length;
+  discord.say({ channel: thread, by: JO, text: 'clanker COMPLETE' });
+  const restarted = await restart(discord, current);
+  await settleAll(restarted);
+  expect(signals(current.folder)).toEqual([
+    { said: '✅ on the Done', outcome, settled: 1 },
+    { said: 'clanker COMPLETE after the Done', outcome: scenario === 'archive only' ? removed : `already settled: ${outcome}`, settled: scenario === 'archive only' ? 1 : 0 },
+  ]);
+  if (scenario === 'archive only') {
+    expect(discord.channels.has(thread)).toBeFalse();
+    expect(discord.message(thread)).toBeUndefined();
+  } else {
+    expect(discord.requests.slice(start).filter(r => r.method !== 'GET')).toEqual([]);
+    expect(discord.channels.has(thread)).toBeTrue();
+    expect(discord.message(thread)?.author.id).toBe(ALEX.id);
+  }
+}, 60_000);
+
 test.each(['restart', 'lost notice response', 'competing signals'])('a single notice survives %s before cleanup', async (scenario) => {
   const { discord, current, thread, done } = await readyToSettle();
   const start = discord.requests.length;

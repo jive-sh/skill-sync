@@ -62,6 +62,7 @@ export const defineFind = (deps: {
     const now = deps.now();
     const listing = yield* source.newSince(cursor, () => deps.store.unansweredComments(source.id), notice && notice.platform !== 'discord' ? undefined : {
       now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, known: (key) => deps.store.isQueued(key),
+      verifiedDone: (scope) => deps.store.settlements.verifiedDone(scope),
     }, pickup);
     // A candidate verified directly can precede a provider's list response. Do not acknowledge it
     // until the normal intake has either committed it or identified it as an existing event.

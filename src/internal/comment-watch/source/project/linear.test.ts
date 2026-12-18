@@ -26,12 +26,14 @@ test('Linear sends only tagged requests to the chosen T3 project and replies und
     tagged, note('quoted', '> @clanker', 'root', 5), root];
   let changed = date(-50);
   let included = true;
+  const moves: { createdAt: string; toProjectId: string }[] = [];
   const writes: unknown[] = [];
   const service = new FakeService('https://api.linear.app', async (request) => {
     const { query, variables } = await request.json() as { query: string; variables: { after?: string; input?: unknown } };
     if (query.includes('query WatchProject')) return Response.json({ data: { ...identity, project: {
       id: 'project', name: 'Bugs', slugId: 'abcdef123456', issues: { pageInfo: end, nodes: included ? [{ ...issue, comments: { nodes: [{ createdAt: changed }] } }] : [] },
     } } });
+    if (query.includes('query ProjectMoves')) return Response.json({ data: { issue: { history: { nodes: moves, pageInfo: end } } } });
     if (query.includes('query WatchIssue')) return Response.json({ data: { ...identity, issue: { ...issue, comments: variables.after
       ? { nodes: notes.slice(3), pageInfo: end } : { nodes: notes.slice(0, 3), pageInfo: { hasNextPage: true, endCursor: 'more' } } } } });
     writes.push(variables.input);
@@ -66,6 +68,9 @@ test('Linear sends only tagged requests to the chosen T3 project and replies und
     issue.project.id = 'project';
     tagged.createdAt = date(-10);
     expect((yield* source.newSince(Option.some(left.cursor))).events).toHaveLength(0);
+    moves.push({ createdAt: date(5), toProjectId: 'project' });
+    notes.unshift(note('arrival', '@clanker after move', 'root', 35));
+    expect((yield* source.newSince(Option.some(left.cursor))).events.map((e) => e.event.post)).toEqual(['arrival']);
     expect(writes).toHaveLength(1);
   }));
 });

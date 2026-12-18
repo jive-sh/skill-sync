@@ -22,6 +22,7 @@ class JiraSite implements ISiteSession {
   readonly writes: unknown[] = [];
   readonly project = { id: '22', key: 'PRJ', name: 'Product', projectTypeKey: 'software' };
   readonly fields = { created: date(-100), updated: date(-30), summary: 'Summary', description: doc('Description'), project: this.project };
+  readonly changes: { created: number; items: { to: string }[] }[] = [];
   currentProject = '22';
   lost = false;
   visible = true;
@@ -30,15 +31,22 @@ class JiraSite implements ISiteSession {
     if (path.endsWith('/myself')) return ok({ accountId: 'me' });
     if (path.endsWith('/project/PRJ')) return ok(this.project);
     const issue = { id: '42', key: 'PRJ-7', fields: this.fields };
+    if (path.endsWith('/changelog/bulkfetch')) {
+      expect(Option.getOrThrow(maybeBody)).toMatchObject({ fieldIds: ['project'], issueIdsOrKeys: ['42'] });
+      return ok({ issueChangeLogs: [{ issueId: '42', changeHistories: this.changes }] });
+    }
     if (path.endsWith('/search/jql')) {
       expect(Option.getOrThrow(maybeBody)).toMatchObject({ jql: 'project = 22 ORDER BY id ASC' });
       return ok({ isLast: true, issues: this.visible ? [issue] : [] });
     }
     if (path.startsWith('/rest/api/3/issue/42?')) return ok({ ...issue, fields: { ...this.fields, project: { ...this.project, id: this.currentProject } } });
+    const internal = { id: '3', author, public: false, body: '@clanker check' };
+    if (path.startsWith('/rest/servicedeskapi/request/42/comment?')) return ok({ start: 0, isLastPage: true, values: [internal] });
+    if (path === '/rest/servicedeskapi/request/42/comment/3') return ok(internal);
     if (path.includes('/comment?')) {
       const startAt = Number(new URL(path, link).searchParams.get('startAt'));
       const comments = this.project.projectTypeKey === 'service_desk'
-        ? [{ ...this.original, visibility: undefined, jsdPublic: false }, this.public]
+        ? [{ ...row('3', '@clanker check'), created: this.original.created }, this.public]
         : [this.first, this.restricted, this.original, this.public];
       if (this.lost) return { status: 403, json: null, text: 'never disclose me' };
       return ok({ startAt, comments: comments.slice(startAt, startAt + 2), total: comments.length });
@@ -75,6 +83,10 @@ test('Jira reads only the original audience and preserves its group identifier, 
     site.currentProject = 'different';
     expect((yield* Effect.result(Effect.gen(() => source.authorize(request))))._tag).toBe('Failure');
     site.currentProject = '22';
+    site.changes.push({ created: Date.now() + 30_000, items: [{ to: '22' }] });
+    expect((yield* source.newSince(Option.some(baseline.cursor))).events).toHaveLength(0);
+    expect((yield* Effect.result(Effect.gen(() => source.authorize(request))))._tag).toBe('Failure');
+    site.changes.length = 0;
     site.lost = true;
     const result = yield* Effect.result(Effect.gen(() => source.reply(request, 'no')));
     expect(result._tag).toBe('Failure');

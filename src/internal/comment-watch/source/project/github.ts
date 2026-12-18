@@ -29,7 +29,7 @@ const Post = Schema.Struct({
   id: Schema.Finite, node_id: Schema.String, html_url: Schema.String, body: Schema.NullOr(Schema.String),
   user: Schema.NullOr(Schema.Struct({ login: Schema.String, node_id: Schema.String, type: Schema.String })),
   created_at: Schema.optionalKey(Schema.String), submitted_at: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  in_reply_to_id: Schema.optionalKey(Schema.Finite), path: Schema.optionalKey(Schema.String), line: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
+  pull_request_review_id: Schema.optionalKey(Schema.Finite), in_reply_to_id: Schema.optionalKey(Schema.Finite), path: Schema.optionalKey(Schema.String), line: Schema.optionalKey(Schema.NullOr(Schema.Finite)),
 });
 type Post = typeof Post.Type;
 const service = 'GitHub';
@@ -113,8 +113,10 @@ export class GitHubProject implements Project {
     if (c.__typename === 'PullRequest') {
       const reviews = yield* this.all(pull + '/reviews');
       const lines = yield* this.all(pull + '/comments');
-      comments.push(...reviews.filter((r) => r.submitted_at).map((p) => comment(p, membership.viewer, 'review')),
-        ...lines.map((p) => comment(p, membership.viewer, 'line comment')));
+      const submitted = new Set(reviews.filter((r) => r.submitted_at).map((r) => r.id));
+      comments.push(...reviews.filter((r) => submitted.has(r.id)).map((p) => comment(p, membership.viewer, 'review')),
+        ...lines.filter((p) => p.pull_request_review_id !== undefined && submitted.has(p.pull_request_review_id))
+          .map((p) => comment(p, membership.viewer, 'line comment')));
     }
     const api = this.api;
     return {

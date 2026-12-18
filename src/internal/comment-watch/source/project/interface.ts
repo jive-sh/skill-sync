@@ -25,6 +25,8 @@ export interface Comment extends ThreadPost {
 }
 
 export interface Ticket {
+  /** Latest move into the watched project, where the provider records it. */
+  readonly joinedAt?: number;
   readonly title: string;
   readonly description: string;
   readonly comments: ReadonlyArray<Comment>;

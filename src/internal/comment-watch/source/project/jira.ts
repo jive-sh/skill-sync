@@ -18,6 +18,12 @@ const Search = Schema.Struct({
   issues: Schema.Array(Schema.Struct({ id: numeric, fields: Fields })),
   nextPageToken: Schema.optionalKey(Schema.String), isLast: Schema.optionalKey(Schema.Boolean),
 });
+const Changes = Schema.Struct({
+  issueChangeLogs: Schema.Array(Schema.Struct({ issueId: numeric, changeHistories: Schema.Array(Schema.Struct({
+    created: Schema.Finite, items: Schema.Array(Schema.Struct({ to: Schema.optionalKey(Schema.NullOr(Schema.String)) })),
+  })) })),
+  nextPageToken: Schema.optionalKey(Schema.String),
+});
 const Issue = Schema.Struct({ id: numeric, key: Schema.String,
   fields: Schema.Struct({ ...Fields.fields, summary: Schema.String, description: Schema.Unknown }),
 });
@@ -32,6 +38,8 @@ const Row = Schema.Struct({
 type Row = typeof Row.Type;
 const Comments = Schema.Struct({ startAt: Schema.Finite, total: Schema.Finite, comments: Schema.Array(Row) });
 const RequestComment = Schema.Struct({ id: numeric, public: Schema.Boolean, body: Schema.String, author: User });
+const RequestComments = Schema.Struct({ start: Schema.Finite, isLastPage: Schema.Boolean, values: Schema.Array(RequestComment) });
+const requestPath = (issue: string) => `/rest/servicedeskapi/request/${issue}/comment`;
 const scope = (fields: typeof Fields.Type) => JSON.stringify([fields.project.id, fields.project.projectTypeKey, fields.security?.id]);
 const audience = (row: Row, desk: boolean) => JSON.stringify([row.visibility ?? null, desk ? row.jsdPublic : null]);
 const pathFor = (id: string) => `/rest/api/3/issue/${id}`;
@@ -91,20 +99,58 @@ export class JiraProject implements Project {
     }
   }
 
+  private *latestMove(id: string, project: string): Effect.fn.Return<number | undefined, SourceFailure> {
+    let token = '';
+    let latest: number | undefined;
+    const seen = new Set<string>();
+    for (;;) {
+      const page: typeof Changes.Type = yield* this.call('/rest/api/3/changelog/bulkfetch', Changes, {
+        fieldIds: ['project'], issueIdsOrKeys: [id], ...(token ? { nextPageToken: token } : {}),
+      });
+      for (const log of page.issueChangeLogs) {
+        if (log.issueId !== id) return yield* Effect.fail(incomplete(service));
+        for (const change of log.changeHistories) {
+          if (!change.items.some((item) => item.to === project)) continue;
+          // Bulk changelogs use Unix time. Older responses use seconds.
+          latest = Math.max(latest ?? 0, change.created < 1e12 ? change.created * 1000 : change.created);
+        }
+      }
+      if (!page.nextPageToken) return latest;
+      if (seen.has(page.nextPageToken)) return yield* Effect.fail(incomplete(service));
+      token = page.nextPageToken;
+      seen.add(token);
+    }
+  }
+
   *ticket(member: Member, membership: Membership): Effect.fn.Return<Ticket, SourceFailure> {
     const path = pathFor(member.id);
     const issue = yield* this.call(`${path}?fields=${fields},summary,description`, Issue);
     if (issue.id !== member.id || issue.fields.project.id !== membership.project || scope(issue.fields) !== member.scope) return yield* Effect.fail(denied(service));
     const desk = issue.fields.project.projectTypeKey === 'service_desk';
+    const requestVisibility = new Map<string, boolean>();
+    if (desk) {
+      for (let start = 0; ;) {
+        const page = yield* this.call(`${requestPath(member.id)}?start=${start}&limit=100`, RequestComments);
+        if (page.start !== start) return yield* Effect.fail(incomplete(service));
+        for (const comment of page.values) requestVisibility.set(comment.id, comment.public);
+        if (page.isLastPage) break;
+        if (!page.values.length) return yield* Effect.fail(incomplete(service));
+        start += page.values.length;
+      }
+    }
     const records = new Map<string, Row>();
     const comments: Comment[] = [];
     const url = (id: string) => `${this.link.origin}/browse/${encodeURIComponent(issue.key)}?focusedCommentId=${id}`;
     for (let start = 0; ;) {
       const page = yield* this.call(`${path}/comment?startAt=${start}&maxResults=100&orderBy=created`, Comments);
       if (page.startAt !== start) return yield* Effect.fail(incomplete(service));
-      for (const row of page.comments) {
-        // Neither API can preserve simultaneous request and group restrictions.
-        if (desk ? row.jsdPublic === undefined || row.visibility : row.jsdPublic === false) continue;
+      for (const original of page.comments) {
+        // The Service Management API owns public/internal status. Neither API can preserve
+        // simultaneous request and group restrictions. Inaccessible and conflicting rows stay out.
+        const access = requestVisibility.get(original.id);
+        if (desk ? access === undefined || original.visibility || (original.jsdPublic !== undefined && original.jsdPublic !== access)
+          : original.jsdPublic === false) continue;
+        const row = access === undefined ? original : { ...original, jsdPublic: access };
         records.set(row.id, row);
         comments.push({
           id: row.id, post: row.id, url: url(row.id), created: row.created, kind: 'comment',
@@ -116,7 +162,9 @@ export class JiraProject implements Project {
       if (start >= page.total) break;
       if (!page.comments.length) return yield* Effect.fail(incomplete(service));
     }
+    const joinedAt = yield* this.latestMove(member.id, membership.project);
     return {
+      ...(joinedAt === undefined ? {} : { joinedAt }),
       title: `${issue.key} ${issue.fields.summary}`, description: jiraText(issue.fields.description), comments,
       post: (original, text) => this.reply({ row: records.get(original.id)!, text, desk, issue: issue.id, viewer: membership.viewer, url }),
     };
@@ -125,10 +173,14 @@ export class JiraProject implements Project {
   private *reply(input: { row: Row; text: string; desk: boolean; issue: string; viewer: string; url: (id: string) => string }): Effect.fn.Return<ThreadPost, SourceFailure> {
     const { row, text, desk, issue, viewer } = input;
     const current = yield* this.call(pathFor(issue) + '/comment/' + row.id, Row);
-    if (current.id !== row.id || current.jsdPublic !== row.jsdPublic || audience(current, desk) !== audience(row, desk) ||
-      jiraText(current.body) !== jiraText(row.body)) return yield* Effect.fail(denied(service));
+    if (current.id !== row.id || (current.jsdPublic !== undefined && current.jsdPublic !== row.jsdPublic) ||
+      audience(current, false) !== audience(row, false) || jiraText(current.body) !== jiraText(row.body)) return yield* Effect.fail(denied(service));
+    if (desk) {
+      const request = yield* this.call(requestPath(issue) + '/' + row.id, RequestComment);
+      if (request.id !== row.id || request.public !== row.jsdPublic) return yield* Effect.fail(denied(service));
+    }
     const made = desk
-      ? yield* this.call(`/rest/servicedeskapi/request/${issue}/comment`, RequestComment, { body: text, public: row.jsdPublic })
+      ? yield* this.call(requestPath(issue), RequestComment, { body: text, public: row.jsdPublic })
       : yield* this.call(pathFor(issue) + '/comment', Row, { body: document(text), ...(row.visibility ? { visibility: row.visibility } : {}) });
     if (made.author.accountId !== viewer || ('public' in made ? made.public !== row.jsdPublic : audience(made, false) !== audience(row, false))) return yield* Effect.fail(incomplete(service));
     return { post: made.id, url: input.url(made.id), author: 'this account', text, mine: true };

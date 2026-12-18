@@ -10,7 +10,7 @@ import { denied, incomplete, type Comment, type Member, type Membership, type Pr
 import type { ProjectSettings } from './settings';
 
 const Cursor = Schema.fromJsonString(Schema.Struct({
-  project: Schema.String, viewer: Schema.String, since: Schema.Finite,
+  project: Schema.String, viewer: Schema.String, since: Schema.Finite, at: Schema.Finite, generation: Schema.String,
   members: Schema.Record(Schema.String, Schema.Struct({ changed: Schema.String, since: Schema.Finite })),
 }));
 const Ref = Schema.fromJsonString(Schema.Struct({
@@ -25,7 +25,7 @@ const memberKey = (m: Member) => JSON.stringify([m.item, m.id, m.scope]);
  * Later replies do not invalidate that material. No comment text is kept in the reference or cursor. */
 const reference = (generation: string, membership: Membership, member: Member, ticket: Ticket, comment: Comment, history: ReadonlyArray<Comment>) => JSON.stringify({
   generation, member: memberKey(member), comment: comment.id,
-  fingerprint: keyOf({ of: JSON.stringify([membership.project, membership.viewer]), id: JSON.stringify([ticket.title, ticket.description, history]) }),
+  fingerprint: keyOf({ of: JSON.stringify([membership.project, membership.viewer]), id: JSON.stringify([ticket.joinedAt, ticket.title, ticket.description, history]) }),
 });
 
 export class ProjectSource implements ICommentSource {
@@ -51,20 +51,23 @@ export class ProjectSource implements ICommentSource {
     const { project, viewer, name } = membership;
     const before = Option.getOrUndefined(previous);
     if (before && (before.project !== project || before.viewer !== viewer)) return yield* Effect.fail(refused());
-    const since = before?.since ?? now;
+    const since = before?.generation === this.watch.generation ? before.since : now;
     const events: Array<Listing['events'][number]> = [];
     const members: Record<string, { changed: string; since: number }> = {};
     for (const member of membership.members) {
       const id = memberKey(member);
       const last = before?.members[id];
-      // A project item has a provider timestamp on GitHub. For a moved ticket without one,
-      // first sight establishes its baseline, so time outside the project is never replayed.
-      const start = last?.since ?? (member.joined ? Math.max(since, Date.parse(member.joined))
-        : Date.parse(member.created) >= since ? since : now);
+      const initial = Math.max(since, last?.since ?? since);
+      members[id] = { changed: member.changed, since: initial };
+      // Read a recently changed ticket once more after its timestamp has settled.
+      if (!before || (last && last.changed === member.changed && Date.parse(member.changed) < before.at - 5000)) continue;
+      const ticket = yield* this.provider.ticket(member, membership);
+      const joined = member.joined ? Date.parse(member.joined) : ticket.joinedAt;
+      // An existing ticket that was absent last time needs proof of when it joined.
+      // If there is no such record, never replay comments from its time outside the project.
+      const start = Math.max(initial, joined ?? 0, !last && (joined ?? Date.parse(member.created)) < before.at ? now : 0);
       if (!Number.isFinite(start)) return yield* Effect.fail(incomplete('Project watch'));
       members[id] = { changed: member.changed, since: start };
-      if (!before || (last && last.changed === member.changed && Date.parse(member.changed) < now - 5000)) continue;
-      const ticket = yield* this.provider.ticket(member, membership);
       const discussions = new Map<string, Comment[]>();
       for (const comment of ticket.comments) {
         const discussion = keyOf({ of: this.id, id: JSON.stringify([this.watch.generation, id, comment.thread, comment.audience]) });
@@ -99,7 +102,7 @@ export class ProjectSource implements ICommentSource {
         }
       }
     }
-    return { events, settles: [], notes: [], cursor: JSON.stringify({ project, viewer, since, members }),
+    return { events, settles: [], notes: [], cursor: JSON.stringify({ project, viewer, since, at: now, generation: this.watch.generation, members }),
       watched: this.settings.map((place) => ({ ...place, name })) };
   }
 

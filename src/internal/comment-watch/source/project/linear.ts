@@ -37,6 +37,9 @@ const Details = Schema.Struct({
     comments: Schema.Struct({ pageInfo: PageInfo, nodes: Schema.Array(Thread) }),
   }),
 });
+const Moves = Schema.Struct({ issue: Schema.Struct({ history: Schema.Struct({
+  pageInfo: PageInfo, nodes: Schema.Array(Schema.Struct({ createdAt: Schema.String, toProjectId: Schema.NullOr(Schema.String) })),
+}) }) });
 const Made = Schema.Struct({ commentCreate: Schema.Struct({ success: Schema.Boolean, comment: Posted }) });
 const comment = (c: typeof Posted.Type, viewer: string): Comment => ({
   id: c.id, post: c.id, author: c.user?.displayName ?? 'Linear', mine: c.user?.id === viewer,
@@ -81,6 +84,23 @@ export class LinearProject implements Project {
     }
   }
 
+  private *latestMove(id: string, project: string): Effect.fn.Return<number | undefined, SourceFailure> {
+    const seen = new Set<string>();
+    let after: string | null = null;
+    for (;;) {
+      const page: typeof Moves.Type = yield* this.request(`query ProjectMoves($id:String!, $after:String) {
+        issue(id:$id) { history(first:100,after:$after) { pageInfo { hasNextPage endCursor } nodes { createdAt toProjectId } } }
+      }`, { id, after }, Moves);
+      const { nodes, pageInfo } = page.issue.history;
+      const move = nodes.find((entry) => entry.toProjectId === project);
+      if (move) return Date.parse(move.createdAt);
+      if (!pageInfo.hasNextPage) return undefined;
+      if (!pageInfo.endCursor || seen.has(pageInfo.endCursor)) return yield* Effect.fail(incomplete(service));
+      seen.add(pageInfo.endCursor);
+      after = pageInfo.endCursor;
+    }
+  }
+
   *ticket(member: Member, membership: Membership): Effect.fn.Return<Ticket, SourceFailure> {
     const rows: Array<typeof Thread.Type> = [];
     const seen = new Set<string>();
@@ -106,7 +126,8 @@ export class LinearProject implements Project {
             (row.issueId !== member.id && !(row.issueId === null && row.documentContentId))) return [];
           return [{ ...comment(row, viewer.id), bot: !!row.botActor }];
         });
-        return { title: `${issue.identifier} ${issue.title}`, description: issue.description ?? '', comments,
+        const joinedAt = yield* this.latestMove(member.id, membership.project);
+        return { ...(joinedAt === undefined ? {} : { joinedAt }), title: `${issue.identifier} ${issue.title}`, description: issue.description ?? '', comments,
           post: (original, text) => this.reply({ issue: issue.id, viewer: viewer.id, original, text, document: roots.get(original.thread)!.documentContentId }) };
       }
       if (!endCursor || seen.has(endCursor)) return yield* Effect.fail(incomplete(service));

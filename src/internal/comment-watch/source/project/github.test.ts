@@ -2,6 +2,8 @@ import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
 import { FakeService, FakeSignIn } from '../../fakes/fake-fetch.test';
 import { keyOf } from '../../key';
+import { afterRead } from '../../watching';
+import { watchedPlace, watchingLines } from '../../watched';
 import { sourcesOf } from '../sources';
 import type { ProjectSettings } from './settings';
 
@@ -46,7 +48,8 @@ export class FakeProject {
       return Response.json([...this.comments.slice(1), ...this.replies]);
     }
     if (url.pathname.endsWith('/reviews')) return Response.json([{ ...this.review, submitted_at: this.review.created_at }]);
-    if (url.pathname.endsWith('/pulls/1/comments')) return Response.json(this.lines);
+    if (url.pathname.endsWith('/pulls/1/comments')) return Response.json([...this.lines.map((p) => ({ ...p, pull_request_review_id: 3 })),
+      { ...note(7, '@clanker pending'), pull_request_review_id: 999 }]);
     throw new Error('unexpected request');
   });
   readonly review = note(3, '@Clanker review');
@@ -65,6 +68,10 @@ test('GitHub maps issue, review and inline IDs to the existing PR keys and repli
   await Effect.runPromise(Effect.gen(function* () {
     const first = yield* source.newSince(Option.none());
     expect(first.events).toEqual([]);
+    const place = watchedPlace(afterRead({ kept: null, read: first.watched[0]!, at: 100 }));
+    expect(watchingLines({ state: 'watching', places: [place] }, () => 'now')).toEqual([
+      'Roadmap → T3 selected  read now  https://github.com/orgs/org/projects/1',
+    ]);
     fixture.changed = date(10);
     const next = yield* source.newSince(Option.some(first.cursor));
     expect(next.events.map((e) => e.event.key)).toEqual([2, 3, 6].map((id) => keyOf({ of: 'github', id: 'node-' + id })));

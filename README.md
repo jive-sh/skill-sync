@@ -463,8 +463,9 @@ in place before expiry. Keep credentials out of links, settings and synced folde
 
 Wait for the first successful read, then use `@clanker` in each comment or follow-up. The watch polls membership
 and sends the ticket title, description and earlier comments from the same discussion and audience to T3.
-The first read skips earlier requests. For an existing Jira or Linear ticket that moves into the project,
-the first poll that sees it establishes the starting point. GitHub provides the time the item joined.
+The first read skips earlier requests. For tickets that enter the project, the watch checks the GitHub item’s
+creation time or the project change in Jira or Linear issue history. When the service has no record of the move,
+the watch starts at the first poll that sees the ticket.
 On one daemon, overlapping watches share one comment key. The first watch to queue the comment owns its reply.
 The daemon rechecks membership, access and the original discussion before delivery and posting.
 Project watches post answers without adding a separate receipt or forwarding comments to skill refinement.

@@ -38,10 +38,10 @@ afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 let made = 0;
 const scratch = (name: string) => { made += 1; fs.mkdirSync(root, { recursive: true }); return path.join(root, `${name}-${made}`); };
-const sourceOn = (discord: FakeDiscord) => {
+const sourceOn = (discord: FakeDiscord, watchId?: string) => {
   const tokenFile = scratch('token');
   fs.writeFileSync(tokenFile, 'bot-token\n', { mode: 0o600 });
-  return new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id, project: PROJECT }], tag: TAG }, new DiscordApi({ client: discord.client(), tokenFile }));
+  return new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id, project: PROJECT, ...(watchId ? { watchId } : {}) }], tag: TAG }, new DiscordApi({ client: discord.client(), tokenFile }));
 };
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
 const list = (source: DiscordChannelSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
@@ -151,6 +151,74 @@ test('hourly history recovers only explicitly addressed, unanswered messages wit
     ...[root, last].map((message) => commentKey({ channel: CHANNEL.id, message }))].sort());
 }, 60_000);
 
+test('an active thread discovered late delivers a tag below the channel cursor on its first read, once', async () => {
+  const discord = new FakeDiscord();
+  let now = messageTime;
+  const { find, watch, told, folder, reply } = await watching(discord, new FakeJev(), scratch('late-thread'), () => now);
+  const asked = discord.say({ text: `<@${BOT.id}> root` });
+  await find();
+  await until('the opening question', () => told.keys().length === 1);
+  await idle(watch, 'Deliver comments');
+  expect(await reply(told.keys()[0]!, '- The release is ready.')).toHaveProperty('posted');
+  const thread = discord.channels.get(asked)!.channel;
+  const follow = discord.say({ channel: asked, text: `<@!${BOT.id}> where is the release?` });
+  const done = discord.say({ channel: asked, text: `<@${BOT.id}> answered already` });
+  discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: - Here.', replyTo: done });
+  thread.thread_metadata.archived = true;
+  discord.say({ text: 'later in the channel' });
+  await find();
+  await idle(watch, 'Deliver comments');
+  thread.thread_metadata.archived = false;
+  await find();
+  const key = commentKey({ channel: asked, message: follow });
+  expect(watch.store.isQueued(key)).toBeTrue();
+  expect(watch.store.isQueued(commentKey({ channel: asked, message: done }))).toBeFalse();
+  await until('the missed follow-up', () => told.keys().includes(key));
+  await idle(watch, 'Deliver comments');
+  expect(discord.message(follow)!.bot_reactions.has('👀')).toBeTrue();
+  expect(told.woken.at(-1)!.message).toContain('where is the release?');
+  now += 3600;
+  await find();
+  await idle(watch, 'Deliver comments');
+  expect(told.keys().filter((k) => k === key)).toHaveLength(1);
+  expect(rows(folder, "SELECT post FROM comments WHERE kind = 'comment' ORDER BY post")).toEqual([{ post: asked }, { post: follow }]);
+}, 60_000);
+
+test('one unreadable thread leaves its own position in place while the channel continues', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const { asked, cursor } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'build', reply: '🤖: - It passed.' });
+  const listed = await list(source, cursor);
+  const follow = discord.say({ channel: asked, text: `<@${BOT.id}> what changed?` });
+  const fresh = discord.say({ text: `<@${BOT.id}> a separate question` });
+  discord.forbidden.add(asked);
+  const partial = await list(source, listed.cursor);
+  expect(partial.events.map(({ event }) => event.post)).toEqual([fresh]);
+  expect(partial.notes.join(' ')).toContain(asked);
+  discord.forbidden.delete(asked);
+  const retried = await list(sourceOn(discord), partial.cursor);
+  expect(retried.events.map(({ event }) => event.post)).toEqual([follow]);
+  expect((await list(source, retried.cursor)).events).toEqual([]);
+});
+
+test('watching the last channel again ignores tags and plan reactions from the gap', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord, 'old');
+  const { asked, reply, cursor } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'dates', reply: '🤖: **Plan**\n- I will show dates.' });
+  const old = await list(source, cursor);
+  discord.react({ message: reply.post, by: ALEX, emoji: '👍' });
+  discord.say({ text: `<@${BOT.id}> while unwatched` });
+  discord.say({ channel: asked, text: `<@${BOT.id}> while unwatched` });
+  const again = sourceOn(discord, 'new');
+  const resumed = await list(again, old.cursor);
+  expect(resumed.events).toEqual([]);
+  const fresh = discord.say({ channel: asked, text: `<@${BOT.id}> after rewatch` });
+  const next = await run(() => again.newSince(Option.some(resumed.cursor), () => [], {
+    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, known: () => false,
+  }));
+  expect(next.events.map(({ event }) => event.post)).toEqual([fresh]);
+});
+
 test('a delay notice leaves 👀 and reminders in place until the answer arrives', async () => {
   const discord = new FakeDiscord();
   let now = messageTime;
@@ -192,18 +260,24 @@ test('an unavailable history page leaves new deliveries intact and the next swee
   const discord = new FakeDiscord();
   const source = sourceOn(discord);
   const first = await list(source, null);
+  const earlier = discord.say({ text: '@clanker earlier' });
   const missed = discord.say({ text: '@clanker missing' });
+  const later = discord.say({ text: '@clanker later' });
   const through = await list(source, first.cursor);
   discord.readsEveryMessage = true;
   const fresh = discord.say({ text: '@clanker new' });
   discord.faults.push({ on: (r) => r.url.endsWith(`/channels/${missed}`), does: 'unreachable' });
   const sweep = (cursor: string, now: number) => run(() => source.newSince(Option.some(cursor), () => [], {
-    now, since: now - 7 * 86400, dueBefore: now - 3600, known: (key) => key === commentKey({ channel: CHANNEL.id, message: fresh }),
+    now, since: now - 7 * 86400, dueBefore: now - 3600, known: (key) => now > messageTime &&
+      [earlier, later, fresh].some((message) => key === commentKey({ channel: CHANNEL.id, message })),
   }));
   const failed = await sweep(through.cursor, messageTime);
-  expect(failed.events.map((e) => e.event.post)).toEqual([fresh]);
+  expect(failed.events.map((e) => e.event.post)).toEqual([fresh, earlier, later]);
   expect(failed.notes.join(' ')).toContain('could not be read');
-  const retried = await sweep(failed.cursor, messageTime + 3600);
+  discord.forbidden.add(CHANNEL.id);
+  const unavailable = await sweep(failed.cursor, messageTime + 1);
+  discord.forbidden.delete(CHANNEL.id);
+  const retried = await sweep(unavailable.cursor, messageTime + 2);
   expect(retried.events.map((e) => e.event.post)).toEqual([missed]);
 });
 

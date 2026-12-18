@@ -935,8 +935,12 @@ the reply text unchanged. To submit a correction, edit the file and run
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
 **Missed Discord messages.** Once an hour, **Comment watch › Find comments** checks up to seven days of messages in
-each watched Discord channel and its active threads started by the bot. It skips messages from before the first
-read of each channel or thread. When you upgrade from a version that saved only the last read, the scan starts
+each watched Discord channel and its active threads started by the bot. When a thread first appears, the watch
+immediately checks for replies older than the latest channel message. If Discord cannot return a message or
+thread, the watch keeps the other results and retries the failed read on the next poll where it is accessible.
+
+The scan skips messages from before the watch began. Stopping and restarting a channel watch with the CLI
+sets a new starting point. When you upgrade from a version that saved only the last read, the scan starts
 there. Discord must let the bot read the message. The same tag, mention and command rules apply on every pass.
 
 The scan skips messages already recorded or answered. It checks typed verdicts against the pending plan and its

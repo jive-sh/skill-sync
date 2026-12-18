@@ -550,7 +550,10 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
   `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
   bot's name and a link that adds it to a server with what it needs (View Channel, Send Messages, Add Reactions, Read
-  Message History, Create Public Threads and Send Messages in Threads). Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
+  Message History, Create Public Threads, Send Messages in Threads and Manage Threads).
+  If the bot is already installed, grant it **Manage Threads** in each watched parent channel where it should delete
+  settled threads. [Discord also lets the bot view all private threads](https://docs.discord.com/developers/topics/threads#permissions)
+  in those channels. Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
   nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
 Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
@@ -1027,8 +1030,10 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   can't answer now is asked again from the step, after a restart too.
 - **Discord deletes only a thread the bot just archived for this settlement.** The bot needs
   [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) to delete it.
-  It records Discord’s archive confirmation before attempting deletion. An existing archive or an archive whose
-  confirmation was lost stays intact. A previously settled thread stays protected even if someone reopens it.
+  It records Discord’s archive confirmation before attempting deletion. If Discord denies deletion, the bot records
+  the reason and leaves the thread archived. Granting permission later does not retry that deletion.
+  An existing archive or an archive whose confirmation was lost stays intact. A previously settled thread stays
+  protected even if someone reopens it.
   Before each write, including a retry, the bot checks that it still owns the
   unlocked public thread in the watched channel, the latest Done and human signal still match, and no work remains.
   A new reply, an unseen like or a reopened thread stops deletion. Discord offers no conditional write, so activity

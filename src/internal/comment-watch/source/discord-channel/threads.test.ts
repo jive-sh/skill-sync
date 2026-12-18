@@ -631,7 +631,7 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   await watch.stop();
 
   discord.permissions = new URL(discordInviteLink(BOT.id)).searchParams.get('permissions')!;
-  expect(discord.permissions).toBe('309237713984');
+  expect(discord.permissions).toBe('326417583168');
   discord.channels.set(refused, { channel: { id: refused, type: 11, guild_id: GUILD, parent_id: CHANNEL.id, owner_id: BOT.id, name: 'test' }, messages: [] });
   const restarted = await watching(discord, jev, folder);
   expect([...discord.message(refused)!.bot_reactions]).toEqual(['👀']);
@@ -675,8 +675,9 @@ test('without thread permissions the bot answers with a Discord reply to the mes
   expect(discord.messagesIn(CHANNEL.id).filter((m) => m.author.id === BOT.id).map((m) => ({ id: m.id, type: m.type, reference: m.message_reference?.message_id }))).toEqual([{ id: reply.post, type: 19, reference: asked }]);
 });
 
-test("refs are {channel, message, thread?}, and the bot's threads are the active threads it owns under a watched channel", async () => {
+test.each(['with', 'without'])('%s Manage Threads the bot starts threads and watches only its own in the watched channel', async (access) => {
   const discord = new FakeDiscord();
+  if (access === 'without') without(discord, DISCORD_PERMISSION.MANAGE_THREADS);
   discord.readsEveryMessage = true;
   // Threads the bot does not answer in: one a person started in the watched channel, one the bot started in a channel not watched.
   const UNWATCHED = '700000000000000007';
@@ -1549,10 +1550,10 @@ test.each(['reply', 'feedback', 'new Done', 'like', 'reopen', 'rearchive', 'lock
   expect(signals(current.folder)[0]?.outcome).not.toContain('and deleted');
 }, 60_000);
 
-test('a denied delete records Discord’s reason once and never sweeps the archived thread', async () => {
+test('without Manage Threads the watch records Discord’s refusal once and never sweeps the archived thread', async () => {
   const { discord, current, thread, done } = await readyToSettle();
   discord.react({ message: done, emoji: '✅', by: JO });
-  discord.faults.push({ on: deleting(thread), does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
+  without(discord, DISCORD_PERMISSION.MANAGE_THREADS);
   await current.find();
   await current.watch.settle();
   await until('the first signal to settle', () => signals(current.folder).some((s) => s.settled === 1));

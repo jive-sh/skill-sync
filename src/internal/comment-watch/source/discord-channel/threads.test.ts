@@ -285,6 +285,9 @@ test('a native draft passes through style and Discord timing, resumes for follow
   expect(told.posts[0]!.message).toContain('plan approved');
   const approval = told.keys()[0]!;
   expect(told.posts[0]!.message).toContain(`delegate_task once with clientRequestId discord-${approval}-1`);
+  expect(told.posts[0]!.message).toContain(`t3_thread_send mode auto with clientRequestId discord-${approval}-owner`);
+  expect(told.posts[0]!.message).toContain('unchanged delegate_task result');
+  expect(told.posts[0]!.message).toContain('Do not poll task_status');
   expect(turns).toHaveLength(2);
   expect(discord.posted).toHaveLength(1);
   expect(await reply(approval, '- I finished it.')).toHaveProperty('refused');
@@ -825,7 +828,7 @@ test('a like gets one reviewed answer even after a failed draft, a reworded retr
 
 test('an agent claims the approval before the acknowledgement and a like on it cannot approve another plan', async () => {
   const discord = new FakeDiscord();
-  const { watch, told, find } = await watching(discord);
+  const { watch, told, find, reply } = await watching(discord);
   const question = discord.say({ text: 'What is next?' });
   const plan = discord.say({ by: BOT_AUTHOR, replyTo: question, text: '🤖: **Plan**\n- I will rename the channel.' });
   discord.react({ message: plan, emoji: '👍', by: ALEX });
@@ -834,7 +837,26 @@ test('an agent claims the approval before the acknowledgement and a like on it c
   await idle(watch, 'Deliver comments');
   expect(discord.posted).toEqual([]);
   expect(told.woken[0]!.message).not.toContain('already posted there');
-  expect(await watch.reply({ key: told.keys()[0]!, text: workerStatus() })).toHaveProperty('posted');
+  const approval = told.keys()[0]!;
+  const taskId = `node:delegated-task:command%3Amcp%3Ascope%3Adelegate-task%3Adiscord-${approval}-1`;
+  const threadId = taskId.replace('node:', 'thread:');
+  const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
+  const task = {
+    taskId, childNodeId: taskId, childThreadId: threadId, childRunId: run, providerInstanceId: 'codex',
+    status: 'starting', workState: 'working', hasPendingQuestion: false, pendingApproval: null,
+    hasPendingChildRuns: false, latestTerminalRunId: null, latestTerminalStatus: null,
+  };
+  const thread = {
+    threadId, parentThreadId: 'owner', projectId: PROJECT, relationshipToParent: 'subagent', providerInstanceId: 'codex',
+    latestRunId: run, activeRunId: run, status: 'running', pendingRequestCount: 0, archived: false, settled: false,
+  };
+  expect(await reply(approval, JSON.stringify({ attempt: 1, task }))).toHaveProperty('refused');
+  expect(discord.posted).toHaveLength(0);
+  const claim = JSON.stringify({ attempt: 1, task, thread });
+  const start = await reply(approval, claim);
+  expect(start).toHaveProperty('posted');
+  expect(await reply(approval, claim)).toEqual(start);
+  expect(discord.posted).toHaveLength(1);
   const acknowledgement = discord.message(discord.posted[0]!.id)!;
   expect(acknowledgement.content).toBe('🤖: Plan is approved, working on it...');
   expect(acknowledgement.message_reference?.message_id).toBe(plan);

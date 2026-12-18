@@ -781,18 +781,34 @@ includes the exact Markdown opening to use when proposing an update. An unlinked
 There is no historical replay or inference from the topic of an older answer.
 
 1. **Assign the work.** The Comment Router forwards the approval to the topical T3 thread that owns the work.
+   It uses `t3_thread_send` in `auto` mode with the supplied request ID for the approval and each reminder. This
+   lets T3 steer a running owner between tool calls without restarting it. T3 can also queue the message.
    That thread starts one dedicated child with `delegate_task` using the supplied `clientRequestId`. Only the parent
    can call `task_status` for the child. The webhook response establishes delivery alone.
 2. **Report the worker.** The parent passes a JSON file to `skill-sync reply <approval-key> <file>`. Set `attempt`
-   to the number in the delivery, starting at 1. Set `task` to the structured `task_status` result and `thread` to
-   the `thread` object from a fresh `t3_thread_read` of that child. Use the same command on a state change or terminal
-   notification. The first running report queues one start acknowledgement. A retry returns the same post.
+   to the number in the delivery, starting at 1. Always copy `thread` from a fresh `t3_thread_read` of the child.
+   Check that its `parentThreadId` is your thread. The first report records that owner for subsequent reports.
+
+   For the first Discord Claim, put the unchanged structured `delegate_task` result in `task`. Keep its
+   `starting` status. Read the child immediately. The daemon accepts that receipt only for the exact
+   `discord-<approval-key>-1` delegation, with the same project, subagent, provider and first run. The thread must
+   show that run as running, active and latest, with no pending request. If it is still starting, keep the receipt
+   for the next notification or reminder. The first running report queues one start acknowledgement. A retry
+   returns the same post.
+
+   Do not poll `task_status` on a running task. The parent can still report a structured `task_status` result
+   when available. On completion notification, use that result with a fresh thread read, even if the worker
+   finished before its Claim. A launch receipt cannot establish completion or trigger recovery.
+
    A follow-up sent into the same child, such as a corrected scope or the person's answer to a Blocked post, starts a
    later run in its thread. Report the original task's `task_status` and a fresh `t3_thread_read` for it, never the
    follow-up's own task. T3 never reopens a task: while the later run goes on, `task_status` still shows the first run's
    end, with `hasPendingChildRuns`, and the thread shows the later run as its active and latest run. The daemon takes
    that run, in the thread's state, as the worker's. Once it ends, the task's latest terminal run is the thread's latest
    run, no run is active, and the daemon takes that run with its own status. Either way the attempt then holds that run.
+   If the resumed Discord child changes providers, keep the original delegation and its provider in `task`.
+   The new provider belongs in `thread`. The daemon checks that the later run belongs to that same child and
+   follows the original run. An older report cannot replace a newer run.
 3. **Post the updates.** An approved plan's conversation gets two kinds of update between the start message and the
    Done. The parent writes each one from the worker's real state and reports it with the same command. The bot posts
    it in the plan's conversation with the same reply code as every other post there, after
@@ -805,7 +821,7 @@ There is no historical replay or inference from the topic of an older answer.
    - **Check-ins.** While a worker turn runs, or waits on a request, **Comment watch › Ask for progress** asks the
      parent for a check-in an hour after the turn starts, and again an hour after each check-in. A turn starts at the
      Claim, or at the report of a later run that reopened the attempt. The request reaches the parent through the
-     Comment Router, as a recovery does. The parent checks `task_status` and `t3_thread_read` again and adds
+     Comment Router, as a recovery does. The parent reads the child again, uses the same evidence as in step 2 and adds
      `progress`: two bullets, `- Done:` what was finished and `- Remaining:` what remains, in at most three sentences
      in all. The post reads `🤖: <N> hour check-in:` with those bullets below it, N counting whole hours since the turn
      started. If no report comes within 2 minutes of the request, the hour's check-in is
@@ -813,7 +829,7 @@ There is no historical replay or inference from the topic of an older answer.
      refused. That line and the start message are the watch's own words: neither is judged or timed.
 
      ```text
-     {"attempt":1,"task":<task_status result>,"thread":<t3_thread_read.thread>,"progress":"- Done: I added the progress table and its tests.\n- Remaining: CI is running on the branch now."}
+     {"attempt":1,"task":<structured task result>,"thread":<t3_thread_read.thread>,"progress":"- Done: I added the progress table and its tests.\n- Remaining: CI is running on the branch now."}
      ```
 
    - **Blocked.** When the work needs the person's decision, the parent ends the worker's turn and reports the ended

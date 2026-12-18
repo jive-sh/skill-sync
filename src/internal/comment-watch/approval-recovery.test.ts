@@ -66,6 +66,97 @@ const approved = (source: WorkerSource) => {
   return { db, store, held, pending, send };
 };
 
+test('Discord keeps one start from launch through a Blocked turn, a provider switch and verified completion', () => {
+  const { db, send } = approved('discord');
+  const { task, thread } = terminal('discord');
+  const receipt = {
+    ...task, providerInstanceId: 'claudeAgent', status: 'starting', workState: 'working',
+    latestTerminalRunId: null, latestTerminalStatus: null, waitTimedOut: false, summary: null,
+    next: 'Completion wakes this thread. Do not wait on it or poll it.',
+  };
+  const running = { ...thread, providerInstanceId: 'claudeAgent', status: 'running', activeRunId: task.childRunId, settled: false };
+  const claim = decode('discord', { task: receipt, thread: running, threadTitle: 'Date format' });
+  expect(claim.threadTitle).toBe('Date format');
+  const start = send(claim, 5);
+  expect(start).toHaveProperty('id');
+  expect(send(claim, 6)).toEqual(start);
+  const original = { ...task, providerInstanceId: 'claudeAgent' };
+  expect(send(decode('discord', { task: original, thread: { ...thread, providerInstanceId: 'claudeAgent' }, blocked: BLOCKED }), 7)).toHaveProperty('id');
+  expect(send(claim, 8)).toHaveProperty('refused');
+
+  const runId = (ordinal: number) => task.childRunId.replace('ordinal:1', 'ordinal:' + ordinal);
+  const resumed = {
+    task: { ...original, hasPendingChildRuns: true, latestTerminalRunId: runId(3) },
+    thread: { ...running, providerInstanceId: 'codex', activeRunId: runId(4), latestRunId: runId(4) },
+  };
+  expect(send(decode('discord', { ...resumed, thread: { ...resumed.thread, parentThreadId: 'someone-else' } }), 9)).toHaveProperty('refused');
+  expect(send(decode('discord', resumed), 10)).toEqual(start);
+  const finish = (ordinal: number) => decode('discord', {
+    task: { ...original, latestTerminalRunId: runId(ordinal) }, thread: { ...thread, latestRunId: runId(ordinal) }, verified: VERIFIED,
+  });
+  expect(send(finish(3), 11)).toHaveProperty('refused');
+  expect(db.query('SELECT task, provider, run, state, claimed_at, verified_post FROM discord_attempts').all()).toEqual([
+    { task: task.taskId, provider: 'claudeAgent', run: runId(4), state: 'running', claimed_at: 10, verified_post: null },
+  ]);
+  const done = send(finish(4), 12);
+  expect(done).toHaveProperty('id');
+  expect(send(finish(4), 13)).toEqual(done);
+  expect(send(decode('discord', resumed), 14)).toHaveProperty('refused');
+  expect(db.query("SELECT id FROM comment_posts WHERE purpose = 'acknowledgement'").all()).toEqual([start]);
+  expect(db.query("SELECT id FROM comment_posts WHERE purpose = 'reply'").all()).toEqual([done]);
+  db.close();
+});
+
+test('a starting Discord receipt requires the exact first run, assignment and a live child without pending requests', () => {
+  const { task, thread } = terminal('discord');
+  const receipt = { ...task, status: 'starting', workState: 'working', latestTerminalRunId: null, latestTerminalStatus: null };
+  const live = { ...thread, status: 'running', activeRunId: task.childRunId, settled: false };
+  const claim = { attempt: 1, task: receipt, thread: live };
+  const second = task.childRunId.replace('ordinal:1', 'ordinal:2');
+  for (const change of [
+    { thread: undefined }, { attempt: 2 }, { verified: VERIFIED }, { blocked: BLOCKED },
+    { task: { ...receipt, childRunId: second }, thread: { ...live, latestRunId: second, activeRunId: second } },
+    ...[{ childNodeId: 'other' }, { hasPendingChildRuns: true }, { hasPendingQuestion: true }, { pendingApproval: { requestId: 'r' } },
+      { latestTerminalRunId: task.childRunId }, { latestTerminalStatus: 'completed' }, { workState: 'result_available' }]
+      .map((fields) => ({ task: { ...receipt, ...fields } })),
+    ...[{ status: 'starting' }, { status: 'queued' }, { status: 'completed' }, { activeRunId: null }, { latestRunId: second },
+      { parentThreadId: null }, { relationshipToParent: 'fork' }, { projectId: 'elsewhere' }, { threadId: 'other' },
+      { archived: true }, { settled: true }, { pendingRequestCount: 1 }, { providerInstanceId: 'other' }]
+      .map((fields) => ({ thread: { ...live, ...fields } })),
+  ]) {
+    expect(workerReport({ text: JSON.stringify({ ...claim, ...change }), project: 'p', source: 'discord', key: KEY })).toHaveProperty('refused');
+  }
+  for (const other of [`discord-${KEY}-10`, `slack-${KEY}-1`, 'discord-other-1']) {
+    const text = JSON.stringify(claim).replaceAll(`discord-${KEY}-1`, other);
+    expect(workerReport({ text, project: 'p', source: 'discord', key: KEY })).toHaveProperty('refused');
+  }
+});
+
+test('switching providers requires a newer run corroborated by the original Discord task', () => {
+  const { task, thread } = terminal('discord');
+  const second = task.childRunId.replace('ordinal:1', 'ordinal:2');
+  const active = { ...thread, providerInstanceId: 'other', latestRunId: second, activeRunId: second, status: 'running', settled: false };
+  const pending = { ...task, hasPendingChildRuns: true };
+  const completed = { ...thread, providerInstanceId: 'other', latestRunId: second };
+  for (const fields of [
+    { task, thread: active }, { task: pending, thread: active, verified: VERIFIED },
+    { task: { ...pending, latestTerminalRunId: second }, thread: active },
+    { task: { ...pending, latestTerminalStatus: 'failed' }, thread: active },
+    { task: { ...pending, latestTerminalRunId: null }, thread: active },
+    { task: { ...pending, childNodeId: 'other' }, thread: active },
+    { task: pending, thread: { ...active, activeRunId: 'other', latestRunId: 'other' } },
+    { task, thread: { ...thread, providerInstanceId: 'other' }, verified: VERIFIED },
+    { task, thread: completed, verified: VERIFIED },
+    { task: { ...pending, latestTerminalRunId: second }, thread: completed, verified: VERIFIED },
+    { task: { ...task, latestTerminalRunId: second, latestTerminalStatus: 'failed' }, thread: completed, verified: VERIFIED },
+  ]) {
+    const text = JSON.stringify({ attempt: 1, ...fields });
+    expect(workerReport({ text, project: 'p', source: 'discord', key: KEY })).toHaveProperty('refused');
+  }
+  const text = JSON.stringify({ attempt: 1, task: pending, thread: active });
+  expect(workerReport({ text, project: 'p', source: 'discord', key: KEY + '0' })).toHaveProperty('refused');
+});
+
 test.each(['discord', 'slack'] as const)('%s: a settled child needs a verified result or a Blocked report even if the Claim was missed', (source) => {
   for (const fields of [{ verified: VERIFIED }, { blocked: BLOCKED }]) {
     const { db, store, pending, send } = approved(source);
@@ -124,6 +215,16 @@ test('an inherited Claim needs a fresh report before any public hourly check-in,
   db.close();
 });
 
+test('a Discord reminder steers the owner with the same assignment before and after the Claim', () => {
+  for (const worker of [null, decode('discord', {}).worker]) {
+    const message = approvalReminderMessage({ key: KEY, source: 'discord', worker, url: 'https://example.invalid', original: 'original', delivery: 'reminder' });
+    expect(message).toContain('t3_thread_send mode auto with clientRequestId reminder-owner');
+    expect(message).toContain(`discord-${KEY}-1`);
+    expect(message).toContain('unchanged delegate_task result');
+    expect(message).toContain('Do not poll task_status');
+  }
+});
+
 test('a failed worker is reminded only after recovery delivery, reusing the recovery operation and same child', () => {
   const { db, store, send, pending } = approved('discord');
   const report = decode('discord', {});
@@ -134,7 +235,9 @@ test('a failed worker is reminded only after recovery delivery, reusing the reco
   run(() => store.recordTold({ id, at: 6 }));
   expect(pending()).toEqual([{ key: KEY, since: 6 }]);
   const text = approvalReminderMessage({ key: KEY, source: 'discord', worker, url: 'https://example.invalid', original: 'original', delivery: 'reminder' });
-  expect(text).toContain('clientRequestId reminder-owner');
+  expect(text).toContain('mode auto with clientRequestId reminder-owner');
+  expect(text).toContain('same child thread in queue mode');
+  expect(text).not.toContain('unchanged delegate_task result');
   expect(text).toContain(`clientRequestId ${id}`);
   expect(text).toContain(worker.thread);
   expect(text).toContain('"attempt":2');

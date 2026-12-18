@@ -40,11 +40,11 @@ export const approvalReminderMessage = (input: {
     : `Forward this report request to the owning topical thread ${worker.owner}`;
   const assignment = worker === null
     ? `Look up the existing assignment by clientRequestId ${source}-${key}-1. Only if no assignment exists, carry out the original delegation once using that exact ID. Never create a replacement or invent a running Claim.`
-    : `Read task_status for ${worker.task} and t3_thread_read for ${worker.thread}. Report that same worker, last recorded as ${worker.state} in run ${worker.run}. Never delegate again or interrupt live work.`;
+    : `Read t3_thread_read for ${worker.thread}. Report that same task ${worker.task}, last recorded as ${worker.state} in run ${worker.run}. Never delegate again or interrupt live work.`;
   return [
-    `${route} using t3_thread_send mode queue with clientRequestId ${delivery}-owner.`,
+    `${route} using t3_thread_send mode auto with clientRequestId ${delivery}-owner. Never restart the owner.`,
     `Approval ${key} at ${url}, original delivery ${original}, needs a fresh worker report. ${assignment}`,
     `Use skill-sync reply ${key} <file> now. Do not send a public update by hand. A settled child can still have an unreported result. Verify completed work or report a real decision blocker. If work remains, continue the approved work under the same assignment.`,
-    reportInstructions(worker?.attempt ?? 1),
+    reportInstructions(worker?.attempt ?? 1, source),
   ].join('\n');
 };

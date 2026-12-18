@@ -1,3 +1,4 @@
+import { FakeProject } from "../source/project/github.test";
 /**
  * Find, Deliver and Post on the real engine and platform storage in a scratch folder, over fakes of each service: the same
  * tests for every kind of place. A restart is a second service on the same folder.
@@ -1518,3 +1519,50 @@ test('flag show says why custom cannot run: no subscription can run here, or non
     variant: 'custom', reason: 'no inference subscription here can start its Agent Client Protocol agent: no Node.js was found to run it on, or skill-sync\'s install lacks it',
   });
 });
+
+test('overlapping project watches deliver once and a lost ticket reply is recognized after restart', async () => {
+  const fixture = new FakeProject();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [fixture.source(), fixture.source(2)] });
+  const watch = await start();
+  await find(folder, watch);
+  fixture.changed = new Date(Date.now() + 1000).toISOString();
+  await find(folder, watch);
+  expect(told.keys()).toHaveLength(1);
+  expect(told.woken[0]!.target).toMatchObject({ kind: 'project', id: 'selected' });
+  expect(told.woken[0]!.message).toContain('ticket context');
+  const key = keyOfComment(told);
+  fixture.service.faults.push({ on: (r) => r.method === 'POST' && r.url.endsWith('/comments'), does: 'lost' });
+  expect(await give(watch, key, ANSWER)).toHaveProperty('waiting');
+  expect(fixture.written).toEqual(['/repos/o/r/issues/1/comments']);
+  await stop(watch);
+  ahead += 61;
+  const restarted = await start();
+  await post(restarted);
+  await find(folder, restarted);
+  expect(restarted.store.isAnswered(key)).toBe(true);
+  expect(fixture.written).toHaveLength(1);
+  expect(told.keys()).toEqual([key]);
+}, 60_000);
+
+test('a saved project delivery is withdrawn if the ticket leaves before T3 accepts it', async () => {
+  const fixture = new FakeProject();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [fixture.source()] });
+  const watch = await start();
+  await find(folder, watch);
+  told.faults.push('down', 'down', 'down');
+  fixture.changed = new Date(Date.now() + 1000).toISOString();
+  await find(folder, watch);
+  expect(rows(folder, 'SELECT id FROM comment_deliveries WHERE told_at IS NULL')).toHaveLength(1);
+  await stop(watch);
+  fixture.active = false;
+  told.faults.length = 0;
+  const restarted = await start();
+  await deliver(restarted);
+  expect(told.woken).toHaveLength(0);
+  expect(rows(folder, 'SELECT key FROM comment_withdrawals')).toHaveLength(1);
+  expect(fixture.written).toHaveLength(0);
+}, 60_000);

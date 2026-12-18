@@ -63,11 +63,11 @@ export class GitHubProject implements Project {
     let after: string | null = null;
     let identity = '';
     for (;;) {
-      const { body }: Answer<typeof Result.Type> = yield* this.api.send({
+      const response: Answer<typeof Result.Type> = yield* this.api.send({
         method: 'POST', url: origin + '/graphql', body: { query, variables: { login, number: Number(number), after } },
       }, Result);
-      if (body.errors?.length) return yield* Effect.fail(incomplete(service));
-      const { viewer, owner: { projectV2: project } } = body.data;
+      if (response.body.errors?.length) return yield* Effect.fail(incomplete(service));
+      const { viewer, owner: { projectV2: project } } = response.body.data;
       const current = JSON.stringify([viewer.id, project.id]);
       if (identity && identity !== current) return yield* Effect.fail(denied(service));
       identity = current;

@@ -141,6 +141,10 @@ export class FakeDiscord extends FakeService {
     const rest = m[2]!;
     if (request.method === 'GET' && rest === '') return json(found.channel.type === 11
       ? { ...found.channel, last_message_id: found.messages.at(-1)?.id ?? null } : found.channel);
+    if (request.method === 'DELETE' && rest === '') {
+      this.channels.delete(channelId);
+      return json(found.channel);
+    }
     if (request.method === 'PATCH' && rest === '') {
       if (found.channel.type !== 11 || found.channel.owner_id !== BOT.id || found.channel.thread_metadata.locked ||
           !this.allows(1n << 38n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
@@ -152,7 +156,8 @@ export class FakeDiscord extends FakeService {
       }
       if (JSON.stringify(edit) !== '{"archived":true}') return json({ message: 'Unexpected edit' }, 400);
       found.channel.thread_metadata.archived = true;
-      return json(found.channel);
+      found.channel.thread_metadata.archive_timestamp = '2026-12-15T10:00:03.000000+00:00';
+      return json({ ...found.channel, last_message_id: found.messages.at(-1)?.id ?? null });
     }
     if (request.method === 'GET' && rest === '/messages') {
       const limit = Number(url.searchParams.get('limit') ?? '50');

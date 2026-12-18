@@ -74,8 +74,8 @@ export class HttpApi {
   }
 
   /** A request whose answer says nothing but that it was done, such as adding or taking off a reaction. */
-  *act(call: { readonly method: 'PUT' | 'DELETE'; readonly url: string }): Effect.fn.Return<void, SourceFailure> {
-    yield* this.request(HttpClientRequest.make(call.method)(call.url));
+  *act(call: { readonly method: 'PUT' | 'DELETE'; readonly url: string; readonly retry?: boolean }): Effect.fn.Return<void, SourceFailure> {
+    yield* this.request(HttpClientRequest.make(call.method)(call.url), call.retry);
   }
 
   /**

@@ -72,9 +72,9 @@ export class DiscordReactions {
     return yield* this.people({ ...input, baseline: false, plan: true });
   }
 
-  /** Later likes from the same requester on the same work are already accounted for. */
-  decided(input: { readonly messages: ReadonlyArray<string>; readonly requester: string }): void {
-    for (const message of input.messages) this.seen.add(`${message}/${input.requester}`);
+  /** Each person who decided this plan has already been heard on all its linked messages. */
+  decided(input: { readonly messages: ReadonlyArray<string>; readonly people: ReadonlySet<string> }): void {
+    for (const message of input.messages) for (const person of input.people) this.seen.add(`${message}/${person}`);
   }
 
   *remaining(updates: ReadonlySet<string>): Effect.fn.Return<ReadonlyArray<HumanReaction>, SourceFailure> {

@@ -62,23 +62,30 @@ export const defineSettle = (deps: {
   });
 
   const apply = (key: string) => Effect.gen(function* () {
-    const maybeSignal = yield* settlements.get(key);
-    if (Option.isNone(maybeSignal)) return 'it was acted on already';
-    const signal = maybeSignal.value;
-    const why = yield* keptOpen(signal);
-    if (Option.isSome(why)) return yield* finished({ key, outcome: why.value, settled: false });
-    const source = deps.sources.find((s) => s.id === signal.source);
-    if (source === undefined) return yield* finished({ key, outcome: `not settled: this machine no longer watches ${signal.url}`, settled: false });
-    const result = yield* Effect.result(Effect.gen(() => source.settle(signal)));
-    if (Result.isFailure(result)) {
-      const failure = result.failure;
-      // One the service will not do is never tried again; one it cannot do now is, from this step.
-      if (failure._tag === 'Refused') return yield* finished({ key, outcome: `not settled: ${failure.plain}`, settled: false });
-      return yield* Effect.fail(new OutsideServiceUnavailable({ service: failure.service, reason: failure.reason }));
+    for (;;) {
+      const maybeSignal = yield* settlements.get(key);
+      if (Option.isNone(maybeSignal)) return 'it was acted on already';
+      const signal = maybeSignal.value;
+      const why = yield* keptOpen(signal);
+      if (Option.isSome(why)) return yield* finished({ key, outcome: why.value, settled: false });
+      const source = deps.sources.find((s) => s.id === signal.source);
+      if (source === undefined) return yield* finished({ key, outcome: `not settled: this machine no longer watches ${signal.url}`, settled: false });
+      const result = yield* Effect.result(Effect.gen(() => source.settle(signal)));
+      if (Result.isFailure(result)) {
+        const failure = result.failure;
+        // One the service will not do is never tried again; one it cannot do now is, from this step.
+        if (failure._tag === 'Refused') return yield* finished({ key, outcome: `not settled: ${failure.plain}`, settled: false });
+        return yield* Effect.fail(new OutsideServiceUnavailable({ service: failure.service, reason: failure.reason }));
+      }
+      if ('resumeWith' in result.success) {
+        // A restart must distinguish an archive we confirmed from one that predates this signal.
+        if (!(yield* settlements.advance({ signal, ref: result.success.resumeWith }))) return 'the signal changed while settling';
+        continue;
+      }
+      return 'settled' in result.success
+        ? yield* finished({ key, outcome: result.success.settled, settled: true })
+        : yield* finished({ key, outcome: `left open: ${result.success.open}`, settled: false });
     }
-    return 'settled' in result.success
-      ? yield* finished({ key, outcome: result.success.settled, settled: true })
-      : yield* finished({ key, outcome: `left open: ${result.success.open}`, settled: false });
   });
 
   const workflow = defineWorkflow<typeof Outcome.Type>({

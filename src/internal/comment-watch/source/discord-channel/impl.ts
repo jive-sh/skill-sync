@@ -78,6 +78,10 @@ const Ref = Schema.fromJsonString(Schema.Struct({
   thread: Schema.optionalKey(Schema.String),
   reactor: Schema.optionalKey(Schema.String),
   root: Schema.optionalKey(Schema.String),
+  /** Only new settlement signals carry this snapshot. Only a confirmed archive advances it to archived. */
+  settlement: Schema.optionalKey(Schema.Struct({
+    parent: Snowflake, last: Snowflake, archiveTimestamp: Schema.String, archived: Schema.Boolean,
+  })),
 }));
 type Ref = (typeof Ref)['Type'];
 
@@ -287,26 +291,21 @@ export class DiscordChannelSource implements ICommentSource {
       const signals = likes.filter((like) => like.message.channel_id === plan.channel && ids.includes(like.message.id));
       const answers = replies.get(plan.message) ?? [];
       if (signals.length === 0 && answers.length === 0) continue;
-      const request = message.message_reference?.message_id;
-      const asked = yield* this.api.message(request === undefined
-        ? { channel: plan.parent, message: plan.conversation } : { channel: plan.channel, message: request });
-      const requester = Option.isSome(asked) && isPersons(asked.value) ? asked.value.author.id : undefined;
       const rejection = answers.find((r) => r.verdict === 'rejected') ?? signals.find((r) => verdictOfEmoji(r.emoji) === 'rejected');
-      const signal = rejection ?? answers.find((r) => r.author === requester) ?? signals.find((r) => r.user.id === requester);
+      const signal = rejection ?? answers[0] ?? signals[0];
       if (signal === undefined) continue;
       const channel = yield* this.channelOrFail(plan.parent);
       const project = this.set.channels.find((c) => c.channel === plan.parent)!.project;
       const thread = servers.get(channel.guild_id ?? '')?.threads.find((t) => t.id === plan.channel && t.owner_id === bot && t.parent_id === plan.parent);
+      if (plan.channel !== plan.parent && thread === undefined) continue;
       const event = yield* this.decision({ plan, message, bot, project, channel, rejected: rejection !== undefined, signal, thread });
       plans.delete(plan.conversation);
       if (Option.isNone(event)) continue;
       // Keep a reply verdict at its original position. Other signals on this plan make no additional item.
       for (const answer of answers) decided.set(answer.event.key, answer === signal ? event.value : null);
       if (!('event' in signal)) events.push({ before: false, event: event.value });
-      if (requester !== undefined) {
-        reactions.decided({ messages: ids, requester });
-        for (const signal of signals) if (signal.user.id === requester) consumed.add(signal);
-      }
+      reactions.decided({ messages: ids, people: new Set([...answers.map((a) => a.author), ...signals.map((s) => s.user.id)]) });
+      for (const like of signals) consumed.add(like);
     }
     for (const like of likes) {
       if (consumed.has(like) || verdictOfEmoji(like.emoji) !== 'approved') continue;
@@ -734,7 +733,9 @@ export class DiscordChannelSource implements ICommentSource {
     if (shown === undefined || (shown.count ?? 0) <= (shown.me ? 1 : 0)) return [];
     const users = new Set<string>();
     for (const burst of (shown.count_details?.burst ?? 0) > 0 ? [false, true] : [false]) {
-      for (const user of yield* this.api.reactors({ channel: message.channel_id, message: message.id, emoji: CHECK, burst })) if (user.id !== bot) users.add(user.id);
+      for (const user of yield* this.api.reactors({ channel: message.channel_id, message: message.id, emoji: CHECK, burst })) {
+        if (user.id !== bot && user.bot !== true) users.add(user.id);
+      }
     }
     return [...users];
   }
@@ -753,17 +754,21 @@ export class DiscordChannelSource implements ICommentSource {
     if (from === undefined) return { signals: [], maybeKept: Option.none() };
     const first = yield* this.api.message({ channel: thread.id, message: from });
     if (Option.isNone(first)) return { signals: [], maybeKept: Option.none() };
-    const settlement = readSettlement({ posts: this.said({ messages: [first.value, ...yield* this.everyAfter({ channel: thread.id, after: from })], bot }), tag: this.set.tag });
+    const messages = [first.value, ...yield* this.everyAfter({ channel: thread.id, after: from })];
+    const settlement = readSettlement({ posts: this.said({ messages, bot }), tag: this.set.tag });
     if (settlement === null) return { signals: [], maybeKept: Option.none() };
     const done = settlement.done.first;
     const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
     const onDone = yield* this.checkedBy({ message: done, bot });
     const onStarter = Option.isSome(starter) ? yield* this.checkedBy({ message: starter.value, bot }) : [];
     const checkedBefore = kept?.done === done.id ? kept.checkedBefore : onStarter;
-    const ref = JSON.stringify({ channel: thread.id, message: done.id, thread: thread.id } satisfies Ref);
+    const ref = JSON.stringify({
+      channel: thread.id, message: done.id, thread: thread.id,
+      settlement: { parent: channel.id, last: messages.at(-1)!.id, archiveTimestamp: thread.thread_metadata?.archive_timestamp ?? '', archived: false },
+    } satisfies Ref);
     const url = this.link({ channel, at: thread.id, message: done.id });
     const signal = (given: { readonly id: string; readonly said: string }): SettleSignal => ({
-      key: this.keyOf({ channel: thread.id, message: `settle/${given.id}` }), discussion: `${thread.id}/${done.id}`, conversation: thread.id,
+      key: this.settleKey({ thread: thread.id, id: given.id }), discussion: `${thread.id}/${done.id}`, conversation: thread.id,
       ref, target: { kind: 'project', id: project }, url, said: given.said, open: settlement.open,
     });
     return {
@@ -776,29 +781,49 @@ export class DiscordChannelSource implements ICommentSource {
     };
   }
 
-  /**
-   * Closes the bot's own thread a discussion is in, after reading it again: one archived already is settled, and a locked one,
-   * one with a plan, unanswered feedback or a like no listing has seen after the Done, or one that changed meanwhile stays open.
-   * Discord has no conditional archive, so the thread is read again right before the request, on every retry too.
-   */
+  private settleKey(input: { thread: string; id: string }): string {
+    return this.keyOf({ channel: input.thread, message: `settle/${input.id}` });
+  }
+
+  /** Run the same checks before each write. An archive found without our confirmation never authorizes deletion. */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
     const ref = yield* this.refOf(signal);
     const thread = ref.thread;
     const outside = new Refused({ service: 'Discord', reason: 'the discussion is in no thread of the bot\'s under a watched channel', status: null, plain: 'the discussion is in no thread of the bot\'s' });
     if (thread === undefined || thread !== ref.channel || !Schema.is(Snowflake)(thread)) return yield* Effect.fail(outside);
-    const channel = yield* this.api.channel(thread);
-    const bot = yield* this.bot();
+    const snapshot = ref.settlement;
+    const found = yield* this.api.findChannel(thread);
+    if (Option.isNone(found)) return snapshot?.archived
+      ? { settled: 'archived the thread, which is no longer visible to the bot' }
+      : yield* Effect.fail(outside);
+    const channel = found.value;
+    const bot = (yield* this.api.me()).id;
     const parent = channel.parent_id;
     const metadata = channel.thread_metadata;
-    if (channel.id !== thread || channel.type !== 11 || channel.owner_id !== bot || !parent || metadata === undefined ||
+    const owned = (candidate: Channel) => candidate.id === thread && candidate.type === 11 && candidate.owner_id === bot && candidate.parent_id === parent;
+    if (!owned(channel) || !parent || parent === thread || metadata === undefined ||
         !this.set.channels.some((c) => c.channel === parent && signal.target.kind === 'project' && c.project === signal.target.id)) return yield* Effect.fail(outside);
-    if (metadata.archived) return { settled: 'the thread was closed already' };
+    if (metadata.archived && !snapshot?.archived) return { settled: 'the thread was closed already' };
+    if (!snapshot || snapshot.parent !== parent || signal.conversation !== thread || signal.discussion !== `${thread}/${ref.message}` ||
+        snapshot.archived !== metadata.archived || snapshot.archiveTimestamp !== metadata.archive_timestamp) {
+      return { open: 'the thread changed or the signal predates archive confirmation' };
+    }
     if (metadata.locked) return { open: 'the thread is locked, and is left as it is' };
     const messages = yield* this.everyAfter({ channel: thread, after: thread });
     const starter = yield* this.api.message({ channel: parent, message: thread });
-    const settlement = readSettlement({ posts: this.said({ messages: [...Option.toArray(starter), ...messages], bot }), tag: this.set.tag });
-    if (settlement === null) return { open: 'the Done is no longer in the thread' };
+    if (Option.isNone(starter) || starter.value.channel_id !== parent || starter.value.id !== thread || !isPersons(starter.value)) {
+      return { open: 'the original channel message could not be confirmed' };
+    }
+    const settlement = readSettlement({ posts: this.said({ messages: [starter.value, ...messages], bot }), tag: this.set.tag });
+    if (settlement === null || settlement.done.first.id !== ref.message || settlement.done.first.channel_id !== thread) {
+      return { open: 'the latest Done changed' };
+    }
     if (settlement.open !== null) return { open: settlement.open };
+    const matches = (id: string) => this.settleKey({ thread, id }) === signal.key;
+    const present = settlement.commands.some((post) => matches(post.first.id)) ||
+      (yield* this.checkedBy({ message: settlement.done.first, bot })).some((user) => matches(`${ref.message}/${user}`)) ||
+      (yield* this.checkedBy({ message: starter.value, bot })).some((user) => matches(`${thread}/${user}`));
+    if (!present) return { open: 'the human settlement signal is no longer present' };
     // A like doesn't change the thread's last message. One the last listing had not seen is feedback no event holds yet.
     if (Option.isNone(this.maybeSeenLikes)) return yield* Effect.fail(new ServiceUnavailable({ service: 'Discord', reason: 'no listing since the daemon started', plain: 'the watch has not read Discord since it started' }));
     const likes = new DiscordReactions(this.api, bot, this.maybeSeenLikes.value);
@@ -807,17 +832,28 @@ export class DiscordChannelSource implements ICommentSource {
     const latest = yield* this.api.channel(thread);
     const current = latest.thread_metadata;
     const last = messages.at(-1);
-    if (current?.archived) return { settled: 'the thread was closed already' };
+    if (!owned(latest) || last === undefined || current === undefined || current.locked || current.archived !== snapshot.archived ||
+        current.archive_timestamp !== snapshot.archiveTimestamp || last.id !== snapshot.last || latest.last_message_id !== last.id) {
+      return { open: 'the thread changed while it was checked' };
+    }
+    if (snapshot.archived) {
+      const deleted = yield* Effect.result(Effect.gen(() => this.api.deleteThread(thread)));
+      if (Result.isSuccess(deleted)) return { settled: 'archived and deleted the thread' };
+      if (deleted.failure._tag === 'Refused') return { settled: `archived the thread but Discord refused deletion: ${deleted.failure.reason}` };
+      return yield* Effect.fail(deleted.failure);
+    }
     // The last post's Discord time, not when this machine saw it: a thread reopened after it was changed by someone.
-    if (last === undefined || current === undefined || current.locked || latest.parent_id !== parent || latest.last_message_id !== last.id ||
-        current.archive_timestamp !== metadata.archive_timestamp || !last.timestamp || !(Date.parse(current.archive_timestamp) <= Date.parse(last.timestamp))) {
+    if (!last.timestamp || !(Date.parse(current.archive_timestamp) <= Date.parse(last.timestamp))) {
       return { open: 'the thread changed while it was checked' };
     }
     const closed = yield* this.api.archive(thread);
-    if (closed.id !== thread || closed.thread_metadata?.archived !== true) return yield* Effect.fail(new Refused({
+    if (!owned(closed) || closed.thread_metadata?.archived !== true || closed.thread_metadata.locked ||
+        closed.last_message_id !== last.id || !Number.isFinite(Date.parse(closed.thread_metadata.archive_timestamp))) return yield* Effect.fail(new Refused({
       service: 'Discord', reason: 'archive was not confirmed', plain: 'the thread may still be open', status: null,
     }));
-    return { settled: 'closed the thread' };
+    return { resumeWith: JSON.stringify({ ...ref, settlement: {
+      ...snapshot, archived: true, archiveTimestamp: closed.thread_metadata.archive_timestamp,
+    } } satisfies Ref) };
   }
 
   /** A legacy reference can predate a thread the bot started on that message. Never start one for such a reference. */

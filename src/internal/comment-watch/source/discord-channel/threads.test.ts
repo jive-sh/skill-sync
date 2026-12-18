@@ -1532,7 +1532,11 @@ test('a denied delete records Discord’s reason once and never sweeps the archi
   discord.react({ message: done, emoji: '✅', by: JO });
   discord.faults.push({ on: deleting(thread), does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
   await current.find();
+  await current.watch.settle();
+  await until('the first signal to settle', () => signals(current.folder).some((s) => s.settled === 1));
+  await idle(current.watch, 'Settle plan');
   await settleAll(current);
+  expect(signals(current.folder)).toHaveLength(2);
   expect(signals(current.folder).filter((s) => s.settled)).toEqual([
     { said: '✅ on the Done', outcome: expect.stringMatching(/archived.*403.*Missing Permissions/), settled: 1 },
   ]);
@@ -1543,6 +1547,18 @@ test('a denied delete records Discord’s reason once and never sweeps the archi
   await settleAll(restarted);
   expect(discord.requests.filter(deleting(thread))).toHaveLength(1);
   expect(discord.channels.has(thread)).toBe(true);
+}, 60_000);
+
+test('a legacy signal cannot delete a thread, and a newer Done invalidates a pending signal', async () => {
+  const { discord, current, thread, done } = await readyToSettle();
+  const pending = await run(() => current.watch.store.settlements.pending());
+  const kept = Option.getOrThrow(await run(() => current.watch.store.settlements.get(pending[0]!)));
+  const ref = JSON.stringify({ channel: thread, thread, message: done });
+  expect(await run(() => current.source.settle({ ...kept, ref }))).toHaveProperty('open');
+  discord.say({ channel: thread, by: BOT_AUTHOR, text: discord.message(done)!.content });
+  await settleAll(current);
+  expect(signals(current.folder)[0]?.settled).toBe(0);
+  expect(discord.requests.some((r) => r.method === 'PATCH' || deleting(thread)(r))).toBe(false);
 }, 60_000);
 
 test.each(['retry', 'lost', 'reopened', 'other owner', 'new like'])('a delete retry rechecks only the confirmed archive after restart (%s)', async (scenario) => {
@@ -2149,6 +2165,24 @@ test.each(['approve', 'reject', 'reject update', 'reject by reply', 'supersede',
   expect(decisions).toEqual(scenario === 'approve' || scenario === 'other requester' ? ['plan approved'] : scenario.startsWith('reject') ? ['plan rejected']
     : scenario === 'bot' ? [] : ['reaction', 'reaction']);
   expect((await list(sourceOn(discord), listing.cursor)).events).toEqual([]);
+});
+
+test('only humans decide a pending plan and simultaneous approvals become one event across restarts', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const source = sourceOn(discord);
+  const { asked, reply, cursor } = await answered({
+    discord, source, cursor: (await list(source, null)).cursor, text: 'dates', reply: '🤖: **Plan**\n- I will show dates.',
+  });
+  discord.react({ message: reply.post, emoji: '👍', by: OTHER_BOT });
+  discord.say({ channel: asked, by: OTHER_BOT, replyTo: reply.post, text: 'clanker APPROVED' });
+  const ignored = await list(source, cursor);
+  expect(ignored.events).toEqual([]);
+  discord.react({ message: reply.post, emoji: '👍', by: SAM });
+  discord.react({ message: reply.post, emoji: '👍🏽', by: JO });
+  const approved = await list(sourceOn(discord), ignored.cursor);
+  expect(approved.events.map(({ event }) => event.kind)).toEqual(['plan approved']);
+  expect((await list(sourceOn(discord), approved.cursor)).events).toEqual([]);
 });
 
 test('a clanker APPROVED on an older proposal cannot authorize a replacement, but one on its linked update can', async () => {

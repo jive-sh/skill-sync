@@ -45,6 +45,8 @@ export class SqliteSettlements implements ISettlements {
           AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
         ORDER BY c.found_at, c.rowid LIMIT 1`),
+      advance: db.query<null, [string, string, string]>(
+        'UPDATE comment_settle_signals SET ref = ? WHERE key = ? AND ref = ? AND finished_at IS NULL'),
       finish: db.query<null, [number, string, number, string]>(
         'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = ? WHERE key = ? AND finished_at IS NULL'),
     };
@@ -74,6 +76,10 @@ export class SqliteSettlements implements ISettlements {
 
   *unfinished(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
     return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.unfinished.get(signal.source, signal.conversation)), (r) => `${r.url} has no answer yet`));
+  }
+
+  *advance({ signal, ref }: { readonly signal: KeptSignal; readonly ref: string }): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt(() => this.sql.advance.run(ref, signal.key, signal.ref).changes === 1);
   }
 
   *finish({ key, outcome, settled, at }: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {

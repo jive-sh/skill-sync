@@ -41,13 +41,13 @@ const item = (event: DeliveryEvent, i: number): string => {
     quoted(event.text),
     ...titleOffer(event),
     ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
-      `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. A requester’s 👍 on that update approves the work. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
+      `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. Anyone in this conversation can approve the work with 👍 on that update. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
     ] : []),
     ...(event.workerSource === undefined ? [] : [assignment({ key: event.key, source: event.workerSource })]),
     ...feedbackNote(event),
     ...(event.kind === 'reaction' ? [
       'Reply once, briefly, to the specific message they liked. Do not execute changes or approve any plan on the strength of this reaction.',
-      'Acknowledge what they liked in context. If approval is ambiguous, ask whether the requester wants the pending change made and wait for explicit approval. Point them to the exact pending plan for a 👍, without posting a replacement plan.',
+      'Acknowledge what they liked in context. If approval is ambiguous, ask whether they want the pending change made and wait for explicit approval. Point them to the exact pending plan for a 👍, without posting a replacement plan.',
       ...(event.discordPlan === undefined ? [] : [`The pending plan is ${event.discordPlan}.`]),
     ] : []),
     event.workerSource !== undefined ? `Report only with: ${replyWith(event.key)}` :

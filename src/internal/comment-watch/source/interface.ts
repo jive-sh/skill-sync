@@ -140,8 +140,8 @@ export interface SettleSignal {
   readonly open: string | null;
 }
 
-/** What settling a discussion did: what the source changed, or why the discussion stays open. */
-export type Settled = { readonly settled: string } | { readonly open: string };
+/** A final outcome, or a confirmed change whose source reference must be saved before continuing. */
+export type Settled = { readonly settled: string } | { readonly open: string } | { readonly resumeWith: string };
 
 /**
  * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reads the signals in its listing and carries

@@ -386,11 +386,12 @@ daemon never deletes it.
   `clanker complete` is an ordinary comment. A command is for the watch, so no agent is asked to answer a COMPLETE.
 - **Anyone settles a discussion after the agent's Done**, with a `clanker COMPLETE` or a fresh ✅ (🎉 on GitHub, which
   has no ✅ reaction) on the discussion's first post or on the latest Done. The watch never adds a ✅ of its own and
-  never checks who gave the signal. **Comment watch › Settle plan** settles each discussion once per Done, however
+  accepts a signal from any person. **Comment watch › Settle plan** settles each discussion once per Done, however
   many signals it gets and however often a run is retried. It leaves the discussion open, and records why, while any
   event in its conversation has no reply, a plan posted after the Done isn't rejected, or a comment after the Done
   has no agent post after it: a signal given then settles nothing, and a new one is needed once the work is done.
-  - **Discord:** the bot closes (archives) its own thread, after checking it again just before the request.
+  - **Discord:** the bot archives its own thread, checks it again and permanently deletes the thread and its replies.
+    The original channel message stays. If Discord refuses deletion, the bot leaves the thread archived and records why.
   - **Slack:** the discussion is marked settled in the watch's records and the thread stays open for replies.
   - **GitHub:** a review thread is resolved; a comment in the pull request's own conversation, which GitHub can't
     resolve, is marked settled. The pull request stays open.
@@ -402,9 +403,10 @@ daemon never deletes it.
 
   Discord and Slack date no reaction, so a ✅ on the first post counts only if it wasn't there when the watch first saw
   the Done; a ✅ on the Done itself always counts. On GitHub a 🎉 counts once it was given after the Done.
-- **On Discord, the requester can approve a proposal or a linked update with 👍.** An example, correction or addendum
+- **On Discord, anyone in the watched conversation can approve a pending plan or a linked update** with 👍 or a reply
+  starting with `clanker APPROVED`. An example, correction or addendum
   beginning with `For [this plan](…),` links to the pending plan. Approval covers that plan and its linked updates in
-  order. Further likes by the requester on those messages count toward the same work, even after a restart.
+  order. Multiple approvals start the work only once, even after a restart.
   A new standalone plan replaces the earlier one. A rejection takes precedence over a simultaneous like.
 - **Other Discord likes are feedback.** A like on an answer, an acknowledgement, an unlinked example or an older plan
   does not authorize work. The agent acknowledges the specific message and asks for clarification if the intent is
@@ -772,8 +774,8 @@ after a lost response, it skips the edit. Discord does not document a conditiona
 final read and the write can still race it. A failed rename leaves posting and implementation independent.
 
 **How Discord and Slack work starts and finishes.** On Discord, Comment watch uses the original plan’s channel and message ID to identify
-one approved change. The bot uses the account ID of the person whose message it answered, or the thread starter for
-a proposal posted directly in a thread. It keeps the IDs of linked updates in the Discord cursor. The webhook
+one approved change. It ignores bot messages and reactions when looking for approvals and keeps the IDs of linked
+updates in the Discord cursor. The webhook
 includes the exact Markdown opening to use when proposing an update. An unlinked reply stays ordinary conversation.
 There is no historical replay or inference from the topic of an older answer.
 
@@ -917,8 +919,8 @@ each watched Discord channel and its active threads started by the bot. It skips
 read of each channel or thread. When you upgrade from a version that saved only the last read, the scan starts
 there. Discord must let the bot read the message. The same tag, mention and command rules apply on every pass.
 
-The scan skips messages already recorded or answered. It checks typed verdicts against the open plan and its
-requester, just as it does for new messages. It never reconstructs a closed plan or treats historical likes as new.
+The scan skips messages already recorded or answered. It checks typed verdicts against the pending plan and its
+linked updates, just as it does for new messages. It never reconstructs a closed plan or treats historical likes as new.
 
 **Missing replies.** Every ten minutes, **Comment watch › Request missing replies** asks again for a missing answer or worker report.
 It keeps asking after a restart and after a failed style check. The request keeps the original reply key and assignment.
@@ -1006,11 +1008,13 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   changes nothing more. Before a source changes anything it reads the discussion again. A service that refuses
   (Discord without permission to archive) leaves the discussion open, recorded so, and is not asked again; one that
   can't answer now is asked again from the step, after a restart too.
-- **Discord closes only its own thread.** The bot [archives](https://docs.discord.com/developers/topics/threads#editing--deleting-threads)
-  its own unlocked public thread under a watched channel, never a channel, another owner's thread or one that changed
-  while it was checked, and never locks or deletes one. A like on its messages that no listing has seen yet is
-  feedback and keeps the thread open. Discord offers no atomic check of the last message and archive operation, so a
-  message can race that final request.
+- **Discord deletes only a thread the bot just archived for this settlement.** The bot needs
+  [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) to delete it.
+  It records Discord’s archive confirmation before attempting deletion. An existing archive or an archive whose
+  confirmation was lost stays intact. Before each write, including a retry, the bot checks that it still owns the
+  unlocked public thread in the watched channel, the latest Done and human signal still match, and no work remains.
+  A new reply, an unseen like or a reopened thread stops deletion. Discord offers no conditional write, so activity
+  between the last check and the request can still race it.
 - **Where it keeps things:** `~/.jive/comment-watch/`, apart from skill refinement's: a database of what was found, told and
   posted, with the flag rules, the workflow engine's database and the harness log. It keeps unanswered requests in
   separate files until a reply lands. Delivery text and native or harness receipts stay until delivery, and drafts stay

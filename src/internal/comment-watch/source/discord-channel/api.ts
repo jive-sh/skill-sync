@@ -122,6 +122,11 @@ export class DiscordApi {
     return body;
   }
 
+  /** Never replay DELETE inside the HTTP client. Each attempt needs a fresh settlement check. */
+  *deleteThread(thread: string): Effect.fn.Return<void, SourceFailure> {
+    yield* this.mapped(this.api.act({ method: 'DELETE', url: `${BASE}/channels/${thread}`, retry: false }));
+  }
+
   /** A channel or thread; none where it is not there. A thread started from a message has that message's id. */
   *findChannel(channel: string): Effect.fn.Return<Option.Option<Channel>, SourceFailure> {
     return yield* this.found(`/channels/${channel}`, Channel);

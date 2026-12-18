@@ -125,6 +125,8 @@ export interface ISettlements {
   settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /** Why the watch's own records keep the discussion open: an event in its conversation that wants a reply and has none; none where every one has one. */
   unfinished(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
+  /** Save the source's confirmed progress only while this exact signal is still pending. */
+  advance(input: { readonly signal: KeptSignal; readonly ref: string }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Ends a signal with what became of it, once; one that settled its discussion is the one signal that ever does. */
   finish(input: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 }

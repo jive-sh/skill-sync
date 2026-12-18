@@ -1686,6 +1686,8 @@ const signals = (folder: string) => rows<{ said: string; outcome: string | null;
 
 test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('a fresh human %s shows one notice before removing the thread and only its original message', async (given) => {
   const { discord, current, thread, plan, approval } = await approvedThread();
+  // The archive response and subsequent read of the same thread on Discord.
+  discord.archiveTimes = { patch: '2026-12-18T16:40:40.027134+00:00', get: '2026-12-18T16:40:40.027000+00:00' };
   const neighbour = discord.say({ text: 'Another message in the watched channel.' });
   expect(await current.reply(approval, completion('I showed elapsed time.'))).toHaveProperty('posted');
   const done = discord.posted.at(-1)!.id;
@@ -1843,6 +1845,22 @@ test.each(['feedback', 'approval withdrawn', 'reopened', 'edited starter', 'remo
   if (change !== 'thread vanished') expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
 }, 60_000);
 
+test.each([
+  { name: 'the next millisecond', patch: '2026-12-18T16:40:40.027999+00:00', get: '2026-12-18T16:40:40.028000+00:00' },
+  { name: 'malformed PATCH time', patch: 'invalid', get: '2026-12-18T16:40:40.027000+00:00' },
+  { name: 'malformed GET time', patch: '2026-12-18T16:40:40.027134+00:00', get: 'invalid' },
+  { name: 'impossible calendar date', patch: '2026-02-30T16:40:40.027134+00:00', get: '2026-03-02T16:40:40.027000+00:00' },
+])('an unconfirmed archive prevents both deletions ($name)', async ({ patch, get }) => {
+  const { discord, current, thread } = await readyToSettle();
+  discord.archiveTimes = { patch, get };
+  const start = discord.requests.length;
+  await settleAll(current);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST', 'PATCH']);
+  expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(true);
+  expect(discord.message(thread)?.author.id).toBe(ALEX.id);
+  expect(signals(current.folder)[0]?.settled).toBe(0);
+}, 60_000);
+
 test.each(['reply', 'feedback', 'new Done', 'like', 'reopen', 'rearchive', 'lock', 'owner', 'parent', 'type', 'identity', 'removed signal', 'edited starter'])('a change after archive prevents deletion (%s)', async (change) => {
   const { discord, current, thread, done } = await readyToSettle();
   const { channel } = discord.channels.get(thread)!;
@@ -1966,7 +1984,7 @@ test('a pending archive saved before starter verification cannot delete anything
   expect(discord.message(thread)?.author.id).toBe(ALEX.id);
 }, 60_000);
 
-test.each(['retry', 'lost', 'reopened', 'other owner', 'new like', 'thread hidden'])('a delete retry rechecks only the confirmed archive after restart (%s)', async (scenario) => {
+test.each(['retry', 'lost', 'reopened', 'rearchived', 'other owner', 'new like', 'new reply', 'thread hidden'])('a delete retry rechecks only the confirmed archive after restart (%s)', async (scenario) => {
   const { discord, current, thread, done } = await readyToSettle();
   discord.faults.push({ on: deleting(thread), does: scenario === 'lost' ? 'lost' : rateLimited });
   await afterNotice(current);
@@ -1976,6 +1994,8 @@ test.each(['retry', 'lost', 'reopened', 'other owner', 'new like', 'thread hidde
   open.splice(open.indexOf(current.watch), 1);
   await current.watch.stop();
   if (scenario === 'reopened') discord.channels.get(thread)!.channel.thread_metadata.archived = false;
+  if (scenario === 'rearchived') discord.channels.get(thread)!.channel.thread_metadata.archive_timestamp = '2026-12-15T10:00:03.001000+00:00';
+  if (scenario === 'new reply') discord.say({ channel: thread, text: 'Please keep this conversation.' });
   if (scenario === 'other owner') discord.channels.get(thread)!.channel.owner_id = SAM.id;
   if (scenario === 'new like') discord.react({ message: done, emoji: '👍', by: JO });
   const restarted = await watching(discord, new FakeJev(), current.folder, current.now);

@@ -50,6 +50,8 @@ export class FakeDiscord extends FakeService {
   permissions = String(BOT_PERMISSIONS);
   /** Whether the bot may read every message's words: the Message Content intent. */
   readsEveryMessage = false;
+  /** Discord can return microseconds on archive and truncate the same instant to milliseconds on subsequent reads. */
+  archiveTimes = { patch: '2026-12-15T10:00:03.000134+00:00', get: '2026-12-15T10:00:03.000000+00:00' };
   private next = 1582300000000000100n;
 
   constructor() {
@@ -161,8 +163,9 @@ export class FakeDiscord extends FakeService {
       }
       if (JSON.stringify(edit) !== '{"archived":true}') return json({ message: 'Unexpected edit' }, 400);
       found.channel.thread_metadata.archived = true;
-      found.channel.thread_metadata.archive_timestamp = '2026-12-15T10:00:03.000000+00:00';
-      return json({ ...found.channel, last_message_id: found.messages.at(-1)?.id ?? null });
+      found.channel.thread_metadata.archive_timestamp = this.archiveTimes.get;
+      return json({ ...found.channel, last_message_id: found.messages.at(-1)?.id ?? null,
+        thread_metadata: { ...found.channel.thread_metadata, archive_timestamp: this.archiveTimes.patch } });
     }
     if (request.method === 'GET' && rest === '/messages') {
       const limit = Number(url.searchParams.get('limit') ?? '50');

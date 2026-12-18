@@ -41,6 +41,17 @@ const THREADS_ENTRY = 'threads';
 const REMOVED = 'archived and deleted the thread and its original channel message';
 const HAS_THREAD = 1 << 5;
 
+/** Discord returns microseconds on archive but persists milliseconds. Never round into the next millisecond. */
+const discordMillis = (timestamp: string): number => {
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,6}))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/.exec(timestamp);
+  if (!match) return Number.NaN;
+  const [, clock, fraction = '', zone] = match;
+  // Date.parse normalizes some impossible dates. Verify the calendar and time before applying the offset.
+  const local = new Date(`${clock}Z`);
+  if (!Number.isFinite(local.getTime()) || local.toISOString().slice(0, 19) !== clock) return Number.NaN;
+  return Date.parse(`${clock}.${fraction.padEnd(3, '0').slice(0, 3)}${zone}`);
+};
+
 /** Keep the author's identity and edits, never the message text or a temporary attachment URL. */
 const revision = (message: BaseMessage) => keyOf({ of: message.channel_id, id: JSON.stringify({
   id: message.id, author: message.author.id, type: message.type, content: message.content,
@@ -973,6 +984,8 @@ export class DiscordChannelSource implements ICommentSource {
         signal.conversation !== thread || signal.discussion !== `${thread}/${ref.message}`) {
       return { open: 'the thread changed or the signal predates archive confirmation' };
     }
+    const archiveTime = discordMillis(snapshot.archiveTimestamp);
+    if (!Number.isFinite(archiveTime)) return { open: 'the thread archive time could not be confirmed' };
     const checkpoint = (next: NonNullable<typeof cleanup>, archivedAt?: string) => JSON.stringify({ ...ref, settlement: {
       ...snapshot, cleanup: next, ...(archivedAt === undefined ? {} : { archived: true, archiveTimestamp: archivedAt }),
     } } satisfies Ref);
@@ -997,7 +1010,7 @@ export class DiscordChannelSource implements ICommentSource {
     // Discord may still show the deleted thread briefly. Never issue another thread DELETE on this path.
     if ((removingStarter && ((starter.value.flags ?? 0) & HAS_THREAD) !== 0) || (cleanup.stage === 'deleted' && Option.isSome(found))) {
       if (Option.isSome(found) && (!owned(found.value) || found.value.thread_metadata?.archived !== true ||
-          found.value.thread_metadata.locked || found.value.thread_metadata.archive_timestamp !== snapshot.archiveTimestamp ||
+          found.value.thread_metadata.locked || discordMillis(found.value.thread_metadata.archive_timestamp) !== archiveTime ||
           found.value.last_message_id !== cleanup.notice)) return { open: 'the thread changed after deletion was attempted' };
       const checks = cleanup.checks ?? 0;
       if (checks >= 3) return { settled: 'the thread still appears attached, so the original channel message was left in place' };
@@ -1018,7 +1031,7 @@ export class DiscordChannelSource implements ICommentSource {
     if (Option.isNone(found)) return { open: 'the thread disappeared before a confirmed deletion attempt' };
     const metadata = found.value.thread_metadata;
     if (!owned(found.value) || metadata === undefined || snapshot.archived !== metadata.archived ||
-        snapshot.archiveTimestamp !== metadata.archive_timestamp || cleanup.stage === 'deleted') return { open: 'the thread changed while it was checked' };
+        discordMillis(metadata.archive_timestamp) !== archiveTime || cleanup.stage === 'deleted') return { open: 'the thread changed while it was checked' };
     if (metadata.locked) return { open: 'the thread is locked, and is left as it is' };
     const messages = yield* this.everyAfter({ channel: thread, after: thread });
     const settlement = readSettlement({ posts: this.said({ messages: [starter.value, ...messages], bot }), tag: this.set.tag });
@@ -1046,9 +1059,9 @@ export class DiscordChannelSource implements ICommentSource {
     const discussion = messages.filter((m) => compareSnowflakes(m.id, ref.message) >= 0 && compareSnowflakes(m.id, snapshot.last) <= 0);
     const originalLast = discussion.at(-1);
     if (!owned(latest) || last === undefined || current === undefined || current.locked || current.archived !== snapshot.archived ||
-        current.archive_timestamp !== snapshot.archiveTimestamp || latest.last_message_id !== last.id ||
+        discordMillis(current.archive_timestamp) !== archiveTime || latest.last_message_id !== last.id ||
         originalLast?.id !== snapshot.last || (!snapshot.archived && (!originalLast.timestamp ||
-          !(Date.parse(current.archive_timestamp) <= Date.parse(originalLast.timestamp)))) ||
+          !(archiveTime <= discordMillis(originalLast.timestamp)))) ||
         keyOf({ of: thread, id: discussion.map(revision).join('/') }) !== cleanup.discussion ||
         (cleanup.notice === undefined ? last.id !== snapshot.last && !(cleanup.stage === 'notifying' && notice !== undefined)
           : notice?.id !== cleanup.notice || notice?.content !== RESOLVING)) {
@@ -1082,7 +1095,7 @@ export class DiscordChannelSource implements ICommentSource {
     }
     const closed = yield* this.api.archive(thread);
     if (!owned(closed) || closed.thread_metadata?.archived !== true || closed.thread_metadata.locked ||
-        closed.last_message_id !== last.id || !Number.isFinite(Date.parse(closed.thread_metadata.archive_timestamp))) return yield* Effect.fail(new Refused({
+        closed.last_message_id !== last.id || !Number.isFinite(discordMillis(closed.thread_metadata.archive_timestamp))) return yield* Effect.fail(new Refused({
       service: 'Discord', reason: 'archive was not confirmed', plain: 'the thread may still be open', status: null,
     }));
     return { settled: 'archived the thread, deletion pending', resumeWith: checkpoint({ ...cleanup, stage: 'archived' }, closed.thread_metadata.archive_timestamp) };

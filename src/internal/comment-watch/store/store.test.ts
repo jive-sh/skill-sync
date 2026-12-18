@@ -31,6 +31,17 @@ const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailu
 const take = (store: SqliteCommentStore, l: Listing, at = 1) => run(() => store.take({ source: 's', listing: l, classify: () => 'queued', at }));
 const keysOf = (store: SqliteCommentStore) => run(() => store.toDeliver()).flatMap((t) => run(() => store.undelivered(t)).map((u) => u.event.key));
 
+test('an ambiguous Docs receipt cannot be retried by a restarted watch before visibility catches up', () => {
+  const { db, held, store } = setUp();
+  const claim = { source: 'doc', thread: 'thread', at: 10, windowMs: 60000 };
+  expect(store.claimReceipt(claim)).toBe(true);
+  const restarted = new SqliteCommentStore(db, held, t3Only);
+  expect(restarted.claimReceipt({ ...claim, at: 69 })).toBe(false);
+  expect(restarted.claimReceipt({ ...claim, source: 'another' })).toBe(true);
+  expect(restarted.claimReceipt({ ...claim, at: 70 })).toBe(true);
+  db.close();
+});
+
 test('a confirmed receipt survives restart, records fallback separately, and measures the one and five second boundaries once', () => {
   const { db, store, held } = setUp();
   take(store, listing('initial'));

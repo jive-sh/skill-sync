@@ -11,6 +11,7 @@
  * discussion is the comment the Done answers, found by following each agent post's opening link back to it.
  */
 import { Option } from 'effect';
+import { created } from '../../notice';
 import { keyOf } from '../../key';
 import { acknowledgementLine, isAgents, isOrder, isPlan, openingOf } from '../../protocol';
 import { readSettlement } from '../../settlement';
@@ -53,6 +54,7 @@ interface Entry {
   readonly url: string;
   readonly body: string;
   readonly time: string;
+  readonly createdAt?: string | undefined;
   readonly author: IssueComment['author'];
   readonly groups: IssueComment['reactionGroups'];
   readonly reactions: IssueComment['reactions']['nodes'];
@@ -132,7 +134,7 @@ export const readConversations = (input: {
           opening: opening(post), acknowledgementLine: null,
           ...feedbackFields({ words: post.body, tag: input.tag, pendingPlan: Option.map(reading.pendingPlan, (plan) => plan.body) }),
         } });
-        eyes.push({ subject: post.id, messageAt: at(post.time) / 1000, key: keyOf({ of: 'github', id: post.id }), shown: (post.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
+        eyes.push({ subject: post.id, messageAt: created(post.kind === 'review' ? post.createdAt : post.time), key: keyOf({ of: 'github', id: post.id }), shown: (post.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
       }
       // Every plan of the account's without a verdict of its own yet is read again each poll, for one given later.
       for (const e of entries) {
@@ -141,7 +143,7 @@ export const readConversations = (input: {
     };
 
     const comment = (c: IssueComment): Entry => ({ kind: 'comment', id: c.id, post: `conversation:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, reactions: c.reactions.nodes });
-    const review = (r: Review & { readonly submittedAt: string }): Entry => ({ kind: 'review', id: r.id, post: `review:${r.id}`, url: r.url, body: r.body, time: r.submittedAt, author: r.author, groups: r.reactionGroups, reactions: [] });
+    const review = (r: Review & { readonly submittedAt: string }): Entry => ({ kind: 'review', id: r.id, post: `review:${r.id}`, url: r.url, body: r.body, time: r.submittedAt, createdAt: r.createdAt, author: r.author, groups: r.reactionGroups, reactions: [] });
     const line = (c: ReviewComment): Entry => ({ kind: 'line comment', id: c.id, post: `line:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, reactions: c.reactions.nodes });
     const byTime = (a: Entry, b: Entry) => at(a.time) - at(b.time);
 

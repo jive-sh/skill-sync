@@ -96,7 +96,7 @@ export class FakeGitHub extends FakeService {
     return { pageInfo: { hasNextPage: end < all.length, endCursor: end > start ? String(end) : null }, nodes: all.slice(start, end) };
   }
   private readonly lines = (review: number, first: number, cursor: string | null) => this.after(this.notes.filter((n) => n.kind === 'line' && n.review === review).map(this.lineOf), first, cursor);
-  private readonly review = (n: Note) => ({ id: this.nodeId(n), url: this.url(n), body: n.body, state: n.pending ? 'PENDING' : 'COMMENTED', submittedAt: n.pending ? null : this.iso(n.at), author: { login: n.user }, reactionGroups: this.groups(n), comments: this.lines(n.id, 50, null) });
+  private readonly review = (n: Note) => ({ id: this.nodeId(n), url: this.url(n), body: n.body, state: n.pending ? 'PENDING' : 'COMMENTED', createdAt: this.iso(n.at), submittedAt: n.pending ? null : this.iso(n.at), author: { login: n.user }, reactionGroups: this.groups(n), comments: this.lines(n.id, 50, null) });
   private readonly comments = (pull: number, last: number, cursor: string | null) => this.before(this.notes.filter((n) => n.kind === 'conversation' && n.pull === pull).map(this.comment), last, cursor);
   private readonly reviews = (pull: number, last: number, cursor: string | null) => this.before(this.notes.filter((n) => n.kind === 'review' && n.pull === pull).map(this.review), last, cursor);
   private readonly search = (q: string, cursor: string | null) => {
@@ -137,7 +137,9 @@ export class FakeGitHub extends FakeService {
         repository: { databaseId: 42, nameWithOwner: pull.repo, isArchived: false, pullRequest: {
           id: 'PR_' + pull.number, url: 'https://github.com/' + pull.repo + '/pull/' + pull.number,
           state: pull.open ? 'OPEN' : 'CLOSED', author: { login: pull.author },
-        } }, node: { __typename: 'IssueComment', ...this.comment(note) } });
+        } }, node: note.kind === 'review' ? { __typename: 'PullRequestReview', ...this.review(note) }
+          : note.kind === 'line' ? { __typename: 'PullRequestReviewComment', ...this.comment(note), state: note.pending ? 'PENDING' : 'SUBMITTED' }
+          : { __typename: 'IssueComment', ...this.comment(note) } });
     }
     if (name === 'MoreOpen') return ok({ found: this.search(v.q, v.after) });
     if (name === 'Plans') return ok({ plans: this.plans(v.plans) });

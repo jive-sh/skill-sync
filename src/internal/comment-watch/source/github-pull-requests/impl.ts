@@ -8,8 +8,7 @@ import type { RepositoryAuthor } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
 import { keyOf } from '../../key';
-import { created, type Pickup } from '../../notice';
-import { verdictOfText } from '../../verdicts';
+import { created, ordinaryRequest, type Pickup } from '../../notice';
 import { isAgents, isOrder } from '../../protocol';
 import { readSettlement } from '../../settlement';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
@@ -90,22 +89,23 @@ export class GitHubPullRequestsSource implements ICommentSource {
       const candidate = yield* this.ask(q.CANDIDATE, { owner, name, number: Number(notice.conversation), id: notice.post }, spent);
       const { repository, node, viewer } = yield* this.part(q.Candidate, candidate.data);
       const pull = repository?.pullRequest;
-      if (!repository || !pull?.author || !node || node.id !== notice.post || String(repository.databaseId) !== notice.tenant ||
+      if (!repository || !pull?.author || !node || node.state === 'PENDING' || node.id !== notice.post || String(repository.databaseId) !== notice.tenant ||
           !same(repository.nameWithOwner, notice.resource) || repository.isArchived || pull.state !== 'OPEN' ||
           !(node.url.startsWith(pull.url + '#') || node.url.startsWith(pull.url + '/'))) return empty;
       const pair = this.set.pairs.find(p => same(p.repository, notice.resource) && same(p.author, pull.author!.login));
       if (!pair) return empty;
       const since = was.since[pairKey(pair)];
       const at = created(node.submittedAt ?? node.createdAt);
-      if (!since || !(at >= created(since))) return empty;
+      if (!since || !(at >= created(since)) || (node.__typename === 'PullRequestReview' && !node.submittedAt)) return empty;
       const key = keyOf({ of: this.id, id: node.id });
       const post = node.__typename === 'PullRequestReview' ? 'review:' + node.id :
         (node.__typename === 'IssueComment' ? 'conversation:' : 'line:') + node.fullDatabaseId;
       const words = { text: node.body, tag: this.set.tag };
-      if (isOrder(words) && verdictOfText(words) === null && pickup.eligible(key, post) &&
+      if (isOrder(words) && ordinaryRequest(words) && pickup.eligible(key, post) &&
           !node.reactionGroups?.some(g => g.content === 'EYES' && g.viewerHasReacted)) {
+        const confirmed = pickup.requested(key, created(node.createdAt));
         const done = yield* Effect.result(Effect.gen(() => this.ask(q.ADD_EYES, { id: node.id }, spent)));
-        if (Result.isSuccess(done)) pickup.seen(key, at);
+        if (Result.isSuccess(done)) confirmed();
       }
       const entries = yield* this.details([{ id: pull.id, pair: pairKey(pair), since, updatedAt: '' }], spent);
       const valid = entries.filter(e => same(e.pull.repository.nameWithOwner, notice.resource) && e.pull.author &&
@@ -196,12 +196,13 @@ export class GitHubPullRequestsSource implements ICommentSource {
     });
     const failed: string[] = [];
     for (const { subject, eyes, key, messageAt } of changes) {
+      const eyesAt = eyes ? timing?.now() : undefined;
       const done = yield* Effect.result(Effect.gen(() => this.ask(eyes ? q.ADD_EYES : q.REMOVE_EYES, { id: subject }, { cost: 0, remaining: null })));
       if (Result.isFailure(done)) {
         failed.push(`👀 could not be ${eyes ? 'put on' : 'taken off'} a comment: ${done.failure.reason}`);
         continue;
       }
-      if (eyes && timing) yield* timing.record({ key, messageAt, eyesAt: timing.now() });
+      if (timing && eyesAt !== undefined) yield* timing.record({ key, messageAt, eyesAt });
       // A reaction doesn't change its pull request's `updatedAt`, so it is not read again for this.
       for (const [pull, entry] of this.read) this.read.set(pull, { ...entry, pull: updated(entry.pull, subject, { eyes }) });
     }

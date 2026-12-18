@@ -66,6 +66,18 @@ export class DiscordReactions {
     }
   }
 
+  /** A new reaction can be on a bot post outside both history pages. Never bypass the first-watch baseline. */
+  *changed(input: { channel: string; parent: string; message: string }): Effect.fn.Return<void, SourceFailure> {
+    const previous = this.history[input.channel];
+    if (!previous || previous.parent !== input.parent || this.targets.has(input.message)) return;
+    const found = yield* this.api.message(input);
+    if (found._tag === 'None') return;
+    const message = found.value;
+    if (message.author.id !== this.bot || !isWritten(message) || message.channel_id !== input.channel || message.id !== input.message) return;
+    this.targets.set(message.id, { message, parent: input.parent,
+      baseline: previous.baselineBefore !== undefined && compareSnowflakes(message.id, previous.baselineBefore) < 0 });
+  }
+
   /** Open plans have always been watched, including during an upgrade. One approval consumes one like. */
   *onPlan(input: { readonly message: Message; readonly parent: string }): Effect.fn.Return<ReadonlyArray<HumanReaction>, SourceFailure> {
     this.targets.delete(input.message.id);

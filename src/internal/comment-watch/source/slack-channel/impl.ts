@@ -1,9 +1,7 @@
 /** Slack shares Find, Deliver and Post with the other comment sources. Only Slack's history and message format live here. */
 import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
-import type { Pickup } from '../../notice';
-import { verdictOfText } from '../../verdicts';
-import { wordsOf } from './messages';
+import { ordinaryRequest, type Pickup } from '../../notice';
 import { isPlan } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Said } from '../../verdicts';
 import { readSettlement } from '../../settlement';
@@ -12,7 +10,7 @@ import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type I
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
-import { conversation, emojiOf, humanMessage, isForTheBot, mine, planBlockId } from './messages';
+import { conversation, wordsOf, emojiOf, humanMessage, isForTheBot, mine, planBlockId } from './messages';
 import { ChannelId, type SlackChannelSettings } from './settings';
 
 const WatchId = Schema.optionalKey(Schema.NonEmptyString);
@@ -96,7 +94,7 @@ export class SlackChannelSource implements ICommentSource {
       watched.push(place({ channel, bot, name }));
       events.push(...found);
       settles.push(...signals);
-      looking.push(...state.looking);
+      looking.push(...state.looking.filter(ref => !focus || ref.message === focus.post));
     }
     this.last = looking;
     if (focus && !watched.length) return { watched, events, settles, notes: [], cursor: Option.getOrThrow(cursor) };
@@ -161,13 +159,14 @@ export class SlackChannelSource implements ICommentSource {
         const from = threads.get(root)?.after ?? inspected[root] ?? (root === message.ts ? before.after : before.since);
         const candidate = { message, bot, tag: this.input.tag };
         if (notice.kind === 'comment' && message.ts > from && isForTheBot(candidate) &&
-            verdictOfText({ text: wordsOf(candidate), tag: this.input.tag }) === null &&
+            ordinaryRequest({ text: wordsOf(candidate), tag: this.input.tag }) &&
             (yield* this.api.person(message.user!)) === true) {
           const ref = { channel, project, team: bot.team, bot: bot.id, root, message: message.ts };
           const id = key(ref);
           if (pickup.eligible(id, postId(ref)) && !message.reactions?.some(r => r.name === 'eyes' && r.users.includes(bot.id))) {
+            const confirmed = pickup.requested(id, Number(message.ts));
             const shown = yield* Effect.result(Effect.gen(() => this.api.eyes({ ...ref, show: true })));
-            if (Result.isSuccess(shown)) pickup.seen(id, Number(message.ts));
+            if (Result.isSuccess(shown)) confirmed();
           }
         }
         read.set(root, from);
@@ -309,11 +308,13 @@ export class SlackChannelSource implements ICommentSource {
       const id = key(ref);
       if (!isQueued(id)) continue;
       const show = !isAnswered(id);
+      let eyesAt: number | undefined;
       const done = yield* Effect.result(Effect.gen(function* () {
         const bot = yield* api.identity();
         // reactions.get always includes the account making the request when that account reacted.
         const shown = (yield* api.reactions(ref)).some((r) => r.name === 'eyes' && r.users.includes(bot.id));
         if (show === shown) return false;
+        if (show) eyesAt = timing?.now();
         yield* api.eyes({ ...ref, show });
         return true;
       }));
@@ -323,7 +324,7 @@ export class SlackChannelSource implements ICommentSource {
       } else {
         if (done.success) {
           changed++;
-          if (show && timing) yield* timing.record({ key: id, messageAt: Number(ref.message), eyesAt: timing.now() });
+          if (eyesAt !== undefined && timing) yield* timing.record({ key: id, messageAt: Number(ref.message), eyesAt });
         }
         if (!show) this.settled.add(id);
       }

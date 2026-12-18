@@ -36,6 +36,24 @@ const on = (doc: FakeGoogleDoc, ...tabs: ReadonlyArray<string>) => {
 /** Reads a Doc again and again, as Find does. */
 const reader = (source: ICommentSource, from: string | null = null) => { let cursor = from; return async () => { const l = await list(source, cursor); cursor = l.cursor; return l; }; };
 
+test('a Doc notification leaves the receipts in every other thread alone', async () => {
+  const { doc } = docPlace();
+  const source = on(doc, 't.1');
+  const cursor = Option.some((await list(source, null)).cursor);
+  const other = doc.comment({ tab: 't.1', text: '@clanker another request' });
+  doc.replyTo(other, { text: '🤖: 👀' });
+  const changed = doc.comment({ tab: 't.1', text: '@clanker check my edit' });
+  const listing = await Effect.runPromise(Effect.gen(() => source.newSince(cursor, undefined, undefined, {
+    notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'google-doc', resource: doc.document, tenant: 'org',
+      conversation: changed.commentId, post: changed.commentId, kind: 'comment', fallback: false },
+    eligible: () => true, requested: () => () => {},
+  })));
+  await show(source, key => key === listing.events[0]!.event.key);
+  expect(texts(listing)).toEqual(['@clanker check my edit']);
+  expect(other.replies).toHaveLength(1);
+  expect(changed.replies).toHaveLength(1);
+});
+
 test('a comment is on the tab holding its anchor, however deep that tab is', async () => {
   const { doc } = docPlace();
   doc.tab('t.1a', { under: 't.1' });

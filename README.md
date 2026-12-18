@@ -550,7 +550,10 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
   `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
   bot's name and a link that adds it to a server with what it needs (View Channel, Send Messages, Add Reactions, Read
-  Message History, Create Public Threads and Send Messages in Threads). Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
+  Message History, Create Public Threads, Send Messages in Threads and Manage Threads).
+  If the bot is already installed, grant it **Manage Threads** in each watched parent channel where it should delete
+  settled threads. [Discord also lets the bot view all private threads](https://docs.discord.com/developers/topics/threads#permissions)
+  in those channels. Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each channel and
   nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
 Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
@@ -708,8 +711,17 @@ machines watching the same source have independent records.
 
 **Comparing results.** Filter Maple to service `@jive-sh/skill-sync`, experiment `skill-sync-dispatch-v1` and
 variant `t3`, `native` or `custom`. Metrics have the prefix `skill_sync.comment.`
-and no session or comment identifiers. The `read`, `waiting`, `agentic` and `total` histograms get the numbers the
-Discord footer below shows, in seconds before rounding, once at first send. An unknown Read contributes no sample.
+and no session or comment identifiers. The `waiting`, `agentic` and `total` histograms record seconds at first send.
+
+For pickup, group by `platform` (`discord`, `slack`, `github`, `google-doc` or `confluence`). The `read` histogram records
+seconds from the provider's creation time to the request for 👀. Only confirmed receipts count, once each. Missing or invalid
+times contribute no duration. The `read_median` and `read_slowest` gauges cover the measured requests in this computer's
+watch database. The `read_results` counter separates the one-second goal from the five-second deadline. For instance,
+a notification read in three seconds has `goal=missed` and `deadline=met`. A request first found by a scheduled check
+counts in `read_fallback_misses` even without a timestamp. Its measured result has `discovery=fallback` and
+`goal=missed`. The deadline still depends on elapsed time. Filter these counters by platform independently of the
+dispatch experiment.
+
 Every 30 seconds the watch also measures dispatched draft requests across sources.
 
 - Compare `stalls` with `runs` over the same period. Each request counts once as stalled after 120 seconds without a draft,
@@ -988,6 +1000,13 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
 
 **What it makes sure of:**
 
+- **Notifications.** The [hub](https://github.com/jive-sh/skill-sync-service#receive-comment-notifications)
+  sends a post identifier over the signed-in connection. The daemon checks the local watch, account, tag and
+  first-watch boundary with the provider. It marks a new request with 👀 before preparing the conversation for
+  the agent. For Docs the daemon needs the tab anchors and comment listing to check coverage, resolution and
+  prior replies before posting the existing 👀 reply. Commands and reactions still go through the plan and
+  settlement checks. The hub retries unconfirmed notices. The watch records the notice, events and cursor
+  together so a retry cannot queue another copy.
 - **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A
@@ -1027,8 +1046,10 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   can't answer now is asked again from the step, after a restart too.
 - **Discord deletes only a thread the bot just archived for this settlement.** The bot needs
   [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) to delete it.
-  It records Discord’s archive confirmation before attempting deletion. An existing archive or an archive whose
-  confirmation was lost stays intact. A previously settled thread stays protected even if someone reopens it.
+  It records Discord’s archive confirmation before attempting deletion. If Discord denies deletion, the bot records
+  the reason and leaves the thread archived. Granting permission later does not retry that deletion.
+  An existing archive or an archive whose confirmation was lost stays intact. A previously settled thread stays
+  protected even if someone reopens it.
   Before each write, including a retry, the bot checks that it still owns the
   unlocked public thread in the watched channel, the latest Done and human signal still match, and no work remains.
   A new reply, an unseen like or a reopened thread stops deletion. Discord offers no conditional write, so activity

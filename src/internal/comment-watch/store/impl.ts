@@ -84,6 +84,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_pending_plans (
     key TEXT PRIMARY KEY REFERENCES comments (key), plan_url TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS comment_receipt_attempts (source TEXT, thread TEXT, retry_at REAL NOT NULL, PRIMARY KEY(source, thread))`,
   `CREATE TABLE IF NOT EXISTS comment_notices (id TEXT PRIMARY KEY, processed REAL NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comment_discovery (key TEXT PRIMARY KEY, platform TEXT NOT NULL, fallback INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comment_early_reads (key TEXT PRIMARY KEY, message_at REAL NOT NULL, eyes_at REAL NOT NULL)`,
@@ -472,6 +473,16 @@ export class SqliteCommentStore implements ICommentStore {
     return Option.fromNullishOr((yield* this.attempt('read a cursor', () => this.sql.cursor.get(source)))?.cursor);
   }
 
+  known(key: string) { return this.sql.known.get(key) !== null; }
+
+  claimReceipt({ source, thread, at, windowMs }: Parameters<ICommentStore['claimReceipt']>[0]) {
+    // A Docs eyes reply can succeed before the daemon sees the response. Wait out the same visibility
+    // window across a restart, then check the current thread again before a second attempt.
+    return this.db.query(`INSERT INTO comment_receipt_attempts VALUES (?, ?, ?)
+      ON CONFLICT(source, thread) DO UPDATE SET retry_at = excluded.retry_at WHERE retry_at <= ?`)
+      .run(source, thread, at + windowMs / 1000, at).changes === 1;
+  }
+
   processed(id: string) { return this.sql.processed.get(id) !== null; }
 
   earlyRead({ key, messageAt, eyesAt }: CommentRead) {
@@ -482,6 +493,7 @@ export class SqliteCommentStore implements ICommentStore {
     const { source, listing, classify, at } = input;
     const choices = yield* this.dispatch.choices(source, listing);
     const { pickup } = input;
+    const receipts = new Map<string, CommentRead>();
     const result = yield* this.attempt('take a listing', () => this.db.transaction(() => {
       const taken: string[] = [];
       for (const { event, ...listed } of listing.events) {
@@ -497,6 +509,12 @@ export class SqliteCommentStore implements ICommentStore {
           taken.push(row.key);
           if (pickup && route && event.kind !== 'reaction') {
             this.sql.discover.run(event.key, pickup.platform, Number(pickup.fallback || pickup.key !== event.key));
+            const early = this.sql.earlyRead.get(event.key);
+            if (early) {
+              this.sql.read.run(event.key, early.message_at, early.eyes_at);
+              this.sql.removeEarly.run(event.key);
+              receipts.set(event.key, { key: event.key, messageAt: early.message_at, eyesAt: early.eyes_at });
+            }
           }
           if (event.conversationTitle !== undefined) this.titles.capture({ key: row.key, source, title: event.conversationTitle });
           if (event.discordPlan !== undefined) this.sql.keepPendingPlan.run(row.key, event.discordPlan);
@@ -517,8 +535,8 @@ export class SqliteCommentStore implements ICommentStore {
     for (const key of result) {
       const origin = this.sql.origin.get(key);
       if (origin?.fallback) yield* this.metrics.observeFallback(origin.platform);
-      const early = this.sql.earlyRead.get(key);
-      if (early) yield* this.recordRead({ key, messageAt: early.message_at, eyesAt: early.eyes_at });
+      const receipt = receipts.get(key);
+      if (receipt) yield* this.observeRead(receipt);
     }
     return result;
   }
@@ -528,6 +546,10 @@ export class SqliteCommentStore implements ICommentStore {
     const first = yield* this.attempt('record when the comment was read', () => this.sql.read.run(key, messageAt, eyesAt).changes);
     if (!first) return;
     this.sql.removeEarly.run(key);
+    yield* this.observeRead({ key, messageAt, eyesAt });
+  }
+
+  private *observeRead({ key, messageAt, eyesAt }: CommentRead) {
     const origin = this.sql.origin.get(key);
     if (origin) {
       const summary = this.sql.distribution.get(origin.platform)!;

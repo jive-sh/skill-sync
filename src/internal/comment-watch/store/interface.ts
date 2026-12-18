@@ -208,6 +208,8 @@ export interface ICommentStore {
    */
   take(input: { readonly source: string; readonly listing: Listing; readonly pickup?: { readonly id?: string; readonly key?: string; readonly platform: string; readonly fallback: boolean }; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   processed(id: string): boolean;
+  known(key: string): boolean;
+  claimReceipt(input: { source: string; thread: string; at: number; windowMs: number }): boolean;
   earlyRead(read: CommentRead): void;
   recordRead(read: CommentRead): Effect.fn.Return<void, WatchStoreError>;
   /** A source's listing failed: `why` for a record, `plain` for a person. Gives whether it had been working until now. */

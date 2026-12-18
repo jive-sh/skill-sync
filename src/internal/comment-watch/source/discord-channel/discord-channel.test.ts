@@ -45,7 +45,7 @@ test('a Gateway wake validates the guild, bot, cursor and explicit mention befor
   const wake = (message: string, tenant = GUILD, bot = BOT.id) => run(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', platform: 'discord', bot, tenant, resource: CHANNEL.id, conversation: CHANNEL.id,
       post: message, id: '1'.repeat(64), kind: 'comment', fallback: false },
-    eligible: () => true, seen: (_, messageAt) => { seen.push(messageAt); },
+    eligible: () => true, requested: (_, messageAt) => () => { seen.push(messageAt); },
   }));
   await wake(post, 'other');
   await wake(post, GUILD, 'other');

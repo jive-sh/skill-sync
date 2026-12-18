@@ -1,4 +1,6 @@
 import { Schema } from 'effect';
+import { commandOf } from './protocol';
+import { verdictOfText } from './verdicts';
 import type { ICommentSource } from './source/interface';
 
 const id = Schema.NonEmptyString;
@@ -22,8 +24,13 @@ export const watches = (source: ICommentSource, event: CommentNotice) => {
 export interface Pickup {
   readonly notice: CommentNotice;
   readonly eligible: (key: string, post: string) => boolean;
-  readonly seen: (key: string, messageAt: number) => void;
+  readonly claimReply?: (thread: string, windowMs: number) => boolean;
+  /** Capture the request time immediately. Commit it only when the provider confirms the receipt. */
+  readonly requested: (key: string, messageAt: number) => () => void;
 }
+
+/** Commands and votes must reach the source's full plan and settlement checks first. */
+export const ordinaryRequest = (words: { text: string; tag: string }) => commandOf(words) === null && verdictOfText(words) === null;
 
 export const created = (value?: string | null) => typeof value === 'string' &&
   /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) / 1000 : NaN;

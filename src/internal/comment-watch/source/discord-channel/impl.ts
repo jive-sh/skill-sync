@@ -110,6 +110,7 @@ export class DiscordChannelSource implements ICommentSource {
   /** Comments whose 👀 was right when last shown, so the next listing looks at them no more. */
   private readonly settled = new Set<string>();
   private restored = false;
+  private fullListing = false;
   /** The likes the last listing had seen: one not among them is feedback no event holds yet. None before the first listing. */
   private maybeSeenLikes: Option.Option<typeof ReactionCursor.Type> = Option.none();
 
@@ -131,6 +132,7 @@ export class DiscordChannelSource implements ICommentSource {
     const was: Cursor = Option.isNone(cursor) ? { after: {}, looking: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const bot = yield* this.bot();
     const focus = pickup?.notice;
+    this.fullListing = !focus;
     if (pickup && focus) {
       this.last = [];
       const skip = { events: [], settles: [], notes: [], watched: [], cursor: Option.getOrThrow(cursor) };
@@ -153,8 +155,9 @@ export class DiscordChannelSource implements ICommentSource {
           if (message.id === focus.post && message.channel_id === focus.conversation && isReadable(input) && isComment(input) &&
               !this.completes(input) && verdictOfText({ text: textOf(input), tag: this.set.tag }) === null && pickup.eligible(key, message.id) &&
               !message.reactions?.some(r => r.me && r.emoji.name === EYES)) {
+            const confirmed = pickup.requested(key, created(message.timestamp));
             const done = yield* Effect.result(Effect.gen(() => this.api.react({ ...at, emoji: EYES, reacted: true })));
-            if (Result.isSuccess(done)) pickup.seen(key, created(message.timestamp));
+            if (Result.isSuccess(done)) confirmed();
           }
         }
       }
@@ -304,6 +307,9 @@ export class DiscordChannelSource implements ICommentSource {
 
     const missing = watched.filter((p) => p.missing !== null).map((p) => p.id);
     const stillWatched = new Set(this.set.channels.map((c) => c.channel));
+    if (focus?.kind === 'reaction' && !missing.includes(focus.resource) && reminderProjects.has(focus.conversation)) {
+      yield* reactions.changed({ channel: focus.conversation, parent: focus.resource, message: focus.post });
+    }
     const likes: HumanReaction[] = [];
     // Read the explicit plan even when it is off the rotating history page. Resolve all its signals together.
     const open = new Map<OpenPlan, Message>();
@@ -378,7 +384,10 @@ export class DiscordChannelSource implements ICommentSource {
     const looking = [...earlier, ...comments.filter((c) => !decided.has(c.key))];
     this.last = looking;
     if (!focus) this.reminderProjects = reminderProjects;
-    else this.reminderProjects = new Map([...this.reminderProjects, ...reminderProjects]);
+    else {
+      const kept = [...this.reminderProjects].filter(([id]) => id !== focus.resource && was.threads?.[id]?.parent !== focus.resource);
+      this.reminderProjects = new Map([...kept, ...reminderProjects]);
+    }
     this.settled.clear();
     this.maybeSeenLikes = Option.some(reactions.cursor(stillWatched));
     const readChannels = this.set.channels.length - missing.length;
@@ -411,7 +420,7 @@ export class DiscordChannelSource implements ICommentSource {
    */
   *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
     // Find has now committed the restored cursor.
-    this.restored = true;
+    if (this.fullListing) this.restored = true;
     const failed: string[] = [];
     let changed = 0;
     for (const { key, message } of this.last) {
@@ -421,13 +430,13 @@ export class DiscordChannelSource implements ICommentSource {
         if (!wanted) this.settled.add(message.id);
         continue;
       }
+      const eyesAt = wanted ? timing?.now() : undefined;
       const done = yield* Effect.result(Effect.gen(() => this.api.react({ channel: message.channel_id, message: message.id, emoji: EYES, reacted: wanted })));
       if (Result.isFailure(done)) {
         failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         continue;
       }
       changed += 1;
-      const eyesAt = wanted ? timing?.now() : undefined;
       if (timing !== undefined && eyesAt !== undefined && typeof message.timestamp === 'string' &&
           /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(message.timestamp)) {
         const messageAt = Date.parse(message.timestamp) / 1000;

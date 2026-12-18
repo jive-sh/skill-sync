@@ -36,7 +36,7 @@ test('Slack checks the workspace and acknowledges the tagged reply before readin
   const seen: number[] = [];
   const receive = (tenant: string) => run(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'slack', tenant, resource: CHANNEL, conversation: root, post, kind: 'comment', fallback: false },
-    eligible: () => true, seen: (_, at) => { seen.push(at); },
+    eligible: () => true, requested: (_, at) => () => { seen.push(at); },
   }));
   slack.requests.length = 0;
   expect((await receive('TOTHER')).cursor).toBe(Option.getOrThrow(cursor));

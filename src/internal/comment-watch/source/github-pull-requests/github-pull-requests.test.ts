@@ -35,10 +35,10 @@ test('the signed repository and watched author must match before GitHub gets an 
   github.now += 60;
   const post = github.note({ on: pull, text: '@clanker please review' });
   const seen: number[] = [];
-  const receive = (tenant: string) => Effect.runPromise(Effect.gen(() => source.newSince(cursor, undefined, undefined, {
+  const receive = (tenant: string, candidate = post) => Effect.runPromise(Effect.gen(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'github', tenant, resource: REPO,
-      conversation: String(pull), post: github.nodeId(post), kind: 'comment', fallback: false },
-    eligible: () => true, seen: (_, at) => { seen.push(at); },
+      conversation: String(pull), post: github.nodeId(candidate), kind: 'comment', fallback: false },
+    eligible: () => true, requested: (_, at) => () => { seen.push(at); },
   })));
   github.asked.length = 0;
   expect((await receive('43')).events).toHaveLength(0);
@@ -46,6 +46,11 @@ test('the signed repository and watched author must match before GitHub gets an 
   expect((await receive('42')).events).toHaveLength(1);
   expect(github.asked.map(a => a.name)).toEqual(['Candidate', 'Candidate', 'AddEyes', 'Details']);
   expect(github.eyes(post)).toBe(1);
+  for (const kind of ['line', 'review'] as const) {
+    const pending = github.note({ on: pull, text: '@clanker still writing', kind, pending: true });
+    expect((await receive('42', pending)).events).toHaveLength(0);
+    expect(github.eyes(pending)).toBe(0);
+  }
   expect(seen).toHaveLength(1);
 });
 

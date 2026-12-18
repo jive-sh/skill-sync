@@ -26,7 +26,7 @@ test('Confluence validates the parent page and acknowledges only the changed thr
   const changed = await run(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', id: 'a'.repeat(64), platform: 'confluence', tenant: SITE, resource: DRAFT,
       conversation: DRAFT, post, kind: 'comment', fallback: false },
-    eligible: () => true, seen: (_, at) => { seen.push(at); expect(site.requests.some(r => r.path.includes('/children'))).toBe(false); },
+    eligible: () => true, requested: (_, at) => () => { seen.push(at); expect(site.requests.some(r => r.path.includes('/children'))).toBe(false); },
   }));
   expect(seen).toHaveLength(1);
   expect(changed.events.some(e => e.event.post === post)).toBe(true);

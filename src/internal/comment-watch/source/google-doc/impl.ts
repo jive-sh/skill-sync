@@ -23,6 +23,11 @@ export const googleDocsApi = (input: { readonly client: HttpClient.HttpClient; r
 
 export function* readDoc(api: HttpApi, document: string): Effect.fn.Return<Doc, SourceFailure> {
   const query = new URLSearchParams({ includeTabsContent: 'true', commentsViewMode: 'COMMENTS_VIEW_MODE_INCLUDED', suggestionsViewMode: 'SUGGESTIONS_INLINE' });
+  // Ask for anchors and posts only. Include deeper children intact if Docs adds more levels.
+  const tab = 'tabProperties(tabId,title),documentTab(commentAnchors)';
+  const post = 'postId,createTime,content,deleted,author(displayName,me,anonymous)';
+  query.set('fields', `title,commentsViewMode,tabs(${tab},childTabs(${tab},childTabs(${tab},childTabs))),` +
+    `comments(commentId,anchorId,status,plainTextQuote,headPost(${post}),replies(${post}))`);
   const { body } = yield* api.get(`${ORIGIN}/v1/documents/${encodeURIComponent(document)}?${query.toString()}`, Doc);
   // An answer without comments would read as every comment being gone.
   if (body.commentsViewMode !== 'COMMENTS_VIEW_MODE_INCLUDED') return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: 'the Doc came back without its comments', plain: 'the Doc came back without its comments' }));
@@ -61,7 +66,7 @@ export class GoogleDocSource implements ICommentSource {
   /** The listed top-level tabs: each covers itself and every tab underneath it, as the Doc nests them when it is read. */
   private readonly tabs: ReadonlyArray<string>;
   /** What the last listing read: the Doc, each thread's tab, and the listed top-level tab each tab is under. */
-  private last: { readonly doc: Doc; readonly tabOf: ReadonlyMap<string, string>; readonly covering: ReadonlyMap<string, string> } | null = null;
+  private last: { readonly focused: string | undefined; readonly doc: Doc; readonly tabOf: ReadonlyMap<string, string>; readonly covering: ReadonlyMap<string, string> } | null = null;
   /** The threads a 👀 was posted in, for as long as a read may not show it: what this process did, and nothing more. */
   private readonly justShown = new Recent(READS_SHOW_A_POST_AFTER_MS);
   /** Unix milliseconds. */
@@ -128,10 +133,12 @@ export class GoogleDocSource implements ICommentSource {
         // Reuse the existing eyes reply before assembling context or routing a draft.
         if (pickup && !plan && (pickup.notice.post === post.postId || (post === thread.headPost && pickup.notice.post === thread.commentId)) &&
             pickup.eligible(key, id) && !posts.slice(i + 1).some(p => p.author?.me && isEyes(p.content ?? '')) &&
-            !this.justShown.isRecent({ item: thread.commentId, now: this.now() })) {
+            !this.justShown.isRecent({ item: thread.commentId, now: this.now() }) &&
+            pickup.claimReply?.(thread.commentId, READS_SHOW_A_POST_AFTER_MS) !== false) {
           this.justShown.mark({ item: thread.commentId, now: this.now() });
+          const confirmed = pickup.requested(key, post.createTime ? created(post.createTime) : pickup.notice.createdAt ?? NaN);
           const result = yield* Effect.result(Effect.gen(() => this.batch({ requests: [{ addCommentReply: { commentId: thread.commentId, post: { content: EYES_REPLY } } }] })));
-          if (Result.isSuccess(result)) pickup.seen(key, created(post.createTime) || pickup.notice.createdAt || NaN);
+          if (Result.isSuccess(result)) confirmed();
           else if (result.failure._tag !== 'ServiceUnavailable') this.justShown.forget(thread.commentId);
         }
         events.push({ before: false, conversation: thread.commentId, event: {
@@ -143,7 +150,7 @@ export class GoogleDocSource implements ICommentSource {
         } });
       }
     }
-    this.last = { doc, tabOf, covering };
+    this.last = { doc, tabOf, covering, focused: pickup?.notice.conversation };
     const onNoTab = (doc.comments ?? []).filter((c) => !tabOf.has(c.commentId)).length;
     const refusal = (tab: string): string | null => {
       if (missing.includes(tab)) return 'the Doc has no such subtab';
@@ -214,6 +221,7 @@ export class GoogleDocSource implements ICommentSource {
     });
 
     for (const thread of doc.comments ?? []) {
+      if (this.last.focused !== undefined && (thread.commentId !== this.last.focused || thread.status === 'RESOLVED')) continue;
       if (!covering.has(tabOf.get(thread.commentId) ?? '')) continue;
       const posts = postsOf(thread);
       const isMine = (p: Post) => p.author?.me === true;
@@ -227,11 +235,12 @@ export class GoogleDocSource implements ICommentSource {
       // The first after each comment that waits is the one that shows for it; any other is one too many, or is done.
       const needed = new Set(waiting.map((w) => eyes.find((e) => e > w)));
       for (const e of eyes.filter((i) => !needed.has(i) && posts[i] !== thread.headPost)) yield* tried('👀 could not be deleted', { requests: [{ deleteCommentReply: { commentId: thread.commentId, postId: posts[e]!.postId } }] });
-      if (!needed.has(undefined) || this.justShown.isRecent({ item: thread.commentId, now: this.now() })) continue;
+      if (!needed.has(undefined) || this.justShown.isRecent({ item: thread.commentId, now: this.now() }) ||
+          timing?.claimReply?.(thread.commentId, READS_SHOW_A_POST_AFTER_MS) === false) continue;
       this.justShown.mark({ item: thread.commentId, now: this.now() });
+      const eyesAt = timing?.now();
       const failure = yield* tried('👀 could not be posted', { requests: [{ addCommentReply: { commentId: thread.commentId, post: { content: EYES_REPLY } } }] });
-      if (failure === null && timing) {
-        const eyesAt = timing.now();
+      if (failure === null && timing && eyesAt !== undefined) {
         for (const i of waiting) {
           if (eyes.some(e => e > i)) continue;
           const post = posts[i]!;

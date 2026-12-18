@@ -29,7 +29,7 @@ export const ReviewComment = Schema.Struct({
 export type ReviewComment = typeof ReviewComment.Type;
 export const Review = Schema.Struct({
   id: Schema.String, url: Schema.String, /** None while it is still being written. */
-  body: Schema.String, submittedAt: Schema.NullOr(Schema.String), author: Author, reactionGroups: Schema.NullOr(ReactionGroups),
+  body: Schema.String, createdAt: Schema.optionalKey(Schema.String), submittedAt: Schema.NullOr(Schema.String), author: Author, reactionGroups: Schema.NullOr(ReactionGroups),
   comments: Schema.Struct({ pageInfo: After, nodes: Schema.Array(ReviewComment) }),
 });
 export type Review = typeof Review.Type;
@@ -62,7 +62,7 @@ const REACTIONS = 'reactions(last: 10) { nodes { id content createdAt user { log
 const GROUPS = 'reactionGroups { content viewerHasReacted }';
 const COMMENT = `id fullDatabaseId url body createdAt author { login } ${REACTIONS} ${GROUPS}`;
 const REVIEW_COMMENT = `id fullDatabaseId replyTo { fullDatabaseId } url body createdAt path line originalLine author { login } ${REACTIONS} ${GROUPS}`;
-const REVIEW = `id url body submittedAt author { login } ${GROUPS} comments(first: 50) { pageInfo { hasNextPage endCursor } nodes { ${REVIEW_COMMENT} } }`;
+const REVIEW = `id url body createdAt submittedAt author { login } ${GROUPS} comments(first: 50) { pageInfo { hasNextPage endCursor } nodes { ${REVIEW_COMMENT} } }`;
 const OPEN_PULL = '... on PullRequest { id url number title updatedAt }';
 
 /** GitHub refuses a query that could give over 500,000 nodes: 25 pull requests of 30 reviews of 50 comments of 10 reactions stays under it. */
@@ -107,8 +107,8 @@ export const CANDIDATE = `query Candidate($owner: String!, $name: String!, $numb
   node(id: $id) {
     __typename
     ... on IssueComment { id fullDatabaseId url body createdAt ${GROUPS} }
-    ... on PullRequestReviewComment { id fullDatabaseId url body createdAt ${GROUPS} }
-    ... on PullRequestReview { id url body submittedAt ${GROUPS} }
+    ... on PullRequestReviewComment { id fullDatabaseId url body createdAt state ${GROUPS} }
+    ... on PullRequestReview { id url body createdAt submittedAt ${GROUPS} }
   }
 }`;
 export const Candidate = Schema.Struct({
@@ -117,7 +117,7 @@ export const Candidate = Schema.Struct({
     pullRequest: Schema.NullOr(Schema.Struct({ id: Schema.String, url: Schema.String, state: Schema.String, author: Author })) })),
   node: Schema.NullOr(Schema.Struct({
     __typename: Schema.Literals(['IssueComment', 'PullRequestReviewComment', 'PullRequestReview']), id: Schema.String, url: Schema.String,
-    body: Schema.String, fullDatabaseId: Schema.optionalKey(RestId), submittedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
+    body: Schema.String, state: Schema.optionalKey(Schema.String), fullDatabaseId: Schema.optionalKey(RestId), submittedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
     createdAt: Schema.optionalKey(Schema.String), reactionGroups: Schema.NullOr(ReactionGroups),
   })),
 });

@@ -40,14 +40,18 @@ export const defineFind = (deps: {
     const cursor = yield* deps.store.cursorOf(source.id);
     // A push cannot establish a first-watch boundary or replace the initial listing.
     if (notice && Option.isNone(cursor)) return empty;
+    const claimReply = (thread: string, windowMs: number) => deps.store.claimReceipt({ source: source.id, thread, at: deps.now(), windowMs });
     let matched: string | undefined;
     const pickup: Pickup | undefined = notice && {
-      notice,
+      notice, claimReply,
       eligible: (key, post) => {
         matched = key;
-        return !deps.store.isQueued(key) && !deps.store.isAnswered(key) && !deps.store.postedHere({ source: source.id, post });
+        return !deps.store.known(key) && !deps.store.postedHere({ source: source.id, post });
       },
-      seen: (key, messageAt) => deps.store.earlyRead({ key, messageAt, eyesAt: deps.now() }),
+      requested: (key, messageAt) => {
+        const eyesAt = deps.now();
+        return () => deps.store.earlyRead({ key, messageAt, eyesAt });
+      },
     };
     // The history pass shares the listing's cursor and verdicts. A failed transaction advances neither clock.
     const now = deps.now();
@@ -62,7 +66,7 @@ export const defineFind = (deps: {
     const { shown } = yield* Effect.all({
       shown: Effect.gen(() => source.showReceived({
         isQueued: (key) => deps.store.isQueued(key), isAnswered: (key) => deps.store.isAnswered(key),
-        timing: { now: deps.now, record: (read) => deps.store.recordRead(read) },
+        timing: { now: deps.now, claimReply, record: (read) => deps.store.recordRead(read) },
       })),
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });

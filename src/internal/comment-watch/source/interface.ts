@@ -205,6 +205,7 @@ type Where = Pick<SourceEvent, 'key' | 'ref'>;
 export interface Shown { readonly changed: number; readonly failed: ReadonlyArray<string> }
 
 export interface ReceiptTiming {
+  readonly claimReply?: (thread: string, windowMs: number) => boolean;
   readonly now: () => number;
   readonly record: (read: CommentRead) => Effect.fn.Return<void, WatchStoreError>;
 }

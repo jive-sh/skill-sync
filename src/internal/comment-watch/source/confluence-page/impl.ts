@@ -7,8 +7,7 @@
  * `@ozyman42/confluence-review-loop` does, which answers `@clanker` from the same account.
  */
 import { Effect, Option, Result, Schema } from 'effect';
-import { created, type Pickup } from '../../notice';
-import { verdictOfText } from '../../verdicts';
+import { created, ordinaryRequest, type Pickup } from '../../notice';
 import { keyOf } from '../../key';
 import { isAgents, isForTheAgent } from '../../protocol';
 import { readSettlement } from '../../settlement';
@@ -180,13 +179,14 @@ export class ConfluencePageSource implements ICommentSource {
       }
       for (const { post, wanted } of looked) {
         if (wanted === shown.success.has(post.id)) continue;
+        const eyesAt = wanted ? timing?.now() : undefined;
         const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: post.id, reacted: wanted })));
         if (Result.isFailure(done)) failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         else {
           changed += 1;
           const messageAt = created(post.createdAt);
-          if (wanted && timing && Number.isFinite(messageAt)) yield* timing.record({
-            key: keyOf({ of: this.id, id: page + '/' + post.id }), messageAt, eyesAt: timing.now(),
+          if (eyesAt !== undefined && timing && Number.isFinite(messageAt)) yield* timing.record({
+            key: keyOf({ of: this.id, id: page + '/' + post.id }), messageAt, eyesAt,
           });
         }
       }
@@ -304,11 +304,12 @@ export class ConfluencePageSource implements ICommentSource {
       const candidate = threadOf({ ...common, replies: parent ? [item.value] : [] }).posts.find(p => p.id === id);
       const key = keyOf({ of: this.id, id: page + '/' + id });
       if (candidate && this.said({ posts: [candidate], me })[0]?.role === 'order' &&
-          verdictOfText({ text: candidate.text, tag: this.set.tag }) === null && pickup.eligible(key, id)) {
+          ordinaryRequest({ text: candidate.text, tag: this.set.tag }) && pickup.eligible(key, id)) {
         const shown = yield* this.eyesOn({ page, posts: [id] });
         if (!shown.has(id)) {
+          const confirmed = pickup.requested(key, created(candidate.createdAt));
           const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: id, reacted: true })));
-          if (Result.isSuccess(done)) pickup.seen(key, created(candidate.createdAt));
+          if (Result.isSuccess(done)) confirmed();
         }
       }
       const replies = yield* this.every(path + encodeURIComponent(root.value.id) + '/children?body-format=storage&sort=created-date&limit=' + LIMIT);

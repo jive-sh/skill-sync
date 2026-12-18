@@ -142,6 +142,7 @@ export class FakeDiscord extends FakeService {
     if (request.method === 'GET' && rest === '') return json(found.channel.type === 11
       ? { ...found.channel, last_message_id: found.messages.at(-1)?.id ?? null } : found.channel);
     if (request.method === 'DELETE' && rest === '') {
+      if (found.channel.type === 11 && !this.allows(1n << 34n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
       this.channels.delete(channelId);
       return json(found.channel);
     }

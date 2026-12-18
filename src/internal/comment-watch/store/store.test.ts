@@ -59,7 +59,7 @@ test('a confirmed receipt survives restart, records fallback separately, and mea
   }
   const restarted = new SqliteCommentStore(db, held, t3Only);
   expect(restarted.processed('middle')).toBe(true);
-  expect(run(() => restarted.cursorOf('s'))).toEqual(Option.some('missed'));
+  expect(run(() => restarted.cursorOf('s'))).toEqual(Option.some('initial'));
   expect(take(restarted, listing('next', 'middle'))).toEqual([]);
   const metrics = Effect.runSync(Effect.provideService(Metric.snapshot, Metric.MetricRegistry, store.metrics.registry));
   const metric = (name: string) => metrics.filter(m => m.id === 'skill_sync.comment.' + name);

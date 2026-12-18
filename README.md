@@ -985,8 +985,12 @@ the reply text unchanged. To submit a correction, edit the file and run
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
 **Missed Discord messages.** Once an hour, **Comment watch › Find comments** checks up to seven days of messages in
-each watched Discord channel and its active threads started by the bot. It skips messages from before the first
-read of each channel or thread. When you upgrade from a version that saved only the last read, the scan starts
+each watched Discord channel and its active threads started by the bot. When a thread first appears, the watch
+immediately checks for replies older than the latest channel message. If Discord cannot return a message or
+thread, the watch keeps the other results and retries the failed read on the next poll where it is accessible.
+
+The scan skips messages from before the watch began. Stopping and restarting a channel watch with the CLI
+sets a new starting point. When you upgrade from a version that saved only the last read, the scan starts
 there. Discord must let the bot read the message. The same tag, mention and command rules apply on every pass.
 
 The scan skips messages already recorded or answered. It checks typed verdicts against the pending plan and its
@@ -1046,8 +1050,9 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   first-watch boundary with the provider. It marks a new request with 👀 before preparing the conversation for
   the agent. For Docs the daemon needs the tab anchors and comment listing to check coverage, resolution and
   prior replies before posting the existing 👀 reply. Commands and reactions still go through the plan and
-  settlement checks. The hub retries unconfirmed notices. The watch records the notice, events and cursor
-  together so a retry cannot queue another copy.
+  settlement checks. The hub retries unconfirmed notices. The watch records the notice and events together so a retry
+  cannot queue another copy. Only the scheduled scan can advance its polling cursor. A notification cannot
+  skip a post that the provider has yet to return in a listing.
 - **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A

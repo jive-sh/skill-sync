@@ -39,7 +39,9 @@ export const defineFind = (deps: {
     if (notice && deps.store.processed(notice.id)) return empty;
     const cursor = yield* deps.store.cursorOf(source.id);
     // A push cannot establish a first-watch boundary or replace the initial listing.
-    if (notice && Option.isNone(cursor)) return empty;
+    if (notice && Option.isNone(cursor)) return yield* Effect.fail(new ServiceUnavailable({
+      service: source.id, reason: 'the first watch scan has not completed', plain: 'waiting for the first watch scan',
+    }));
     const claimReply = (thread: string, atMs: number, windowMs: number) =>
       deps.store.claimReceipt({ source: source.id, thread, at: atMs / 1000, windowMs });
     const releaseReply = (thread: string) => deps.store.releaseReceipt(source.id, thread);
@@ -47,8 +49,9 @@ export const defineFind = (deps: {
     const pickup: Pickup | undefined = notice && {
       notice, claimReply, releaseReply,
       eligible: (key, post) => {
+        if (deps.store.known(key) || deps.store.postedHere({ source: source.id, post })) return false;
         matched = key;
-        return !deps.store.known(key) && !deps.store.postedHere({ source: source.id, post });
+        return true;
       },
       requested: (key, messageAt) => {
         const eyesAt = deps.now();
@@ -57,9 +60,16 @@ export const defineFind = (deps: {
     };
     // The history pass shares the listing's cursor and verdicts. A failed transaction advances neither clock.
     const now = deps.now();
-    const listing = yield* source.newSince(cursor, () => deps.store.unansweredComments(source.id), notice ? undefined : {
+    const listing = yield* source.newSince(cursor, () => deps.store.unansweredComments(source.id), notice && notice.platform !== 'discord' ? undefined : {
       now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, known: (key) => deps.store.isQueued(key),
     }, pickup);
+    // A candidate verified directly can precede a provider's list response. Do not acknowledge it
+    // until the normal intake has either committed it or identified it as an existing event.
+    if (matched && !deps.store.known(matched) && !listing.events.some(l => l.event.key === matched && !l.before)) {
+      return yield* Effect.fail(new ServiceUnavailable({
+        service: source.id, reason: 'the notified post is missing from the conversation', plain: 'waiting for a consistent conversation',
+      }));
+    }
     const platform = source.id.split(':')[0]!;
     const taken = yield* deps.store.take({ source: source.id, listing,
       pickup: { platform, fallback: notice?.fallback ?? true, ...(notice ? { id: notice.id } : {}), ...(matched ? { key: matched } : {}) },

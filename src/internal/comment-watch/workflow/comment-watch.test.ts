@@ -108,6 +108,19 @@ const give = async (watch: Watch, key: string, text: string): Promise<Replied> =
   try { return await watch.reply({ key, text }); } finally { Date.now = realNow; await idle(watch, 'Post reply'); }
 };
 
+test('a notification cannot acknowledge a source before its first successful scan', async () => {
+  const place = docPlace();
+  const folder = folderFor();
+  const watch = await watchOn({ folder, told: new FakeT3(), sources: [place.source()] });
+  const notice = { type: 'commentEvent', id: 'f'.repeat(64), platform: 'google-doc', resource: place.doc.document,
+    tenant: 'org', conversation: 'thread', post: 'post', kind: 'comment', fallback: false } as const;
+  await expect(watch.receive(notice)).rejects.toThrow();
+  expect(watch.store.processed(notice.id)).toBe(false);
+  await find(folder, watch);
+  await watch.receive(notice);
+  expect(watch.store.processed(notice.id)).toBe(true);
+}, 30000);
+
 test('one authenticated Docs wake survives duplicate delivery and restart without waking another source or posting a second receipt', async () => {
   const place = docPlace();
   const other = pullsPlace();

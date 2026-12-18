@@ -147,8 +147,14 @@ test('a direct Gateway post omitted by the channel page is queued once without m
   expect(await run(() => watch.store.cursorOf('discord'))).toEqual(previous);
   await watch.receive(notice);
   await find();
-  await until('both tags', () => told.keys().length === 2);
   expect(rows(folder, 'SELECT post FROM comments ORDER BY post')).toEqual([{ post: gap }, { post }]);
+  // The bare watch lacks the daemon's onRunEnded wake. The first delivery may have picked only the
+  // notified post before the scan queued its neighbour. Run the same next turn after it finishes.
+  await idle(watch, 'Deliver comments');
+  await watch.deliver();
+  await until('both tags', () => told.keys().length === 2);
+  await idle(watch, 'Deliver comments');
+  expect(await run(() => watch.store.toDeliver())).toEqual([]);
   expect([...told.keys()].sort()).toEqual([gap, post].map(message => commentKey({ channel: CHANNEL.id, message })).sort());
 }, 30000);
 

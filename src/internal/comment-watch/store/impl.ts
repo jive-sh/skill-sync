@@ -520,14 +520,14 @@ export class SqliteCommentStore implements ICommentStore {
     return timing;
   }
 
-  /** What a reply's times are worked out from: an approval's clock starts when the watch read it, and its Read ends as its work is requested. */
+  /** Discord gives no reaction timestamp. Reactions and approvals use detection through the first dispatch for Read. */
   private timelineOf(row: TimelineRow): ReplyTimeline {
-    const approval = row.kind === 'plan approved';
+    const readUntilDispatch = row.kind === 'plan approved' || row.kind === 'reaction';
     const read = row.message_at === null || row.eyes_at === null ? null : { messageAt: row.message_at, eyesAt: row.eyes_at };
     const firstRequest = row.delivery === null ? null : this.sql.dispatchOf.get(row.delivery)?.dispatched_at ?? null;
     return {
-      startedAt: approval || read === null ? row.found_at : read.messageAt,
-      maybeReadEnd: approval ? Option.fromNullishOr(firstRequest) : read === null ? Option.none() : Option.some(read.eyesAt),
+      startedAt: readUntilDispatch || read === null ? row.found_at : read.messageAt,
+      maybeReadEnd: readUntilDispatch ? Option.fromNullishOr(firstRequest) : read === null ? Option.none() : Option.some(read.eyesAt),
       requests: this.sql.requests.all(row.key, row.added_at).map((r) => r.at),
       drafts: this.sql.drafts.all(row.key, row.added_at).map((r) => r.at),
       sendingAt: row.sending_at,

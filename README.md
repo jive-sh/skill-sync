@@ -950,14 +950,14 @@ second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 s
 
 - **Harness** shows the request's saved variant (`t3`, `native` or `custom`). Approvals and worker updates use `t3`.
 - **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
-  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. After an approval (a 👍 or
-  `clanker APPROVED`), Read runs from when the watch read the approval to the first attempt to send the
-  approved work to its agent, so it is never `unknown`.
+  timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. For a 👍 reaction or a
+  plan approval, Read runs from when the watch detects it to the first request to an agent. Discord does not
+  report when someone added a reaction.
 - **Waiting** is the time no agent was working on it: from the end of Read to each request to an agent, the first
   one and each request to redraft a draft the style check sent back.
 - **Agentic** counts every draft an agent wrote, the ones the style check sent back included: the time leading up to
   each, from the request it answers or the draft before it.
-- **Total** runs from the comment, or from reading the approval, to just before the watch sends the reply, so it is
+- **Total** runs from the comment, or from detection of a reaction or approval, to just before the watch sends the reply, so it is
   the largest number. Read, Waiting, Agentic and posting add up to it. Posting, from the reply's own draft to sending
   it (its style check and the time to start a thread), has no line of its own. Where Read is `unknown`, Total starts
   when the watch read the comment.

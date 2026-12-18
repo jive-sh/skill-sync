@@ -43,7 +43,7 @@ export interface CommentRead {
 
 /** How long a reply took, in seconds: Read, Waiting, Agentic and posting add up to Total. */
 export interface ReplyDurations {
-  /** From the comment to 👀 on it, or from reading an approval to starting its work; none where the comment's time or 👀 is unknown. */
+  /** From the comment to 👀, or from detecting a reaction or approval to the first dispatch. None if either time is missing. */
   readonly maybeRead: Option.Option<number>;
   /** Time no agent was working on it: after Read, up to each request to an agent. */
   readonly waiting: number;
@@ -51,7 +51,7 @@ export interface ReplyDurations {
   readonly agentic: number;
   /** From the reply's own draft to sending it: its style check and posting. */
   readonly posting: number;
-  /** From the comment, or the reading of an approval, to sending the reply. */
+  /** From the comment or the detection of a reaction or approval to sending the reply. */
   readonly total: number;
 }
 

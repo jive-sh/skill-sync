@@ -3,9 +3,9 @@ import type { CommentRead, ReplyDurations, ReplyTiming } from '../store/interfac
 
 /** What a reply's times are worked out from, in unix seconds, each from the watch's own records. */
 export interface ReplyTimeline {
-  /** When the clock starts: the comment's own time where 👀 recorded it, else when the watch read the comment, or the approval. */
+  /** The comment's timestamp when 👀 confirmed it, otherwise when the watch detected the event. */
   readonly startedAt: number;
-  /** When Read ends: 👀 on the comment, or the first request for an approval's work; none where it is unknown. */
+  /** Read ends at 👀 on a comment or the first dispatch for a reaction or approval. */
   readonly maybeReadEnd: Option.Option<number>;
   /** Each request to an agent for the event, the requests to redraft included. */
   readonly requests: ReadonlyArray<number>;

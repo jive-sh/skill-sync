@@ -529,8 +529,9 @@ export class SqliteCommentStore implements ICommentStore {
       for (const signal of listing.settles) this.settlements.capture({ source, signal, at });
       const kept = this.kept(source);
       if (pickup?.id) {
+        // A focused read can observe a later post while its neighbours are still hidden. Only a
+        // complete scheduled listing owns the polling cursor, including sweep and reaction state.
         this.sql.notice.run(pickup.id, at);
-        this.db.query('UPDATE comment_sources SET cursor = ? WHERE source = ?').run(listing.cursor, source);
       } else {
         this.sql.moved.run(source, listing.cursor, at, JSON.stringify(listing.watched.map((read) => afterRead({ kept: kept.find((k) => k.id === read.id) ?? null, read, at }))));
       }

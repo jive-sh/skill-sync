@@ -109,6 +109,69 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
 
 // ------------------------------------------------------------------------------------------------------------- tests
 
+const noticeFor = (post: string, conversation: string = CHANNEL.id) => ({
+  type: 'commentEvent', id: post.padStart(64, '0'), platform: 'discord', bot: BOT.id, tenant: GUILD,
+  resource: CHANNEL.id, conversation, post, kind: 'comment', fallback: false,
+} as const);
+
+test('a direct Gateway post omitted by the channel page is queued once without moving the scan past another tag', async () => {
+  const discord = new FakeDiscord();
+  const { watch, find, told, folder } = await watching(discord);
+  const previous = await run(() => watch.store.cursorOf('discord'));
+  const gap = discord.say({ text: `<@${BOT.id}> missed neighbour` });
+  const post = discord.say({ text: `<@${BOT.id}> direct notification` });
+  const notice = noticeFor(post);
+  discord.faults.push({ on: r => r.url.includes('/messages?after='), does: { answer: () => Response.json([]) } });
+  await watch.receive(notice);
+  expect(watch.store.processed(notice.id)).toBe(true);
+  expect(rows(folder, 'SELECT post FROM comments')).toEqual([{ post }]);
+  expect(await run(() => watch.store.cursorOf('discord'))).toEqual(previous);
+  await watch.receive(notice);
+  await find();
+  await until('both tags', () => told.keys().length === 2);
+  expect(rows(folder, 'SELECT post FROM comments ORDER BY post')).toEqual([{ post: gap }, { post }]);
+  expect([...told.keys()].sort()).toEqual([gap, post].map(message => commentKey({ channel: CHANNEL.id, message })).sort());
+}, 30000);
+
+test('a transient missing message or active thread cannot be acknowledged before the tag is queued', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const { asked } = await answered({ discord, source, cursor: (await list(source, null)).cursor, text: 'root', reply: '🤖: - Done.' });
+  const { watch, find, told, folder } = await watching(discord);
+  const post = discord.say({ channel: asked, text: `<@${BOT.id}> please check` });
+  const notice = noticeFor(post, asked);
+  discord.faults.push({ on: r => r.url.endsWith('/messages/' + post), does: { answer: () => Response.json({ code: 10008 }, { status: 404 }) } });
+  await expect(watch.receive(notice)).rejects.toThrow();
+  expect(watch.store.processed(notice.id)).toBe(false);
+  discord.faults.push({ on: r => r.url.endsWith('/threads/active'), does: { answer: () => Response.json({ threads: [], members: [] }) } });
+  await expect(watch.receive(notice)).rejects.toThrow();
+  expect(watch.store.processed(notice.id)).toBe(false);
+  expect(rows(folder, 'SELECT post FROM comments')).toHaveLength(0);
+  await find();
+  await watch.receive(notice);
+  await until('a single delivery', () => told.keys().length === 1);
+  expect(watch.store.processed(notice.id)).toBe(true);
+  expect(rows(folder, 'SELECT post FROM comments')).toEqual([{ post }]);
+  expect(rows(folder, 'SELECT fallback FROM comment_discovery')).toEqual([{ fallback: 1 }]);
+}, 30000);
+
+test('a late notification recovers a tag behind the scanner without replaying answered or pre-watch messages', async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const before = discord.say({ text: '@clanker before watching' });
+  const { watch, find, told, folder } = await watching(discord);
+  discord.readsEveryMessage = false;
+  const post = discord.say({ text: '@clanker hidden tag' });
+  const answeredPost = discord.say({ text: '@clanker already answered' });
+  discord.say({ text: '🤖: - Answer.', by: BOT_AUTHOR, replyTo: answeredPost });
+  await find();
+  discord.readsEveryMessage = true;
+  for (const message of [before, answeredPost, post, post]) await watch.receive(noticeFor(message));
+  await until('the recovered tag', () => told.keys().length === 1);
+  expect(rows(folder, 'SELECT post FROM comments')).toEqual([{ post }]);
+  expect(told.keys()).toEqual([commentKey({ channel: CHANNEL.id, message: post })]);
+}, 30000);
+
 test('hourly history recovers only explicitly addressed, unanswered messages within the watch, once', async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;

@@ -133,40 +133,62 @@ export class DiscordChannelSource implements ICommentSource {
     const bot = yield* this.bot();
     const focus = pickup?.notice;
     this.fullListing = !focus;
+    let direct: Message | undefined;
+    let late: Message | undefined;
+    let marked: string | undefined;
+    const unavailable = () => new ServiceUnavailable({
+      service: 'Discord', reason: 'the notified message or its active thread is not visible yet', plain: 'waiting for Discord to show the notified message',
+    });
     if (pickup && focus) {
       this.last = [];
       const skip = { events: [], settles: [], notes: [], watched: [], cursor: Option.getOrThrow(cursor) };
       const previous = was.after[focus.resource];
-      if (focus.bot !== bot || previous === undefined || !Schema.is(Snowflake)(focus.conversation) || !Schema.is(Snowflake)(focus.post) ||
+      if (focus.bot !== bot || !Schema.is(Snowflake)(focus.conversation) || !Schema.is(Snowflake)(focus.post) ||
           !this.set.channels.some(c => c.channel === focus.resource)) return skip;
+      if (previous === undefined) return yield* Effect.fail(unavailable());
       const location = yield* this.channelOf(focus.conversation);
-      if ('missing' in location || location.channel.guild_id !== focus.tenant || location.channel.id !== focus.conversation) return skip;
+      if ('missing' in location) return yield* Effect.fail(unavailable());
+      if (location.channel.guild_id !== focus.tenant || location.channel.id !== focus.conversation) return skip;
       const thread = focus.resource !== focus.conversation;
       if (thread && (location.channel.owner_id !== bot || location.channel.parent_id !== focus.resource || location.channel.thread_metadata?.archived !== false)) return skip;
       const from = thread ? was.threads?.[focus.conversation]?.after ??
         (compareSnowflakes(focus.conversation, previous) < 0 ? previous : focus.conversation) : previous;
-      if (focus.kind === 'comment' && compareSnowflakes(focus.post, from) > 0) {
+      const boundary = was.first?.[focus.conversation] ?? from;
+      if (focus.kind === 'comment' && compareSnowflakes(focus.post, boundary) > 0) {
         const at = { channel: focus.conversation, message: focus.post };
         const found = yield* this.api.message(at);
-        if (Option.isSome(found)) {
-          const message = found.value;
-          const input = { message, bot, tag: this.set.tag };
-          const key = this.keyOf(at);
-          if (message.id === focus.post && message.channel_id === focus.conversation && isReadable(input) && isComment(input) &&
-              !this.completes(input) && verdictOfText({ text: textOf(input), tag: this.set.tag }) === null && pickup.eligible(key, message.id) &&
+        if (Option.isNone(found) || found.value.id !== focus.post || found.value.channel_id !== focus.conversation) {
+          return yield* Effect.fail(unavailable());
+        }
+        const message = found.value;
+        const input = { message, bot, tag: this.set.tag };
+        const key = this.keyOf(at);
+        if (compareSnowflakes(focus.post, from) <= 0) {
+          // Replay older posts only through the missed-reply checks, including answers and plan age.
+          if (!history) return yield* Effect.fail(unavailable());
+          late = message;
+        } else {
+          direct = message;
+          if (isReadable(input) && isComment(input) && !this.completes(input) &&
+              verdictOfText({ text: textOf(input), tag: this.set.tag }) === null && pickup.eligible(key, message.id) &&
               !message.reactions?.some(r => r.me && r.emoji.name === EYES)) {
             const confirmed = pickup.requested(key, created(message.timestamp));
             const done = yield* Effect.result(Effect.gen(() => this.api.react({ ...at, emoji: EYES, reacted: true })));
-            if (Result.isSuccess(done)) confirmed();
+            if (Result.isSuccess(done)) { confirmed(); marked = key; }
           }
         }
       }
     }
+    // Discord's single-message endpoint can see a post before the channel page includes it. Supply
+    // that same verified message to the ordinary plan, verdict and settlement logic exactly once.
+    const includeDirect = (messages: ReadonlyArray<Message>, channel: string) =>
+      !direct || direct.channel_id !== channel || messages.some(m => m.id === direct?.id) ? messages
+        : [...messages, direct].sort((a, b) => compareSnowflakes(a.id, b.id));
     const application = yield* this.api.application();
     const after: Record<string, string> = focus ? { ...was.after } : {};
     const first: Record<string, string> = focus ? { ...was.first } : {};
-    const sweep = history && (was.sweptAt === undefined || was.sweptAt <= history.dueBefore) ? history : undefined;
-    const sweptAt = sweep?.now ?? was.sweptAt;
+    const sweep = history && (focus ? late !== undefined : was.sweptAt === undefined || was.sweptAt <= history.dueBefore) ? history : undefined;
+    const sweptAt = focus ? was.sweptAt : sweep?.now ?? was.sweptAt;
     const historyNotes: string[] = [];
     let revisited = 0;
     const threads: Record<string, { readonly parent: string; readonly after: string }> = focus ? { ...was.threads } : {};
@@ -212,12 +234,17 @@ export class DiscordChannelSource implements ICommentSource {
     const revisit = (place: HistoryPlace) => Effect.gen({ self: this }, function* () {
       if (!sweep) return;
       const id = place.thread?.id ?? place.channel.id;
-      const result = yield* Effect.result(Effect.gen(() => this.missed(place, first[id]!, bot, sweep)));
+      if (late && late.channel_id !== id) return;
+      const result = yield* Effect.result(Effect.gen(() => this.missed(place, first[id]!, bot, sweep, late)));
       if (Result.isFailure(result)) {
+        if (late) return yield* Effect.fail(result.failure);
         historyNotes.push(`history for ${id} could not be read: ${result.failure.reason}`);
         return;
       }
-      for (const reading of result.success) take(reading, place.channel, true);
+      for (const reading of result.success) {
+        if (late && reading.verdict === null) pickup?.eligible(reading.event.key, reading.event.post);
+        take(reading, place.channel, true);
+      }
       revisited += result.success.length;
     });
 
@@ -230,6 +257,7 @@ export class DiscordChannelSource implements ICommentSource {
       }
       const found = yield* this.channelOf(channel);
       if ('missing' in found) {
+        if (focus) return yield* Effect.fail(unavailable());
         if (was.after[channel] !== undefined) after[channel] = was.after[channel];
         for (const [thread, kept] of Object.entries(was.threads ?? {})) if (kept.parent === channel) threads[thread] = kept;
         for (const [thread, kept] of Object.entries(was.settling ?? {})) if (kept.parent === channel) settling[thread] = kept;
@@ -246,6 +274,7 @@ export class DiscordChannelSource implements ICommentSource {
       watched.push(this.place({ channel, found: found.channel, missing: null, threads: can.missing }));
       // Threads the bot started on messages in this channel: the conversations it answers there.
       const own = (server?.threads ?? []).filter((t) => t.parent_id === channel && t.owner_id === bot);
+      if (focus && focus.conversation !== channel && !own.some(t => t.id === focus.conversation)) return yield* Effect.fail(unavailable());
       reminderProjects.set(channel, project);
       for (const thread of own) reminderProjects.set(thread.id, project);
       if (previous === undefined) {
@@ -263,7 +292,7 @@ export class DiscordChannelSource implements ICommentSource {
         continue;
       }
       const readParent = !focus || focus.conversation === channel;
-      const messages = readParent ? yield* this.everyAfter({ channel, after: previous }) : [];
+      const messages = readParent ? includeDirect(yield* this.everyAfter({ channel, after: previous }), channel) : [];
       if (readParent) yield* reactions.read({ channel, parent: channel, through: previous, newer: messages });
       read += messages.length;
       after[channel] = messages.at(-1)?.id ?? previous;
@@ -284,7 +313,7 @@ export class DiscordChannelSource implements ICommentSource {
         // The old cursor omitted archived threads. On rediscovery, don't turn historical likes into new approvals.
         const from = was.threads?.[thread.id]?.after ?? (compareSnowflakes(thread.id, previous) < 0 ? previous : thread.id);
         first[thread.id] ??= compareSnowflakes(thread.id, first[channel]!) > 0 ? thread.id : from;
-        const inThread = yield* this.everyAfter({ channel: thread.id, after: from });
+        const inThread = includeDirect(yield* this.everyAfter({ channel: thread.id, after: from }), thread.id);
         yield* reactions.read({ channel: thread.id, parent: channel, through: from, newer: inThread });
         read += inThread.length;
         threads[thread.id] = { parent: channel, after: inThread.at(-1)?.id ?? from };
@@ -382,7 +411,7 @@ export class DiscordChannelSource implements ICommentSource {
       if (Option.isSome(again)) earlier.push({ key: this.keyOf(waiting), message: again.value, parent });
     }
     const looking = [...earlier, ...comments.filter((c) => !decided.has(c.key))];
-    this.last = looking;
+    this.last = marked ? looking.filter(row => row.key !== marked) : looking;
     if (!focus) this.reminderProjects = reminderProjects;
     else {
       const kept = [...this.reminderProjects].filter(([id]) => id !== focus.resource && was.threads?.[id]?.parent !== focus.resource);
@@ -937,17 +966,18 @@ export class DiscordChannelSource implements ICommentSource {
   }
 
   /** Only messages the ordinary listing already passed. Later direct replies count, but historical reactions never enter the listing. */
-  private *missed(place: HistoryPlace, first: string, bot: string, sweep: HistoryWindow): Effect.fn.Return<ReadonlyArray<Taken>, SourceFailure> {
+  private *missed(place: HistoryPlace, first: string, bot: string, sweep: HistoryWindow, only?: Message): Effect.fn.Return<ReadonlyArray<Taken>, SourceFailure> {
     const { through, project } = place;
     const channel = place.thread?.id ?? place.channel.id;
     const cutoff = snowflakeBefore(sweep.since);
     const after = compareSnowflakes(first, cutoff) > 0 ? first : cutoff;
     if (compareSnowflakes(after, through) >= 0) return [];
-    const messages = yield* this.everyAfter({ channel, after });
+    if (only && (compareSnowflakes(only.id, after) <= 0 || sweep.known(this.keyOf({ channel, message: only.id })))) return [];
+    const messages = yield* this.everyAfter({ channel, after: only?.id ?? after });
     const answered = new Set(messages.filter((m) => m.author.id === bot && isWritten(m) && !isReceipt(m.content))
       .map((m) => m.message_reference?.message_id));
     const found: Taken[] = [];
-    for (const message of messages) {
+    for (const message of only ? [only] : messages) {
       if (compareSnowflakes(message.id, through) > 0 || answered.has(message.id) ||
           !isComment({ message, bot, tag: this.set.tag }) || this.completes({ message, bot }) ||
           sweep.known(this.keyOf({ channel, message: message.id }))) continue;

@@ -1005,8 +1005,9 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   first-watch boundary with the provider. It marks a new request with 👀 before preparing the conversation for
   the agent. For Docs the daemon needs the tab anchors and comment listing to check coverage, resolution and
   prior replies before posting the existing 👀 reply. Commands and reactions still go through the plan and
-  settlement checks. The hub retries unconfirmed notices. The watch records the notice, events and cursor
-  together so a retry cannot queue another copy.
+  settlement checks. The hub retries unconfirmed notices. The watch records the notice and events together so a retry
+  cannot queue another copy. Only the scheduled scan can advance its polling cursor. A notification cannot
+  skip a post that the provider has yet to return in a listing.
 - **Each comment once.** Every source is read every 30 seconds and as the daemon starts. In a Doc, each read queues every
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A

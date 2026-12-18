@@ -1011,7 +1011,8 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
 - **Discord deletes only a thread the bot just archived for this settlement.** The bot needs
   [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) to delete it.
   It records Discord’s archive confirmation before attempting deletion. An existing archive or an archive whose
-  confirmation was lost stays intact. Before each write, including a retry, the bot checks that it still owns the
+  confirmation was lost stays intact. A previously settled thread stays protected even if someone reopens it.
+  Before each write, including a retry, the bot checks that it still owns the
   unlocked public thread in the watched channel, the latest Done and human signal still match, and no work remains.
   A new reply, an unseen like or a reopened thread stops deletion. Discord offers no conditional write, so activity
   between the last check and the request can still race it.

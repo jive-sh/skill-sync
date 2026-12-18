@@ -124,10 +124,22 @@ test('a settle signal is taken once with its listing, and its discussion is sett
   const first = Option.getOrThrow(run(() => store.settlements.get('first')));
   expect(first).toEqual({ ...signal('first'), source: 's' });
   expect(run(() => store.settlements.settledBy(first))).toEqual(Option.none());
+  const progress = { signal: first, ref: 'confirmed archive', outcome: 'archived' };
+  expect(run(() => store.settlements.advance(progress))).toBe(true);
+  expect(run(() => store.settlements.advance({ ...progress, ref: 'stale retry' }))).toBe(false);
+  take(store, signalled('3', 'first', 'second'));
+  const retry = Option.getOrThrow(run(() => store.settlements.get('first')));
+  expect(retry.ref).toBe(progress.ref);
+  expect(run(() => store.settlements.settledBy(retry))).toEqual(Option.none());
+  const competing = Option.getOrThrow(run(() => store.settlements.get('second')));
+  expect(run(() => store.settlements.settledBy(competing))).toEqual(Option.some('archived'));
   run(() => store.settlements.finish({ key: 'first', outcome: 'closed it', settled: true, at: 3 }));
   expect(run(() => store.settlements.get('first'))).toEqual(Option.none());
   const second = Option.getOrThrow(run(() => store.settlements.get('second')));
   expect(run(() => store.settlements.settledBy(second))).toEqual(Option.some('closed it'));
+  const next = { ...second, discussion: 'next' };
+  expect(run(() => store.settlements.settledBy(next))).toEqual(Option.none());
+  expect(run(() => store.settlements.settledBy({ ...next, wholeConversation: true }))).toEqual(Option.some('closed it'));
   // Whatever runs or retries, the database holds a discussion to one settling signal.
   expect(fails(() => store.settlements.finish({ key: 'second', outcome: 'closed it again', settled: true, at: 4 }))).toBe(true);
   run(() => store.settlements.finish({ key: 'second', outcome: 'already settled: closed it', settled: false, at: 4 }));

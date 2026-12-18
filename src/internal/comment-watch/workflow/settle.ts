@@ -42,7 +42,8 @@ export const defineSettle = (deps: {
 
   /** Why a signal settles nothing; none where its discussion can be settled. */
   const keptOpen = (signal: KeptSignal) => Effect.gen(function* () {
-    const settled = yield* settlements.settledBy(signal);
+    const source = deps.sources.find((s) => s.id === signal.source);
+    const settled = yield* settlements.settledBy({ ...signal, wholeConversation: source?.settlesWholeConversation === true });
     if (Option.isSome(settled)) return Option.some(`already settled: ${settled.value}`);
     if (signal.open !== null) return Option.some(`left open: ${signal.open}`);
     return Option.map(yield* settlements.unfinished(signal), (why) => `left open: ${why}`);
@@ -77,14 +78,11 @@ export const defineSettle = (deps: {
         if (failure._tag === 'Refused') return yield* finished({ key, outcome: `not settled: ${failure.plain}`, settled: false });
         return yield* Effect.fail(new OutsideServiceUnavailable({ service: failure.service, reason: failure.reason }));
       }
-      if ('resumeWith' in result.success) {
-        // A restart must distinguish an archive we confirmed from one that predates this signal.
-        if (!(yield* settlements.advance({ signal, ref: result.success.resumeWith }))) return 'the signal changed while settling';
-        continue;
-      }
-      return 'settled' in result.success
-        ? yield* finished({ key, outcome: result.success.settled, settled: true })
-        : yield* finished({ key, outcome: `left open: ${result.success.open}`, settled: false });
+      if ('open' in result.success) return yield* finished({ key, outcome: `left open: ${result.success.open}`, settled: false });
+      const { settled: outcome, resumeWith } = result.success;
+      if (resumeWith === undefined) return yield* finished({ key, outcome, settled: true });
+      // A competing signal must not claim the archive while deletion waits for a retry.
+      if (!(yield* settlements.advance({ signal, ref: resumeWith, outcome }))) return 'the signal changed while settling';
     }
   });
 

@@ -35,8 +35,8 @@ export class SqliteSettlements implements ISettlements {
       place: db.query<null, [string, string, string]>('INSERT INTO comment_event_conversations (key, source, conversation) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
       pending: db.query<{ key: string }, []>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL ORDER BY found_at, rowid'),
       get: db.query<SignalRow, [string]>(`SELECT ${columns} FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL`),
-      settledBy: db.query<{ key: string; outcome: string }, [string, string]>(
-        'SELECT key, outcome FROM comment_settle_signals WHERE source = ? AND discussion = ? AND settled = 1'),
+      settledBy: db.query<{ outcome: string }, [string, string, string | null, string]>(`SELECT outcome FROM comment_settle_signals
+        WHERE source = ? AND (discussion = ? OR conversation = ?) AND (key <> ? OR finished_at IS NOT NULL) AND settled = 1`),
       // An approval whose acknowledgement was refused is never worked on, and a rejected plan or a withdrawn event wants no reply.
       // Only a reply answers an event: an acknowledgement or a check-in leaves it waiting for one.
       unfinished: db.query<{ url: string }, [string, string]>(`SELECT c.url FROM comment_event_conversations e JOIN comments c ON c.key = e.key
@@ -45,8 +45,8 @@ export class SqliteSettlements implements ISettlements {
           AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
         ORDER BY c.found_at, c.rowid LIMIT 1`),
-      advance: db.query<null, [string, string, string]>(
-        'UPDATE comment_settle_signals SET ref = ? WHERE key = ? AND ref = ? AND finished_at IS NULL'),
+      advance: db.query<null, [string, string, string, string]>(
+        'UPDATE comment_settle_signals SET ref = ?, outcome = ?, settled = 1 WHERE key = ? AND ref = ? AND finished_at IS NULL'),
       finish: db.query<null, [number, string, number, string]>(
         'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = ? WHERE key = ? AND finished_at IS NULL'),
     };
@@ -70,16 +70,17 @@ export class SqliteSettlements implements ISettlements {
     return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key)), (r) => ({ ...r, target: targetOf(r.target) })));
   }
 
-  *settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.settledBy.get(signal.source, signal.discussion)), (r) => r.outcome));
+  *settledBy(signal: KeptSignal & { readonly wholeConversation?: boolean }): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
+    const conversation = signal.wholeConversation ? signal.conversation : null;
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.settledBy.get(signal.source, signal.discussion, conversation, signal.key)), (r) => r.outcome));
   }
 
   *unfinished(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
     return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.unfinished.get(signal.source, signal.conversation)), (r) => `${r.url} has no answer yet`));
   }
 
-  *advance({ signal, ref }: { readonly signal: KeptSignal; readonly ref: string }): Effect.fn.Return<boolean, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.advance.run(ref, signal.key, signal.ref).changes === 1);
+  *advance({ signal, ref, outcome }: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string }): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt(() => this.sql.advance.run(ref, outcome, signal.key, signal.ref).changes === 1);
   }
 
   *finish({ key, outcome, settled, at }: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {

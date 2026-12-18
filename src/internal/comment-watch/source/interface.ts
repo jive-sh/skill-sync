@@ -141,7 +141,7 @@ export interface SettleSignal {
 }
 
 /** A final outcome, or a confirmed change whose source reference must be saved before continuing. */
-export type Settled = { readonly settled: string } | { readonly open: string } | { readonly resumeWith: string };
+export type Settled = { readonly settled: string; readonly resumeWith?: string } | { readonly open: string };
 
 /**
  * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reads the signals in its listing and carries
@@ -149,6 +149,8 @@ export type Settled = { readonly settled: string } | { readonly open: string } |
  * own behaviour, rechecked inside it.
  */
 export interface IConversationSettlement {
+  /** A destructive settlement affects the entire conversation, including discussions settled before this Done. */
+  readonly settlesWholeConversation?: boolean;
   /** Settles the discussion a signal is for, after reading again whatever its change depends on; or says why it stays open. */
   settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure>;
 }

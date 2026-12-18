@@ -1545,6 +1545,15 @@ test('a denied delete records Discord’s reason once and never sweeps the archi
   await current.watch.stop();
   const restarted = await watching(discord, new FakeJev(), current.folder);
   await settleAll(restarted);
+  // Reopening the old thread and finishing another plan cannot authorize deleting the earlier discussion.
+  discord.channels.get(thread)!.channel.thread_metadata.archived = false;
+  const next = discord.say({ channel: thread, by: BOT_AUTHOR, text: discord.message(done)!.content });
+  discord.message(next)!.timestamp = '2026-12-15T10:01:00Z';
+  discord.react({ message: next, emoji: '✅', by: ALEX });
+  await restarted.find();
+  await settleAll(restarted);
+  expect(signals(current.folder).at(-1)?.outcome).toStartWith('already settled:');
+  expect(discord.requests.filter((r) => r.method === 'PATCH')).toHaveLength(1);
   expect(discord.requests.filter(deleting(thread))).toHaveLength(1);
   expect(discord.channels.has(thread)).toBe(true);
 }, 60_000);

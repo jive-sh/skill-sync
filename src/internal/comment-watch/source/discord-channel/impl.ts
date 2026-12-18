@@ -94,6 +94,7 @@ interface Abilities { readonly startsThreads: boolean; readonly missing: string 
 
 export class DiscordChannelSource implements ICommentSource {
   readonly id = 'discord';
+  readonly settlesWholeConversation = true;
   readonly settings: ReadonlyArray<NamedPlace>;
   /** Replies longer than one message are split (`splitForDiscord`). */
   readonly maxPostBytes = Option.none<number>();
@@ -851,7 +852,7 @@ export class DiscordChannelSource implements ICommentSource {
         closed.last_message_id !== last.id || !Number.isFinite(Date.parse(closed.thread_metadata.archive_timestamp))) return yield* Effect.fail(new Refused({
       service: 'Discord', reason: 'archive was not confirmed', plain: 'the thread may still be open', status: null,
     }));
-    return { resumeWith: JSON.stringify({ ...ref, settlement: {
+    return { settled: 'archived the thread, deletion pending', resumeWith: JSON.stringify({ ...ref, settlement: {
       ...snapshot, archived: true, archiveTimestamp: closed.thread_metadata.archive_timestamp,
     } } satisfies Ref) };
   }

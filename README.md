@@ -615,7 +615,7 @@ With the default split, the output of `skill-sync flag show` looks like this.
 skill-sync-dispatch-v1  on since 17/12/2026, 09:00:00
   t3      100%
   native    0%
-  custom    0%  cannot run here, so its share goes to t3: no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)
+  custom    0%  cannot run here, so its share goes to t3: no configured inference subscription can run on this machine
 ```
 
 On upgrade, a disabled rule becomes 100% `t3`. An enabled rule keeps its percentages and bucket order.
@@ -627,11 +627,12 @@ conversation keeps the first variant it is given, through changes to the split a
 Nothing about the evaluation leaves the machine.
 
 **Which variants can run here.** `t3` always can. `native` needs the `claude` CLI, found as for account usage. `custom`
-needs at least one inference subscription whose ACP agent is installed: Claude Code's
-[`claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) or Codex's
-[`codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp), found the same way as the CLIs, when the
-daemon starts. skill-sync does not install them. A variant that cannot run here is named by `skill-sync flag show`
-with why. New conversations in its share get `t3`. A conversation already assigned
+needs a configured Claude or Codex subscription, its CLI and Node.js 22 or later. The package manager installs both ACP
+adapters with `@jive-sh/skill-sync`, including their platform binaries. The daemon uses those copies of
+[`@agentclientprotocol/claude-agent-acp`](https://www.npmjs.com/package/@agentclientprotocol/claude-agent-acp) and
+[`@agentclientprotocol/codex-acp`](https://www.npmjs.com/package/@agentclientprotocol/codex-acp) even if you have
+other copies on `PATH`. Run `skill-sync flag show` to see why a variant is unavailable. New conversations in its share
+get `t3`. A conversation already assigned
 to a variant that can no longer run here waits for it, and Comment watch › Deliver comments › Tell's step record says
 why. It is never moved to another variant.
 
@@ -661,10 +662,10 @@ that each variant implements (`dispatch/interface.ts`), and branches on no varia
 them hits holds that subscription for the others too. For each subscription in turn, the harness:
 
 1. Skips it while it is held until a reset, without starting it.
-2. Starts its ACP agent as a subprocess over stdio, with only `HOME`, `PATH` and the account's settings in its
-   environment, and initializes it offering no file system and no terminal. Both adapters are Node.js scripts, and the
-   service manager's `PATH` has no `node`, so the agent's `PATH` is the adapter's own folder (where nvm, Volta and
-   Homebrew put the `node` it was installed with), then the daemon's `PATH`, then the folders the user's login shell adds.
+2. Runs the adapter from the skill-sync installation over stdio. The daemon looks for `node` on its own `PATH`, in
+   standard install folders and on the login shell’s `PATH`. The agent gets only `HOME`, the account settings and a
+   `PATH` with the Node.js folder first, followed by the daemon and login shell paths. The harness offers no file system
+   or terminal access. The Claude adapter runs the configured Claude Code CLI. The Codex adapter runs its own Codex binary.
 3. Opens a session in an empty private folder, `~/.jive/comment-watch/harness/sessions/<session>`, with the drafting
    instructions as the session's system prompt where the agent takes one (ahead of the message where it does not), and
    picks the subscription's model where the agent offers it by that name as its model option.

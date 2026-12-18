@@ -1,8 +1,8 @@
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync, readdirSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 import { parseJson } from "./agent-tool";
 
 /**
@@ -60,6 +60,68 @@ export function findCommand(input: { readonly name: string; readonly home: strin
   return candidates.find(isFile)
     ?? loginShellFolders().map((folder) => join(folder, file)).find(isFile)
     ?? runningOrRemembered(input.name, input.home);
+}
+
+/** The `bin` of a package's manifest: one command named after the package, or each command by name. */
+const decodeManifest = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
+  bin: Schema.Union([Schema.String, Schema.Record(Schema.String, Schema.String)]),
+})));
+
+/**
+ * Where skill-sync's dependencies are looked for, in order. First its executable: a compiled skill-sync's code is inside
+ * it, in its package's `bin`. Then this source file, which is where the code runs from in a checkout.
+ */
+const lookingFrom = (): ReadonlyArray<string> => {
+  try {
+    return [realpathSync(process.execPath), import.meta.path];
+  } catch {
+    return [import.meta.path];
+  }
+};
+
+/**
+ * `packageName`'s folder as Node finds it from `start`: in the `node_modules` of the folder `start` is in, or of the first
+ * folder above it that has it. Looked for here rather than by Bun's resolver, which fetches a package it cannot find from
+ * the registry when no `node_modules` is above where it looks from, and resolves from a compiled executable's code as
+ * from the working folder.
+ */
+const packageFolderFrom = (input: { readonly start: string; readonly packageName: string }): Option.Option<string> => {
+  for (let folder = dirname(input.start); ; folder = dirname(folder)) {
+    const candidate = join(folder, "node_modules", input.packageName);
+    if (isFile(join(candidate, "package.json"))) return Option.some(candidate);
+    if (dirname(folder) === folder) return Option.none();
+  }
+};
+
+/** The script `command` runs, as the manifest of the package in `folder` names it, by its real path. */
+const scriptIn = (input: { readonly folder: string; readonly packageName: string; readonly command: string }): Option.Option<string> => {
+  let text: string;
+  try {
+    text = readFileSync(join(input.folder, "package.json"), "utf-8");
+  } catch {
+    return Option.none();
+  }
+  return Option.flatMap(decodeManifest(text), ({ bin }) => {
+    const script = typeof bin === "string" ? (input.command === basename(input.packageName) ? bin : undefined) : bin[input.command];
+    if (script === undefined) return Option.none();
+    try {
+      return Option.some(realpathSync(join(input.folder, script)));
+    } catch {
+      return Option.none();
+    }
+  });
+};
+
+/**
+ * The script that `command` runs, as the `bin` of `packageName`, a dependency of skill-sync, names it: from skill-sync's
+ * own install, where the package manager put its dependencies, never from the PATH. None when the install lacks it.
+ */
+export function findDependencyScript(input: { readonly packageName: string; readonly command: string }): Option.Option<string> {
+  for (const start of lookingFrom()) {
+    const script = Option.flatMap(packageFolderFrom({ start, packageName: input.packageName }), (folder) => scriptIn({ folder, ...input }));
+    if (Option.isSome(script)) return script;
+  }
+  return Option.none();
 }
 
 /** Where each CLI was last seen running: `~/.jive/skill-sync-commands.json`, `{ "codex": "/path/to/codex" }`. */
@@ -121,9 +183,9 @@ export function runningExecutables(name: string): string[] {
 }
 
 /**
- * The PATH to start `program` with, so a script whose first line names `node` finds one, though the service manager's
- * PATH has none: the program's own folder first, where nvm, Volta and Homebrew put the node it was installed with, then
- * the daemon's PATH, then the folders the user's login shell adds, where their terminal finds a node kept elsewhere.
+ * The PATH to start `program` with: its own folder first, so a program it starts by name is the one installed beside it
+ * (nvm, Volta and Homebrew put `node`, `npm` and `npx` together), then the daemon's PATH, then the folders the user's
+ * login shell adds, which the service manager's PATH lacks.
  */
 export function pathVariableFor(program: string): string {
   const folders = [dirname(program), ...(process.env["PATH"] ?? "").split(delimiter), ...loginShellFolders()].filter((folder) => folder !== "");

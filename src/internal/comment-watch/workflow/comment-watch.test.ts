@@ -15,7 +15,10 @@ import { keyOf } from '../key';
 import { acknowledgementLine } from '../protocol';
 import { handOver } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
-import { makeCommentWatch, startedCommentWatch, type CommentWatch, type Replied } from '../service';
+import { experimentVariants, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
+import { WriterError, type InferenceSubscription } from '../../writer/interface';
+import { liveWriters } from '../../writer/live';
+import { selectWriter, type WriterSelection } from '../../writer/selection';
 import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
 import type { ICommentSource } from '../source/interface';
@@ -39,7 +42,7 @@ let folders = 0;
 const folderFor = () => { folders += 1; return path.join(root, String(folders)); };
 const watchOn = async (input: {
   readonly folder: string; readonly sources: ReadonlyArray<ICommentSource>; readonly told: FakeT3; readonly jev?: FakeJev;
-  readonly writer?: FakeWriter; readonly handOverFeedback?: HandOverFeedback;
+  readonly writer?: FakeWriter; readonly handOverFeedback?: HandOverFeedback; readonly variants?: ReadonlyArray<ExperimentVariant>;
 }): Promise<Watch> => {
   const watch = makeCommentWatch({
     ...input, jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead,
@@ -1427,3 +1430,38 @@ for (const { name, make } of PLACES) {
     expect(up.writer.requests).toHaveLength(1);
   }, 60_000);
 }
+
+/** The variants `skill-sync flag show` says cannot run here, with why, for a watch whose subscriptions are `agents`. */
+const cannotRun = async (input: { readonly folder: string; readonly agents: WriterSelection | undefined }) => {
+  const told = new FakeT3();
+  const sources = [docPlace().source()];
+  const variants = experimentVariants({ folder: input.folder, sources, claudeCommand: undefined, account: path.join(input.folder, '.claude'), agents: input.agents });
+  const watch = await watchOn({ folder: input.folder, sources, told, variants });
+  return (await watch.flags()).flatMap((flag) => flag.unavailable);
+};
+
+test.each([
+  { provider: 'claude' as const, account: '.claude-test' },
+  { provider: 'codex' as const, account: '.codex' },
+])('with a $provider subscription that can run here, flag show reports custom runnable: its adapter comes with skill-sync', async ({ provider, account }) => {
+  const folder = folderFor();
+  const home = path.join(folder, 'home');
+  // The provider's CLI where its installer puts it, and no adapter installed anywhere.
+  const cli = path.join(home, '.local', 'bin', provider);
+  fs.mkdirSync(path.dirname(cli), { recursive: true });
+  fs.writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 });
+  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: provider === 'claude' ? cli : undefined, subscriptions: [{ provider, account, model: 'm' }] });
+  expect(await cannotRun({ folder, agents })).toEqual([{ variant: 'native', reason: 'no claude CLI was found on this machine' }]);
+});
+
+test('flag show says why custom cannot run: no subscription can run here, or none can start its adapter', async () => {
+  expect((await cannotRun({ folder: folderFor(), agents: undefined })).find((u) => u.variant === 'custom')).toEqual({ variant: 'custom', reason: NO_SUBSCRIPTION });
+  const withoutAdapter: InferenceSubscription = {
+    tool: 'claude:.claude', provider: 'claude', model: 'm', acpAgent: () => Option.none(),
+    async available() { return { available: true }; },
+    *write() { return yield* Effect.fail(new WriterError({ reason: 'never asked to write' })); },
+  };
+  expect((await cannotRun({ folder: folderFor(), agents: selectWriter([withoutAdapter]) })).find((u) => u.variant === 'custom')).toEqual({
+    variant: 'custom', reason: 'no inference subscription here can start its Agent Client Protocol agent: no Node.js was found to run it on, or skill-sync\'s install lacks it',
+  });
+});

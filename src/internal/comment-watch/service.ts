@@ -64,6 +64,8 @@ const REST_SECONDS = FIND_EVERY_SECONDS - 5;
 const REPLY_WAIT_MS = 25_000;
 /** How long one agent session of the harness may take to draft, as long as a native turn may. */
 const HARNESS_TURN_MS = 300_000;
+/** Why a step needing an inference subscription waits, on a machine where none of the configured ones can run. */
+export const NO_SUBSCRIPTION = 'no configured inference subscription can run on this machine';
 
 /** One variant of the dispatch experiment, by its name: the route that runs it on this machine, or why none can. */
 export type ExperimentVariant =
@@ -288,7 +290,7 @@ export const startedCommentWatch = (starting: Promise<CommentWatch>): Pick<Comme
 /**
  * The optional drafting routes. New conversations assigned an unavailable variant use T3.
  */
-const experimentVariants = (input: {
+export const experimentVariants = (input: {
   readonly folder: string;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly claudeCommand: string | undefined;
@@ -302,14 +304,16 @@ const experimentVariants = (input: {
     claudeCommand === undefined
       ? { name: 'native', unavailable: 'no claude CLI was found on this machine' }
       : { name: 'native', route: drafting(new ClaudeSession({ folder: path.join(folder, 'native'), command: claudeCommand, account })) },
-    agents === undefined || withAcp.length === 0
-      ? { name: 'custom', unavailable: 'no inference subscription here has an Agent Client Protocol agent installed (claude-agent-acp or codex-acp)' }
-      : {
-        name: 'custom', route: drafting(new AgentHarness({
-          folder: harnessFolder(folder), log: new SqliteHarnessLog(harnessLog(folder), () => Date.now() / 1000), acp: new SubprocessAcpClient(),
-          selection: agents, timeoutMs: HARNESS_TURN_MS,
-        })),
-      },
+    agents === undefined
+      ? { name: 'custom', unavailable: NO_SUBSCRIPTION }
+      : withAcp.length === 0
+        ? { name: 'custom', unavailable: 'no inference subscription here can start its Agent Client Protocol agent: no Node.js was found to run it on, or skill-sync\'s install lacks it' }
+        : {
+          name: 'custom', route: drafting(new AgentHarness({
+            folder: harnessFolder(folder), log: new SqliteHarnessLog(harnessLog(folder), () => Date.now() / 1000), acp: new SubprocessAcpClient(),
+            selection: agents, timeoutMs: HARNESS_TURN_MS,
+          })),
+        },
   ];
 };
 
@@ -347,7 +351,7 @@ export const startCommentWatch = async (input: {
   const watch = makeCommentWatch({
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
-    writer: agents?.writer ?? { *write() { return yield* unavailable('writer', 'no configured inference subscription can run on this machine'); } },
+    writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
     writerModel: describeSubscriptions(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
     variants: experimentVariants({ folder, sources, claudeCommand: input.claudeCommand, account, agents }),
   });

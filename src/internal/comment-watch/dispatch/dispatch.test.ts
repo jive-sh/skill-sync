@@ -60,7 +60,7 @@ const fixed = (assignment: Assignment): IDispatchExperiment => ({ *assignmentOf(
 /** The routes on a machine where `t3` and `native` can run: T3 told by `told`, and `native` drafting in `session`. */
 const routesOf = (told: FakeT3, session?: IDraftingSession): DispatchRoutes => ({
   variants: new Map<string, IDispatcher>([['t3', new T3Dispatcher(told)], ...(session === undefined ? [] : [['native', new DraftingDispatcher({ session, sources: [source] })] as const])]),
-  unavailable: new Map([['custom', 'no inference subscription here has an Agent Client Protocol agent installed']]),
+  unavailable: new Map([['custom', 'no configured inference subscription can run on this machine']]),
 });
 
 test('Discord threads and Slack roots share an assignment across messages but never across projects', () => {
@@ -204,7 +204,7 @@ test('a conversation assigned a variant that cannot run here waits, naming why, 
     delivery, await run(() => store.deliveryEvents(delivery.id)), () => {},
   )));
   expect(Result.isFailure(result) && result.failure).toMatchObject({
-    _tag: 'ServiceUnavailable', reason: 'the conversation is assigned to custom, which cannot run on this machine: no inference subscription here has an Agent Client Protocol agent installed',
+    _tag: 'ServiceUnavailable', reason: 'the conversation is assigned to custom, which cannot run on this machine: no configured inference subscription can run on this machine',
   });
   expect(told.posts).toEqual([]);
   expect(Option.getOrThrow(await run(() => store.dispatch.original(delivery.id))).dispatched).toBeNull();

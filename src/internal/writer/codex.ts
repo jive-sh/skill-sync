@@ -2,13 +2,12 @@ import { Effect, Option, Schema } from 'effect';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { codex, extensionBinaries } from '../agents/codex';
-import { findCommand, pathVariableFor, runCommand } from '../agents/command';
+import { findCommand, runCommand } from '../agents/command';
+import { ACP_ADAPTERS, acpAdapterLaunch } from './acp-adapter';
 import { WriterError, type AcpLaunch, type InferenceSubscription, type WriterInput } from './interface';
 import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 
-/** Codex's Agent Client Protocol adapter (https://www.npmjs.com/package/@agentclientprotocol/codex-acp). */
-const ACP_ADAPTER = 'codex-acp';
 const argsFor = (model: string) => [
   '-a', 'never', 'exec', '--model', model,
   '-c', 'model_reasoning_effort="high"', '-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0',
@@ -36,18 +35,17 @@ export const codexWriter = ({ home, scratch, account, model, tool, command = fin
   if (command === undefined) return undefined;
   const isolatedHome = join(scratch, 'codex-home');
   const env = { PATH: process.env['PATH'], HOME: isolatedHome, CODEX_HOME: account, TZ: 'UTC' };
-  // Looked for once: finding a command can start the login shell.
-  let adapter: Option.Option<string> | undefined;
+  // Looked for once: finding node can start the login shell.
+  let maybeAcpAgent: Option.Option<AcpLaunch> | undefined;
   return {
     tool,
     provider: 'codex',
     model,
+    // The adapter runs the Codex its own package depends on, not `command`: it speaks that Codex's app-server protocol.
     acpAgent(): Option.Option<AcpLaunch> {
-      adapter ??= Option.fromUndefinedOr(findCommand({ name: ACP_ADAPTER, home }));
-      return Option.map(adapter, (adapterCommand) => {
-        mkdirSync(isolatedHome, { recursive: true });
-        return { command: adapterCommand, args: [], env: { PATH: pathVariableFor(adapterCommand), HOME: isolatedHome, CODEX_HOME: account, TZ: 'UTC' } };
-      });
+      maybeAcpAgent ??= acpAdapterLaunch({ adapter: ACP_ADAPTERS.codex, home, env: { HOME: isolatedHome, CODEX_HOME: account, TZ: 'UTC' } });
+      if (Option.isSome(maybeAcpAgent)) mkdirSync(isolatedHome, { recursive: true });
+      return maybeAcpAgent;
     },
     async available() {
       mkdirSync(isolatedHome, { recursive: true });

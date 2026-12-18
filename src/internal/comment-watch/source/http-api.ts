@@ -61,7 +61,7 @@ export class HttpApi {
     if (response.status === 304 && kept !== undefined) return yield* this.decoded({ json: kept.json, headers: kept.headers }, schema);
     const json = yield* this.jsonOf(response);
     const etag = response.headers['etag'];
-    if (etag !== undefined) {
+    if (etag !== undefined && !this.input.privateContent) {
       this.answers.delete(url);
       this.answers.set(url, { etag, json, headers: response.headers });
       if (this.answers.size > ANSWERS_KEPT) this.answers.delete(this.answers.keys().next().value!);
@@ -91,7 +91,7 @@ export class HttpApi {
       const token = yield* signIn.token({ fresh });
       const response = yield* pipe(
         client.execute(pipe(request, HttpClientRequest.setHeader('authorization', `${scheme} ${token}`), HttpClientRequest.setHeaders(headers))),
-        Effect.mapError((e) => new ServiceUnavailable({ service, reason: e.message, plain: `${service} can't be reached` })),
+        Effect.mapError((e) => new ServiceUnavailable({ service, reason: this.input.privateContent ? 'request failed' : e.message, plain: `${service} can't be reached` })),
         Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service, reason: `no answer within ${CALL_LIMIT}`, plain: `${service} didn't answer` })) }),
       );
       if ((response.status >= 200 && response.status < 300) || response.status === 304) return response;
@@ -115,7 +115,7 @@ export class HttpApi {
   private *jsonOf(response: HttpClientResponse.HttpClientResponse): Effect.fn.Return<unknown, SourceFailure> {
     return yield* pipe(
       response.json,
-      Effect.mapError((e) => new ServiceUnavailable({ service: this.input.service, reason: `its answer could not be read: ${e.message}`, plain: `${this.input.service}'s answer was cut short` })),
+      Effect.mapError((e) => new ServiceUnavailable({ service: this.input.service, reason: this.input.privateContent ? 'unreadable response' : `its answer could not be read: ${e.message}`, plain: `${this.input.service}'s answer was cut short` })),
       Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service: this.input.service, reason: `its answer did not end within ${CALL_LIMIT}`, plain: `${this.input.service}'s answer was cut short` })) }),
     );
   }

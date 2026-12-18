@@ -429,6 +429,46 @@ links. Run `skill-sync watch channel <channel-link> <project>` to watch a Discor
 on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-link>` to stop; Tab after `unwatch channel`
 offers the watched channels. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
 
+**Watching project tickets.** Anyone who can comment on a watched ticket can ask Clanker for a reply.
+Choose a T3 project whose Comment Router and agents may read the ticket, including restricted comments.
+Use the provider’s project link and the T3 project ID from this machine’s Comment Router settings.
+
+```sh
+skill-sync watch project 'https://github.com/orgs/example/projects/7' "$T3_PROJECT_ID"
+skill-sync watching
+skill-sync unwatch project 'https://github.com/orgs/example/projects/7'
+```
+
+The same commands accept Jira Cloud project links such as `https://example.atlassian.net/jira/software/projects/APP/boards/2`
+and Linear links such as `https://linear.app/example/project/release-abc123def456/overview`.
+A view or board link selects its whole project. The listing shows the destination and last read or failure.
+Watch the same link again to redirect it. Tab after `unwatch project` offers watched links.
+
+- **GitHub Projects** uses the existing `gh` login. It needs [project read access](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects)
+  and permission to read and comment on the relevant issues and pull requests. Clanker replies to inline reviews
+  [under the first comment](https://docs.github.com/en/rest/pulls/comments#create-a-reply-for-a-review-comment).
+  It links the original comment in the main conversation. Draft, archived and inaccessible items are skipped.
+- **Jira Cloud** uses the same background Chrome session as Confluence on macOS. Elsewhere, supply a local
+  [Jira OAuth access token](https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/) for the selected site in
+  `~/.jive/comment-watch-jira-token`. The account needs access to its profile, project, tickets and comments,
+  plus permission to comment. Replies keep the [role or group restriction](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-comments/).
+  Service Management also needs permission to [comment on requests](https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-request/).
+  The watch skips comments whose public or internal status is unavailable there, or whose restrictions cannot be reproduced.
+- **Linear** uses a local [OAuth access token](https://linear.app/developers/oauth-2-0-authentication) with
+  `read` and `comments:create` in `~/.jive/comment-watch-linear-token`. Replies stay under the issue comment that
+  started the thread. The watch skips resolved threads and threads synced to another service.
+
+Keep each token file private to the daemon user (mode `0600`). The local OAuth client must renew the access token
+in place before expiry. Keep credentials out of links, settings and synced folders.
+
+Wait for the first successful read, then use `@clanker` in each comment or follow-up. The watch polls membership
+and sends the ticket title, description and earlier comments from the same discussion and audience to T3.
+The first read skips earlier requests. For an existing Jira or Linear ticket that moves into the project,
+the first poll that sees it establishes the starting point. GitHub provides the time the item joined.
+On one daemon, overlapping watches share one comment key. The first watch to queue the comment owns its reply.
+The daemon rechecks membership, access and the original discussion before delivery and posting.
+Project watches post answers without adding a separate receipt or forwarding comments to skill refinement.
+
 **Connecting Slack.** Each machine watches one Slack workspace. Use an internal app in that workspace.
 Anyone who can write in a watched channel can ask the project’s agents to do work and approve their own requests.
 Choose channels and a T3 project with that access in mind.

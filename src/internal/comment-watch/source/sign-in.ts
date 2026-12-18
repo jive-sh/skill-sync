@@ -50,11 +50,21 @@ export class CommandSignIn implements ISignIn {
  * so a token written there is used from the next one, and never kept here.
  */
 export class FileSignIn implements ISignIn {
-  constructor(private readonly input: { readonly service: string; readonly file: string; readonly missing: string }) {}
+  constructor(private readonly input: { readonly service: string; readonly file: string; readonly missing: string; readonly requirePrivate?: boolean }) {}
 
   *token(): Effect.fn.Return<string, SignInExpired> {
     const { service, file, missing } = this.input;
-    const read = yield* Effect.result(Effect.try(() => fs.readFileSync(file, 'utf8').trim()));
+    const read = yield* Effect.result(Effect.try(() => {
+      if (!this.input.requirePrivate) return fs.readFileSync(file, 'utf8').trim();
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) return '';
+        return fs.readFileSync(fd, 'utf8').trim();
+      } finally {
+        fs.closeSync(fd);
+      }
+    }));
     if (Result.isFailure(read) || read.success === '') return yield* Effect.fail(new SignInExpired({ service, reason: `${file} holds no token`, plain: missing }));
     return read.success;
   }

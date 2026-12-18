@@ -9,6 +9,7 @@ import type { ISourceKind, SourceDeps } from '../kind';
 import { FileSignIn } from '../sign-in';
 import { GitHubProject } from './github';
 import { ProjectSource } from './impl';
+import { atlassian, JiraOAuth } from './jira-oauth';
 import { JiraProject } from './jira';
 import { LinearProject } from './linear';
 import { isProject, ProjectSettings } from './settings';
@@ -25,8 +26,12 @@ const provider = (link: string, deps: SourceDeps) => {
   }));
   if (url.hostname === 'linear.app') return new LinearProject(url, new HttpApi({
     client, service: 'Linear', origin: 'https://api.linear.app', headers: {}, scheme: 'Bearer', privateContent: true,
-    signIn: new FileSignIn({ service: 'Linear', file: path.join(home, '.jive', 'comment-watch-linear-token'), missing: 'Linear needs a local OAuth access token' }),
+    signIn: new FileSignIn({ service: 'Linear', requirePrivate: true, file: path.join(home, '.jive', 'comment-watch-linear-token'), missing: 'Linear needs a local OAuth access token' }),
   }));
+  if (process.platform !== 'darwin') return new JiraProject(url, new JiraOAuth(url.origin, new HttpApi({
+    client, service: 'Jira', origin: atlassian, headers: {}, scheme: 'Bearer', privateContent: true,
+    signIn: new FileSignIn({ service: 'Jira', requirePrivate: true, file: path.join(home, '.jive', 'comment-watch-jira-token'), missing: 'Jira needs a private local OAuth access token' }),
+  })));
   return new JiraProject(url, new ChromeSiteSession({
     service: 'Jira', tab: new ChromeTab({ origin: url.origin, service: 'Jira', home }),
   }));

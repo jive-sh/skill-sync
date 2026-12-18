@@ -1,4 +1,5 @@
 import { Effect, Option, Schema } from 'effect';
+import type { JiraOAuth } from './jira-oauth';
 import type { ISiteSession } from '../confluence-page/session';
 import { failureOf } from '../http-api';
 import type { SourceFailure, ThreadPost } from '../interface';
@@ -56,7 +57,7 @@ const document = (text: string) => ({
 
 export class JiraProject implements Project {
   readonly namespace: string;
-  constructor(private readonly link: URL, private readonly session: ISiteSession) {
+  constructor(private readonly link: URL, private readonly session: ISiteSession | JiraOAuth) {
     this.namespace = 'jira:' + link.origin;
   }
 

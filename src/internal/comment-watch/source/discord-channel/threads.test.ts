@@ -983,6 +983,33 @@ test('a like gets one reviewed answer even after a failed draft, a reworded retr
   expect(rows(folder, 'SELECT kind FROM comments')).toEqual([{ kind: 'reaction' }]);
 }, 30_000);
 
+test.each([
+  { first: '👎', next: '👍', kind: 'plan rejected' },
+  { first: '👍', next: '👎', kind: 'plan approved' },
+])('a focused $kind is terminal after a restart even when the reaction changes before the scan', async ({ first, next, kind }) => {
+  const discord = new FakeDiscord();
+  const { watch, find, folder } = await watching(discord);
+  const question = discord.say({ text: 'What is next?' });
+  const plan = discord.say({ by: BOT_AUTHOR, replyTo: question, text: '🤖: **Plan**\n- I will rename the channel.' });
+  await find();
+  const before = await run(() => watch.store.cursorOf('discord'));
+  expect(JSON.parse(Option.getOrThrow(before)).plans).toHaveLength(1);
+  discord.react({ message: plan, emoji: first, by: ALEX });
+  const notice = { ...noticeFor(plan), kind: 'reaction' } as const;
+  await watch.receive(notice);
+  expect(await run(() => watch.store.cursorOf('discord'))).toEqual(before);
+  expect(rows(folder, 'SELECT kind FROM comments')).toEqual([{ kind }]);
+  await idle(watch, 'Deliver comments');
+  open.splice(open.indexOf(watch), 1);
+  await watch.stop();
+  discord.message(plan)!.reactions_by!.clear();
+  discord.react({ message: plan, emoji: next, by: SAM });
+  const restarted = await watching(discord, new FakeJev(), folder);
+  await restarted.watch.receive({ ...notice, id: 'f'.repeat(64) });
+  await restarted.find();
+  expect(rows(folder, 'SELECT kind FROM comments')).toEqual([{ kind }]);
+}, 30000);
+
 test('an agent claims the approval before the acknowledgement and a like on it cannot approve another plan', async () => {
   const discord = new FakeDiscord();
   const { watch, told, find, reply } = await watching(discord);

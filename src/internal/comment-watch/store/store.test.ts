@@ -31,6 +31,31 @@ const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailu
 const take = (store: SqliteCommentStore, l: Listing, at = 1) => run(() => store.take({ source: 's', listing: l, classify: () => 'queued', at }));
 const keysOf = (store: SqliteCommentStore) => run(() => store.toDeliver()).flatMap((t) => run(() => store.undelivered(t)).map((u) => u.event.key));
 
+test('an existing typed Discord verdict excludes an opposite reaction even after a watch change, only for that plan', () => {
+  const { db, held, store } = setUp();
+  const verdict = (key: string, message: string, kind: 'plan approved' | 'plan rejected'): SourceEvent => ({
+    ...event(key, B), kind, post: key, ref: JSON.stringify({ channel: 'channel', message, watchId: key }),
+  });
+  const earlier = verdict('typed', 'plan', 'plan rejected');
+  run(() => store.take({ source: 'discord', listing: listing('scan', earlier), classify: () => 'queued', at: 1 }));
+  // Open an older database whose only decision record is the original comment.
+  db.run('DROP INDEX discord_plan_decisions');
+  const again = new SqliteCommentStore(db, held, t3Only);
+  const later = listing('focus', verdict('opposite', 'plan', 'plan approved'),
+    verdict('second', 'different', 'plan approved'), verdict('third', 'different', 'plan rejected'));
+  const receive = () => run(() => again.take({ source: 'discord', listing: later,
+    pickup: { id: 'delivery', platform: 'discord', fallback: false }, classify: () => 'queued', at: 2 }));
+  db.run("CREATE TRIGGER fail_ack BEFORE INSERT ON comment_notices BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
+  expect(receive).toThrow();
+  expect(again.known('second')).toBe(false);
+  expect(again.processed('delivery')).toBe(false);
+  db.run('DROP TRIGGER fail_ack');
+  expect(receive()).toEqual(['second']);
+  expect(again.processed('delivery')).toBe(true);
+  expect(keysOf(again).sort()).toEqual(['second', 'typed']);
+  db.close();
+});
+
 test('an ambiguous Docs receipt cannot be retried by a restarted watch before visibility catches up', () => {
   const { db, held, store } = setUp();
   const claim = { source: 'doc', thread: 'thread', at: 10, windowMs: 60000 };

@@ -53,6 +53,9 @@ const COMPLETIONS_VIEW = `CREATE VIEW IF NOT EXISTS comment_completions AS
     JOIN comment_posts p ON p.key = a.key AND p.id = a.verified_post
     WHERE a.state = 'completed' AND p.purpose = 'reply' AND p.posted_post IS NOT NULL`;
 
+// A typed verdict names the person's reply in post. The reference always names the original plan,
+// including on rows written before hub notifications and on verdicts about a linked update.
+const DISCORD_DECISION = "source = 'discord' AND found = 'queued' AND kind IN ('plan approved', 'plan rejected') AND json_valid(ref)";
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_sources (
     source TEXT PRIMARY KEY, cursor TEXT, read_at REAL, failing_since REAL, failure TEXT, watched TEXT
@@ -62,6 +65,7 @@ const SCHEMA = [
     kind TEXT NOT NULL, post TEXT NOT NULL, target_key TEXT NOT NULL, target TEXT NOT NULL, ref TEXT NOT NULL, url TEXT NOT NULL,
     opening TEXT, acknowledgement_line TEXT, found_at REAL NOT NULL, delivery TEXT
   )`,
+  `CREATE INDEX IF NOT EXISTS discord_plan_decisions ON comments (json_extract(ref, '$.channel'), json_extract(ref, '$.message')) WHERE ${DISCORD_DECISION}`,
   `CREATE INDEX IF NOT EXISTS comments_undelivered ON comments (target_key) WHERE found = 'queued' AND delivery IS NULL`,
   `CREATE TABLE IF NOT EXISTS comment_deliveries (
     id TEXT PRIMARY KEY, target_key TEXT NOT NULL, target TEXT NOT NULL, prepared_at REAL NOT NULL, told_at REAL
@@ -352,6 +356,10 @@ export class SqliteCommentStore implements ICommentStore {
       durations: db.query<DurationsRow, [string]>('SELECT read, waiting, agentic, posting, total, assignment FROM comment_reply_durations WHERE id = ?'),
       cursor: db.query<{ cursor: string | null }, [string]>('SELECT cursor FROM comment_sources WHERE source = ?'),
       known: db.query<{ key: string }, [string]>('SELECT key FROM comments WHERE key = ?'),
+      discordDecision: db.query<{ key: string }, [string]>(
+        `SELECT key FROM comments WHERE ${DISCORD_DECISION}
+          AND json_extract(ref, '$.channel') = json_extract(?1, '$.channel')
+          AND json_extract(ref, '$.message') = json_extract(?1, '$.message') LIMIT 1`),
       insert: db.query<{ key: string }, [string, string, Found, string, string, string, string, string, string, string | null, string | null, number]>(
         `INSERT INTO comments (key, source, found, kind, post, target_key, target, ref, url, opening, acknowledgement_line, found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (key) DO NOTHING RETURNING key`),
@@ -502,6 +510,9 @@ export class SqliteCommentStore implements ICommentStore {
       const taken: string[] = [];
       for (const { event, ...listed } of listing.events) {
         if (this.sql.known.get(event.key) !== null) continue;
+        // Approval and rejection have distinct event keys. Under this IMMEDIATE transaction the first
+        // queued verdict settles the plan, even if the polling cursor still contains it after a push.
+        if (source === 'discord' && !isOrderKind(event.kind) && this.sql.discordDecision.get(event.ref)) continue;
         const found = classify({ event, ...listed });
         // Written before its row is committed: a row without its words could not be delivered.
         if (found === 'queued') this.held.write({ name: heldEvent(event.key), text: JSON.stringify(event) });

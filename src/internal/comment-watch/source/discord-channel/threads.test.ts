@@ -1667,10 +1667,10 @@ const settleTurn = async (live: LiveWatch) => {
   await idle(live.watch, 'Settle plan');
 };
 const pendingSignals = (live: LiveWatch) => run(() => live.watch.store.settlements.pending());
-/** Allow each signal one turn for its notice and one after the notice has been visible for five seconds. */
+/** One turn for the notice, one for deletion and at most three for Discord to reflect the deletion. */
 const settleAll = async (live: LiveWatch) => {
   const pending = await pendingSignals(live);
-  for (let turn = 0; turn < pending.length * 2; turn++) {
+  for (let turn = 0; turn < pending.length * 5; turn++) {
     if ((await run(() => live.watch.store.settlements.pending(live.now()))).length === 0) live.advance(5);
     await settleTurn(live);
     if ((await pendingSignals(live)).length === 0) return;
@@ -1983,7 +1983,12 @@ test.each(['retry', 'lost', 'reopened', 'other owner', 'new like', 'thread hidde
     on: r => r.method === 'GET' && r.url.endsWith(`/channels/${thread}`),
     does: { answer: () => Response.json({ code: 10003, message: 'Unknown Channel' }, { status: 404 }) },
   });
+  const before = restarted.now();
   await settleAll(restarted);
+  if (scenario === 'thread hidden') {
+    expect(restarted.now() - before).toBe(15);
+    expect(signals(current.folder)[0]?.outcome).toContain('the thread still appears attached');
+  }
   expect(discord.requests.filter((r) => r.method === 'PATCH')).toHaveLength(1);
   expect(discord.requests.filter(deleting(thread))).toHaveLength(scenario === 'retry' ? 2 : 1);
   expect(discord.channels.has(thread)).toBe(!['lost', 'retry'].includes(scenario));
@@ -1994,6 +1999,48 @@ test.each(['retry', 'lost', 'reopened', 'other owner', 'new like', 'thread hidde
   } else {
     expect(discord.message(thread)?.author.id).toBe(ALEX.id);
     expect(discord.requests.filter(deletingStarter(thread))).toHaveLength(0);
+  }
+}, 60_000);
+
+test.each(['stale thread', 'stale starter flag', 'replacement thread'])('the watch rechecks deletion without repeating it after a %s', async (scenario) => {
+  const { discord, current, thread } = await readyToSettle();
+  const original = discord.channels.get(thread)!;
+  const starter = discord.message(thread)!;
+  const start = discord.requests.length;
+  // Only the first read after a successful thread DELETE still shows the previous association.
+  discord.faults.push(scenario === 'stale thread' ? {
+    on: r => !discord.channels.has(thread) && r.method === 'GET' && r.url.endsWith(`/channels/${thread}`),
+    does: { answer: () => Response.json({ ...original.channel, last_message_id: original.messages.at(-1)!.id }) },
+  } : {
+    on: r => !discord.channels.has(thread) && r.method === 'GET' && r.url.endsWith(`/channels/${CHANNEL.id}/messages/${thread}`),
+    does: { answer: () => Response.json({ ...starter, flags: 1 << 5 }) },
+  });
+  await afterNotice(current);
+  expect(discord.channels.has(thread)).toBe(false);
+  expect(discord.message(thread)).toBe(starter);
+  expect(await pendingSignals(current)).toHaveLength(1);
+  expect(discord.requests.filter(deletingStarter(thread))).toHaveLength(0);
+  if (scenario === 'replacement thread') {
+    discord.channels.set(thread, { channel: { ...original.channel, thread_metadata: {
+      ...original.channel.thread_metadata, archived: false, archive_timestamp: '2026-12-15T10:00:09Z',
+    } }, messages: [] });
+    discord.say({ channel: thread, text: 'A new discussion on this message.' });
+  }
+  current.advance(4);
+  expect(await run(() => current.watch.store.settlements.pending(current.now()))).toEqual([]);
+  current.advance(1);
+  await settleTurn(current);
+  expect(await pendingSignals(current)).toEqual([]);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(
+    scenario === 'replacement thread' ? ['POST', 'PATCH', 'DELETE'] : ['POST', 'PATCH', 'DELETE', 'DELETE']);
+  expect(discord.requests.filter(deleting(thread))).toHaveLength(1);
+  if (scenario === 'replacement thread') {
+    expect(discord.messagesIn(thread).at(-1)?.content).toBe('A new discussion on this message.');
+    expect(discord.message(thread)).toBe(starter);
+    expect(signals(current.folder)[0]?.outcome).not.toBe(removed);
+  } else {
+    expect(discord.message(thread)).toBeUndefined();
+    expect(signals(current.folder)[0]?.outcome).toBe(removed);
   }
 }, 60_000);
 

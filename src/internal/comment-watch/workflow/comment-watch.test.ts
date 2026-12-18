@@ -135,6 +135,31 @@ test('one authenticated Docs wake survives duplicate delivery and restart withou
   expect(told.keys()).toHaveLength(1);
 }, 30000);
 
+test('a lost Docs response and a stale read across restart do not create a second eyes reply', async () => {
+  const place = docPlace();
+  place.doc.everyRead = 1000;
+  const folder = folderFor();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [place.source()] });
+  const watch = await start();
+  await find(folder, watch);
+  place.service.faults.push({ on: place.isEyes, does: 'lost' });
+  const thread = place.doc.comment({ tab: 't.1', text: '@clanker check the sources' });
+  await find(folder, watch);
+  await deliver(watch);
+  expect(thread.replies).toHaveLength(1);
+  await stop(watch);
+  const receipt = thread.replies.pop()!;
+  const restarted = await start();
+  await find(folder, restarted);
+  expect(thread.replies).toHaveLength(0);
+  thread.replies.push(receipt);
+  place.doc.now += 61000;
+  await find(folder, restarted);
+  expect(thread.replies).toEqual([receipt]);
+  expect(told.keys()).toHaveLength(1);
+}, 30000);
+
 test('Docs reminders skip answered legacy comments and closed discussions before starting a run', async () => {
   const place = docPlace();
   const source = place.source();

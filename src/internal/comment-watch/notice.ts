@@ -24,7 +24,8 @@ export const watches = (source: ICommentSource, event: CommentNotice) => {
 export interface Pickup {
   readonly notice: CommentNotice;
   readonly eligible: (key: string, post: string) => boolean;
-  readonly claimReply?: (thread: string, windowMs: number) => boolean;
+  readonly claimReply?: (thread: string, atMs: number, windowMs: number) => boolean;
+  readonly releaseReply?: (thread: string) => void;
   /** Capture the request time immediately. Commit it only when the provider confirms the receipt. */
   readonly requested: (key: string, messageAt: number) => () => void;
 }

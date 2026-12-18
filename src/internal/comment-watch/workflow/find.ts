@@ -40,10 +40,12 @@ export const defineFind = (deps: {
     const cursor = yield* deps.store.cursorOf(source.id);
     // A push cannot establish a first-watch boundary or replace the initial listing.
     if (notice && Option.isNone(cursor)) return empty;
-    const claimReply = (thread: string, windowMs: number) => deps.store.claimReceipt({ source: source.id, thread, at: deps.now(), windowMs });
+    const claimReply = (thread: string, atMs: number, windowMs: number) =>
+      deps.store.claimReceipt({ source: source.id, thread, at: atMs / 1000, windowMs });
+    const releaseReply = (thread: string) => deps.store.releaseReceipt(source.id, thread);
     let matched: string | undefined;
     const pickup: Pickup | undefined = notice && {
-      notice, claimReply,
+      notice, claimReply, releaseReply,
       eligible: (key, post) => {
         matched = key;
         return !deps.store.known(key) && !deps.store.postedHere({ source: source.id, post });
@@ -66,7 +68,7 @@ export const defineFind = (deps: {
     const { shown } = yield* Effect.all({
       shown: Effect.gen(() => source.showReceived({
         isQueued: (key) => deps.store.isQueued(key), isAnswered: (key) => deps.store.isAnswered(key),
-        timing: { now: deps.now, claimReply, record: (read) => deps.store.recordRead(read) },
+        timing: { now: deps.now, claimReply, releaseReply, record: (read) => deps.store.recordRead(read) },
       })),
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });

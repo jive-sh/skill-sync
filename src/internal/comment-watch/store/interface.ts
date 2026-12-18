@@ -210,6 +210,7 @@ export interface ICommentStore {
   processed(id: string): boolean;
   known(key: string): boolean;
   claimReceipt(input: { source: string; thread: string; at: number; windowMs: number }): boolean;
+  releaseReceipt(source: string, thread: string): void;
   earlyRead(read: CommentRead): void;
   recordRead(read: CommentRead): Effect.fn.Return<void, WatchStoreError>;
   /** A source's listing failed: `why` for a record, `plain` for a person. Gives whether it had been working until now. */

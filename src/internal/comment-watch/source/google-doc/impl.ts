@@ -134,12 +134,15 @@ export class GoogleDocSource implements ICommentSource {
         if (pickup && !plan && (pickup.notice.post === post.postId || (post === thread.headPost && pickup.notice.post === thread.commentId)) &&
             pickup.eligible(key, id) && !posts.slice(i + 1).some(p => p.author?.me && isEyes(p.content ?? '')) &&
             !this.justShown.isRecent({ item: thread.commentId, now: this.now() }) &&
-            pickup.claimReply?.(thread.commentId, READS_SHOW_A_POST_AFTER_MS) !== false) {
+            pickup.claimReply?.(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS) !== false) {
           this.justShown.mark({ item: thread.commentId, now: this.now() });
           const confirmed = pickup.requested(key, post.createTime ? created(post.createTime) : pickup.notice.createdAt ?? NaN);
           const result = yield* Effect.result(Effect.gen(() => this.batch({ requests: [{ addCommentReply: { commentId: thread.commentId, post: { content: EYES_REPLY } } }] })));
           if (Result.isSuccess(result)) confirmed();
-          else if (result.failure._tag !== 'ServiceUnavailable') this.justShown.forget(thread.commentId);
+          else if (result.failure._tag !== 'ServiceUnavailable') {
+            this.justShown.forget(thread.commentId);
+            pickup.releaseReply?.(thread.commentId);
+          }
         }
         events.push({ before: false, conversation: thread.commentId, event: {
           key, post: id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment', title: title(tab), where: thread.plainTextQuote ?? null,
@@ -236,7 +239,7 @@ export class GoogleDocSource implements ICommentSource {
       const needed = new Set(waiting.map((w) => eyes.find((e) => e > w)));
       for (const e of eyes.filter((i) => !needed.has(i) && posts[i] !== thread.headPost)) yield* tried('👀 could not be deleted', { requests: [{ deleteCommentReply: { commentId: thread.commentId, postId: posts[e]!.postId } }] });
       if (!needed.has(undefined) || this.justShown.isRecent({ item: thread.commentId, now: this.now() }) ||
-          timing?.claimReply?.(thread.commentId, READS_SHOW_A_POST_AFTER_MS) === false) continue;
+          timing?.claimReply?.(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS) === false) continue;
       this.justShown.mark({ item: thread.commentId, now: this.now() });
       const eyesAt = timing?.now();
       const failure = yield* tried('👀 could not be posted', { requests: [{ addCommentReply: { commentId: thread.commentId, post: { content: EYES_REPLY } } }] });
@@ -249,7 +252,10 @@ export class GoogleDocSource implements ICommentSource {
         }
       }
       // It was not posted: nothing to wait for.
-      if (failure === 'Refused' || failure === 'SignInExpired') this.justShown.forget(thread.commentId);
+      if (failure === 'Refused' || failure === 'SignInExpired') {
+        this.justShown.forget(thread.commentId);
+        timing?.releaseReply?.(thread.commentId);
+      }
     }
     return { changed, failed };
   }

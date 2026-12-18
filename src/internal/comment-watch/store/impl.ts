@@ -483,6 +483,10 @@ export class SqliteCommentStore implements ICommentStore {
       .run(source, thread, at + windowMs / 1000, at).changes === 1;
   }
 
+  releaseReceipt(source: string, thread: string) {
+    this.db.query('DELETE FROM comment_receipt_attempts WHERE source = ? AND thread = ?').run(source, thread);
+  }
+
   processed(id: string) { return this.sql.processed.get(id) !== null; }
 
   earlyRead({ key, messageAt, eyesAt }: CommentRead) {

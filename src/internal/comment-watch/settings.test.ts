@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { changeSettings, changedSettings, decodeSettings, readSettings, type CommentWatchSettings } from './settings';
 import { pageOfLink } from './source/confluence-page/settings';
-import { channelOfLink } from './source/discord-channel/settings';
+import { channelOfLink, isDiscordChannel } from './source/discord-channel/settings';
 import { isSlackChannel } from './source/slack-channel/settings';
 
 const doc = { kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['print-token', '--for', 'it'] };
@@ -169,13 +169,16 @@ describe('watching and unwatching a Discord channel', () => {
   const none: CommentWatchSettings = { tag: 'clanker', sources: [doc] as never };
   test('watching adds it, the same again changes nothing, and another project takes it over', () => {
     const one = changedSettings(none, { action: 'watch', kind: 'channel', channel: '1', project: 'p' });
-    expect(one.sources).toEqual([doc, { kind: 'discord-channel', channel: '1', project: 'p' }] as never);
+    const watched = one.sources.find(isDiscordChannel)!;
+    expect(watched).toEqual({ kind: 'discord-channel', channel: '1', project: 'p', watchId: expect.any(String) });
     expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1', project: 'p' })).toBe(one);
-    expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1', project: 'q' }).sources).toEqual([doc, { kind: 'discord-channel', channel: '1', project: 'q' }] as never);
+    expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1', project: 'q' }).sources).toEqual([doc, { ...watched, project: 'q' }] as never);
+    const off = changedSettings(one, { action: 'unwatch', kind: 'channel', channel: '1' });
+    expect(changedSettings(off, { action: 'watch', kind: 'channel', channel: '1', project: 'p' }).sources.find(isDiscordChannel)!.watchId).not.toBe(watched.watchId);
   });
   test('unwatching takes it out, and one not watched changes nothing', () => {
     const two = changedSettings(changedSettings(none, { action: 'watch', kind: 'channel', channel: '1', project: 'p' }), { action: 'watch', kind: 'channel', channel: '2', project: 'p' });
-    expect(changedSettings(two, { action: 'unwatch', kind: 'channel', channel: '1' }).sources).toEqual([doc, { kind: 'discord-channel', channel: '2', project: 'p' }] as never);
+    expect(changedSettings(two, { action: 'unwatch', kind: 'channel', channel: '1' }).sources).toEqual([doc, two.sources[2]] as never);
     expect(changedSettings(two, { action: 'unwatch', kind: 'channel', channel: '3' })).toBe(two);
   });
   test('a watch change is saved in the file, beside what is there', () => {
@@ -183,7 +186,7 @@ describe('watching and unwatching a Discord channel', () => {
     const file = path.join(root, 'channels.json');
     fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', commentWatch: { sources: [doc] } }), { mode: 0o600 });
     expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'channel', channel: '1582289554248048710', project: 'p' }))).toBe(true);
-    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch.sources).toEqual([doc, { kind: 'discord-channel', channel: '1582289554248048710', project: 'p' }]);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch.sources).toEqual([doc, { kind: 'discord-channel', channel: '1582289554248048710', project: 'p', watchId: expect.any(String) }]);
     expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'channel', channel: 'general', project: 'p' }))))).toBe(true);
   });
 });

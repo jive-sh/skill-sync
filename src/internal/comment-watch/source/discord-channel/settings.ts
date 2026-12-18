@@ -12,6 +12,7 @@ export const DiscordChannelSettings = Schema.Struct({
   kind: Schema.Literal('discord-channel'),
   channel: Snowflake,
   project: Project,
+  watchId: Schema.optionalKey(Schema.NonEmptyString),
 });
 export type DiscordChannelSettings = typeof DiscordChannelSettings.Type;
 

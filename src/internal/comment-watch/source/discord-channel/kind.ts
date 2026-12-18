@@ -1,5 +1,6 @@
 /** DISCORD CHANNELS AS A KIND OF PLACE: its settings entries, its source, its watch changes and how `skill-sync watching` shows it. */
 import { Effect, Schema, SchemaIssue } from 'effect';
+import { randomUUID } from 'node:crypto';
 import { entryState, readState } from '../../watching';
 import type { ISourceKind } from '../kind';
 import { DiscordApi } from './api';
@@ -24,9 +25,11 @@ export const discordChannelKind: ISourceKind = {
     const current = sources.filter(isDiscordChannel).find((s) => s.channel === change.channel);
     if (change.action === 'unwatch') return current === undefined ? settings : { ...settings, sources: sources.filter((s) => s !== current) };
     if (current?.project === change.project) return settings;
-    const entry = { kind: 'discord-channel', channel: change.channel, project: change.project } as const;
-    // Watched already: from now on it is answered by the project named now.
-    return { ...settings, sources: current === undefined ? [...sources, entry] : sources.map((s) => (s === current ? entry : s)) };
+    // Unwatching the last channel stops the source before it can forget its cursor.
+    if (!current) return { ...settings, sources: [...sources, {
+      kind: 'discord-channel', channel: change.channel, project: change.project, watchId: randomUUID(),
+    }] };
+    return { ...settings, sources: sources.map((s) => s === current ? { ...current, project: change.project } : s) };
   },
   watched: (p) => {
     const threads = p.entries.find((e) => e.id === 'threads');

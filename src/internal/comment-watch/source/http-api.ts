@@ -41,6 +41,7 @@ export class HttpApi {
   private readonly answers = new Map<string, { readonly etag: string; readonly json: unknown; readonly headers: Answer<unknown>['headers'] }>();
 
   constructor(private readonly input: {
+    readonly privateContent?: boolean;
     readonly service: string;
     /** The only origin the token is ever sent to. */
     readonly origin: string;
@@ -104,7 +105,7 @@ export class HttpApi {
         yield* Effect.sleep(`${Math.ceil(wait * 1000)} millis`);
         continue;
       }
-      const failure = failureOf({ service, status: response.status, headers: response.headers, text: yield* Effect.orElseSucceed(response.text, () => '') });
+      const failure = failureOf({ service, status: response.status, headers: response.headers, text: this.input.privateContent ? '' : yield* Effect.orElseSucceed(response.text, () => '') });
       if (!retry || failure._tag !== 'SignInExpired' || fresh) return yield* Effect.fail(failure);
       fresh = true;
     }
@@ -120,7 +121,7 @@ export class HttpApi {
   }
 
   private *decoded<A>(answer: { readonly json: unknown; readonly headers: Answer<A>['headers'] }, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
-    const body = yield* Effect.mapError(Schema.decodeUnknownEffect(schema)(answer.json), (e) => new ServiceUnavailable({ service: this.input.service, reason: `an answer of a shape this version does not know: ${e.message.slice(0, 300)}`, plain: `${this.input.service} answered in a way this version doesn't know` }));
+    const body = yield* Effect.mapError(Schema.decodeUnknownEffect(schema)(answer.json), (e) => new ServiceUnavailable({ service: this.input.service, reason: this.input.privateContent ? 'unrecognized response' : `an answer of a shape this version does not know: ${e.message.slice(0, 300)}`, plain: `${this.input.service} answered in a way this version doesn't know` }));
     return { body, headers: answer.headers };
   }
 }

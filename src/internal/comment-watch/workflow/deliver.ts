@@ -91,7 +91,7 @@ export const defineDeliver = (deps: DispatchServices & {
     const items = yield* store.deliveryEvents(id);
     const stale = new Set<string>();
     for (const event of items) {
-      if (event.source !== 'slack') continue;
+      if (event.source !== 'slack' && !event.source.startsWith('project:')) continue;
       const source = deps.sources.find((s) => s.id === event.source);
       if (event.withdrawn || !source?.authorize) { stale.add(event.key); continue; }
       const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));

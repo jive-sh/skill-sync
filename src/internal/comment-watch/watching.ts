@@ -119,7 +119,7 @@ export interface WatchedSlackChannel extends ReadState {
   readonly name: string | null;
   readonly link: string;
 }
-export type WatchedPlace = WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
+export type WatchedPlace = (ReadState & { readonly kind: 'project'; readonly link: string; readonly name: string | null; readonly project: string }) | WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
 /** What the running daemon watches, or why it watches nothing. */
 export type Watching =
   | { readonly state: 'watching'; readonly places: ReadonlyArray<WatchedPlace> }

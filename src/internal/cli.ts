@@ -11,6 +11,7 @@ import type { WatchChange } from "./comment-watch/settings";
 import type { ListedSkill } from "./wire";
 import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
 import { channelOfLink } from "./comment-watch/source/discord-channel/settings";
+import { projectLink } from "./comment-watch/source/project/settings";
 import { slackChannelOfLink } from "./comment-watch/source/slack-channel/settings";
 import { watchingLines } from "./comment-watch/watched";
 import { DISPATCH_FLAG, dispatchAlwaysOn } from "./comment-watch/dispatch/experiment";
@@ -153,6 +154,15 @@ export const skillSync = Cli.make("skill-sync", {
         yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page, project });
       },
     }),
+    project: Cli.command({
+      description: "watch a Jira Cloud, Linear or GitHub project and send tagged comments to a T3 project",
+      *run({ args }) {
+        const [link, project] = args;
+        const normalized = projectLink(link ?? "");
+        if (normalized._tag === "None" || !project || args.length !== 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch project <Jira Cloud, Linear or GitHub project link> <T3 project id>", exitCode: 2 });
+        yield* runWatchChange({ action: "watch", kind: "project", link: normalized.value, project });
+      },
+    }),
     slack: Cli.command({
       description: "watch a Slack channel for messages that mention this machine's bot, in its threads too",
       *run({ args }) {
@@ -201,6 +211,18 @@ export const skillSync = Cli.make("skill-sync", {
         return /^\d+$/.test(page)
           ? watchCommand({ action: "unwatch", kind: "page", page })
           : Cli.command({ description: "not a page", *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
+      },
+    }),
+    project: Cli.choose({
+      description: "stop watching a Jira Cloud, Linear or GitHub project by link",
+      *choices() {
+        return (yield* placesForTab).flatMap((place) => place.kind === "project" ? [place.link] : []);
+      },
+      next: (link) => {
+        const normalized = projectLink(link);
+        return normalized._tag === "Some"
+          ? watchCommand({ action: "unwatch", kind: "project", link: normalized.value })
+          : Cli.command({ description: "invalid project link", *run() { return yield* new Cli.CliError({ message: "expected a Jira Cloud, Linear or GitHub project link", exitCode: 2 }); } });
       },
     }),
     slack: Cli.choose({
@@ -460,6 +482,7 @@ function watchCommand(change: WatchChange) {
 
 /** What a watch change names, in the words the command prints. */
 const changeTarget = (change: WatchChange): string => {
+  if (change.kind === "project") return change.link + (change.action === "watch" ? ", answered by project " + change.project : "");
   if (change.kind === "doc") return change.document;
   if (change.kind === "channel" || change.kind === "slack") return (change.kind === "slack" ? "Slack" : "Discord") + " channel " + change.channel + (change.action === "watch" ? ", answered by project " + change.project : "");
   if (change.kind === "pr") return change.repository + " by " + change.author + (change.action === "watch" ? ", passed on by project " + change.project : "");

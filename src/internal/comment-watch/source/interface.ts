@@ -11,7 +11,7 @@ import type { NamedPlace } from '../watching';
 /** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
 export const Target = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('pull request'), url: Schema.String }),
-  Schema.Struct({ kind: Schema.Literal('project'), id: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal('project'), id: Schema.String, partition: Schema.optionalKey(Schema.String) }),
 ]);
 export type Target = typeof Target.Type;
 

@@ -137,6 +137,10 @@ export class SqliteDispatch {
       },
       catch: () => new WatchStoreError({ reason: 'could not read conversation assignments' }),
     });
+    if (source.startsWith('project:')) {
+      for (const conversation of pending) choices.set(conversation, T3_VARIANT);
+      return choices;
+    }
     yield* Effect.forEach(pending, (conversation) => Effect.map(Effect.gen(() => experiment.assignmentOf(conversation)), (choice) => {
       choices.set(conversation, choice);
     }), { concurrency: 8 });

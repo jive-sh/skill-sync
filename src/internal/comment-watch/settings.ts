@@ -1,3 +1,4 @@
+import { ProjectWatchChange, type ProjectSettings } from './source/project/settings';
 /**
  * WHAT THIS MACHINE WATCHES, from `commentWatch` in `~/.jive/skill-sync.json`. The code knows kinds of sources and nothing
  * about any one of them: every Doc, repository, page, person and T3 project is named here, on the machine that watches them.
@@ -14,7 +15,7 @@ import { GoogleDocWatchChange, GoogleSignIn, type GoogleDocSettings } from './so
 import { SlackChannelWatchChange, type SlackChannelSettings } from './source/slack-channel/settings';
 import { KINDS } from './source/kinds';
 
-export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings;
+export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings | ProjectSettings;
 export interface CommentWatchSettings {
   /** The name that tags the agent wherever comments are watched, without its @. In Discord and Slack a mention of the bot tags it too. */
   readonly tag: string;
@@ -48,7 +49,7 @@ export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings
 });
 
 /** A change to what is watched, from a watch command: each kind's own. */
-export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members]);
+export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members, ...ProjectWatchChange.members]);
 export type WatchChange = typeof WatchChange.Type;
 
 const SettingsFile = Schema.Record(Schema.String, Schema.Unknown);

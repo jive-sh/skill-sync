@@ -1,4 +1,4 @@
-import type { Effect } from 'effect';
+import { Effect } from 'effect';
 import type { UploadedImage } from '../images';
 import { ServiceUnavailable, type PreparedReply, type SourceFailure, type ThreadPost, type ReplyPart } from '../source/interface';
 import type { ICommentStore, PartReceipt, Post, WatchStoreError } from '../store/interface';

@@ -102,7 +102,10 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<Delivery
       ...STYLE_GUIDE.map((rule) => `  - ${rule}`),
     ] : []),
     ...(events.some((e) => e.workerSource !== undefined) || sentBack.some(workerDraft) ? ['Use JSON for worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
-    `Write only your words in the file: the command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,
+    ...(asksForReplies || kinds.has('plan approved') || sentBack.length > 0 ? [
+      'For images, use JSON {"parts":[{"text":"- Your sentence."},{"path":"draft/image.png","alt":"What the image shows"}]}. Put disposable copies under ~/.jive/comment-watch/held/images/<reply key>/draft/ in a fresh private folder. For a verified worker report use this object inside "verified" and keep both required bullets.',
+    ] : []),
+    `For plain text, write only your words in the file. The command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,
     '',
     ...events.map(item),
     ...sentBack.map((sent, i) => sentBackItem(sent, events.length + i)),

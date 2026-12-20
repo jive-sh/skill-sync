@@ -1,6 +1,8 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
 import type { HistoryWindow, ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
+import type { SqliteImages } from './images';
+import type { ImagePlacement } from '../images';
 import type { WorkerReport } from '../worker';
 import type { Assignment } from '../dispatch/experiment';
 import type { Run } from './dispatch';
@@ -13,7 +15,7 @@ import type { KeptPlace } from '../watching';
  */
 export const THREAD_SHOWS_A_POST_AFTER_SECONDS = 60;
 
-export class WatchStoreError extends Data.TaggedError('WatchStoreError')<{ readonly reason: string }> {}
+export class WatchStoreError extends Data.TaggedError('WatchStoreError')<{ readonly reason: string; readonly imageRefusal?: string }> {}
 /** Different words of a reply kind the comment already has: they are not posted, and `plain` says so to the agent, naming that reply. */
 export class ReplyKindTaken extends Data.TaggedError('ReplyKindTaken')<{ readonly plain: string }> {}
 
@@ -188,6 +190,7 @@ export interface IProgressUpdates {
 }
 
 export interface ICommentStore {
+  readonly images: SqliteImages;
   readonly dispatch: {
     original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
     refuseDraft(input: { readonly delivery: string; readonly key: string; readonly reason: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
@@ -258,7 +261,7 @@ export interface ICommentStore {
    * kind, an answer, a plan and an addendum (a reaction, one reply of any kind), from whichever agent hands it over first:
    * different words of a kind it already has fail with `ReplyKindTaken`.
    */
-  addPost(input: { readonly key: string; readonly purpose: 'reply' | 'acknowledgement'; readonly text: string; readonly at: number; readonly threadTitle?: string }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
+  addPost(input: { readonly key: string; readonly purpose: 'reply' | 'acknowledgement'; readonly text: string; readonly at: number; readonly threadTitle?: string; readonly images?: ReadonlyArray<ImagePlacement> }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;

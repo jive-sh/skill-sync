@@ -83,7 +83,15 @@ export const defineFind = (deps: {
       })),
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });
-    return { queued: taken.length, notes: [...listing.notes, ...(shown.changed === 0 ? [] : [`${shown.changed} 👀 changed`]), ...shown.failed].map((n) => `${source.id}: ${n}`) };
+    const cleanup: string[] = [];
+    if (source.removeDeletedImage && !notice) {
+      for (const image of yield* deps.store.images.tracked(source.id)) {
+        const result = yield* Effect.result(Effect.gen(() => source.removeDeletedImage!(image)));
+        if (result._tag === 'Failure') cleanup.push(result.failure.plain);
+        else if (result.success) yield* deps.store.images.forget(image);
+      }
+    }
+    return { queued: taken.length, notes: [...listing.notes, ...cleanup, ...(shown.changed === 0 ? [] : [`${shown.changed} 👀 changed`]), ...shown.failed].map((n) => `${source.id}: ${n}`) };
   }));
 
   const receive = (notice: CommentNotice) => Effect.gen(function* () {

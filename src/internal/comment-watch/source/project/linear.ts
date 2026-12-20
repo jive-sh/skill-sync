@@ -1,4 +1,5 @@
 import { Effect, Schema } from 'effect';
+import { markdownImage, unavailableImages, type ImageProvider } from '../../images';
 import type { HttpApi } from '../http-api';
 import type { SourceFailure, ThreadPost } from '../interface';
 import { denied, incomplete, PageInfo, type Comment, type Member, type Membership, type Project, type Ticket } from './interface';
@@ -48,7 +49,7 @@ const comment = (c: typeof Posted.Type, viewer: string): Comment => ({
 
 export class LinearProject implements Project {
   readonly namespace = 'linear';
-  constructor(private readonly link: URL, private readonly api: HttpApi) {}
+  constructor(private readonly link: URL, private readonly api: HttpApi, private readonly assets?: HttpApi) {}
 
   private *request<A>(query: string, variables: object, schema: Schema.Codec<A, unknown>): Effect.fn.Return<A, SourceFailure> {
     const { body } = yield* this.api.send({ method: 'POST', url: 'https://api.linear.app/graphql', body: { query, variables }, retry: false },
@@ -128,12 +129,50 @@ export class LinearProject implements Project {
         });
         const joinedAt = yield* this.latestMove(member.id, membership.project);
         return { ...(joinedAt === undefined ? {} : { joinedAt }), title: `${issue.identifier} ${issue.title}`, description: issue.description ?? '', comments,
+          images: original => this.images(issue.sharedAccess.isShared || !!original.location || !!roots.get(original.thread)?.documentContentId),
           post: (original, text) => this.reply({ issue: issue.id, viewer: viewer.id, original, text, document: roots.get(original.thread)!.documentContentId }) };
       }
       if (!endCursor || seen.has(endCursor)) return yield* Effect.fail(incomplete(service));
       seen.add(endCursor);
       after = endCursor;
     }
+  }
+
+  private *images(shared: boolean): Effect.fn.Return<ImageProvider, SourceFailure> {
+    const project = this;
+    const assets = this.assets;
+    if (!assets || shared) return yield* Effect.fail(unavailableImages('Linear images need an unshared issue and private Linear storage.'));
+    return {
+      *upload(image, receipt) {
+        if (receipt.previous) {
+          if (!receipt.previous.startsWith('pending:')) return receipt.previous;
+          const remote = receipt.previous.slice('pending:'.length);
+          const found = yield* Effect.result(Effect.gen(() => assets.verifyFile(remote, image.bytes)));
+          if (found._tag === 'Success') return remote;
+          if (found.failure._tag !== 'Refused' || found.failure.status !== 404) return yield* Effect.fail(found.failure);
+        }
+        const { fileUpload } = yield* project.request(
+          'mutation ReplyImage($type:String!,$name:String!,$size:Int!){fileUpload(contentType:$type,filename:$name,size:$size){success uploadFile{uploadUrl assetUrl headers{key value}}}}',
+          { type: image.mime, name: image.name, size: image.bytes.length },
+          Schema.Struct({ fileUpload: Schema.Struct({ success: Schema.Boolean, uploadFile: Schema.Struct({
+            assetUrl: Schema.String, uploadUrl: Schema.String, headers: Schema.Array(Schema.Struct({ key: Schema.String, value: Schema.String })),
+          }) }) }));
+        const { assetUrl, uploadUrl, headers } = fileUpload.uploadFile;
+        const url = URL.parse(uploadUrl);
+        if (!fileUpload.success || !/^https:\/\/uploads\.linear\.app\/[\w./%-]+$/.test(assetUrl) ||
+          !url || url.protocol !== 'https:' || url.username || url.password || url.port ||
+          !(url.hostname === 'storage.googleapis.com' || url.hostname.endsWith('.storage.googleapis.com') || url.hostname === 'uploads.linear.app') ||
+          headers.some(h => !/^(?:content-type|x-goog-[\w-]+)$/i.test(h.key) || /acl/i.test(h.key) && h.value !== 'private')) {
+          return yield* Effect.fail(unavailableImages('Linear returned an unsafe image upload destination.'));
+        }
+        yield* receipt.save('pending:' + assetUrl);
+        yield* project.api.sendFile({ method: 'PUT', url: uploadUrl, bytes: image.bytes, mime: image.mime,
+          headers: Object.fromEntries(headers.map(h => [h.key, h.value])) });
+        return assetUrl;
+      },
+      reference: markdownImage,
+      *verify(image) { yield* assets.verifyFile(image.remote, image.bytes); },
+    };
   }
 
   private *reply(input: { issue: string; viewer: string; original: Comment; text: string; document: string | null }): Effect.fn.Return<ThreadPost, SourceFailure> {

@@ -582,6 +582,64 @@ test.each([
   expect(jev.asked).toEqual([text]);
 }, 60_000);
 
+test('Discord checks Attach Files in the parent before starting an illustrated reply', async () => {
+  const discord = new FakeDiscord();
+  const source = sourceOn(discord);
+  const baseline = await list(source, null);
+  const id = discord.say({ text: '<@' + BOT.id + '> show the gate' });
+  const found = await list(source, baseline.cursor);
+  const target = found.events.find(row => row.event.post === id)!.event;
+  without(discord, DISCORD_PERMISSION.ATTACH_FILES);
+  const result = await Effect.runPromise(Effect.result(Effect.gen(() => source.images(target))));
+  expect(result._tag === 'Failure' && result.failure.plain).toContain('Attach Files');
+  expect(discord.posted).toHaveLength(0);
+  expect(discord.channels.has(id)).toBe(false);
+});
+
+test('Discord recovers a lost image receipt across restart, verifies the whole reply, then releases only its files', async () => {
+  const discord = new FakeDiscord();
+  const jev = new FakeJev();
+  let seconds = 3;
+  const now = () => messageTime + seconds;
+  const folder = scratch('image-retry');
+  const { watch, source, told, find } = await watching(discord, jev, folder, now);
+  const asked = discord.say({ text: '<@' + BOT.id + '> show the gate' });
+  await find();
+  await until('dispatch', () => told.keys().length === 1);
+  await idle(watch, 'Deliver comments');
+  const key = told.keys()[0]!;
+  const directory = path.join(folder, 'held', 'images', key, 'example');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  for (const name of ['gate.png', 'step.png', 'unrelated.png']) fs.writeFileSync(path.join(directory, name), png);
+  const text = JSON.stringify({ parts: [
+    { text: '- A gate is a diamond.' }, { path: 'example/gate.png', alt: 'A diamond' },
+    { text: '- A step is a rounded box.' }, { path: 'example/step.png', alt: 'A rounded rectangle' },
+  ] });
+  const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
+  expect(result).toHaveProperty('id');
+  discord.faults.push({ on: r => r.method === 'POST' && r.url.endsWith('/messages'), does: 'lost' });
+  await watch.post();
+  await until('interrupted image post', () => stepRecords(folder, 'Post').length > 0);
+  await idle(watch, 'Post reply');
+  expect(discord.posted).toHaveLength(1);
+  expect(fs.readdirSync(directory).sort()).toEqual(['gate.png', 'step.png', 'unrelated.png']);
+  open.splice(open.indexOf(watch), 1);
+  await watch.stop();
+  seconds += 90;
+  const restarted = await watching(discord, jev, folder, now);
+  const made = await restarted.reply(key, text);
+  expect(made).toEqual({ posted: 'https://discord.com/channels/' + GUILD + '/' + asked + '/' + discord.posted[0]!.id });
+  expect(await restarted.reply(key, text)).toEqual(made);
+  expect(discord.posted).toHaveLength(2);
+  const replies = discord.posted.map(post => discord.message(post.id)!);
+  expect(replies.map(m => m.attachments?.[0]?.description)).toEqual(['A diamond', 'A rounded rectangle']);
+  expect(replies[0]!.content).toBe('🤖: - A gate is a diamond.');
+  expect(replies[1]!.content).toStartWith('- A step is a rounded box.');
+  expect(fs.readdirSync(directory)).toEqual(['unrelated.png']);
+  expect(jev.asked).toEqual(['- A gate is a diamond.\n- A step is a rounded box.']);
+}, 60_000);
+
 test.each([false, true])('an upgrade recognizes a lost 0.31.21 receipt without reposting, multipart: %s', async (multipart) => {
   const discord = new FakeDiscord();
   const jev = new FakeJev();
@@ -796,7 +854,7 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   await watch.stop();
 
   discord.permissions = new URL(discordInviteLink(BOT.id)).searchParams.get('permissions')!;
-  expect(discord.permissions).toBe('326417591360');
+  expect(discord.permissions).toBe('326417624128');
   discord.channels.set(refused, { channel: { id: refused, type: 11, guild_id: GUILD, parent_id: CHANNEL.id, owner_id: BOT.id, name: 'test' }, messages: [] });
   const restarted = await watching(discord, jev, folder);
   expect([...discord.message(refused)!.bot_reactions]).toEqual(['👀']);
@@ -1200,6 +1258,26 @@ const approvedThread = async (input: { otherRequestBeforeClaim?: boolean; thread
   expect(await current.reply(approval, workerStatus({ threadTitle: input.threadTitle }))).toHaveProperty('posted');
   return { discord, current, thread, plan, approval };
 };
+
+test('a verified worker report attaches the gate and step to the same Done and preserves its evidence', async () => {
+  const { discord, current, approval } = await approvedThread();
+  const folder = path.join(current.folder, 'held', 'images', approval, 'icons');
+  fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  for (const name of ['gate.png', 'step.png']) fs.writeFileSync(path.join(folder, name), png);
+  const [done, checks] = evidence('I added image replies.').split('\n');
+  const body = JSON.stringify({ ...JSON.parse(completion('I added image replies.')), verified: { parts: [
+    { text: done }, { text: checks }, { path: 'icons/gate.png', alt: 'Decision gate' }, { path: 'icons/step.png', alt: 'Model step' },
+  ] } });
+  const posted = await current.reply(approval, body);
+  expect(posted).toHaveProperty('posted');
+  expect(await current.reply(approval, body)).toEqual(posted);
+  const message = discord.message(discord.posted.at(-1)!.id)!;
+  expect(message.content).toContain(evidence('I added image replies.'));
+  expect(message.attachments?.map(a => a.description)).toEqual(['Decision gate', 'Model step']);
+  expect(rows(current.folder, 'SELECT post FROM comment_completions')).toEqual([{ post: message.id }]);
+  expect(fs.existsSync(folder)).toBe(false);
+}, 60_000);
 
 const review = async (live: Awaited<ReturnType<typeof watching>>, step = 'Rename thread') => {
   const before = stepRecords(live.folder, step).length;

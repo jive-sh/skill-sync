@@ -1,5 +1,6 @@
 /** Slack shares Find, Deliver and Post with the other comment sources. Only Slack's history and message format live here. */
 import { Effect, Option, Result, Schema } from 'effect';
+import type { ImageProvider, UploadedImage } from '../../images';
 import { keyOf } from '../../key';
 import { ordinaryRequest, type Pickup } from '../../notice';
 import { isPlan } from '../../protocol';
@@ -9,7 +10,7 @@ import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
-import { Timestamp, postedText, type Bot, type Message, type SlackApi } from './api';
+import { Timestamp, postedFiles, postedText, type Bot, type Message, type SlackApi } from './api';
 import { conversation, wordsOf, emojiOf, humanMessage, isForTheBot, mine, planBlockId } from './messages';
 import { ChannelId, type SlackChannelSettings } from './settings';
 
@@ -358,13 +359,19 @@ export class SlackChannelSource implements ICommentSource {
     }));
     return messages.filter((message) => message.ts >= ref.message).map((message) => ({
       post: postId({ ...ref, message: message.ts }), author: message.user ?? 'bot', text: postedText(message),
+      ...(postedFiles(message).length ? { files: postedFiles(message) } : {}),
       url: link({ bot, channel: ref.channel, message: message.ts }), mine: mine({ bot, message }),
     }));
   }
 
-  *reply(event: Pick<SourceEvent, 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
+  *images(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
+    const { ref } = yield* this.where(event);
+    return this.api.images(ref.channel);
+  }
+
+  *reply(event: Pick<SourceEvent, 'ref'>, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure> {
     const { bot, ref } = yield* this.where(event);
-    const message = yield* this.api.post({ channel: ref.channel, root: ref.root, text,
+    const message = yield* this.api.post({ channel: ref.channel, root: ref.root, text, ...(images ? { images } : {}),
       ...(isPlan(text) ? { planId: planBlockId({ ...ref, request: ref.message, text }) } : {}) });
     return { post: postId({ ...ref, message }), author: bot.name, text, mine: true, url: link({ bot, channel: ref.channel, message }) };
   }

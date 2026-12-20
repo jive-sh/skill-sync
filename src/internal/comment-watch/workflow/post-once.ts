@@ -10,6 +10,7 @@ import { Effect, Option, pipe, Schema } from 'effect';
 import { holdsAcknowledgementLine, sameWords } from '../protocol';
 import { ServiceUnavailable, type ICommentSource, type Refused, type SignInExpired } from '../source/interface';
 import type { ICommentStore, WatchStoreError } from '../store/interface';
+import { positioned, unavailableImages, unsupported, type UploadedImage } from '../images';
 import { postParts } from './post-parts';
 import { timingFooter } from './reply-timing';
 
@@ -21,9 +22,16 @@ const held = (why: string): Made => ({ outcome: 'held', post: '', url: '', why }
 /** Makes a post, or finds it made. */
 export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>; readonly store: ICommentStore; readonly now: () => number }) => (id: string): Effect.Effect<Made, OutsideServiceUnavailable | WatchStoreError> => {
   const { store, now } = deps;
-  const refused = (why: string) => Effect.as(Effect.gen(() => store.recordRefused({ id, why })), { outcome: 'refused' as const, post: '', url: '', why });
+  const refused = (why: string) => Effect.gen(function* (): Effect.fn.Return<Made, OutsideServiceUnavailable | WatchStoreError> {
+    // A refusal after a confirmed send must not release the reply for an unrelated draft.
+    if (yield* store.images.hasDeliveredPart(id)) {
+      return yield* Effect.fail(new OutsideServiceUnavailable({ service: 'Reply images', reason: 'Part of the reply was posted. ' + why }));
+    }
+    yield* store.recordRefused({ id, why });
+    return { outcome: 'refused', post: '', url: '', why };
+  });
 
-  const make = Effect.gen(function* (): Effect.fn.Return<Made, SignInExpired | ServiceUnavailable | Refused | WatchStoreError> {
+  const make = Effect.gen(function* (): Effect.fn.Return<Made, OutsideServiceUnavailable | SignInExpired | ServiceUnavailable | Refused | WatchStoreError> {
     const post = yield* store.post({ id, now: now() });
     if (Option.isSome(post.posted)) return { outcome: 'already there', ...post.posted.value, why: 'it was recorded as posted' };
     if (post.refused !== null) return { outcome: 'refused', post: '', url: '', why: post.refused };
@@ -35,11 +43,57 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     if (post.mayHaveJustLanded) return held('it was tried a moment ago, and its conversation may not show it yet');
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;
+    const images = yield* store.images.load(id, post.event.key);
+    if (images.length && source.authorize) yield* source.authorize(post.event);
     const posts = yield* source.thread(post.event);
+    const provider = images.length && source.images ? yield* source.images(post.event) : undefined;
+    if (images.length && !provider) return yield* refused(unsupported);
     const prepared = post.timed && source.prepareTimedReply !== undefined
       ? yield* source.prepareTimedReply(post.event) : undefined;
     const maybeTiming = prepared === undefined ? Option.none() : yield* store.replyTiming({ id, at: now() });
     const footer = Option.isSome(maybeTiming) ? `\n\n${timingFooter(maybeTiming.value)}` : '';
+    if (provider) {
+      const uploaded: UploadedImage[] = [];
+      for (const [slot, image] of images.entries()) {
+        const receipt = yield* store.images.receipt(id, slot, image);
+        const remote = yield* provider.upload(image, receipt);
+        if (receipt.previous !== remote) yield* receipt.save(remote);
+        uploaded.push({ ...image, remote });
+      }
+      const ordered = positioned(post.text, uploaded);
+      const parts: string[] = [];
+      const files: UploadedImage[][] = [];
+      if (prepared) {
+        // Discord shows attachments below their message, so finish each paragraph before starting the next.
+        for (const item of ordered) {
+          if (typeof item !== 'string') files.at(-1)!.push(item);
+          else for (const part of prepared.parts({ text: item, footer: '' })) {
+            parts.push(part);
+            files.push([]);
+          }
+        }
+        if (footer) {
+          const tail = prepared.parts({ text: parts.pop()!, footer });
+          parts.push(...tail);
+          if (tail.length > 1) files.push([]);
+        }
+      } else {
+        const reference = provider.reference;
+        const text = reference ? ordered.map(item => typeof item === 'string' ? item : reference(item)).join('\n') : post.text;
+        if (Option.isSome(source.maxPostBytes) && Buffer.byteLength(text) > source.maxPostBytes.value) {
+          return yield* Effect.fail(unavailableImages('The reply with its image links exceeds the destination limit.'));
+        }
+        parts.push(text);
+        files.push(reference ? [] : uploaded);
+      }
+      const { first, sent } = yield* postParts({ store, post, posts, parts, files, now,
+        filesThread: () => source.thread(post.event),
+        prepared: prepared ?? { parts: () => parts, send: text => source.reply(post.event, text, uploaded) },
+      });
+      for (const image of uploaded) yield* provider.verify(image);
+      yield* store.recordPosted({ id, post: first.post, url: first.url, at: now() });
+      return { outcome: sent ? 'posted' : 'already there', post: first.post, url: first.url, why: '' };
+    }
     if (prepared !== undefined && footer !== '') {
       const parts = prepared.parts({ text: post.text, footer });
       if (parts.length > 1) {

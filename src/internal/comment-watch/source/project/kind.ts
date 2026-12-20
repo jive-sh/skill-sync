@@ -24,10 +24,11 @@ const provider = (link: string, deps: SourceDeps) => {
     client, service: 'GitHub', origin: 'https://api.github.com', headers: { Accept: 'application/vnd.github+json' },
     scheme: 'Bearer', signIn: deps.signIn({ service: 'GitHub', command: ['gh', 'auth', 'token'] }), privateContent: true,
   }));
-  if (url.hostname === 'linear.app') return new LinearProject(url, new HttpApi({
-    client, service: 'Linear', origin: 'https://api.linear.app', headers: {}, scheme: 'Bearer', privateContent: true,
-    signIn: new FileSignIn({ service: 'Linear', requirePrivate: true, file: path.join(home, '.jive', 'comment-watch-linear-token'), missing: 'Linear needs a local OAuth access token' }),
-  }));
+  if (url.hostname === 'linear.app') {
+    const signIn = new FileSignIn({ service: 'Linear', requirePrivate: true, file: path.join(home, '.jive', 'comment-watch-linear-token'), missing: 'Linear needs a local OAuth access token' });
+    const api = (origin: string) => new HttpApi({ client, service: 'Linear', origin, headers: {}, scheme: 'Bearer', privateContent: true, signIn });
+    return new LinearProject(url, api('https://api.linear.app'), api('https://uploads.linear.app'));
+  }
   if (process.platform !== 'darwin') return new JiraProject(url, new JiraOAuth(url.origin, new HttpApi({
     client, service: 'Jira', origin: atlassian, headers: {}, scheme: 'Bearer', privateContent: true,
     signIn: new FileSignIn({ service: 'Jira', requirePrivate: true, file: path.join(home, '.jive', 'comment-watch-jira-token'), missing: 'Jira needs a private local OAuth access token' }),

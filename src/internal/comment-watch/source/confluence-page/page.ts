@@ -4,7 +4,7 @@
  * Pure: the requests are `impl.ts`'s.
  */
 import { Schema } from 'effect';
-import { storageToText } from './storage-text';
+import { storageImages, storageToText } from './storage-text';
 
 /** Where a thread is on the page: on text someone highlighted, or below the page. */
 export type Location = 'inline' | 'footer';
@@ -38,6 +38,7 @@ export const PageMeta = Schema.Struct({
 export type PageMeta = typeof PageMeta.Type;
 
 export interface PagePost {
+  readonly files?: ReturnType<typeof storageImages>;
   readonly id: string;
   readonly authorId: string;
   readonly text: string;
@@ -71,6 +72,7 @@ export const pageWebLink = (input: { readonly site: string; readonly page: PageM
 export const threadOf = (input: { readonly site: string; readonly location: Location; readonly root: Comment; readonly replies: ReadonlyArray<Comment>; readonly fallbackLink: string }): PageThread => {
   const post = (c: Comment): PagePost => ({
     ...(c.createdAt || c.version.number === 1 ? { createdAt: c.createdAt ?? c.version.createdAt } : {}),
+    ...(c.body.storage.value.includes('<ac:image') ? { files: storageImages(c.body.storage.value) } : {}),
     id: c.id, authorId: c.version.authorId, text: storageToText(c.body.storage.value), version: c.version.number,
     link: c._links.webui === undefined ? input.fallbackLink : `${input.site}/wiki${c._links.webui}`,
   });

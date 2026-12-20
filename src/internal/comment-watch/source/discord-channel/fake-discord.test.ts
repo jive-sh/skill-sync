@@ -28,7 +28,7 @@ export interface FakeMessage {
   channel_id: string;
   timestamp?: string | null;
   edited_timestamp?: string;
-  attachments?: ReadonlyArray<{ readonly id: string; readonly filename: string }>;
+  attachments?: ReadonlyArray<{ readonly id: string; readonly filename: string; readonly description?: string; readonly size?: number }>;
   type: number;
   content: string;
   author: { id: string; username: string; global_name: string | null; bot?: boolean };
@@ -215,11 +215,18 @@ export class FakeDiscord extends FakeService {
     }
     if (request.method === 'POST' && rest === '/messages') {
       if (found.channel.type === 11 && !this.allows(1n << 38n)) return json({ message: 'Missing Permissions', code: 50013 }, 403);
-      const body = await request.json() as { content: string; message_reference?: { message_id: string; fail_if_not_exists?: boolean }; allowed_mentions?: unknown };
+      const form = request.headers.get('content-type')?.startsWith('multipart/form-data') ? await request.formData() : undefined;
+      const body = (form ? JSON.parse(String(form.get('payload_json'))) : await request.json()) as {
+        attachments?: Array<{ id: number; filename: string; description: string }>; content: string; message_reference?: { message_id: string; fail_if_not_exists?: boolean }; allowed_mentions?: unknown };
       if (body.content.length > 2000) return json({ message: 'Invalid Form Body', code: 50035 }, 400);
       const to = body.message_reference?.message_id;
       if (to !== undefined && !found.messages.some((x) => x.id === to)) return json({ message: 'Invalid Form Body', code: 50035, errors: { message_reference: 'Unknown message' } }, 400);
       const id = this.say({ by: BOT_USER, text: body.content, channel: channelId, ...(to === undefined ? {} : { replyTo: to }), ping: false });
+      if (form && body.attachments) this.message(id)!.attachments = body.attachments.map(a => {
+        const file = form.get('files[' + a.id + ']');
+        if (!(file instanceof Blob) || !file.type.startsWith('image/')) throw new Error('missing uploaded image');
+        return { id: String(a.id), filename: a.filename, description: a.description, size: file.size };
+      });
       this.posted.push({ id, body });
       return json(this.shape(this.message(id)!));
     }

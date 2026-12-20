@@ -1,4 +1,5 @@
 import { Effect, Option, Schema } from 'effect';
+import { unavailableImages, type ImageProvider, type ReplyImage, type UploadedImage } from '../../images';
 import type { JiraOAuth } from './jira-oauth';
 import type { ISiteSession } from '../confluence-page/session';
 import { failureOf } from '../http-api';
@@ -27,6 +28,7 @@ const Changes = Schema.Struct({
 const Issue = Schema.Struct({ id: numeric, key: Schema.String,
   fields: Schema.Struct({ ...Fields.fields, summary: Schema.String, description: Schema.Unknown }),
 });
+const Attachment = Schema.Struct({ id: numeric, filename: Schema.String, size: Schema.Finite, author: User });
 const Visibility = Schema.Struct({
   type: Schema.Literals(['role', 'group']), identifier: Schema.NonEmptyString, value: Schema.optionalKey(Schema.NonEmptyString),
 });
@@ -57,9 +59,12 @@ export const jiraText = (node: unknown): string => {
   if (node.type === 'blockquote' || node.type === 'codeBlock') return ' ';
   return 'content' in node && Array.isArray(node.content) ? node.content.map(jiraText).join(node.type === 'paragraph' ? '' : '\n') : '';
 };
-const document = (text: string) => ({
+const document = (text: string, images?: ReadonlyArray<UploadedImage>) => ({
   type: 'doc', version: 1, content: text.split('\n').map((line) => ({
-    type: 'paragraph', content: line ? [{ type: 'text', text: line }] : [],
+    type: 'paragraph', content: line ? [{ type: 'text', text: line,
+      ...(images?.some(image => line === image.alt + ' ' + image.remote)
+        ? { marks: [{ type: 'link', attrs: { href: line.slice(line.lastIndexOf(' ') + 1) } }] } : {}),
+    }] : [],
   })),
 });
 
@@ -69,8 +74,8 @@ export class JiraProject implements Project {
     this.namespace = 'jira:' + link.origin;
   }
 
-  private *call<A>(path: string, schema: Schema.Codec<A, unknown>, body?: object): Effect.fn.Return<A, SourceFailure> {
-    const response = yield* this.session.request({ method: body ? 'POST' : 'GET', path, maybeBody: Option.fromNullishOr(body) });
+  private *call<A>(path: string, schema: Schema.Codec<A, unknown>, body?: object, file?: ReplyImage): Effect.fn.Return<A, SourceFailure> {
+    const response = yield* this.session.request({ method: body || file ? 'POST' : 'GET', path, maybeBody: Option.fromNullishOr(body), ...(file ? { file } : {}) });
     if (response.status < 200 || response.status >= 300) return yield* Effect.fail(failureOf({ service, status: response.status, headers: {}, text: '' }));
     return yield* Effect.mapError(Schema.decodeUnknownEffect(schema)(response.json), () => incomplete(service));
   }
@@ -166,11 +171,41 @@ export class JiraProject implements Project {
     return {
       ...(joinedAt === undefined ? {} : { joinedAt }),
       title: `${issue.key} ${issue.fields.summary}`, description: jiraText(issue.fields.description), comments,
-      post: (original, text) => this.reply({ row: records.get(original.id)!, text, desk, issue: issue.id, viewer: membership.viewer, url }),
+      images: original => this.images(issue.id, membership.viewer, desk || !!records.get(original.id)?.visibility),
+      post: (original, text, images) => this.reply({ ...(images ? { images } : {}), row: records.get(original.id)!, text, desk, issue: issue.id, viewer: membership.viewer, url }),
     };
   }
 
-  private *reply(input: { row: Row; text: string; desk: boolean; issue: string; viewer: string; url: (id: string) => string }): Effect.fn.Return<ThreadPost, SourceFailure> {
+  private *images(issue: string, viewer: string, restricted: boolean): Effect.fn.Return<ImageProvider, SourceFailure> {
+    if (restricted) return yield* Effect.fail(unavailableImages('Jira issue attachments cannot preserve a restricted or service desk comment’s audience.'));
+    const jira = this;
+    const list = function* () {
+      const result = yield* jira.call(pathFor(issue) + '?fields=attachment', Schema.Struct({
+        id: numeric, fields: Schema.Struct({ attachment: Schema.Array(Attachment) }),
+      }));
+      if (result.id !== issue) return yield* Effect.fail(denied(service));
+      return result.fields.attachment;
+    };
+    const link = (a: typeof Attachment.Type) => jira.link.origin + '/secure/attachment/' + a.id + '/' + a.filename;
+    const matches = (a: typeof Attachment.Type, image: ReplyImage) =>
+      a.filename === image.name && a.author.accountId === viewer && a.size === image.bytes.length;
+    return {
+      *upload(image, receipt) {
+        if (receipt.previous) return receipt.previous;
+        const found = (yield* list()).find(a => matches(a, image));
+        if (found) return link(found);
+        const added = yield* jira.call(pathFor(issue) + '/attachments', Schema.Array(Attachment), undefined, image);
+        if (!added[0] || !matches(added[0], image)) return yield* Effect.fail(incomplete(service));
+        return link(added[0]);
+      },
+      reference: image => image.alt + ' ' + image.remote,
+      *verify(image) {
+        if (!(yield* list()).some(a => matches(a, image) && link(a) === image.remote)) return yield* Effect.fail(incomplete(service));
+      },
+    };
+  }
+
+  private *reply(input: { images?: ReadonlyArray<UploadedImage>; row: Row; text: string; desk: boolean; issue: string; viewer: string; url: (id: string) => string }): Effect.fn.Return<ThreadPost, SourceFailure> {
     const { row, text, desk, issue, viewer } = input;
     const current = yield* this.call(pathFor(issue) + '/comment/' + row.id, Row);
     if (current.id !== row.id || (current.jsdPublic !== undefined && current.jsdPublic !== row.jsdPublic) ||
@@ -181,7 +216,7 @@ export class JiraProject implements Project {
     }
     const made = desk
       ? yield* this.call(requestPath(issue), RequestComment, { body: text, public: row.jsdPublic })
-      : yield* this.call(pathFor(issue) + '/comment', Row, { body: document(text), ...(row.visibility ? { visibility: row.visibility } : {}) });
+      : yield* this.call(pathFor(issue) + '/comment', Row, { body: document(text, input.images), ...(row.visibility ? { visibility: row.visibility } : {}) });
     if (made.author.accountId !== viewer || ('public' in made ? made.public !== row.jsdPublic : audience(made, false) !== audience(row, false))) return yield* Effect.fail(incomplete(service));
     return { post: made.id, url: input.url(made.id), author: 'this account', text, mine: true };
   }

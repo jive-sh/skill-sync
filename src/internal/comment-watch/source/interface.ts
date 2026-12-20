@@ -3,6 +3,8 @@
  * only this; each kind of place is one implementation of it, in a folder of its own.
  */
 import { Data, Option, Schema, type Effect } from 'effect';
+import type { ImageProvider, UploadedImage } from '../images';
+import type { TrackedImage } from '../store/images';
 import type { Pickup } from '../notice';
 import { explicitFeedbackOf } from '../protocol';
 import type { CommentRead, WatchStoreError } from '../store/interface';
@@ -170,6 +172,7 @@ export interface Listing {
 }
 
 export interface ReplyPart {
+  readonly files?: ReadonlyArray<{ readonly remote: string; readonly alt: string; readonly after?: number }>;
   readonly post: string;
   readonly text: string;
   readonly url: string;
@@ -213,7 +216,7 @@ export interface ReceiptTiming {
 
 export interface PreparedReply {
   parts(reply: { readonly text: string; readonly footer: string }): ReadonlyArray<string>;
-  send(content: string): Effect.fn.Return<ThreadPost, SourceFailure>;
+  send(content: string, files?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
 }
 
 /** How many of the service's own notices were removed, and why each that was not could not be. */
@@ -254,8 +257,11 @@ export interface ICommentSource extends IConversationTitles, IConversationSettle
   showReceived(input: { readonly isQueued: (key: string) => boolean; readonly isAnswered: (key: string) => boolean; readonly timing?: ReceiptTiming }): Effect.fn.Return<Shown, WatchStoreError>;
   /** Every post of an event's conversation, oldest first, however long it is: Post looks here for a reply already made. */
   thread(event: Where): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure>;
-  /** Posts one reply in an event's conversation, exactly as given. Never checks for an earlier one: that is Post's. */
-  reply(event: Where, text: string): Effect.fn.Return<ThreadPost, SourceFailure>;
+  /** Resolve the destination's upload and verification rules after rechecking the original discussion. */
+  images?(event: Where): Effect.fn.Return<ImageProvider, SourceFailure>;
+  /** True only for an upload the provider positively identified and removed with its deleted thread. */
+  removeDeletedImage?(image: TrackedImage): Effect.fn.Return<boolean, SourceFailure>;
+  reply(event: Where, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
   /** Where replies carry timings, resolve the destination before the workflow samples the send time. */
   prepareTimedReply?(event: Where): Effect.fn.Return<PreparedReply, SourceFailure>;
   /**

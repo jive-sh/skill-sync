@@ -1,3 +1,4 @@
+import { imageDraft, type ImagePlacement } from './images';
 import { Option, Schema } from 'effect';
 import { blockedRefusal, MAX_PROGRESS_SENTENCES, PROGRESS_REPORT_WITHIN_SECONDS, progressRefusal } from './progress';
 import { replyRefusal } from './protocol';
@@ -21,7 +22,7 @@ const Report = Schema.fromJsonString(Schema.Struct({
     threadId: Id, parentThreadId: Id, relationshipToParent: Schema.Literal('subagent'), projectId: Id, providerInstanceId: Id, activeRunId: Schema.NullOr(Id),
     latestRunId: Id, pendingRequestCount: Schema.Finite, status: Status, archived: Schema.Boolean, settled: Schema.Boolean,
   }),
-  verified: Schema.optionalKey(Schema.String),
+  verified: Schema.optionalKey(Schema.Unknown),
   progress: Schema.optionalKey(Schema.String),
   blocked: Schema.optionalKey(Schema.String),
   threadTitle: Schema.optionalKey(Schema.Unknown),
@@ -48,7 +49,7 @@ export interface WorkerReport {
   /** The run the task started in its child thread. Any other run in `worker.run` is a later one there, going on or ended. */
   readonly firstRun: string;
   readonly threadTitle?: string;
-  readonly verified?: { readonly words: string; readonly commit: string; readonly evidence: string };
+  readonly verified?: { readonly words: string; readonly images?: ReadonlyArray<ImagePlacement>; readonly commit: string; readonly evidence: string };
   /** The bullets of the hour's check-in, which the watch asked for (`progress.ts`): what was finished and what remains. */
   readonly progress?: string;
   /** The bullets of a Blocked post (`progress.ts`): the worker's turn ended on a decision only the person can make. */
@@ -186,14 +187,17 @@ export const workerReport = (input: { readonly text: string; readonly project: s
     const { threadTitle } = decoded.value;
     return worker.state === 'running' && typeof threadTitle === 'string' ? { worker, firstRun, threadTitle } : { worker, firstRun };
   }
-  const words = verified.trim();
+  const draft = typeof verified === 'string' ? undefined : imageDraft(verified);
+  if (draft && 'refused' in draft) return { refused: draft.refused };
+  if (draft?.threadTitle !== undefined) return { refused: 'Only a running Claim can suggest a thread title.' };
+  const words = typeof verified === 'string' ? verified.trim() : draft!.text;
   const match = completion.exec(words);
   if (worker.state !== 'completed' || match === null || URL.parse(match[2]!) === null || URL.parse(match[2]!)?.pathname === '/' || match[2]!.startsWith(match[1]!) || words.length > MAX_REPORTED_POST_LENGTH) {
     return { refused: 'verified completion requires a finished task, a full commit link and a separate passing check formatted as "- The [checks](https://…) passed."' };
   }
   const why = replyRefusal(words);
   if (why !== null) return { refused: why };
-  return { worker, firstRun, verified: { words, commit: match[1]!, evidence: match[2]! } };
+  return { worker, firstRun, verified: { words, ...(draft ? { images: draft.images } : {}), commit: match[1]!, evidence: match[2]! } };
 };
 
 export const recoveryMessage = (input: { readonly key: string; readonly url: string; readonly worker: Worker; readonly delivery: string; readonly reminder?: string }) => {

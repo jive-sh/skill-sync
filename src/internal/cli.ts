@@ -267,7 +267,7 @@ export const skillSync = Cli.make("skill-sync", {
   }),
 
   reply: Cli.command({
-    description: "post an agent's words, held in a file, in the conversation of a comment it was told of: `skill-sync reply <comment> <file>`. Run again with the same words, it posts nothing more",
+    description: "post text or JSON with ordered text and image parts once in a comment's conversation: `skill-sync reply <comment> <file>`",
     *run({ args }) {
       const [key, file] = args;
       if (key === undefined || file === undefined || args.length > 2) return yield* new ReplyNotPosted({ message: "usage: skill-sync reply <comment> <file>, the comment as it was named to you and the file holding your words" });

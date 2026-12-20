@@ -13,6 +13,7 @@
  * Discord's current reactions determine whether 👀 needs to change. Its timing is only for the reply.
  */
 import { Effect, Option, Result, Schema } from 'effect';
+import { unavailableImages, type ImageProvider, type UploadedImage } from '../../images';
 import { keyOf } from '../../key';
 import { afterOpening, commandOf, EYES, isAcknowledgement, isDone, isPlan, isReceipt } from '../../protocol';
 import { readSettlement } from '../../settlement';
@@ -593,7 +594,7 @@ export class DiscordChannelSource implements ICommentSource {
       { post: comment.value.id, author: nameOf(comment.value.author), text: textOf({ message: comment.value, bot, tag: this.set.tag }), url: this.link({ channel, at: ref.channel, message: comment.value.id }), mine: comment.value.author.id === bot },
       ...replies.map((r) => ({
         post: r.first, author: 'the bot', text: r.text, url: link(r.first), mine: true,
-        parts: r.parts.map((m) => ({ post: m.id, text: m.content, url: link(m.id) })),
+        parts: r.parts.map((m) => ({ post: m.id, text: m.content, url: link(m.id), ...(m.attachments?.length ? { files: m.attachments.map(file => ({ remote: file.filename + '/' + file.size, alt: file.description ?? '' })) } : {}) })),
       })),
     ];
   }
@@ -613,18 +614,36 @@ export class DiscordChannelSource implements ICommentSource {
     return { ...first, text };
   }
 
+  *images(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
+    const ref = yield* this.refOf(event);
+    const channel = yield* this.api.channel(ref.channel);
+    const parent = channel.thread_metadata && channel.parent_id ? yield* this.api.channel(channel.parent_id) : channel;
+    const guild = parent.guild_id;
+    if (!guild) return yield* Effect.fail(unavailableImages('Discord could not confirm this server’s attachment permissions.'));
+    const bot = yield* this.bot();
+    const { member, roles } = yield* this.api.rolesInServer({ guild, bot });
+    const permissions = channelPermissions({ guild, member: { id: bot, roles: member }, roles, overwrites: parent.permission_overwrites ?? [] });
+    if (!holds({ permissions, needed: DISCORD_PERMISSION.ATTACH_FILES })) {
+      return yield* Effect.fail(unavailableImages('The Discord bot needs Attach Files in the destination channel.'));
+    }
+    // Discord accepts files atomically with the message. Its read-back is the attachment receipt.
+    return { *upload(image) { return image.name + '/' + image.bytes.length; }, *verify() {} };
+  }
+
   *prepareTimedReply(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<PreparedReply, SourceFailure> {
     const { ref, started } = yield* this.conversation(event);
     const channel = yield* this.channelOrFail(ref.channel);
     const thread = ref.thread;
     const startsIt = thread !== undefined && thread !== ref.channel;
     if (startsIt && !started) yield* this.threadOn({ ...ref, thread });
-    const post = (content: string) => startsIt ? this.api.post({ channel: thread, content }) : this.api.reply({ channel: thread ?? ref.channel, to: ref.message, content });
+    const post = (content: string, files?: ReadonlyArray<UploadedImage>) => files?.length
+      ? this.api.attach({ channel: thread ?? ref.channel, ...(startsIt ? {} : { to: ref.message }), content, files })
+      : startsIt ? this.api.post({ channel: thread, content }) : this.api.reply({ channel: thread ?? ref.channel, to: ref.message, content });
     const link = (message: string) => this.link({ channel, at: thread ?? ref.channel, message });
     return {
       parts: replyParts,
-      *send(content) {
-        const made = yield* post(content);
+      *send(content, files) {
+        const made = yield* post(content, files);
         return { post: made.id, author: 'the bot', text: content, url: link(made.id), mine: true };
       },
     };

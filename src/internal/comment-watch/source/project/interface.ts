@@ -1,3 +1,4 @@
+import type { ImageProvider, UploadedImage } from '../../images';
 import { Schema, type Effect } from 'effect';
 import { Refused, ServiceUnavailable, type SourceFailure, type ThreadPost } from '../interface';
 
@@ -31,7 +32,8 @@ export interface Ticket {
   readonly description: string;
   readonly comments: ReadonlyArray<Comment>;
   /** Bound to this read's ticket and the source comment's own audience. */
-  post(comment: Comment, text: string): Effect.fn.Return<ThreadPost, SourceFailure>;
+  images?(comment: Comment): Effect.fn.Return<ImageProvider, SourceFailure>;
+  post(comment: Comment, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
 }
 
 export interface Project {

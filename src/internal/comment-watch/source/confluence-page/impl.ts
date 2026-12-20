@@ -8,6 +8,7 @@
  */
 import { Effect, Option, Result, Schema } from 'effect';
 import { created, ordinaryRequest, type Pickup } from '../../notice';
+import { positioned, unavailableImages, type ImageProvider, type UploadedImage } from '../../images';
 import { keyOf } from '../../key';
 import { isAgents, isForTheAgent } from '../../protocol';
 import { readSettlement } from '../../settlement';
@@ -20,7 +21,7 @@ import { ConfluenceApi, SERVICE } from './api';
 import { Comment, CommentList, isDraft, PageMeta, pageWebLink, threadOf, type PagePost, type PageThread } from './page';
 import type { ISiteSession } from './session';
 import { pageLink, type ConfluencePageSettings } from './settings';
-import { textToAdf, textToStorage } from './storage-text';
+import { attachmentImage, textToAdf, textToStorage } from './storage-text';
 
 /** 👀 as Confluence names an emoji: its code point in hex. */
 const EYES_EMOJI = '1f440';
@@ -197,7 +198,7 @@ export class ConfluencePageSource implements ICommentSource {
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
     const { thread } = yield* this.threadOf(event);
     const me = yield* this.me();
-    return thread.posts.map((p) => ({ post: p.id, author: p.authorId === me ? 'this account' : this.names.get(p.authorId) ?? 'someone', text: p.text, url: p.link, mine: p.authorId === me }));
+    return thread.posts.map((p) => ({ post: p.id, ...(p.files ? { files: p.files } : {}), author: p.authorId === me ? 'this account' : this.names.get(p.authorId) ?? 'someone', text: p.text, url: p.link, mine: p.authorId === me }));
   }
 
   /** Confluence posts nothing of its own when a comment is answered. */
@@ -225,10 +226,43 @@ export class ConfluencePageSource implements ICommentSource {
     return { settled: 'resolved the inline comment' };
   }
 
-  *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
+  *images(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
+    const { ref, meta, thread } = yield* this.threadOf(event);
+    if (meta.status !== 'current' || thread.resolved) return yield* Effect.fail(unavailableImages('Confluence needs an open comment on a published page for attachments.'));
+    const api = this.api;
+    const viewer = yield* this.me();
+    const list = function* (name: string) {
+      const result = yield* api.get('/wiki/api/v2/pages/' + encodeURIComponent(ref.page) + '/attachments?filename=' + encodeURIComponent(name),
+        Schema.Struct({ results: Schema.Array(Schema.Struct({ title: Schema.String, fileSize: Schema.Finite, version: Schema.Struct({ authorId: Schema.String }) })) }));
+      return result.results.filter(file => file.title === name);
+    };
+    return {
+      *upload(image, receipt) {
+        if (image.bytes.length > 65536) return yield* Effect.fail(unavailableImages('Confluence’s Chrome session accepts attachments up to 64 KiB.'));
+        const found = yield* list(image.name);
+        if (found.length && (found.length !== 1 || found[0]!.version.authorId !== viewer || found[0]!.fileSize !== image.bytes.length)) {
+          return yield* Effect.fail(unavailableImages('A different Confluence attachment already uses this name.'));
+        }
+        if (!found.length && !receipt.previous) {
+          yield* api.send({ method: 'POST', path: '/wiki/rest/api/content/' + encodeURIComponent(ref.page) + '/child/attachment',
+            maybeBody: Option.none(), file: image }, Schema.Struct({ results: Schema.Array(Schema.Struct({ id: Schema.String })) }));
+        }
+        return image.name;
+      },
+      *verify(image) {
+        const found = yield* list(image.name);
+        if (found.length !== 1 || found[0]!.version.authorId !== viewer || found[0]!.fileSize !== image.bytes.length) {
+          return yield* Effect.fail(unavailableImages('Confluence could not verify the page attachment.'));
+        }
+      },
+    };
+  }
+
+  *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure> {
     const ref = yield* this.refOf(event);
     const meta = yield* this.existingPage(ref.page);
-    const id = isDraft(meta) ? yield* this.replyOnDraft({ ref, text }) : yield* this.replyOnPublished({ ref, text });
+    if (images && meta.status !== 'current') return yield* Effect.fail(unavailableImages('Confluence needs a published page for images.'));
+    const id = isDraft(meta) ? yield* this.replyOnDraft({ ref, text }) : yield* this.replyOnPublished({ ref, text, ...(images ? { images } : {}) });
     const link = pageWebLink({ site: this.set.site, page: meta });
     return { post: id, author: 'this account', text, url: `${link}${link.includes('?') ? '&' : '?'}focusedCommentId=${id}`, mine: true };
   }
@@ -353,10 +387,12 @@ export class ConfluencePageSource implements ICommentSource {
     return { ref, meta, thread };
   }
 
-  private *replyOnPublished(input: { readonly ref: (typeof Ref)['Type']; readonly text: string }): Effect.fn.Return<string, SourceFailure> {
+  private *replyOnPublished(input: { readonly images?: ReadonlyArray<UploadedImage>; readonly ref: (typeof Ref)['Type']; readonly text: string }): Effect.fn.Return<string, SourceFailure> {
     const made = yield* this.api.send({
       method: 'POST', path: `/wiki/api/v2/${input.ref.location}-comments`,
-      maybeBody: Option.some({ parentCommentId: input.ref.root, body: { representation: 'storage', value: textToStorage(input.text) } }),
+      maybeBody: Option.some({ parentCommentId: input.ref.root, body: { representation: 'storage', value: input.images
+        ? positioned(input.text, input.images).map(item => typeof item === 'string' ? textToStorage(item) : attachmentImage(item.name, item.alt)).join('')
+        : textToStorage(input.text) } }),
     }, Created);
     return made.id;
   }

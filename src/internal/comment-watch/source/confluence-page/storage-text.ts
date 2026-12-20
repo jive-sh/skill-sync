@@ -22,6 +22,16 @@ export const storageToText = (storage: string): string =>
 
 const escapeHtml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+/** Read back only attachment images from the provider's storage format. */
+export const storageImages = (storage: string) => Array.from(storage.matchAll(/<ac:image\b([^>]*)>([\s\S]*?)<\/ac:image>/gi), match => ({
+  after: storageToText(storage.slice(0, match.index)).split(/\n+/).filter(Boolean).length,
+  remote: /<ri:attachment\b[^>]*\bri:filename="([^"]+)"/i.exec(match[2]!)?.[1] ?? '',
+  alt: storageToText(/\bac:alt="([^"]*)"/i.exec(match[1]!)?.[1] ?? ''),
+}));
+
+export const attachmentImage = (name: string, alt: string) =>
+  '<p><ac:image ac:alt="' + escapeHtml(alt).replaceAll('"', '&quot;') + '"><ri:attachment ri:filename="' + name + '" /></ac:image></p>';
+
 /** Text as storage format: one `<p>` per blank-line separated block, line breaks kept. */
 export const textToStorage = (text: string): string =>
   text.split(/\n{2,}/).map((block) => `<p>${block.split('\n').map(escapeHtml).join('<br/>')}</p>`).join('');

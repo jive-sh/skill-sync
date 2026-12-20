@@ -1,5 +1,6 @@
 import { Effect, Schema } from 'effect';
 import type { HttpApi, Answer } from '../http-api';
+import { repositoryImages } from '../github-pull-requests/images';
 import { nextPage } from '../github-pull-requests/impl';
 import type { SourceFailure, ThreadPost } from '../interface';
 import { denied, incomplete, PageInfo, type Comment, type Member, type Membership, type Project, type Ticket } from './interface';
@@ -130,6 +131,7 @@ export class GitHubProject implements Project {
     const api = this.api;
     return {
       title: `${repo}#${c.number} ${body.title}`, description: body.body ?? '', comments,
+      *images() { return repositoryImages(api, repo); },
       *post(original, text): Effect.fn.Return<ThreadPost, SourceFailure> {
         const url = base + (original.thread ? `${pull}/comments/${original.thread}/replies` : issue + '/comments');
         const made = yield* api.send({ method: 'POST', url, body: { body: text }, retry: false }, Post);

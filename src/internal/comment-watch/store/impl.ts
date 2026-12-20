@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
+import { SqliteImages } from './images';
 import type { IHeld } from '../held';
 import { SqliteDispatch } from './dispatch';
 import { DispatchMetrics } from '../dispatch/metrics';
@@ -21,7 +22,7 @@ import { CURRENT_REDRAFT } from './redrafts';
 import { approvalReminderMessage } from '../approval-reminders';
 import { DELAYED, DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
 import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, runOrdinal, type Worker, type WorkerReport } from '../worker';
-import { isOrderKind, SourceEvent, Target, type EventKind, type ICommentSource } from '../source/interface';
+import { isOrderKind, Refused, SourceEvent, Target, type EventKind, type ICommentSource } from '../source/interface';
 import type { Delivery } from '../t3';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
 import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReminderSources, type ReplyTiming, type SentBack, type Style, type StyleVerdict, type UpdateKind } from './interface';
@@ -56,6 +57,11 @@ const COMPLETIONS_VIEW = `CREATE VIEW IF NOT EXISTS comment_completions AS
 // A typed verdict names the person's reply in post. The reference always names the original plan,
 // including on rows written before hub notifications and on verdicts about a linked update.
 const DISCORD_DECISION = "source = 'discord' AND found = 'queued' AND kind IN ('plan approved', 'plan rejected') AND json_valid(ref)";
+// Untimed providers also keep receipts until all image references have been read back.
+const REPLY_PARTS = `CREATE TABLE IF NOT EXISTS comment_reply_parts (
+  id TEXT NOT NULL REFERENCES comment_posts (id), part INTEGER NOT NULL, post TEXT NOT NULL, url TEXT NOT NULL,
+  PRIMARY KEY (id, part), UNIQUE (id, post)
+)`;
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS comment_sources (
     source TEXT PRIMARY KEY, cursor TEXT, read_at REAL, failing_since REAL, failure TEXT, watched TEXT
@@ -108,10 +114,7 @@ const SCHEMA = [
     id TEXT PRIMARY KEY REFERENCES comment_reply_times (id), read REAL, waiting REAL NOT NULL, agentic REAL NOT NULL,
     posting REAL NOT NULL, total REAL NOT NULL, assignment TEXT
   )`,
-  `CREATE TABLE IF NOT EXISTS comment_reply_parts (
-    id TEXT NOT NULL REFERENCES comment_reply_times (id), part INTEGER NOT NULL, post TEXT NOT NULL UNIQUE, url TEXT NOT NULL,
-    PRIMARY KEY (id, part)
-  )`,
+  REPLY_PARTS,
   // Keep the 0.29 table and its unique task/run bindings across sources and upgrades.
   `CREATE TABLE IF NOT EXISTS discord_attempts (
     key TEXT NOT NULL REFERENCES comments (key), attempt INTEGER NOT NULL, owner TEXT NOT NULL,
@@ -256,6 +259,7 @@ const acceptsReminder = (sources: ReminderSources, row: ReminderRow) => {
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Every statement is prepared as it opens, so a wrong one fails there. */
 export class SqliteCommentStore implements ICommentStore {
+  readonly images: SqliteImages;
   readonly metrics: DispatchMetrics;
   readonly dispatch: SqliteDispatch;
   readonly titles: SqliteThreadTitles;
@@ -277,6 +281,16 @@ export class SqliteCommentStore implements ICommentStore {
     allowEveryPurpose(db);
     db.run("CREATE INDEX IF NOT EXISTS comment_styles_pending ON comment_post_styles (id) WHERE verdict = 'sent back' AND delivery IS NULL");
     db.run('CREATE INDEX IF NOT EXISTS comment_posts_by_key ON comment_posts (key, purpose)');
+    db.transaction(() => {
+      if (db.query<{ table: string }, []>('PRAGMA foreign_key_list(comment_reply_parts)').get()?.table !== 'comment_reply_times') return;
+      db.run('ALTER TABLE comment_reply_parts RENAME TO timed_reply_parts');
+      db.run(REPLY_PARTS);
+      db.run('INSERT INTO comment_reply_parts SELECT id, part, post, url FROM timed_reply_parts');
+      db.run('DROP TABLE timed_reply_parts');
+    }).immediate();
+    db.run('CREATE INDEX IF NOT EXISTS comment_part_posts ON comment_reply_parts(post)');
+    this.images = new SqliteImages(db, held.folder);
+    this.images.cleanup();
     this.metrics = new DispatchMetrics();
     for (const statement of REMINDER_SCHEMA) db.run(statement);
     this.dispatch = new SqliteDispatch(db, experiment);
@@ -826,11 +840,12 @@ export class SqliteCommentStore implements ICommentStore {
       }
       if (!verified) return { waiting: `the worker is ${worker.state} without verified completion` };
       const text = asAgents({ text: verified.words, opening: null, tag });
+      const draft = { key, purpose: 'reply' as const, text, ...(verified.images ? { images: verified.images } : {}) };
       const existing = this.sql.activeReply.get(key, null);
       if (existing !== null) {
-        return existing.id === this.postFor({ key, purpose: 'reply', text }).id ? { id: existing.id } : { refused: alreadyHas({ kind: null, url: existing.posted_url }) };
+        return existing.id === this.postFor(draft).id ? { id: existing.id } : { refused: alreadyHas({ kind: null, url: existing.posted_url }) };
       }
-      const id = this.keepPost({ key, purpose: 'reply', text, at });
+      const id = this.keepPost({ ...draft, at });
       this.sql.verified.run(worker.run, verified.commit, verified.evidence, id, key, worker.attempt);
       return { id };
     }).immediate());
@@ -1028,8 +1043,8 @@ export class SqliteCommentStore implements ICommentStore {
    * The post words are kept as: the one kept before with the same words, or, with a title too long to suggest, one of
    * their own, since a rejected title must not reserve the receipt for a corrected plan with identical words.
    */
-  private postFor({ key, purpose, text, threadTitle }: Omit<Parameters<ICommentStore['addPost']>[0], 'at'>): { readonly id: string; readonly maybeCount: Option.Option<number> } {
-    const post = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : replyId(key, text);
+  private postFor({ key, purpose, text, threadTitle, images }: Omit<Parameters<ICommentStore['addPost']>[0], 'at'>): { readonly id: string; readonly maybeCount: Option.Option<number> } {
+    const post = purpose === 'acknowledgement' ? keyOf({ of: key, id: purpose }) : images ? keyOf({ of: replyId(key, text), id: JSON.stringify(images) }) : replyId(key, text);
     const maybeCount = threadTitle === undefined ? Option.none() : overlongTitle(threadTitle);
     if (this.sql.post.get(post) !== null || Option.isNone(maybeCount)) return { id: post, maybeCount };
     return { id: keyOf({ of: post, id: `title\n${threadTitle}` }), maybeCount };
@@ -1039,8 +1054,9 @@ export class SqliteCommentStore implements ICommentStore {
     const { key, purpose, text, at, threadTitle } = input;
     const { id, maybeCount } = this.postFor(input);
     if (this.sql.post.get(id) !== null) return id;
-    this.held.write({ name: heldPost(id), text });
     this.sql.addPost.run(id, key, purpose, at);
+    if (input.images) this.images.reserve(id, key, input.images);
+    this.held.write({ name: heldPost(id), text });
     if (purpose === 'reply') this.sql.addKind.run(id, this.replyKindOf({ key, text }));
     if (Option.isSome(maybeCount)) this.titles.recordOverflow({ id, words: maybeCount.value });
     else if (threadTitle !== undefined) this.titles.suggest({ id, name: threadTitle, attempt: 0 });
@@ -1086,6 +1102,7 @@ export class SqliteCommentStore implements ICommentStore {
         this.held.remove(heldEvent(row.key));
         for (const notice of this.sql.closeNotice.all(row.key)) this.held.remove(heldPost(notice.id));
       }
+      this.images.cleanup();
       this.held.remove(heldPost(input.id));
     });
   }
@@ -1131,6 +1148,6 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   private attempt<A>(what: string, f: () => A): Effect.Effect<A, WatchStoreError> {
-    return Effect.try({ try: f, catch: (e) => new WatchStoreError({ reason: `could not ${what}: ${e instanceof Error ? e.message : String(e)}` }) });
+    return Effect.try({ try: f, catch: (e) => e instanceof Refused ? new WatchStoreError({ reason: e.plain, imageRefusal: e.plain }) : new WatchStoreError({ reason: `could not ${what}: ${e instanceof Error ? e.message : String(e)}` }) });
   }
 }

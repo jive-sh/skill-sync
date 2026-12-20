@@ -9,6 +9,9 @@ import { readSettlement } from '../../settlement';
 import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
+import { DriveImages, DRIVE } from './images';
+import type { TrackedImage } from '../../store/images';
+import { unavailableImages, type ImageProvider } from '../../images';
 import { HttpApi } from '../http-api';
 import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type ReminderEvent, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { untitled } from '../untitled';
@@ -63,6 +66,7 @@ export class GoogleDocSource implements ICommentSource {
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;
   private readonly api: HttpApi;
+  private readonly drive: DriveImages;
   /** The listed top-level tabs: each covers itself and every tab underneath it, as the Doc nests them when it is read. */
   private readonly tabs: ReadonlyArray<string>;
   /** What the last listing read: the Doc, each thread's tab, and the listed top-level tab each tab is under. */
@@ -78,6 +82,8 @@ export class GoogleDocSource implements ICommentSource {
     this.tabs = set.tabs.map((t) => t.tab);
     this.settings = [{ id: set.document, kind: 'google-doc', name: null, link: this.url(undefined), missing: null, entries: this.tabs.map((id) => ({ id, name: null, link: this.url(id), missing: null, pulls: null, coveredBy: null })) }];
     this.api = googleDocsApi({ ...deps, ...set });
+    this.drive = new DriveImages(new HttpApi({ client: deps.client, signIn: deps.signIn, privateContent: true, service: 'Drive',
+      origin: DRIVE, scheme: 'Bearer', headers: set.quotaProject ? { 'x-goog-user-project': set.quotaProject } : {} }), set.document);
   }
 
   /**
@@ -305,6 +311,19 @@ export class GoogleDocSource implements ICommentSource {
   /** Google posts nothing of its own when a comment is answered. */
   *removeNotices(): Effect.fn.Return<Removed, SourceFailure> {
     return { removed: 0, failed: [] };
+  }
+
+  *images(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
+    const { commentId } = yield* this.refOf(event);
+    const thread = (yield* this.read()).comments?.find(c => c.commentId === commentId);
+    if (!thread || thread.headPost.deleted || thread.status === 'RESOLVED') return yield* Effect.fail(unavailableImages('The Docs thread is no longer open.'));
+    return this.drive.provider(commentId);
+  }
+
+  *removeDeletedImage(image: TrackedImage): Effect.fn.Return<boolean, SourceFailure> {
+    const { commentId } = yield* this.refOf(image);
+    if (this.last?.doc.comments?.some(c => c.commentId === commentId && !c.headPost.deleted)) return false;
+    return yield* this.drive.removeDeleted(commentId, image);
   }
 
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {

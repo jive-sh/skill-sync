@@ -75,6 +75,9 @@ test('Jira reads only the original audience and preserves its group identifier, 
     expect(request.conversation?.map((p) => p.text)).toEqual(['PRJ-7 Summary\nDescription', 'A private detail', '@clanker check']);
     expect(JSON.stringify(other)).not.toContain('private detail');
     expect(other.target).not.toEqual(request.target);
+    const restricted = yield* Effect.result(Effect.gen(() => source.images(request)));
+    expect(restricted._tag === 'Failure' && restricted.failure._tag).toBe('Refused');
+    expect(site.writes).toEqual([]);
     yield* source.reply(request, '🤖: answer');
     expect(site.writes).toEqual([{ path: '/rest/api/3/issue/42/comment', body: { visibility, body: { ...doc('🤖: answer'), version: 1 } } }]);
     site.original.visibility = { ...visibility, identifier: 'other' };

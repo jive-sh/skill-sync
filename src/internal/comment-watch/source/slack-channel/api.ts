@@ -2,6 +2,7 @@
 import { Effect, Option, Schema, pipe } from 'effect';
 import type { HttpClient } from 'effect/http';
 import { isSlackTokens, type SlackTokens } from '../../../wire';
+import { positioned, type ImageProvider, type UploadedImage } from '../../images';
 import { HttpApi } from '../http-api';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../interface';
 import { INVALID_TOKENS, readSlackTokens } from './credentials';
@@ -21,6 +22,21 @@ const Info = Schema.Struct({ ...Success, channel: Schema.Struct({
 export const Timestamp = Schema.String.check(Schema.isPattern(/^\d+\.\d+$/));
 const Reactions = Schema.Array(Schema.Struct({ name: Schema.String, users: Schema.Array(Schema.String), count: Schema.optionalKey(Schema.Finite) }));
 const Block = Schema.Struct({ type: Schema.String, block_id: Schema.optionalKey(Schema.String), text: Schema.Struct({ type: Schema.String, text: Schema.String }) });
+const ImageBlock = Schema.Struct({ type: Schema.Literal('image'), slack_file: Schema.Struct({ id: Schema.String }), alt_text: Schema.String });
+const decodeImage = Schema.decodeUnknownOption(ImageBlock);
+export const postedFiles = (message: Message) => {
+  let after = 0;
+  const files = [];
+  for (const block of message.blocks ?? []) {
+    const image = decodeImage(block);
+    if (Option.isSome(image)) files.push({ remote: image.value.slack_file.id, alt: image.value.alt_text, after });
+    else {
+      const section = Schema.decodeUnknownOption(Block)(block);
+      if (Option.isSome(section)) after += section.value.text.text.split('\n').filter(Boolean).length;
+    }
+  }
+  return files;
+};
 const Message = Schema.Struct({
   ts: Timestamp, thread_ts: Schema.optionalKey(Timestamp), latest_reply: Schema.optionalKey(Timestamp),
   user: Schema.optionalKey(Schema.String), bot_id: Schema.optionalKey(Schema.String), app_id: Schema.optionalKey(Schema.String),
@@ -47,6 +63,10 @@ const failure = (method: string, code: string): SourceFailure => {
   if (['invalid_auth', 'not_authed', 'account_inactive', 'token_revoked', 'token_expired', 'token_not_enabled', 'org_login_required'].includes(code)) {
     return expired('Slack refused a token. Set both tokens again on the skill-sync dashboard');
   }
+  if (method.startsWith('files.') && ['missing_scope', 'no_permission', 'access_denied'].includes(code)) {
+    return refused('Slack image replies need files:write and files:read on the bot.');
+  }
+  if (method === 'files.info' && code === 'file_not_found') return refused('Slack has not confirmed the file.', 404);
   if (['missing_scope', 'not_allowed_token_type', 'no_permission', 'access_denied'].includes(code)) {
     return expired(`Slack denied ${method}. Check the ${method === 'conversations.replies' ? 'user token history scope and channel membership' : 'bot scopes and channel membership'}`);
   }
@@ -62,6 +82,16 @@ export const firstBlockId = (message: Message) =>
 
 /** Plain-text blocks preserve the original emoji and links for the shared plan and lost-response checks. */
 export const postedText = (message: Message): string => {
+  if (postedFiles(message).length) {
+    const paragraphs: string[] = [];
+    for (const raw of message.blocks ?? []) {
+      if (Option.isSome(decodeImage(raw))) continue;
+      const block = Schema.decodeUnknownOption(Block)(raw);
+      if (Option.isNone(block) || block.value.type !== 'section' || block.value.text.type !== 'plain_text') return '';
+      paragraphs.push(block.value.text.text);
+    }
+    return paragraphs.join('\n');
+  }
   const blocks = message.blocks?.map((block) => Schema.decodeUnknownOption(Block)(block)) ?? [];
   if (blocks.length > 0 && blocks.every((b) => Option.isSome(b) && b.value.type === 'section' && b.value.text.type === 'plain_text')) {
     return blocks.flatMap(Option.toArray).map((b) => b.text.text).join('');
@@ -176,11 +206,59 @@ export class SlackApi {
       body: { channel: input.channel, timestamp: input.message, name: 'eyes' } });
   }
 
-  *post(input: { channel: string; root: string; text: string; planId?: string }): Effect.fn.Return<string, SourceFailure> {
+  images(channel: string): ImageProvider {
+    const api = this;
+    const info = (file: string) => api.call({ method: 'files.info', query: { file },
+      schema: Schema.Struct({ ...Success, file: Schema.Struct({ id: Schema.String, size: Schema.Finite, mimetype: Schema.String, public_url_shared: Schema.Boolean }) }) });
+    const complete = function* (id: string, title: string) {
+      const result = yield* api.call({ method: 'files.completeUploadExternal', writeTo: channel,
+        body: { files: [{ id, title }] },
+        schema: Schema.Struct({ ...Success, files: Schema.Array(Schema.Struct({ id: Schema.String })) }) });
+      if (result.files[0]?.id !== id) return yield* Effect.fail(unavailable('Slack did not confirm the image'));
+      return id;
+    };
+    return {
+      *upload(image, receipt) {
+        if (receipt.previous) {
+          if (!receipt.previous.startsWith('pending:')) return receipt.previous;
+          const id = receipt.previous.slice('pending:'.length);
+          const result = yield* Effect.result(Effect.gen(() => info(id)));
+          if (result._tag === 'Success' && result.success.file.id === id) return id;
+          if (result._tag === 'Failure' && !(result.failure._tag === 'Refused' && result.failure.status === 404)) return yield* Effect.fail(result.failure);
+          return yield* complete(id, image.alt);
+        }
+        if (image.mime === 'image/webp') return yield* Effect.fail(refused('Slack image blocks require PNG or JPEG.'));
+        const ticket = yield* api.call({ method: 'files.getUploadURLExternal', writeTo: channel,
+          body: new URLSearchParams({ filename: image.name, length: String(image.bytes.length), alt_txt: image.alt }),
+          schema: Schema.Struct({ ...Success, file_id: Schema.NonEmptyString, upload_url: Schema.String }) });
+        const url = URL.parse(ticket.upload_url);
+        if (url?.origin !== 'https://files.slack.com' || url.username || url.password) return yield* Effect.fail(refused('Slack returned an unsafe file endpoint'));
+        yield* api.signedIn!.bot.sendFile({ method: 'POST', url: url.href, bytes: image.bytes, mime: image.mime });
+        yield* receipt.save('pending:' + ticket.file_id);
+        return yield* complete(ticket.file_id, image.alt);
+      },
+      *verify(image) {
+        const { file } = yield* info(image.remote);
+        if (file.id !== image.remote || file.size !== image.bytes.length || file.mimetype !== image.mime || file.public_url_shared) {
+          return yield* Effect.fail(unavailable('Slack did not confirm the private file'));
+        }
+      },
+    };
+  }
+
+  *post(input: { channel: string; root: string; text: string; planId?: string; images?: ReadonlyArray<UploadedImage> }): Effect.fn.Return<string, SourceFailure> {
     const chars = Array.from(input.text);
     if (chars.length > 40_000) return yield* Effect.fail(refused('Slack truncates replies over 40,000 characters'));
     const blocks = [];
-    for (let i = 0; i < chars.length; i += 3000) {
+    if (input.images) {
+      for (const part of positioned(input.text, input.images)) {
+        if (typeof part === 'string') {
+          if (Array.from(part).length > 3000) return yield* Effect.fail(refused('Slack image replies need text sections of at most 3,000 characters'));
+          blocks.push({ type: 'section', ...(!blocks.length && input.planId ? { block_id: input.planId } : {}),
+            text: { type: 'plain_text', emoji: false, text: part } });
+        } else blocks.push({ type: 'image', slack_file: { id: part.remote }, alt_text: part.alt });
+      }
+    } else for (let i = 0; i < chars.length; i += 3000) {
       blocks.push({ type: 'section', ...(i === 0 && input.planId ? { block_id: input.planId } : {}),
         text: { type: 'plain_text', emoji: false, text: chars.slice(i, i + 3000).join('') } });
     }

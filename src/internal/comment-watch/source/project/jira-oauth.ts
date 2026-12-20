@@ -16,6 +16,12 @@ export class JiraOAuth {
     const site = sites.body.find((s) => s.url === this.origin);
     if (!site || !request.path.startsWith('/rest/')) return yield* Effect.fail(denied('Jira'));
     const url = `${atlassian}/ex/jira/${site.id}${request.path}`;
+    if (request.file) {
+      const form = new FormData();
+      form.append('file', new Blob([Uint8Array.from(request.file.bytes)], { type: request.file.mime }), request.file.name);
+      const json = yield* this.api.upload(url, form, Schema.Unknown, { 'x-atlassian-token': 'no-check' });
+      return { status: 200, json, text: '' };
+    }
     const response = Option.isSome(request.maybeBody)
       ? yield* this.api.send({ method: 'POST', url, body: request.maybeBody.value, retry: false }, Schema.Unknown)
       : yield* this.api.get(url, Schema.Unknown);

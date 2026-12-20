@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export interface IHeld {
+  readonly folder?: string;
   readonly write: (input: { readonly name: string; readonly text: string }) => void;
   readonly has: (name: string) => boolean;
   readonly read: (name: string) => string;
@@ -10,6 +11,7 @@ export interface IHeld {
 }
 
 export const heldIn = (folder: string): IHeld => ({
+  folder,
   write: ({ name, text }) => {
     fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
     const file = path.join(folder, name);

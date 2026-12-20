@@ -5,6 +5,7 @@
  */
 import { Effect, Option, pipe, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
+import type { UploadedImage } from '../../images';
 import { keyOf } from '../../key';
 import { ACKNOWLEDGEMENT, AGENT_PREFIX } from '../../protocol';
 import { HttpApi } from '../http-api';
@@ -32,7 +33,7 @@ const MessageFields = {
   channel_id: Schema.String,
   timestamp: Schema.optionalKey(Schema.NullOr(Schema.String)),
   edited_timestamp: Schema.optionalKey(Schema.NullOr(Schema.String)),
-  attachments: Schema.optionalKey(Schema.Array(Schema.Struct({ id: Schema.String, filename: Schema.String }))),
+  attachments: Schema.optionalKey(Schema.Array(Schema.Struct({ id: Schema.String, filename: Schema.String, description: Schema.optionalKey(Schema.NullOr(Schema.String)), size: Schema.optionalKey(Schema.Finite) }))),
   flags: Schema.optionalKey(Schema.Finite),
   author: User,
   /** Empty where the bot may not read it: one that neither mentions it nor is its own, without the Message Content intent. */
@@ -212,7 +213,21 @@ export class DiscordApi {
     return [...page].sort((a, b) => compareSnowflakes(a.id, b.id));
   }
 
-  /** Posts a message as a reply to another, pinging only the one it replies to. */
+  /** Post text and its images together, with one nonce for a lost response. */
+  *attach(input: { channel: string; to?: string; content: string; files: ReadonlyArray<UploadedImage> }): Effect.fn.Return<Message, SourceFailure> {
+    const form = new FormData();
+    const attachments = input.files.map((file, id) => {
+      form.append('files[' + id + ']', new Blob([Uint8Array.from(file.bytes)], { type: file.mime }), file.name);
+      return { id, filename: file.name, description: file.alt };
+    });
+    form.append('payload_json', JSON.stringify({
+      content: input.content, attachments, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [], replied_user: !!input.to },
+      ...(input.to ? { message_reference: { message_id: input.to, fail_if_not_exists: true } } : {}),
+      nonce: keyOf({ of: input.channel, id: input.files.map(file => file.name).join('/') }), enforce_nonce: true,
+    }));
+    return yield* this.mapped(this.api.upload(BASE + '/channels/' + input.channel + '/messages', form, Message));
+  }
+
   *reply(input: { readonly channel: string; readonly to: string; readonly content: string }): Effect.fn.Return<Message, SourceFailure> {
     // Discord deduplicates a nonce for a few minutes. Post reply also reconciles by target and text after longer outages.
     const lifecycle = input.content === `${AGENT_PREFIX} ${ACKNOWLEDGEMENT}` || input.content.startsWith(`${AGENT_PREFIX} - Done in `);

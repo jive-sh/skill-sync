@@ -78,6 +78,17 @@ test.each(SOURCES.flatMap((source) => [
   expect(reported({ source, state: report({ source, ...state }) })).toEqual({ refused: 'the task and current T3 worker run do not match' });
 });
 
+test.each(SOURCES)('%s keeps completion evidence checks when the verified reply contains images', source => {
+  const state = report({ source, status: 'completed', ended: 1, latest: 1, active: null });
+  const done = '- Done in https://github.com/owner/repo/commit/' + 'a'.repeat(40) + '. I added images.';
+  const checks = '- The [checks](https://example.org/runs/23) passed.';
+  const verify = (last: string) => workerReport({ key: KEY, source, project: PROJECT, text: JSON.stringify({
+    ...state, verified: { parts: [{ text: done }, { path: 'icons/gate.png', alt: 'A decision' }, { text: last }] },
+  }) });
+  expect(verify(checks)).toMatchObject({ verified: { words: done + '\n' + checks, images: [{ path: 'icons/gate.png', alt: 'A decision', after: 1 }] } });
+  expect(verify('- I did not check.')).toHaveProperty('refused');
+});
+
 test('slack: a first run whose end the task does not confirm is refused', () => {
   const state = report({ source: 'slack', status: 'completed', ended: 1, latest: 1, active: null, endedStatus: 'failed' });
   expect(reported({ source: 'slack', state })).toEqual({ refused: 'the task does not confirm this worker run' });

@@ -32,7 +32,7 @@ skill-sync unwatch channel <channel-link>    stop watching that Discord channel 
 skill-sync watch slack <channel-link> <project>  watch a Slack channel for messages that mention the bot, in its threads too
 skill-sync unwatch slack <channel-link>      stop watching that Slack channel (its link or its ID)
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
-skill-sync reply <comment> <file>  post an agent's words, held in a file, once, as the answer to a comment it was told of
+skill-sync reply <comment> <file>  post a text or illustrated reply once in the original conversation
 skill-sync flag show                   print the comment watch's flag rules: on or off, and each variant's share
 skill-sync flag on|off <flag>          turn a switchable flag on or off (dispatch is always on)
 skill-sync flag split <flag> <variant>=<percent>…  give a flag's variants new shares, adding up to 100
@@ -482,6 +482,8 @@ Choose channels and a T3 project with that access in mind.
    [`reactions:read`](https://docs.slack.dev/reference/methods/reactions.get/),
    [`reactions:write`](https://docs.slack.dev/reference/methods/reactions.add/) and
    [`users:read`](https://docs.slack.dev/reference/methods/users.info/) to identify bots that post or react.
+   For image replies, the bot also needs [`files:write`](https://docs.slack.dev/reference/methods/files.getUploadURLExternal/)
+   and [`files:read`](https://docs.slack.dev/reference/methods/files.info/).
    For public channels, add `channels:read` and `channels:history` to the bot and `channels:history` to the user.
    For private channels, use `groups:read` and `groups:history` for the bot and `groups:history` for the user.
    The bot reads [channel details](https://docs.slack.dev/reference/methods/conversations.info/) and
@@ -594,7 +596,7 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
   `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
   bot's name and an invite link. The invite requests View Channel, Send Messages, Add Reactions, Read Message History,
-  Create Public Threads and Send Messages in Threads, plus two permissions for deleting settled conversations.
+  Attach Files, Create Public Threads and Send Messages in Threads, plus two permissions for deleting settled conversations.
   The bot can read and reply without either management permission.
   For an existing installation, grant both only in watched parent channels where you want this cleanup.
   [Manage Threads](https://docs.discord.com/developers/topics/threads#editing--deleting-threads) allows the bot to
@@ -789,6 +791,49 @@ The `custom` variant drives agents this way (`harness/acp.ts`), and the `native`
 
 ### Reply handling
 
+**Including images.** Use the same `skill-sync reply <comment> <file>` command for text and images.
+Put disposable copies of the images in a new private folder under
+`~/.jive/comment-watch/held/images/<comment>/` on the daemon’s machine. Here `<comment>` is the reply key
+from the delivery. For example, put `gate.png` and `step.png` in a folder called `icons` and give the command
+a JSON file containing the following parts in reading order.
+
+```json
+{
+  "parts": [
+    { "text": "- The diamond marks a decision." },
+    { "path": "icons/gate.png", "alt": "A decision gate drawn as a plain diamond" },
+    { "text": "- The preceding step shows which model runs first." },
+    { "path": "icons/step.png", "alt": "A rounded step with overlapping model initials in priority order" }
+  ]
+}
+```
+
+Start with text. Each image needs one line of alt text of at most 512 characters. An ordinary reply can also
+include `threadTitle` beside `parts`. For a verified worker report, use the object with `parts` as the value
+of `verified`. Keep the same `attempt`, `task` and `thread` fields and the two required completion bullets.
+To keep one Discord completion message, put both bullets before the images. Claims and check-ins keep their existing format.
+
+- Use one folder per reply, with letters, digits, underscores and hyphens in its name and each file stem.
+  Use lowercase `.png`, `.jpg`, `.jpeg` or `.webp` extensions. Each file must decode as its named format.
+  The limits are 10 images, 10 MiB in total and 25 million pixels per image. Links and absolute paths are refused.
+- Keep the copies unchanged through retries. **Comment watch › Post reply** checks the text, saves each upload
+  receipt and reads back the posted messages and images before removing those copies. It leaves other files alone.
+  Retry with the same key and JSON, even after cleanup. A new draft needs a fresh folder if its files changed.
+- Discord needs **Attach Files** in the destination channel. Each group of images appears below its preceding text.
+  Slack uses [private files in image blocks](https://docs.slack.dev/reference/block-kit/composition-objects/slack-file-object/).
+  Use PNG or JPEG and at most 3,000 characters between Slack images.
+- GitHub uses a Markdown image pinned to an identical file on the target repository’s default branch.
+  When no matching file exists, the watch refuses the reply. It never creates a commit or uses a public image host.
+  Linear uses [authenticated file storage](https://linear.app/developers/file-storage-authentication)
+  and Markdown on unshared issue threads.
+- Jira links to issue attachments. Restricted comments and service desk requests cannot use them.
+  Confluence embeds page attachments on published pages. Chrome sessions accept up to 64 KiB per attachment.
+- Google Docs shows the alt text and a Drive link. The Google account needs access to read permissions,
+  create and share files, and delete its own uploads. The watch checks the Doc’s named users and groups
+  before sharing and again after posting. It refuses public, domain-wide, incomplete and expiring access lists.
+  **Comment watch › Find comments** removes the tracked upload only after Drive confirms the thread was deleted
+  and the file still matches its owner, thread marker, name and checksum. Resolution or loss of access leaves it intact.
+
 **Suggesting a conversation title.** On every source, each item a delivery holds gives the conversation's current
 title, or says it has no title yet. With any reply, an answer or a plan, the agent can suggest a clearer title of
 1–3 words: it passes a JSON file instead of plain text to the same `skill-sync reply <comment> <file>` command.
@@ -968,7 +1013,7 @@ so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
 **Answering, for an agent.** A delivery holds each comment, its link and the command that answers it,
 `skill-sync reply <comment> <file>`. For ordinary replies the file holds only the words: the command adds `🤖:`, links what they answer where
 GitHub doesn't thread replies, and takes the tag out, so nothing the watch posts holds it. Run again with the same words, it
-posts nothing more. The file can instead hold JSON that suggests a conversation title. It refuses, with why, a second
+posts nothing more. The file can instead hold JSON with ordered images or a suggested conversation title, as described under [Reply handling](#reply-handling). It refuses, with why, a second
 answer, plan or addendum to the same message in other words, naming the reply already there (see Reply handling), a plan in the same reply as an answer, any words for a rejected plan or for a
 conversation whose newest word from you is a 👎, and words too long to post: a Doc's posts hold 2,048 bytes, which is
 Google's limit. If you run the command while the daemon starts, it waits for the watch.

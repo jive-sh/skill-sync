@@ -7,6 +7,7 @@ import type { HttpClient } from 'effect/http';
 import type { RepositoryAuthor } from './settings';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
+import { repositoryImages } from './images';
 import { keyOf } from '../../key';
 import { created, ordinaryRequest, type Pickup } from '../../notice';
 import { isAgents, isOrder } from '../../protocol';
@@ -253,6 +254,11 @@ export class GitHubPullRequestsSource implements ICommentSource {
       if (!page.pageInfo.hasNextPage || page.pageInfo.endCursor === null) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `review thread ${ref.thread} is not on ${ref.repository}#${ref.pull}`, status: 404, plain: 'the review thread is no longer on the pull request' }));
       after = page.pageInfo.endCursor;
     }
+  }
+
+  *images(event: Pick<SourceEvent, 'key' | 'ref'>) {
+    const ref = yield* this.refOf(event);
+    return repositoryImages(this.api, ref.repository);
   }
 
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {

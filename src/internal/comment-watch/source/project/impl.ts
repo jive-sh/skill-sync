@@ -1,4 +1,5 @@
 import { Effect, Option, Schema } from 'effect';
+import { unavailableImages, unsupported, type ImageProvider, type UploadedImage } from '../../images';
 import { keyOf } from '../../key';
 import { isAgents, isOrder } from '../../protocol';
 import { readConversation, VERDICT_KIND, type Said } from '../../verdicts';
@@ -136,9 +137,15 @@ export class ProjectSource implements ICommentSource {
     return (yield* this.current(event)).posts;
   }
 
-  *reply(event: Where, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
+  *images(event: Where): Effect.fn.Return<ImageProvider, SourceFailure> {
     const { ticket, post } = yield* this.current(event);
-    return yield* ticket.post(post, text);
+    if (!ticket.images) return yield* Effect.fail(unavailableImages(unsupported));
+    return yield* ticket.images(post);
+  }
+
+  *reply(event: Where, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure> {
+    const { ticket, post } = yield* this.current(event);
+    return yield* ticket.post(post, text, images);
   }
 
   *showReceived() { return { changed: 0, failed: [] }; }

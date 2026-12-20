@@ -1,6 +1,6 @@
 /** A source's calls to its service: signed in, bounded, and every answer that is not one mapped to why (`SourceFailure`). */
 import { Effect, pipe, Schema } from 'effect';
-import { type HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
+import { FetchHttpClient, type HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from './interface';
 import type { ISignIn } from './sign-in';
 
@@ -70,8 +70,40 @@ export class HttpApi {
   }
 
   *send<A>(call: { readonly method: 'POST' | 'PATCH'; readonly url: string; readonly body: unknown; readonly retry?: boolean }, schema: Schema.Codec<A, unknown>): Effect.fn.Return<Answer<A>, SourceFailure> {
-    const response = yield* this.request(HttpClientRequest.bodyJsonUnsafe(HttpClientRequest.make(call.method)(call.url), call.body), call.retry);
+    const request = HttpClientRequest.make(call.method)(call.url);
+    const payload = call.body instanceof URLSearchParams ? HttpClientRequest.bodyUrlParams(request, Object.fromEntries(call.body))
+      : HttpClientRequest.bodyJsonUnsafe(request, call.body);
+    const response = yield* this.request(payload, call.retry);
     return yield* this.decoded({ json: yield* this.jsonOf(response), headers: response.headers }, schema);
+  }
+
+  *verifyFile(url: string, expected: Buffer): Effect.fn.Return<void, SourceFailure> {
+    const response = yield* Effect.provideService(Effect.gen(() => this.request(HttpClientRequest.get(url), false)), FetchHttpClient.RequestInit, { redirect: 'error' });
+    const missing = () => new ServiceUnavailable({ service: this.input.service, reason: 'Image bytes are not confirmed', plain: 'Image bytes are not confirmed' });
+    const data = yield* pipe(response.arrayBuffer, Effect.mapError(missing),
+      Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(missing()) }));
+    if (!Buffer.from(data).equals(expected)) return yield* Effect.fail(missing());
+  }
+
+  *upload<A>(url: string, body: FormData | Uint8Array, schema: Schema.Codec<A, unknown>, headers: Record<string, string> = {}): Effect.fn.Return<A, SourceFailure> {
+    const request = HttpClientRequest.setHeaders(HttpClientRequest.post(url), headers);
+    const payload = body instanceof FormData ? HttpClientRequest.bodyFormData(request, body)
+      : HttpClientRequest.bodyUint8Array(request, body, headers['content-type']);
+    const response = yield* Effect.provideService(Effect.gen(() => this.request(payload, false)), FetchHttpClient.RequestInit, { redirect: 'error' });
+    return (yield* this.decoded({ json: yield* this.jsonOf(response), headers: response.headers }, schema)).body;
+  }
+
+  /** A signed upload endpoint gets only the file and its signed headers. Never forward our API credentials or follow a redirect. */
+  *sendFile(input: { url: string; method: 'POST' | 'PUT'; bytes: Uint8Array; mime: string; headers?: Record<string, string> }): Effect.fn.Return<void, SourceFailure> {
+    const request = HttpClientRequest.bodyUint8Array(HttpClientRequest.make(input.method)(input.url), input.bytes, input.mime);
+    const failed = () => new ServiceUnavailable({ service: this.input.service, reason: 'Image upload failed', plain: 'Image upload failed' });
+    const response = yield* pipe(
+      this.input.client.execute(HttpClientRequest.setHeaders(request, input.headers ?? {})),
+      Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
+      Effect.mapError(failed),
+      Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(failed()) }),
+    );
+    if (response.status < 200 || response.status >= 300) return yield* Effect.fail(failed());
   }
 
   /** A request whose answer says nothing but that it was done, such as adding or taking off a reaction. */

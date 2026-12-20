@@ -31,6 +31,28 @@ const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailu
 const take = (store: SqliteCommentStore, l: Listing, at = 1) => run(() => store.take({ source: 's', listing: l, classify: () => 'queued', at }));
 const keysOf = (store: SqliteCommentStore) => run(() => store.toDeliver()).flatMap((t) => run(() => store.undelivered(t)).map((u) => u.event.key));
 
+test('upgrading timed receipts retains the confirmed prefix and admits replies without a footer', () => {
+  const { db, held, store } = setUp();
+  try {
+    db.run('PRAGMA foreign_keys = ON');
+    take(store, listing('received', 'old', 'new'));
+    const add = (key: string) => run(() => store.addPost({ key, purpose: 'reply', text: '🤖: - An answer.', at: 2 }));
+    const timed = add('old');
+    const untimed = add('new');
+    db.run("INSERT INTO comment_deliveries (id, target_key, target, prepared_at, told_at) VALUES ('d', 'key', '{}', 1, 1)");
+    db.run("INSERT INTO comment_dispatches (delivery, dispatched_at) VALUES ('d', 1)");
+    db.run("INSERT INTO comment_reply_times (id, delivery, sending_at) VALUES (?, 'd', 2)", [timed]);
+    db.run('DROP TABLE comment_reply_parts');
+    db.run('CREATE TABLE comment_reply_parts (id TEXT REFERENCES comment_reply_times(id), part INTEGER, post TEXT UNIQUE, url TEXT, PRIMARY KEY(id, part))');
+    db.run("INSERT INTO comment_reply_parts VALUES (?, 0, 'first', 'old-url')", [timed]);
+    const upgraded = new SqliteCommentStore(db, held, t3Only);
+    expect(run(() => upgraded.confirmedParts(timed))).toEqual([{ post: 'first', url: 'old-url' }]);
+    run(() => upgraded.recordPart({ id: untimed, part: 0, receipt: { post: 'second', url: 'new-url' } }));
+    expect(run(() => upgraded.confirmedParts(untimed))).toEqual([{ post: 'second', url: 'new-url' }]);
+    expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
+  } finally { db.close(); }
+});
+
 test('an existing typed Discord verdict excludes an opposite reaction even after a watch change, only for that plan', () => {
   const { db, held, store } = setUp();
   const verdict = (key: string, message: string, kind: 'plan approved' | 'plan rejected'): SourceEvent => ({

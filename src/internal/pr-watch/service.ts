@@ -6,6 +6,7 @@ import { slackTokenFile } from '../comment-watch/source/slack-channel/settings';
 import type { WatchedReviews } from '../comment-watch/watching';
 import type { ICommentRouterTransport } from '../comment-watch/t3';
 import { draftBrief } from './brief';
+import { slackBrief } from '../comment-watch/source/slack-channel/format';
 import { openDiscord, publishDiscord } from './discord';
 import { startPrWatch, type Callbacks } from './engine';
 import type { PrSettings, Rule } from './settings';
@@ -57,7 +58,7 @@ export function delivery(input: {
       const { kind, channel } = destination(rule);
       if (kind === 'discord-channel') return publishDiscord({ home, channel, key, signal, thread, brief });
       await Effect.runPromise(Effect.gen(() => slack.postOnce({
-        channel, root: thread, requestId: 'pr-brief:' + key, text: brief,
+        channel, root: thread, requestId: 'pr-brief:' + key, ...slackBrief(brief),
       })), { signal });
     },
   };

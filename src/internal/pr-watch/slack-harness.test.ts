@@ -172,3 +172,23 @@ test('Claude Tag list items keep separate bullets, labels and evidence links', a
     expect(lines[index]).toContain(link.url);
   }
 });
+
+test('a Slack PR brief retains bold headings, inline code, nested bullets and labeled links', async () => {
+  const { slack, options, bot, posted } = setup();
+  bot();
+  const answer = runSlackHarness({ ...args('brief'), markdown: true }, options);
+  const { marker, ts } = await posted(0);
+  slack.say({
+    user: 'UCLAUDE', bot_id: 'BCLAUDE', thread_ts: ts, text: marker + ' Tests Evidence',
+    blocks: [{ type: 'rich_text', elements: [
+      { type: 'rich_text_section', elements: [{ type: 'text', text: marker + '\n' }, { type: 'text', text: 'Tests', style: { bold: true } }] },
+      { type: 'rich_text_list', style: 'bullet', elements: [{ type: 'rich_text_section', elements: [
+        { type: 'text', text: 'Flag ' }, { type: 'text', text: 'assets_grid', style: { code: true } },
+      ] }] },
+      { type: 'rich_text_list', style: 'bullet', indent: 1, elements: [{ type: 'rich_text_section', elements: [
+        { type: 'link', text: 'Evidence', url: 'https://example.org/test' },
+      ] }] },
+    ] }],
+  });
+  expect(await answer).toBe('**Tests**\n• Flag `assets_grid`\n  • [Evidence](https://example.org/test)');
+});

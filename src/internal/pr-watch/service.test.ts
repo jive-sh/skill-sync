@@ -95,3 +95,53 @@ test('watching distinguishes a successful GitHub scan from a Slack failure', asy
   expect(lines[1]).toContain('PR Watch work');
   expect(lines[1]).toContain('2 matched  read 2');
 });
+
+test('Slack briefs keep headings, nested bullets and linked evidence after a lost post receipt', async () => {
+  const { io, fake } = fixture();
+  const thread = fake.say({ text: 'Review this PR' });
+  const code = 'https://github.com/acme/repo/blob/abc/src/panel.tsx#L10-L23';
+  const url = 'https://github.com/acme/repo/pull/42';
+  const publish = () => io.publish({
+    rule, thread, key: 'pr42', signal: new AbortController().signal,
+    pr: { head: 'abc', number: 42, title: 'Panel', repository: 'acme/repo', url },
+    brief: [
+      'PR #42', '', '**Current behavior**',
+      '• The `grid` flag was introduced by [#42](' + url + ').',
+      '• The panel changed (' + code + ').',
+      '  • See the tests.',
+      '',
+      '## Risks',
+      '1. Quoted from the PR: <!here> <@UOTHER> & [unsafe](javascript:alert).',
+    ].join('\n'),
+  });
+  fake.faults.push({ on: req => req.url.endsWith('/api/chat.postMessage'), does: 'lost' });
+  await expect(publish()).rejects.toBeDefined();
+  await publish();
+  expect(fake.posts).toHaveLength(1);
+  const post = fake.posts[0]!;
+  expect(post.text).toContain('Current behavior\n• The grid flag was introduced by #42.\n• The panel changed (panel.tsx:10–23).');
+  expect(post.text).toContain('&lt;!here&gt; &lt;@UOTHER&gt; &amp;');
+  expect(post.blocks).toEqual([{
+    type: 'rich_text', block_id: expect.stringMatching(/^skill-sync-/), elements: [
+      { type: 'rich_text_section', elements: [
+        { type: 'text', text: 'PR #42' }, { type: 'text', text: '\n\n' }, { type: 'text', text: 'Current behavior', style: { bold: true } },
+      ] },
+      { type: 'rich_text_list', style: 'bullet', indent: 0, elements: [
+        { type: 'rich_text_section', elements: [
+          { type: 'text', text: 'The ' }, { type: 'text', text: 'grid', style: { code: true } },
+          { type: 'text', text: ' flag was introduced by ' }, { type: 'link', text: '#42', url }, { type: 'text', text: '.' },
+        ] },
+        { type: 'rich_text_section', elements: [
+          { type: 'text', text: 'The panel changed (' }, { type: 'link', text: 'panel.tsx:10–23', url: code }, { type: 'text', text: ').' },
+        ] },
+      ] },
+      { type: 'rich_text_list', style: 'bullet', indent: 1, elements: [
+        { type: 'rich_text_section', elements: [{ type: 'text', text: 'See the tests.' }] },
+      ] },
+      { type: 'rich_text_section', elements: [{ type: 'text', text: 'Risks', style: { bold: true } }] },
+      { type: 'rich_text_list', style: 'ordered', indent: 0, elements: [
+        { type: 'rich_text_section', elements: [{ type: 'text', text: 'Quoted from the PR: <!here> <@UOTHER> & [unsafe](javascript:alert).' }] },
+      ] },
+    ],
+  }]);
+});

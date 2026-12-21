@@ -38,6 +38,7 @@ export async function draftBrief(input: {
   const prompt = briefPrompt(home, job);
   const id = keyOf({ of: job.key, id: JSON.stringify([project, rule.brief, prompt]) });
   if (rule.brief.harness !== 't3') return runSlackHarness({
+    markdown: settings.destinations.get(rule.destination)?.kind === 'slack-channel',
     home, slack: settings.slack, settings: settings.harnesses[rule.brief.harness]!, requestId: id, prompt, signal,
   });
   const folder = join(home, '.jive', 'pr-watch', 'briefs');

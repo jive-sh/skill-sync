@@ -4,7 +4,7 @@ import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { runSlackHarness } from '../../pr-watch/slack-harness';
+import { answerText, type runSlackHarness } from '../../pr-watch/slack-harness';
 import { heldIn } from '../held';
 import { DiscordApi } from '../source/discord-channel/api';
 import { BOT, CHANNEL as DISCORD_CHANNEL, FakeDiscord } from '../source/discord-channel/fake-discord.test';
@@ -14,7 +14,8 @@ import type { SourceEvent } from '../source/interface';
 import { SqliteCommentStore } from '../store/impl';
 import { DispatchExperiment } from './experiment';
 import type { DispatchTurn } from './interface';
-import { channelDispatch } from './slack';
+import { isPlan, replyRefusal } from '../protocol';
+import { channelDispatch, slackCommentDraft } from './slack';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -101,7 +102,7 @@ test('a Slack draft claims once, resumes the frozen request and returns only tex
   first.stop();
   expect(calls[0]!.signal.aborted).toBeTrue();
 
-  const second = channelDispatch(input, async request => { calls.push(request); return '- Draft.'; });
+  const second = channelDispatch(input, async request => { calls.push(request); return '• Draft.'; });
   const restarted = second.variants[0]!.route;
   expect((await run(() => restarted.dispatch(resumed)))._tag).toBe('Waiting');
   await ready;
@@ -133,4 +134,62 @@ test('a Discord mention in a child thread can start its first watched turn on th
   const channel = channelDispatch({ ...input, sources: channels, activeSources: [source] });
   expect(channel.channelRoutes({ source: source.id, ref: follow.events[0]!.event.ref })).toBe('slack:reviewer');
   channel.stop();
+});
+
+test('Claude Tag’s native plan heading and bullets pass the normal reply gate without relaxing it', () => {
+  const raw = answerText({ ts: '1.000001', text: 'FINAL-marker Plan I will check.', blocks: [
+    { type: 'rich_text', elements: [
+      { type: 'rich_text_section', elements: [
+        { type: 'text', text: 'FINAL-marker' }, { type: 'text', text: '\n' }, { type: 'text', text: 'Plan', style: { bold: true } },
+      ] },
+      { type: 'rich_text_list', style: 'bullet', elements: [
+        { type: 'rich_text_section', elements: [{ type: 'text', text: 'I will check.' }] },
+      ] },
+    ] },
+    { type: 'context', elements: [{ type: 'mrkdwn', text: 'Session details' }] },
+  ] }).split('\n').slice(1).join('\n');
+  const draft = slackCommentDraft(raw);
+  expect(replyRefusal(raw)).not.toBeNull();
+  expect(draft).toBe('**Plan**\n- I will check.');
+  expect(replyRefusal(draft)).toBeNull();
+  expect(isPlan('🤖: ' + draft)).toBeTrue();
+  expect(slackCommentDraft(draft)).toBe(draft);
+  expect(slackCommentDraft('• Parent\n  • Child.')).toBe('- Parent\n  - Child.');
+  expect(replyRefusal(slackCommentDraft('Plan ahead.\n• One item.'))).not.toBeNull();
+});
+
+test('a native Plan list containing the proposed steps becomes an approvable plan', () => {
+  const raw = answerText({ ts: '1.000002', blocks: [
+    { type: 'rich_text', elements: [
+      { type: 'rich_text_section', elements: [{ type: 'text', text: 'FINAL-marker' }] },
+      { type: 'rich_text_list', style: 'bullet', indent: 0, elements: [
+        { type: 'rich_text_section', elements: [{ type: 'text', text: 'Plan', style: { bold: true } }] },
+      ] },
+      { type: 'rich_text_list', style: 'bullet', indent: 1, elements: [
+        { type: 'rich_text_section', elements: [{ type: 'text', text: 'I will look up the open pull requests.' }] },
+        { type: 'rich_text_section', elements: [{ type: 'text', text: 'I will create one entry for each.' }] },
+      ] },
+    ] },
+  ] }).split('\n').slice(1).join('\n');
+  const draft = slackCommentDraft(raw);
+  expect(draft).toBe('**Plan**\n- I will look up the open pull requests.\n- I will create one entry for each.');
+  expect(replyRefusal(draft)).toBeNull();
+  expect(isPlan('🤖: ' + draft)).toBeTrue();
+  expect(slackCommentDraft(draft)).toBe(draft);
+  expect(slackCommentDraft('- Plan\n  - Steps\n    - I will check.\n  - I will reply.'))
+    .toBe('**Plan**\n- Steps\n  - I will check.\n- I will reply.');
+  expect(slackCommentDraft('- **Plan**\n  - I will check.')).toBe('**Plan**\n- I will check.');
+});
+
+test('a Plan label without an enclosing list of steps stays an ordinary answer', () => {
+  for (const answer of [
+    '- Plan ahead.\n  - I will check.',
+    '- Plan\n- Budget',
+    '- Plan\n  - First option.\n- Price\n  - No charge.',
+    '- Details\n  - Plan\n    - First option.',
+    '- Plan',
+  ]) {
+    expect(slackCommentDraft(answer)).toBe(answer);
+    expect(isPlan('🤖: ' + slackCommentDraft(answer))).toBeFalse();
+  }
 });

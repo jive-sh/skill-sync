@@ -7,6 +7,7 @@ import { positioned, type ImageProvider, type UploadedImage } from '../../images
 import { HttpApi } from '../http-api';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../interface';
 import { INVALID_TOKENS, readSlackTokens } from './credentials';
+import { commentBlock, commentText } from './format';
 import { ChannelId, type SlackApp } from './settings';
 
 const ORIGIN = 'https://slack.com';
@@ -78,11 +79,16 @@ const failure = (method: string, code: string): SourceFailure => {
   return unavailable(`Slack could not complete ${method}`);
 };
 
+const BlockIdentifier = Schema.Struct({ block_id: Schema.String });
 export const firstBlockId = (message: Message) =>
-  Option.flatMap(Schema.decodeUnknownOption(Block)(message.blocks?.[0]), (block) => Option.fromNullishOr(block.block_id));
+  Option.map(Schema.decodeUnknownOption(BlockIdentifier)(message.blocks?.[0]), (block) => block.block_id);
 
 /** Plain-text blocks preserve the original emoji and links for the shared plan and lost-response checks. */
 export const postedText = (message: Message): string => {
+  if (message.blocks?.length === 1) {
+    const words = commentText(message.blocks[0]);
+    if (words !== undefined) return words;
+  }
   if (postedFiles(message).length) {
     const paragraphs: string[] = [];
     for (const raw of message.blocks ?? []) {
@@ -282,7 +288,9 @@ export class SlackApi {
     const chars = Array.from(input.text);
     if (chars.length > 40_000) return yield* Effect.fail(refused('Slack truncates replies over 40,000 characters'));
     const blocks = [];
-    if (input.images) {
+    const rich = input.images ? undefined : commentBlock(input.text, input.planId);
+    if (rich) blocks.push(rich);
+    else if (input.images) {
       for (const part of positioned(input.text, input.images)) {
         if (typeof part === 'string') {
           if (Array.from(part).length > 3000) return yield* Effect.fail(refused('Slack image replies need text sections of at most 3,000 characters'));
@@ -305,6 +313,7 @@ export class SlackApi {
   /** A stable block ID survives a lost chat.postMessage response. Callers serialize sends for a given request. */
   *postOnce(input: {
     channel: string; root?: string; requestId: string; text: string; mention?: string; link?: { url: string; label: string };
+    blocks?: ReadonlyArray<{ type: 'rich_text'; elements: readonly unknown[] }>;
   }): Effect.fn.Return<string, SourceFailure> {
     const { channel, root, mention, link, requestId } = input;
     if (!requestId || !input.text.trim() || (mention !== undefined && !/^[UW][A-Z0-9]+$/.test(mention))) {
@@ -336,7 +345,10 @@ export class SlackApi {
     const prefix = mention ? '<@' + mention + '>' : '';
     const blocks = [];
     let text = (prefix ? prefix + ' ' : '') + escape(input.text);
-    if (link) {
+    if (input.blocks) {
+      if (prefix || link || !input.blocks.length) return yield* Effect.fail(refused('Invalid Slack rich text request'));
+      blocks.push({ ...input.blocks[0], block_id: marker }, ...input.blocks.slice(1));
+    } else if (link) {
       if (!URL.canParse(link.url) || !/^https:\/\/[^<>|\\\s]+$/.test(link.url)) {
         return yield* Effect.fail(refused('Invalid Slack link'));
       }
@@ -353,7 +365,7 @@ export class SlackApi {
     }
     if (Array.from(text).length > 40_000) return yield* Effect.fail(refused('Slack message is too long'));
     const sent = yield* this.call({ method: 'chat.postMessage', writeTo: channel, schema: Posted, body: {
-      channel, ...(root ? { thread_ts: root, reply_broadcast: false } : {}), text, blocks, parse: 'none',
+      channel, ...(root ? { thread_ts: root, reply_broadcast: false } : {}), text, blocks, parse: 'none', ...(input.blocks ? { mrkdwn: false } : {}),
       unfurl_links: false, unfurl_media: false,
     } });
     if (sent.channel !== channel) return yield* Effect.fail(unavailable('Slack returned a different channel'));

@@ -532,3 +532,46 @@ test('Comment Watch and dashboard verify the same Slack installation, with no ex
   await run(() => source('AAPP').newSince(Option.none()));
   expect(slack.requests.some(r => r.url.includes('conversations.history'))).toBe(true);
 });
+
+test('Slack displays a plan as a bold heading and native list and binds the exact plan after a restart', async () => {
+  const { slack, source, read, restart } = setup();
+  await read();
+  const root = slack.say({ text: MENTION + ' make two entries' });
+  const request = (await read())[0]!;
+  const words = '🤖: **Plan**\n- I will look up the requests.\n- I will create two entries.\n- I will link both threads.\n- I will wait for approval.';
+  await run(() => source.reply(request, words));
+  const sent = slack.messages.at(-1)!;
+  expect(structuredClone(sent.blocks)).toMatchObject([{
+    type: 'rich_text', block_id: expect.stringMatching(new RegExp('^' + root + '/')),
+    elements: [
+      { type: 'rich_text_section', elements: [{ text: '🤖: ' }, { text: 'Plan', style: { bold: true } }] },
+      { type: 'rich_text_list', style: 'bullet', indent: 0, elements: Array.from({ length: 4 }, () => ({ type: 'rich_text_section' })) },
+    ],
+  }]);
+  // Slack splits the prefix into an emoji and punctuation, then flattens the fallback.
+  const blocks = JSON.parse(JSON.stringify(sent.blocks));
+  blocks[0].elements[0].elements.splice(0, 1, { type: 'emoji', name: 'robot_face', unicode: '1f916' }, { type: 'text', text: ': ' });
+  slack.messages[slack.messages.length - 1] = { ...sent, blocks, text: ':robot_face:: Plan I will look up the requests. ...' };
+  const resumed = restart();
+  expect((await run(() => resumed.thread(request))).at(-1)?.text).toBe(words);
+  slack.reactors({ ts: sent.ts, name: '+1' }).add('UPERSON');
+  expect(await read()).toMatchObject([{ kind: 'plan approved', text: words }]);
+  expect(await read()).toEqual([]);
+});
+
+test('ordinary Slack answers keep their first bullet, nested list and links without becoming plans', async () => {
+  const { slack, source, read } = setup();
+  await read();
+  slack.say({ text: MENTION + ' report' });
+  const request = (await read())[0]!;
+  const words = '🤖: - Results\n  - See [the diff](https://example.org/diff).\n- I checked https://example.org/issue.';
+  await run(() => source.reply(request, words));
+  const sent = slack.messages.at(-1)!;
+  expect(structuredClone(sent.blocks)).toMatchObject([{ type: 'rich_text', elements: [
+    { type: 'rich_text_section', elements: [{ text: '🤖:' }] },
+    { type: 'rich_text_list', indent: 0 }, { type: 'rich_text_list', indent: 1 }, { type: 'rich_text_list', indent: 0 },
+  ] }]);
+  expect((await run(() => source.thread(request))).at(-1)?.text).toBe(words);
+  slack.reactors({ ts: sent.ts, name: '+1' }).add('UPERSON');
+  expect(await read()).toEqual([]);
+});

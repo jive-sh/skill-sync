@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { runSlackHarness, type SlackHarnessSettings } from '../../pr-watch/slack-harness';
 import { keyOf } from '../key';
+import { PLAN } from '../protocol';
 import type { CommentWatchSettings } from '../settings';
 import type { ICommentSource, ServiceUnavailable } from '../source/interface';
 import type { WatchStoreError } from '../store/interface';
@@ -11,6 +12,20 @@ import type { Assignment, Origin } from './experiment';
 
 const Channel = Schema.fromJsonString(Schema.Struct({ channel: Schema.String, parent: Schema.optionalKey(Schema.String) }));
 const Receipt = Schema.fromJsonString(Schema.Struct({ prompt: Schema.String, draft: Schema.optionalKey(Schema.NonEmptyString) }));
+
+// Slack turns Markdown lists into native bullets and stores bold as metadata. Restore only
+// the watch's list syntax and leading plan heading, leaving PR briefs and other prose alone.
+export function slackCommentDraft(answer: string): string {
+  const draft = answer.replace(/^([ \t]*)•[ \t]+/gm, '$1- ')
+    .replace(/^(?:Plan|\*Plan\*)[ \t]*(?=\r?\n)/, PLAN);
+  // Claude sometimes makes Plan the parent bullet. Promote it only when the whole
+  // response belongs to that parent, keeping any deeper list structure intact.
+  const [heading, ...body] = draft.split(/\r?\n/);
+  if (!/^- (?:Plan|\*Plan\*|\*\*Plan\*\*)[ \t]*$/.test(heading!)) return draft;
+  const indent = body.find(line => line.trim())?.match(/^([ \t]+)(?:[-*+]|\d+[.)])\s+/)?.[1];
+  if (!indent || body.some(line => line.trim() && !line.startsWith(indent))) return draft;
+  return [PLAN, ...body.map(line => line.slice(indent.length))].join('\n');
+}
 
 /** Bind only explicitly selected channels. The flag split still controls all other new conversations. */
 export function channelDispatch(input: {
@@ -93,7 +108,7 @@ class SlackSession implements IDraftingSession {
       },
       catch: () => unavailable('could not persist or recover the assigned Slack request'),
     });
-    if (saved.draft !== undefined) return Option.some(saved.draft);
+    if (saved.draft !== undefined) return Option.some(slackCommentDraft(saved.draft));
     if (run.dispatched === null) yield* beforeSend;
     this.running.add(id);
     void invoke({ home, slack, settings, signal, requestId: 'comment:' + id, prompt: saved.prompt })

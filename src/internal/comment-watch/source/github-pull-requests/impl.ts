@@ -10,8 +10,7 @@ import { HttpApi, type Answer } from '../http-api';
 import { repositoryImages } from './images';
 import { keyOf } from '../../key';
 import { created, ordinaryRequest, type Pickup } from '../../notice';
-import { isAgents, isOrder } from '../../protocol';
-import { readSettlement } from '../../settlement';
+import { isOrder } from '../../protocol';
 import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
@@ -227,16 +226,11 @@ export class GitHubPullRequestsSource implements ICommentSource {
   /**
    * Resolves the review thread a discussion is, and leaves the pull request open. A discussion in the pull request's own
    * conversation is a comment, which GitHub cannot resolve, so it is only marked settled. Read again first: a thread resolved
-   * already is settled, and a plan or unanswered feedback after the Done leaves it open.
+   * already is left as it is.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
     const ref = yield* this.refOf(signal);
     if (ref.thread === null) return yield* keptOpen.settle(signal);
-    const posts = yield* this.thread(signal);
-    const said = posts.map((p) => ({ post: p, text: p.text, reactions: [], role: p.mine && isAgents(p.text) ? 'agent' as const : isOrder({ text: p.text, tag: this.set.tag }) ? 'order' as const : 'other' as const }));
-    const settlement = readSettlement({ posts: said, tag: this.set.tag });
-    if (settlement === null) return { open: 'the Done is no longer in the review thread' };
-    if (settlement.open !== null) return { open: settlement.open };
     const [owner, name] = ref.repository.split('/') as [string, string];
     const spent: Spent = { cost: 0, remaining: null };
     for (let after: string | null = null; ;) {

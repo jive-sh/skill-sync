@@ -6,15 +6,16 @@
  * Each pull request's own conversation, its comments and reviews, is one conversation, and each review thread is another.
  * The person and their agents share the account, so its 🤖: posts are the agent's, a post that tags the agent is for it
  * whoever wrote it, and only the account's own reactions are a verdict: anyone else's carries no tag to say it is for the agent.
- * A discussion is settled by anyone (`settlement.ts`): a 🎉 given after the agent's **Done**, on that Done or on the discussion's
- * first post, or a `clanker COMPLETE` after it. A review thread is a discussion; in the pull request's own conversation a
- * discussion is the comment the Done answers, found by following each agent post's opening link back to it.
+ * A discussion is settled by anyone (`settlement.ts` decides, from the posts and each 🎉 on the discussion's first post and on
+ * the agent's latest **Done**). A review thread is a discussion. In the pull request's own conversation a discussion is the
+ * comment the agent answers, found by following each agent post's opening link back to it, with the agent's posts that answer
+ * it and each `clanker COMPLETE` that follows one of them.
  */
 import { Option } from 'effect';
 import { created } from '../../notice';
 import { keyOf } from '../../key';
-import { acknowledgementLine, isAgents, isOrder, isPlan, openingOf } from '../../protocol';
-import { readSettlement } from '../../settlement';
+import { acknowledgementLine, commandOf, isAgents, isOrder, isPlan, openingOf } from '../../protocol';
+import { latestDone, settleSignals } from '../../settlement';
 import { readConversation, VERDICT_KIND, type Reading, type Said, verdictOfEmoji } from '../../verdicts';
 import { feedbackFields, type SettleSignal, type SourceEvent } from '../interface';
 import type { IssueComment, PullRequest, Review, ReviewComment } from './queries';
@@ -93,20 +94,14 @@ export const readConversations = (input: {
         reactions: verdictReactions(e).map((r) => ({ emoji: EMOJI[r.content]!, byBot: false })),
       }));
       const readings = readConversation({ posts: said, tag: input.tag });
-      const settlement = readSettlement({ posts: said, tag: input.tag });
-      if (settlement !== null) {
-        const { done, open } = settlement;
-        const original = thread === null ? firstOf({ done, entries, readings, isMe }) : entries[0]!;
-        const discussion = `${thread === null ? `${name}/${original.id}` : name}/${done.id}`;
-        const signal = (given: { readonly id: string; readonly said: string }): SettleSignal => ({
-          key: keyOf({ of: 'github', id: `settle/${given.id}` }), discussion, conversation: name, ref: refOf(thread), target: common.target, url: done.url, said: given.said, open,
-        });
-        // Anyone's 🎉 counts, once it was given after the Done and after the pull request was first watched.
-        const fresh = (e: Entry) => e.reactions.filter((r) => r.content === SETTLES && at(r.createdAt) >= at(done.time) && at(r.createdAt) >= at(since));
-        for (const r of fresh(done)) settles.push(signal({ id: r.id, said: '🎉 on the Done' }));
-        if (original !== done) for (const r of fresh(original)) settles.push(signal({ id: r.id, said: '🎉 on the first post' }));
-        for (const post of settlement.commands) if (at(post.time) >= at(since)) settles.push(signal({ id: post.id, said: `${input.tag} COMPLETE after the Done` }));
-        settling.push(...[done, original].filter((e) => e.kind !== 'review').map((e) => e.id));
+      for (const { original, posts } of discussionsOf({ said, thread, readings, isMe, tag: input.tag })) {
+        const maybeDone = Option.filter(latestDone(posts), (done) => done !== original);
+        settles.push(...settleSignals({
+          facts: { posts, tag: input.tag, original, checks: Option.some({ emoji: '🎉', original: hoorays(original), done: Option.match(maybeDone, { onNone: () => [], onSome: hoorays }) }) },
+          source: 'github', discussion: thread === null ? `${name}/${original.id}` : name, conversation: name, ref: refOf(thread),
+          target: common.target, url: original.url, idOf: (e) => e.id,
+        }));
+        settling.push(...[original, ...Option.toArray(maybeDone)].filter((e) => e.kind !== 'review').map((e) => e.id));
       }
       for (const reading of readings) {
         if (reading.kind === 'reaction verdict') {
@@ -159,18 +154,47 @@ export const readConversations = (input: {
   return { events: events.sort((a, b) => a.at - b.at).map(({ event, conversation }) => ({ event, conversation })), settles, settling, eyes, openPlans };
 };
 
+/** Who left a 🎉 on a post, by login, or by the reaction where its account is deleted. */
+const hoorays = (e: Entry): ReadonlyArray<string> => e.reactions.filter((r) => r.content === SETTLES).map((r) => r.user?.login.toLowerCase() ?? r.id);
+
 /**
- * The comment a Done in a pull request's own conversation answers: each agent post opens with the link to what it answers,
+ * The discussions of a conversation, each with the post that started it and its posts, oldest first. A review thread is one.
+ * In a pull request's own conversation each post belongs to the comment it answers (`firstOf`), and a `clanker COMPLETE` to the
+ * discussion of the agent's post before it; a discussion counts where it started with a comment for the agent or the agent is
+ * in it. Pure.
+ */
+const discussionsOf = (input: {
+  readonly said: ReadonlyArray<Said<Entry>>; readonly thread: string | null; readonly readings: ReadonlyArray<Reading<Entry>>;
+  readonly isMe: (author: Entry['author']) => boolean; readonly tag: string;
+}): ReadonlyArray<{ readonly original: Entry; readonly posts: ReadonlyArray<Said<Entry>> }> => {
+  const { said, thread, readings, isMe, tag } = input;
+  if (said.length === 0) return [];
+  if (thread !== null) return [{ original: said[0]!.post, posts: said }];
+  const entries = said.map((s) => s.post);
+  const discussions = new Map<Entry, Array<Said<Entry>>>();
+  let lastAgents: Entry | undefined;
+  for (const s of said) {
+    const complete = s.role !== 'agent' && commandOf({ text: s.text, tag }) === 'COMPLETE';
+    const original = firstOf({ from: complete && lastAgents !== undefined ? lastAgents : s.post, entries, readings, isMe });
+    discussions.set(original, [...discussions.get(original) ?? [], s]);
+    if (s.role === 'agent') lastAgents = s.post;
+  }
+  return [...discussions].filter(([original, posts]) => posts.some((p) => p.role === 'agent' || (p.post === original && p.role === 'order')))
+    .map(([original, posts]) => ({ original, posts }));
+};
+
+/**
+ * The comment a post in a pull request's own conversation answers: each agent post opens with the link to what it answers,
  * and a reply that approves a plan answers that plan, back to a post that answers nothing. Pure.
  */
 const firstOf = (input: {
-  readonly done: Entry; readonly entries: ReadonlyArray<Entry>; readonly readings: ReadonlyArray<Reading<Entry>>;
+  readonly from: Entry; readonly entries: ReadonlyArray<Entry>; readonly readings: ReadonlyArray<Reading<Entry>>;
   readonly isMe: (author: Entry['author']) => boolean;
 }): Entry => {
   const byUrl = new Map(input.entries.map((e) => [e.url, e] as const));
   const planOf = new Map(input.readings.flatMap((r) => (r.kind === 'reply verdict' ? [[r.post, r.plan] as const] : [])));
   const seen = new Set<Entry>();
-  for (let post = input.done; ;) {
+  for (let post = input.from; ;) {
     seen.add(post);
     const next = input.isMe(post.author) && isAgents(post.body) ? byUrl.get(openingOf(post.body) ?? '') : planOf.get(post);
     if (next === undefined || seen.has(next)) return post;

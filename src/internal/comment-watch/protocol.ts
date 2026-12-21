@@ -8,7 +8,7 @@
  *   a change waits: the agent posts a plan of its own, **Plan**, and makes it once they approve it with 👍 or
  *   `clanker APPROVED`; no "yes" approves anything;
  *   a post starting with the tag and a command in capitals, `clanker APPROVED` or `clanker COMPLETE`, is a command for the
- *   watch on every platform: it approves the pending plan, or settles the discussion after the agent's **Done**;
+ *   watch on every platform: it approves the pending plan, or settles the discussion, at any time;
  *   a post that opens with the tag and `FEEDBACK: ` gives feedback explicitly, which the watch hands to skill refinement; it
  *   approves nothing.
  *
@@ -68,6 +68,8 @@ export const afterOpening = (text: string): string => {
 export const isEyes = (text: string): boolean => afterOpening(text).trim() === EYES;
 
 export const DELAY_NOTICE = 'I’m still waiting for a reply after three reminders. I’ll keep asking until I get one.';
+/** What code replies, after the opening, to a person's comment in a discussion already settled; no agent sees the comment. */
+export const SETTLED_REPLY = 'This thread is already settled. Start a new comment thread for anything new.';
 
 /** A separated timing footer is metadata. An approval still addresses the plan directly above it. */
 export const TIMING_RECEIPT = `${AGENT_PREFIX} ⏱️\n`;

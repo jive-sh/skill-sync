@@ -4,7 +4,7 @@
  * verdict, and each correction gets its own check. Only a passing reply is posted in the conversation (`post-once.ts`).
  * After a confirmed reply the watch clears its receipt and any platform notices. Find reconciles failed cleanup.
  * The same checks apply to check-ins and Blocked posts written by the owning parent. The watch posts its own fixed
- * acknowledgements and fallback check-ins without Jev.
+ * acknowledgements, fallback check-ins and replies to comments in settled discussions without Jev.
  */
 import { OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';

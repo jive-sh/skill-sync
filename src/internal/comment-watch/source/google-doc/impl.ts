@@ -5,7 +5,7 @@ import { created, type Pickup } from '../../notice';
 import { keyOf } from '../../key';
 import { EYES_REPLY, isAgents, isEyes, isOrder, isReceipt } from '../../protocol';
 import { readConversation, VERDICT_KIND, type Reading, type Said } from '../../verdicts';
-import { readSettlement } from '../../settlement';
+import { settleSignals } from '../../settlement';
 import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
 import type { NamedPlace } from '../../watching';
@@ -122,12 +122,13 @@ export class GoogleDocSource implements ICommentSource {
       const posts = postsOf(thread);
       const project = this.set.tabs.find((t) => t.tab === listed)!.project;
       const ref = JSON.stringify({ commentId: thread.commentId } satisfies (typeof Ref)['Type']);
-      // Google's APIs show no reactions on comments, so only a COMPLETE settles one; a resolved comment is settled already.
-      const settlement = thread.status === 'RESOLVED' ? null : readSettlement({ posts: this.said(posts), tag: this.set.tag });
-      for (const { post } of settlement?.commands ?? []) settles.push({
-        key: keyOf({ of: this.id, id: `settle/${thread.commentId}/${post.postId}` }), discussion: `${thread.commentId}/${settlement!.done.post.postId}`, conversation: thread.commentId,
-        ref, target: { kind: 'project', id: project }, url: this.url(tab), said: `${this.set.tag} COMPLETE after the Done`, open: settlement!.open,
-      });
+      // A comment and its replies are one discussion. Google's APIs show programs no reactions on comments, so there are none to count.
+      const said = this.said(posts);
+      if (said.length > 0) settles.push(...settleSignals({
+        facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none() },
+        source: this.id, discussion: thread.commentId, conversation: thread.commentId, ref, target: { kind: 'project', id: project },
+        url: this.url(tab), idOf: ({ post }) => post.postId,
+      }));
       for (const reading of this.readingsOf(posts)) {
         // Google's APIs show no reactions on comments, so every verdict here is a reply.
         if (reading.kind === 'reaction verdict') continue;
@@ -287,7 +288,8 @@ export class GoogleDocSource implements ICommentSource {
 
   /**
    * Resolves the comment a COMPLETE was given in, the way the Docs editor does: a reply that only resolves it. Read again
-   * first: one resolved already is settled, and a plan or unanswered feedback after the Done leaves it open.
+   * first: one resolved already is left as it is. A reply to a resolved comment reopens it, so the workflow calls this again
+   * after it answers one.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
     const doc = yield* this.read();
@@ -295,9 +297,6 @@ export class GoogleDocSource implements ICommentSource {
     const thread = (doc.comments ?? []).find((t) => t.commentId === commentId);
     if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
     if (thread.status === 'RESOLVED') return { settled: 'the comment was resolved already' };
-    const settlement = readSettlement({ posts: this.said(postsOf(thread)), tag: this.set.tag });
-    if (settlement === null) return { open: 'the Done is no longer in the comment' };
-    if (settlement.open !== null) return { open: settlement.open };
     yield* this.batch({ requests: [{ addCommentReply: { commentId, post: { commentAction: 'RESOLVE' } } }] });
     return { settled: 'resolved the comment' };
   }

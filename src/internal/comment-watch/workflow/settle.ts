@@ -1,9 +1,12 @@
 /**
- * SETTLE PLAN: one run a settle signal Find read, in code: a fresh ✅ (🎉 on GitHub) or a `clanker COMPLETE` after the agent's
- * **Done**, whoever gave it. A discussion is settled once, by the first signal that finds it finished: its source saw no plan
- * or unanswered feedback after the Done, and every event in its conversation has its reply in the watch's records. Its
- * source then settles it as it can (`IConversationSettlement`) and says what it did; the workflow knows no more of it. A
- * signal that finds the work unfinished leaves the discussion open, and so does one the source refuses.
+ * SETTLE PLAN: one run a settle signal Find read, in code (`settlement.ts`): a `clanker COMPLETE` anywhere in the discussion,
+ * or a ✅ (🎉 on GitHub) on its first post or on the agent's latest **Done**, whoever gave it and whenever. A discussion is
+ * settled once, by the first signal for it: its source settles it as it can (`IConversationSettlement`) and says what it did;
+ * the workflow knows no more of it. One the source refuses leaves the discussion open.
+ *
+ * A comment in a settled discussion gets the watch's own fixed reply (`find.ts`), and once that is posted a signal to settle
+ * it again: the source settles it once more the same way, since the reply may have reopened it (a Doc's comment). That never
+ * counts as the discussion's settlement.
  */
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
@@ -32,7 +35,7 @@ export const defineSettle = (deps: {
   });
   const check = defineStep({
     name: 'Check work', runs: 'deterministic', at,
-    description: 'Checks that the discussion is not settled already, that its source saw no plan or unanswered feedback after the Done, and that every event in its conversation has its reply.',
+    description: 'Checks that the discussion is not settled already, unless the signal settles it again after the watch answered a comment there.',
     success: Checked, reason: (checked) => checked.why,
   });
   const settle = defineStep({
@@ -40,13 +43,10 @@ export const defineSettle = (deps: {
     success: Schema.String, reason: (result) => result,
   });
 
-  /** Why a signal settles nothing; none where its discussion can be settled. */
+  /** Why a signal settles nothing: its discussion was settled by another; none where it settles it, or settles it again. */
   const keptOpen = (signal: KeptSignal) => Effect.gen(function* () {
-    const source = deps.sources.find((s) => s.id === signal.source);
-    const settled = yield* settlements.settledBy({ ...signal, wholeConversation: source?.settlesWholeConversation === true });
-    if (Option.isSome(settled)) return Option.some(`already settled: ${settled.value}`);
-    if (signal.open !== null) return Option.some(`left open: ${signal.open}`);
-    return Option.map(yield* settlements.unfinished(signal), (why) => `left open: ${why}`);
+    if (signal.again) return Option.none<string>();
+    return Option.map(yield* settlements.settledBy(signal), (outcome) => `already settled: ${outcome}`);
   });
 
   /** A signal acted on, or why not. What it says is recorded with it, once. */
@@ -59,7 +59,7 @@ export const defineSettle = (deps: {
     if (Option.isNone(signal)) return { ready: false, why: 'it was acted on already' };
     const why = yield* keptOpen(signal.value);
     if (Option.isSome(why)) return { ready: false, why: yield* finished({ key, outcome: why.value, settled: false }) };
-    return { ready: true, why: `${signal.value.said}, with nothing unfinished` };
+    return { ready: true, why: signal.value.said };
   });
 
   const apply = (key: string) => Effect.gen(function* () {
@@ -88,7 +88,7 @@ export const defineSettle = (deps: {
   });
 
   const workflow = defineWorkflow<typeof Outcome.Type>({
-    at, item: 'discussion', finishedWord: 'settled', description: 'Settles each discussion a person signals is finished after the agent’s Done, once, where nothing in it is unfinished.',
+    at, item: 'discussion', finishedWord: 'settled', description: 'Settles each discussion a person signals is finished, once, and again after the watch answers a comment there.',
     steps: () => [pick, check, settle], fedBy: [FIND_WORKFLOW], picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'settle signals', items: yield* settlements.pending(deps.now()) }], waits: [] };
@@ -98,8 +98,8 @@ export const defineSettle = (deps: {
       { from: RUN_STARTS, to: pick.name, when: 'a settle signal was found' },
       { from: pick.name, to: RUN_ENDS, when: 'nothing pending' },
       { from: pick.name, to: check.name, when: 'a signal picked' },
-      { from: check.name, to: RUN_ENDS, when: 'settled already, or left open' },
-      { from: check.name, to: settle.name, when: 'nothing unfinished' },
+      { from: check.name, to: RUN_ENDS, when: 'settled already' },
+      { from: check.name, to: settle.name, when: 'not settled yet, or to settle again' },
       { from: settle.name, to: RUN_ENDS, when: 'settled, left open or refused' },
       { from: A_STEP_FAILS, to: RUN_ENDS, when: 'retry from the last checkpoint' },
     ],

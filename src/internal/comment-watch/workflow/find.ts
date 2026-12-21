@@ -17,14 +17,24 @@ export const FIND_WORKFLOW = 'Find comments';
 
 const Read = Schema.Struct({ queued: Schema.Finite, notes: Schema.Array(Schema.String) });
 
-/** Why something found is or is not queued. A post this machine made is an agent's even if a person has since edited its 🤖: away. */
-export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore }) => ({ event, before }: Listed): Found =>
-  (isOrderKind(event.kind) && input.store.postedHere({ source: input.source.id, post: event.post }) ? 'agent' : before ? 'before' : 'queued');
+/**
+ * Why something found is or is not queued. A post this machine made is an agent's even if a person has since edited its 🤖:
+ * away. A person's comment in a discussion already settled is the watch's to answer, and no agent's: a discussion settled
+ * whole is its conversation (`Listed.conversation`).
+ */
+export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore }) => ({ event, before, conversation }: Listed): Found => {
+  if (isOrderKind(event.kind) && input.store.postedHere({ source: input.source.id, post: event.post })) return 'agent';
+  if (before) return 'before';
+  const comment = isOrderKind(event.kind) && event.kind !== 'reaction';
+  return comment && input.store.settlements.isSettled({ source: input.source.id, discussion: conversation }) ? 'settled' : 'queued';
+};
 
 export const defineFind = (deps: {
   readonly platform: WorkflowPlatform<never>;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly store: ICommentStore;
+  /** The agent's tag, which the watch's own reply never holds bare. */
+  readonly tag: string;
   /** Unix seconds. */
   readonly now: () => number;
   /** Something was queued: it can be delivered now, whatever becomes of the rest of the run. */
@@ -62,8 +72,7 @@ export const defineFind = (deps: {
     // The history pass shares the listing's cursor and verdicts. A failed transaction advances neither clock.
     const now = deps.now();
     const listing = yield* source.newSince(cursor, () => deps.store.unansweredComments(source.id), notice && notice.platform !== 'discord' ? undefined : {
-      now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, known: (key) => deps.store.isQueued(key),
-      verifiedDone: (scope) => deps.store.settlements.verifiedDone(scope),
+      now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, known: (key) => deps.store.isQueued(key) || deps.store.isOnSettledThread(key),
     }, pickup);
     // A candidate verified directly can precede a provider's list response. Do not acknowledge it
     // until the normal intake has either committed it or identified it as an existing event.
@@ -75,7 +84,7 @@ export const defineFind = (deps: {
     const platform = source.id.split(':')[0]!;
     const taken = yield* deps.store.take({ source: source.id, listing,
       pickup: { platform, fallback: notice?.fallback ?? true, ...(notice ? { id: notice.id } : {}), ...(matched ? { key: matched } : {}) },
-      classify: classify({ source, store: deps.store }), at: deps.now() });
+      classify: classify({ source, store: deps.store }), tag: deps.tag, at: deps.now() });
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({
       shown: Effect.gen(() => source.showReceived({

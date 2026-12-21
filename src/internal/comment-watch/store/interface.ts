@@ -1,6 +1,6 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
 import { Data, type Effect, type Option } from 'effect';
-import type { HistoryWindow, ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
+import type { ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
 import type { SqliteImages } from './images';
 import type { ImagePlacement } from '../images';
 import type { WorkerReport } from '../worker';
@@ -19,8 +19,11 @@ export class WatchStoreError extends Data.TaggedError('WatchStoreError')<{ reado
 /** Different words of a reply kind the comment already has: they are not posted, and `plain` says so to the agent, naming that reply. */
 export class ReplyKindTaken extends Data.TaggedError('ReplyKindTaken')<{ readonly plain: string }> {}
 
-/** Why something found is or is not queued: it is for an agent; it was there before its place was watched; an agent wrote it. */
-export type Found = 'queued' | 'before' | 'agent';
+/**
+ * Why something found is or is not queued: it is for an agent; it was there before its place was watched; an agent wrote it;
+ * it is a person's comment in a discussion already settled, which the watch answers itself and no agent sees.
+ */
+export type Found = 'queued' | 'before' | 'agent' | 'settled';
 
 /** What was found, without the request text held separately until the reply lands. */
 export type KnownEvent = Pick<SourceEvent, 'key' | 'kind' | 'post' | 'target' | 'ref' | 'url' | 'opening' | 'acknowledgementLine'> & { readonly source: string };
@@ -29,9 +32,10 @@ export type ReminderSources = ReadonlyArray<Pick<ICommentSource, 'id' | 'accepts
 
 /**
  * A post an agent hands over: a reply in a conversation, the acknowledgement of an approved plan, or an update on an
- * approved plan's work (`progress.ts`), which answers nothing.
+ * approved plan's work (`progress.ts`), which answers nothing. Or one of the watch's own: a notice that a reply is late, or
+ * the fixed reply to a comment in a discussion already settled.
  */
-export type Purpose = 'reply' | 'acknowledgement' | 'progress' | 'delay';
+export type Purpose = 'reply' | 'acknowledgement' | 'progress' | 'delay' | 'settled';
 /**
  * What an update on an approved plan's work is (`progress.ts`): a check-in its owning parent reported, the check-in for a
  * parent that gave no update in time, or a Blocked post.
@@ -114,21 +118,29 @@ export interface SentBack {
 
 type Taken = Pick<ICommentSource, 'id' | 'settings'>;
 
-/** A settle signal as the watch keeps it: with the source that gave it. */
+/**
+ * A settle signal as the watch keeps it: with the source that gave it, and whether it settles its discussion again after the
+ * watch answered a comment there (`again`), which never counts as the discussion's settlement.
+ */
 export interface KeptSignal extends SettleSignal {
   readonly source: string;
+  readonly again: boolean;
 }
 
 export interface ISettlements {
-  readonly verifiedDone: NonNullable<HistoryWindow['verifiedDone']>;
   /** Unfinished signals, oldest first. Providing the watch clock excludes signals still waiting. */
   pending(now?: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** Recheck the due time on replay, even when a previous run picked this key before the wait began. */
   get(key: string, now?: number): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError>;
-  /** A previous settlement in the affected discussion or conversation, excluding this signal's own pending work. */
-  settledBy(signal: KeptSignal & { readonly wholeConversation?: boolean }): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
-  /** Why the watch's own records keep the discussion open: an event in its conversation that wants a reply and has none; none where every one has one. */
-  unfinished(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
+  /** The outcome of the signal that settled the discussion, excluding this signal's own pending work; none where none did. */
+  settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
+  /** Whether a source's discussion is settled, its source's change begun at least. Runs inside the transaction that takes a listing. */
+  isSettled(input: { readonly source: string; readonly discussion: string }): boolean;
+  /**
+   * After the watch's fixed reply to a comment in a settled discussion was posted, keeps a signal to settle that discussion
+   * again, once per comment, from what its settlement was given. Runs inside the transaction that records the post.
+   */
+  settleAgain(input: { readonly key: string; readonly source: string; readonly at: number }): void;
   /** Reserve this settlement for the signal that made the first confirmed change, even while its next write waits. */
   advance(input: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string; readonly resumeAt?: number }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Ends a signal with what became of it, once; one that settled its discussion is the one signal that ever does. */
@@ -216,7 +228,7 @@ export interface ICommentStore {
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once
    * or not at all. Gives the events it queued.
    */
-  take(input: { readonly source: string; readonly listing: Listing; readonly pickup?: { readonly id?: string; readonly key?: string; readonly platform: string; readonly fallback: boolean }; readonly classify: (listed: Listed) => Found; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  take(input: { readonly source: string; readonly listing: Listing; readonly pickup?: { readonly id?: string; readonly key?: string; readonly platform: string; readonly fallback: boolean }; readonly classify: (listed: Listed) => Found; readonly tag?: string; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   processed(id: string): boolean;
   known(key: string): boolean;
   claimReceipt(input: { source: string; thread: string; at: number; windowMs: number }): boolean;
@@ -296,6 +308,8 @@ export interface ICommentStore {
   postedHere(input: { readonly source: string; readonly post: string }): boolean;
   /** Whether an event is one to answer. */
   isQueued(key: string): boolean;
+  /** Whether an event is a comment in a discussion already settled, which the watch answered itself. */
+  isOnSettledThread(key: string): boolean;
   /** Whether a reply to an event has been posted. */
   isAnswered(key: string): boolean;
   /** Queued comments with no posted reply, including those already delivered. */

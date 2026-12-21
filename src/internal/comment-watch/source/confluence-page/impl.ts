@@ -11,7 +11,7 @@ import { created, ordinaryRequest, type Pickup } from '../../notice';
 import { positioned, unavailableImages, type ImageProvider, type UploadedImage } from '../../images';
 import { keyOf } from '../../key';
 import { isAgents, isForTheAgent } from '../../protocol';
-import { readSettlement } from '../../settlement';
+import { settleSignals } from '../../settlement';
 import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
@@ -112,13 +112,12 @@ export class ConfluencePageSource implements ICommentSource {
           target: { kind: 'project' as const, id: project }, opening: null, acknowledgementLine: null,
         };
         const said = this.said({ posts: thread.posts, me }).map((s) => ({ ...s, reactions: reactions.get(s.post.id) ?? [] }));
-        // Reactions settle nothing here until the reaction query is shown to give how many people left each: it says only
-        // whether this account did. A COMPLETE always settles.
-        const settlement = readSettlement({ posts: said, tag: this.set.tag });
-        if (was.pages.includes(page)) for (const post of settlement?.commands ?? []) settles.push({
-          key: keyOf({ of: this.id, id: `settle/${page}/${post.id}` }), discussion: `${conversation}/${settlement!.done.id}`, conversation, ref: common.ref,
-          target: common.target, url: post.link, said: `${this.set.tag} COMPLETE after the Done`, open: settlement!.open,
-        });
+        // A thread is one discussion. Reactions are no fact here until the reaction query is shown to give how many people
+        // left each: it says only whether this account did.
+        if (said.length > 0) settles.push(...settleSignals({
+          facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none() },
+          source: this.id, discussion: conversation, conversation, ref: common.ref, target: common.target, url: said[0]!.post.link, idOf: (post) => post.id,
+        }));
         for (const reading of readConversation({ posts: said, tag: this.set.tag })) {
           if (reading.kind === 'reaction verdict') {
             const { plan } = reading;
@@ -207,14 +206,11 @@ export class ConfluencePageSource implements ICommentSource {
   /**
    * Resolves an inline comment a COMPLETE was given in, through REST v2's update of it. A footer discussion has nothing to
    * resolve, so it is only marked settled, and so is a draft's inline comment, which the watch writes on through the editor's
-   * GraphQL alone. Read again first: one resolved already is settled, and a plan or unanswered feedback after the Done leaves it open.
+   * GraphQL alone. Read again first: one resolved already is left as it is.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
     const { ref, meta, thread } = yield* this.threadOf(signal);
     if (thread.resolved) return { settled: 'the inline comment was resolved already' };
-    const settlement = readSettlement({ posts: this.said({ posts: thread.posts, me: yield* this.me() }), tag: this.set.tag });
-    if (settlement === null) return { open: 'the Done is no longer in the discussion' };
-    if (settlement.open !== null) return { open: settlement.open };
     if (ref.location === 'footer') return yield* keptOpen.settle(signal);
     if (isDraft(meta)) return { settled: `${KEPT_OPEN}: the page is an unpublished draft, whose inline comments this watch does not resolve` };
     yield* this.api.send({

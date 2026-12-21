@@ -117,18 +117,25 @@ export interface Listed {
   readonly event: SourceEvent;
   /** It was there before its place was first watched. */
   readonly before: boolean;
-  /** The source's own id for the conversation the event is in: a discussion settles only once every event in it is answered. */
+  /**
+   * The source's own id for the conversation the event is in. A comment in a conversation whose discussion is the whole of it
+   * (`SettleSignal.discussion`), once that is settled, gets the watch's fixed reply instead of an agent.
+   */
   readonly conversation: string;
 }
 
 /**
- * A person's signal, after the agent's **Done**, that a discussion is settled, as its source read it: a fresh ✅ (🎉 on
- * GitHub) on the discussion's first post or on that Done, or a post starting `clanker COMPLETE`. Whoever gave it, it counts.
+ * A person's signal that a discussion is settled, as `settlement.ts` reads it from the facts its source reported: a ✅ (🎉 on
+ * GitHub) on the discussion's first post or on the agent's latest Done, or a post starting `clanker COMPLETE`.
  */
 export interface SettleSignal {
   /** Names this signal and no other, on every machine, so it is taken once. */
   readonly key: string;
-  /** The source's own id for the discussion and the Done the signal follows: it is settled once, whatever signals it gets. */
+  /**
+   * The source's own id for the discussion: it is settled once, whatever signals it gets. Where the discussion is the whole
+   * conversation (a thread, a comment and its replies), it is the conversation's id, so a later comment there is known to be
+   * on a settled thread; in a pull request's own conversation, where each comment starts a discussion, it is not.
+   */
   readonly discussion: string;
   /** The conversation the discussion is in, as its events name it (`Listed.conversation`). */
   readonly conversation: string;
@@ -139,22 +146,19 @@ export interface SettleSignal {
   readonly url: string;
   /** What the signal was, for the step's record: `✅ on the Done`, `clanker COMPLETE`. */
   readonly said: string;
-  /** Why the discussion stayed open when the signal came; none where it could be settled. */
-  readonly open: string | null;
 }
 
 /** A final outcome, or a confirmed change whose source reference must be saved before continuing. */
 export type Settled = { readonly settled: string; readonly resumeWith?: string; readonly resumeAfterSeconds?: number } | { readonly open: string };
 
 /**
- * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reads the signals in its listing and carries
- * out a settle. What settling changes (a thread closed, a comment resolved, nothing but the watch's record) is each source's
- * own behaviour, rechecked inside it.
+ * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reports the facts `settlement.ts` reads
+ * signals from, and carries out a settle. What settling changes (a thread closed, a comment resolved, nothing but the watch's
+ * record) is each source's own behaviour. The workflow calls it again after it answers a comment on a settled thread, so a
+ * place where that answer reopens the thread ends settled.
  */
 export interface IConversationSettlement {
-  /** A destructive settlement affects the entire conversation, including discussions settled before this Done. */
-  readonly settlesWholeConversation?: boolean;
-  /** Settles the discussion a signal is for, after reading again whatever its change depends on; or says why it stays open. */
+  /** Settles the discussion a signal is for, whether or not it is settled already; or says why it can't now. */
   settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure>;
 }
 
@@ -237,8 +241,6 @@ export interface HistoryWindow {
   readonly since: number;
   readonly dueBefore: number;
   readonly known: (key: string) => boolean;
-  /** Latest verified completion posted in this thread by the same watch. */
-  readonly verifiedDone?: (scope: { readonly thread: string; readonly project: string; readonly watchId: string | undefined }) => Option.Option<string>;
 }
 
 export type ReminderEvent = Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'> & {

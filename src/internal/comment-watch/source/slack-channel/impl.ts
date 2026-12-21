@@ -6,7 +6,7 @@ import { ordinaryRequest, type Pickup } from '../../notice';
 import { unansweredOrders } from '../../intake';
 import { isPlan } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Said } from '../../verdicts';
-import { readSettlement } from '../../settlement';
+import { latestDone, settleSignals } from '../../settlement';
 import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type ObservedThread, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
 import { keptOpen } from '../kept-open';
@@ -28,10 +28,8 @@ const Thread = Schema.Struct({
   root: Timestamp, start: Timestamp, after: Timestamp, decided: Schema.optionalKey(Timestamp),
   /** Never fall back to an earlier plan if Slack later drops the newest one from the thread. */
   latestPlan: Schema.optionalKey(Timestamp),
-  /** A reaction has no post to reread. Keep its decision for feedback and settlement after a restart. */
+  /** A reaction has no post to reread. Keep its decision for feedback after a restart. */
   reaction: Schema.optionalKey(Schema.Literals(['approved', 'rejected'])),
-  /** The agent's latest Done, and who had put ✅ on the first post when the watch first saw it: theirs is not a fresh one. */
-  done: Schema.optionalKey(Timestamp), checkedBefore: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 type Thread = typeof Thread.Type;
 const Channel = Schema.Struct({
@@ -282,11 +280,10 @@ export class SlackChannelSource implements ICommentSource {
         found.push({ before: false, event, conversation: conversationOf({ team: bot.team, channel, root }) });
         if (reading.kind === 'comment') waiting.set(message.ts, ref);
       }
-      const settled = yield* this.settleSignals({ settings, bot, root, start: start.value, posts, previous });
-      signals.push(...settled.signals);
+      signals.push(...yield* this.threadSettleSignals({ settings, bot, root, start: start.value, posts }));
       threads.set(root, {
         root, after: last > from ? last : from, start: start.value, ...(latestPlan ? { latestPlan } : {}),
-        ...(decided ? { decided } : {}), ...(reactionVerdict ? { reaction: reactionVerdict } : {}), ...settled.kept,
+        ...(decided ? { decided } : {}), ...(reactionVerdict ? { reaction: reactionVerdict } : {}),
       });
     }
     return { name, found, signals, observedThreads, state: {
@@ -296,39 +293,28 @@ export class SlackChannelSource implements ICommentSource {
   }
 
   /**
-   * What settles a thread after the agent's latest Done, whoever gives it: a `clanker COMPLETE` after it, or a fresh ✅, on the
-   * Done or on the request that started the thread. Slack dates no reaction, so a ✅ on that request counts only if it was not
-   * there when the watch first saw the Done.
+   * The facts a thread is settled by (`settlement.ts`): its posts, and who left ✅ on the request that started it and on the
+   * agent's latest Done. A thread is one discussion, named by the thread.
    */
-  private *settleSignals(input: {
-    settings: SlackChannelSettings; bot: Bot; root: string; start: string; posts: ReadonlyArray<Said<Message>>; previous: Thread | undefined;
-  }): Effect.fn.Return<{ signals: SettleSignal[]; kept: Pick<Thread, 'done' | 'checkedBefore'> }, SourceFailure> {
-    const { settings, bot, root, start, posts, previous } = input;
+  private *threadSettleSignals(input: {
+    settings: SlackChannelSettings; bot: Bot; root: string; start: string; posts: ReadonlyArray<Said<Message>>;
+  }): Effect.fn.Return<ReadonlyArray<SettleSignal>, SourceFailure> {
+    const { settings, bot, root, start, posts } = input;
     const { channel, project } = settings;
-    const settlement = readSettlement({ posts, tag: this.input.tag });
-    if (settlement === null) return { signals: [], kept: {} };
-    const done = settlement.done;
     const original = posts.find((s) => s.post.ts === start)?.post ?? posts[0]!.post;
-    const checks = (message: string) => Effect.map(Effect.gen(() => this.api.reactions({ channel, message })),
+    const checks = (message: Message) => Effect.map(Effect.gen(() => this.api.reactions({ channel, message: message.ts })),
       (reactions) => reactions.filter((r) => r.name === 'white_check_mark').flatMap((r) => r.users.filter((u) => u !== bot.id)));
-    const onDone = yield* checks(done.ts);
-    const onOriginal = original.ts === done.ts ? [] : yield* checks(original.ts);
-    const checkedBefore = previous?.done === done.ts ? previous.checkedBefore ?? [] : onOriginal;
-    const ref = { team: bot.team, bot: bot.id, project, channel, root, message: done.ts,
+    const maybeDone = Option.filter(latestDone(posts), (done) => done.ts !== original.ts);
+    const onOriginal = yield* checks(original);
+    const onDone = Option.isSome(maybeDone) ? yield* checks(maybeDone.value) : [];
+    const ref = { team: bot.team, bot: bot.id, project, channel, root, message: original.ts,
       ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}) } satisfies Ref;
-    const signal = (given: { id: string; said: string }): SettleSignal => ({
-      key: keyOf({ of: this.id, id: `settle/${bot.team}/${channel}/${given.id}` }), discussion: `${conversationOf({ team: bot.team, channel, root })}/${done.ts}`,
-      conversation: conversationOf({ team: bot.team, channel, root }), ref: JSON.stringify(ref), target: { kind: 'project', id: project },
-      url: link({ bot, channel, message: done.ts }), said: given.said, open: settlement.open,
+    const conversation = conversationOf({ team: bot.team, channel, root });
+    return settleSignals({
+      facts: { posts, tag: this.input.tag, original, checks: Option.some({ emoji: '✅', original: onOriginal, done: onDone }) },
+      source: this.id, discussion: conversation, conversation, ref: JSON.stringify(ref), target: { kind: 'project', id: project },
+      url: link({ bot, channel, message: original.ts }), idOf: (message) => message.ts,
     });
-    return {
-      signals: [
-        ...onDone.map((user) => signal({ id: `${done.ts}/${user}`, said: '✅ on the Done' })),
-        ...onOriginal.filter((user) => !checkedBefore.includes(user)).map((user) => signal({ id: `${original.ts}/${user}`, said: '✅ on the first post' })),
-        ...settlement.commands.map((message) => signal({ id: message.ts, said: `${this.input.tag} COMPLETE after the Done` })),
-      ],
-      kept: { done: done.ts, checkedBefore },
-    };
   }
 
   private *verdictReactions(input: { channel: string; plan: Message; bot: Bot; requester: string }): Effect.fn.Return<Reaction[], SourceFailure> {

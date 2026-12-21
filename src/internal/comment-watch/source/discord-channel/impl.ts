@@ -15,8 +15,8 @@
 import { Effect, Option, Result, Schema } from 'effect';
 import { unavailableImages, type ImageProvider, type UploadedImage } from '../../images';
 import { keyOf } from '../../key';
-import { afterOpening, commandOf, EYES, isAcknowledgement, isDone, isPlan, isReceipt } from '../../protocol';
-import { readSettlement } from '../../settlement';
+import { afterOpening, commandOf, EYES, isAcknowledgement, isPlan, isReceipt } from '../../protocol';
+import { latestDone, settleSignals, type SettleFacts } from '../../settlement';
 import type { WatchStoreError } from '../../store/interface';
 import { created, type Pickup } from '../../notice';
 import type { HistoryWindow } from '../interface';
@@ -72,13 +72,6 @@ const OpenPlan = Schema.Struct({ channel: Schema.String, message: Schema.String,
   updates: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 type OpenPlan = typeof OpenPlan.Type;
-/** A thread of the bot's with the agent's Done in it: the latest Done, and who had put ✅ on the message the thread was started on when the watch first saw that Done. */
-const Settling = Schema.Struct({
-  parent: Schema.String, done: Schema.String, checkedBefore: Schema.Array(Schema.String),
-  /** Recovery identifies the Done, never a historical instruction to delete anything. */
-  recovered: Schema.optionalKey(Schema.Struct({ through: Snowflake, checks: Schema.Array(Snowflake) })),
-});
-type Settling = typeof Settling.Type;
 const Cursor = Schema.fromJsonString(Schema.Struct({
   /** The newest message read in each watched channel: what is after it is new. */
   after: Schema.Record(Schema.String, Schema.String),
@@ -95,8 +88,6 @@ const Cursor = Schema.fromJsonString(Schema.Struct({
   looking: Schema.Array(Waiting),
   plans: Schema.optionalKey(Schema.Array(OpenPlan)),
   reactions: Schema.optionalKey(ReactionCursor),
-  /** Each thread of the bot's whose discussion a person can now settle, by its id. */
-  settling: Schema.optionalKey(Schema.Record(Schema.String, Settling)),
 }));
 type Cursor = (typeof Cursor)['Type'];
 const Ref = Schema.fromJsonString(Schema.Struct({
@@ -133,7 +124,6 @@ interface Abilities { readonly startsThreads: boolean; readonly missing: string 
 
 export class DiscordChannelSource implements ICommentSource {
   readonly id = 'discord';
-  readonly settlesWholeConversation = true;
   readonly settings: ReadonlyArray<NamedPlace>;
   /** Replies longer than one message are split (`splitForDiscord`). */
   readonly maxPostBytes = Option.none<number>();
@@ -149,8 +139,6 @@ export class DiscordChannelSource implements ICommentSource {
   private readonly settled = new Set<string>();
   private restored = false;
   private fullListing = false;
-  /** The likes the last listing had seen: one not among them is feedback no event holds yet. None before the first listing. */
-  private maybeSeenLikes: Option.Option<typeof ReactionCursor.Type> = Option.none();
 
   constructor(private readonly set: { readonly channels: ReadonlyArray<DiscordChannelSettings>; readonly tag: string }, private readonly api: DiscordApi) {
     this.settings = set.channels.map((c) => this.place({ channel: c.channel, found: null, missing: null, threads: null }));
@@ -257,8 +245,6 @@ export class DiscordChannelSource implements ICommentSource {
     const watched: NamedPlace[] = [];
     const events: Array<Omit<Listed, 'conversation'>> = [];
     const settles: SettleSignal[] = [];
-    const settling: Record<string, Settling> = focus ? { ...was.settling } : {};
-    if (focus) delete settling[focus.conversation];
     const comments: Looked[] = [];
     let read = 0;
     let unreadable = 0;
@@ -338,10 +324,7 @@ export class DiscordChannelSource implements ICommentSource {
       const found = yield* this.channelOf(channel);
       if ('missing' in found) {
         if (focus) return yield* Effect.fail(unavailable());
-        if (previous !== undefined) {
-          after[channel] = previous;
-          for (const [thread, kept] of Object.entries(was.settling ?? {})) if (kept.parent === channel) settling[thread] = kept;
-        }
+        if (previous !== undefined) after[channel] = previous;
         watched.push(this.place({ channel, found: null, missing: found.missing, threads: null }));
         continue;
       }
@@ -394,7 +377,6 @@ export class DiscordChannelSource implements ICommentSource {
         const { boundary, from } = threadWindow(channel, thread.id, previous);
         first[thread.id] = boundary;
         // A thread can disappear after Discord lists it. Finish its reads before changing its cursor or deciding a plan.
-        const kept = was.settling?.[thread.id];
         const batch = yield* Effect.result(Effect.gen({ self: this }, function* () {
           const inThread = includeDirect(yield* this.everyAfter({ channel: thread.id, after: from }), thread.id);
           const readings: Taken[] = [];
@@ -406,27 +388,24 @@ export class DiscordChannelSource implements ICommentSource {
             if (this.completes({ message, bot }) || !isComment({ message, bot, tag: this.set.tag })) continue;
             readings.push(yield* this.threadComment({ message, thread, channel: found.channel, project, bot }));
           }
-          const checked = yield* this.settleSignals({ thread, channel: found.channel, project, bot, newer: inThread, kept,
-            through: from, verifiedDone: history?.verifiedDone });
+          const signals = yield* this.threadSettleSignals({ thread, channel: found.channel, project, bot });
           yield* reactions.read({ channel: thread.id, parent: channel, through: from, newer: inThread });
-          return { inThread, readings, checked };
+          return { inThread, readings, signals };
         }));
         if (Result.isFailure(batch)) {
           if (focus) return yield* Effect.fail(batch.failure);
           unreadThreads.add(thread.id);
-          if (kept) settling[thread.id] = kept;
           if (sweep) retryHistory.add(thread.id);
           historyNotes.push(`thread ${thread.id} could not be read: ${batch.failure.reason}`);
           continue;
         }
-        const { inThread, readings, checked } = batch.success;
+        const { inThread, readings, signals } = batch.success;
         read += inThread.length;
         threads[thread.id] = { parent: channel, after: inThread.at(-1)?.id ?? from };
         this.notePlans({ channel: found.channel, plans, messages: inThread, bot, parent: channel, conversationOf: () => thread.id });
         yield* revisit({ channel: found.channel, project, through: from, thread });
         for (const reading of readings) take(reading, found.channel);
-        settles.push(...checked.signals);
-        if (Option.isSome(checked.maybeKept)) settling[thread.id] = checked.maybeKept.value;
+        settles.push(...signals);
       }
     }
 
@@ -515,7 +494,6 @@ export class DiscordChannelSource implements ICommentSource {
       this.reminderProjects = new Map([...kept, ...reminderProjects]);
     }
     this.settled.clear();
-    this.maybeSeenLikes = Option.some(reactions.cursor(stillWatched));
     const readChannels = this.set.channels.length - missing.length;
     return {
       events: events.flatMap((listed) => {
@@ -535,7 +513,6 @@ export class DiscordChannelSource implements ICommentSource {
         threads, reactions: reactions.cursor(stillWatched),
         looking: [...unread, ...looking.map((c) => ({ channel: c.message.channel_id, message: c.message.id, ...(c.parent === c.message.channel_id ? {} : { parent: c.parent }) }))],
         plans: [...plans.values()],
-        settling,
       } satisfies Cursor),
       watched,
       notes: [
@@ -940,68 +917,47 @@ export class DiscordChannelSource implements ICommentSource {
   }
 
   /**
-   * What settles a thread of the bot's after the agent's latest Done, whoever gives it: a `clanker COMPLETE` after it, or a
-   * fresh ✅ on the Done or on the message the thread was started on. Discord dates no reaction, so a ✅ on that message
-   * counts only if it was not there when the watch first saw the Done.
+   * The facts a thread of the bot's is settled by (`settlement.ts`): the message it was started on, then every message in it,
+   * and who left ✅ on that first message and on the agent's latest Done. A thread is one discussion, named by the thread. Each
+   * signal carries what deleting the thread checks against: the bot, the server, the first message and every message in the
+   * thread as they are now.
    */
-  private *settleSignals(input: {
+  private *threadSettleSignals(input: {
     readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string;
-    readonly newer: ReadonlyArray<Message>; readonly kept: Settling | undefined;
-    readonly through: string; readonly verifiedDone: HistoryWindow['verifiedDone'];
-  }): Effect.fn.Return<{ readonly signals: ReadonlyArray<SettleSignal>; readonly maybeKept: Option.Option<Settling> }, SourceFailure> {
-    const { thread, channel, project, bot, newer, kept, through } = input;
+  }): Effect.fn.Return<ReadonlyArray<SettleSignal>, SourceFailure> {
+    const { thread, channel, project, bot } = input;
     const watchId = this.set.channels.find((c) => c.channel === channel.id)?.watchId;
-    const tracked = newer.findLast((m) => m.author.id === bot && isDone(m.content))?.id ?? kept?.done;
-    // The cursor can outlive its settlement entry after an archive or an upgrade. Recover only a posted receipt
-    // already behind that cursor. A new Done still goes through normal intake, including its first reactions.
-    const from = tracked ?? Option.getOrUndefined(input.verifiedDone?.({ thread: thread.id, project, watchId }) ?? Option.none());
-    if (from === undefined || !Schema.is(Snowflake)(from) || (tracked === undefined && compareSnowflakes(from, through) > 0)) {
-      return { signals: [], maybeKept: Option.none() };
-    }
-    const first = yield* this.api.message({ channel: thread.id, message: from });
-    if (Option.isNone(first) || first.value.id !== from || first.value.channel_id !== thread.id || first.value.author.id !== bot ||
-        !isWritten(first.value) || !isDone(first.value.content) || ((tracked === undefined || kept?.recovered) && first.value.edited_timestamp)) {
-      return { signals: [], maybeKept: Option.none() };
-    }
-    const messages = [first.value, ...yield* this.everyAfter({ channel: thread.id, after: from })];
-    const settlement = readSettlement({ posts: this.said({ messages, bot }), tag: this.set.tag });
-    if (settlement === null) return { signals: [], maybeKept: Option.none() };
-    const done = settlement.done.first;
-    if (done.id !== from) return { signals: [], maybeKept: Option.none() };
     const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
-    const onDone = yield* this.checkedBy({ message: done, bot });
-    const onStarter = Option.isSome(starter) ? yield* this.checkedBy({ message: starter.value, bot }) : [];
-    const checkedBefore = kept?.done === done.id ? kept.checkedBefore : onStarter;
-    const recovered = tracked === undefined ? { through, checks: onDone } : kept?.done === done.id ? kept.recovered : undefined;
-    const commands = recovered === undefined ? settlement.commands : settlement.commands.filter(({ first: command }) =>
-      compareSnowflakes(command.id, recovered.through) > 0 && command.timestamp &&
-      discordMillis(command.timestamp) >= discordMillis(thread.thread_metadata?.archive_timestamp ?? ''));
+    const messages = yield* this.everyAfter({ channel: thread.id, after: thread.id });
+    const maybeFacts = yield* this.settleFacts({ starter, messages, bot });
+    if (Option.isNone(maybeFacts)) return [];
     const cleanup = Option.isSome(starter) && channel.guild_id !== undefined && thread.guild_id === channel.guild_id
       ? { cleanup: { bot, guild: channel.guild_id, starter: revision(starter.value), stage: 'new' as const,
-        discussion: keyOf({ of: thread.id, id: messages.filter((m) => compareSnowflakes(m.id, done.id) >= 0).map(revision).join('/') }) } }
+        discussion: keyOf({ of: thread.id, id: messages.map(revision).join('/') }) } }
       : {};
     const ref = JSON.stringify({
-      channel: thread.id, message: done.id, thread: thread.id,
+      channel: thread.id, message: thread.id, thread: thread.id,
       ...(watchId === undefined ? {} : { watchId }),
-      settlement: { parent: channel.id, last: messages.at(-1)!.id, archiveTimestamp: thread.thread_metadata?.archive_timestamp ?? '', archived: false, ...cleanup },
+      settlement: { parent: channel.id, last: messages.at(-1)?.id ?? thread.id, archiveTimestamp: thread.thread_metadata?.archive_timestamp ?? '', archived: false, ...cleanup },
     } satisfies Ref);
-    const url = this.link({ channel, at: thread.id, message: done.id });
-    const signal = (given: { readonly id: string; readonly said: string }): SettleSignal => ({
-      key: this.settleKey({ thread: thread.id, id: given.id }), discussion: `${thread.id}/${done.id}`, conversation: thread.id,
-      ref, target: { kind: 'project', id: project }, url, said: given.said, open: settlement.open,
+    return settleSignals({
+      facts: maybeFacts.value, source: this.id, discussion: thread.id, conversation: thread.id, ref,
+      target: { kind: 'project', id: project }, url: this.link({ channel, at: thread.id }), idOf: (post) => post.first.id,
     });
-    return {
-      signals: [
-        ...onDone.filter((user) => !recovered?.checks.includes(user)).map((user) => signal({ id: `${done.id}/${user}`, said: '✅ on the Done' })),
-        ...onStarter.filter((user) => !checkedBefore.includes(user)).map((user) => signal({ id: `${thread.id}/${user}`, said: '✅ on the first post' })),
-        ...commands.map((post) => signal({ id: post.first.id, said: `${this.set.tag} COMPLETE after the Done` })),
-      ],
-      maybeKept: Option.some({ parent: channel.id, done: done.id, checkedBefore, ...(recovered && { recovered }) }),
-    };
   }
 
-  private settleKey(input: { thread: string; id: string }): string {
-    return this.keyOf({ channel: input.thread, message: `settle/${input.id}` });
+  /** A thread's posts, the message it was started on first, and who left ✅ on that message and on the latest Done; none where it has no post. */
+  private *settleFacts(input: {
+    readonly starter: Option.Option<Message>; readonly messages: ReadonlyArray<Message>; readonly bot: string;
+  }): Effect.fn.Return<Option.Option<SettleFacts<ConversationPost>>, SourceFailure> {
+    const { starter, messages, bot } = input;
+    const posts = this.said({ messages: [...Option.toArray(starter), ...messages], bot });
+    if (posts.length === 0) return Option.none();
+    const original = posts[0]!.post;
+    const maybeDone = Option.filter(latestDone(posts), (done) => done !== original);
+    const onOriginal = Option.isSome(starter) ? yield* this.checkedBy({ message: starter.value, bot }) : [];
+    const onDone = Option.isSome(maybeDone) ? yield* this.checkedBy({ message: maybeDone.value.first, bot }) : [];
+    return Option.some({ posts, tag: this.set.tag, original, checks: Option.some({ emoji: CHECK, original: onOriginal, done: onDone }) });
   }
 
   /** Run the same checks before each write. An archive found without our confirmation never authorizes deletion. */
@@ -1025,7 +981,7 @@ export class DiscordChannelSource implements ICommentSource {
     }
     const cleanup = snapshot?.cleanup;
     if (!snapshot || !cleanup || cleanup.bot !== bot || snapshot.parent !== parent ||
-        signal.conversation !== thread || signal.discussion !== `${thread}/${ref.message}`) {
+        signal.conversation !== thread || signal.discussion !== thread || ref.message !== thread) {
       return { open: 'the thread changed or the signal predates archive confirmation' };
     }
     const archiveTime = discordMillis(snapshot.archiveTimestamp);
@@ -1078,21 +1034,13 @@ export class DiscordChannelSource implements ICommentSource {
         discordMillis(metadata.archive_timestamp) !== archiveTime || cleanup.stage === 'deleted') return { open: 'the thread changed while it was checked' };
     if (metadata.locked) return { open: 'the thread is locked, and is left as it is' };
     const messages = yield* this.everyAfter({ channel: thread, after: thread });
-    const settlement = readSettlement({ posts: this.said({ messages: [starter.value, ...messages], bot }), tag: this.set.tag });
-    if (settlement === null || settlement.done.first.id !== ref.message || settlement.done.first.channel_id !== thread) {
-      return { open: 'the latest Done changed' };
-    }
-    if (settlement.open !== null) return { open: settlement.open };
-    const matches = (id: string) => this.settleKey({ thread, id }) === signal.key;
-    const present = settlement.commands.some((post) => matches(post.first.id)) ||
-      (yield* this.checkedBy({ message: settlement.done.first, bot })).some((user) => matches(`${ref.message}/${user}`)) ||
-      (yield* this.checkedBy({ message: starter.value, bot })).some((user) => matches(`${thread}/${user}`));
-    if (!present) return { open: 'the human settlement signal is no longer present' };
-    // A like doesn't change the thread's last message. One the last listing had not seen is feedback no event holds yet.
-    if (Option.isNone(this.maybeSeenLikes)) return yield* Effect.fail(new ServiceUnavailable({ service: 'Discord', reason: 'no listing since the daemon started', plain: 'the watch has not read Discord since it started' }));
-    const likes = new DiscordReactions(this.api, bot, this.maybeSeenLikes.value);
-    yield* likes.read({ channel: thread, parent, through: '0', newer: messages });
-    if ((yield* likes.remaining(new Set())).length > 0) return { open: 'a like after the Done waits for an answer' };
+    // Deleting a thread can't be undone, so the signal is read again from the thread as it is now.
+    const maybeFacts = yield* this.settleFacts({ starter, messages, bot });
+    const present = Option.isSome(maybeFacts) && settleSignals({
+      facts: maybeFacts.value, source: this.id, discussion: thread, conversation: thread, ref: signal.ref,
+      target: signal.target, url: signal.url, idOf: (post) => post.first.id,
+    }).some((given) => given.key === signal.key);
+    if (!present) return { open: 'the settlement signal is no longer in the thread' };
     const latest = yield* this.api.channel(thread);
     const current = latest.thread_metadata;
     const last = messages.at(-1);

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Effect, Schema, Semaphore } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
-import { SlackApi, Timestamp, postedText } from '../comment-watch/source/slack-channel/api';
+import { SlackApi, Timestamp, postedText, type Message } from '../comment-watch/source/slack-channel/api';
 import { ChannelId, slackTokenFile, type SlackApp } from '../comment-watch/source/slack-channel/settings';
 
 export interface SlackHarnessSettings {
@@ -24,6 +24,38 @@ interface Request {
 // Serialize work within a fixed thread. Also serialize duplicate calls to open the same
 // new thread, without making unrelated PRs wait for one another.
 const locks = new Map<string, { lock: Semaphore.Semaphore; users: number }>();
+
+// Claude Tag's notification text collapses line breaks. Use its rich text so the marker
+// must still occupy a line of its own, and exclude the session footer and buttons.
+function richText(value: unknown): string {
+  if (!value || typeof value !== 'object' || !('type' in value)) return '';
+  const children: unknown[] = 'elements' in value && Array.isArray(value.elements) ? value.elements : [];
+  const text = 'text' in value && typeof value.text === 'string' ? value.text : '';
+  switch (value.type) {
+    case 'rich_text': return children.map(richText).join('\n');
+    case 'rich_text_list': {
+      const ordered = 'style' in value && value.style === 'ordered';
+      return children.map((item, i) => (ordered ? (i + 1) + '. ' : '• ') + richText(item)).join('\n');
+    }
+    case 'rich_text_section':
+    case 'rich_text_quote':
+    case 'rich_text_preformatted': return children.map(richText).join('');
+    case 'text': return text;
+    case 'link': {
+      if (!('url' in value) || typeof value.url !== 'string') return text;
+      return text && text !== value.url ? text + ' (' + value.url + ')' : value.url;
+    }
+    case 'emoji': return 'name' in value ? ':' + value.name + ':' : '';
+    case 'user': return 'user_id' in value ? '@' + value.user_id : '';
+    case 'channel': return 'channel_id' in value ? '#' + value.channel_id : '';
+    default: return '';
+  }
+}
+
+function answerText(reply: Message) {
+  const blocks = reply.blocks?.filter(b => b && typeof b === 'object' && 'type' in b && b.type === 'rich_text');
+  return blocks?.length ? blocks.map(richText).join('\n') : postedText(reply);
+}
 
 /** A harness answer is draft text only. It never enters the human command or approval path. */
 export async function runSlackHarness(
@@ -64,7 +96,7 @@ export async function runSlackHarness(
         if (reply.user !== undefined && reply.user !== target.id) continue;
         if (reply.bot_id && target.botId && reply.bot_id !== target.botId) continue;
         if (reply.user !== target.id && (!target.botId || reply.bot_id !== target.botId)) continue;
-        const [first, ...rest] = postedText(reply).trim().split(/\r?\n/);
+        const [first, ...rest] = answerText(reply).trim().split(/\r?\n/);
         if (first !== marker) continue;
         const body = rest.join('\n').trim();
         if (body) return body;

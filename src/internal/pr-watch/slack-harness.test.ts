@@ -127,3 +127,48 @@ test('invalid channel, self, unauthorized workspace and non-member channels fail
   await expect(runSlackHarness(args('4'), options)).rejects.toBeDefined();
   expect(slack.posts).toHaveLength(0);
 });
+
+test('Claude Tag preserves the marker line only in its rich text and appends session controls', async () => {
+  const { slack, options, bot, posted } = setup();
+  bot();
+  const answer = runSlackHarness(args('ready'), options);
+  const { marker, ts } = await posted(0);
+  slack.say({
+    user: 'UCLAUDE', bot_id: 'BCLAUDE', thread_ts: ts, text: marker + ' READY',
+    blocks: [
+      { type: 'rich_text', elements: [{ type: 'rich_text_section', elements: [
+        { type: 'text', text: marker }, { type: 'text', text: '\n' }, { type: 'text', text: 'READY' },
+      ] }] },
+      { type: 'context', elements: [{ type: 'mrkdwn', text: 'Claude session' }] },
+      { type: 'context_actions', elements: [{ type: 'button', text: { type: 'plain_text', text: 'Configure' } }] },
+    ],
+  });
+  expect(await answer).toBe('READY');
+});
+
+test('Claude Tag list items keep separate bullets, labels and evidence links', async () => {
+  const { slack, options, bot, posted } = setup();
+  bot();
+  const answer = runSlackHarness(args('links'), options);
+  const { marker, ts } = await posted(0);
+  const links = [
+    { text: 'Issue', url: 'https://github.com/company/repo/issues/12' },
+    { text: 'Fix', url: 'https://github.com/company/repo/blob/abcd/src/index.ts#L23' },
+  ];
+  slack.say({
+    user: 'UCLAUDE', bot_id: 'BCLAUDE', thread_ts: ts, text: marker + ' Issue Fix',
+    blocks: [{ type: 'rich_text', elements: [
+      { type: 'rich_text_section', elements: [{ type: 'text', text: marker + '\n' }] },
+      { type: 'rich_text_list', style: 'bullet', elements: links.map(link => ({
+        type: 'rich_text_section', elements: [{ type: 'link', ...link }],
+      })) },
+    ] }],
+  });
+  const lines = (await answer).split('\n');
+  expect(lines).toHaveLength(2);
+  for (const [index, link] of links.entries()) {
+    expect(lines[index]).toMatch(/^[-*•] /);
+    expect(lines[index]).toContain(link.text);
+    expect(lines[index]).toContain(link.url);
+  }
+});

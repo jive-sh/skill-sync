@@ -1,6 +1,11 @@
 import { NAMED_SLACK } from '../approval-reminders';
 import { AT_WORK } from '../worker';
 
+/** Only the original misrouted delivery remains withdrawn after Find requests
+ * a report. A later withdrawal still stops reminders and draft corrections. */
+export const REPORT_ALLOWED = `NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key
+  AND NOT EXISTS (SELECT 1 FROM comment_thread_repairs repair WHERE repair.key = c.key AND repair.original = w.delivery))`;
+
 /**
  * A correction replaces one kind of reply. An answer and a plan can both be due on the same comment. A reaction or
  * approval gets just one reply, as did comments from releases that did not record kinds. Row order breaks ties between
@@ -34,7 +39,7 @@ const CURRENT_UPDATE = `EXISTS (
  */
 export const CURRENT_REDRAFT = `(p.posted_at IS NULL AND c.kind <> 'plan rejected'
   AND (p.refused IS NULL OR EXISTS (SELECT 1 FROM comment_post_styles legacy WHERE legacy.id = p.id AND legacy.verdict = 'not posted'))
-  AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = p.key)
+  AND ${REPORT_ALLOWED}
   AND ((p.purpose = 'reply' AND ${LATEST_REPLY}
       AND (c.kind <> 'plan approved' OR c.source NOT IN ('discord', 'slack')
         OR ${NAMED_SLACK}

@@ -18,7 +18,7 @@ import { FIND_WORKFLOW } from './find';
 import { POST_WORKFLOW } from './post';
 import { REMIND_WORKFLOW } from './remind';
 
-test.each(['told', 'told then withdrawn', 'vote removed', 'already answered', 'told and vote removed', 'told and already answered'])('Find checks a legacy Slack approval after a confirmed T3 handoff without repeating work (%s)', async state => {
+test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote removed', 'already answered', 'told and vote removed', 'told and already answered'])('Find checks a legacy Slack approval after a confirmed T3 handoff without repeating work (%s)', async state => {
   const home = mkdtempSync(join(tmpdir(), 'slack-reconcile-'));
   const slack = new FakeSlack();
   const told = new FakeT3();
@@ -28,7 +28,14 @@ test.each(['told', 'told then withdrawn', 'vote removed', 'already answered', 't
   const reviewAction = mock(async () => { throw new Error('The original selection must not execute again'); });
   const plan = '**Plan**\n- Open review threads for rule direct: https://github.com/acme/repo/pull/42';
   const report = '- I could not verify that the review thread was created.';
-  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(plan).mockResolvedValue(report);
+  const redraft = state === 'redraft after withdrawal';
+  const jev = new FakeJev();
+  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(plan);
+  if (redraft) {
+    jev.fragmentsIn.add('Unconfirmed draft');
+    invoke.mockResolvedValueOnce('- Unconfirmed draft.');
+  }
+  invoke.mockResolvedValue(report);
   let now = Date.now() / 1000;
   const start = () => {
     const source = slack.source(join(home, 'tokens'), 'project', channels);
@@ -36,7 +43,7 @@ test.each(['told', 'told then withdrawn', 'vote removed', 'already answered', 't
       folder: home, sources: [source], told, reviewAction,
       contextFor: event => event.kind === 'plan approved' ? 'The latest scan recorded one direct review request.' : undefined,
       channelHarnesses: { home, sources: channels, harnesses: { reviewer } },
-      tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
+      tag: 'clanker', now: () => now, jev, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
       handOverFeedback: refinementIntake(join(home, 'refinement')).handOver,
     });
     const idle = async (workflow: string) => {
@@ -107,7 +114,7 @@ test.each(['told', 'told then withdrawn', 'vote removed', 'already answered', 't
     active = start();
     expect(await Effect.runPromise(Effect.gen(() => active.watch.store.remindersDue(now, [active.source])))).toEqual([]);
     await active.turn();
-    const recover = state === 'told' || state === 'told then withdrawn';
+    const recover = state === 'told' || state === 'told then withdrawn' || redraft;
     expect(invoke).toHaveBeenCalledTimes(recover ? 2 : 1);
     if (recover) {
       const [reminder] = invoke.mock.calls[1]!;
@@ -116,6 +123,15 @@ test.each(['told', 'told then withdrawn', 'vote removed', 'already answered', 't
       expect(reminder.prompt).toContain('Do not start, resume or repeat work');
       expect(reminder.prompt).toContain('The latest scan recorded one direct review request.');
       expect(reminder.prompt).toContain('https://github.com/acme/repo/pull/42');
+      if (redraft) {
+        expect(slack.posts).toHaveLength(1);
+        await active.watch.stop();
+        active = start();
+        await active.turn();
+        expect(invoke.mock.calls[2]?.[0].prompt).toContain('Unconfirmed draft');
+        // Collect the asynchronous draft on its next wake, before the reminder interval.
+        await active.turn();
+      }
       expect(active.watch.store.isAnswered(key)).toBeTrue();
       expect(slack.posts[1]).toMatchObject({ thread_ts: root, text: expect.stringContaining(report) });
     }
@@ -123,7 +139,7 @@ test.each(['told', 'told then withdrawn', 'vote removed', 'already answered', 't
     now += REMINDER_INTERVAL_SECONDS;
     await active.turn();
     expect(slack.posts).toHaveLength(recover ? 2 : 1);
-    expect(invoke).toHaveBeenCalledTimes(recover ? 2 : 1);
+    expect(invoke).toHaveBeenCalledTimes(redraft ? 3 : recover ? 2 : 1);
     expect(reviewAction).not.toHaveBeenCalled();
     expect(tell).not.toHaveBeenCalled();
   } finally {

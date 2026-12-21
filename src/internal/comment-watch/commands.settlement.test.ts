@@ -5,7 +5,7 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { commandOf, isDone, isOrder, openingOf } from './protocol';
-import { readSettlement } from './settlement';
+import { readSettlement, settleSignals, type SettleFacts } from './settlement';
 import { readConversation, verdictOfText, type Role, type Said } from './verdicts';
 
 const TAG = 'clanker';
@@ -63,48 +63,76 @@ test("the agent's Done is its post starting \"- Done in\", after any opening lin
   expect(openingOf('🤖: - an answer')).toBeNull();
 });
 
-test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly settlement: ReturnType<typeof readSettlement<string>> }>([
-  { name: 'no Done yet: nothing settles it', posts: [person({ post: 'asked', text: 'rename it' }), agent({ post: 'plan', text: PLAN }), person({ post: 'complete', text: 'clanker COMPLETE' })], settlement: null },
+const ASKED = person({ post: 'asked', text: 'rename it' });
+const noChecks = Option.none<{ readonly emoji: string; readonly original: ReadonlyArray<string>; readonly done: ReadonlyArray<string> }>();
+const checks = (input: { readonly original?: ReadonlyArray<string>; readonly done?: ReadonlyArray<string> }) =>
+  Option.some({ emoji: '✅', original: input.original ?? [], done: input.done ?? [] });
+const facts = (input: { readonly posts: ReadonlyArray<Said<string>>; readonly checks?: SettleFacts<string>['checks'] }): SettleFacts<string> =>
+  ({ posts: input.posts, tag: TAG, original: input.posts[0]!.post, checks: input.checks ?? noChecks });
+/** What settles a discussion, as `[post, person]`, oldest first. */
+const settledBy = (given: ReturnType<typeof readSettlement<string>>) => given.map((g) => [g.post, Option.getOrNull(g.person)] as const);
+
+test.each<{ readonly name: string; readonly facts: SettleFacts<string>; readonly settledBy: ReadonlyArray<readonly [string, string | null]> }>([
+  { name: 'nothing settles a discussion with no signal in it', facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE })], checks: checks({}) }), settledBy: [] },
   {
-    name: "anyone's COMPLETE after the Done settles it",
-    posts: [person({ post: 'asked', text: 'rename it' }), agent({ post: 'done', text: DONE }), person({ post: 'complete', text: 'Clanker COMPLETE' })],
-    settlement: { done: 'done', commands: ['complete'], open: null },
+    name: 'a COMPLETE settles it with no Done yet',
+    facts: facts({ posts: [ASKED, agent({ post: 'plan', text: PLAN }), person({ post: 'complete', text: 'clanker COMPLETE' })] }),
+    settledBy: [['complete', null]],
   },
   {
-    name: "a COMPLETE before the latest Done is the earlier work's",
-    posts: [agent({ post: 'first', text: DONE }), person({ post: 'complete', text: 'clanker COMPLETE' }), agent({ post: 'done', text: DONE })],
-    settlement: { done: 'done', commands: [], open: null },
+    name: 'a COMPLETE before the latest Done still settles it',
+    facts: facts({ posts: [ASKED, agent({ post: 'first', text: DONE }), person({ post: 'complete', text: 'Clanker COMPLETE' }), agent({ post: 'done', text: DONE })] }),
+    settledBy: [['complete', null]],
   },
   {
-    name: 'a comment after the Done with no answer leaves it open, past a 👀',
-    posts: [agent({ post: 'done', text: DONE }), person({ post: 'asked', text: 'and the date?' }), agent({ post: 'eyes', text: '🤖: 👀' }), person({ post: 'complete', text: 'clanker COMPLETE' })],
-    settlement: { done: 'done', commands: ['complete'], open: 'feedback after the Done has no answer yet' },
-  },
-  {
-    name: 'an answered comment after the Done leaves nothing open',
-    posts: [agent({ post: 'done', text: DONE }), person({ post: 'asked', text: 'thanks, which file?' }), agent({ post: 'answer', text: '🤖: - The README.' })],
-    settlement: { done: 'done', commands: [], open: null },
-  },
-  {
-    name: 'a plan after the Done leaves it open, until it is rejected',
-    posts: [agent({ post: 'done', text: DONE }), person({ post: 'asked', text: 'and the date?' }), agent({ post: 'plan', text: PLAN })],
-    settlement: { done: 'done', commands: [], open: 'a plan posted after the Done is not finished' },
-  },
-  {
-    name: 'a rejected plan after the Done leaves nothing open',
-    posts: [agent({ post: 'done', text: DONE }), person({ post: 'asked', text: 'and the date?' }), agent({ post: 'plan', text: PLAN }), person({ post: 'no', text: '👎' })],
-    settlement: { done: 'done', commands: [], open: null },
+    name: 'a pending plan or an unanswered comment holds no COMPLETE back',
+    facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE }), person({ post: 'more', text: 'and the date?' }), agent({ post: 'plan', text: PLAN }), person({ post: 'complete', text: '@clanker COMPLETE' })] }),
+    settledBy: [['complete', null]],
   },
   {
     name: "someone the place doesn't count as a person gives no command",
-    posts: [agent({ post: 'done', text: DONE }), someoneElse({ post: 'bot', text: 'clanker COMPLETE' })],
-    settlement: { done: 'done', commands: [], open: null },
+    facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE }), someoneElse({ post: 'bot', text: 'clanker COMPLETE' })] }),
+    settledBy: [],
   },
   {
-    name: 'people talking after the Done in a post not for the agent leave nothing open',
-    posts: [agent({ post: 'done', text: DONE }), someoneElse({ post: 'chat', text: 'thanks Sam, that works' })],
-    settlement: { done: 'done', commands: [], open: null },
+    name: 'a ✅ on the first post settles it with no Done, whoever left it and whenever',
+    facts: facts({ posts: [ASKED, agent({ post: 'plan', text: PLAN })], checks: checks({ original: ['sam', 'kim', 'sam'] }) }),
+    settledBy: [['asked', 'sam'], ['asked', 'kim']],
   },
-])('$name', ({ posts, settlement }) => {
-  expect(readSettlement({ posts, tag: TAG })).toEqual(settlement);
+  {
+    name: "a ✅ on the agent's latest Done settles it",
+    facts: facts({ posts: [ASKED, agent({ post: 'first', text: DONE }), agent({ post: 'done', text: DONE })], checks: checks({ done: ['sam'] }) }),
+    settledBy: [['done', 'sam']],
+  },
+  {
+    name: 'a ✅ on the Done counts as nothing where there is no Done',
+    facts: facts({ posts: [ASKED, agent({ post: 'plan', text: PLAN })], checks: checks({ done: ['sam'] }) }),
+    settledBy: [],
+  },
+  {
+    name: 'every signal counts, the first post before the Done before COMPLETE',
+    facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE }), person({ post: 'complete', text: 'clanker COMPLETE' })], checks: checks({ original: ['kim'], done: ['sam'] }) }),
+    settledBy: [['asked', 'kim'], ['done', 'sam'], ['complete', null]],
+  },
+  {
+    name: 'a place that counts no reactions settles on COMPLETE alone',
+    facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE })] }),
+    settledBy: [],
+  },
+])('$name', ({ facts, settledBy: expected }) => {
+  expect(settledBy(readSettlement(facts))).toEqual([...expected]);
 });
+
+test('the same facts give the same signals on every read, each named by its post and who gave it', () => {
+  const read = (posts: ReadonlyArray<Said<string>>, original: ReadonlyArray<string>) => settleSignals({
+    facts: facts({ posts, checks: checks({ original }) }), source: 'slack', discussion: 'T/C/1', conversation: 'T/C/1',
+    ref: '{}', target: { kind: 'project', id: 'p' }, url: 'https://example.invalid/1', idOf: (post) => post,
+  });
+  const before = read([ASKED, person({ post: 'complete', text: 'clanker COMPLETE' })], ['sam']);
+  const after = read([ASKED, person({ post: 'complete', text: 'clanker COMPLETE' }), agent({ post: 'later', text: DONE })], ['sam', 'kim']);
+  expect(before.map((s) => s.said)).toEqual(['✅ on the first post', 'clanker COMPLETE']);
+  expect(after.filter((s) => before.some((b) => b.key === s.key)).map((s) => s.said)).toEqual(['✅ on the first post', 'clanker COMPLETE']);
+  expect(new Set(after.map((s) => s.key)).size).toBe(3);
+  expect(after.every((s) => s.discussion === 'T/C/1' && s.conversation === 'T/C/1')).toBe(true);
+});
+

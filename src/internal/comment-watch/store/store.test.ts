@@ -7,7 +7,6 @@ import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progr
 import type { Listing, ReminderEvent, SettleSignal, SourceEvent, Target } from '../source/interface';
 import { timingFooter } from '../workflow/reply-timing';
 import type { Worker, WorkerReport } from '../worker';
-import type { KeptSignal } from './interface';
 import { titleKey } from '../title';
 import type { NamedPlace } from '../watching';
 import { t3Only } from '../fakes/fake-t3.test';
@@ -204,13 +203,13 @@ test('a reply first tried before 0.31.10 keeps the three lines it was tried with
 
 test('a settle signal is taken once with its listing, and its discussion is settled by one signal at most', () => {
   const { store } = setUp();
-  const signal = (key: string): SettleSignal => ({ key, discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'https://example.invalid', said: '✅ on the Done', open: null });
+  const signal = (key: string): SettleSignal => ({ key, discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'https://example.invalid', said: '✅ on the Done' });
   const signalled = (cursor: string, ...keys: ReadonlyArray<string>): Listing => ({ ...listing(cursor), settles: keys.map(signal) });
   take(store, signalled('1', 'first'));
   take(store, signalled('2', 'first', 'second'));
   expect(run(() => store.settlements.pending())).toEqual(['first', 'second']);
   const first = Option.getOrThrow(run(() => store.settlements.get('first')));
-  expect(first).toEqual({ ...signal('first'), source: 's' });
+  expect(first).toEqual({ ...signal('first'), source: 's', again: false });
   expect(run(() => store.settlements.settledBy(first))).toEqual(Option.none());
   const progress = { signal: first, ref: 'confirmed archive', outcome: 'archived' };
   expect(run(() => store.settlements.advance(progress))).toBe(true);
@@ -225,34 +224,56 @@ test('a settle signal is taken once with its listing, and its discussion is sett
   expect(run(() => store.settlements.get('first'))).toEqual(Option.none());
   const second = Option.getOrThrow(run(() => store.settlements.get('second')));
   expect(run(() => store.settlements.settledBy(second))).toEqual(Option.some('closed it'));
-  const next = { ...second, discussion: 'next' };
-  expect(run(() => store.settlements.settledBy(next))).toEqual(Option.none());
-  expect(run(() => store.settlements.settledBy({ ...next, wholeConversation: true }))).toEqual(Option.some('closed it'));
+  expect(run(() => store.settlements.settledBy({ ...second, discussion: 'next' }))).toEqual(Option.none());
+  expect([store.settlements.isSettled({ source: 's', discussion: 'one' }), store.settlements.isSettled({ source: 's', discussion: 'next' })]).toEqual([true, false]);
   // Whatever runs or retries, the database holds a discussion to one settling signal.
   expect(fails(() => store.settlements.finish({ key: 'second', outcome: 'closed it again', settled: true, at: 4 }))).toBe(true);
   run(() => store.settlements.finish({ key: 'second', outcome: 'already settled: closed it', settled: false, at: 4 }));
   expect(run(() => store.settlements.pending())).toEqual([]);
 });
 
-test('a discussion stays open while an event in its conversation wants a reply and has none', () => {
+test('a comment in a settled discussion gets the watch’s fixed reply once, wakes no agent, and its posted reply settles the discussion again once', () => {
   const { store } = setUp();
-  const signal: KeptSignal = { key: 'k', source: 's', discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'u', said: '✅ on the Done', open: null };
-  const other: Listing = { ...listing('2', 'elsewhere'), events: [{ event: event('elsewhere'), before: false, conversation: 'two' }] };
-  take(store, listing('1', 'a', { ...event('approval'), kind: 'plan approved' }, { ...event('rejected'), kind: 'plan rejected' }));
-  take(store, other);
-  const answer = (key: string) => {
-    const id = run(() => store.addPost({ key, purpose: 'reply', text: `🤖: - An answer to ${key}.`, at: 2 }));
-    run(() => store.recordPosted({ id, post: `posted ${key}`, url: `https://example.invalid/${key}`, at: 3 }));
-  };
-  expect(run(() => store.settlements.unfinished(signal))).toEqual(Option.some('https://example.invalid has no answer yet'));
-  answer('a');
-  expect(Option.isSome(run(() => store.settlements.unfinished(signal)))).toBe(true);
-  const acknowledged = run(() => store.addPost({ key: 'approval', purpose: 'acknowledgement', text: '🤖: Plan is approved, working on it...', at: 2 }));
-  run(() => store.recordPosted({ id: acknowledged, post: 'ack', url: 'https://example.invalid/ack', at: 3 }));
-  expect(Option.isSome(run(() => store.settlements.unfinished(signal)))).toBe(true);
-  answer('approval');
-  // A rejected plan wants no reply, and an unanswered comment in another conversation is not this one's.
-  expect(run(() => store.settlements.unfinished(signal))).toEqual(Option.none());
+  const settling: SettleSignal = { key: 'complete', discussion: 'one', conversation: 'one', ref: '{"settled":true}', target: A, url: 'https://example.invalid/one', said: 'clanker COMPLETE' };
+  take(store, { ...listing('1'), settles: [settling] });
+  run(() => store.settlements.finish({ key: 'complete', outcome: 'resolved the comment', settled: true, at: 2 }));
+  const late: Listing = listing('2', { ...event('late'), opening: 'https://example.invalid/late' });
+  const taken = run(() => store.take({ source: 's', listing: late, tag: 'clanker', at: 3,
+    classify: ({ conversation }) => store.settlements.isSettled({ source: 's', discussion: conversation }) ? 'settled' : 'queued' }));
+  expect(taken).toEqual([]);
+  expect([store.isQueued('late'), store.isOnSettledThread('late'), store.known('late')]).toEqual([false, true, true]);
+  expect(run(() => store.toDeliver())).toEqual([]);
+  const [id] = run(() => store.toPost(10));
+  const post = run(() => store.post({ id: id!, now: 10 }));
+  expect({ purpose: post.purpose, text: post.text, fixed: post.fixed, timed: post.timed }).toEqual({
+    purpose: 'settled', text: '🤖: https://example.invalid/late This thread is already settled. Start a new comment thread for anything new.',
+    fixed: 'fixed reply in a settled discussion', timed: false,
+  });
+  // Read again, the comment adds nothing.
+  run(() => store.take({ source: 's', listing: late, tag: 'clanker', at: 4, classify: () => 'settled' }));
+  expect(run(() => store.toPost(10))).toEqual([id!]);
+  expect(run(() => store.settlements.pending())).toEqual([]);
+  run(() => store.recordPosted({ id: id!, post: 'reply', url: 'https://example.invalid/reply', at: 5 }));
+  run(() => store.recordPosted({ id: id!, post: 'reply', url: 'https://example.invalid/reply', at: 6 }));
+  const [again] = run(() => store.settlements.pending());
+  expect(run(() => store.settlements.pending())).toHaveLength(1);
+  const signal = Option.getOrThrow(run(() => store.settlements.get(again!)));
+  expect(signal).toEqual({ ...settling, key: again!, source: 's', said: 'a comment after the discussion was settled', again: true });
+  // Settling it again never counts as the discussion's settlement, so it can run however often the discussion is settled.
+  expect(run(() => store.settlements.settledBy(signal))).toEqual(Option.some('resolved the comment'));
+  run(() => store.settlements.finish({ key: again!, outcome: 'resolved the comment', settled: true, at: 7 }));
+  expect(store.settlements.isSettled({ source: 's', discussion: 'one' })).toBe(true);
+  expect(run(() => store.settlements.pending())).toEqual([]);
+});
+
+test('a comment in an unsettled discussion, or a settled one of another source, is queued as ever', () => {
+  const { store } = setUp();
+  const settled: SettleSignal = { key: 'complete', discussion: 'two', conversation: 'two', ref: '{}', target: A, url: 'https://example.invalid/two', said: 'clanker COMPLETE' };
+  run(() => store.take({ source: 'other', listing: { ...listing('1'), settles: [settled] }, classify: () => 'queued', at: 1 }));
+  run(() => store.settlements.finish({ key: 'complete', outcome: 'resolved the comment', settled: true, at: 2 }));
+  expect([store.settlements.isSettled({ source: 's', discussion: 'two' }), store.settlements.isSettled({ source: 'other', discussion: 'one' })]).toEqual([false, false]);
+  expect(take(store, listing('2', 'a'))).toEqual(['a']);
+  expect(run(() => store.toPost(10))).toEqual([]);
 });
 
 test('legacy delivery and posting records cannot supply missing timestamps', () => {
@@ -825,8 +846,6 @@ test('a check-in waits for the acknowledgement of its Claim to be posted, and an
   expect(run(() => store.toPost(CLAIM_AT + 2 * HOUR))).toEqual([update]);
   run(() => store.recordPosted({ id: update, post: 'update', url: 'https://example.invalid/update', at: CLAIM_AT + HOUR + 3 }));
   expect(store.isAnswered('p')).toBe(false);
-  const signal: KeptSignal = { key: 's1', discussion: 'one', conversation: 'one', ref: '{}', target: PROJECT, url: 'https://example.invalid', said: '✅ on the Done', open: null, source: 'discord' };
-  expect(run(() => store.settlements.unfinished(signal))).toEqual(Option.some('https://example.invalid has no answer yet'));
 });
 
 test('no check-in is taken unasked, before the Claim, or for another request than the open one', () => {
@@ -920,6 +939,42 @@ test.each([{ enforced: false }, { enforced: true }])('posts kept by 0.31.14 move
   // Opening it again changes nothing.
   new SqliteCommentStore(db, held, t3Only);
   expect(db.query('SELECT id FROM comment_posts ORDER BY rowid').all()).toEqual([{ id: answer }, { id: start }, { id: 'u' }]);
+});
+
+/** Makes the comments table again as 0.31.35 had it, its rows kept: nothing found is a comment in a settled discussion. */
+const commentsAsBefore = (db: Database) => {
+  db.transaction(() => {
+    db.run('DROP VIEW comment_completions');
+    db.run(`CREATE TABLE old_comments (
+      key TEXT PRIMARY KEY, source TEXT NOT NULL, found TEXT NOT NULL CHECK (found IN ('queued', 'before', 'agent')),
+      kind TEXT NOT NULL, post TEXT NOT NULL, target_key TEXT NOT NULL, target TEXT NOT NULL, ref TEXT NOT NULL, url TEXT NOT NULL,
+      opening TEXT, acknowledgement_line TEXT, found_at REAL NOT NULL, delivery TEXT
+    )`);
+    db.run('INSERT INTO old_comments SELECT * FROM comments ORDER BY rowid');
+    db.run('DROP TABLE comments');
+    db.run('ALTER TABLE old_comments RENAME TO comments');
+  })();
+};
+
+test.each([{ enforced: false }, { enforced: true }])('comments kept by 0.31.35 move whole into a table that allows a comment in a settled discussion, with its indexes and view, once (foreign keys enforced: $enforced)', ({ enforced }) => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a', 'b'));
+  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
+  commentsAsBefore(db);
+  const keepSettled = () => db.query("INSERT INTO comments (key, source, found, kind, post, target_key, target, ref, url, found_at) VALUES ('c', 's', 'settled', 'comment', 'p', 't', '{}', '{}', 'u', 3)").run();
+  expect(keepSettled).toThrow('CHECK constraint failed');
+  db.run(`PRAGMA foreign_keys = ${enforced ? 'ON' : 'OFF'}`);
+  new SqliteCommentStore(db, held, t3Only);
+  expect(db.query('SELECT key, found FROM comments ORDER BY rowid').all()).toEqual([{ key: 'a', found: 'queued' }, { key: 'b', found: 'queued' }]);
+  expect(db.query('SELECT id FROM comment_posts').all()).toEqual([{ id: answer }]);
+  expect(db.query("SELECT name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND (tbl_name = 'comments' OR type = 'view') ORDER BY name").all()).toEqual([
+    { name: 'comment_completions' }, { name: 'comments' }, { name: 'comments_latest_in_thread' }, { name: 'comments_undelivered' }, { name: 'discord_plan_decisions' }, { name: 'slack_plan_decisions' },
+  ]);
+  expect([db.query('PRAGMA foreign_keys').get(), db.query('PRAGMA foreign_key_check').all()]).toEqual([{ foreign_keys: enforced ? 1 : 0 }, []]);
+  keepSettled();
+  // Opening it again changes nothing.
+  new SqliteCommentStore(db, held, t3Only);
+  expect(db.query('SELECT key FROM comments ORDER BY rowid').all()).toEqual([{ key: 'a' }, { key: 'b' }, { key: 'c' }]);
 });
 
 test('a delivered comment stays due through silence and restart, and a late answer cancels a prepared reminder', () => {

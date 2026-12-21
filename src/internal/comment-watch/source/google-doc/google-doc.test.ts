@@ -534,22 +534,20 @@ test('a 👀 Google refused is tried again after the next read', async () => {
 const settle = (source: ICommentSource, signal: Listing['settles'][number]) => Effect.runPromise(Effect.gen(() => source.settle(signal)));
 const DONE = '🤖: - Done in https://github.com/o/r/commit/0123. I renamed it.';
 
-test('a COMPLETE after the Done, whoever gives it, resolves the comment once, the way the editor does', async () => {
+test('a COMPLETE, whoever gives it, resolves the comment once with no Done, the way the editor does, and is read again the same', async () => {
   const { doc } = docPlace();
   const source = on(doc, 't.1');
   const read = reader(source);
   await read();
   const thread = doc.comment({ tab: 't.1', text: '@clanker rename it' });
   doc.replyTo(thread, { text: '🤖: **Plan**\n- I will rename it.' });
-  doc.replyTo(thread, { text: 'clanker APPROVED' });
-  const done = doc.replyTo(thread, { text: DONE });
-  // Google shows programs no reactions: only the text command settles a comment.
+  // Google shows programs no reactions: only the text command settles a comment, and a pending plan holds none back.
   expect((await read()).settles).toEqual([]);
   doc.replyTo(thread, { text: 'CLANKER COMPLETE', by: 'A reader' });
   const { events, settles } = await read();
   expect(events).toEqual([]);
-  expect(settles.map(({ said, open, discussion, conversation }) => ({ said, open, discussion, conversation }))).toEqual([
-    { said: 'clanker COMPLETE after the Done', open: null, discussion: `${thread.commentId}/${done.postId}`, conversation: thread.commentId },
+  expect(settles.map(({ said, discussion, conversation }) => ({ said, discussion, conversation }))).toEqual([
+    { said: 'clanker COMPLETE', discussion: thread.commentId, conversation: thread.commentId },
   ]);
   expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
   expect(thread.status).toBe('RESOLVED');
@@ -557,10 +555,11 @@ test('a COMPLETE after the Done, whoever gives it, resolves the comment once, th
   expect(thread.replies.at(-1)!.content).toBeUndefined();
   expect(await settle(source, settles[0]!)).toEqual({ settled: 'the comment was resolved already' });
   expect(thread.replies.filter((p) => p.commentAction === 'RESOLVE')).toHaveLength(1);
-  expect((await read()).settles).toEqual([]);
+  // A resolved comment still gives its signal, the same one: the watch knows it settled after a restart too.
+  expect((await read()).settles.map((signal) => signal.key)).toEqual(settles.map((signal) => signal.key));
 });
 
-test('a question after the Done leaves a COMPLETE open and the comment unresolved', async () => {
+test('a question after the Done holds no COMPLETE back: the comment is resolved', async () => {
   const { doc } = docPlace();
   const source = on(doc, 't.1');
   const read = reader(source);
@@ -571,9 +570,26 @@ test('a question after the Done leaves a COMPLETE open and the comment unresolve
   doc.replyTo(thread, { text: 'clanker COMPLETE' });
   const { events, settles } = await read();
   expect(events.map((e) => e.event.text)).toEqual(['@clanker and the date?']);
-  expect(settles.map((signal) => signal.open)).toEqual(['feedback after the Done has no answer yet']);
-  expect(await settle(source, settles[0]!)).toEqual({ open: 'feedback after the Done has no answer yet' });
-  expect(thread.status).toBeUndefined();
+  expect(settles.map((signal) => signal.said)).toEqual(['clanker COMPLETE']);
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
+  expect(thread.status).toBe('RESOLVED');
+});
+
+test('a comment the watch answered after it was resolved is resolved again by the same settle, once', async () => {
+  const { doc } = docPlace();
+  const source = on(doc, 't.1');
+  const read = reader(source);
+  await read();
+  const thread = doc.comment({ tab: 't.1', text: '@clanker rename it' });
+  doc.replyTo(thread, { text: 'clanker COMPLETE' });
+  const { settles } = await read();
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
+  // Someone reopens it, as a reply can.
+  thread.status = 'OPEN';
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
+  expect(thread).toMatchObject({ status: 'RESOLVED' });
+  expect(await settle(source, settles[0]!)).toEqual({ settled: 'the comment was resolved already' });
+  expect(thread.replies.filter((p) => p.commentAction === 'RESOLVE')).toHaveLength(2);
 });
 
 test('words after the Done that do not tag the agent are people talking: nothing waits on them, and a COMPLETE resolves the comment', async () => {
@@ -588,7 +604,7 @@ test('words after the Done that do not tag the agent are people talking: nothing
   doc.replyTo(thread, { text: 'clanker COMPLETE' });
   const { events, settles } = await read();
   expect(events).toEqual([]);
-  expect(settles.map((signal) => signal.open)).toEqual([null]);
+  expect(settles.map((signal) => signal.said)).toEqual(['clanker COMPLETE']);
   expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
 });
 

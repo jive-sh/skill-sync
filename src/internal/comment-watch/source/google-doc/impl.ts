@@ -288,7 +288,7 @@ export class GoogleDocSource implements ICommentSource {
 
   /**
    * Resolves the comment a COMPLETE was given in, the way the Docs editor does: a reply that only resolves it. Read again
-   * first: one resolved already is left as it is. A reply to a resolved comment reopens it, so the workflow calls this again
+   * first: one resolved already is left as it is. A reply can reopen a resolved comment, so the workflow calls this again
    * after it answers one.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {

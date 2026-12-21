@@ -127,7 +127,7 @@ test('a reaction rejection after Done still allows settlement after restart and 
   reply('clanker COMPLETE');
   const replay = await list();
   expect(replay.events).toEqual([]);
-  expect(replay.settles).toMatchObject([{ open: null }]);
+  expect(replay.settles).toMatchObject([{ said: 'clanker COMPLETE' }]);
 });
 
 test('editing the request after the proposal requires a fresh plan', async () => {

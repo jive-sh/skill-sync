@@ -445,31 +445,31 @@ test('an older page is revisited even when no new top-level message appears', as
   expect((await read()).map((e) => e.text)).toEqual(['@clanker in an old thread']);
 });
 
-test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('after the Done anyone’s %s settles the thread, which stays open, and the watch adds no ✅', async (given) => {
+test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('anyone’s %s settles the thread whenever it was given, which stays open, and the watch adds no ✅', async (given) => {
   const { slack, source, list, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
+  // A ✅ on the request is counted however early it was left: before the watch read the thread, and with no Done.
+  if (given === '✅ on the first post') slack.reactors({ ts: root, name: 'white_check_mark' }).add('UPERSON');
+  // The bot's own ✅ is no signal.
+  slack.reactors({ ts: root, name: 'white_check_mark' }).add('UAGENT');
   const event = (await read())[0]!;
   await run(() => source.reply(event, plan));
-  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
-  const decision = (await read())[0]!;
-  expect(decision.kind).toBe('plan approved');
-  // Someone's ✅ on the request before the Done is no fresh one.
-  slack.reactors({ ts: root, name: 'white_check_mark' }).add('UOTHER');
-  await run(() => source.reply(decision, `🤖: - Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.`));
-  const done = slack.messages.at(-1)!.ts;
-  expect((await list()).settles).toEqual([]);
-  if (given === '✅ on the Done') slack.reactors({ ts: done, name: 'white_check_mark' }).add('UOTHER');
-  if (given === '✅ on the first post') slack.reactors({ ts: root, name: 'white_check_mark' }).add('UPERSON');
+  // A COMPLETE needs no Done, and a pending plan holds none back.
   if (given === 'COMPLETE') slack.say({ text: 'Clanker COMPLETE', thread_ts: root, user: 'UOTHER' });
+  if (given === '✅ on the Done') {
+    expect((await list()).settles).toEqual([]);
+    await run(() => source.reply(event, `🤖: - Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.`));
+    slack.reactors({ ts: slack.messages.at(-1)!.ts, name: 'white_check_mark' }).add('UOTHER');
+  }
   const { events, settles } = await list();
   expect(events).toEqual([]);
-  expect(settles.map(({ said, open, discussion }) => ({ said, open, discussion }))).toEqual([
-    { said: given === 'COMPLETE' ? 'clanker COMPLETE after the Done' : given, open: null, discussion: `TONE/${CHANNEL}/${root}/${done}` },
+  expect(settles.map(({ said, discussion, conversation }) => ({ said, discussion, conversation }))).toEqual([
+    { said: given === 'COMPLETE' ? 'clanker COMPLETE' : given, discussion: `TONE/${CHANNEL}/${root}`, conversation: `TONE/${CHANNEL}/${root}` },
   ]);
   expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: KEPT_OPEN });
   expect(slack.requests.some((r) => r.url.endsWith('/reactions.add') || r.url.includes('archive'))).toBe(false);
-  // Given again on the next read, a signal is the same one, and a follow-up that mentions the bot still reaches the agent.
+  // Given again on the next read, a signal is the same one. A follow-up still reaches the watch, which answers it itself.
   expect((await list()).settles.map((signal) => signal.key)).toEqual(settles.map((signal) => signal.key));
   slack.say({ text: MENTION + ' And the next tab?', thread_ts: root });
   expect((await read()).map((e) => e.text)).toEqual(['@clanker And the next tab?']);

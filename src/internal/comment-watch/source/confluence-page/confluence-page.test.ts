@@ -196,17 +196,19 @@ test('a recorded reply decodes to its words', () => {
 
 const DONE = '🤖: - Done in https://github.com/o/r/commit/0123. I renamed it.';
 
-test.each(['inline', 'footer'] as const)("a COMPLETE after the Done settles a published page's %s discussion once: an inline comment is resolved, a footer one only marked", async (location) => {
+test.each(['inline', 'footer'] as const)("a COMPLETE settles a published page's %s discussion once, with no Done: an inline comment is resolved, a footer one only marked", async (location) => {
   const { site, source } = make();
   site.pages.get(DRAFT)!.status = 'current';
   const first = await list(source, null);
   const root = site.post({ page: DRAFT, location, text: '@clanker rename it', selection: 'the text' });
-  const done = site.post({ page: DRAFT, location, parent: root, text: DONE });
-  const afterDone = await list(source, first.cursor);
-  expect(afterDone.settles).toEqual([]);
+  site.post({ page: DRAFT, location, parent: root, text: '🤖: **Plan**\n- I will rename it.' });
+  const planned = await list(source, first.cursor);
+  expect(planned.settles).toEqual([]);
   site.post({ page: DRAFT, location, parent: root, author: SOMEONE, text: 'Clanker COMPLETE' });
-  const { settles } = await list(source, afterDone.cursor);
-  expect(settles.map(({ said, open, discussion }) => ({ said, open, discussion }))).toEqual([{ said: 'clanker COMPLETE after the Done', open: null, discussion: `${DRAFT}/${location}/${root}/${done}` }]);
+  const { settles } = await list(source, planned.cursor);
+  expect(settles.map(({ said, discussion, conversation }) => ({ said, discussion, conversation }))).toEqual([
+    { said: 'clanker COMPLETE', discussion: `${DRAFT}/${location}/${root}`, conversation: `${DRAFT}/${location}/${root}` },
+  ]);
   const writes = () => site.requests.filter((r) => r.method !== 'GET' && r.path !== '/gateway/api/graphql').map((r) => `${r.method} ${r.path}`);
   expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: location === 'inline' ? 'resolved the inline comment' : KEPT_OPEN });
   expect(site.comment(root)!.resolution).toBe(location === 'inline' ? 'resolved' : null);

@@ -2,12 +2,42 @@
 import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, PLAN, withoutTag } from './protocol';
 import { proposalPrefix } from './source/discord-channel/approval';
 import { MAX_TITLE_WORDS } from './title';
-import { assignment, isWorkerSource, type WorkerSource } from './worker';
+import { assignment, isWorkerSource, type Worker, type WorkerSource } from './worker';
 import { isOrderKind, type SourceEvent } from './source/interface';
 import type { SentBack } from './store/interface';
+import { approvalReminderMessage } from './approval-reminders';
 import { STYLE_GUIDE } from './style';
 
 export const quoted = (text: string) => (text.trim() === '' ? '> (no text)' : text.trim().split('\n').map((line) => `> ${line}`).join('\n'));
+
+export const reminderMessage = (input: {
+  readonly event: { key: string; kind: string; source: string; url: string; post: string };
+  readonly delivery: string; readonly original: string; readonly words: string | undefined;
+  readonly correction: string | null; readonly refusal: string | null; readonly reasons: readonly string[];
+  readonly worker: Worker | null;
+}) => {
+  const { event, delivery, original, words, correction, refusal, reasons, worker } = input;
+  const { key } = event;
+  const request = event.kind === 'plan approved' && isWorkerSource(event.source)
+    ? approvalReminderMessage({ key, source: event.source, url: event.url, original, delivery, worker })
+    : [
+      `The ${event.kind} at ${event.url} still needs a reply. Original delivery ${original}, post ${event.post}, reply key ${key}.`,
+      'Return to the same conversation and owner. Read the original request and existing replies. Do not start duplicate work or repeat a posted answer.',
+      ...(correction ? [`Correct the ${correction} that failed review. Leave other posted replies alone.`] : []),
+      event.kind === 'plan approved' ? 'Check the already approved work and supply its verified result.'
+        : 'Preserve the original instructions. This reminder grants no approval to make changes.',
+      `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence.`,
+    ].join('\n');
+  return [
+    request,
+    ...(words === undefined ? [] : ['Original request:', quoted(words)]),
+    ...reasons,
+    ...(refusal === null ? [] : [
+      `Correct the rejected draft now. For a proposed change, put ${PLAN} alone above the bullets. Return only the reply.`,
+      'Rejection reason: ' + refusal,
+    ]),
+  ].join('\n');
+};
 
 const replyWith = (key: string) => `skill-sync reply ${key} <file holding your words>`;
 
@@ -58,6 +88,7 @@ const item = (event: DeliveryEvent, i: number): string => {
 const workerDraft = (sent: SentBack) => isWorkerSource(sent.event.source) && sent.event.kind === 'plan approved';
 
 const sentBackItem = (sent: SentBack, i: number): string => [
+  ...(sent.original === undefined ? [] : ['Original request:', quoted(sent.original)]),
   `${i + 1}. sent back: your reply to ${sent.event.url} fails the style guide:`,
   ...sent.reasons.map((reason) => `- ${reason}`),
   'Your draft:',

@@ -7,7 +7,7 @@ import { SlackApi } from '../comment-watch/source/slack-channel/api';
 import { CHANNEL, FakeSlack, tokens } from '../comment-watch/source/slack-channel/fake-slack.test';
 import type { ICommentRouterTransport } from '../comment-watch/t3';
 import { makePrWatch } from './engine';
-import { delivery } from './service';
+import { delivery, reviewScans } from './service';
 import { prSettings, type Rule } from './settings';
 
 const rule: Rule = {
@@ -144,4 +144,100 @@ test('Slack briefs keep headings, nested bullets and linked evidence after a los
       ] },
     ],
   }]);
+});
+
+test('Slack drafting sees only the destination’s current requests and delivery state without another GitHub call', async () => {
+  const { home, io } = fixture();
+  const { context, status, onScan } = reviewScans(settings);
+  const existing = { id: 'PR1', head: 'abc', number: 1, title: 'untrusted request', repository: 'acme/repo', url: 'https://github.com/acme/repo/pull/1' };
+  const fresh = { ...existing, id: 'PR2', number: 2, url: 'https://github.com/acme/repo/pull/2' };
+  let matches = [existing];
+  let reads = 0;
+  let failing = false;
+  const draft = Promise.withResolvers<string>();
+  const drafting = Promise.withResolvers<void>();
+  const watch = makePrWatch({
+    ...settings.watch, home, ...io, onScan, report: () => {},
+    draft: async () => { drafting.resolve(); return draft.promise; },
+  }, {
+    viewer: async () => 'alice',
+    reviews: async () => {
+      reads++;
+      if (failing) throw Error('private error');
+      return matches;
+    },
+    lookup: async () => fresh,
+  });
+  try {
+    expect(context('COTHER')).toBeUndefined();
+    expect(context(CHANNEL)).toContain('First scan pending');
+    await watch.poll();
+    matches = [existing, fresh];
+    await watch.poll();
+    await drafting.promise;
+    const before = context(CHANNEL)!;
+    expect(before).toContain('Rule work in acme');
+    expect(before).toContain('direct requests');
+    expect(before).toContain('account alice');
+    expect(before).toContain(existing.url + ' (review requested, recorded on first scan without a thread)');
+    expect(before).toContain(fresh.url + ' (review requested, thread opened, brief pending)');
+    expect(before).not.toContain(existing.title);
+    expect(reads).toBe(2);
+    draft.resolve('Review');
+    await watch.idle();
+    expect(context(CHANNEL)).toContain(fresh.url + ' (review requested, brief published)');
+    expect(reads).toBe(3);
+    expect(context('COTHER')).toBeUndefined();
+    expect(status()[0]).not.toHaveProperty('sample');
+    matches = [fresh];
+    await watch.poll();
+    expect(context(CHANNEL)).not.toContain(existing.url);
+    failing = true;
+    await watch.poll();
+    expect(context(CHANNEL)).toContain('Latest scan failed');
+    expect(context(CHANNEL)).not.toContain(fresh.url);
+    expect(context(CHANNEL)).not.toContain('private error');
+  } finally { watch.stop(); }
+});
+
+test('review context labels partial results and caps large queues without leaking unrelated rules', async () => {
+  const { home, io } = fixture();
+  const intake = { ...rule, id: 'incoming', needsMyReview: false, intakeChannels: ['CIN'], onFirstRun: 'includeExisting' as const };
+  const other = { ...rule, id: 'unrelated', destination: 'discord', mention: '123' };
+  const config = prSettings({ pullRequestWatch: { rules: [intake, other] } }, {
+    tag: 'clanker', sources: [
+      { id: 'reviews', kind: 'slack-channel', project: 'project', channel: CHANNEL },
+      { id: 'discord', kind: 'discord-channel', project: 'project', channel: '123' },
+    ],
+  });
+  const { context, onScan } = reviewScans(config);
+  const url = 'https://github.com/acme/repo/pull/';
+  const watch = makePrWatch({
+    home, ...io, ...config.watch, rules: [intake], onScan, report: () => {},
+    readIntake: async () => ({ texts: Array.from({ length: 15 }, (_, i) => url + (i + 1)), cursor: '1.0' }),
+    draft: async () => null,
+  }, {
+    viewer: async () => 'alice',
+    reviews: async () => [],
+    lookup: async ({ number, repository }) => {
+      if (number === 2) throw Error('lookup failed');
+      return { id: 'P' + number, repository, number, url: url + number, title: 'untrusted', head: 'abc' };
+    },
+  });
+  try {
+    await watch.poll();
+    await watch.idle();
+    const text = context(CHANNEL)!;
+    expect(context('123')).toBeUndefined();
+    expect(text).not.toContain('unrelated');
+    expect(text).toContain('intake link');
+    expect(text).toContain('14 matches');
+    expect(text).toContain('Some intake links could not be verified');
+    expect(text).toContain('4 more matches omitted');
+    expect(text).not.toContain(url + '2 ');
+    expect(text).toContain('thread pending');
+    expect(text.length).toBeLessThan(2400);
+    watch.stop();
+    expect(context(CHANNEL)).toContain('delivery status unknown');
+  } finally { watch.stop(); }
 });

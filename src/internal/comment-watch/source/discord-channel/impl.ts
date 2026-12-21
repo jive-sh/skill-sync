@@ -551,33 +551,35 @@ export class DiscordChannelSource implements ICommentSource {
    * Shows 👀, the bot's reaction, on each queued comment until a reply to it is recorded, and takes it off once one is. One
    * never queued here is left alone: only the bot's own reaction is ever changed.
    */
-  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
+  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
     // Find has now committed the restored cursor.
     if (this.fullListing) this.restored = true;
     const failed: string[] = [];
     let changed = 0;
     for (const { key, message } of this.last) {
-      const wanted = isQueued(key) && !isAnswered(key);
+      const state = desired(key);
+      const wanted = state === 'show';
       const shown = (message.reactions ?? []).some((r) => r.me && r.emoji.name === EYES);
-      if (wanted === shown || (!wanted && !isAnswered(key))) {
+      if (state === 'ignore' || wanted === shown) {
         if (!wanted) this.settled.add(message.id);
         continue;
       }
-      const eyesAt = wanted ? timing?.now() : undefined;
+      const confirm = wanted ? requested() : undefined;
       const done = yield* Effect.result(Effect.gen(() => this.api.react({ channel: message.channel_id, message: message.id, emoji: EYES, reacted: wanted })));
       if (Result.isFailure(done)) {
         failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         continue;
       }
       changed += 1;
-      if (timing !== undefined && eyesAt !== undefined && typeof message.timestamp === 'string' &&
-          /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(message.timestamp)) {
-        const messageAt = Date.parse(message.timestamp) / 1000;
-        if (Number.isFinite(messageAt) && messageAt <= eyesAt) yield* timing.record({ key, messageAt, eyesAt });
-      }
+      if (confirm) yield* confirm(key, created(message.timestamp));
       if (!wanted) this.settled.add(message.id);
     }
     return { changed, failed };
+  }
+
+  *clearReceived(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<void, SourceFailure> {
+    const { channel, message } = yield* this.refOf(event);
+    yield* this.api.react({ channel, message, emoji: EYES, reacted: false });
   }
 
   /** The comment, then each reply of the bot's after it in its conversation, every part of one as one post. */
@@ -608,7 +610,7 @@ export class DiscordChannelSource implements ICommentSource {
    * the comment first where it is in the channel, or as Discord replies to it where its conversation has no thread.
    */
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
-    const prepared = yield* this.prepareTimedReply(event);
+    const prepared = yield* this.prepareReply(event);
     let first: ThreadPost | null = null;
     for (const content of splitForDiscord(text)) {
       const made = yield* prepared.send(content);
@@ -634,7 +636,7 @@ export class DiscordChannelSource implements ICommentSource {
     return { *upload(image) { return image.name + '/' + image.bytes.length; }, *verify() {} };
   }
 
-  *prepareTimedReply(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<PreparedReply, SourceFailure> {
+  *prepareReply(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<PreparedReply, SourceFailure> {
     const { ref, started } = yield* this.conversation(event);
     const channel = yield* this.channelOrFail(ref.channel);
     const thread = ref.thread;

@@ -8,7 +8,7 @@ import type { ICommentRouterTransport } from '../comment-watch/t3';
 import { draftBrief } from './brief';
 import { slackBrief } from '../comment-watch/source/slack-channel/format';
 import { openDiscord, publishDiscord } from './discord';
-import { startPrWatch, type Callbacks } from './engine';
+import { startPrWatch, type Callbacks, type ReviewScan } from './engine';
 import type { PrSettings, Rule } from './settings';
 
 export function delivery(input: {
@@ -69,6 +69,14 @@ export function startReviewWatch(input: {
 }) {
   const { home, settings, client } = input;
   const slack = new SlackApi({ client, tokenFile: slackTokenFile(home, settings.slack), slack: settings.slack });
+  const { onScan, status, context } = reviewScans(settings);
+  const stop = startPrWatch({ home, ...settings.watch, ...delivery({ ...input, slack }), onScan });
+  return { stop, status, context };
+}
+
+/** Only the configured destination gets its queue. The public status keeps counts only. */
+export function reviewScans(settings: PrSettings) {
+  const scans = new Map<string, ReviewScan>();
   const states = new Map<string, WatchedReviews>();
   for (const rule of settings.watch.rules) {
     states.set(rule.id, {
@@ -77,15 +85,52 @@ export function startReviewWatch(input: {
       harness: rule.brief.harness, lastRead: null, failing: null, login: null, matches: null,
     });
   }
-  const stop = startPrWatch({
-    home, ...settings.watch, ...delivery({ ...input, slack }),
-    onScan(rule, result) {
-      const prior = states.get(rule.id)!;
-      const at = new Date().toISOString();
-      states.set(rule.id, result
-        ? { ...prior, ...result, lastRead: at, failing: null }
-        : { ...prior, failing: prior.failing ?? { since: at, reason: 'check GitHub identity, access and intake channels' } });
-    },
-  });
-  return { stop, status: () => [...states.values()] };
+  const onScan = (rule: Rule, result: ReviewScan | null) => {
+    const prior = states.get(rule.id)!;
+    const at = new Date().toISOString();
+    if (result) {
+      scans.set(rule.id, result);
+      states.set(rule.id, { ...prior, login: result.login, matches: result.matches, lastRead: at, failing: null });
+    } else {
+      scans.delete(rule.id);
+      states.set(rule.id, { ...prior, failing: prior.failing ?? { since: at, reason: 'check GitHub identity, access and intake channels' } });
+    }
+  };
+
+  const context = (channel: string): string | undefined => {
+    const lines = ['PR Watch opens one thread per new match in this channel and posts a review brief there. Authorship alone does not qualify.'];
+    let remaining = 2300 - lines[0]!.length;
+    const add = (line: string) => {
+      remaining -= line.length + 1;
+      if (remaining < 0) return false;
+      lines.push(line);
+      return true;
+    };
+    for (const rule of settings.watch.rules) {
+      const destination = settings.destinations.get(rule.destination)!;
+      if (destination.kind !== 'slack-channel' || destination.channel !== channel) continue;
+      const state = states.get(rule.id)!;
+      const scan = scans.get(rule.id);
+      const inputs = [
+        rule.needsMyReview && 'direct requests for the account to review PRs by others',
+        rule.needsTeamReview && 'team review requests',
+        rule.intakeChannels.length && 'Slack intake links',
+      ].filter(Boolean).join(', ');
+      const suffix = scan ? `GitHub account ${scan.login}, ${scan.matches} matches at ${state.lastRead}.` +
+        (scan.incomplete ? ' Some intake links could not be verified.' : '')
+        : state.failing ? 'Latest scan failed. Current matches unknown.' : 'First scan pending. Current matches unknown.';
+      if (!add(`Rule ${rule.id} in ${rule.organization} watches ${inputs}. ${suffix}`)) return [...lines, 'More rules omitted.'].join('\n');
+      if (!scan) continue;
+      const rows = scan.sample();
+      for (const { url, receipt, review } of rows) {
+        const status = !receipt ? 'delivery status unknown'
+          : receipt.done ? (receipt.thread ? 'brief published' : 'recorded on first scan without a thread')
+          : receipt.thread ? 'thread opened, brief pending' : 'thread pending';
+        if (!add(`- ${url} (${review ? 'review requested' : 'intake link'}, ${status})`)) return [...lines, 'More matches omitted.'].join('\n');
+      }
+      if (rows.length < scan.matches && !add(`${scan.matches - rows.length} more matches omitted.`)) return [...lines, 'More matches omitted.'].join('\n');
+    }
+    return lines.length > 1 ? lines.join('\n') : undefined;
+  };
+  return { onScan, status: () => [...states.values()], context };
 }

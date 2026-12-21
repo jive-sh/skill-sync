@@ -301,23 +301,28 @@ export class SlackChannelSource implements ICommentSource {
     return missingReactor ? [] : reactions;
   }
 
-  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
+  *clearReceived(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<void, SourceFailure> {
+    const { ref } = yield* this.where(event);
+    yield* this.api.eyes({ ...ref, show: false });
+  }
+
+  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
     const failed: string[] = [];
     let changed = 0;
     const api = this.api;
     for (const ref of this.last) {
       const id = key(ref);
-      if (!isQueued(id)) continue;
-      const show = !isAnswered(id);
-      let eyesAt: number | undefined;
+      const state = desired(id);
+      if (state === 'ignore') continue;
+      const show = state === 'show';
       const done = yield* Effect.result(Effect.gen(function* () {
         const bot = yield* api.identity();
         // reactions.get always includes the account making the request when that account reacted.
         const shown = (yield* api.reactions(ref)).some((r) => r.name === 'eyes' && r.users.includes(bot.id));
-        if (show === shown) return false;
-        if (show) eyesAt = timing?.now();
+        if (show === shown) return;
+        const confirm = show ? requested() : undefined;
         yield* api.eyes({ ...ref, show });
-        return true;
+        return { confirm };
       }));
       if (Result.isFailure(done)) {
         if (done.failure._tag === 'Refused' && done.failure.status === 404) this.settled.add(id);
@@ -325,7 +330,7 @@ export class SlackChannelSource implements ICommentSource {
       } else {
         if (done.success) {
           changed++;
-          if (eyesAt !== undefined && timing) yield* timing.record({ key: id, messageAt: Number(ref.message), eyesAt });
+          if (done.success.confirm) yield* done.success.confirm(id, Number(ref.message));
         }
         if (!show) this.settled.add(id);
       }

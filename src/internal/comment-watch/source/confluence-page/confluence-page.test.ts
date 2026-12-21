@@ -121,7 +121,7 @@ test('👀 shows on each queued comment until its reply is recorded, and one nev
   const key = keyOf({ of: source.id, id: `${DRAFT}/${asked}` });
   const queued = new Set([key]);
   const answered = new Set<string>();
-  const show = () => run(() => source.showReceived({ isQueued: (k) => queued.has(k), isAnswered: (k) => answered.has(k) }));
+  const show = () => run(() => source.showReceived({ desired: (k) => !queued.has(k) ? 'ignore' : answered.has(k) ? 'clear' : 'show', requested: () => function* () {} }));
   expect(await show()).toEqual({ changed: 1, failed: [] });
   expect([...site.reactions.get(asked)!]).toEqual(['1f440']);
   expect(await show()).toEqual({ changed: 0, failed: [] });

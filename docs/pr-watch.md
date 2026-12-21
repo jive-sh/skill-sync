@@ -80,5 +80,12 @@ The built-in `t3` harness uses the destination's project and picks up the comple
 
 Omit `threadTs` to open a work thread per request. Set it to the parent message timestamp to reuse one thread and serialize requests there. The daemon asks for a marked final response and accepts it only from the configured bot in that thread. If the agent fails to respond, there is no fallback to local inference. The agent's answer is draft text and cannot approve work.
 
+For a new Slack drafting turn in a PR Watch destination, Comment Watch includes that channel's review rules,
+the last scan time and up to ten matching PR links per rule, subject to a total prompt budget. It reads the
+local delivery records to distinguish existing briefs, pending work and PRs recorded without a thread on
+the first scan. No extra GitHub or Slack request is needed. A failed scan marks the queue unknown and drops
+the previous links. A retry of a claimed turn reuses the original prompt. This context gives the drafting
+agent no authority to create jobs or change reviews.
+
 
 To route new follow-up conversations separately, set `"harness": "review-agent"` on the Slack or Discord entry in `commentWatch.sources`. Existing conversations keep their original assignments. Leave the harness name defined until they finish. Approvals and control messages still use T3.

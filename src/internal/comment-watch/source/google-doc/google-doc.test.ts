@@ -24,7 +24,7 @@ const reply = async (source: ICommentSource, e: SourceEvent, text: string) => {
 const thread = (source: ICommentSource, e: SourceEvent) => Effect.runPromise(Effect.gen(() => source.thread(e)));
 const show = (source: ICommentSource, isQueued: (key: string) => boolean = () => true) => {
   const keys = answeredIn(sourceDoc.get(source)!);
-  return Effect.runPromise(Effect.gen(() => source.showReceived({ isQueued, isAnswered: (key) => keys.has(key) })));
+  return Effect.runPromise(Effect.gen(() => source.showReceived({ desired: (key) => !isQueued(key) ? 'ignore' : keys.has(key) ? 'clear' : 'show', requested: () => function* () {} })));
 };
 const texts = (l: Listing) => l.events.filter((e) => !e.before).map((e) => e.event.text);
 const given = (l: Listing) => l.events.map((e) => ({ text: e.event.text, project: e.event.target.kind === 'project' ? e.event.target.id : null }));
@@ -377,6 +377,64 @@ const inThread = async (...posts: ReadonlyArray<string>) => {
   const answer = (i: number) => answeredIn(place.doc).add(keyOf({ of: source.id, id: `${t.commentId}/${[t.headPost, ...t.replies][i]!.postId}` }));
   return { ...place, source, t, find, answer, said: () => place.doc.posts(t) };
 };
+
+test('one Google Docs receipt confirms only the newly acknowledged posts, with one request time', async () => {
+  const { t, source, said } = await inThread('🤖: 👀', '@clanker second', '@clanker third');
+  Object.assign(t.replies[1]!, { createTime: '2026-01-05T09:00:01Z' });
+  Object.assign(t.replies[2]!, { createTime: '2026-01-05T09:00:02Z' });
+  await list(source, null);
+  const confirmed: Array<[string, number]> = [];
+  let requests = 0;
+  await Effect.runPromise(Effect.gen(() => source.showReceived({
+    desired: () => 'show',
+    requested: () => {
+      requests++;
+      expect(said()).toHaveLength(4);
+      return function* (key, messageAt) {
+        expect(said()).toHaveLength(5);
+        confirmed.push([key, messageAt]);
+      };
+    },
+  })));
+  expect(requests).toBe(1);
+  expect(confirmed).toEqual([1, 2].map((i) => [
+    keyOf({ of: source.id, id: `${t.commentId}/${t.replies[i]!.postId}` }),
+    Date.parse('2026-01-05T09:00:00Z') / 1000 + i,
+  ]));
+});
+
+test('a Google Docs receipt for an ignored comment stays in place', async () => {
+  const { source, said } = await inThread('🤖: 👀');
+  await list(source, null);
+  expect(await show(source, () => false)).toEqual({ changed: 0, failed: [] });
+  expect(said()).toEqual([ASKED, '🤖: 👀']);
+});
+
+test('an older ignored post does not keep the receipt on a completed Google Docs request', async () => {
+  const { source, said, t } = await inThread('@clanker second', '🤖: 👀');
+  await list(source, null);
+  const key = keyOf({ of: source.id, id: `${t.commentId}/${t.replies[0]!.postId}` });
+  await Effect.runPromise(Effect.gen(() => source.showReceived({
+    desired: (id) => id === key ? 'clear' : 'ignore',
+    requested: () => { throw new Error('unexpected add'); },
+  })));
+  expect(said()).toEqual([ASKED, '@clanker second']);
+});
+
+test('a refused Google Docs receipt releases its claim without confirming a read', async () => {
+  const { source, doc, t } = await inThread();
+  await list(source, null);
+  doc.faults.push({ on: (r) => r.method === 'POST', does: { answer: () => Response.json({ error: { code: 400 } }, { status: 400 }) } });
+  const calls: string[] = [];
+  const result = await Effect.runPromise(Effect.gen(() => source.showReceived({
+    desired: () => 'show',
+    claimReply: (id) => { calls.push('claim ' + id); return true; },
+    releaseReply: (id) => { calls.push('release ' + id); },
+    requested: () => { calls.push('request'); return function* () { calls.push('confirm'); }; },
+  })));
+  expect(result.failed).toHaveLength(1);
+  expect(calls).toEqual(['claim ' + t.commentId, 'request', 'release ' + t.commentId]);
+});
 
 test('👀 is one reply in the comment, deleted once a reply to it is recorded; the reply stays a post of its own', async () => {
   const { doc, t, find, said, answer } = await inThread();

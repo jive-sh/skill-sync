@@ -45,11 +45,11 @@ function inline(line: string, bold: boolean, shortLinks: boolean): Inline[] {
 
 /** Native Slack lists and sections keep the reading order even when Slack folds plain text.
  * The fallback is also used by screen readers and by Comment Watch for later questions. */
-function render(brief: string, shortLinks: boolean) {
+function render(text: string, mode: 'brief' | 'reply') {
   const elements: Array<Section | List> = [];
   const fallback: string[] = [];
   let separator = '\n';
-  for (const line of brief.split(/\r?\n/)) {
+  for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) {
       separator = '\n\n';
@@ -57,7 +57,7 @@ function render(brief: string, shortLinks: boolean) {
     }
     const bullet = /^(?:[-*+•]|(\d+)[.)])\s+(.+)$/.exec(trimmed);
     const heading = /^#{1,6}\s+(.+)$/.exec(trimmed);
-    const section: Section = { type: 'rich_text_section', elements: inline(bullet?.[2] ?? heading?.[1] ?? trimmed, !!heading, shortLinks) };
+    const section: Section = { type: 'rich_text_section', elements: inline(bullet?.[2] ?? heading?.[1] ?? trimmed, !!heading, mode === 'brief') };
     const words = section.elements.map(e => e.text).join('');
     if (bullet) {
       const style = bullet[1] ? 'ordered' : 'bullet';
@@ -69,7 +69,12 @@ function render(brief: string, shortLinks: boolean) {
     } else {
       const last = elements.at(-1);
       if (last?.type === 'rich_text_section') last.elements.push({ type: 'text', text: separator }, ...section.elements);
-      else elements.push(section);
+      else {
+        // Lists and sections are already separated by one newline on readback. Keep
+        // the extra line before a footer so plan IDs and retry comparisons still match.
+        if (mode === 'reply' && last && separator === '\n\n') section.elements.unshift({ type: 'text', text: '\n' });
+        elements.push(section);
+      }
       fallback.push(words);
     }
     separator = '\n';
@@ -77,7 +82,7 @@ function render(brief: string, shortLinks: boolean) {
   return { text: fallback.join('\n'), blocks: [{ type: 'rich_text' as const, elements }] };
 }
 
-export const slackBrief = (brief: string) => render(brief, true);
+export const slackBrief = (brief: string) => render(brief, 'brief');
 
 // Claude Tag's notification text collapses line breaks. Use its rich text so the marker
 // must still occupy a line of its own, and exclude the session footer and buttons.
@@ -127,7 +132,7 @@ export function commentBlock(text: string, planId?: string) {
   if (!text.startsWith(AGENT_PREFIX + ' ')) return;
   // Put the prefix above an ordinary list. A plan keeps the prefix next to its heading.
   const body = text.replace(/^🤖: (?=(?:[-*+]|\d+[.)]) )/, AGENT_PREFIX + '\n');
-  const block = render(body, false).blocks[0]!;
+  const block = render(body, 'reply').blocks[0]!;
   // Keep the lossless section path for syntax that cannot be represented exactly.
   if (!block.elements.some(e => e.type === 'rich_text_list') || commentText(block) !== text) return;
   return { ...block, ...(planId ? { block_id: planId } : {}) };

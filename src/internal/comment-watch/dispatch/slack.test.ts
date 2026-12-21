@@ -12,6 +12,9 @@ import { DiscordChannelSource } from '../source/discord-channel/impl';
 import { CHANNEL, FakeSlack } from '../source/slack-channel/fake-slack.test';
 import type { SourceEvent } from '../source/interface';
 import { SqliteCommentStore } from '../store/impl';
+import { timingFooter } from '../workflow/reply-timing';
+import { slackChannelOf } from './conversation';
+import { send } from './send';
 import { DispatchExperiment } from './experiment';
 import type { DispatchTurn } from './interface';
 import { isPlan, replyRefusal } from '../protocol';
@@ -71,6 +74,50 @@ test('only configured Slack and Discord channels override the experiment, includ
   } finally {
     db.close();
     channel.stop();
+  }
+});
+
+test('a named Slack turn gets its channel context once and keeps it while waiting for the draft', async () => {
+  const input = fixture();
+  const prompts: string[] = [];
+  const channels = channelDispatch(input, async request => {
+    prompts.push(request.prompt);
+    return '- I will check.';
+  });
+  const db = new Database(':memory:');
+  try {
+    const store = new SqliteCommentStore(db, heldIn(input.folder), { *assignmentOf() { return 'slack:reviewer' as const; } });
+    await run(() => store.take({
+      source: 'slack', at: 10, classify: () => 'queued',
+      listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, conversation: item.ref }], settles: [] },
+    }));
+    const queue = (await run(() => store.toDeliver()))[0]!;
+    const delivery = await run(() => store.prepare({ target, queue, events: [item.key], sentBack: [], message: 'Which two?', at: 11 }));
+    const items = await run(() => store.deliveryEvents(delivery.id));
+    let wake!: () => void;
+    const ready = new Promise<void>(resolve => { wake = resolve; });
+    const reads: string[] = [];
+    const dispatch = send({
+      store, sources: input.activeSources, tag: 'clanker', now: () => 12,
+      routes: { variants: new Map(channels.variants.map(({ name, route }) => [name, route])), unavailable: new Map() },
+      contextFor: event => {
+        reads.push(slackChannelOf(event.ref)!);
+        return 'Review requested on PR #' + reads.length;
+      },
+    });
+    expect(await Effect.runPromise(dispatch(delivery, items, wake))).toBe('waiting');
+    await ready;
+    expect(await Effect.runPromise(dispatch(delivery, items, wake))).toBe('accepted');
+    expect(reads).toEqual([CHANNEL]);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Review requested on PR #1');
+    expect(prompts[0]).toContain('Which two?');
+    const [id] = await run(() => store.toPost(14));
+    const timing = Option.getOrThrow(await run(() => store.replyTiming({ id: id!, at: 14 })));
+    expect(timingFooter(timing)).toStartWith('**Harness:** slack:reviewer\n');
+  } finally {
+    channels.stop();
+    db.close();
   }
 });
 

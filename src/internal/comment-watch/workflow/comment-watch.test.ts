@@ -24,6 +24,7 @@ import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
 import type { ICommentSource } from '../source/interface';
 import { KEPT_OPEN } from '../source/kept-open';
+import { postedFiles, postedText } from '../source/slack-channel/api';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
 import type { HandOverFeedback } from './feedback';
@@ -624,6 +625,8 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(place.holding('Rename it')).toEqual([]);
     await deliver(watch);
     const told = t3.woken.at(-1)!.message;
+    expect(told).toContain('Original request:');
+    expect(told).toContain('a question');
     expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - ${FRAGMENT}\nAs with any reply, the redraft can suggest a title again with "threadTitle".\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
     expect(told).toContain('Use at most 2 sentences per bullet.');
     // The rejected draft is gone. The request still waits for its answer.
@@ -1016,12 +1019,23 @@ test('a platform view draws the watch with each of its workflows', async () => {
 
 test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });
 
+const expectTimedSlack = (slack: FakeSlack, root: string, body: string) => {
+  const sent = slack.posts.at(-1)!;
+  expect(sent.thread_ts).toBe(root);
+  const [words, footer] = sent.text.split('\n\n');
+  expect(words).toBe(body);
+  expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
+  expect(sent.blocks[0]).toMatchObject({ type: 'rich_text' });
+  expect(postedText({ ...slack.messages.at(-1)!, text: 'collapsed fallback' })).toBe(sent.text);
+};
+
 test('Slack keeps 👀 through redrafting, restart and a lost response, then recognizes the posted reply once', async () => {
   const slack = new FakeSlack();
   const folder = folderFor();
   const jev = new FakeJev();
   const told = new FakeT3();
-  const start = () => watchOn({ folder, told, jev, sources: [slack.source(path.join(folder, 'tokens'))] });
+  const source = () => slack.source(path.join(folder, 'tokens'));
+  const start = () => watchOn({ folder, told, jev, sources: [source()] });
   const watch = await start();
   await find(folder, watch);
   const ts = slack.say({ text: MENTION + ' test' });
@@ -1039,7 +1053,12 @@ test('Slack keeps 👀 through redrafting, restart and a lost response, then rec
   await find(folder, next);
   expect(eyes.has('UAGENT')).toBe(true);
   slack.faults.push({ on: (request) => request.url.endsWith('/chat.postMessage'), does: 'lost' });
-  expect(await give(next, key, ANSWER)).toHaveProperty('waiting');
+  // Keep the draft timestamp after the dispatch. The give helper backdates its first clock read.
+  const handed = await Effect.runPromise(handOver({
+    store: next.store, sources: [source()], tag: TAG, now: () => Date.now() / 1000,
+  })({ key, text: ANSWER }));
+  expect(handed).toHaveProperty('id');
+  await post(next);
   expect(slack.posts).toHaveLength(1);
   expect(next.store.isAnswered(key)).toBe(false);
   await find(folder, next);
@@ -1050,9 +1069,55 @@ test('Slack keeps 👀 through redrafting, restart and a lost response, then rec
   expect(next.store.isAnswered(key)).toBe(true);
   expect([...eyes]).toEqual(['UOTHER']);
   expect(slack.posts).toHaveLength(1);
-  expect(slack.posts[0]!.thread_ts).toBe(ts);
+  expectTimedSlack(slack, ts, '🤖: ' + ANSWER);
+  expect(rows(folder, 'SELECT assignment FROM comment_reply_durations')).toEqual([{ assignment: 't3' }]);
   expect(jev.asked).toEqual(['- Test successful.', ANSWER]);
 }, 60_000);
+
+test('Slack retries a lost image reply with the same footer after its last image', async () => {
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const source = slack.source(path.join(folder, 'tokens'));
+  const uploads: string[] = [];
+  source.images = function* () {
+    return {
+      *upload(image, receipt) {
+        if (receipt.previous) return receipt.previous;
+        uploads.push(image.alt);
+        return 'F' + uploads.length;
+      },
+      *verify() {},
+    };
+  };
+  const watch = await watchOn({ folder, told, sources: [source] });
+  await find(folder, watch);
+  slack.say({ text: MENTION + ' show the images' });
+  await find(folder, watch);
+  const key = keyOfComment(told);
+  const directory = path.join(watchHeld(folder), 'images', key, 'draft');
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  for (const file of ['first.png', 'last.png']) fs.writeFileSync(path.join(directory, file), png);
+  const text = JSON.stringify({ parts: [
+    { text: '- I checked the first image.' }, { path: 'draft/first.png', alt: 'First' },
+    { text: '- I checked the last image.' }, { path: 'draft/last.png', alt: 'Last' },
+  ] });
+  const handed = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now: () => Date.now() / 1000 })({ key, text }));
+  expect(handed).toHaveProperty('id');
+  slack.faults.push({ on: r => r.url.endsWith('/chat.postMessage'), does: 'lost' });
+  await post(watch);
+  expect(watch.store.isAnswered(key)).toBeFalse();
+  const message = slack.messages.at(-1)!;
+  expect(postedFiles(message)).toEqual([{ remote: 'F1', alt: 'First', after: 1 }, { remote: 'F2', alt: 'Last', after: 2 }]);
+  expect(postedText(message)).toStartWith('🤖: - I checked the first image.\n- I checked the last image.\n\n**Harness:** t3\n');
+  expect(postedText(message)).toBe(slack.posts[0]!.text);
+  ahead += 61;
+  await post(watch);
+  expect(watch.store.isAnswered(key)).toBeTrue();
+  expect(uploads).toEqual(['First', 'Last']);
+  expect(slack.posts).toHaveLength(1);
+}, 30_000);
 
 const slackTask = (key: string) => {
   const taskId = `node:delegated-task:command%3Amcp%3A72092621-9802-44ba-95ac-2afbee9fdacf%3Adelegate-task%3Aslack-${key}-1`;
@@ -1145,6 +1210,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   const question = keyOfComment(told);
   expect(await first.watch.reply({ key: question, text: RENAME_PLAN })).toHaveProperty('posted');
   await idle(first.watch, 'Post reply');
+  expectTimedSlack(slack, root, '🤖: ' + RENAME_PLAN);
   const plan = slack.messages.at(-1)!.ts;
   const approval = slack.reactors({ ts: plan, name: '+1' });
   approval.add('UPERSON');
@@ -1205,7 +1271,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   await until('Slack completion', () => slack.posts.length === 3);
   await idle(first.watch, 'Post reply');
   const completion = slack.messages.at(-1)!.ts;
-  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: ' + verified });
+  expectTimedSlack(slack, root, '🤖: ' + verified);
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
   await stop(first.watch);
 
@@ -1299,7 +1365,7 @@ test("a Slack plan's thread gets a check-in each hour its worker turn runs, by S
   const update = '- Done: I renamed the tab in the code.\n- Remaining: CI is running on the branch now.';
   expect(await watch.reply({ key, text: JSON.stringify({ attempt: 1, task, thread, progress: update }) })).toHaveProperty('posted');
   await idle(watch, 'Post reply');
-  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: `🤖: 1 hour check-in:\n${update}` });
+  expectTimedSlack(slack, root, `🤖: 1 hour check-in:\n${update}`);
   // With no report within two minutes of the next hour's request, the check-in says the parent gave no update.
   ahead += 3600;
   await turn();
@@ -1316,7 +1382,7 @@ test("a Slack plan's thread gets a check-in each hour its worker turn runs, by S
     await turn();
   }
   expect([slack.posts.length, told.woken.length]).toEqual([posts, woken + 2]);
-  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: ' + SLACK_VERIFIED });
+  expectTimedSlack(slack, root, '🤖: ' + SLACK_VERIFIED);
 }, 90_000);
 
 test("a Slack plan's Blocked post ends its worker's turn, and the person's tagged answer starts the child's next turn, whose check-ins count from its start", async () => {
@@ -1330,9 +1396,7 @@ test("a Slack plan's Blocked post ends its worker's turn, and the person's tagge
   ].join('\n');
   expect(await watch.reply({ key, text: JSON.stringify({ attempt: 1, ...ended, blocked }) })).toHaveProperty('posted');
   await idle(watch, 'Post reply');
-  expect(slack.posts.at(-1)).toMatchObject({
-    thread_ts: root, text: `🤖: **Blocked**\n${blocked}\n- Answer by replying with @clanker: a reply without the tag doesn't reach the agent.`,
-  });
+  expectTimedSlack(slack, root, `🤖: **Blocked**\n${blocked}\n- Answer by replying with @clanker: a reply without the tag doesn't reach the agent.`);
   // No check-in is asked while no turn runs.
   const woken = told.woken.length;
   ahead += 2 * 3600;
@@ -1356,7 +1420,7 @@ test("a Slack plan's Blocked post ends its worker's turn, and the person's tagge
   const update = '- Done: I redirected the old name.\n- Remaining: CI is running on the branch now.';
   expect(await watch.reply({ key, text: JSON.stringify({ ...going, progress: update }) })).toHaveProperty('posted');
   await idle(watch, 'Post reply');
-  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: `🤖: 1 hour check-in:\n${update}` });
+  expectTimedSlack(slack, root, `🤖: 1 hour check-in:\n${update}`);
   // That turn's Done is the plan's.
   const done = { attempt: 1, task: { ...ended.task, latestTerminalRunId: second }, thread: { ...ended.thread, latestRunId: second } };
   expect(await watch.reply({ key, text: JSON.stringify({ ...done, verified: SLACK_VERIFIED }) })).toHaveProperty('posted');
@@ -1579,3 +1643,34 @@ test('a saved project delivery is withdrawn if the ticket leaves before T3 accep
   expect(rows(folder, 'SELECT key FROM comment_withdrawals')).toHaveLength(1);
   expect(fixture.written).toHaveLength(0);
 }, 60_000);
+
+test.each([false, true])('confirmed Slack replies clear only the bot receipt before the next scan, removal failure: %s', async (fail) => {
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [slack.source(path.join(folder, 'tokens'))] });
+  const watch = await start();
+  await find(folder, watch);
+  const root = slack.say({ text: 'Conversation' });
+  const ts = slack.say({ thread_ts: root, text: MENTION + ' please check' });
+  const eyes = slack.reactors({ ts, name: 'eyes' });
+  eyes.add('UOTHER');
+  await find(folder, watch);
+  expect(eyes.has('UAGENT')).toBeTrue();
+  if (fail) slack.faults.push({
+    on: request => request.url.endsWith('/reactions.remove'),
+    does: { answer: () => Response.json({ ok: false, error: 'internal_error' }) },
+  });
+  const key = keyOfComment(told);
+  expect(await give(watch, key, ANSWER)).toHaveProperty('posted');
+  expect(watch.store.isAnswered(key)).toBeTrue();
+  expect(eyes.has('UAGENT')).toBe(fail);
+  const calls = slack.requests.map(r => new URL(r.url).pathname);
+  expect(calls.indexOf('/api/reactions.remove')).toBeGreaterThan(calls.indexOf('/api/chat.postMessage'));
+  await stop(watch);
+  const restarted = await start();
+  await find(folder, restarted);
+  await post(restarted);
+  expect([...eyes]).toEqual(['UOTHER']);
+  expect(slack.posts).toHaveLength(1);
+}, 60000);

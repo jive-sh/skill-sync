@@ -1049,8 +1049,9 @@ there. Discord must let the bot read the message. The same tag, mention and comm
 The scan skips messages already recorded or answered. It checks typed verdicts against the pending plan and its
 linked updates, just as it does for new messages. It never reconstructs a closed plan or treats historical likes as new.
 
-**Missing replies.** Every ten minutes, **Comment watch › Request missing replies** asks again for a missing answer or worker report.
-It keeps asking after a restart and after a failed style check. The request keeps the original reply key and assignment.
+**Missing replies.** Comment watch asks the same harness for a correction immediately when a draft fails formatting or style checks.
+The correction includes the reason and the original request when available. During silence, **Comment watch › Request missing replies**
+asks again every ten minutes, including after a restart. The request keeps the original reply key and assignment.
 A lost delivery receipt retries the same request. A new reminder gets a new delivery ID. A draft waiting to post
 stays with Post reply. A posted answer, a verified result or a Blocked report ends the wait for that turn.
 Each reminder quotes the original request when available. Earlier versions discarded the text after delivery.
@@ -1065,8 +1066,8 @@ earlier comment due until the agent answers its own reply key. For comments deli
 began, Comment watch also accepts a later agent reply from the same account in the same discussion, unless a
 draft for that key failed review. Neither 👀 nor `...` counts as an answer.
 
-**Discord reply times.** Keep timing out of replies, plans and verified completion reports. After the draft passes the style check, Comment watch adds
-the saved dispatch assignment and four durations to the Discord reply. It rounds each duration to the nearest
+**Slack and Discord reply times.** Agents leave timing out of their drafts. After the style check passes,
+the Post reply workflow adds the saved dispatch assignment and four durations to replies, plans and verified reports. It rounds each duration to the nearest
 second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 seconds reads as `1d 2h 3m 4s`.
 
 ```
@@ -1077,8 +1078,8 @@ second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 s
 **Total**: 13h 20m 47s
 ```
 
-- **Harness** shows the request's saved variant (`t3`, `native` or `custom`). Approvals and worker updates use `t3`.
-- **Read** runs from Discord's message timestamp to just before the watch requests 👀. It shows `unknown` if the
+- **Harness** shows the request's saved variant (`t3`, `native`, `custom` or `slack:<name>`). Approvals and worker updates use `t3`.
+- **Read** runs from the original message timestamp to just before the watch requests 👀. It shows `unknown` if the
   timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. For a 👍 reaction or a
   plan approval, Read runs from when the watch detects it to the first request to an agent. Discord does not
   report when someone added a reaction.
@@ -1094,7 +1095,7 @@ second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 s
 Before sending, the watch saves the assignment and unrounded seconds in `comment_reply_durations`. Retries reuse
 the original footer and message boundaries, even if the last receipt was lost during an upgrade. Replies first tried
 before 0.31.22 keep their four lines in seconds, or three lines for versions before 0.31.10. The watch
-leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside Discord unchanged.
+leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside Slack and Discord unchanged.
 
 **What it makes sure of:**
 
@@ -1126,8 +1127,8 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   attempt and sends only the missing parts. The reply link still points to the first message.
 - **Never itself.** A post starting with `🤖:` is an agent's, whichever account it is from, and so is a reply that is exactly
   "..." and one this machine posted whose `🤖:` someone has since edited away.
-- **The watch checks 👀 at each read.** It uses the current reactions and replies to decide whether to show it. One that
-  can't be shown is tried again and holds up nothing. In Discord and Slack, where a read gives only new messages, the read keeps
+- **The watch clears 👀 after a confirmed Slack or Discord reply.** A rejected draft or progress update leaves it in place.
+  Find comments checks reactions on each read and retries failed cleanup without reposting the answer. In Discord and Slack, where a read gives only new messages, the read keeps
   which comments to look at again. On restart the daemon also checks unanswered Discord and Slack comments from the queue, even
   those missing from the last read, without delivering them again.
 - **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on

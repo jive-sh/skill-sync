@@ -8,6 +8,8 @@ import { T3_VARIANT } from './experiment';
 import { Dispatched, type DispatchRoutes } from './interface';
 
 export interface DispatchServices {
+  /** Read only on a new, single-comment dispatch. A claimed turn keeps its original prompt. */
+  readonly contextFor?: ((event: KnownEvent) => string | undefined) | undefined;
   readonly store: ICommentStore;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly routes: DispatchRoutes;
@@ -41,14 +43,18 @@ export const send = (deps: DispatchServices) => (delivery: Delivery, items: Read
       return yield* Effect.fail(failed(`the conversation is assigned to ${assignment}, which cannot run on this machine${why === undefined ? '' : `: ${why}`}`));
     }
     const beforeSend = Effect.gen(() => store.recordDispatch({ id, at: now(), exclusive }));
-    const dispatched = yield* dispatcher.dispatch({ delivery, items, run, exclusive, beforeSend, wake });
+    const event = items.length === 1 ? items[0] : undefined;
+    const context = exclusive && event?.kind === 'comment' && Option.isSome(run) &&
+      run.value.key === event.key && run.value.dispatched === null ? deps.contextFor?.(event) : undefined;
+    const request = context ? { ...delivery, message: context + '\n\n' + delivery.message } : delivery;
+    const dispatched = yield* dispatcher.dispatch({ delivery: request, items, run, exclusive, beforeSend, wake });
     // A session supplies only text. The watch binds the run's comment, validates the draft, checks its style and posts it.
     const post = (text: string) => Effect.gen(function* () {
       if (Option.isNone(run)) return yield* Effect.fail(failed('a draft came for a delivery that claims no run'));
       const handed = yield* handOver(deps)({ key: run.value.key, text });
       if ('waiting' in handed) return yield* Effect.fail(failed(handed.waiting));
       if ('refused' in handed) {
-        // The session finished. Re-reading this receipt cannot correct it. Let the next reminder request a fresh draft.
+        // The session finished. Re-reading this receipt cannot correct it. Tell commits the refusal and makes a fresh request due immediately.
         yield* store.dispatch.refuseDraft({ delivery: id, key: run.value.key, reason: handed.refused, at: now() });
       }
       return 'accepted' as const;

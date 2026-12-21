@@ -7,7 +7,7 @@ import type { ImageProvider, UploadedImage } from '../images';
 import type { TrackedImage } from '../store/images';
 import type { Pickup } from '../notice';
 import { explicitFeedbackOf } from '../protocol';
-import type { CommentRead, WatchStoreError } from '../store/interface';
+import type { WatchStoreError } from '../store/interface';
 import type { NamedPlace } from '../watching';
 
 /** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
@@ -207,11 +207,11 @@ type Where = Pick<SourceEvent, 'key' | 'ref'>;
 /** What changed of the 👀 shown, and why each that did not could not. */
 export interface Shown { readonly changed: number; readonly failed: ReadonlyArray<string> }
 
-export interface ReceiptTiming {
-  readonly claimReply?: (thread: string, atMs: number, windowMs: number) => boolean;
-  readonly releaseReply?: (thread: string) => void;
-  readonly now: () => number;
-  readonly record: (read: CommentRead) => Effect.fn.Return<void, WatchStoreError>;
+export interface Receipts extends Pick<Pickup, 'claimReply' | 'releaseReply'> {
+  /** Leave a receipt on an untracked message alone. */
+  readonly desired: (key: string) => 'show' | 'clear' | 'ignore';
+  /** Call once before an add. On success confirm each message that add acknowledged. */
+  readonly requested: () => (key: string, messageAt: number) => Effect.fn.Return<void, WatchStoreError>;
 }
 
 export interface PreparedReply {
@@ -249,12 +249,10 @@ export interface ICommentSource extends IConversationTitles, IConversationSettle
   readonly settings: ReadonlyArray<NamedPlace>;
   /** A source that reads only new messages can also revisit unanswered comments for 👀 after a restart. */
   newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure>;
-  /**
-   * Shows 👀 on each queued comment the last listing found, until a reply to that comment is recorded. What shows is worked
-   * out from the place itself each time. A saved time is only for the reply. A failed reaction is tried again after the
-   * next listing.
-   */
-  showReceived(input: { readonly isQueued: (key: string) => boolean; readonly isAnswered: (key: string) => boolean; readonly timing?: ReceiptTiming }): Effect.fn.Return<Shown, WatchStoreError>;
+  /** Reconcile the listing with Find's desired receipts. Failed changes are retried on the next listing. */
+  showReceived(input: Receipts): Effect.fn.Return<Shown, WatchStoreError>;
+  /** Remove only this bot's receipt from the exact request. Find reconciles a failed removal. */
+  clearReceived?(event: Where): Effect.fn.Return<void, SourceFailure>;
   /** Every post of an event's conversation, oldest first, however long it is: Post looks here for a reply already made. */
   thread(event: Where): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure>;
   /** Resolve the destination's upload and verification rules after rechecking the original discussion. */
@@ -262,8 +260,8 @@ export interface ICommentSource extends IConversationTitles, IConversationSettle
   /** True only for an upload the provider positively identified and removed with its deleted thread. */
   removeDeletedImage?(image: TrackedImage): Effect.fn.Return<boolean, SourceFailure>;
   reply(event: Where, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
-  /** Where replies carry timings, resolve the destination before the workflow samples the send time. */
-  prepareTimedReply?(event: Where): Effect.fn.Return<PreparedReply, SourceFailure>;
+  /** Resolve a destination that needs setup or multiple messages before sending a reply. */
+  prepareReply?(event: Where): Effect.fn.Return<PreparedReply, SourceFailure>;
   /**
    * Removes what the service posted on its own about the replies in an event's conversation: on Discord, its notice in the
    * channel that the bot started a thread. Nothing where the service posts none. Removing what is gone already is no failure.

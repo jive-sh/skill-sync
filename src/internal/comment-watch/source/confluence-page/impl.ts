@@ -159,7 +159,7 @@ export class ConfluencePageSource implements ICommentSource {
    * Shows 👀, the session account's reaction, on each queued comment until a reply to it is recorded, and takes it off once one
    * is. A 👀 on a comment never queued here is left alone: another automation on the account may have put it there.
    */
-  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
+  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
     if (this.last === null) return { changed: 0, failed: [] };
     const { me } = this.last;
     const failed: string[] = [];
@@ -169,8 +169,8 @@ export class ConfluencePageSource implements ICommentSource {
         if (reading.kind !== 'comment') return [];
         const { post } = reading;
         const key = keyOf({ of: this.id, id: `${page}/${post.id}` });
-        const wanted = isQueued(key) && !isAnswered(key);
-        return wanted || isAnswered(key) ? [{ post, wanted }] : [];
+        const state = desired(key);
+        return state === 'ignore' ? [] : [{ post, key, wanted: state === 'show' }];
       }));
       if (looked.length === 0) continue;
       const shown = yield* Effect.result(Effect.gen(() => this.eyesOn({ page, posts: looked.map((l) => l.post.id) })));
@@ -178,17 +178,14 @@ export class ConfluencePageSource implements ICommentSource {
         failed.push(`👀 could not be read: ${shown.failure.reason}`);
         continue;
       }
-      for (const { post, wanted } of looked) {
+      for (const { post, key, wanted } of looked) {
         if (wanted === shown.success.has(post.id)) continue;
-        const eyesAt = wanted ? timing?.now() : undefined;
+        const confirm = wanted ? requested() : undefined;
         const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: post.id, reacted: wanted })));
         if (Result.isFailure(done)) failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         else {
           changed += 1;
-          const messageAt = created(post.createdAt);
-          if (eyesAt !== undefined && timing && Number.isFinite(messageAt)) yield* timing.record({
-            key: keyOf({ of: this.id, id: page + '/' + post.id }), messageAt, eyesAt,
-          });
+          if (confirm) yield* confirm(key, created(post.createdAt));
         }
       }
     }

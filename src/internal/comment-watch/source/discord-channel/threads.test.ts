@@ -659,7 +659,7 @@ test.each([false, true])('an upgrade recognizes a lost 0.31.21 receipt without r
   if (!('id' in handed)) throw new Error('no draft');
   const { id } = handed;
   const event = Option.getOrThrow(await run(() => watch.store.event(key)));
-  const prepared = await run(() => source.prepareTimedReply(event));
+  const prepared = await run(() => source.prepareReply(event));
   await run(() => watch.store.recordStyle({ id, style: { verdict: 'passes', reasons: [] }, at: now() }));
   await run(() => watch.store.replyTiming({ id, at: now() }));
   await run(() => watch.store.recordPosting({ id, thereBefore: [], at: now() }));
@@ -744,7 +744,7 @@ test("Post reply's Remove notices step deletes Discord's notice in the channel t
 test("a 403 deleting the bot's notice is recorded without failing the reply", async () => {
   const discord = new FakeDiscord();
   discord.readsEveryMessage = true;
-  discord.faults.push({ on: (r) => r.method === 'DELETE', does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
+  discord.faults.push({ on: (r) => r.method === 'DELETE' && /\/messages\/\d+$/.test(new URL(r.url).pathname), does: { answer: () => Response.json({ message: 'Missing Permissions', code: 50013 }, { status: 403 }) } });
   const { folder, source, watch, told, find, reply } = await watching(discord);
   const asked = discord.say({ text: `<@${BOT.id}> is the build green?` });
   await find();
@@ -846,7 +846,7 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   expect([...discord.message(refused)!.bot_reactions]).toEqual(['👀']);
 
   // Replay 0.27.0's answer to showReceived. The following listing drops the message from the saved cursor.
-  await run(() => source.showReceived({ isQueued: (key) => watch.store.isQueued(key), isAnswered: () => true }));
+  await run(() => source.showReceived({ desired: (key) => watch.store.isQueued(key) ? 'clear' : 'ignore', requested: () => { throw new Error('unexpected add'); } }));
   await find();
   expect([...discord.message(refused)!.bot_reactions]).toEqual([]);
   expect(JSON.parse(Option.getOrThrow(await run(() => watch.store.cursorOf(source.id)))).looking).toEqual([]);

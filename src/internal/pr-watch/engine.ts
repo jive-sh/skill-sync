@@ -15,13 +15,19 @@ export type Callbacks = {
   draft: (input: Job & { thread: string }) => Promise<string | null>;
   publish: (input: Job & { thread: string; brief: string }) => Promise<void>;
 };
+export type ReviewScan = {
+  login: string;
+  matches: number;
+  incomplete: boolean;
+  sample: () => readonly { url: string; review: boolean; receipt: Pick<Progress, 'thread' | 'done'> | null }[];
+};
 type Options = Callbacks & {
   readonly home: string;
   readonly rules: readonly Rule[];
   readonly pollSeconds: number;
   readonly destinationKey?: (rule: Rule) => string;
   readonly report?: (message: string) => void;
-  readonly onScan?: (rule: Rule, result: { login: string; matches: number } | null) => void;
+  readonly onScan?: (rule: Rule, result: ReviewScan | null) => void;
 };
 
 type Intake = Ref & { readonly channel: string };
@@ -48,6 +54,7 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
   const attempts = new Map<string, number>();
   let attempt = 0;
   const progress = db.query<Progress, [string]>('SELECT thread,revision,brief,done FROM jobs WHERE id=?');
+  const receipt = db.query<Pick<Progress, 'thread' | 'done'>, [string]>('SELECT thread,done FROM jobs WHERE id=?');
   const register = db.query('INSERT OR IGNORE INTO jobs(id,done) VALUES (?,?)');
   const done = db.query('UPDATE jobs SET done=1,brief=NULL WHERE id=?');
   const scanned = db.query<{ login: string; cursors: string }, [string]>('SELECT login,cursors FROM scans WHERE scope=?');
@@ -92,10 +99,11 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
     if (previous && previous.login !== login) throw new Error('GitHub account changed');
     const cursors = new Map<string, string>(previous ? JSON.parse(previous.cursors) : []);
     const seed = !previous && rule.onFirstRun === 'recordExisting';
-    const candidates = new Map<string, { pull: Pull; viaSlack: boolean }>();
+    const candidates = new Map<string, { pull: Pull; viaSlack: boolean; review: boolean }>();
+    let incomplete = false;
     const add = (pull: Pull, viaSlack: boolean) => {
       const id = keyOf({ of: destination, id: pull.id });
-      candidates.set(id, { pull, viaSlack });
+      candidates.set(id, { pull, viaSlack, review: !viaSlack || candidates.get(id)?.review === true });
       return id;
     };
     for (const pull of await gh.reviews(rule, login, signal)) add(pull, false);
@@ -121,6 +129,7 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
         // A temporary error during seeding invalidates the baseline. After that
         // keep this link pending without starving unrelated PRs in the same rule.
         if (seed || signal.aborted) throw error;
+        incomplete = true;
         report(`PR Watch ${rule.id}: could not verify intake PR ${item.repository}#${item.number}. Will retry.`);
         continue;
       }
@@ -134,7 +143,24 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
       for (const ref of consumed) clear.run(scope, ref.channel, ref.repository, ref.number);
       db.run('INSERT OR REPLACE INTO scans(scope,login,cursors) VALUES (?,?,?)', [scope, login, JSON.stringify([...cursors])]);
     })();
-    input.onScan?.(rule, { login, matches: candidates.size });
+    // Keep only a bounded set of canonical URLs. Read delivery receipts at draft time
+    // so a thread opened or brief published since the last poll is already visible.
+    if (input.onScan) {
+      const sample: { id: string; url: string; review: boolean }[] = [];
+      for (const [id, { pull, review }] of candidates) {
+        sample.push({ id, url: pull.url, review });
+        if (sample.length === 10) break;
+      }
+      input.onScan(rule, {
+        login, matches: candidates.size, incomplete,
+        sample: () => sample.map(({ id, ...item }) => {
+          // A reload can stop the watch while Comment Watch is still draining.
+          // Unavailable receipts must never block a draft or imply a missing thread.
+          try { return { ...item, receipt: signal.aborted ? null : receipt.get(id) }; }
+          catch { return { ...item, receipt: null }; }
+        }),
+      });
+    }
     const eligible = [...candidates].sort(([left], [right]) => (attempts.get(left) ?? 0) - (attempts.get(right) ?? 0));
     for (const [key, { pull, viaSlack }] of eligible) {
       if (active.size >= 4) break;

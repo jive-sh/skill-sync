@@ -268,7 +268,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s",
   }
 }, 10_000);
 
-test.each(['native', 'custom'] as const)('a confirmed %s refusal survives restart and prompts its own route for a new draft', async (assignment) => {
+test.each(['native', 'custom', 'slack:reviewer'] as const)('a confirmed %s refusal survives restart and immediately prompts its own route for a new draft', async (assignment) => {
   const folder = scratch();
   const first = open(folder, fixed(assignment));
   const thread = place.doc.comment({ tab: 't.1', text: 'Which release fixed this?' });
@@ -300,19 +300,25 @@ test.each(['native', 'custom'] as const)('a confirmed %s refusal survives restar
   expect(await attempt(store, original, 13)).toBe('accepted');
   expect(await run(() => store.toPost(14))).toEqual([]);
   await run(() => store.recordTold({ id: original.id, at: 15 }));
-  const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 615, sources: [{ id: source.id }] })));
+  const sources = [{ id: source.id }];
+  expect(await run(() => store.remindersDue(15, sources))).toEqual(['a']);
+  const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 15, sources })));
+  expect(await run(() => store.remindersDue(15, sources))).toEqual([]);
+  expect(await run(() => store.cancelObsoleteReminder({ id: reminder.delivery, now: 15, sources }))).toBeFalse();
   const next = open(folder, fixed('t3')).store;
   const delivery = Option.getOrThrow(await run(() => next.untold(reminder.target)));
   expect(delivery.message).toContain('nonempty bullets');
-  expect(await attempt(next, delivery, 616)).toBe('accepted');
-  expect(await attempt(next, delivery, 617)).toBe('accepted');
+  expect(await attempt(next, delivery, 16)).toBe('accepted');
+  expect(await attempt(next, delivery, 17)).toBe('accepted');
   expect(turns).toHaveLength(2);
   expect(turns[1]).toMatchObject({ id: reminder.delivery, session: turns[0]!.session, resume: 1 });
-  if (assignment === 'custom') {
+  if (assignment !== 'native') {
     expect(turns[1]!.message).toContain('Which release fixed this?');
     expect(turns[1]!.message).not.toContain('Unrelated follow-up');
   }
-  expect(await run(() => next.toPost(618))).toHaveLength(1);
+  await run(() => next.recordTold({ id: delivery.id, at: 18 }));
+  expect(await run(() => next.remindersDue(18, sources))).toEqual([]);
+  expect(await run(() => next.toPost(18))).toHaveLength(1);
   expect(told.posts).toEqual([]);
 });
 

@@ -49,9 +49,16 @@ const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDER
       LEFT JOIN comment_deliveries d ON d.id = s.delivery
       WHERE p.key = c.key AND s.verdict = 'sent back' AND d.told_at IS NULL AND ${CURRENT_REDRAFT})`;
 
+// A refusal is a confirmed response. Ask for a correction as soon as Tell commits it.
+// A later delivered reminder consumes the refusal even if the clock has not advanced.
+const REFUSED = `EXISTS (SELECT 1 FROM comment_draft_refusals f JOIN comment_deliveries d ON d.id = f.delivery
+  WHERE f.key = waiting.key AND d.told_at = waiting.since
+    AND NOT EXISTS (SELECT 1 FROM comment_reminders r JOIN comment_deliveries later ON later.id = r.delivery
+      WHERE r.key = f.key AND r.cancelled_at IS NULL AND later.told_at IS NOT NULL AND later.rowid > d.rowid))`;
+
 /** No second request while Deliver is retrying a lost receipt for the first. */
 export const DUE_REMINDERS = `SELECT * FROM (${WAITING}) waiting
-  WHERE since + ${REMINDER_INTERVAL_SECONDS} <= ?1 AND NOT EXISTS (
+  WHERE (since + ${REMINDER_INTERVAL_SECONDS} <= ?1 OR ${REFUSED}) AND NOT EXISTS (
     SELECT 1 FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
     WHERE r.key = waiting.key AND r.cancelled_at IS NULL AND d.told_at IS NULL)`;
 
@@ -66,6 +73,7 @@ export const DELAYED = `SELECT waiting.key FROM (${WAITING}) waiting WHERE waiti
   AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = waiting.key AND p.purpose IN ('reply','edit') AND p.posted_post IS NOT NULL)
   AND (SELECT COUNT(*) FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
     WHERE r.key = waiting.key AND r.cancelled_at IS NULL AND d.told_at IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM comment_draft_refusals f WHERE f.delivery = r.delivery)
       AND r.since >= waiting.reported AND NOT EXISTS (SELECT 1 FROM comment_post_styles s JOIN comment_posts p ON p.id = s.id
         WHERE p.key = waiting.key AND s.checked_at > r.since)) >= 3`;
 

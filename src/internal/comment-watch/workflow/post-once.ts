@@ -13,6 +13,7 @@ import type { ICommentStore, WatchStoreError } from '../store/interface';
 import { positioned, unavailableImages, unsupported, type UploadedImage } from '../images';
 import { postParts } from './post-parts';
 import { timingFooter } from './reply-timing';
+import { isWorkerSource } from '../worker';
 
 export const Made = Schema.Struct({ outcome: Schema.Literals(['posted', 'already there', 'refused', 'held']), post: Schema.String, url: Schema.String, why: Schema.String });
 export type Made = typeof Made.Type;
@@ -48,9 +49,10 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     const posts = yield* source.thread(post.event);
     const provider = images.length && source.images ? yield* source.images(post.event) : undefined;
     if (images.length && !provider) return yield* refused(unsupported);
-    const prepared = post.timed && source.prepareTimedReply !== undefined
-      ? yield* source.prepareTimedReply(post.event) : undefined;
-    const maybeTiming = prepared === undefined ? Option.none() : yield* store.replyTiming({ id, at: now() });
+    const prepared = post.timed && source.prepareReply !== undefined
+      ? yield* source.prepareReply(post.event) : undefined;
+    // Channel replies carry the same saved timings whether or not delivery needs preparation.
+    const maybeTiming = post.timed && isWorkerSource(source.id) ? yield* store.replyTiming({ id, at: now() }) : Option.none();
     const footer = Option.isSome(maybeTiming) ? `\n\n${timingFooter(maybeTiming.value)}` : '';
     if (provider) {
       const uploaded: UploadedImage[] = [];
@@ -79,7 +81,7 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
         }
       } else {
         const reference = provider.reference;
-        const text = reference ? ordered.map(item => typeof item === 'string' ? item : reference(item)).join('\n') : post.text;
+        const text = (reference ? ordered.map(item => typeof item === 'string' ? item : reference(item)).join('\n') : post.text) + footer;
         if (Option.isSome(source.maxPostBytes) && Buffer.byteLength(text) > source.maxPostBytes.value) {
           return yield* Effect.fail(unavailableImages('The reply with its image links exceeds the destination limit.'));
         }

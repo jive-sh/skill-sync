@@ -15,11 +15,10 @@ import { replyDurations, threeLinesOf, type ReplyTimeline } from '../workflow/re
 import { titleLengthFailure } from '../style';
 import { keyOf, replyId, targetKey } from '../key';
 import { ACKNOWLEDGEMENT, asAgents, DELAY_NOTICE, isPlan, withoutTag } from '../protocol';
-import { quoted } from '../message';
+import { reminderMessage } from '../message';
 import { updatesPlan } from '../source/discord-channel/approval';
 import { ACTIVE_POST } from './posts';
 import { CURRENT_REDRAFT } from './redrafts';
-import { approvalReminderMessage } from '../approval-reminders';
 import { DELAYED, DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
 import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, runOrdinal, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, Refused, SourceEvent, Target, type EventKind, type ICommentSource } from '../source/interface';
@@ -683,6 +682,7 @@ export class SqliteCommentStore implements ICommentStore {
     return yield* this.attempt('read the drafts sent back', () => this.sql.sentBack.all(target, delivery ?? null).map((r) => {
       const owner = isWorkerSource(r.source) && r.kind === 'plan approved' ? this.sql.worker.get(r.key)?.owner : undefined;
       return {
+        ...(this.held.has(heldEvent(r.key)) ? { original: decodeEvent(this.held.read(heldEvent(r.key))).text } : {}),
         post: r.post_id, event: known(r), draft: this.held.read(heldPost(r.post_id)), reasons: decodePosts(r.reasons),
         // The watch's own check-in for a parent that gave no update is never judged, so never sent back.
         ...(r.update_kind === null || r.update_kind === 'no update' ? {} : { update: r.update_kind }),
@@ -930,24 +930,16 @@ export class SqliteCommentStore implements ICommentStore {
       const event = this.sql.reminderEvent.get(key);
       if (!due || !event || !acceptsReminder(sources, event) || this.sql.untold.get(due.target_key)) return Option.none();
       const delivery = keyOf({ of: key, id: `reminder-${due.sequence}` });
-      const { original } = due;
-      const request = event.kind === 'plan approved' && isWorkerSource(event.source)
-        ? approvalReminderMessage({ key, source: event.source, url: event.url, original, delivery, worker: this.sql.worker.get(key) })
-        : [
-          `The ${event.kind} at ${event.url} still needs a reply. Original delivery ${original}, post ${event.post}, reply key ${key}.`,
-          'Return to the same conversation and owner. Read the original request and existing replies. Do not start duplicate work or repeat a posted answer.',
-          ...(due.correction ? [`Correct the ${due.correction} that failed review. Leave other posted replies alone.`] : []),
-          event.kind === 'plan approved' ? 'Check the already approved work and supply its verified result.'
-            : 'Preserve the original instructions. This reminder grants no approval to make changes.',
-          `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence.`,
-        ].join('\n');
-      const reasons = due.reasons === null ? [] : decodePosts(due.reasons);
       // Older releases deleted the request at Tell. Their reminders still have the link and original delivery ID.
-      const words = this.held.has(heldEvent(key)) ? ['Original request:', quoted(decodeEvent(this.held.read(heldEvent(key))).text)] : [];
-      const text = [request, ...words, ...reasons, ...(due.refusal === null ? [] : [due.refusal])].join('\n');
+      const words = this.held.has(heldEvent(key)) ? decodeEvent(this.held.read(heldEvent(key))).text : undefined;
+      const text = reminderMessage({
+        event, delivery, original: due.original, words, correction: due.correction, refusal: due.refusal,
+        reasons: due.reasons === null ? [] : decodePosts(due.reasons),
+        worker: event.kind === 'plan approved' ? this.sql.worker.get(key) : null,
+      });
       // The third confirmed reminder has had its full interval to receive a response. The fourth and later prompts continue.
       // A legacy delivery receipt alone cannot rule out an answer posted outside the tracked reply path.
-      if ((event.legacy !== 1 || words.length > 0) && this.sql.delayed.get(key)) {
+      if ((event.legacy !== 1 || words !== undefined) && this.sql.delayed.get(key)) {
         const id = keyOf({ of: key, id: 'delay' });
         if (!this.sql.post.get(id)) {
           this.held.write({ name: heldPost(id), text: asAgents({ text: DELAY_NOTICE, opening: event.opening, tag: tag ?? '' }) });

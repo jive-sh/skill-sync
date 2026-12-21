@@ -12,7 +12,7 @@ import { KEPT_OPEN } from '../kept-open';
 
 const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor))));
 /** Shows 👀, with the events in `answered` taken as having a reply recorded, as the store keeps them. */
-const show = (source: ICommentSource, answered: ReadonlySet<string> = new Set()) => Effect.runPromise(Effect.gen(() => source.showReceived({ isQueued: () => true, isAnswered: (key) => answered.has(key) })));
+const show = (source: ICommentSource, answered: ReadonlySet<string> = new Set()) => Effect.runPromise(Effect.gen(() => source.showReceived({ desired: (key) => answered.has(key) ? 'clear' : 'show', requested: () => function* () {} })));
 const texts = (l: Listing) => l.events.map((e) => e.event.text).sort();
 const kinds = (l: Listing) => l.events.map((e) => e.event.kind);
 const reader = (source: ICommentSource) => { let cursor: string | null = null; return async () => { const l = await list(source, cursor); cursor = l.cursor; return l; }; };
@@ -494,7 +494,7 @@ test('👀 goes on no comment that is not queued', async () => {
   const { github, pull, read, source } = await setUp();
   const o = github.note({ on: pull, text: '@clanker one of ours, its 🤖: edited away' });
   await read();
-  expect(await Effect.runPromise(Effect.gen(() => source.showReceived({ isQueued: () => false, isAnswered: () => false })))).toEqual({ changed: 0, failed: [] });
+  expect(await Effect.runPromise(Effect.gen(() => source.showReceived({ desired: () => 'ignore', requested: () => { throw new Error('unexpected add'); } })))).toEqual({ changed: 0, failed: [] });
   expect(github.eyes(o)).toBe(0);
 });
 

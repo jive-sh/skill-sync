@@ -189,21 +189,21 @@ export class GitHubPullRequestsSource implements ICommentSource {
     };
   }
 
-  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
-    // It shows from when it is queued until a reply to it is recorded; any other 👀 of this account's is left as it is.
+  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
     const changes = this.eyes.flatMap((e) => {
-      if (e.shown) return isAnswered(e.key) ? [{ ...e, eyes: false }] : [];
-      return isQueued(e.key) && !isAnswered(e.key) ? [{ ...e, eyes: true }] : [];
+      const state = desired(e.key);
+      if (state === 'ignore' || e.shown === (state === 'show')) return [];
+      return [{ ...e, eyes: !e.shown }];
     });
     const failed: string[] = [];
     for (const { subject, eyes, key, messageAt } of changes) {
-      const eyesAt = eyes ? timing?.now() : undefined;
+      const confirm = eyes ? requested() : undefined;
       const done = yield* Effect.result(Effect.gen(() => this.ask(eyes ? q.ADD_EYES : q.REMOVE_EYES, { id: subject }, { cost: 0, remaining: null })));
       if (Result.isFailure(done)) {
         failed.push(`👀 could not be ${eyes ? 'put on' : 'taken off'} a comment: ${done.failure.reason}`);
         continue;
       }
-      if (timing && eyesAt !== undefined) yield* timing.record({ key, messageAt, eyesAt });
+      if (confirm) yield* confirm(key, messageAt);
       // A reaction doesn't change its pull request's `updatedAt`, so it is not read again for this.
       for (const [pull, entry] of this.read) this.read.set(pull, { ...entry, pull: updated(entry.pull, subject, { eyes }) });
     }

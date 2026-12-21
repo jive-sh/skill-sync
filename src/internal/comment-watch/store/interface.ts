@@ -101,6 +101,7 @@ export interface Style {
 
 /** A draft Check style sent back, for the thread that drafted it to be told. */
 export interface SentBack {
+  readonly original?: string;
   readonly owner?: string;
   readonly post: string;
   readonly event: KnownEvent;

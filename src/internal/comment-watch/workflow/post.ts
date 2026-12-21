@@ -2,7 +2,7 @@
  * POST REPLY: one run for each submitted draft. Check style counts title words before Jev judges the reply.
  * Deliver comments sends every failed draft and its reasons back to the thread that wrote it. The same draft keeps its
  * verdict, and each correction gets its own check. Only a passing reply is posted in the conversation (`post-once.ts`).
- * On Discord the watch then removes its thread creation notice from the parent channel.
+ * After a confirmed reply the watch clears its receipt and any platform notices. Find reconciles failed cleanup.
  * The same checks apply to check-ins and Blocked posts written by the owning parent. The watch posts its own fixed
  * acknowledgements and fallback check-ins without Jev.
  */
@@ -49,7 +49,7 @@ export const definePost = (deps: {
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
   const NOTICES = defineStep({
     name: 'Remove notices', runs: 'deterministic', at,
-    description: "Removes what the place's service posted on its own about the post: on Discord, its notice in the channel that the bot started a thread.",
+    description: "Clears 👀 after a confirmed reply and removes any automatic thread notices.",
     success: NoticesRemoved, reason: (r) => [`${r.removed} removed`, ...r.failed].join('; '),
   });
 
@@ -80,7 +80,15 @@ export const definePost = (deps: {
     const source = deps.sources.find((s) => s.id === post.event.source);
     if (source === undefined) return { removed: 0, failed: [] };
     const couldNot = (e: SourceFailure) => Effect.succeed({ removed: 0, failed: [e.plain] });
-    return yield* Effect.catchTags(Effect.gen(() => source.removeNotices(post.event)), { Refused: couldNot, SignInExpired: couldNot, ServiceUnavailable: couldNot });
+    // An acknowledgement, progress update or delay notice leaves the request open.
+    // Cleanup failures never retry a confirmed post. Find also checks after restarts.
+    const failed: string[] = [];
+    if (post.purpose === 'reply' && post.event.kind === 'comment' && source.clearReceived) {
+      const cleared = yield* Effect.result(Effect.gen(() => source.clearReceived!(post.event)));
+      if (cleared._tag === 'Failure') failed.push('👀: ' + cleared.failure.plain);
+    }
+    const notices = yield* Effect.catchTags(Effect.gen(() => source.removeNotices(post.event)), { Refused: couldNot, SignInExpired: couldNot, ServiceUnavailable: couldNot });
+    return { removed: notices.removed, failed: [...failed, ...notices.failed] };
   });
 
   const workflow = defineWorkflow<typeof PostOutcome.Type>({

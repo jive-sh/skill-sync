@@ -203,7 +203,7 @@ test('👀 shows on each queued comment until its reply is recorded, through a r
   const key = keyOf({ of: 'discord', id: `${CHANNEL.id}/${asked}` });
   const queued = new Set([key]);
   const answered = new Set<string>();
-  const show = (s: DiscordChannelSource) => run(() => s.showReceived({ isQueued: (k) => queued.has(k), isAnswered: (k) => answered.has(k) }));
+  const show = (s: DiscordChannelSource) => run(() => s.showReceived({ desired: (k) => !queued.has(k) ? 'ignore' : answered.has(k) ? 'clear' : 'show', requested: () => function* () {} }));
   expect(await show(source)).toEqual({ changed: 1, failed: [] });
   expect([...discord.message(asked)!.bot_reactions]).toEqual(['👀']);
   expect([...discord.message(before)!.bot_reactions]).toEqual([]);

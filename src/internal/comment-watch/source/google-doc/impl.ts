@@ -219,7 +219,7 @@ export class GoogleDocSource implements ICommentSource {
    * Google's APIs have no reactions, so 👀 is a reply in the comment's thread, deleted once it is answered: an edit of it into
    * the answer would notify nobody.
    */
-  *showReceived({ isQueued, isAnswered, timing }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
+  *showReceived({ desired, requested, claimReply, releaseReply }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
     if (this.last === null) return { changed: 0, failed: [] };
     const { doc, tabOf, covering } = this.last;
     const failed: string[] = [];
@@ -234,33 +234,34 @@ export class GoogleDocSource implements ICommentSource {
       if (!covering.has(tabOf.get(thread.commentId) ?? '')) continue;
       const posts = postsOf(thread);
       const isMine = (p: Post) => p.author?.me === true;
-      // A comment waits from when it is queued until a reply to it is recorded: one to a later comment answers no earlier one.
+      const eyes = posts.flatMap((p, i) => (isMine(p) && isEyes(p.content ?? '') ? [i] : []));
+      const needed = new Map<number, ReturnType<typeof desired>>();
+      // One reply can acknowledge several posts. Keep it until every tracked post
+      // it covers is answered, and leave receipts for untracked posts alone.
       const waiting = this.readingsOf(posts).flatMap((reading) => {
         if (reading.kind !== 'comment') return [];
-        const key = keyOf({ of: this.id, id: `${thread.commentId}/${reading.post.post.postId}` });
-        return isQueued(key) && !isAnswered(key) ? [reading.post.i] : [];
+        const { i, post } = reading.post;
+        const key = keyOf({ of: this.id, id: `${thread.commentId}/${post.postId}` });
+        const state = desired(key);
+        const receipt = eyes.find((e) => e > i);
+        if (receipt === undefined) return state === 'show' ? [{ key, post }] : [];
+        const prior = needed.get(receipt);
+        if (!prior || (prior !== 'show' && state !== 'ignore')) needed.set(receipt, state);
+        return [];
       });
-      const eyes = posts.flatMap((p, i) => (isMine(p) && isEyes(p.content ?? '') ? [i] : []));
-      // The first after each comment that waits is the one that shows for it; any other is one too many, or is done.
-      const needed = new Set(waiting.map((w) => eyes.find((e) => e > w)));
-      for (const e of eyes.filter((i) => !needed.has(i) && posts[i] !== thread.headPost)) yield* tried('👀 could not be deleted', { requests: [{ deleteCommentReply: { commentId: thread.commentId, postId: posts[e]!.postId } }] });
-      if (!needed.has(undefined) || this.justShown.isRecent({ item: thread.commentId, now: this.now() }) ||
-          timing?.claimReply?.(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS) === false) continue;
+      for (const e of eyes.filter((i) => (!needed.has(i) || needed.get(i) === 'clear') && posts[i] !== thread.headPost)) yield* tried('👀 could not be deleted', { requests: [{ deleteCommentReply: { commentId: thread.commentId, postId: posts[e]!.postId } }] });
+      if (!waiting.length || this.justShown.isRecent({ item: thread.commentId, now: this.now() }) ||
+          claimReply?.(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS) === false) continue;
       this.justShown.mark({ item: thread.commentId, now: this.now() });
-      const eyesAt = timing?.now();
+      const confirm = requested();
       const failure = yield* tried('👀 could not be posted', { requests: [{ addCommentReply: { commentId: thread.commentId, post: { content: EYES_REPLY } } }] });
-      if (failure === null && timing && eyesAt !== undefined) {
-        for (const i of waiting) {
-          if (eyes.some(e => e > i)) continue;
-          const post = posts[i]!;
-          const messageAt = created(post.createTime);
-          if (Number.isFinite(messageAt)) yield* timing.record({ key: keyOf({ of: this.id, id: thread.commentId + '/' + post.postId }), messageAt, eyesAt });
-        }
+      if (failure === null) {
+        for (const { key, post } of waiting) yield* confirm(key, created(post.createTime));
       }
       // It was not posted: nothing to wait for.
       if (failure === 'Refused' || failure === 'SignInExpired') {
         this.justShown.forget(thread.commentId);
-        timing?.releaseReply?.(thread.commentId);
+        releaseReply?.(thread.commentId);
       }
     }
     return { changed, failed };

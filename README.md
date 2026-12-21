@@ -103,6 +103,43 @@ and survive a reinstall.
 A folder that lacks a listed skill gets a copy. Deleting a listed skill in any folder deletes it in every
 folder and takes it off the list; unticking it instead stops syncing and leaves every copy where it is.
 
+## Connect a workflow client over MCP
+
+A remote agent such as Claude Tag can use the Model Context Protocol (MCP) to inspect tasks and
+send events to workflows on a computer running skill-sync. The service forwards each request over
+that daemon’s existing connection. You can leave inbound ports closed.
+
+1. Run `skill-sync login` on the computer that runs the workflow. Sign in to the dashboard and open
+   [MCP clients](https://skill-sync.jive.sh/mcp-clients). Name the client and select the workflows
+   it needs. Only online computers advertise workflows. Check the machine name in each ID.
+2. Choose **Read only** to inspect tasks or **Read and submit with approval** for a shared Slack agent.
+   Reserve **Read and submit directly** for trusted automation that can act without human approval.
+3. Select **Create token**. The dashboard shows the token once. Save it in the client’s credential
+   manager. Keep it out of Slack, URLs, logs and the machine’s settings file.
+4. Use Streamable HTTP at `https://skill-sync.jive.sh/mcp`. Set the `Authorization` header to
+   `Bearer <token>`, replacing `<token>` with the saved value. For
+   [Claude Tag](https://claude.com/docs/claude-tag/admins/connections/custom#add-a-custom-mcp-server),
+   open the settings for the **harness channel**, choose **MCP Connector** and use **Fixed headers**.
+   Adding the connector at the organization level can give other channels access.
+5. Call `workflows_list`. Pass the exact ID it returns, such as `alex-pr-watch`, as `workflow` to
+   `workflows_describe` for the events and their input schemas. Use `workflows_list_tasks` to find a
+   task and `workflows_get_task` with its `task` ID to check its status.
+
+Clients with submission access call `workflows_submit_event` with `workflow`, `event`, `fields` and a
+stable `requestId`. A shared agent also supplies the `approval` reference from the current approved
+turn. Each approval covers one event. The daemon checks that the approval is still active and binds
+it to the first submission. The agent must match the inputs to the plan. The daemon does not interpret
+the plan’s wording. See [an approved PR Watch request](docs/pr-watch.md#open-threads-for-existing-review-requests).
+
+Two events require direct access. Send `scan` to **Find comments** with empty fields (`{}`) to check
+all configured sources. Send `feedback` to **Skill refinement** with `slug` and `text` to queue feedback.
+The usual pause settings and limits still apply.
+
+If a call times out, the event may have arrived. Retry with the same client, request ID, approval and
+inputs. A missing or ambiguous connection prevents routing. The service never selects a different
+computer. Use **Revoke** on the dashboard to disable a token. After signing a computer out and back
+in, issue a new token for that computer.
+
 ## Codex's global instructions
 
 Codex lists each skill's name, description and path in its context, but nothing there tells it to load a skill at the
@@ -380,8 +417,10 @@ daemon never deletes it.
   immediately above it, as a reaction on the plan or in a reply that addresses the agent, and so does a reply starting
   `clanker APPROVED`. A 👎 rejects it. No “yes” approves anything, tagged or not: it is an ordinary comment where it
   addresses the agent. On pull requests and Confluence pages, only your own reactions on the latest plan count. Google
-  Docs requires a reply, `clanker APPROVED`, because the Docs and Drive APIs omit reactions. The daemon acknowledges an approval before delivery on these
-  services. The agent reports the result separately, as a reply starting `- Done in <commit link>.`: its **Done**.
+  Docs requires a reply, `clanker APPROVED`, because the Docs and Drive APIs omit reactions.
+  On every source, Comment watch posts “Plan is approved, working on it...” before it sends the approval
+  to the agent. This confirms receipt. The agent reports the result separately. A completed code change
+  has a **Done** reply starting with `- Done in <commit link>.`
 - **Two commands work everywhere.** A comment starting `clanker APPROVED` approves the pending plan in its
   conversation, as a 👍 does, and one starting `clanker COMPLETE` settles the discussion after the agent's Done.
   The tag matches in any case, with or without its @, and the word must be in capitals, as `clanker FEEDBACK`'s is:
@@ -615,11 +654,12 @@ follow-ups, approvals, rejections, retries and draft corrections. A rejection au
 is unavailable, the watch keeps the assignment. It never falls back to T3. Keep the harness defined until
 existing conversations finish. Changing the channel setting does not move them.
 
-For ordinary approvals, the named agent uses its existing permissions. PR Watch itself handles
-[approved requests to open threads for existing PRs](docs/pr-watch.md#open-threads-for-existing-review-requests)
-in the rule’s Slack destination. This action requires named Slack harnesses for both the channel and the
-rule’s `brief.harness`, which independently selects the brief writer. Check the reply’s **Harness** line for
-the conversation owner and `skill-sync watching` for the rule’s brief writer.
+[Connect the agent over MCP](#connect-a-workflow-client-over-mcp) to let it inspect workflows while
+planning. After the requester approves a plan in Slack, Comment watch sends the agent the plan and
+an approval reference. The agent can submit one event to the selected workflow. The workflow checks
+the inputs and runs the work. Corrections and reminders grant no permission to repeat it.
+Check the reply’s **Harness** line for the conversation owner. A workflow can choose a separate
+agent for its own work, such as [drafting a PR brief](docs/pr-watch.md#draft-through-slack).
 
 **T3 deliveries.** Bind a T3 webhook task to the **Comment Router** thread of each project that uses T3. Add the task URLs to
 `~/.jive/comment-watch-t3.json`. Each URL can wake its thread, so make the file readable by you alone.
@@ -883,8 +923,8 @@ corrected reply can suggest it again.
 **Comment watch › Post reply › Check style** counts words after trimming the suggestion, treating each run of
 whitespace as one separator, on every source. A title over three words sends the reply back with the count before
 posting. Shorten the title or omit it and resubmit the same reply. The same limit applies before the first running
-Claim for each attempt. If the title is too long, the watch reports the count without claiming the attempt or
-queuing an acknowledgement. Resubmit the report for the same worker and attempt.
+Claim for each attempt. If the title is too long, the watch reports the count and leaves the attempt
+unclaimed. Resubmit the report for the same worker and attempt.
 
 After the reply is posted, **Comment watch › Review thread title** asks the conversation's source for its current
 title, the bot's reply (for a Claim, the approved plan) and the discussion, and Jev compares the suggestion with
@@ -921,8 +961,8 @@ There is no historical replay or inference from the topic of an older answer.
    `starting` status. Read the child immediately. The daemon accepts that receipt only for the exact
    `discord-<approval-key>-1` delegation, with the same project, subagent, provider and first run. The thread must
    show that run as running, active and latest, with no pending request. If it is still starting, keep the receipt
-   for the next notification or reminder. The first running report queues one start acknowledgement. A retry
-   returns the same post.
+   for the next notification or reminder. The first running report and all retries reuse the acknowledgement
+   that Comment watch posted before delivery.
 
    Do not poll `task_status` on a running task. The parent can still report a structured `task_status` result
    when available. On completion notification, use that result with a fresh thread read, even if the worker
@@ -940,7 +980,7 @@ There is no historical replay or inference from the topic of an older answer.
 3. **Post the updates.** An approved plan's conversation gets two kinds of update between the start message and the
    Done. The parent writes each one from the worker's real state and reports it with the same command. The bot posts
    it in the plan's conversation with the same reply code as every other post there, after
-   **Comment watch › Post reply › Check style** and with the timing footer where the source shows one. Check style
+   **Comment watch › Post reply › Check style** and with the timing footer. Check style
    judges the parent's words: the heading, the `Done:` and `Remaining:` labels, the `(recommended)` mark and the
    watch's own last bullet are left out. A draft it sends back goes back to the parent to redraft, with sends back of
    its own. The daemon refuses an update in any other shape, a plan, a `Done in` line and an update it did not ask for,
@@ -1090,8 +1130,8 @@ earlier comment due until the agent answers its own reply key. For comments deli
 began, Comment watch also accepts a later agent reply from the same account in the same discussion, unless a
 draft for that key failed review. Neither 👀 nor `...` counts as an answer.
 
-**Slack and Discord reply times.** Agents leave timing out of their drafts. After the style check passes,
-the Post reply workflow adds the saved dispatch assignment and four durations to replies, plans and verified reports. It rounds each duration to the nearest
+**Reply times.** Agents leave timing out of their drafts. On every source, the Post reply workflow adds
+the saved harness and four durations to replies, plans and worker reports after the style check passes. It rounds each duration to the nearest
 second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 seconds reads as `1d 2h 3m 4s`.
 
 ```
@@ -1120,7 +1160,9 @@ second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 s
 Before sending, the watch saves the assignment and unrounded seconds in `comment_reply_durations`. Retries reuse
 the original footer and message boundaries, even if the last receipt was lost during an upgrade. Replies first tried
 before 0.31.22 keep their four lines in seconds, or three lines for versions before 0.31.10. The watch
-leaves older replies without a recorded dispatch, automatic plan acknowledgements and replies outside Slack and Discord unchanged.
+omits timing from automatic acknowledgements and older replies without a recorded dispatch.
+Where the reply fits but the footer would exceed the message limit, the watch can send the timing
+separately.
 
 **What it makes sure of:**
 
@@ -1146,9 +1188,8 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   handoff, Find queues a report request through the existing reminder workflow. A still-approved plan
   can recover even after a misrouted handoff was withdrawn. Recovery never repeats the approved action.
 - **Each delivery once.** T3 retries use the same replay ID until T3 takes the delivery. A named Slack harness
-  reconciles an uncertain send by looking for the original request in Slack. On the T3 path, an approved
-  Discord or Slack plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
-  before delivery. A 👍 taken back and given again is the same approval.
+  reconciles an uncertain send by looking for the original request in Slack. If the watch cannot confirm
+  the acknowledgement, delivery waits. A 👍 taken back and given again is the same approval.
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
   with those words that wasn't there before for its own. One the service can't take now is tried again; one it won't take is

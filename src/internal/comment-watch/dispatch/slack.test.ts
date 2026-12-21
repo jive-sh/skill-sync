@@ -4,8 +4,7 @@ import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ReviewPending } from '../../pr-watch/service';
-import { answerText, type runSlackHarness } from '../../pr-watch/slack-harness';
+import { answerText, type runSlackHarness } from '../../slack-harness';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { heldIn } from '../held';
 import { DiscordApi } from '../source/discord-channel/api';
@@ -16,7 +15,8 @@ import type { SourceEvent } from '../source/interface';
 import { SqliteCommentStore } from '../store/impl';
 import { WatchStoreError } from '../store/interface';
 import { timingFooter } from '../workflow/reply-timing';
-import { slackChannelOf } from './conversation';
+import { authorizedOrigin } from '../approval';
+import { keyOf } from '../key';
 import { send, type DispatchServices } from './send';
 import { T3Dispatcher } from './t3';
 import { DispatchExperiment } from './experiment';
@@ -89,7 +89,7 @@ test('only configured Slack and Discord channels override the experiment, includ
   }
 });
 
-test('a named Slack turn gets its channel context once and keeps it while waiting for the draft', async () => {
+test('a named Slack planning turn can inspect workflows but cannot submit or request approval references', async () => {
   const input = fixture();
   const prompts: string[] = [];
   const channels = channelDispatch(input, async request => {
@@ -108,21 +108,19 @@ test('a named Slack turn gets its channel context once and keeps it while waitin
     const items = await run(() => store.deliveryEvents(delivery.id));
     let wake!: () => void;
     const ready = new Promise<void>(resolve => { wake = resolve; });
-    const reads: string[] = [];
     const dispatch = send({
       store, sources: input.activeSources, tag: 'clanker', now: () => 12,
       routes: { variants: new Map(channels.variants.map(({ name, route }) => [name, route])), unavailable: new Map() },
-      contextFor: event => {
-        reads.push(slackChannelOf(event.ref)!);
-        return 'Review requested on PR #' + reads.length;
-      },
+      approvalFor: () => { throw new Error('An ordinary request cannot approve actions'); },
     });
     expect(await Effect.runPromise(dispatch(delivery, items, wake))).toBe('waiting');
     await ready;
     expect(await Effect.runPromise(dispatch(delivery, items, wake))).toBe('accepted');
-    expect(reads).toEqual([CHANNEL]);
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).toContain('Review requested on PR #1');
+    for (const tool of ['workflows_list', 'workflows_describe', 'workflows_list_tasks', 'workflows_get_task']) {
+      expect(prompts[0]).toContain(tool);
+    }
+    expect(prompts[0]).not.toContain('workflows_submit_event');
     expect(prompts[0]).toContain('Which two?');
     const [id] = await run(() => store.toPost(14));
     const timing = Option.getOrThrow(await run(() => store.replyTiming({ id: id!, at: 14 })));
@@ -254,13 +252,13 @@ test('a Plan label without an enclosing list of steps stays an ordinary answer',
 });
 
 const reviewPlan = '**Plan**\n- Open review threads for rule team: https://github.com/acme/repo/pull/41';
-async function verdict(kind: 'plan approved' | 'plan rejected', reviewAction: DispatchServices['reviewAction'], channel = CHANNEL, text = reviewPlan) {
+async function verdict(kind: 'plan approved' | 'plan rejected', approvalFor: DispatchServices['approvalFor'], channel = CHANNEL, text = reviewPlan, response = '• I checked the open requests.') {
   const input = fixture();
   input.activeSources[0].authorize = function* () {};
   const prompts: string[] = [];
   const channels = channelDispatch(input, async request => {
     prompts.push(request.prompt);
-    return '• I checked the open requests.';
+    return prompts.length === 1 ? response : '• I corrected the wording.';
   });
   const db = new Database(':memory:');
   const store = new SqliteCommentStore(db, heldIn(input.folder), channelExperiment(channels));
@@ -281,7 +279,7 @@ async function verdict(kind: 'plan approved' | 'plan rejected', reviewAction: Di
   const variants = new Map<string, IDispatcher>([['t3', router], ...channels.variants.map(({ name, route }) => [name, route] as const)]);
   const dispatch = send({
     store, sources: input.activeSources, tag: 'clanker', now: () => 12, routes: { variants, unavailable: new Map() },
-    reviewAction, contextFor: () => 'Review context',
+    approvalFor,
   });
   const attempt = async (request = delivery, events?: typeof items) =>
     Effect.runPromise(dispatch(request, events ?? await run(() => store.deliveryEvents(request.id)), () => {}));
@@ -293,14 +291,14 @@ async function verdict(kind: 'plan approved' | 'plan rejected', reviewAction: Di
     await ready;
     expect(await attempt(request, events)).toBe('accepted');
   };
-  return { db, store, delivery, items, prompts, told, routed, variants, prepare, attempt, collect,
+  return { db, store, delivery, sources: input.activeSources, folder: input.folder, items, prompts, told, routed, variants, prepare, attempt, collect,
     close() { routed.mockRestore(); db.close(); channels.stop(); } };
 }
 
 test.each(['plan approved', 'plan rejected'] as const)('%s keeps the router for default and explicit T3 channels', async kind => {
   for (const channel of ['CDEFAULT', 'CT3']) {
     let jobs = 0;
-    const f = await verdict(kind, async () => { jobs++; return undefined; }, channel);
+    const f = await verdict(kind, () => { jobs++; return undefined; }, channel);
     try {
       expect(f.store.dispatch.assignmentFor(item.key)).toBeUndefined();
       expect(await f.attempt()).toBe('accepted');
@@ -314,25 +312,25 @@ test.each(['plan approved', 'plan rejected'] as const)('%s keeps the router for 
 
 test('a named approval uses the held plan and discussion once, with no worker or draft instructions', async () => {
   let checks = 0;
-  const f = await verdict('plan approved', async () => { checks++; return undefined; }, CHANNEL, '**Plan**\n- Check open requests.');
+  const f = await verdict('plan approved', (event, delivery) => { checks++; return event.key + delivery; }, CHANNEL, '**Plan**\n- Check open requests.');
   try {
     await f.collect();
     expect(await f.attempt()).toBe('accepted');
-    expect(checks).toBe(0);
+    expect(checks).toBe(1);
     expect(f.prompts).toHaveLength(1);
     expect(f.prompts[0]).toContain('Check open requests.');
     expect(f.prompts[0]).toContain('Which requests?');
-    expect(f.prompts[0]).toContain('Review context');
-    expect(f.prompts[0]).toContain('Do not use tools');
+    expect(f.prompts[0]).toContain('workflows_submit_event');
+    expect(f.prompts[0]).toContain(item.key + f.delivery.id);
     expect(f.prompts[0]).not.toMatch(/delegate_task|Never take actions|skill-sync reply|Carry out/);
     expect(await run(() => f.store.toPost(13))).toHaveLength(1);
     expect(f.routed).not.toHaveBeenCalled();
   } finally { f.close(); }
 });
 
-test('a declined review check selects a read-only Slack prompt once', async () => {
+test('an approval without a workflow reference gets a report-only prompt even with old command syntax', async () => {
   let checks = 0;
-  const f = await verdict('plan approved', async () => { checks++; return undefined; });
+  const f = await verdict('plan approved', () => { checks++; return undefined; });
   try {
     await f.collect();
     expect(await f.attempt()).toBe('accepted');
@@ -343,13 +341,13 @@ test('a declined review check selects a read-only Slack prompt once', async () =
   } finally { f.close(); }
 });
 
-test('a manual job result goes directly to posting and a style correction only rewrites that result', async () => {
+test('a style correction only rewrites the original approved answer', async () => {
   let jobs = 0;
-  const f = await verdict('plan approved', async () => { jobs++; return '- I opened two threads.'; });
+  const f = await verdict('plan approved', (_, delivery) => { jobs++; return delivery; });
   try {
+    await f.collect();
     expect(await f.attempt()).toBe('accepted');
-    expect(await f.attempt()).toBe('accepted');
-    expect(f.prompts).toEqual([]);
+    expect(f.prompts[0]).toContain('workflows_submit_event');
     const [id] = await run(() => f.store.toPost(13));
     expect(id).toBeDefined();
     await run(() => f.store.recordTold({ id: f.delivery.id, at: 13 }));
@@ -358,11 +356,11 @@ test('a manual job result goes directly to posting and a style correction only r
     await f.collect(correction);
     expect(await f.attempt(correction)).toBe('accepted');
     expect(jobs).toBe(1);
-    expect(f.prompts).toHaveLength(1);
-    expect(f.prompts[0]).toContain('I opened two threads.');
-    expect(f.prompts[0]).toContain('Use active voice.');
-    expect(f.prompts[0]).toContain('Do not use tools');
-    expect(f.prompts[0]).not.toMatch(/Open review threads for rule|delegate_task|Carry out|skill-sync reply/);
+    expect(f.prompts).toHaveLength(2);
+    expect(f.prompts[1]).toContain('I checked the open requests.');
+    expect(f.prompts[1]).toContain('Use active voice.');
+    expect(f.prompts[1]).toContain('Do not use tools');
+    expect(f.prompts[1]).not.toMatch(/workflows_submit_event|Open review threads for rule|delegate_task|Carry out|skill-sync reply/);
     expect(await run(() => f.store.toPost(15))).toHaveLength(1);
     expect(f.routed).not.toHaveBeenCalled();
   } finally { f.close(); }
@@ -370,9 +368,9 @@ test('a manual job result goes directly to posting and a style correction only r
 
 test('a refused approval result retries only the report on the original Slack harness', async () => {
   let jobs = 0;
-  const f = await verdict('plan approved', async () => { jobs++; return 'Missing bullets.'; });
+  const f = await verdict('plan approved', (_, delivery) => { jobs++; return delivery; }, CHANNEL, reviewPlan, 'Missing bullets.');
   try {
-    expect(await f.attempt()).toBe('accepted');
+    await f.collect();
     expect(await run(() => f.store.toPost(13))).toEqual([]);
     await run(() => f.store.recordTold({ id: f.delivery.id, at: 13 }));
     const reminder = Option.getOrThrow(await run(() => f.store.remind({ key: item.key, now: 13, sources: [{ id: 'slack' }] })));
@@ -384,11 +382,11 @@ test('a refused approval result retries only the report on the original Slack ha
     await f.collect(request);
     expect(await f.attempt(request)).toBe('accepted');
     expect(jobs).toBe(1);
-    expect(f.prompts).toHaveLength(1);
-    expect(f.prompts[0]).toContain(f.delivery.id);
-    expect(f.prompts[0]).toContain('nonempty bullets');
-    expect(f.prompts[0]).toContain('Do not use tools');
-    expect(f.prompts[0]).not.toMatch(/delegate_task|Carry out|skill-sync reply|t3_thread_send/);
+    expect(f.prompts).toHaveLength(2);
+    expect(f.prompts[1]).toContain(f.delivery.id);
+    expect(f.prompts[1]).toContain('nonempty bullets');
+    expect(f.prompts[1]).toContain('Do not use tools');
+    expect(f.prompts[1]).not.toMatch(/workflows_submit_event|delegate_task|Carry out|skill-sync reply|t3_thread_send/);
     expect(await run(() => f.store.toPost(15))).toHaveLength(1);
     expect(f.routed).not.toHaveBeenCalled();
   } finally { f.close(); }
@@ -396,7 +394,7 @@ test('a refused approval result retries only the report on the original Slack ha
 
 test('a rejected plan stays local even when the named harness is unavailable', async () => {
   let jobs = 0;
-  const f = await verdict('plan rejected', async () => { jobs++; return undefined; });
+  const f = await verdict('plan rejected', () => { jobs++; return undefined; });
   try {
     expect(f.store.dispatch.assignmentFor(item.key)).toBe('slack:reviewer');
     expect(await f.attempt()).toBe('accepted');
@@ -413,7 +411,7 @@ test('a rejected plan stays local even when the named harness is unavailable', a
 
 test('a mixed, unavailable or missing named run cannot dispatch through the router or start a job', async () => {
   let jobs = 0;
-  const f = await verdict('plan approved', async () => { jobs++; return undefined; });
+  const f = await verdict('plan approved', () => { jobs++; return undefined; });
   const unavailable = { _tag: 'ServiceUnavailable', service: 'slack:reviewer' };
   try {
     await expect(f.attempt(f.delivery, [{ ...f.items[0]!, key: 'other' }, ...f.items])).rejects.toMatchObject(unavailable);
@@ -427,124 +425,92 @@ test('a mixed, unavailable or missing named run cannot dispatch through the rout
   } finally { f.close(); }
 });
 
-test('an unconfirmed manual action reports the uncertainty once without another action or executable prompt', async () => {
-  let jobs = 0;
-  const f = await verdict('plan approved', async () => { jobs++; throw new Error('lost response'); });
+
+test.each(['pending', 'unconfirmed', 'finished'])('upgrade recovers a legacy %s action receipt without granting new work', async state => {
+  const f = await verdict('plan approved', () => { throw new Error('No new approval'); });
   try {
-    await expect(f.attempt()).rejects.toBeDefined();
+    const runId = f.delivery.id;
+    await run(() => f.store.recordDispatch({ id: runId, at: 12, exclusive: true }));
+    const target = keyOf({ of: 'slack', id: JSON.stringify(['CWORK', 'UAGENT2', '17.000000']) });
+    const folder = path.join(f.folder, 'slack-harness', target);
+    fs.mkdirSync(folder, { recursive: true });
+    const data = state === 'finished' ? { reviewResult: '- I opened two threads.' } : { review: state, key: 'prior' };
+    fs.writeFileSync(path.join(folder, keyOf({ of: 'comment', id: runId }) + '.json'), JSON.stringify(data));
     expect(await f.attempt()).toBe('accepted');
     expect(await f.attempt()).toBe('accepted');
     const queued = await run(() => f.store.toPost(13));
     expect(queued).toHaveLength(1);
-    expect((await run(() => f.store.post({ id: queued[0]!, now: 13 }))).text).toContain('could not confirm');
-    expect(jobs).toBe(1);
+    const text = (await run(() => f.store.post({ id: queued[0]!, now: 13 }))).text;
+    expect(text).toContain(state === 'finished' ? 'I opened two threads.' : 'could not confirm');
     expect(f.prompts).toEqual([]);
     expect(f.routed).not.toHaveBeenCalled();
   } finally { f.close(); }
 });
 
-test('a posting failure recovers the saved manual result without calling the job or harness again', async () => {
-  let jobs = 0;
-  const f = await verdict('plan approved', async () => { jobs++; return '- I opened two threads.'; });
+test('a posting failure recovers the saved result without calling the harness again', async () => {
+  let grants = 0;
+  const f = await verdict('plan approved', (_, delivery) => { grants++; return delivery; });
   const post = spyOn(f.store, 'addPost').mockImplementationOnce(function* () {
     return yield* Effect.fail(new WatchStoreError({ reason: 'temporarily unable to save the reply' }));
   });
   try {
-    await expect(f.attempt()).rejects.toBeDefined();
+    await expect(f.collect()).rejects.toBeDefined();
     expect(await f.attempt()).toBe('accepted');
-    expect(jobs).toBe(1);
-    expect(f.prompts).toEqual([]);
+    expect(grants).toBe(1);
+    expect(f.prompts).toHaveLength(1);
     expect(f.routed).not.toHaveBeenCalled();
     const [id] = await run(() => f.store.toPost(13));
-    expect((await run(() => f.store.post({ id: id!, now: 13 }))).text).toContain('I opened two threads.');
+    expect((await run(() => f.store.post({ id: id!, now: 13 }))).text).toContain('I checked the open requests.');
   } finally { post.mockRestore(); f.close(); }
 });
 
-test('a pending review rechecks only the original claim until the terminal result is saved', async () => {
-  const checks: string[] = [];
-  const f = await verdict('plan approved', async event => {
-    checks.push(event.key);
-    if (checks.length === 1) throw new ReviewPending();
-    return '- I confirmed both threads.';
-  });
-  try {
-    expect(await f.attempt()).toBe('waiting');
-    expect(await run(() => f.store.toPost(13))).toEqual([]);
-    const claim = Option.getOrThrow(await run(() => f.store.dispatch.original(f.delivery.id)));
-    expect(claim).toMatchObject({ dispatched: 12, answered: null });
-    expect(await f.attempt()).toBe('accepted');
-    expect(await f.attempt()).toBe('accepted');
-    expect(checks).toEqual([item.key, item.key]);
-    expect(await run(() => f.store.toPost(14))).toHaveLength(1);
-    expect(f.prompts).toEqual([]);
-    expect(f.routed).not.toHaveBeenCalled();
-  } finally { f.close(); }
-});
-
-test('a pending review cannot switch to the harness when the selection no longer matches', async () => {
-  let checks = 0;
-  const f = await verdict('plan approved', async () => {
-    if (++checks === 1) throw new ReviewPending();
-    return undefined;
-  });
-  try {
-    expect(await f.attempt()).toBe('waiting');
-    await expect(f.attempt()).rejects.toBeDefined();
-    expect(checks).toBe(2);
-    expect(f.prompts).toEqual([]);
-    expect(f.routed).not.toHaveBeenCalled();
-  } finally { f.close(); }
-});
-
-test('a pending receipt cannot authorize a different session', async () => {
-  let checks = 0;
-  const f = await verdict('plan approved', async () => { checks++; throw new ReviewPending(); });
-  try {
-    expect(await f.attempt()).toBe('waiting');
-    f.db.run("UPDATE comment_conversations SET session = 'replacement'");
-    await expect(f.attempt()).rejects.toBeDefined();
-    expect(checks).toBe(1);
-    expect(f.prompts).toEqual([]);
-    expect(f.routed).not.toHaveBeenCalled();
-  } finally { f.close(); }
-});
-
-test.each(['before', 'after'])('a crash %s claiming a generic approval recovers only its read-only prompt', async phase => {
-  let jobs = 0;
-  const f = await verdict('plan approved', async () => { jobs++; throw new ReviewPending(); }, CHANNEL,
-    '**Plan**\n- Use tools to publish the changes.');
+test.each(['before', 'after', 'changed session'])('a crash around a claim restores only the original request (%s)', async phase => {
+  let grants = 0;
+  const f = await verdict('plan approved', () => 'approval-' + ++grants);
   const record = f.store.recordDispatch.bind(f.store);
   const claim = spyOn(f.store, 'recordDispatch').mockImplementationOnce(function* (input) {
-    if (phase === 'after') yield* record(input);
+    if (phase !== 'before') yield* record(input);
     return yield* Effect.fail(new WatchStoreError({ reason: 'simulated crash' }));
   });
   try {
     await expect(f.attempt()).rejects.toBeDefined();
     expect(f.prompts).toEqual([]);
-    await f.collect();
-    expect(f.prompts).toHaveLength(1);
-    expect(f.prompts[0]).toContain('Do not use tools');
-    expect(f.prompts[0]).not.toMatch(/Carry out|tools and permissions you already have/);
-    expect(jobs).toBe(0);
+    if (phase === 'changed session') {
+      f.db.run("UPDATE comment_conversations SET session = 'replacement'");
+      await expect(f.attempt()).rejects.toBeDefined();
+      expect(f.prompts).toEqual([]);
+    } else {
+      await f.collect();
+      expect(f.prompts).toHaveLength(1);
+      expect(f.prompts[0]).toContain('approval-1');
+      expect(f.prompts[0]).toContain('workflows_submit_event');
+    }
     expect(f.routed).not.toHaveBeenCalled();
   } finally { claim.mockRestore(); f.close(); }
 });
 
-test('a crash immediately after a review claim retains the selected job for recovery', async () => {
-  let jobs = 0;
-  const f = await verdict('plan approved', async () => { jobs++; return '- I confirmed both threads.'; });
-  const record = f.store.recordDispatch.bind(f.store);
-  const claim = spyOn(f.store, 'recordDispatch').mockImplementationOnce(function* (input) {
-    yield* record(input);
-    return yield* Effect.fail(new WatchStoreError({ reason: 'simulated crash' }));
-  });
+test('a delivery reference is valid only on a live, authorized, initial execution', async () => {
+  const f = await verdict('plan approved', (_, delivery) => delivery);
+  const origin = () => authorizedOrigin(f.store, f.sources, f.delivery.id);
   try {
-    await expect(f.attempt()).rejects.toBeDefined();
-    expect(jobs).toBe(0);
+    expect(await origin()).toBeUndefined();
+    expect(await f.attempt()).toBe('waiting');
+    expect(await origin()).toEqual({ url: item.url, channel: CHANNEL, assignment: 'slack:reviewer' });
     expect(await f.attempt()).toBe('accepted');
-    expect(await f.attempt()).toBe('accepted');
-    expect(jobs).toBe(1);
-    expect(f.prompts).toEqual([]);
-    expect(f.routed).not.toHaveBeenCalled();
-  } finally { claim.mockRestore(); f.close(); }
+    expect(await origin()).toBeUndefined();
+  } finally { f.close(); }
+});
+
+test('withdrawing an approval while the source check is in flight prevents submission', async () => {
+  const f = await verdict('plan approved', (_, delivery) => delivery);
+  try {
+    expect(await f.attempt()).toBe('waiting');
+    let checked = false;
+    f.sources[0].authorize = function* () {
+      checked = true;
+      yield* Effect.promise(() => run(() => f.store.withdraw({ id: f.delivery.id, keys: [item.key], whole: true, at: 14 })));
+    };
+    expect(await authorizedOrigin(f.store, f.sources, f.delivery.id)).toBeUndefined();
+    expect(checked).toBeTrue();
+  } finally { f.close(); }
 });

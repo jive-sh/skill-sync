@@ -1,6 +1,6 @@
 import { Option, Schema } from 'effect';
 import path from 'node:path';
-import { runSlackHarness, type SlackHarnessSettings } from '../../pr-watch/slack-harness';
+import { runSlackHarness, type SlackHarnessSettings } from '../../slack-harness';
 import { keyOf } from '../key';
 import { PLAN } from '../protocol';
 import type { CommentWatchSettings } from '../settings';

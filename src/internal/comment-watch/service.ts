@@ -4,13 +4,14 @@
  * Settle, Review thread title, Hand over feedback and Ask for progress run while something waits in their queues: one run of
  * each at a time, the next as the last ends.
  */
-import { SqliteClient } from '@effect/sql-sqlite-bun';
+import { runner } from '../local-platform';
+import { z } from 'zod';
+import type { WorkflowHost } from '../workflows';
 import {
   describeFailure, newRunId, oneTurnAtATime, queueOrder, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL, START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
 } from '@jive-sh/workflow-platform';
 import { Database } from 'bun:sqlite';
-import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe, Result } from 'effect';
-import { ClusterWorkflowEngine, RunnerAddress, SingleRunner } from 'effect/cluster';
+import { Effect, Layer, ManagedRuntime, Option, pipe, Result } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
@@ -41,11 +42,8 @@ import { harnessFolder, harnessLog, t3File, watchDatabase, watchEngineDatabase, 
 import { handOver } from './replies';
 import { readWatches, type CommentWatchSettings } from './settings';
 import { channelDispatch } from './dispatch/slack';
-import { conversationKey, slackChannelOf } from './dispatch/conversation';
-import { keyOf } from './key';
-import type { ICommentStore, KnownEvent } from './store/interface';
-import { startReviewWatch } from '../pr-watch/service';
-import type { PrSettings } from '../pr-watch/settings';
+import { authorizedOrigin } from './approval';
+import { defineReviewWatch } from '../pr-watch/service';
 import type { ICommentSource } from './source/interface';
 import { CommandSignIn } from './source/sign-in';
 import { sourcesOf } from './source/sources';
@@ -83,12 +81,6 @@ export type ExperimentVariant =
 /** What `skill-sync flag` changed, or why it changed nothing. */
 export type ChangedFlag = { readonly flag: ShownFlag } | { readonly refused: string };
 
-/** Bun's WebCrypto, as the cluster's message storage needs it. */
-const CryptoLive = Layer.succeed(Crypto.Crypto, Crypto.make({
-  randomBytes: (size) => globalThis.crypto.getRandomValues(new Uint8Array(size)),
-  digest: (algorithm, data) => Effect.promise(async () => new Uint8Array(await globalThis.crypto.subtle.digest(algorithm, new Uint8Array(data)))),
-}));
-
 /**
  * One run of each at a time: a read overlapping the last would only read the same stretch twice. Hand over feedback, the one
  * workflow with an agent step, also starts at one agent. Set once, never changed here.
@@ -113,11 +105,11 @@ export const makeCommentWatch = (input: {
   readonly sources: ReadonlyArray<ICommentSource>;
   /** T3 handles its assigned conversations and all workflow control messages. */
   readonly told: ITold;
-  readonly contextFor?: DispatchServices['contextFor'];
-  readonly reviewAction?: DispatchServices['reviewAction'];
+  readonly approvalFor?: DispatchServices['approvalFor'];
+  readonly makeReviews?: (platform: ReturnType<typeof commentWatchPlatform>) => ReturnType<typeof defineReviewWatch>;
   /** Additional drafting routes and their availability. */
   readonly variants?: ReadonlyArray<ExperimentVariant>;
-  readonly channelHarnesses?: { home: string; slack?: CommentWatchSettings['slack']; sources: CommentWatchSettings['sources']; harnesses: PrSettings['harnesses'] };
+  readonly channelHarnesses?: { home: string; slack?: CommentWatchSettings['slack']; sources: CommentWatchSettings['sources']; harnesses: Parameters<typeof channelDispatch>[0]['harnesses'] };
   /** What gives each new conversation its variant; OpenFeature on the watch's own flag rules where a test gives none. */
   readonly flags?: IFeatureFlags;
   /** What judges each reply against the style guide. */
@@ -160,31 +152,29 @@ export const makeCommentWatch = (input: {
   /** What could not be done a moment ago, and when: it is tried again once a turn, not as soon as its run ends. */
   const resting = new Recent(REST_SECONDS);
   const onQueued = () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); };
+  const reviews = input.makeReviews?.(platform);
   const watch = defineCommentWatch({
     platform, sources, store, jev, routes, tag, now, onQueued, writer, writerModel, handOver: input.handOverFeedback,
-    contextFor: input.contextFor, reviewAction: input.reviewAction,
+    approvalFor: input.approvalFor ?? ((_event, delivery) => delivery),
     rests: (item) => { resting.mark({ item, now: now() }); },
     wake: (target) => { resting.forget(target); onQueued(); },
   });
   const runtime = ManagedRuntime.make(pipe(
     // The platform's own workflows (Retention) run in the same engine.
-    Layer.mergeAll(watch.layer, store.metrics.exporter, platform.system.layer as Layer.Layer<never>),
-    Layer.provideMerge(ClusterWorkflowEngine.layer),
-    Layer.provideMerge(SingleRunner.layer({
-      runnerStorage: 'sql',
-      shardingConfig: { runnerAddress: Option.some(RunnerAddress.make('comment-watch', process.pid)), entityTerminationTimeout: Duration.minutes(10) },
-    })),
-    Layer.provideMerge(SqliteClient.layer({ filename: watchEngineDatabase(folder), busyTimeout: Duration.seconds(1) })),
-    Layer.provideMerge(CryptoLive),
+    Layer.mergeAll(watch.layer, reviews?.layer ?? Layer.empty, store.metrics.exporter, platform.system.layer as Layer.Layer<never>),
+    Layer.provideMerge(runner('comment-watch', watchEngineDatabase(folder))),
   ));
 
-  const start = (workflow: string, payload: object) => {
+  const start = (workflow: string, payload: object, wait = false) => {
     const declaration = platform.steps.declaredWorkflows().find((d) => d.name === workflow)!;
-    return runtime.runPromise(Effect.timeout(declaration.startOn(payload, { wait: false }), `${START_LIMIT_SECONDS} seconds`));
+    const launched = declaration.startOn(payload, { wait });
+    return runtime.runPromise(wait ? launched : Effect.timeout(launched, `${START_LIMIT_SECONDS} seconds`));
   };
 
+  reviews?.bind(start);
+
   /** Starts one Find. A turn is the time it starts: numbered from 1 each time the daemon starts, a turn already run would start nothing. */
-  const find = () => start(FIND_WORKFLOW, { turn: Date.now() });
+  const find = (turn = Date.now()) => start(FIND_WORKFLOW, { turn });
 
   /** Starts a run of a workflow where something waits in its queue and no run of it is going. */
   const keepGoing = (workflow: string, label: string, work: () => Effect.Effect<ReadonlyArray<string>, unknown>) => oneTurnAtATime(async (stillCurrent) => {
@@ -244,7 +234,7 @@ export const makeCommentWatch = (input: {
   });
 
   return {
-    platform, store, runtime, reply,
+    platform, store, runtime, reply, reviews,
     receive: async (notice: CommentNotice) => {
       if (stopped) throw new Error('watch stopped');
       await whileRunning(() => runtime.runPromise(watch.receive(notice)));
@@ -266,10 +256,11 @@ export const makeCommentWatch = (input: {
     handOverFeedback: () => whileRunning(handOverRuns),
     remind: () => whileRunning(remind),
     askForProgress: () => whileRunning(askForProgress),
-    find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
+    find: (turn?: number) => whileRunning(() => find(turn)), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
       stopped = true;
       channel?.stop();
+      reviews?.stop();
       if (settlementWake !== undefined) clearTimeout(settlementWake);
       try {
         await runtime.dispose();
@@ -286,6 +277,8 @@ export type Replied = { readonly posted: string } | { readonly waiting: string }
 
 /** The running watch: what it watches now, as its own reads found it (`skill-sync watching`). */
 export interface CommentWatch {
+  readonly workflows?: WorkflowHost;
+  readonly authorize?: (approval: string) => ReturnType<typeof authorizedOrigin>;
   /** Why it watches nothing, in a line; none where it watches something. */
   readonly notWatching: string | null;
   readonly receive?: (notice: CommentNotice) => Promise<void>;
@@ -349,27 +342,6 @@ export const experimentVariants = (input: {
   ];
 };
 
-// Tell has reauthorized this event. Use the held plan for the exact delivery, never
-// the discussion, a fresh Slack read, or the queue sample in the drafting prompt.
-export async function approvedReview(store: ICommentStore, reviews: Pick<ReturnType<typeof startReviewWatch>, 'action'>, event: KnownEvent) {
-  if (event.source !== 'slack' || event.kind !== 'plan approved') return;
-  const assignment = store.dispatch.assignmentFor(event.key);
-  if (!assignment?.startsWith('slack:')) return;
-  const channel = slackChannelOf(event.ref);
-  const queue = keyOf({ of: 'conversation', id: conversationKey(event.source, event) });
-  const held = await Effect.runPromise(Effect.gen(function* () {
-    const delivery = yield* store.untold(queue);
-    if (Option.isNone(delivery)) return;
-    const items = yield* store.undelivered(queue, delivery.value.id);
-    return items.length === 1 ? items[0] : undefined;
-  }).pipe(Effect.orElseSucceed(() => undefined)));
-  if (!channel || held?.source !== event.source || held.event.key !== event.key || held.event.kind !== event.kind ||
-      held.event.ref !== event.ref || !held.event.text.trim()) {
-    return '- I could not verify the original approved plan. Please request a new plan.';
-  }
-  return reviews.action({ channel, assignment, text: held.event.text, url: event.url });
-}
-
 /** Starts the watch on what the machine's settings file names. Nothing is made on a machine whose settings name nothing. */
 export const startCommentWatch = async (input: {
   readonly home: string; readonly settingsFile: string; readonly claudeCommand: string | undefined;
@@ -405,16 +377,8 @@ export const startCommentWatch = async (input: {
   });
   // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
   const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
-  let reviews!: ReturnType<typeof startReviewWatch>;
   const watch = makeCommentWatch({
-    // Only a previously authorized request in this exact destination gets its PR Watch facts.
-    contextFor: (event): string | undefined => {
-      if (event.source !== 'slack') return;
-      const channel = slackChannelOf(event.ref);
-      const assignment = event.kind === 'comment' ? watch.store.dispatch.assignmentFor(event.key) : undefined;
-      return channel ? reviews.context(channel, assignment, event.url) : undefined;
-    },
-    reviewAction: (event): Promise<string | undefined> => approvedReview(watch.store, reviews, event),
+    ...(prs.watch.rules.length ? { makeReviews: platform => defineReviewWatch({ home, settings: prs, transport, client, platform }) } : {}),
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
@@ -424,10 +388,8 @@ export const startCommentWatch = async (input: {
   });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {
-    reviews = startReviewWatch({ home, settings: prs, transport, client });
     await watch.runtime.runPromise(Effect.void);
   } catch (cause) {
-    reviews?.stop();
     await watch.stop();
     throw cause;
   }
@@ -448,6 +410,12 @@ export const startCommentWatch = async (input: {
   };
   watch.platform.steps.onRunEnded(waiting);
   const timers = [setInterval(turn, FIND_EVERY_SECONDS * 1000)];
+  const reviews = watch.reviews;
+  if (reviews) {
+    const poll = () => { void reviews.turn().catch(said('could not start a review scan')); };
+    timers.push(setInterval(poll, 5_000));
+    poll();
+  }
   let stopped = false;
   turn();
   for (const w of watch.platform.system.workflows) {
@@ -460,9 +428,20 @@ export const startCommentWatch = async (input: {
   }
   return {
     notWatching: null,
+    workflows: { platform: watch.platform, events: [...(reviews?.events ?? []), {
+      workflow: FIND_WORKFLOW, event: 'scan', directOnly: true,
+      description: 'Start a scan of all configured comment sources. The normal reconciliation rules apply.',
+      schema: z.toJSONSchema(z.strictObject({})),
+      validate: fields => z.strictObject({}).parse(fields),
+      async submit({ arrived }) {
+        await watch.find(arrived);
+        return { accepted: true, turn: arrived };
+      },
+    }] },
+    authorize: approval => authorizedOrigin(watch.store, sources, approval),
     stop: async () => {
       stopped = true;
-      reviews.stop();
+
       for (const timer of timers) clearTimeout(timer);
       await watch.stop();
     },
@@ -473,7 +452,7 @@ export const startCommentWatch = async (input: {
     watching: () => Effect.runPromise(Effect.gen(function* () {
       const places: Array<ReturnType<typeof watchedPlace>> = [];
       for (const source of sources) places.push(...(yield* watch.store.watched(source)).map(watchedPlace));
-      return { state: 'watching' as const, places, ...(prs.watch.rules.length ? { reviews: reviews.status() } : {}) };
+      return { state: 'watching' as const, places, ...(reviews ? { reviews: reviews.status() } : {}) };
     })),
   };
 };

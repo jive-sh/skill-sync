@@ -37,6 +37,7 @@ export interface Ticket {
 }
 
 export interface Project {
+  readonly replyFormat?: 'plain' | 'markdown';
   /** Stable namespace for a provider's comment IDs, independent of the selected project. */
   readonly namespace: string;
   members(): Effect.fn.Return<Membership, SourceFailure>;

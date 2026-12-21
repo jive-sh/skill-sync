@@ -32,6 +32,7 @@ const reference = (generation: string, membership: Membership, member: Member, t
 export class ProjectSource implements ICommentSource {
   readonly id: string;
   readonly settings: ReadonlyArray<NamedPlace>;
+  get replyFormat() { return this.provider.replyFormat ?? 'markdown'; }
   readonly maxPostBytes = Option.none<number>();
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;

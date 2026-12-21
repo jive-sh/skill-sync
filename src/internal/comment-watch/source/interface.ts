@@ -276,6 +276,8 @@ export interface ICommentSource extends IConversationTitles, IConversationSettle
    * channel that the bot started a thread. Nothing where the service posts none. Removing what is gone already is no failure.
    */
   removeNotices(event: Where): Effect.fn.Return<Removed, SourceFailure>;
+  /** Rendering supported by this destination for generated text. Defaults to Markdown. */
+  readonly replyFormat?: 'plain' | 'markdown';
   /** The most bytes of UTF-8 a post may hold here; none where the service states no limit. */
   readonly maxPostBytes: Option.Option<number>;
 }

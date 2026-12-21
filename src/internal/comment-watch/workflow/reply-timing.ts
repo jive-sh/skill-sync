@@ -66,19 +66,20 @@ export const compactDuration = (value: number): string => {
 };
 
 /** Only the display rounds. A retry must reproduce the original footer, down to Discord's message boundaries. */
-export const timingFooter = (timing: ReplyTiming): string => {
+export const timingFooter = (timing: ReplyTiming, style: 'plain' | 'markdown' = 'markdown'): string => {
+  const bold = (label: string) => style === 'plain' ? label : `**${label}**`;
   const assignment = 'durations' in timing ? timing.maybeAssignment : Option.none();
   const format = Option.isSome(assignment) ? compactDuration : seconds;
   const elapsed = (maybe: Option.Option<number>) => Option.match(maybe, { onNone: () => 'unknown', onSome: format });
   return ('durations' in timing ? [
-    ...(Option.isSome(assignment) ? [`**Harness:** ${assignment.value}`] : []),
-    `**Read**: ${elapsed(timing.durations.maybeRead)}`,
-    `**Waiting**: ${format(timing.durations.waiting)}`,
-    `**Agentic**: ${format(timing.durations.agentic)}`,
-    `**Total**: ${format(timing.durations.total)}`,
+    ...(Option.isSome(assignment) ? [`${bold('Harness:')} ${assignment.value}`] : []),
+    `${bold('Read')}: ${elapsed(timing.durations.maybeRead)}`,
+    `${bold('Waiting')}: ${format(timing.durations.waiting)}`,
+    `${bold('Agentic')}: ${format(timing.durations.agentic)}`,
+    `${bold('Total')}: ${format(timing.durations.total)}`,
   ] : [
-    `**Read**: ${elapsed(timing.threeLines.maybeRead)}`,
-    `**Agentic**: ${elapsed(timing.threeLines.maybeAgentic)}`,
-    `**Total**: ${elapsed(timing.threeLines.maybeTotal)}`,
+    `${bold('Read')}: ${elapsed(timing.threeLines.maybeRead)}`,
+    `${bold('Agentic')}: ${elapsed(timing.threeLines.maybeAgentic)}`,
+    `${bold('Total')}: ${elapsed(timing.threeLines.maybeTotal)}`,
   ]).join('\n');
 };

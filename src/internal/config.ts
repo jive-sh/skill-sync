@@ -1,3 +1,4 @@
+import { slug } from "./machine";
 import { parseSettings } from "./machine-jsonc";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -150,7 +151,7 @@ export const isLock = (name: string): boolean => name.endsWith(".lock");
 
 /** `HOSTNAME` is not set on macOS, so the template was writing "unknown" on exactly this machine. */
 function machineName(): string {
-  return hostname().replace(/\.local$/, "").replace(/[^A-Za-z0-9-]+/g, "-") || "unknown";
+  return slug(hostname().replace(/\.local$/i, "")) || "unknown";
 }
 
 export function hashBytes(bytes: Uint8Array): string {

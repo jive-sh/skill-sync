@@ -6,10 +6,9 @@ import { SlackApi } from '../comment-watch/source/slack-channel/api';
 import { CHANNEL, FakeSlack, tokens } from '../comment-watch/source/slack-channel/fake-slack.test';
 import { makePrWatch } from './engine';
 import type { GitHub, Pull } from './github';
-import { parseReviewPlan } from './review-plan';
 import { delivery, reviewScans } from './service';
 import { prSettings } from './settings';
-import * as harness from './slack-harness';
+import * as harness from '../slack-harness';
 
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
 const settings = prSettings({
@@ -68,9 +67,8 @@ async function fixture() {
   expect(invoke).not.toHaveBeenCalled();
   expect(send).not.toHaveBeenCalled();
 
-  const plan = parseReviewPlan(`**Plan**\n- Open review threads for rule direct: ${second.url} ${first.url}`);
-  expect(plan).toEqual({ ruleId: 'direct', urls: [second.url, first.url] });
-  return { watch, start, fake, gh, send, invoke, plan: plan! };
+  const plan = { ruleId: 'direct', urls: [second.url, first.url] };
+  return { watch, start, fake, gh, send, invoke, plan };
 }
 
 test('an approved selection opens separate Slack threads with matching briefs and survives restart and replay', async () => {

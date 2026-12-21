@@ -5,7 +5,7 @@ import { keyOf } from '../comment-watch/key';
 import type { ICommentRouterTransport } from '../comment-watch/t3';
 import type { Job } from './engine';
 import type { PrSettings } from './settings';
-import { runSlackHarness } from './slack-harness';
+import { runSlackHarness } from '../slack-harness';
 
 const instructions = [
   'Write a short PR brief for a reviewer who knows nothing about this change. Use concrete, linked bullets.',

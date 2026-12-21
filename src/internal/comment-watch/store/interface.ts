@@ -87,7 +87,7 @@ export interface Post {
   readonly style: Style | null;
   /** What it is where its words are the watch's own, which Check style never judges: the start message, or a check-in for a parent that gave no update. */
   readonly fixed: string | null;
-  /** Whether the timing footer follows it where its place times replies: a reply does, and an update its parent reported. */
+  /** Whether this is an agent reply or progress update eligible for a timing footer. */
   readonly timed: boolean;
 }
 

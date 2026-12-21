@@ -69,6 +69,7 @@ const document = (text: string, images?: ReadonlyArray<UploadedImage>) => ({
 });
 
 export class JiraProject implements Project {
+  readonly replyFormat = 'plain';
   readonly namespace: string;
   constructor(private readonly link: URL, private readonly session: ISiteSession | JiraOAuth) {
     this.namespace = 'jira:' + link.origin;

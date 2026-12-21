@@ -1,11 +1,11 @@
-import { richText } from '../comment-watch/source/slack-channel/format';
+import { richText } from './comment-watch/source/slack-channel/format';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Option, Schema, Semaphore } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
-import { SlackApi, Timestamp, firstBlockId, postedText, type Message } from '../comment-watch/source/slack-channel/api';
-import { ChannelId, slackTokenFile, type SlackApp } from '../comment-watch/source/slack-channel/settings';
+import { SlackApi, Timestamp, firstBlockId, postedText, type Message } from './comment-watch/source/slack-channel/api';
+import { ChannelId, slackTokenFile, type SlackApp } from './comment-watch/source/slack-channel/settings';
 
 export interface SlackHarnessSettings {
   readonly kind: 'slack';
@@ -20,14 +20,14 @@ interface Request {
   readonly home: string;
   readonly settings: SlackHarnessSettings;
   readonly requestId: string;
-  /** Keep inline formatting when publishing the brief to Slack. */
+  /** Keep inline formatting for Slack output. */
   readonly markdown?: boolean;
   readonly prompt: string;
   readonly signal: AbortSignal;
 }
 
 // Serialize work within a fixed thread. Also serialize duplicate calls to open the same
-// new thread, without making unrelated PRs wait for one another.
+// new thread, without making unrelated requests wait for one another.
 const locks = new Map<string, { lock: Semaphore.Semaphore; users: number }>();
 
 function authoredBy(message: Message, bot: { id: string; botId?: string }) {

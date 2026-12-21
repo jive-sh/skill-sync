@@ -2,10 +2,9 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { replyRefusal } from '../comment-watch/protocol';
 import { makePrWatch, type Callbacks } from './engine';
 import type { GitHub, Pull } from './github';
-import { ReviewPending, reviewScans } from './service';
+import { reviewScans } from './service';
 import { prSettings } from './settings';
 
 const destination = { id: 'reviews', kind: 'slack-channel', channel: 'CREVIEWS', project: 'project', harness: 'reviewer' } as const;
@@ -21,7 +20,7 @@ function pull(number: number): Pull {
 }
 const first = pull(41);
 const second = pull(42);
-const link = 'https://work.slack.com/archives/CREVIEWS/p41000001';
+const linked = { url: first.url, thread: '41.000001' };
 
 const cleanup: (() => void)[] = [];
 const crash = '--crash-before-second-root';
@@ -33,7 +32,9 @@ if (import.meta.main && process.argv[2] === crash) {
   io.openThread = job => job.pr.number === second.number ? blocked.promise : open(job);
   const watch = start([direct]);
   await watch.scan();
-  await expect(watch.approve(direct, first, second)).rejects.toBeInstanceOf(ReviewPending);
+  const receipts = await watch.approve(direct, first, second);
+  expect(receipts[1]!.thread).toBeNull();
+  await Bun.sleep(1);
   expect(opened).toEqual([41]);
   expect(published).toEqual(['reviewer brief for 41']);
   expect(watch.context()).toContain(first.url + ' (review requested, brief published)');
@@ -73,18 +74,16 @@ function fixture(home: string) {
     }, { tag: 'clanker', sources: [destination] });
     const reviews = reviewScans(settings);
     const watch = makePrWatch({
-      home, ...settings.watch, ...io, openThread: reviews.trackThreads(io.openThread),
+      home, ...settings.watch, ...io,
       destinationKey: () => 'slack-channel/' + destination.channel, onScan: reviews.onScan,
     }, gh);
     cleanup.push(watch.stop);
-    reviews.onReady(watch.enqueueReviews);
     return {
       ...watch,
       scan: async () => { await watch.poll(); await watch.idle(); },
-      context: () => reviews.context(request.channel, request.assignment, url),
-      approve: (rule: typeof direct, ...pulls: Pull[]) => reviews.action({
-        ...request, url, text: '🤖: **Plan**\n- Open review threads for rule ' + rule.id + ': ' + pulls.map(p => p.url).join(' '),
-      }),
+      context: () => reviews.context(request.channel, url),
+      approve: (rule: typeof direct, ...pulls: Pull[]) =>
+        watch.enqueueReviews(rule.id, pulls.map(p => p.url), url),
     };
   }
   return { start, gh, io, opened, published };
@@ -113,9 +112,7 @@ test.each([{ lostResponse: false }, { lostResponse: true }])(
     try {
       expect(watch.context()).toContain('thread opened, brief pending');
       const answer = await watch.approve(direct, first);
-      expect(answer).toContain(link);
-      expect(replyRefusal(answer!)).toBeNull();
-      expect(answer).not.toMatch(/brief published|queued for reviewer/i);
+      expect(answer).toEqual([linked]);
     } finally { resume.resolve(); await watch.idle(); }
     expect(watch.context()).toContain(lostResponse ? 'brief pending' : 'brief published');
     watch.stop();
@@ -127,7 +124,7 @@ test.each([{ lostResponse: false }, { lostResponse: true }])(
     expect(opened).toEqual([41]);
     expect(published).toEqual(['t3 brief for 41']);
     expect(next.context()).toContain('brief published');
-    expect(await next.approve(direct, first)).toContain(link);
+    expect(await next.approve(direct, first)).toEqual([linked]);
   },
 );
 
@@ -140,25 +137,16 @@ test('retry after a crash links the published thread and identifies the revoked 
   const next = start([direct]);
   const answer = await next.approve(direct, first, second);
   await next.scan();
-  expect(await next.approve(direct, first, second)).toBe(answer);
+  expect(await next.approve(direct, first, second)).toEqual(answer);
   expect(opened).toEqual([]);
   expect(published).toEqual([]);
-  expect(replyRefusal(answer!)).toBeNull();
-  const lines = answer!.split('\n');
-  expect(lines).toHaveLength(2);
-  expect(lines.find(line => line.includes(first.url))).toContain(link);
-  const revoked = lines.find(line => line.includes(second.url));
-  expect(revoked).toContain('was queued');
-  expect(revoked).toContain('no longer matches the current review requests');
-  expect(revoked).toContain('could not confirm a review thread');
-  expect(revoked).not.toContain('/archives/');
-  expect(answer).not.toContain('I did not queue new threads');
+  expect(answer).toEqual([linked, { url: second.url, thread: null, unavailable: 'revoked' }]);
   next.stop();
 
   // A later request for review does not change the outcome of the original approval.
   gh.reviews = async () => [first, second];
   const restarted = start([direct]);
-  expect(await restarted.approve(direct, first, second)).toBe(answer);
+  expect(await restarted.approve(direct, first, second)).toEqual(answer);
   await restarted.idle();
   expect(opened).toEqual([]);
   expect(published).toEqual([]);
@@ -170,7 +158,7 @@ test('a pending job from a removed rule blocks the whole new selection with a te
   io.openThread = async () => { throw new Error('Slack unavailable'); };
   const old = start([removed], 'https://work.slack.com/archives/CREVIEWS/p900000');
   await old.scan();
-  await expect(old.approve(removed, first)).rejects.toBeInstanceOf(ReviewPending);
+  expect(await old.approve(removed, first)).toEqual([{ url: first.url, thread: null }]);
   await old.idle();
   expect(old.context()).toContain(first.url + ' (review requested, thread pending)');
   old.stop();
@@ -179,17 +167,13 @@ test('a pending job from a removed rule blocks the whole new selection with a te
   const current = start([direct]);
   await current.scan();
   // Put the new PR first so even a late conflict must roll back its registration.
-  const answer = await current.approve(direct, second, first);
+  await expect(current.approve(direct, second, first)).rejects.toThrow('Another rule owns');
   await current.scan();
-  expect(await current.approve(direct, second, first)).toBe(answer);
-  expect(replyRefusal(answer!)).toBeNull();
-  expect(answer).toContain('Another rule owns a pending review thread');
-  expect(answer).toContain('did not queue new threads');
-  expect(answer).not.toContain('/archives/');
+  await expect(current.approve(direct, second, first)).rejects.toThrow('Another rule owns');
   expect(current.context()).toContain(second.url + ' (review requested, recorded on first scan without a thread)');
   current.stop();
   const restarted = start([direct]);
-  expect(await restarted.approve(direct, second, first)).toBe(answer);
+  await expect(restarted.approve(direct, second, first)).rejects.toThrow('Another rule owns');
   await restarted.scan();
   expect(opened).toEqual([]);
   expect(published).toEqual([]);
@@ -198,7 +182,7 @@ test('a pending job from a removed rule blocks the whole new selection with a te
   // Restoring the original rule must still recover its job, and only its job.
   const restored = start([direct, removed]);
   await restored.scan();
-  expect(await restored.approve(direct, second, first)).toBe(answer);
+  await expect(restored.approve(direct, second, first)).rejects.toThrow('Another rule owns');
   await restored.idle();
   expect(opened).toEqual([41]);
   expect(published).toEqual(['reviewer brief for 41']);

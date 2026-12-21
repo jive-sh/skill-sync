@@ -33,7 +33,7 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function setup() {
+function setup(limit?: number) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(directory, 'one.png'), png);
   fs.writeFileSync(path.join(directory, 'two.png'), png);
@@ -50,13 +50,13 @@ function setup() {
   let partial = true;
   let visible = false;
   const source: ICommentSource = {
-    ...untitled, ...keptOpen, settings: [], id: 'example', maxPostBytes: Option.none(),
+    ...untitled, ...keptOpen, settings: [], id: 'example', maxPostBytes: Option.fromNullishOr(limit),
     *newSince() { return { events: [], cursor: '', notes: [], watched: [], settles: [] }; },
     *showReceived() { return { changed: 0, failed: [] }; },
     *removeNotices() { return { removed: 0, failed: [] }; },
     *thread() { return posts; },
     *reply(_event, text) {
-      const made = { text, post: 'post', mine: true, author: 'me', url: 'https://example.org/post' };
+      const made = { text, post: String(posts.length + 1), mine: true, author: 'me', url: 'https://example.org/post' };
       posts.push(made);
       return made;
     },
@@ -82,7 +82,7 @@ function setup() {
     settles: [], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
   const give = (text: string) => Effect.runSync(handOver({ sources: [source], store, tag: 'clanker', now })({ key, text }));
   const make = (id: string) => Effect.runPromise(Effect.result(postOnce({ sources: [source], store: new SqliteCommentStore(db, held, t3Only), now })(id)));
-  return { posts, uploads, give, make, resume() { visible = true; seconds += 120; } };
+  return { store, event, posts, uploads, give, make, resume() { visible = true; seconds += 120; } };
 }
 
 test('a restart after a partial upload or failed verification neither uploads nor posts twice', async () => {
@@ -104,6 +104,25 @@ test('a restart after a partial upload or failed verification neither uploads no
   expect(posts).toHaveLength(1);
   expect(uploads).toEqual(['One', 'Two']);
   expect(fs.existsSync(directory)).toBe(false);
+});
+
+test('image links count toward the byte limit before the workflow attaches its timing receipt', async () => {
+  const { store, event, give, make, resume, posts, uploads } = setup(140);
+  Effect.runSync(Effect.gen(function* () {
+    const delivery = yield* store.prepare({ target: event.target, events: [key], sentBack: [], message: 'draft', at: 2 });
+    yield* store.recordDispatch({ id: delivery.id, at: 3 });
+    yield* store.recordTold({ id: delivery.id, at: 4 });
+  }));
+  const handed = give(draft());
+  if (!('id' in handed)) throw new Error('missing draft');
+  expect((await make(handed.id))._tag).toBe('Failure');
+  resume();
+  expect((await make(handed.id))._tag).toBe('Success');
+  expect(uploads).toEqual(['One', 'Two']);
+  expect(posts).toHaveLength(2);
+  expect(posts[0]?.text).toEndWith('![Two](https://example.org/Two)');
+  expect(posts[1]?.text).toContain('**Harness:** t3');
+  expect(posts.every(post => Buffer.byteLength(post.text) <= 140)).toBeTrue();
 });
 
 test.each(['../one.png', '/private/one.png', 'draft/../two.png', 'draft/sub/one.png', 'draft/one.svg', 'other/one.png', 'draft/missing.png'])(

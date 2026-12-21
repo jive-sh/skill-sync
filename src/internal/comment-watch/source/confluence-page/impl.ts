@@ -61,6 +61,7 @@ interface ReadPage { readonly page: string; readonly meta: PageMeta; readonly th
 export class ConfluencePageSource implements ICommentSource {
   readonly id: string;
   readonly settings: ReadonlyArray<NamedPlace>;
+  readonly replyFormat = 'plain';
   readonly maxPostBytes = Option.none<number>();
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;

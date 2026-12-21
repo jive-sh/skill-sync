@@ -27,6 +27,8 @@ type Options = Callbacks & {
   readonly rules: readonly Rule[];
   readonly pollSeconds: number;
   readonly destinationKey?: (rule: Rule) => string;
+  /** A platform run per available brief. The run owns drafting through publication. */
+  readonly startBrief?: (key: string, run: string) => Promise<unknown>;
   readonly report?: (message: string) => void;
   readonly onScan?: (rule: Rule, result: ReviewScan | null) => void;
 };
@@ -38,7 +40,7 @@ type Progress = {
   review_owner: string | null; publish_owner: string | null;
 };
 type ReviewReceipt = { url: string; thread: string | null; unavailable?: 'revoked' | 'changed' };
-type Selection = { job: string; owner: string; outcome: 'conflict' | 'revoked' | 'changed' | null; thread: string | null };
+type Selection = { task?: string | null; job: string; owner: string; outcome: 'conflict' | 'revoked' | 'changed' | null; thread: string | null };
 
 export class ReviewConflict extends Error {}
 
@@ -55,8 +57,11 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
     CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, thread TEXT, revision TEXT, brief TEXT, done INTEGER NOT NULL,
       review_owner TEXT, publish_owner TEXT);
     CREATE TABLE IF NOT EXISTS review_selections (approval TEXT NOT NULL, position INTEGER NOT NULL, job TEXT NOT NULL,
-      owner TEXT NOT NULL, outcome TEXT, PRIMARY KEY(approval, position));
+      owner TEXT NOT NULL, outcome TEXT, task TEXT, PRIMARY KEY(approval, position));
   `);
+  if (!db.query("SELECT 1 FROM pragma_table_info('review_selections') WHERE name = 'task'").get()) {
+    db.run('ALTER TABLE review_selections ADD COLUMN task TEXT');
+  }
   // Pre-approval jobs keep their automatic input union and existing receipts.
   if (!db.query("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'review_owner'").get()) {
     db.run('ALTER TABLE jobs ADD COLUMN review_owner TEXT');
@@ -67,7 +72,9 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
   const abort = new AbortController();
   const signal = abort.signal;
   const report = input.report ?? console.warn;
-  const active = new Map<string, Promise<void>>();
+  // The current scan supplies a short-lived lease to a delivery run. After a restart
+  // only a new eligibility check can grant one. Jobs and all effect receipts survive.
+  const active = new Map<string, { run: string; deliver: () => Promise<void>; done: Promise<void> }>();
   // Bound outstanding harness calls even if a team watch discovers many PRs at once.
   // Every poll prefers never-attempted jobs, then the oldest retry still eligible.
   const attempts = new Map<string, number>();
@@ -86,9 +93,9 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
   const publishing = db.query(`UPDATE jobs SET publish_owner=? WHERE id=? AND done=0 AND review_owner IS ?
     AND (publish_owner IS NULL OR publish_owner=?) AND revision=?`);
   const done = db.query('UPDATE jobs SET done=1,brief=NULL WHERE id=? AND publish_owner=? AND review_owner IS ? AND revision=?');
-  const selection = db.query<Selection, [string]>(`SELECT s.job,s.owner,s.outcome,j.thread FROM review_selections s
+  const selection = db.query<Selection, [string]>(`SELECT s.job,s.owner,s.outcome,s.task,j.thread FROM review_selections s
     LEFT JOIN jobs j ON j.id=s.job WHERE s.approval=? ORDER BY s.position`);
-  const record = db.query('INSERT INTO review_selections(approval,position,job,owner,outcome) VALUES (?,?,?,?,?)');
+  const record = db.query('INSERT INTO review_selections(approval,position,job,owner,outcome,task) VALUES (?,?,?,?,?,?)');
   const scanned = db.query<{ login: string; cursors: string }, [string]>('SELECT login,cursors FROM scans WHERE scope=?');
   const pending = db.query<{ repository: string; number: number }, [string, string]>('SELECT repository,number FROM intake WHERE scope=? AND channel=?');
   const clear = db.query('DELETE FROM intake WHERE scope=? AND channel=? AND repository=? AND number=?');
@@ -145,21 +152,43 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
     return { destination, scope, previous, owner };
   }
 
-  async function enqueueReviews(ruleId: string, urls: readonly string[], message?: string): Promise<readonly ReviewReceipt[]> {
+  const selectionKey = (message: string, ruleId: string, urls: readonly string[]) =>
+    keyOf({ of: message, id: JSON.stringify([ruleId, urls]) });
+  function selectedReviews(message: string, ruleId: string, urls: readonly string[]) {
+    const rows = selection.all(selectionKey(message, ruleId, urls));
+    if (rows.length !== urls.length) return;
+    if (rows.some(row => row.outcome === 'conflict')) throw new ReviewConflict('Another rule owns a pending review thread');
+    return {
+      task: rows[0]?.task,
+      retry: rows.some(row => !row.thread && !row.outcome && !active.has(row.job)),
+      reviews: rows.map(({ job, thread, outcome }, i) => ({
+        job, thread, url: urls[i]!, ...(outcome && { unavailable: outcome }),
+      })),
+    };
+  }
+
+  async function enqueueReviews(ruleId: string, urls: readonly string[], message?: string, task?: string): Promise<readonly ReviewReceipt[]> {
     signal.throwIfAborted();
     const rule = input.rules.find(r => r.id === ruleId);
     if (!rule || !(rule.needsMyReview || rule.needsTeamReview)) throw new Error('Unknown or disabled PR Watch review rule');
     const selected = [...urls];
     if (!selected.length) throw new Error('Select at least one review request');
 
-    // The Slack plan identifies the approval. Neither a later plan for the same URLs nor
+    // The authorized origin identifies the selection. Neither a later plan for the same URLs nor
     // a replacement PR at a reused URL can stand in for its original destination/PR keys.
-    const approval = message && keyOf({ of: message, id: JSON.stringify([ruleId, selected]) });
+    const approval = message && selectionKey(message, ruleId, selected);
     const saved = () => approval ? selection.all(approval) : [];
-    const receipts = (rows: Selection[]): ReviewReceipt[] => rows.map(({ thread, outcome }, i) => {
-      if (outcome === 'conflict') throw new ReviewConflict('Another rule owns a pending review thread');
-      return outcome ? { url: selected[i]!, thread: null, unavailable: outcome } : { url: selected[i]!, thread };
-    });
+    function receipts(rows: Selection[]): ReviewReceipt[] {
+      const result = rows.map(({ thread, outcome }, i): ReviewReceipt => {
+        if (outcome === 'conflict') throw new ReviewConflict('Another rule owns a pending review thread');
+        return outcome ? { url: selected[i]!, thread: null, unavailable: outcome } : { url: selected[i]!, thread };
+      });
+      // Adopt receipts created before the platform migration without reopening a completed thread.
+      if (approval && task && !rows[0]?.task) {
+        db.run('UPDATE review_selections SET task=? WHERE approval=? AND task IS NULL', [task, approval]);
+      }
+      return result;
+    }
     const prior = saved();
     if (prior.length && prior.every(row => row.thread || row.outcome)) return receipts(prior);
 
@@ -222,7 +251,7 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
       for (const [i, row] of jobs.entries()) {
         if (conflict) row.outcome = 'conflict';
         else enqueue.run(row.job, owner);
-        if (approval) record.run(approval, i, row.job, owner, row.outcome);
+        if (approval) record.run(approval, i, row.job, owner, row.outcome, task ?? null);
       }
       return jobs;
     }).immediate();
@@ -317,10 +346,13 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
       const pull = manual ? candidate.review : candidate.pull;
       if (!pull) continue;
       attempts.set(key, ++attempt);
-      const task = deliver({ rule, pr: pull, key, signal }, pull, login, owner, candidate.viaSlack, state)
-        .catch(() => { if (!signal.aborted) report(`PR Watch ${rule.id}: could not complete ${pull.url}. Will retry while eligible.`); })
+      const run = crypto.randomUUID();
+      const work = () => deliver({ rule, pr: pull, key, signal }, pull, login, owner, candidate.viaSlack, state);
+      const start = input.startBrief;
+      const complete = (start ? Promise.resolve().then(() => start(key, run)) : work())
+        .then(() => undefined, () => { if (!signal.aborted) report(`PR Watch ${rule.id}: could not complete ${pull.url}. Will retry while eligible.`); })
         .finally(() => active.delete(key));
-      active.set(key, task);
+      active.set(key, { run, deliver: work, done: complete });
     }
   }
 
@@ -343,37 +375,18 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
   return {
     poll,
     enqueueReviews,
-    idle: () => Promise.all(active.values()),
+    selectedReviews,
+    async publishBrief(key: string, run: string) {
+      const job = active.get(key);
+      if (job?.run !== run) return 'expired';
+      await job.deliver();
+      return progress.get(key)?.done ? 'published' : 'pending';
+    },
+    idle: () => Promise.all([...active.values()].map(job => job.done)),
     stop: () => {
       if (signal.aborted) return;
       abort.abort();
       db.close();
     },
-  };
-}
-
-/** Poll immediately, then wait between complete scans. A reload aborts the active scan and every outstanding delivery. */
-export function startPrWatch(input: Options & {
-  onReady?(enqueue: ReturnType<typeof makePrWatch>['enqueueReviews']): void;
-}): () => void {
-  if (!input.rules.length) return () => {};
-  const watcher = makePrWatch(input);
-  try { input.onReady?.(watcher.enqueueReviews); }
-  catch (error) { watcher.stop(); throw error; }
-  let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const tick = async () => {
-    try {
-      await watcher.poll();
-    } catch {
-      if (!stopped) (input.report ?? console.warn)('PR Watch: cannot verify the authenticated GitHub user. Check gh auth status.');
-    }
-    if (!stopped) timer = setTimeout(tick, input.pollSeconds * 1000);
-  };
-  void tick();
-  return () => {
-    stopped = true;
-    clearTimeout(timer);
-    watcher.stop();
   };
 }

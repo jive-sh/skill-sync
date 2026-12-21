@@ -69,8 +69,11 @@ export const isEyes = (text: string): boolean => afterOpening(text).trim() === E
 
 export const DELAY_NOTICE = 'I’m still waiting for a reply after three reminders. I’ll keep asking until I get one.';
 
+/** A separated timing footer is metadata. An approval still addresses the plan directly above it. */
+export const TIMING_RECEIPT = `${AGENT_PREFIX} ⏱️\n`;
+
 /** Neither a receipt nor a delay notice answers a question or changes which plan a verdict addresses. */
-export const isReceipt = (text: string): boolean => isEyes(text) || text.trim() === SEEN_ELSEWHERE || afterOpening(text).trim() === DELAY_NOTICE;
+export const isReceipt = (text: string): boolean => isEyes(text) || text.startsWith(TIMING_RECEIPT) || text.trim() === SEEN_ELSEWHERE || afterOpening(text).trim() === DELAY_NOTICE;
 
 /**
  * Whether a post is a plan. A plan is its own reply, starting **Plan**; a line starting so further down counts too, since an

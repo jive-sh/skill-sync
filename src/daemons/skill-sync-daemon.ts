@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { autoUpgrade, exitWhenUninstalled } from "jive-abstract-library";
 import { Effect, Option, Schema } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
+import { workflowDirectory, workflowReply } from "../internal/workflows";
 import { name, version } from "../../package.json";
 import {
   CONFIG_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken, stateFor,
@@ -200,6 +201,7 @@ function connect(): void {
     reportUsage();
     reportedRefinement = "";
     void reportRefinement();
+    reportWorkflows();
     reportSlackBot();
     void reportDiscordBot().catch((cause) => console.error(`discord: the bot could not be checked: ${describeError(cause)}`));
   };
@@ -210,6 +212,16 @@ function connect(): void {
       return;
     }
     const message = JSON.parse(data) as HubToDaemon;
+    if (message.type === "workflowRequest" && socket === ws && session === config) {
+      void useWatch(async watch => {
+        if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
+        const result = await workflowReply(directoryFor(config, watch), message);
+        if (result && socket === ws && session === config && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(result));
+        }
+      }).catch(() => console.error("Workflow request could not be confirmed."));
+      return;
+    }
     if (message.type === "commentEvent" && socket === ws && session === config && WireSchema.is(CommentNotice)(message)) {
       void useWatch(async watch => {
         if (!watch.receive) return;
@@ -403,12 +415,33 @@ async function useWatch<A>(use: (watch: CommentWatch) => Promise<A>): Promise<A>
   }
 }
 
+/** Collect declarations from the running platform instances, including after a settings reload. */
+function directoryFor(config: Config, watch: CommentWatch) {
+  return workflowDirectory(config.machine, [
+    ...(watch.workflows ? [watch.workflows] : []),
+    ...("notRunning" in refinement ? [] : [refinement.workflows]),
+  ], approval => watch.authorize?.(approval) ?? Promise.resolve(undefined));
+}
+
+function reportWorkflows(): void {
+  const config = session;
+  const ws = socket;
+  if (!config || ws?.readyState !== WebSocket.OPEN) return;
+  void useWatch(async watch => {
+    if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({
+      type: "workflowCatalog", workflows: directoryFor(config, watch).catalog,
+    } satisfies DaemonMessage));
+  }).catch(() => console.error("Could not announce the workflows on this machine."));
+}
+
 /** Stops the running watch once what it is doing is done, and starts it again on what the settings and credentials say now. */
 async function restartWatch(previous: CommentWatch): Promise<void> {
   await Effect.runPromise(readWatches(CONFIG_PATH));
   await Promise.allSettled(activeWatchRequests);
   await previous.stop?.();
   currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
+  reportWorkflows();
 }
 
 function changeWatch(change: WatchChange, reply: Reply): void {
@@ -884,11 +917,13 @@ startSkillRefinement({
   syncedNames: () => (prefs.size === 0 ? null : new Set([...prefs.values()].flatMap((skills) => [...skills]))),
   onState: (state) => {
     refinement = state;
+    reportWorkflows();
     if ("notRunning" in state) console.log(`skill refinement: ${state.notRunning}`);
     void reportRefinement();
   },
 }).catch((cause: unknown) => {
   refinement = { notRunning: `it could not start: ${describeError(cause)}` };
+  reportWorkflows();
   console.error(`skill refinement: ${refinement.notRunning}`);
   void reportRefinement();
 });

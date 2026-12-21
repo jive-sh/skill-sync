@@ -538,6 +538,26 @@ for (const { name, make, fromBefore } of PLACES) {
     }, 60_000);
   }
 
+  test(`${name}: the workflow sends a timed plan and recovers its exact footer after a lost response`, async () => {
+    const { place, watch, key, restart } = await asked();
+    place.service.faults.push({ on: place.isReply, does: 'lost' });
+    const handed = await Effect.runPromise(handOver({
+      store: watch.store, sources: [place.source()], tag: TAG, now: () => Date.now() / 1000,
+    })({ key, text: RENAME_PLAN }));
+    expect(handed).toHaveProperty('id');
+    await post(watch);
+    expect(watch.store.isAnswered(key)).toBeFalse();
+    const plan = place.holding(RENAME_PLAN)[0]!;
+    const footer = plan.split('\n\n').at(-1);
+    if (make === docPlace) expect(footer).toMatch(/^Harness: t3\nRead: .+\nWaiting: .+\nAgentic: .+\nTotal: .+$/);
+    else expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
+    const next = await restart();
+    ahead += 61;
+    await post(next);
+    expect(await give(next, key, RENAME_PLAN)).toHaveProperty('posted');
+    expect(place.holding(RENAME_PLAN)).toEqual([plan]);
+  }, 60_000);
+
   test(`${name}: a post whose answer was lost is found after a restart, and not while its conversation may not show it`, async () => {
     const { place, watch, key, restart } = await asked();
     place.service.faults.push({ on: place.isReply, does: 'lost' });
@@ -996,6 +1016,40 @@ test('an acknowledgement with its hidden line is found on GitHub with no record 
   }
 }, 90_000);
 
+test('a full Docs plan keeps its approval target when its timing receipt is retried separately', async () => {
+  const place = docPlace();
+  const folder = folderFor();
+  const t3 = new FakeT3();
+  const start = () => watchOn({ folder, sources: [place.source()], told: t3 });
+  const watch = await start();
+  place.comment('rename the tab');
+  await find(folder, watch);
+  const key = keyOfComment(t3);
+  const available = 2048 - Buffer.byteLength(`🤖: ${RENAME_PLAN}`);
+  const plan = RENAME_PLAN + 'é'.repeat(Math.floor(available / 2)) + 'x'.repeat(available % 2);
+  place.service.faults.push({ on: async request => await place.isReply(request) && (await request.clone().text()).includes('Harness:'), does: 'lost' });
+  const handed = await Effect.runPromise(handOver({
+    store: watch.store, sources: [place.source()], tag: TAG, now: () => Date.now() / 1000,
+  })({ key, text: plan }));
+  expect(handed).toHaveProperty('id');
+  await post(watch);
+  expect(watch.store.isAnswered(key)).toBeFalse();
+  expect(place.holding(RENAME_PLAN)).toEqual([`🤖: ${plan}`]);
+  const receipt = place.holding('Harness:')[0]!;
+  expect(receipt).toContain('Total:');
+  expect(Buffer.byteLength(receipt)).toBeLessThanOrEqual(2048);
+  await stop(watch);
+  const next = await start();
+  ahead += 61;
+  await post(next);
+  expect(await give(next, key, plan)).toHaveProperty('posted');
+  expect(place.holding(RENAME_PLAN)).toHaveLength(1);
+  expect(place.holding('Harness:')).toEqual([receipt]);
+  place.approve(RENAME_PLAN);
+  await find(folder, next);
+  expect(t3.woken.at(-1)?.message).toContain('plan approved');
+}, 60_000);
+
 test("a Doc's comment ids that differ only in case are two comments", async () => {
   const place = docPlace();
   const folder = folderFor();
@@ -1219,8 +1273,11 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   expect(key).not.toBe(question);
   expect(told.woken.at(-1)!.message).toContain(`delegate_task once with clientRequestId slack-${key}-1`);
   expect(told.woken.at(-1)!.message).toContain('t3_thread_read.thread');
-  expect(told.woken.at(-1)!.message).not.toContain('already posted there');
-  expect(slack.posts).toHaveLength(1);
+  expect(told.woken.at(-1)!.message).toContain('already posted there');
+  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: Plan is approved, working on it...' });
+  expect(first.watch.store.isAnswered(key)).toBeFalse();
+  expect(rows(folder, 'SELECT * FROM discord_attempts')).toEqual([]);
+  expect(slack.posts).toHaveLength(2);
 
   const { task, thread, run } = slackTask(key);
   const claim = JSON.stringify({ attempt: 1, task, thread, threadTitle: 'Totals tab' });
@@ -1238,7 +1295,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
     expect(await reply(claim.replaceAll(`slack-${key}-1`, other))).toHaveProperty('refused');
   }
   expect(await reply(JSON.stringify({ attempt: 1, task: { ...task, childNodeId: 'other' }, thread }))).toHaveProperty('refused');
-  expect(slack.posts).toHaveLength(1);
+  expect(slack.posts).toHaveLength(2);
   const started = await reply(claim);
   expect(started).toHaveProperty('posted');
   expect(await reply(claim)).toEqual(started);

@@ -85,37 +85,62 @@ Choose the two routes independently in `~/.jive/skill-sync.jsonc`.
 - Set `"harness": "review-agent"` alongside `channel` and `project` on the Slack or Discord source in `commentWatch.sources` to assign **new conversations** to `slack:review-agent`. Existing conversations keep their saved owner. Keep the harness defined and its Slack destination stable while work is pending.
 - Set the rule’s `brief.harness` to `"review-agent"` to use that agent for **PR briefs**. Leaving it at `"t3"` sends automatic briefs to T3 even when the conversation belongs to Slack.
 
-A named harness keeps the conversation through approval, rejection, retries and corrections. Comment watch records a rejection locally without dispatching any work. For an ordinary approval, the named agent reports only what it can verify from the supplied information. Approval never authorizes the agent to use tools, run commands, make changes or send messages. There is no T3 worker or independent verification of the agent’s report. Only PR Watch can act on an approved request to open review threads. It validates the rule and every selected PR before queuing any work. A correction asks only for revised wording. A reminder asks for the existing result.
-
-A retry after an uncertain Slack send looks for the original request and may remain pending. There is no fallback to T3 or local inference.
-
-Without a channel override, the dispatch split defaults to T3. Legacy T3 conversations stay there. The `native` and `custom` variants only draft replies and still use T3 for plan decisions.
-
-For a new Slack drafting turn in a PR Watch destination, Comment Watch includes that channel's review rules,
-the last scan time and up to ten matching PR links per rule, subject to a total prompt budget. It reads the
-local delivery records to distinguish existing briefs, pending work and PRs recorded without a thread on
-the first scan. No extra GitHub or Slack request is needed. A failed scan marks the queue unknown and drops
-the previous links. A retry of a claimed turn reuses the original prompt. This context gives the drafting
-agent no authority to create jobs or change reviews.
+A named harness keeps the conversation through approval, rejection, retries and corrections.
+Comment watch records a rejection without sending work to the agent. If a send is uncertain, the
+daemon looks for the original request in Slack. It keeps the assignment even if the agent is offline.
+Without a channel override, new conversations follow the dispatch split. Existing T3 conversations
+stay on T3. The `native` and `custom` variants draft replies and use T3 for plan decisions.
 
 ## Open threads for existing review requests
 
-Use this action in the rule’s **Slack destination** for a direct or team review rule. Both the channel’s `harness` and the rule’s `brief.harness` must name Slack agents. They can be different. The conversation’s saved owner must match the channel’s current harness. In the example above, set both fields to `"review-agent"` and start a new conversation after reloading. Discord destinations, T3 briefs and intake-only rules do not support this action.
+You can request a thread for a PR that the first scan recorded silently. The agent in Slack can
+inspect review requests through MCP and submit one event for several PRs. Automatic polling and
+brief drafting work without an MCP connector.
 
-Mention the watch bot and request threads for specific PRs, including any recorded silently by `recordExisting`. If the rule or selection is unclear, the agent should ask for clarification and omit the action. It must never infer a selection from the queue.
+1. Choose a rule that watches direct or team review requests. Use its **Slack destination**.
+   For the example above, set both the channel’s `harness` and the rule’s `brief.harness` to
+   `"review-agent"`. They can name different Slack agents. Restart the daemon and start a new
+   conversation so the saved owner matches the channel setting.
+2. [Connect the agent over MCP](../README.md#connect-a-workflow-client-over-mcp) in the harness
+   channel. Select the PR Watch workflow on the computer running the rule. Choose **Read and submit
+   with approval**. Any client with read access to that workflow can see the rule names and samples
+   of matching PRs across its Slack destinations. Limit access accordingly.
+3. In the destination channel, mention the watch bot and identify the PRs. For example, ask
+   “@Clanker, open review threads for example-org/web#17 and example-org/api#3.”
+   The agent can call `workflows_describe` to see the rules, latest scan and sample of delivery
+   statuses. A failed scan leaves the current matches unknown.
+4. Check that the plan names the right workflow, the `requestReviews` event, the rule and every
+   selected PR. React to the plan with 👍 or reply `clanker APPROVED` in the thread. Use 👎 to reject
+   it. Comment watch acknowledges the approval and sends the plan to the assigned agent.
+5. The agent calls `workflows_submit_event` with the inputs below. The example uses a sample
+   workflow ID and approval reference. The agent uses the ID from `workflows_list` and the reference
+   from the approved turn. It appends `-1` to that reference for the request ID.
 
-Look for exactly one standalone action bullet under **Plan**, as in this example.
-
-```text
-🤖: **Plan**
-- Open review threads for rule org-reviews: https://github.com/example-org/web/pull/17 https://github.com/example-org/api/pull/3
+```json
+{
+  "workflow": "alex-pr-watch",
+  "event": "requestReviews",
+  "fields": {
+    "ruleId": "org-reviews",
+    "urls": [
+      "https://github.com/example-org/web/pull/17",
+      "https://github.com/example-org/api/pull/3"
+    ]
+  },
+  "approval": "example-approval",
+  "requestId": "example-approval-1"
+}
 ```
 
-Use the exact wording `- Open review threads for rule RULE_ID: URL URL`. Substitute the configured rule ID and one or more distinct, space-separated GitHub PR URLs on that line. Use the canonical spelling and case, with no trailing slash, query, fragment or punctuation. The plan itself must have no code fences or HTML comments. If Slack converts a URL to a Markdown link, it works only when its visible URL and target are identical. Duplicate actions, duplicate PRs or one malformed URL invalidate the whole selection. Links elsewhere in the discussion or plan add nothing.
+PR Watch accepts 1–20 distinct canonical GitHub PR URLs per event. It checks every selection against
+current direct or team review requests for the configured account before queuing any work. A Slack
+intake link alone does not qualify. Request a new plan if the selection or rule changes.
 
-The requester can react to the pending plan with 👍 or reply `clanker APPROVED` in the thread. Use 👎 to reject it. PR Watch handles the action directly. It rechecks the GitHub account and the rule’s current direct or team review requests before queuing any jobs. Every URL must qualify for that rule in this destination. Intake links alone do not qualify. If verification fails, no part of the selection is queued by that approval. If the list is malformed or stale, request a new plan with the corrected URLs.
-
-Queuing is separate from publication. PR Watch reuses active jobs and existing threads for the same destination and PR. It opens missing threads and checks eligibility and the PR revision again before posting each read-only brief. A thread can appear while its brief is pending. The action never submits a GitHub review or changes the first-scan policy.
+The result includes a task ID and a delivery record for each PR. PR Watch reuses existing threads and
+active jobs for the same destination and PR. **Publish PR brief** opens missing threads and rechecks
+eligibility and the PR revision before posting each brief. A thread can appear while its brief is
+pending. During the approved turn, the agent can repeat the same call with identical inputs to read
+updated thread links. Corrections and reminders only request a report on the existing work.
 
 ## Verify routing and delivery
 

@@ -454,11 +454,13 @@ test('a native draft passes through style and Discord timing, resumes for follow
   expect(told.posts[0]!.message).toContain('unchanged delegate_task result');
   expect(told.posts[0]!.message).toContain('Do not poll task_status');
   expect(turns).toHaveLength(2);
-  expect(discord.posted).toHaveLength(1);
+  expect(discord.posted).toHaveLength(2);
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe('🤖: Plan is approved, working on it...');
   expect(await reply(approval, '- I finished it.')).toHaveProperty('refused');
   expect(rows(folder, 'SELECT * FROM discord_attempts')).toEqual([]);
   expect(await reply(approval, workerStatus())).toHaveProperty('posted');
   expect(rows(folder, 'SELECT key, state FROM discord_attempts')).toEqual([{ key: approval, state: 'running' }]);
+  expect(discord.messagesIn(asked).filter(m => m.content === '🤖: Plan is approved, working on it...')).toHaveLength(1);
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
 }, 60_000);
 
@@ -508,7 +510,8 @@ test('a plan uses its redraft dispatch and the original receipt, with no timing 
   await until('the approval', () => told.woken.length === 3);
   await idle(watch, 'Deliver comments');
   expect(told.woken[2]!.message).toContain('plan approved');
-  expect(discord.posted).toHaveLength(1);
+  expect(discord.posted).toHaveLength(2);
+  expect(discord.messagesIn(asked).at(-1)!.content).toBe('🤖: Plan is approved, working on it...');
   const approval = told.keys().at(-1)!;
   seconds = 22;
   expect(await reply(approval, workerStatus())).toHaveProperty('posted');
@@ -1077,7 +1080,7 @@ test.each([
   expect(rows(folder, 'SELECT kind FROM comments')).toEqual([{ kind }]);
 }, 30000);
 
-test('an agent claims the approval before the acknowledgement and a like on it cannot approve another plan', async () => {
+test('the workflow acknowledges approval before the claim and a like on the receipt cannot approve another plan', async () => {
   const discord = new FakeDiscord();
   const { watch, told, find, reply } = await watching(discord);
   const question = discord.say({ text: 'What is next?' });
@@ -1086,9 +1089,10 @@ test('an agent claims the approval before the acknowledgement and a like on it c
   await find();
   await until('approval', () => told.woken.length === 1);
   await idle(watch, 'Deliver comments');
-  expect(discord.posted).toEqual([]);
-  expect(told.woken[0]!.message).not.toContain('already posted there');
+  expect(discord.posted).toHaveLength(1);
+  expect(told.woken[0]!.message).toContain('already posted there');
   const approval = told.keys()[0]!;
+  expect(watch.store.isAnswered(approval)).toBeFalse();
   const taskId = `node:delegated-task:command%3Amcp%3Ascope%3Adelegate-task%3Adiscord-${approval}-1`;
   const threadId = taskId.replace('node:', 'thread:');
   const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
@@ -1102,7 +1106,7 @@ test('an agent claims the approval before the acknowledgement and a like on it c
     latestRunId: run, activeRunId: run, status: 'running', pendingRequestCount: 0, archived: false, settled: false,
   };
   expect(await reply(approval, JSON.stringify({ attempt: 1, task }))).toHaveProperty('refused');
-  expect(discord.posted).toHaveLength(0);
+  expect(discord.posted).toHaveLength(1);
   const claim = JSON.stringify({ attempt: 1, task, thread });
   const start = await reply(approval, claim);
   expect(start).toHaveProperty('posted');
@@ -1357,9 +1361,9 @@ test.each([{ omit: true }, { omit: false }])('a long first Claim leaves the same
   const invalid = workerStatus({ threadTitle: tooLong });
   expect(await current.reply(approval, invalid)).toEqual({ refused: expect.stringContaining(correction) });
   expect(rows(current.folder, 'SELECT * FROM discord_attempts')).toEqual([]);
-  expect(rows(current.folder, "SELECT * FROM comment_posts WHERE purpose = 'acknowledgement'")).toEqual([]);
+  expect(rows(current.folder, "SELECT posted_post FROM comment_posts WHERE purpose = 'acknowledgement'")).toEqual([{ posted_post: discord.posted[1]!.id }]);
   expect(await run(() => current.watch.store.toDeliver())).toEqual([]);
-  expect(discord.posted).toHaveLength(1);
+  expect(discord.posted).toHaveLength(2);
   expect(discord.requests.filter(patch)).toHaveLength(0);
   const retry = omit ? workerStatus() : workerStatus({ threadTitle: '  Discord  reply timing  ' });
   const claim = await current.reply(approval, retry);
@@ -2451,8 +2455,8 @@ test('three different people request, approve a linked revision and settle the w
   await idle(first.watch, 'Deliver comments');
   const delivery = first.told.woken.at(-1)!;
   for (const text of [plan.split('\n')[1]!, 'I propose seconds.', '3 seconds', '3s', 'Claim', 'Verified']) expect(delivery.message).toContain(text);
-  expect(delivery.message).not.toContain('already posted there');
-  expect(discord.posted).toHaveLength(4);
+  expect(delivery.message).toContain('already posted there');
+  expect(discord.posted).toHaveLength(5);
   open.splice(open.indexOf(first.watch), 1);
   await first.watch.stop();
   discord.react({ message: correction, emoji: '👍🏽', by: SAM });
@@ -2461,7 +2465,7 @@ test('three different people request, approve a linked revision and settle the w
   await until('retried webhook', () => second.told.posts.length > 0);
   await idle(second.watch, 'Deliver comments');
   expect(second.told.posts).toEqual([delivery]);
-  expect(discord.posted).toHaveLength(4);
+  expect(discord.posted).toHaveLength(5);
   const done = completion('I added the suffix.');
   expect(await second.reply(approval, done)).toHaveProperty('refused');
   const claim = await second.reply(approval, workerStatus());
@@ -2625,34 +2629,47 @@ test.each(['lost', 'unreachable'] as const)('a %s Discord response cannot duplic
   let live = await watching(discord, jev, folder, now);
   const question = discord.say({ text: 'Rename it.' });
   const plan = discord.say({ by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will rename it.', replyTo: question });
+  const failPost = () => discord.faults.push({ on: request => request.method === 'POST' && request.url.endsWith('/messages'), does: fault });
+  const restart = async () => {
+    open.splice(open.indexOf(live.watch), 1);
+    await live.watch.stop();
+    clock += 90;
+    live = await watching(discord, jev, folder, now);
+  };
+  failPost();
   discord.react({ message: plan, by: ALEX, emoji: '👍' });
   await live.find();
+  await until('the attempted acknowledgement', () => stepRecords(folder, 'Prepare').length > 0);
+  await idle(live.watch, 'Deliver comments');
+  expect(live.told.woken).toEqual([]);
+  expect(discord.posted).toHaveLength(fault === 'lost' ? 1 : 0);
+  expect(rows(folder, 'SELECT * FROM discord_attempts')).toEqual([]);
+
+  await restart();
+  await live.watch.deliver();
   await until('the approval', () => live.told.woken.length === 1);
   await idle(live.watch, 'Deliver comments');
   const key = live.told.keys()[0]!;
-  for (const [index, text] of [workerStatus(), completion('I renamed it.')].entries()) {
-    const { watch, source } = live;
-    const before = stepRecords(folder, 'Post').length;
-    const handed = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
-    expect(handed).toHaveProperty('id');
-    discord.faults.push({ on: (request) => request.method === 'POST' && request.url.endsWith('/messages'), does: fault });
-    await watch.post();
-    await until('the failed post', () => stepRecords(folder, 'Post').length > before);
-    await idle(watch, 'Post reply');
-    expect(discord.posted).toHaveLength(index + (fault === 'lost' ? 1 : 0));
-    expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
-    open.splice(open.indexOf(watch), 1);
-    await watch.stop();
-    clock += 90;
-    live = await watching(discord, jev, folder, now);
-    // The post queue itself must recover it without needing another command from the agent.
-    await live.watch.post();
-    await until('post receipt', () => rows(folder, 'SELECT 1 FROM comment_posts WHERE posted_post IS NOT NULL').length === index + 1);
-    await idle(live.watch, 'Post reply');
-    expect(await live.reply(key, text)).toHaveProperty('posted');
-    expect(discord.posted).toHaveLength(index + 1);
-    expect(discord.posted[index]!.body).toMatchObject({ flags: 4, enforce_nonce: true, nonce: expect.stringMatching(/^[0-9a-f]{24}$/) });
-  }
+  expect(discord.posted).toHaveLength(1);
+  expect(rows(folder, 'SELECT * FROM discord_attempts')).toEqual([]);
+  expect(await live.reply(key, workerStatus())).toHaveProperty('posted');
+  expect(discord.posted).toHaveLength(1);
+
+  const text = completion('I renamed it.');
+  const handed = await Effect.runPromise(handOver({ store: live.watch.store, sources: [live.source], tag: TAG, now })({ key, text }));
+  expect(handed).toHaveProperty('id');
+  failPost();
+  await live.watch.post();
+  await idle(live.watch, 'Post reply');
+  expect(discord.posted).toHaveLength(fault === 'lost' ? 2 : 1);
+  expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
+  await restart();
+  await live.watch.post();
+  await until('completion receipt', () => rows(folder, 'SELECT 1 FROM comment_completions').length === 1);
+  await idle(live.watch, 'Post reply');
+  expect(await live.reply(key, text)).toHaveProperty('posted');
+  expect(discord.posted).toHaveLength(2);
+  for (const { body } of discord.posted) expect(body).toMatchObject({ flags: 4, enforce_nonce: true, nonce: expect.stringMatching(/^[0-9a-f]{24}$/) });
   expect(rows(folder, 'SELECT post FROM comment_completions')).toEqual([{ post: discord.posted[1]!.id }]);
   expect(jev.asked).toEqual([evidence('I renamed it.')]);
 }, 90_000);

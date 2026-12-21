@@ -4,7 +4,7 @@ import { Effect } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import * as harness from '../../pr-watch/slack-harness';
+import * as harness from '../../slack-harness';
 import { FakeJev } from '../fakes/fake-jev.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
@@ -25,7 +25,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
   const tell = spyOn(told, 'tell');
   const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
   const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
-  const reviewAction = mock(async () => { throw new Error('The original selection must not execute again'); });
+  const approvalFor = mock(() => { throw new Error('The original selection must not execute again'); });
   const plan = '**Plan**\n- Open review threads for rule direct: https://github.com/acme/repo/pull/42';
   const report = '- I could not verify that the review thread was created.';
   const redraft = state === 'redraft after withdrawal';
@@ -40,8 +40,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
   const start = () => {
     const source = slack.source(join(home, 'tokens'), 'project', channels);
     const watch = makeCommentWatch({
-      folder: home, sources: [source], told, reviewAction,
-      contextFor: event => event.kind === 'plan approved' ? 'The latest scan recorded one direct review request.' : undefined,
+      folder: home, sources: [source], told, approvalFor,
       channelHarnesses: { home, sources: channels, harnesses: { reviewer } },
       tag: 'clanker', now: () => now, jev, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
       handOverFeedback: refinementIntake(join(home, 'refinement')).handOver,
@@ -121,7 +120,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
       expect(reminder.settings).toEqual(reviewer);
       expect(reminder.prompt).toContain('Return the missing report for approval delivery ' + id);
       expect(reminder.prompt).toContain('Do not start, resume or repeat work');
-      expect(reminder.prompt).toContain('The latest scan recorded one direct review request.');
+      expect(reminder.prompt).not.toContain('workflows_submit_event');
       expect(reminder.prompt).toContain('https://github.com/acme/repo/pull/42');
       if (redraft) {
         expect(slack.posts).toHaveLength(1);
@@ -140,7 +139,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     await active.turn();
     expect(slack.posts).toHaveLength(recover ? 2 : 1);
     expect(invoke).toHaveBeenCalledTimes(redraft ? 3 : recover ? 2 : 1);
-    expect(reviewAction).not.toHaveBeenCalled();
+    expect(approvalFor).not.toHaveBeenCalled();
     expect(tell).not.toHaveBeenCalled();
   } finally {
     await active.watch.stop();

@@ -10,15 +10,16 @@
  * `writer/subscriptions.ts`), and `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR`, the Claude Code config folder whose copy of the
  * skill the runner works from (by default the account folder holding it, `locateSkillCopy`). Nothing here names a machine.
  */
-import { SqliteClient } from '@effect/sql-sqlite-bun';
+import { runner } from '../local-platform';
+import { z } from 'zod';
+import type { WorkflowHost } from '../workflows';
 import {
   claimsCounting,
   describeFailure, KEEP_RUNNING_EVERY_SECONDS, newRunId, oneTurnAtATime, planRunStarts, runsNow, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL,
   START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
 } from '@jive-sh/workflow-platform';
 import { Database } from 'bun:sqlite';
-import { Crypto, Duration, Effect, Layer, ManagedRuntime, Option, pipe } from 'effect';
-import { ClusterWorkflowEngine, RunnerAddress, SingleRunner } from 'effect/cluster';
+import { Effect, Layer, ManagedRuntime, pipe } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,12 +46,6 @@ import { liveWriters } from '../writer/live';
 import { describeSubscriptions, readInferenceSubscriptions, type InferenceSubscriptionSetting } from '../writer/subscriptions';
 import type { WriterSelection } from '../writer/selection';
 import type { LimitChange, RefinementPageData } from '../wire';
-
-/** Bun's WebCrypto, as the cluster's message storage needs it. */
-const CryptoLive = Layer.succeed(Crypto.Crypto, Crypto.make({
-  randomBytes: (size) => globalThis.crypto.getRandomValues(new Uint8Array(size)),
-  digest: (algorithm, data) => Effect.promise(async () => new Uint8Array(await globalThis.crypto.subtle.digest(algorithm, new Uint8Array(data)))),
-}));
 
 export interface ServiceConfig {
   readonly folders: WorkflowFolders;
@@ -109,13 +104,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   const layer = pipe(
     // The platform's own workflows (Retention) run in the same engine as these.
     Layer.mergeAll(maintenance.layer as Layer.Layer<never>, consolidation.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
-    Layer.provideMerge(ClusterWorkflowEngine.layer),
-    Layer.provideMerge(SingleRunner.layer({
-      runnerStorage: 'sql',
-      shardingConfig: { runnerAddress: Option.some(RunnerAddress.make('skill-refinement', process.pid)), entityTerminationTimeout: Duration.minutes(10) },
-    })),
-    Layer.provideMerge(SqliteClient.layer({ filename: engineDatabase(folders), busyTimeout: Duration.seconds(1) })),
-    Layer.provideMerge(CryptoLive),
+    Layer.provideMerge(runner('skill-refinement', engineDatabase(folders))),
     Layer.provideMerge(modules),
   );
   const runtime = ManagedRuntime.make(layer);
@@ -243,6 +232,7 @@ const MANAGED_WORKER_LOG: Record<ManagedOperation, { readonly failed: string; re
 
 /** The running workflow, as the daemon uses it. */
 export interface SkillRefinementRunner {
+  readonly workflows: WorkflowHost;
   /** The dashboard's data, all of it read at the call. */
   readonly pageData: () => Promise<RefinementPageData>;
   /** Sets one limit of the workflow and has its runs act on it at once. A whole number of 0 or more; none, for runs only, is its default. */
@@ -427,7 +417,29 @@ export const startSkillRefinement = async (input: {
   const { platform } = service;
   // Each queue counted when it may have changed, for the dashboard's queues over time; only the process running the workflow records them.
   platform.queueCounts.record((count) => service.runtime.runPromise(count));
+  const addFeedback: SkillRefinementRunner['addFeedback'] = async ({ slug, text, arrived = new Date() }) => {
+    const destination = outbox?.cutOver() ? outbox : managedOutbox;
+    if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
+    const item = itemId({ arrived, slug });
+    destination.enqueue({ item, text });
+    return item;
+  };
+  const feedback = z.strictObject({
+    slug: z.string().max(42).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+    text: z.string().trim().min(1).max(32000),
+  });
   input.onState({
+    workflows: { platform, events: [{
+      workflow: WORKFLOW, event: 'feedback', directOnly: true,
+      description: 'Queue feedback for skill refinement. Existing pause settings and limits still apply.',
+      schema: z.toJSONSchema(feedback),
+      validate: fields => feedback.parse(fields),
+      async submit({ fields, requestId, arrived }) {
+        const { slug, text } = feedback.parse(fields);
+        const item = await addFeedback({ slug: slug + '-' + requestId.slice(0, 16), text, arrived: new Date(arrived) });
+        return { item };
+      },
+    }] },
     pageData: async () => {
       const now = Date.now() / 1000;
       const declared = platform.steps.declaredWorkflows();
@@ -460,12 +472,6 @@ export const startSkillRefinement = async (input: {
       service.kick();
       console.log(`[skill refinement] ${workflow}: ${limit} limit set to ${String(value)} from the dashboard`);
     },
-    addFeedback: async ({ slug, text, arrived = new Date() }) => {
-      const destination = outbox?.cutOver() ? outbox : managedOutbox;
-      if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
-      const item = itemId({ arrived, slug });
-      destination.enqueue({ item, text });
-      return item;
-    },
+    addFeedback,
   });
 };

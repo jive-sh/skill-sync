@@ -12,13 +12,8 @@ import type { Delivery } from '../t3';
 /** Only a dedicated named Slack approval may carry an isolated prompt. Corrections have no action. */
 export interface ApprovedTurn {
   readonly prompt: string;
-  /** Pending means the same idempotent review can be checked again. Undefined selects the harness on the first check only. */
-  readonly reviewAction?: {
-    readonly key: string;
-    /** A lost result may be reported, but it never authorizes another action. */
-    readonly unconfirmed: string;
-    readonly check: () => Promise<string | undefined | { readonly pending: true }>;
-  };
+  /** Bind the original execution prompt to the approved event and the assigned conversation. */
+  readonly binding?: string;
 }
 
 /** One delivery to hand to an agent, as Tell has it. */

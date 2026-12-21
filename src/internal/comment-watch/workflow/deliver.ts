@@ -1,6 +1,6 @@
 /**
  * DELIVER COMMENTS: one run a target (a pull request's T3 thread, a project's command thread), in code. What was found for it
- * since goes as one message, with each draft Post reply's Check style sent back to it since. Outside Discord and Slack, code first posts the acknowledgement, which stays when the agent later
+ * since goes as one message, with each draft Post reply's Check style sent back to it since. Code first posts the acknowledgement, which stays when the agent later
  * replies with its "Done in". An approval goes once its acknowledgement is there: one that could not be posted yet waits for it, and nothing
  * else does; one the place refused is recorded so, and is never delivered.
  *
@@ -40,7 +40,7 @@ export const defineDeliver = (deps: DispatchServices & {
   const at = import.meta.path;
 
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of targets with something to deliver.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
-  const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges approvals outside Discord and Slack, and puts what the target has not been told, drafts sent back included, in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...(p.sentBack === 0 ? [] : [`${p.sentBack} sent back`]), ...p.waiting].join('; ') });
+  const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges each approval before delivery, and puts what the target has not been told, drafts sent back included, in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...(p.sentBack === 0 ? [] : [`${p.sentBack} sent back`]), ...p.waiting].join('; ') });
   const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Dispatches once to the assigned agent or checks the original run.', success: Schema.String, reason: (id) => id === 'waiting' ? 'waiting for the original run' : `delivered ${id}` });
 
   const pick = (run: string) => Effect.map(queueNow({ workflow: DELIVER_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
@@ -57,14 +57,9 @@ export const defineDeliver = (deps: DispatchServices & {
     const ready: DeliveryEvent[] = [];
     const waiting: string[] = [];
     for (const { event, source } of yield* store.undelivered(target)) {
-      // Slack and Discord approvals need no separate acknowledgement.
-      if (event.kind === 'plan approved' && isWorkerSource(source)) {
-        ready.push({ ...event, workerSource: source });
-        continue;
-      }
       if (event.kind !== 'plan approved') { ready.push(event); continue; }
       const result = yield* Effect.result(acknowledged(event));
-      if (Result.isSuccess(result) && (result.success.outcome === 'posted' || result.success.outcome === 'already there')) { ready.push(event); continue; }
+      if (Result.isSuccess(result) && (result.success.outcome === 'posted' || result.success.outcome === 'already there')) { ready.push(isWorkerSource(source) ? { ...event, workerSource: source } : event); continue; }
       // Refused, it is recorded with its post, and `undelivered` gives it no more.
       if (Result.isSuccess(result) && result.success.outcome === 'refused') waiting.push(`an approval is not delivered: its acknowledgement was refused: ${result.success.why}`);
       else waiting.push(`an approval waits for its acknowledgement: ${Result.isSuccess(result) ? result.success.why : describeFailure(result.failure)}`);

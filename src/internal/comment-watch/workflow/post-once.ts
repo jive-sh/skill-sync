@@ -7,14 +7,13 @@
  */
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Schema } from 'effect';
-import { holdsAcknowledgementLine, sameWords } from '../protocol';
+import { holdsAcknowledgementLine, sameWords, TIMING_RECEIPT } from '../protocol';
 import { authorizeHarnessResult } from '../replies';
 import { isOrderKind, ServiceUnavailable, type ICommentSource, type PreparedReply, type Refused, type SignInExpired } from '../source/interface';
 import type { ICommentStore, WatchStoreError } from '../store/interface';
 import { positioned, unavailableImages, unsupported, type UploadedImage } from '../images';
 import { postParts } from './post-parts';
 import { timingFooter } from './reply-timing';
-import { isWorkerSource } from '../worker';
 
 export const Made = Schema.Struct({ outcome: Schema.Literals(['posted', 'already there', 'refused', 'held']), post: Schema.String, url: Schema.String, why: Schema.String });
 export type Made = typeof Made.Type;
@@ -63,9 +62,15 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     if (images.length && !provider) return yield* refused(unsupported);
     const prepared = post.timed && source.prepareReply !== undefined
       ? yield* source.prepareReply(post.event) : undefined;
-    // Channel replies carry the same saved timings whether or not delivery needs preparation.
-    const maybeTiming = post.timed && isWorkerSource(source.id) ? yield* store.replyTiming({ id, at: now() }) : Option.none();
-    const footer = Option.isSome(maybeTiming) ? `\n\n${timingFooter(maybeTiming.value)}` : '';
+    // Freeze the footer once for every destination, including retries after a lost response.
+    const maybeTiming = post.timed ? yield* store.replyTiming({ id, at: now() }) : Option.none();
+    const footer = Option.isSome(maybeTiming) ? `\n\n${timingFooter(maybeTiming.value, source.replyFormat)}` : '';
+    const tooLarge = (text: string) => Option.isSome(source.maxPostBytes) && Buffer.byteLength(text) > source.maxPostBytes.value;
+    const delivery: PreparedReply = prepared ?? {
+      // Keep an accepted body intact. A separate receipt uses the same durable multipart send as a long Discord reply.
+      parts: ({ text, footer }) => footer && tooLarge(text + footer) ? [text, TIMING_RECEIPT + footer.trimStart()] : [text + footer],
+      send: (text, files) => source.reply(post.event, text, files),
+    };
     if (provider) {
       const uploaded: UploadedImage[] = [];
       for (const [slot, image] of images.entries()) {
@@ -99,25 +104,27 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
         }
       } else {
         const reference = provider.reference;
-        const text = (reference ? ordered.map(item => typeof item === 'string' ? item : reference(item)).join('\n') : post.text) + footer;
-        if (Option.isSome(source.maxPostBytes) && Buffer.byteLength(text) > source.maxPostBytes.value) {
+        const text = reference ? ordered.map(item => typeof item === 'string' ? item : reference(item)).join('\n') : post.text;
+        parts.push(...delivery.parts({ text, footer }));
+        if (parts.some(tooLarge)) {
           return yield* Effect.fail(unavailableImages('The reply with its image links exceeds the destination limit.'));
         }
-        parts.push(text);
         files.push(reference ? [] : uploaded);
+        if (parts.length > 1) files.push([]);
       }
       const { first, sent } = yield* postParts({ store, post, posts, parts, files, now,
         filesThread: () => source.thread(post.event),
-        prepared: guarded(prepared ?? { parts: () => parts, send: text => source.reply(post.event, text, uploaded) }),
+        prepared: guarded(prepared ?? { parts: delivery.parts, send: text => source.reply(post.event, text, text === parts[0] ? uploaded : undefined) }),
       });
       for (const image of uploaded) yield* provider.verify(image);
       yield* store.recordPosted({ id, post: first.post, url: first.url, at: now() });
       return { outcome: sent ? 'posted' : 'already there', post: first.post, url: first.url, why: '' };
     }
-    if (prepared !== undefined && footer !== '') {
-      const parts = prepared.parts({ text: post.text, footer });
+    if (footer !== '') {
+      const parts = delivery.parts({ text: post.text, footer });
+      if (parts.some(tooLarge)) return yield* refused('The timing receipt exceeds the destination limit.');
       if (parts.length > 1) {
-        const { first, sent } = yield* postParts({ store, post, posts, prepared: guarded(prepared), parts, now });
+        const { first, sent } = yield* postParts({ store, post, posts, prepared: guarded(delivery), parts, now });
         yield* store.recordPosted({ id, post: first.post, url: first.url, at: now() });
         return { outcome: sent ? 'posted' : 'already there', post: first.post, url: first.url, why: sent ? '' : 'an earlier try posted it' };
       }

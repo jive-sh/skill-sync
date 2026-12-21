@@ -62,6 +62,7 @@ const Posted = Schema.Struct({
 export class GoogleDocSource implements ICommentSource {
   readonly id: string;
   readonly settings: ReadonlyArray<NamedPlace>;
+  readonly replyFormat = 'plain';
   readonly maxPostBytes = Option.some(MAX_POST_BYTES);
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;

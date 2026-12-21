@@ -3,10 +3,11 @@ import { Effect } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import * as harness from '../pr-watch/slack-harness';
+import * as harness from '../slack-harness';
 import { FakeJev } from './fakes/fake-jev.test';
 import { FakeT3 } from './fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from './fakes/fake-writer.test';
+import { ACKNOWLEDGEMENT } from './protocol';
 import { FIND_EVERY_SECONDS, makeCommentWatch } from './service';
 import { CHANNEL, FakeSlack, MENTION } from './source/slack-channel/fake-slack.test';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
@@ -78,7 +79,9 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
     const [approval] = invoke.mock.calls[1]!;
     expect(approval.settings).toEqual(reviewer);
     expect(approval.requestId).not.toBe(draft.requestId);
-    expect(approval.prompt).toMatch(/approv/i);
+    expect(approval.prompt).toContain('workflows_submit_event');
+    expect(slack.posts).toHaveLength(2);
+    expect(slack.posts[1]!.text).toContain(ACKNOWLEDGEMENT);
     expect(approval.prompt).toContain('I will review the open pull requests.');
     expect(approval.prompt).not.toContain('delegate_task');
     expect(approval.prompt).not.toContain('Never take actions');
@@ -87,6 +90,8 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
     watch = start();
     await find();
     await deliver();
+    expect(slack.posts).toHaveLength(2);
+    expect(slack.posts[1]!.text).toContain(ACKNOWLEDGEMENT);
     expect(invoke).toHaveBeenCalledTimes(3);
     expect(invoke.mock.calls[2]![0]).toMatchObject({
       settings: reviewer, requestId: approval.requestId, prompt: approval.prompt,

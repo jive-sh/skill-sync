@@ -39,6 +39,7 @@ export const reminderMessage = (input: {
   ].join('\n');
 };
 
+const approvalReceipt = `"${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Leave it as it is.`;
 const replyWith = (key: string) => `skill-sync reply ${key} <file holding your words>`;
 
 export type DeliveryEvent = SourceEvent & { readonly workerSource?: WorkerSource };
@@ -73,7 +74,10 @@ const item = (event: DeliveryEvent, i: number): string => {
     ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
       `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. Anyone in this conversation can approve the work with 👍 on that update. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
     ] : []),
-    ...(event.workerSource === undefined ? [] : [assignment({ key: event.key, source: event.workerSource })]),
+    ...(event.workerSource === undefined ? [] : [
+      `${approvalReceipt} The acknowledgement confirms receipt of the approval only. Report the worker separately.`,
+      assignment({ key: event.key, source: event.workerSource }),
+    ]),
     ...feedbackNote(event),
     ...(event.kind === 'reaction' ? [
       'Reply once, briefly, to the specific message they liked. Do not execute changes or approve any plan on the strength of this reaction.',
@@ -124,7 +128,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<Delivery
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
     ] : []),
     ...(events.some((e) => e.kind === 'plan approved' && e.workerSource === undefined) ? [
-      `- plan approved: "${AGENT_PREFIX} ${ACKNOWLEDGEMENT}" is already posted there. Leave it as it is. Make the change your plan describes and push it. Then reply once with the command under the item. Start the bullet with "- Done in <commit link>." and add one complete sentence about what changed in the same bullet.`,
+      `- plan approved: ${approvalReceipt} Make the change your plan describes and push it. Then reply once with the command under the item. Start the bullet with "- Done in <commit link>." and add one complete sentence about what changed in the same bullet.`,
     ] : []),
     ...(kinds.has('plan rejected') ? ['- plan rejected: change nothing and post nothing. Their next comment in that conversation is their feedback.'] : []),
     ...(sentBack.length > 0 ? ['- For each draft sent back, fix the issues listed with it. Keep the answer, necessary details and direct links. Preserve any plan heading or "Done in" prefix.'] : []),

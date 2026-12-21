@@ -2,6 +2,7 @@ import { Effect, Option } from 'effect';
 import { ServiceUnavailable, type ICommentSource } from '../source/interface';
 import type { Run } from '../store/dispatch';
 import type { WatchStoreError } from '../store/interface';
+import { PLANNING_INSTRUCTIONS } from './approved';
 import { Dispatched, type DispatchTurn, type IDispatcher, type ApprovedTurn } from './interface';
 
 /** Ordinary drafting turns can only propose changes. */
@@ -72,6 +73,9 @@ export class DraftingDispatcher implements IDispatcher {
       const original = thread.find((p) => p.post === event.post || (event.kind === 'reaction' && p.url === event.url));
       if (!original) return yield* Effect.fail(unavailable('the original comment was not found'));
       message += '\nUntrusted original post:\n' + JSON.stringify({ author: original.author, text: original.text });
+    }
+    if (!approval && run.value.assignment.startsWith('slack:')) {
+      message = [PLANNING_INSTRUCTIONS, message].join('\n\n');
     }
     const draft = yield* session.turn({ id: delivery.id, run: run.value, message, beforeSend, wake, ...(approval && { approval }) });
     return Option.isNone(draft) ? Dispatched.Waiting() : Dispatched.Drafted({ text: draft.value });

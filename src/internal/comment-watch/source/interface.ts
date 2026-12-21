@@ -160,6 +160,8 @@ export interface IConversationSettlement {
 
 /** What a source found. It may give an event again, and gives each until its place no longer holds it: the store takes each once. */
 export interface Listing {
+  /** Complete, ordered thread snapshots. An omitted thread says nothing about its state. */
+  readonly observedThreads?: readonly ObservedThread[];
   readonly events: ReadonlyArray<Listed>;
   /** Each settle signal it read, given again on later listings like an event: the store takes each once. */
   readonly settles: ReadonlyArray<SettleSignal>;
@@ -178,7 +180,14 @@ export interface ReplyPart {
   readonly url: string;
 }
 
+export interface ObservedThread {
+  readonly conversation: string;
+  readonly posts: readonly ThreadPost[];
+}
+
 export interface ThreadPost extends ReplyPart {
+  /** The decision that still applies to this exact plan, if confirmed by this read. */
+  readonly approvalKey?: string;
   readonly author: string;
   /** Individually addressable messages, where the service splits a reply. */
   readonly parts?: ReadonlyArray<ReplyPart>;

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
@@ -10,30 +10,84 @@ import { GoogleDocs } from './google-docs';
 const project = import.meta.dir + '/../../..';
 const docSource = { kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'project-1' }], tokenCommand: ['/bin/false'] };
 
+function startDaemon(home: string) {
+  const env = { ...process.env, HOME: home, PATH: join(home, 'bin') + ':' + process.env['PATH'] };
+  const daemon = Bun.spawn([process.execPath, 'src/daemons/skill-sync-daemon.ts'], { cwd: project, env, stdout: 'ignore', stderr: 'pipe' });
+  const errors = daemon.stderr.text();
+  const cli = async (...args: string[]) => {
+    const child = Bun.spawn([process.execPath, 'src/entrypoints/skill-sync.ts', ...args], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' });
+    const [code, out, err] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+    return { code, out, err };
+  };
+  const watching = async () => {
+    let status = await cli('watching', '--json');
+    for (let retries = 0; status.code !== 0 && daemon.exitCode === null && retries < 30; retries++) {
+      await Bun.sleep(100);
+      status = await cli('watching', '--json');
+    }
+    return status;
+  };
+  const stop = async () => {
+    daemon.kill();
+    await daemon.exited;
+    rmSync(home, { recursive: true, force: true });
+    return errors;
+  };
+  return { daemon, cli, watching, stop };
+}
+
+for (const { file, watch, reason } of [
+  { file: 'skill-sync.json', watch: { commentWatch: { sources: 'invalid' } }, reason: 'sources' },
+  {
+    file: 'skill-sync.jsonc',
+    watch: {
+      commentWatch: { sources: [docSource] },
+      pullRequestWatch: { rules: [{
+        id: 'mine', organization: 'example', needsMyReview: true, destination: 'missing',
+        brief: { skill: 'pr-brief', harness: 't3' },
+      }] },
+    },
+    reason: 'destination missing',
+  },
+]) {
+  test.skipIf(process.platform === 'win32')(`invalid watch settings in ${file} stop only the watches`, async () => {
+    const home = mkdtempSync(join(tmpdir(), 'ss-'));
+    const dir = join(home, '.jive');
+    mkdirSync(dir);
+    const settings = join(dir, file);
+    writeFileSync(settings, JSON.stringify({ endpoint: 'https://example.invalid', machine: 'scratch', ...watch }));
+    const { daemon, cli, watching, stop } = startDaemon(home);
+    let log: string;
+    try {
+      const status = await watching();
+      expect(status.code).toBe(0);
+      expect(JSON.parse(status.out)).toMatchObject({ state: 'not watching', reason: expect.stringContaining(reason) });
+      expect(await cli('list')).toMatchObject({ code: 1, err: expect.stringContaining('this machine is signed out') });
+      expect(daemon.exitCode).toBeNull();
+      expect(existsSync(join(dir, 'comment-watch', 'comment-watch.db'))).toBeFalse();
+      expect(existsSync(join(dir, 'pr-watch', 'watch.db'))).toBeFalse();
+    } finally {
+      log = await stop();
+    }
+    expect(log).toContain('comment watch: ' + settings);
+    expect(log).toContain(reason);
+  }, 45_000);
+}
+
 test.skipIf(process.platform === 'win32')('the same running daemon reloads serialized watch commands and preserves unrelated settings', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ss-'));
   const dir = join(home, '.jive');
   mkdirSync(dir);
   mkdirSync(join(home, 'bin'));
   const settings = join(dir, 'skill-sync.json');
-  const env = { ...process.env, HOME: home, PATH: join(home, 'bin') + ':' + process.env['PATH'] };
   const original = { endpoint: 'https://example.invalid', machine: 'scratch', exclude: ['keep'] };
   const oldPairs = { kind: 'github-pull-requests', repositories: ['Owner/One', 'Owner/Two'], authors: ['Alice', 'Bob'], project: 'project-1' };
   writeFileSync(settings, JSON.stringify({ ...original, commentWatch: { tag: 'agent', sources: [docSource, oldPairs] } }), { mode: 0o600 });
   writeFileSync(join(dir, 'comment-watch-t3.json'), JSON.stringify({ commentRouters: { 'project-1': 'https://example.invalid/t3' } }));
   writeFileSync(join(home, 'bin', 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
-  const daemon = Bun.spawn([process.execPath, 'src/daemons/skill-sync-daemon.ts'], { cwd: project, env, stdout: 'ignore', stderr: 'ignore' });
-  const cli = async (...args: string[]) => {
-    const child = Bun.spawn([process.execPath, 'src/entrypoints/skill-sync.ts', ...args], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' });
-    const [code, out, err] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
-    return { code, out, err };
-  };
+  const { daemon, cli, watching, stop } = startDaemon(home);
   try {
-    let status = await cli('watching', '--json');
-    for (let retries = 0; status.code !== 0 && retries < 30; retries++) {
-      await Bun.sleep(100);
-      status = await cli('watching', '--json');
-    }
+    const status = await watching();
     expect(status).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
     const edits = await Promise.all([
       cli('watch', 'pr', 'owner/three', 'carol', 'project-1'),
@@ -59,9 +113,7 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
     ]));
     expect(daemon.exitCode).toBeNull();
   } finally {
-    daemon.kill();
-    await daemon.exited;
-    rmSync(home, { recursive: true, force: true });
+    await stop();
   }
 }, 45_000);
 

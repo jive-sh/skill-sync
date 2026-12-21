@@ -41,6 +41,7 @@ export const postedFiles = (message: Message) => {
 };
 const Message = Schema.Struct({
   ts: Timestamp, thread_ts: Schema.optionalKey(Timestamp), latest_reply: Schema.optionalKey(Timestamp),
+  reactions: Schema.optionalKey(Reactions),
   user: Schema.optionalKey(Schema.String), bot_id: Schema.optionalKey(Schema.String), app_id: Schema.optionalKey(Schema.String),
   subtype: Schema.optionalKey(Schema.String), text: Schema.optionalKey(Schema.String),
   blocks: Schema.optionalKey(Schema.Array(Schema.Unknown)), edited: Schema.optionalKey(Schema.Unknown),
@@ -53,6 +54,30 @@ const Page = Schema.Struct({
 const ReactionList = Schema.Struct({ ...Success, message: Schema.Struct({ reactions: Schema.optionalKey(Reactions) }) });
 const User = Schema.Struct({ ...Success, user: Schema.Struct({ is_bot: Schema.Boolean, is_app_user: Schema.optionalKey(Schema.Boolean) }) });
 const Posted = Schema.Struct({ ...Success, channel: ChannelId, ts: Timestamp });
+const RequestPosted = Schema.Struct({ ...Posted.fields, message: Schema.optionalKey(Message) });
+
+const safeLink = (href: string) => {
+  const url = URL.parse(href);
+  return !!url && !url.username && !url.password && /^https:\/\/[^<>|\\\s]+$/.test(href);
+};
+// Accept only the rich text emitted by slackBrief. Native user and broadcast elements
+// would bypass escaping of the fallback text.
+const BriefSection = Schema.Struct({
+  type: Schema.Literal('rich_text_section'),
+  elements: Schema.NonEmptyArray(Schema.Union([
+    Schema.Struct({ type: Schema.Literal('text'), text: Schema.String, style: Schema.optionalKey(Schema.Struct({
+      bold: Schema.optionalKey(Schema.Boolean), code: Schema.optionalKey(Schema.Boolean),
+    })) }),
+    Schema.Struct({ type: Schema.Literal('link'), text: Schema.String, url: Schema.String.check(Schema.makeFilter(safeLink)) }),
+  ])),
+});
+const decodeBrief = Schema.decodeUnknownOption(Schema.NonEmptyArray(Schema.Struct({
+  type: Schema.Literal('rich_text'),
+  elements: Schema.NonEmptyArray(Schema.Union([BriefSection, Schema.Struct({
+    type: Schema.Literal('rich_text_list'), style: Schema.Literals(['bullet', 'ordered']),
+    indent: Schema.Finite, elements: Schema.NonEmptyArray(BriefSection),
+  })])),
+})));
 
 export interface Bot { readonly id: string; readonly botId: string; readonly team: string; readonly name: string; readonly origin: string }
 export interface Location { readonly channel: string; readonly message: string }
@@ -106,6 +131,9 @@ export const postedText = (message: Message): string => {
   return (message.text ?? '').replace(/^:robot(?:_face)?:/, '🤖').replace(/<((?:https?:\/\/)[^>|]+)>/g, '$1')
     .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 };
+
+interface PostKey { channel: string; root?: string; requestId: string }
+const isRoot = (m: Message) => !m.thread_ts || m.thread_ts === m.ts;
 
 interface Call<A> {
   readonly method: string;
@@ -174,9 +202,13 @@ export class SlackApi {
     return '#' + info.name;
   }
 
+  private *historyPage(input: { channel: string; latest?: string; cursor?: string }) {
+    return yield* this.call({ method: 'conversations.history', query: { ...input, limit: '100' }, schema: Page });
+  }
+
   /** Newest first. A time boundary across polls avoids persisting short-lived Slack pagination cursors. */
   *history(input: { channel: string; latest?: string }): Effect.fn.Return<typeof Page.Type, SourceFailure> {
-    const page = yield* this.call({ method: 'conversations.history', query: { ...input, limit: '100' }, schema: Page });
+    const page = yield* this.historyPage(input);
     if (!page.messages.length && (page.has_more || page.response_metadata?.next_cursor)) {
       return yield* Effect.fail(unavailable('Slack returned an incomplete channel history'));
     }
@@ -201,7 +233,7 @@ export class SlackApi {
 
   *message(at: Location) {
     const result = yield* this.call({ method: 'reactions.get', query: { channel: at.channel, timestamp: at.message, full: 'true' },
-      schema: Schema.Struct({ ...Success, message: Schema.Struct({ ...Message.fields, reactions: Schema.optionalKey(Reactions) }) }) });
+      schema: Schema.Struct({ ...Success, message: Message }) });
     return result.message;
   }
 
@@ -310,46 +342,75 @@ export class SlackApi {
     return sent.ts;
   }
 
-  /** A stable block ID survives a lost chat.postMessage response. Callers serialize sends for a given request. */
-  *postOnce(input: {
-    channel: string; root?: string; requestId: string; text: string; mention?: string; link?: { url: string; label: string };
-    blocks?: ReadonlyArray<{ type: 'rich_text'; elements: readonly unknown[] }>;
-  }): Effect.fn.Return<string, SourceFailure> {
-    const { channel, root, mention, link, requestId } = input;
-    if (!requestId || !input.text.trim() || (mention !== undefined && !/^[UW][A-Z0-9]+$/.test(mention))) {
-      return yield* Effect.fail(refused('Invalid Slack request ID, message or mention'));
+  /** Recover a prior attempt without authorizing another write if history is still stale. */
+  *findPost(input: PostKey): Effect.fn.Return<string | undefined, SourceFailure> {
+    return (yield* this.lookupPost(input)).ts;
+  }
+
+  private *lookupPost({ channel, root, requestId }: PostKey) {
+    if (!Schema.is(ChannelId)(channel) || (root !== undefined && !Schema.is(Timestamp)(root)) || !requestId.trim()) {
+      return yield* Effect.fail(refused('Invalid Slack destination or request ID'));
     }
     const me = yield* this.identity();
     yield* this.channel(channel);
     const marker = 'skill-sync-' + createHash('sha256').update(JSON.stringify([me.team, channel, root, requestId])).digest('hex');
-    const matches = (m: Message) => (m.user === me.id || m.bot_id === me.botId) && Option.contains(firstBlockId(m), marker);
+    // A bot message can omit either ID, but every ID present must agree.
+    const matches = (m: Message) => (m.user !== undefined || m.bot_id !== undefined)
+      && (m.user === undefined || m.user === me.id) && (m.bot_id === undefined || m.bot_id === me.botId)
+      && (!this.input.slack || m.app_id === undefined || m.app_id === this.input.slack.appId)
+      && (root ? m.thread_ts === root && m.ts !== root : isRoot(m))
+      && Option.contains(firstBlockId(m), marker);
     if (root) {
       const messages = yield* this.thread({ channel, root });
-      const existing = messages.find(m => m.thread_ts === root && m.ts !== root && matches(m));
-      if (existing) return existing.ts;
-    } else {
-      let page = yield* this.history({ channel });
-      for (;;) {
-        const existing = page.messages.find(m => (!m.thread_ts || m.thread_ts === m.ts) && matches(m));
-        if (existing) return existing.ts;
-        if (!page.has_more && !page.response_metadata?.next_cursor) break;
-        const latest = page.messages.at(-1)!.ts;
-        page = yield* this.history({ channel, latest });
-        if (page.messages.length && page.messages[0]!.ts >= latest) {
-          return yield* Effect.fail(unavailable('Slack history did not advance'));
-        }
+      if (!messages.some(m => m.ts === root && isRoot(m))) return yield* Effect.fail(unavailable('Slack did not confirm the thread parent'));
+      return { marker, matches, ts: messages.find(matches)?.ts };
+    }
+
+    // Follow cursors within this scan, falling back to a time boundary for has_more alone.
+    const seen = new Set<string>();
+    let query: { channel: string; latest?: string; cursor?: string } = { channel };
+    for (;;) {
+      const page = yield* this.historyPage(query);
+      if (query.latest && page.messages.length && page.messages[0]!.ts >= query.latest) {
+        return yield* Effect.fail(unavailable('Slack history did not advance'));
+      }
+      const ts = page.messages.find(matches)?.ts;
+      const cursor = page.response_metadata?.next_cursor;
+      if (ts || (!cursor && !page.has_more)) return { marker, matches, ts };
+      if (cursor) {
+        if (seen.has(cursor)) return yield* Effect.fail(unavailable('Slack history did not advance'));
+        seen.add(cursor);
+        query = { ...query, cursor };
+      } else {
+        const latest = page.messages.at(-1)?.ts;
+        if (!latest) return yield* Effect.fail(unavailable('Slack returned an incomplete channel history'));
+        query = { channel, latest };
       }
     }
+  }
+
+  /** A stable block ID survives a lost chat.postMessage response. Callers serialize sends for a given request. */
+  *postOnce(input: PostKey & {
+    text: string; mention?: string; link?: { url: string; label: string };
+    blocks?: ReadonlyArray<{ type: 'rich_text'; elements: readonly unknown[] }>;
+  }): Effect.fn.Return<string, SourceFailure> {
+    const { channel, root, mention, link } = input;
+    if (!input.text.trim() || (mention !== undefined && !/^[UW][A-Z0-9]+$/.test(mention))) {
+      return yield* Effect.fail(refused('Invalid Slack message or mention'));
+    }
+    const { marker, matches, ts } = yield* this.lookupPost(input);
+    if (ts) return ts;
     // Only the explicit mention and link can generate Slack markup, never PR text or model output.
     const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     const prefix = mention ? '<@' + mention + '>' : '';
     const blocks = [];
     let text = (prefix ? prefix + ' ' : '') + escape(input.text);
     if (input.blocks) {
-      if (prefix || link || !input.blocks.length) return yield* Effect.fail(refused('Invalid Slack rich text request'));
-      blocks.push({ ...input.blocks[0], block_id: marker }, ...input.blocks.slice(1));
+      const brief = decodeBrief(input.blocks);
+      if (prefix || link || Option.isNone(brief)) return yield* Effect.fail(refused('Invalid Slack rich text request'));
+      blocks.push({ ...brief.value[0], block_id: marker }, ...brief.value.slice(1));
     } else if (link) {
-      if (!URL.canParse(link.url) || !/^https:\/\/[^<>|\\\s]+$/.test(link.url)) {
+      if (!safeLink(link.url)) {
         return yield* Effect.fail(refused('Invalid Slack link'));
       }
       text += ' <' + escape(link.url) + '|' + escape(link.label.replaceAll('|', '–')) + '>';
@@ -364,11 +425,15 @@ export class SlackApi {
       }
     }
     if (Array.from(text).length > 40_000) return yield* Effect.fail(refused('Slack message is too long'));
-    const sent = yield* this.call({ method: 'chat.postMessage', writeTo: channel, schema: Posted, body: {
+    const sent = yield* this.call({ method: 'chat.postMessage', writeTo: channel, schema: RequestPosted, body: {
       channel, ...(root ? { thread_ts: root, reply_broadcast: false } : {}), text, blocks, parse: 'none', ...(input.blocks ? { mrkdwn: false } : {}),
       unfurl_links: false, unfurl_media: false,
     } });
     if (sent.channel !== channel) return yield* Effect.fail(unavailable('Slack returned a different channel'));
+    const echo = sent.message;
+    if (sent.ts === root || (echo && (echo.ts !== sent.ts || !matches(echo)))) {
+      return yield* Effect.fail(unavailable('Slack did not confirm the requested message'));
+    }
     return sent.ts;
   }
 

@@ -1,17 +1,33 @@
 /** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
 import { Effect, Option, pipe, Result } from 'effect';
-import { asAgents, replyRefusal } from './protocol';
+import { asAgents, isPlan, replyRefusal } from './protocol';
 import { isWorkerSource, workerReport } from './worker';
-import type { ICommentSource } from './source/interface';
-import type { ICommentStore, WatchStoreError } from './store/interface';
+import { Refused, ServiceUnavailable, type ICommentSource, type SourceFailure } from './source/interface';
+import type { ICommentStore, KnownEvent, WatchStoreError } from './store/interface';
 import { parseImageDraft, unsupported } from './images';
 import { titledReply } from './title';
 
 export type Handed = { readonly waiting: string } | { readonly refused: string } | { readonly id: string };
 
+/** Validate a named result against the watch that supplied the approval, including on a later posting attempt. */
+export const authorizeHarnessResult = (source: Pick<ICommentSource, 'id' | 'authorize' | 'acceptsReminder'> | undefined, event: KnownEvent) =>
+  Effect.gen(function* (): Effect.fn.Return<void, SourceFailure> {
+    if (event.kind === 'plan approved' && source?.id === event.source && event.target.kind === 'project' && isWorkerSource(event.source)) {
+      if (source.authorize) return yield* source.authorize(event);
+      // Discord cannot confirm the original channel, project and watch ID until its first listing after restart.
+      if (event.source === 'discord' && source.acceptsReminder) {
+        if (source.acceptsReminder(event)) return;
+        const reason = 'the original Discord channel watch is unconfirmed';
+        return yield* Effect.fail(new ServiceUnavailable({ service: 'Discord', reason, plain: reason }));
+      }
+    }
+    const reason = 'the original watch no longer authorizes this approval';
+    return yield* Effect.fail(new Refused({ service: event.source, status: null, reason, plain: reason }));
+  });
+
 /** Keeps an agent's words for an event as a post to be made, or says why they are not one. */
 export const handOver = (deps: { readonly store: ICommentStore; readonly sources: ReadonlyArray<ICommentSource>; readonly tag: string; readonly now: () => number }) =>
-  (input: { readonly key: string; readonly text: string }): Effect.Effect<Handed, WatchStoreError> => pipe(Effect.gen(function* (): Effect.fn.Return<Handed, WatchStoreError> {
+  (input: { readonly key: string; readonly text: string; readonly harnessDelivery?: string }): Effect.Effect<Handed, WatchStoreError> => pipe(Effect.gen(function* (): Effect.fn.Return<Handed, WatchStoreError> {
     const { store, tag, now } = deps;
     const found = yield* store.event(input.key);
     if (Option.isNone(found)) return { refused: `${input.key} is no comment this machine was told of` };
@@ -19,8 +35,21 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const approved = event.kind === 'plan approved';
     // The "Done in" of a plan they approved is still its own; any other reply waits for what they say after a 👎.
     if (event.kind === 'plan rejected' || (!approved && store.standsRejected(event.key))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
-    if (isWorkerSource(event.source) && approved && event.target.kind === 'project') {
-      const source = deps.sources.find((s) => s.id === event.source);
+    const source = deps.sources.find((s) => s.id === event.source);
+    const assignment = approved ? store.dispatch.assignmentFor(event.key) : undefined;
+    const harness = assignment?.startsWith('slack:');
+    if (harness || input.harnessDelivery !== undefined) {
+      if (!harness || assignment === 'slack:' || !input.harnessDelivery) return { refused: 'only the assigned Slack harness can report this approval' };
+      const run = yield* store.dispatch.original(input.harnessDelivery);
+      if (Option.isNone(run) || run.value.key !== event.key || run.value.assignment !== assignment ||
+          run.value.dispatched === null || run.value.answered !== null) {
+        return { refused: 'this delivery has no outstanding Slack harness claim for this approval' };
+      }
+      const [item, another] = yield* store.deliveryEvents(input.harnessDelivery);
+      if (!item || another || item.key !== event.key || item.withdrawn) return { refused: 'this approval is no longer in the delivery' };
+      const allowed = yield* Effect.result(authorizeHarnessResult(source, event));
+      if (Result.isFailure(allowed)) return allowed.failure._tag === 'Refused' ? { refused: allowed.failure.plain } : { waiting: allowed.failure.plain };
+    } else if (isWorkerSource(event.source) && approved && event.target.kind === 'project') {
       if (!source || (event.source === 'slack' && !source.authorize)) return { refused: `${event.source === 'discord' ? 'Discord' : 'Slack'} is no longer watched` };
       if (source.authorize) {
         const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));
@@ -30,14 +59,15 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
       if ('refused' in report) return report;
       return yield* store.reportWorker({ key: event.key, report, tag, at: now() });
     }
-    const draft = parseImageDraft(input.text);
+    // A harness reports only Markdown. Never interpret its output as local file paths or a title command.
+    const draft = harness ? undefined : parseImageDraft(input.text);
     if (draft && 'refused' in draft) return { refused: draft.refused };
-    const titled = draft ?? Option.getOrUndefined(titledReply(input.text));
+    const titled = harness ? undefined : draft ?? Option.getOrUndefined(titledReply(input.text));
     const words = titled?.text ?? input.text;
     const why = replyRefusal(words);
     if (why !== null) return { refused: why };
     const text = asAgents({ text: words, opening: event.opening, tag });
-    const source = deps.sources.find((s) => s.id === event.source);
+    if (harness && isPlan(text)) return { refused: 'report the approved work or a blocker in Markdown bullets' };
     if (source === undefined) return { refused: `this machine no longer watches ${event.url}` };
     if (draft && !source.images) return { refused: unsupported };
     const bytes = Buffer.byteLength(text);

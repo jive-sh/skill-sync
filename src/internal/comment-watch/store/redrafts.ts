@@ -1,3 +1,4 @@
+import { NAMED_SLACK } from '../approval-reminders';
 import { AT_WORK } from '../worker';
 
 /**
@@ -31,10 +32,11 @@ const CURRENT_UPDATE = `EXISTS (
  * Whether a failed draft still needs a correction. The caller chooses the verdict and delivery state. Earlier releases
  * stored a final style failure as a refusal, so a reminder can still carry its reasons. Aliases: comments c, comment_posts p.
  */
-export const CURRENT_REDRAFT = `(p.posted_at IS NULL
+export const CURRENT_REDRAFT = `(p.posted_at IS NULL AND c.kind <> 'plan rejected'
   AND (p.refused IS NULL OR EXISTS (SELECT 1 FROM comment_post_styles legacy WHERE legacy.id = p.id AND legacy.verdict = 'not posted'))
   AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = p.key)
   AND ((p.purpose = 'reply' AND ${LATEST_REPLY}
-      AND (c.kind <> 'plan approved' OR c.source NOT IN ('discord', 'slack') OR p.id IS (
-        SELECT a.verified_post FROM discord_attempts a WHERE a.key = p.key ORDER BY a.attempt DESC LIMIT 1)))
+      AND (c.kind <> 'plan approved' OR c.source NOT IN ('discord', 'slack')
+        OR ${NAMED_SLACK}
+        OR p.id IS (SELECT a.verified_post FROM discord_attempts a WHERE a.key = p.key ORDER BY a.attempt DESC LIMIT 1)))
     OR (p.purpose = 'progress' AND ${CURRENT_UPDATE})))`;

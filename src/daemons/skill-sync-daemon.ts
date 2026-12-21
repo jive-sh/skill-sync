@@ -98,12 +98,6 @@ if (settings === undefined) {
   // only fill the log.
   process.exit(0);
 }
-// Invalid PR destinations must fail before starting any poller.
-const validated = Effect.runSync(Effect.result(readWatches(CONFIG_PATH)));
-if (validated._tag === "Failure") {
-  console.error(`${CONFIG_PATH}: ${validated.failure}`);
-  process.exit(1);
-}
 const states = loadStates();
 
 /** Set while signed in. Everything that talks to the server reads it; signing out clears it. */
@@ -899,7 +893,14 @@ startSkillRefinement({
   void reportRefinement();
 });
 startWatch();
-void currentWatch.then((watch) => console.log("comment watch: " + (watch.notWatching ?? "watching")));
+// startCommentWatch validates both watches before polling. A bad watch must leave sync and upgrades running.
+void currentWatch.then(async (watch) => {
+  if (watch.notWatching !== null && (await watch.watching()).state === "not watching") {
+    console.error(`comment watch: ${CONFIG_PATH}: ${watch.notWatching}`);
+  } else {
+    console.log("comment watch: " + (watch.notWatching ?? "watching"));
+  }
+});
 const savedToken = loadToken();
 if (savedToken !== undefined) resume(savedToken);
 else console.log(`skill-sync daemon for ${settings.machine}; waiting for \`skill-sync login\``);

@@ -1,13 +1,23 @@
-import { expect, test } from 'bun:test';
+import { afterEach, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Effect } from 'effect';
 import { SlackApi } from '../comment-watch/source/slack-channel/api';
+import { saveSlackTokens } from '../comment-watch/source/slack-channel/credentials';
+import { slackTokenFile } from '../comment-watch/source/slack-channel/settings';
 import { CHANNEL, FakeSlack, tokens } from '../comment-watch/source/slack-channel/fake-slack.test';
 import { runSlackHarness, type SlackHarnessSettings } from './slack-harness';
 
 const run = <A, E>(fn: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(fn));
 const settings = { kind: 'slack', channel: CHANNEL, botUser: 'UCLAUDE' } as const;
+let home: string | undefined;
+afterEach(() => {
+  if (home) rmSync(home, { recursive: true, force: true });
+  home = undefined;
+});
 const args = (requestId: string, target: SlackHarnessSettings = settings) => ({
-  home: '/unused', settings: target, requestId, prompt: 'Explain <@UOTHER> and <!channel>.',
+  home: home ??= mkdtempSync(join(tmpdir(), 'slack-harness-')), settings: target, requestId, prompt: 'Explain <@UOTHER> and <!channel>.',
   signal: new AbortController().signal,
 });
 
@@ -62,6 +72,9 @@ test('a new work thread accepts only its designated bot and marked final reply, 
   const reply = { user: 'UCLAUDE', bot_id: 'BCLAUDE', thread_ts: ts, text: marker + '\nwrong' };
   slack.say({ ...reply, user: 'UOTHER' });
   slack.say({ ...reply, bot_id: 'BANOTHER' });
+  slack.say({ ...reply, bot_id: '' });
+  slack.say({ ...reply, text: '  ' + marker + '\nwrong' });
+  slack.say({ ...reply, text: '\n' + marker + '\nwrong' });
   slack.say({ ...reply, thread_ts: '1.2' });
   slack.say({ ...reply, text: 'Working on ' + marker });
   slack.say({ ...reply, text: marker + '\n' });
@@ -113,6 +126,95 @@ test('a timeout keeps the existing work request available for retry and cancella
   const count = slack.requests.length;
   await Bun.sleep(20);
   expect(slack.requests.length).toBe(count);
+});
+
+test('a failed history read allows a later send, but a lost post response permits only recovery', async () => {
+  const { slack, bot, options } = setup();
+  const input = args('preflight');
+  Effect.runSync(saveSlackTokens({ file: slackTokenFile(input.home), tokens }));
+  const transport = { client: slack.client(), timeoutMs: 3000 };
+  slack.faults.push({ on: req => req.url.includes('/api/conversations.history'), does: 'unreachable' });
+  bot();
+  await expect(runSlackHarness(input, transport)).rejects.toBeDefined();
+  expect(slack.posts).toHaveLength(0);
+  slack.faults.push({ on: req => req.url.endsWith('/api/chat.postMessage'), does: 'lost' });
+  bot();
+  await expect(runSlackHarness(input, transport)).rejects.toBeDefined();
+  expect(slack.posts).toHaveLength(1);
+  slack.messages.length = 0;
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toThrow('not confirmed');
+  expect(slack.posts).toHaveLength(1);
+});
+
+test.each(['fresh', 'fixed'])('a lost %s send survives stale history, client restart and a delayed answer', async mode => {
+  const { slack, bot, options, posted } = setup();
+  const target: SlackHarnessSettings = mode === 'fixed' ? { ...settings, threadTs: slack.say({ text: 'execution' }) } : settings;
+  const input = args('lost', target);
+  slack.faults.push({ on: req => req.url.endsWith('/api/chat.postMessage'), does: 'lost' });
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toBeDefined();
+  const { marker, ts } = await posted(0);
+  const sent = slack.messages.pop()!;
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toThrow('not confirmed');
+  expect(slack.posts).toHaveLength(1);
+  slack.messages.push(sent);
+  for (let i = 0; i < 4; i++) slack.say({ text: 'copy', blocks: sent.blocks!, ...(target.threadTs ? { thread_ts: target.threadTs } : {}) });
+  slack.say({ user: 'UCLAUDE', thread_ts: target.threadTs ?? ts, text: marker + '\nRecovered' });
+  let clock = 0;
+  const api = new SlackApi({ client: slack.client(), tokens, now: () => clock += 5000 });
+  bot();
+  expect(await runSlackHarness(input, { ...options, api })).toBe('Recovered');
+  expect(slack.posts).toHaveLength(1);
+});
+
+test('concurrent duplicate callers share one post and a changed prompt cannot reuse its request ID', async () => {
+  const { slack, bot, options, posted } = setup();
+  const input = args('duplicate');
+  bot(); bot();
+  const first = runSlackHarness(input, options);
+  const second = runSlackHarness(input, options);
+  const { marker, ts } = await posted(0);
+  slack.say({ user: 'UCLAUDE', thread_ts: ts, text: marker + '\nFirst' });
+  expect(await Promise.all([first, second])).toEqual(['First', 'First']);
+  bot();
+  await expect(runSlackHarness({ ...input, prompt: 'Changed' }, options)).rejects.toThrow('Conflicting');
+  expect(slack.posts).toHaveLength(1);
+});
+
+test('a late final after timeout answers only its original request in a shared thread', async () => {
+  const { slack, bot, options, posted } = setup();
+  const threadTs = slack.say({ text: 'execution' });
+  const target = { ...settings, threadTs };
+  bot();
+  await expect(runSlackHarness(args('slow', target), { ...options, timeoutMs: 70 })).rejects.toBeDefined();
+  const slow = await posted(0);
+  bot();
+  const next = runSlackHarness(args('next', target), options);
+  const current = await posted(1);
+  slack.say({ user: 'UCLAUDE', thread_ts: threadTs, text: slow.marker + '\nLate' });
+  slack.say({ user: 'UCLAUDE', thread_ts: threadTs, text: current.marker + '\nCurrent' });
+  expect(await next).toBe('Current');
+  bot();
+  expect(await runSlackHarness(args('slow', target), options)).toBe('Late');
+  expect(slack.posts).toHaveLength(2);
+});
+
+test('a queued caller can time out without later posting in the fixed thread', async () => {
+  const { slack, bot, options, posted } = setup();
+  const threadTs = slack.say({ text: 'execution' });
+  const target = { ...settings, threadTs };
+  bot(); bot();
+  const first = runSlackHarness(args('first', target), options);
+  const { marker } = await posted(0);
+  const queued = runSlackHarness(args('queued', target), { ...options, timeoutMs: 30 }).then(() => 'sent', () => 'expired');
+  const result = await Promise.race([queued, Bun.sleep(120).then(() => 'still waiting')]);
+  slack.say({ user: 'UCLAUDE', thread_ts: threadTs, text: marker + '\nDone' });
+  expect(await first).toBe('Done');
+  await queued;
+  expect(result).toBe('expired');
+  expect(slack.posts).toHaveLength(1);
 });
 
 test('invalid channel, self, unauthorized workspace and non-member channels fail before posting', async () => {

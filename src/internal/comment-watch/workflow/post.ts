@@ -6,11 +6,12 @@
  * The same checks apply to check-ins and Blocked posts written by the owning parent. The watch posts its own fixed
  * acknowledgements and fallback check-ins without Jev.
  */
-import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, pipe, Schema } from 'effect';
+import { OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
+import { Effect, Option, pipe, Result, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
 import { afterOpening } from '../protocol';
-import type { ICommentSource, SourceFailure } from '../source/interface';
+import { authorizeHarnessResult } from '../replies';
+import { isOrderKind, type ICommentSource, type SourceFailure } from '../source/interface';
 import type { ICommentStore, Style } from '../store/interface';
 import { judgeStyle, titleLengthFailure } from '../style';
 import { Made, postOnce } from './post-once';
@@ -59,6 +60,20 @@ export const definePost = (deps: {
   const check = (id: string) => Effect.gen(function* () {
     const post = yield* store.post({ id, now: now() });
     if (post.fixed !== null) return { verdict: 'passes' as const, reasons: [], by: post.fixed };
+    // Check before judging a new draft. After a send attempt, Post must look for a lost receipt before refusing a retry.
+    const { event } = post;
+    if (post.thereBefore === null && post.purpose === 'reply' && !isOrderKind(event.kind) && Option.isNone(post.posted) && post.refused === null &&
+        store.dispatch.assignmentFor(event.key)?.startsWith('slack:')) {
+      const allowed = yield* Effect.result(authorizeHarnessResult(deps.sources.find(s => s.id === event.source), event));
+      if (Result.isFailure(allowed)) {
+        const error = allowed.failure;
+        if (error._tag !== 'Refused' || (yield* store.images.hasDeliveredPart(id))) {
+          return yield* Effect.fail(new OutsideServiceUnavailable({ service: error.service, reason: error.reason }));
+        }
+        yield* store.recordRefused({ id, why: error.plain });
+        return { verdict: 'not posted' as const, reasons: [error.plain], by: 'approval no longer authorized' };
+      }
+    }
     if (post.style !== null) return { ...post.style, by: 'its earlier check' };
     if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
     const { failures, by } = post.overlongTitleWords !== undefined
@@ -104,7 +119,7 @@ export const definePost = (deps: {
       { from: PICK.name, to: CHECK.name, when: 'a post picked' },
       { from: PICK.name, to: RUN_ENDS, when: 'none left to make' },
       { from: CHECK.name, to: POST.name, when: 'it passes the style guide' },
-      { from: CHECK.name, to: RUN_ENDS, when: 'it fails and Deliver comments returns the draft and the reasons to its thread' },
+      { from: CHECK.name, to: RUN_ENDS, when: 'its approval is no longer authorized or Deliver comments returns a failed draft to its assigned agent' },
       { from: POST.name, to: NOTICES.name, when: 'it is posted, or was already' },
       { from: POST.name, to: RUN_ENDS, when: 'it was refused' },
       { from: NOTICES.name, to: RUN_ENDS, when: 'always' },
@@ -119,7 +134,7 @@ export const definePost = (deps: {
     const orRest = <A, E, R>(step: Effect.Effect<A, E, R>) => Effect.tapCause(step, () => Effect.sync(() => deps.rests(picked.value)));
     const checked = yield* orRest(CHECK.run(check(picked.value)));
     if (checked.verdict === 'sent back') return { item: picked.value, outcome: `sent back: ${checked.reasons.join('; ')}`, finished: false, blocked: null };
-    // A replay can still read a final refusal recorded by a release that limited redrafts.
+    // A revoked approval and a final refusal from a release that limited redrafts both stop here.
     if (checked.verdict === 'not posted') return { item: picked.value, outcome: `not posted: ${checked.reasons.join('; ')}`, finished: false, blocked: checked.reasons.join('; ') };
     const made = yield* orRest(POST.run(postOnce(deps)(picked.value)));
     if (made.outcome === 'held') deps.rests(picked.value);

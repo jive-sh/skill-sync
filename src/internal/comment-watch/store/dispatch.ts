@@ -20,6 +20,8 @@ export interface Run {
   readonly reminder: number;
 }
 
+const conversationQueue = (conversation: string) => keyOf({ of: 'conversation', id: conversation });
+
 const target = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
 
 /** The conversations table as `CREATE TABLE` takes it, under `name`. An assignment names any route the code supplies. */
@@ -53,7 +55,7 @@ const upgradeAssignments = (db: Database) => {
 
 export class SqliteDispatch {
   private readonly sql;
-  constructor(private readonly db: Database, private readonly experiment: IDispatchExperiment) {
+  constructor(private readonly db: Database, private readonly experiment: IDispatchExperiment, releaseMessage?: (delivery: string) => void) {
     db.run(`CREATE TABLE IF NOT EXISTS ${conversationsTable('comment_conversations')}`);
     upgradeAssignments(db);
     db.run(`CREATE TABLE IF NOT EXISTS comment_routes (
@@ -73,7 +75,13 @@ export class SqliteDispatch {
         UPDATE comment_runs SET answered = NEW.added_at WHERE key = NEW.key AND answered IS NULL
           AND delivery IN (SELECT delivery FROM comment_dispatches WHERE dispatched_at <= NEW.added_at);
       END`);
+    // An old router webhook with no receipt may still have executed. Keep its dispatch time for
+    // report requests without manufacturing a delivery receipt or replaying the original batch.
+    db.run(`CREATE TABLE IF NOT EXISTS comment_ambiguous_handoffs (
+      delivery TEXT PRIMARY KEY REFERENCES comment_dispatches(delivery), dispatched_at REAL NOT NULL)`);
     this.sql = {
+      assignment: db.query<{ assignment: Assignment }, [string]>(`SELECT assignment FROM comment_routes
+        JOIN comment_conversations USING(conversation) WHERE key = ?`),
       route: db.query<{ assignment: Assignment; queue: string | null }, [string]>(`SELECT assignment,
         (SELECT c.target_key FROM comment_routes r JOIN comments c ON c.key = r.key WHERE r.conversation = a.conversation LIMIT 1) AS queue
         FROM comment_conversations a WHERE conversation = ?`),
@@ -112,13 +120,77 @@ export class SqliteDispatch {
         AND NOT EXISTS (SELECT 1 FROM comment_routes r WHERE r.key = c.key)`),
     };
     // Any conversation already seen by a pre-experiment daemon stays on T3, even if its webhook is still in flight.
-    db.transaction(() => {
+    const retired = db.transaction(() => {
       for (const row of this.sql.legacy.all()) {
         const conversation = conversationKey(row.source, { target: target(row.target), ref: row.ref });
         this.sql.assign.run(conversation, T3_VARIANT, randomUUID());
         this.sql.attach.run(row.key, conversation);
       }
+      return this.recoverDecisions();
     }).immediate();
+    for (const delivery of retired) releaseMessage?.(delivery);
+  }
+
+  /** Old decisions bypassed the saved route. A worker already bound to a task must keep that ownership. */
+  private recoverDecisions() {
+    const { db } = this;
+    const retired = new Set<string>();
+    const cancel = db.query<{ delivery: string }, [string]>(`UPDATE comment_reminders SET cancelled_at = unixepoch()
+      WHERE key = ? AND cancelled_at IS NULL AND delivery IN (SELECT id FROM comment_deliveries WHERE told_at IS NULL)
+      RETURNING delivery`);
+    const single = db.query<{ id: string }, [string, string]>(`SELECT id FROM comment_deliveries WHERE id = ?1
+      AND NOT EXISTS (SELECT 1 FROM comments WHERE delivery = ?1 AND key <> ?2)
+      AND NOT EXISTS (SELECT 1 FROM comment_post_styles WHERE delivery = ?1)`);
+    const decisions = db.query<{
+      key: string; source: string; ref: string; target: string; delivery: string | null;
+      told_at: number | null; dispatched_at: number | null;
+    }, []>(`SELECT c.key, c.source, c.ref, c.target, c.delivery, d.told_at, sent.dispatched_at
+      FROM comments c LEFT JOIN comment_deliveries d ON d.id = c.delivery
+      LEFT JOIN comment_dispatches sent ON sent.delivery = c.delivery
+      WHERE c.found = 'queued' AND c.kind IN ('plan approved','plan rejected') AND c.source IN ('slack','discord')
+        AND NOT EXISTS (SELECT 1 FROM comment_routes r WHERE r.key = c.key)
+        AND NOT EXISTS (SELECT 1 FROM discord_attempts a WHERE a.key = c.key)
+        AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
+        AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose IN ('reply','edit') AND p.posted_post IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM comment_conversations WHERE assignment GLOB 'slack:?*')`).all();
+    for (const row of decisions) {
+      const conversation = conversationKey(row.source, { target: target(row.target), ref: row.ref });
+      if (!this.sql.route.get(conversation)?.assignment.startsWith('slack:')) continue;
+      const queue = conversationQueue(conversation);
+      this.sql.attach.run(row.key, conversation);
+      db.run('UPDATE comments SET target_key = ? WHERE key = ?', [queue, row.key]);
+      // A pending request still contains worker instructions. The next check builds a report-only reminder.
+      for (const { delivery } of cancel.all(row.key)) retired.add(delivery);
+      const { delivery } = row;
+      if (delivery === null || row.told_at !== null || retired.has(delivery)) continue;
+      if (row.dispatched_at !== null) {
+        db.run('INSERT INTO comment_ambiguous_handoffs VALUES (?, ?)', [delivery, row.dispatched_at]);
+      } else if (single.get(delivery, row.key)) {
+        db.run('UPDATE comment_deliveries SET target_key = ? WHERE id = ?', [queue, delivery]);
+        this.claim(delivery);
+        continue;
+      } else {
+        // Only split a batch that never left the watch. Preserve withdrawals and reprepare its other items.
+        db.run(`UPDATE comments SET delivery = NULL WHERE delivery = ?1
+          AND key NOT IN (SELECT key FROM comment_withdrawals WHERE delivery = ?1)`, [delivery]);
+        db.run('UPDATE comment_post_styles SET delivery = NULL WHERE delivery = ?', [delivery]);
+        db.run('DELETE FROM comment_runs WHERE delivery = ?', [delivery]);
+        const withheld = db.run('UPDATE comment_withdrawals SET whole = 1 WHERE delivery = ?', [delivery]);
+        if (!withheld.changes) db.run('DELETE FROM comment_deliveries WHERE id = ?', [delivery]);
+      }
+      retired.add(delivery);
+    }
+    return retired;
+  }
+
+  assignmentFor(key: string): Assignment | undefined {
+    return this.sql.assignment.get(key)?.assignment;
+  }
+
+  existingOwner(source: string, event: Pick<SourceEvent, 'ref' | 'target'>) {
+    const conversation = conversationKey(source, event);
+    const route = this.sql.route.get(conversation);
+    return route && { assignment: route.assignment, queue: conversationQueue(conversation) };
   }
 
   /** Evaluated before the write lock. Only the winning transaction can bind the conversation. */
@@ -129,7 +201,8 @@ export class SqliteDispatch {
       try: () => {
         const missing = new Map<string, string>();
         for (const { event, before } of listing.events) {
-          if (before || !isOrderKind(event.kind) || this.sql.known.get(event.key)) continue;
+          if (before || this.sql.known.get(event.key)) continue;
+          if (!isOrderKind(event.kind) && source !== 'slack' && source !== 'discord') continue;
           const conversation = conversationKey(source, event);
           if (!this.sql.route.get(conversation)) missing.set(conversation, event.ref);
         }
@@ -152,14 +225,18 @@ export class SqliteDispatch {
   assign(source: string, event: SourceEvent, choices: ReadonlyMap<string, Assignment>, fallback: string) {
     const conversation = conversationKey(source, event);
     const choice = choices.get(conversation);
-    if (choice !== undefined) this.sql.assign.run(conversation, choice, randomUUID());
-    const route = this.sql.route.get(conversation)!;
+    const order = isOrderKind(event.kind);
+    // Only an explicit harness can own a decision. The experiment's drafting variants still use T3 workers.
+    if (choice !== undefined && (order || choice.startsWith('slack:'))) this.sql.assign.run(conversation, choice, randomUUID());
+    const route = this.sql.route.get(conversation);
+    if (!order && !route?.assignment.startsWith('slack:')) return undefined;
+    if (!route) throw new Error('missing conversation assignment');
     // Preserve dedicated T3 turns from older releases. Batched deliveries always use this event's own target.
-    const dedicated = keyOf({ of: 'conversation', id: conversation });
+    const dedicated = conversationQueue(conversation);
     return route.assignment === T3_VARIANT && route.queue !== dedicated ? fallback : dedicated;
   }
 
-  attach(source: string, event: SourceEvent) {
+  attach(source: string, event: Pick<SourceEvent, 'key' | 'target' | 'ref'>) {
     this.sql.attach.run(event.key, conversationKey(source, event));
   }
 

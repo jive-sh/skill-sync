@@ -17,7 +17,7 @@ const fields = 'id number title url state headRefOid repository { nameWithOwner 
 const searchQuery = `query Reviews($q:String!, $after:String) {
   viewer { login }
   search(type:ISSUE, query:$q, first:100, after:$after) {
-    issueCount pageInfo { endCursor hasNextPage } nodes { ... on PullRequest { ${fields} } }
+    issueCount pageInfo { endCursor hasNextPage } nodes { ... on PullRequest { ${fields} viewerDidAuthor } }
   }
 }`;
 const lookupQuery = `query Lookup($owner:String!, $repo:String!, $number:Int!) {
@@ -34,7 +34,7 @@ const viewer = Schema.Struct({ login: Schema.NonEmptyString });
 const isViewer = Schema.is(Schema.Struct({ viewer }));
 const isPage = Schema.is(Schema.Struct({ viewer, search: Schema.Struct({
   issueCount: Schema.Int, pageInfo: Schema.Struct({ hasNextPage: Schema.Boolean, endCursor: Schema.NullOr(Schema.String) }),
-  nodes: Schema.Array(Node),
+  nodes: Schema.Array(Schema.Struct({ ...Node.fields, viewerDidAuthor: Schema.Boolean })),
 }) }));
 const isLookup = Schema.is(Schema.Struct({ viewer, repository: Schema.NullOr(Schema.Struct({ pullRequest: Schema.NullOr(Node) })) }));
 
@@ -63,6 +63,7 @@ export function links(texts: readonly string[], organization: string): Ref[] {
 
 type Query = (query: string, variables: Record<string, string | number>, signal: AbortSignal) => Promise<unknown>;
 const run = promisify(execFile);
+const isResponse = Schema.is(Schema.Struct({ data: Schema.Unknown, errors: Schema.optionalKey(Schema.Array(Schema.Unknown)) }));
 
 // gh keeps credentials private. CLI failures can contain request details, so only report the failed operation.
 export function github(home: string): GitHub {
@@ -71,9 +72,15 @@ export function github(home: string): GitHub {
     if (!gh) throw new Error('PR Watch requires GitHub CLI');
     const args = ['api', '--hostname', 'github.com', 'graphql', '-f', 'query=' + query];
     for (const [name, value] of Object.entries(variables)) args.push(typeof value === 'number' ? '-F' : '-f', `${name}=${value}`);
-    const { stdout } = await run(gh, args, { signal, timeout: 30_000, encoding: 'utf8', cwd: home, maxBuffer: 4 * 1024 * 1024 });
-    const body = JSON.parse(stdout) as { errors?: unknown[]; data?: unknown };
-    if (body.errors?.length || !body.data) throw new Error('Incomplete GitHub response');
+    let body: unknown;
+    try {
+      const { stdout } = await run(gh, args, { signal, timeout: 30_000, encoding: 'utf8', cwd: home, maxBuffer: 4 * 1024 * 1024 });
+      body = JSON.parse(stdout);
+    } catch {
+      signal.throwIfAborted();
+      throw new Error('GitHub request failed');
+    }
+    if (!isResponse(body) || body.errors?.length || !body.data) throw new Error('Incomplete GitHub response');
     return body.data;
   });
 }
@@ -91,8 +98,9 @@ export function queries(ask: Query): GitHub {
       if (rule.needsMyReview) filters.push('user-review-requested:@me');
       if (rule.needsTeamReview) filters.push('team-review-requested-user:@me');
       for (const filter of filters) {
-        const q = `org:${rule.organization} is:open is:pr archived:false ${filter}`;
+        const q = `org:${rule.organization} is:open is:pr archived:false -author:@me ${filter}`;
         let after: string | undefined;
+        let expected: number | undefined;
         const cursors = new Set<string>();
         const seen = new Set<string>();
         for (;;) {
@@ -101,16 +109,23 @@ export function queries(ask: Query): GitHub {
           if (!isPage(data) || data.viewer.login !== login) throw new Error('Unexpected GitHub review search response or account');
           const { pageInfo, nodes, issueCount } = data.search;
           if (issueCount > 1000) throw new Error('GitHub review search exceeds the pagination limit');
+          expected ??= issueCount;
+          if (issueCount !== expected || seen.size + nodes.length > expected) throw new Error('Inconsistent GitHub review count');
           for (const n of nodes) {
+            if (seen.has(n.id)) throw new Error('Duplicate GitHub review result');
             seen.add(n.id);
             const pr = openPull(n, rule.organization);
-            if (pr) pulls.set(pr.id, pr);
+            // A later team result may show a previously matched PR has since closed.
+            if (pr && !n.viewerDidAuthor) pulls.set(pr.id, pr);
+            else pulls.delete(n.id);
           }
           if (!pageInfo.hasNextPage) {
             if (seen.size !== issueCount) throw new Error('Incomplete GitHub review search');
             break;
           }
-          if (!pageInfo.endCursor || cursors.has(pageInfo.endCursor)) throw new Error('Incomplete GitHub review pagination');
+          if (!nodes.length || seen.size >= issueCount || !pageInfo.endCursor || cursors.has(pageInfo.endCursor)) {
+            throw new Error('Incomplete GitHub review pagination');
+          }
           after = pageInfo.endCursor;
           cursors.add(after);
         }

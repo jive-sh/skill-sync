@@ -41,7 +41,9 @@ import { harnessFolder, harnessLog, t3File, watchDatabase, watchEngineDatabase, 
 import { handOver } from './replies';
 import { readWatches, type CommentWatchSettings } from './settings';
 import { channelDispatch } from './dispatch/slack';
-import { slackChannelOf } from './dispatch/conversation';
+import { conversationKey, slackChannelOf } from './dispatch/conversation';
+import { keyOf } from './key';
+import type { ICommentStore, KnownEvent } from './store/interface';
 import { startReviewWatch } from '../pr-watch/service';
 import type { PrSettings } from '../pr-watch/settings';
 import type { ICommentSource } from './source/interface';
@@ -112,6 +114,7 @@ export const makeCommentWatch = (input: {
   /** T3 handles its assigned conversations and all workflow control messages. */
   readonly told: ITold;
   readonly contextFor?: DispatchServices['contextFor'];
+  readonly reviewAction?: DispatchServices['reviewAction'];
   /** Additional drafting routes and their availability. */
   readonly variants?: ReadonlyArray<ExperimentVariant>;
   readonly channelHarnesses?: { home: string; slack?: CommentWatchSettings['slack']; sources: CommentWatchSettings['sources']; harnesses: PrSettings['harnesses'] };
@@ -159,7 +162,7 @@ export const makeCommentWatch = (input: {
   const onQueued = () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); };
   const watch = defineCommentWatch({
     platform, sources, store, jev, routes, tag, now, onQueued, writer, writerModel, handOver: input.handOverFeedback,
-    contextFor: input.contextFor,
+    contextFor: input.contextFor, reviewAction: input.reviewAction,
     rests: (item) => { resting.mark({ item, now: now() }); },
     wake: (target) => { resting.forget(target); onQueued(); },
   });
@@ -346,6 +349,27 @@ export const experimentVariants = (input: {
   ];
 };
 
+// Tell has reauthorized this event. Use the held plan for the exact delivery, never
+// the discussion, a fresh Slack read, or the queue sample in the drafting prompt.
+export async function approvedReview(store: ICommentStore, reviews: Pick<ReturnType<typeof startReviewWatch>, 'action'>, event: KnownEvent) {
+  if (event.source !== 'slack' || event.kind !== 'plan approved') return;
+  const assignment = store.dispatch.assignmentFor(event.key);
+  if (!assignment?.startsWith('slack:')) return;
+  const channel = slackChannelOf(event.ref);
+  const queue = keyOf({ of: 'conversation', id: conversationKey(event.source, event) });
+  const held = await Effect.runPromise(Effect.gen(function* () {
+    const delivery = yield* store.untold(queue);
+    if (Option.isNone(delivery)) return;
+    const items = yield* store.undelivered(queue, delivery.value.id);
+    return items.length === 1 ? items[0] : undefined;
+  }).pipe(Effect.orElseSucceed(() => undefined)));
+  if (!channel || held?.source !== event.source || held.event.key !== event.key || held.event.kind !== event.kind ||
+      held.event.ref !== event.ref || !held.event.text.trim()) {
+    return '- I could not verify the original approved plan. Please request a new plan.';
+  }
+  return reviews.action({ channel, assignment, text: held.event.text, url: event.url });
+}
+
 /** Starts the watch on what the machine's settings file names. Nothing is made on a machine whose settings name nothing. */
 export const startCommentWatch = async (input: {
   readonly home: string; readonly settingsFile: string; readonly claudeCommand: string | undefined;
@@ -360,7 +384,9 @@ export const startCommentWatch = async (input: {
   if (comments.sources.length === 0) return watchingNothing({ why: 'this machine\'s settings name nothing to watch', watching: { state: 'nothing set up' } });
   const t3 = await Effect.runPromise(Effect.result(readT3Settings(t3File(home))));
   // 👀 on a comment nobody can be told of would say an agent has it.
-  if (t3._tag === 'Failure') return cannot(t3.failure);
+  const namedOnly = comments.sources.every(s => (s.kind === 'slack-channel' || s.kind === 'discord-channel')
+    && s.harness && s.harness !== 't3') && prs.watch.rules.every(r => r.brief.harness !== 't3');
+  if (t3._tag === 'Failure' && !namedOnly) return cannot(t3.failure);
   const subscriptions = await Effect.runPromise(Effect.result(readInferenceSubscriptions(input.settingsFile)));
   if (subscriptions._tag === 'Failure') return cannot(subscriptions.failure);
   const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
@@ -371,7 +397,7 @@ export const startCommentWatch = async (input: {
   const account = copy?.accountFolder ?? path.join(home, '.claude');
   const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, subscriptions: subscriptions.success });
   const repositories = repositoryProjects(comments.sources);
-  const transport = new CommentRouterWebhooks({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) });
+  const transport = new CommentRouterWebhooks({ settings: t3._tag === 'Success' ? t3.success : { commentRouters: {} }, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) });
   const told = new T3({
     transport,
     // A repository named for two projects never gets this far: the settings are refused (`decodeSettings`).
@@ -379,14 +405,16 @@ export const startCommentWatch = async (input: {
   });
   // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
   const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
-  let reviews: ReturnType<typeof startReviewWatch>;
+  let reviews!: ReturnType<typeof startReviewWatch>;
   const watch = makeCommentWatch({
     // Only a previously authorized request in this exact destination gets its PR Watch facts.
-    contextFor: (event) => {
+    contextFor: (event): string | undefined => {
       if (event.source !== 'slack') return;
       const channel = slackChannelOf(event.ref);
-      return channel ? reviews?.context(channel) : undefined;
+      const assignment = event.kind === 'comment' ? watch.store.dispatch.assignmentFor(event.key) : undefined;
+      return channel ? reviews.context(channel, assignment, event.url) : undefined;
     },
+    reviewAction: (event): Promise<string | undefined> => approvedReview(watch.store, reviews, event),
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
@@ -396,9 +424,10 @@ export const startCommentWatch = async (input: {
   });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {
-    await watch.runtime.runPromise(Effect.void);
     reviews = startReviewWatch({ home, settings: prs, transport, client });
+    await watch.runtime.runPromise(Effect.void);
   } catch (cause) {
+    reviews?.stop();
     await watch.stop();
     throw cause;
   }

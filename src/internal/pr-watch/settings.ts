@@ -49,6 +49,11 @@ export function prSettings(raw: Record<string, unknown>, comments: CommentWatchS
   const destinations = new Map<string, Destination>();
   const ids = new Set<string>();
   if (Object.hasOwn(harnesses, 't3')) throw new Error('The harness name t3 is reserved');
+  for (const [name, harness] of Object.entries(harnesses)) {
+    if (harness.botUser === comments.slack?.botUser) {
+      throw new Error('harnesses.' + name + '.botUser must differ from commentWatch.slack.botUser');
+    }
+  }
   for (const source of comments.sources) {
     if (source.kind !== 'slack-channel' && source.kind !== 'discord-channel') continue;
     const { id, harness } = source;

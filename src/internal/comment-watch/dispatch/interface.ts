@@ -9,12 +9,25 @@ import type { KnownEvent, WatchStoreError } from '../store/interface';
 import type { Run } from '../store/dispatch';
 import type { Delivery } from '../t3';
 
+/** Only a dedicated named Slack approval may carry an isolated prompt. Corrections have no action. */
+export interface ApprovedTurn {
+  readonly prompt: string;
+  /** Pending means the same idempotent review can be checked again. Undefined selects the harness on the first check only. */
+  readonly reviewAction?: {
+    readonly key: string;
+    /** A lost result may be reported, but it never authorizes another action. */
+    readonly unconfirmed: string;
+    readonly check: () => Promise<string | undefined | { readonly pending: true }>;
+  };
+}
+
 /** One delivery to hand to an agent, as Tell has it. */
 export interface DispatchTurn {
   readonly delivery: Delivery;
+  readonly approval?: ApprovedTurn;
   /** The original comments the delivery holds. */
   readonly items: ReadonlyArray<KnownEvent>;
-  /** The experiment run the delivery claims; none for a delivery of no routed comment (an approval, a recovery). */
+  /** The experiment run the delivery claims; none for a delivery of no routed comment (a worker approval or recovery). */
   readonly run: Option.Option<Run>;
   /** Whether the delivery claims a single turn: claimed once, so a retry checks the original turn instead of sending again. */
   readonly exclusive: boolean;

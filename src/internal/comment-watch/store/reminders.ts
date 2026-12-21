@@ -1,10 +1,12 @@
-import { APPROVAL_REMINDERS } from '../approval-reminders';
+import { APPROVAL_REMINDERS, NAMED_SLACK } from '../approval-reminders';
 import { ACTIVE_POST } from './posts';
 import { CURRENT_REDRAFT } from './redrafts';
 
 /** A receipt starts a wait. Only a new report, a delivered correction or another delivered reminder resets it. */
 export const REMINDER_INTERVAL_SECONDS = 10 * 60;
 export const REMINDER_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS comment_thread_repairs (
+    key TEXT PRIMARY KEY REFERENCES comments(key), original TEXT NOT NULL REFERENCES comment_deliveries(id), observed_at REAL NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comment_reminders (
     delivery TEXT PRIMARY KEY REFERENCES comment_deliveries(id), key TEXT NOT NULL REFERENCES comments(key),
     sequence INTEGER NOT NULL, since REAL NOT NULL, cancelled_at REAL, UNIQUE(key, sequence))`,
@@ -19,9 +21,16 @@ export const LEGACY_COMMENT = `c.kind = 'comment'
   AND NOT EXISTS (SELECT 1 FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
     WHERE p.key = c.key AND s.verdict <> 'passes')`;
 
-const UNANSWERED = `SELECT c.key, d.told_at AS since FROM comments c JOIN comment_deliveries d ON d.id = c.delivery
-  WHERE c.found = 'queued' AND d.told_at IS NOT NULL AND c.kind <> 'plan rejected'
-    AND NOT (c.kind = 'plan approved' AND c.source IN ('discord','slack'))
+// After migration a legacy approval can have a named route but no corresponding
+// run. Wait for Find to verify the vote and missing reply before asking for a report.
+const UNANSWERED = `SELECT c.key, COALESCE(d.told_at, h.dispatched_at) AS since
+  FROM comments c JOIN comment_deliveries d ON d.id = c.delivery
+  LEFT JOIN comment_ambiguous_handoffs h ON h.delivery = d.id
+  WHERE c.found = 'queued' AND COALESCE(d.told_at, h.dispatched_at) IS NOT NULL AND c.kind <> 'plan rejected'
+    AND (c.kind <> 'plan approved' OR c.source NOT IN ('discord','slack') OR ${NAMED_SLACK})
+    AND (c.source <> 'slack' OR c.kind <> 'plan approved' OR d.told_at IS NULL
+      OR EXISTS (SELECT 1 FROM comment_runs r WHERE r.key = c.key)
+      OR EXISTS (SELECT 1 FROM comment_thread_repairs repair WHERE repair.key = c.key))
     AND (EXISTS (SELECT 1 FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
       WHERE p.key = c.key AND s.verdict <> 'passes' AND ${CURRENT_REDRAFT})
       OR NOT EXISTS (SELECT 1 FROM comment_posts post WHERE post.key = c.key AND post.purpose IN ('reply','edit')
@@ -42,7 +51,8 @@ const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDER
       COALESCE((SELECT MAX(d.told_at) FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
         WHERE r.key = c.key AND r.cancelled_at IS NULL),0)) AS since
   FROM candidates request JOIN comments c ON c.key = request.key
-  WHERE NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
+  WHERE NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key
+    AND NOT EXISTS (SELECT 1 FROM comment_thread_repairs repair WHERE repair.key = c.key AND repair.original = w.delivery))
     AND (SELECT n.kind FROM comments n WHERE n.source = c.source AND n.ref = c.ref AND n.found = 'queued'
       ORDER BY n.rowid DESC LIMIT 1) <> 'plan rejected'
     AND NOT EXISTS (SELECT 1 FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id
@@ -58,7 +68,10 @@ const REFUSED = `EXISTS (SELECT 1 FROM comment_draft_refusals f JOIN comment_del
 
 /** No second request while Deliver is retrying a lost receipt for the first. */
 export const DUE_REMINDERS = `SELECT * FROM (${WAITING}) waiting
-  WHERE (since + ${REMINDER_INTERVAL_SECONDS} <= ?1 OR ${REFUSED}) AND NOT EXISTS (
+  WHERE (since + ${REMINDER_INTERVAL_SECONDS} <= ?1 OR ${REFUSED} OR EXISTS (
+    SELECT 1 FROM comment_thread_repairs repair WHERE repair.key = waiting.key AND repair.original = waiting.original
+      AND NOT EXISTS (SELECT 1 FROM comment_reminders m WHERE m.key = waiting.key AND m.cancelled_at IS NULL)
+  )) AND NOT EXISTS (
     SELECT 1 FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
     WHERE r.key = waiting.key AND r.cancelled_at IS NULL AND d.told_at IS NULL)`;
 

@@ -1,8 +1,8 @@
-import { Option } from 'effect';
+import { Option, Schema } from 'effect';
 import { keyOf } from '../../key';
 import { isAgents, isForTheAgent, isPlan, isReceipt, ownWords } from '../../protocol';
-import { verdictOfEmoji, verdictOfText, type Said } from '../../verdicts';
-import { firstBlockId, postedText, type Bot, type Message } from './api';
+import { verdictOfEmoji, verdictOfText, type Said, type Verdict } from '../../verdicts';
+import { Timestamp, firstBlockId, postedText, type Bot, type Message } from './api';
 import type { SlackChannelSettings } from './settings';
 
 export const mine = (input: { message: Message; bot: Bot }) =>
@@ -41,14 +41,32 @@ type Watch = Pick<SlackChannelSettings, 'project' | 'watchId' | 'generation'>;
 export const planBlockId = ({ project, watchId, generation, request, text }: Watch & { request: string; text: string }) =>
   `${request}/${keyOf({ of: JSON.stringify({ project, watchId, generation, request }), id: text })}`;
 
+/** An edit can retain the old block ID and fallback text. Only the original post can carry the binding. */
+export const planRequest = (message: Message, watch: Watch): string | undefined => {
+  const id = firstBlockId(message);
+  if (message.edited !== undefined || Option.isNone(id)) return;
+  const request = id.value.split('/')[0]!;
+  return request < message.ts && id.value === planBlockId({ ...watch, request, text: postedText(message) }) ? request : undefined;
+};
+
+/** Slack reuses a message timestamp on edit. A new plan can answer the revised request. */
+export const requestPredatesPlan = (request: Message, plan: Message) => {
+  const edit = request.edited;
+  return edit === undefined || (typeof edit === 'object' && edit !== null && 'ts' in edit &&
+    Schema.is(Timestamp)(edit.ts) && edit.ts < plan.ts);
+};
+
 /** Include earlier posts for context, but only a message for the bot, from the thread's first one onward, gives an order. */
 export const conversation = (input: {
   messages: ReadonlyArray<Message>; bot: Bot; watch: Watch; tag: string; start: Option.Option<string>; after: string;
+  previous?: { readonly decided?: string; readonly reaction?: Verdict; readonly latestPlan?: string } | undefined;
 }) => {
-  const { bot, tag, after, watch } = input;
+  const { bot, tag, after, watch, previous } = input;
+  let latestPlan = previous?.latestPlan ?? previous?.decided;
+  const decidedByReaction = previous?.reaction ? previous.decided : undefined;
   let start = input.start;
   const posts: Said<Message>[] = [];
-  const authors = new Map<string, string>();
+  const requests = new Map<string, Message>();
   const requesters = new Map<Message, string>();
   let pending = Option.none<Message>();
   for (const message of input.messages) {
@@ -62,20 +80,26 @@ export const conversation = (input: {
       pending = Option.none();
       if (isPlan(text)) {
         pending = Option.some(message);
-        const id = firstBlockId(message);
-        if (Option.isSome(id)) {
-          const request = id.value.split('/')[0]!;
-          const author = authors.get(request);
-          if (author && id.value === planBlockId({ ...watch, request, text })) requesters.set(message, author);
+        if (!latestPlan || message.ts >= latestPlan) {
+          latestPlan = message.ts;
+          const id = planRequest(message, watch);
+          const request = id && requests.get(id);
+          if (request && requestPredatesPlan(request, message)) requesters.set(message, request.user!);
         }
       }
     } else if (role === 'order') {
-      authors.set(message.ts, message.user!);
-      // Exclude unauthorized votes before the shared reader picks the first typed verdict.
-      if (Option.isSome(pending) && verdictOfText({ text, tag }) === 'approved' &&
-          requesters.get(pending.value) !== message.user) role = 'other';
+      // A later typed vote cannot change a recorded reaction. Ignore edited or unauthorized approvals before
+      // the shared reader chooses the first typed verdict.
+      const verdict = verdictOfText({ text, tag });
+      if (Option.isSome(pending) && verdict !== null) {
+        const unauthorized = message.edited !== undefined || requesters.get(pending.value) !== message.user;
+        if (pending.value.ts === decidedByReaction || (verdict === 'approved' && unauthorized)) role = 'other';
+      }
+      if (role === 'order') requests.set(message.ts, message);
     }
-    posts.push({ post: message, reactions: [], role, text });
+    const reactions = message.ts === decidedByReaction && requesters.has(message)
+      ? [{ emoji: previous?.reaction === 'approved' ? '👍' : '👎', byBot: false }] : [];
+    posts.push({ post: message, reactions, role, text });
   }
-  return { start, posts, requesters };
+  return { start, posts, requesters, latestPlan };
 };

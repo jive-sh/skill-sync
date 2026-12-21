@@ -88,6 +88,8 @@ test.each([
 
 test.each([
   { change: { harnesses: { t3: tag } }, error: 'reserved' },
+  { change: { harnesses: { 'bad name': tag } }, error: 'bad name' },
+  { change: { harnesses: { tag: { ...tag, threadTS: '123.456' } } }, error: 'threadTS' },
   { change: { harnesses: { tag: { ...tag, threadTs: 'bad' } } }, error: 'threadTs' },
   { change: { harnesses: { tag: { ...tag, botUser: 'C200' } } }, error: 'botUser' },
   { change: { commentWatch: { sources: [slack] } }, error: 'Unknown Comment watch harness tag' },
@@ -96,6 +98,18 @@ test.each([
 ])('startup rejects invalid references and definitions with $error', ({ change, error }) => {
   const file = save(JSON.stringify({ commentWatch: { sources: [discord] }, ...change }));
   expect(failure(readWatches(file))).toContain(error);
+});
+
+test.each([
+  { kind: 'slack-channel', channel: 'C100' },
+  { kind: 'discord-channel', channel: '123' },
+])('validates $kind routing even without a destination id or PR rules', ({ kind, channel }) => {
+  const source = { kind, channel, project: 'work' };
+  const read = (...sources: object[]) => readWatches(save(JSON.stringify({ commentWatch: { sources }, harnesses: { tag } })));
+  expect(failure(read({ ...source, harnses: 'tag' }))).toContain('harnses');
+  expect(failure(read({ ...source, harness: 'constructor' }))).toContain('Unknown Comment watch harness constructor');
+  expect(failure(read({ ...source, harness: 'tag' }, { ...source, harness: 't3' }))).toContain('named twice');
+  expect(Effect.runSync(read({ ...source, harness: 'tag' })).comments.sources).toEqual([{ ...source, harness: 'tag' }]);
 });
 
 test.each([
@@ -138,6 +152,14 @@ test('commenting out optional inputs disables them and keeps the first scan quie
 });
 
 const installation = { appId: 'AAPP', teamId: 'TONE', botUser: 'UAGENT' };
+test('a named Slack harness cannot ask the configured Comment Watch bot to answer itself', () => {
+  const file = save(JSON.stringify({
+    commentWatch: { slack: installation, sources: [slack] },
+    harnesses: { tag: { ...tag, botUser: installation.botUser } },
+  }));
+  expect(failure(readWatches(file))).toContain('harnesses.tag.botUser must differ from commentWatch.slack.botUser');
+});
+
 test('Comment Watch and PR Watch share the Slack installation through a JSONC edit', () => {
   for (const slack of [installation, { ...installation, tokenFile: 'comment-watch-slack-tokens-work_1' }]) {
     const file = save(config.replace('"commentWatch": {', `"commentWatch": { "slack": ${JSON.stringify(slack)},`));

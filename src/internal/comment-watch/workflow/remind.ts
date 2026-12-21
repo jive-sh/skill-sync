@@ -40,7 +40,7 @@ export const defineRemind = (deps: {
 
   const workflow = defineWorkflow<typeof Outcome.Type>({
     at, item: 'comment', finishedWord: 'requested',
-    description: 'Requests a correction immediately after a rejected draft. Follows up every ten minutes during silence.',
+    description: 'Requests an immediate correction for a rejected draft or a missing report found in a thread. Follows up every ten minutes during silence.',
     steps: () => [PICK, ASK],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {

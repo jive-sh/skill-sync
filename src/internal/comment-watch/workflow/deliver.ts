@@ -12,7 +12,7 @@ import { Effect, Option, pipe, Result, Schema } from 'effect';
 import { deliveryMessage, type DeliveryEvent } from '../message';
 import { isWorkerSource } from '../worker';
 import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
-import type { SourceEvent } from '../source/interface';
+import { isOrderKind, type SourceEvent } from '../source/interface';
 import { release, send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
 import { FIND_WORKFLOW } from './find';
@@ -57,7 +57,7 @@ export const defineDeliver = (deps: DispatchServices & {
     const ready: DeliveryEvent[] = [];
     const waiting: string[] = [];
     for (const { event, source } of yield* store.undelivered(target)) {
-      // A webhook hands off the plan. Only a running worker can claim it.
+      // Slack and Discord approvals need no separate acknowledgement.
       if (event.kind === 'plan approved' && isWorkerSource(source)) {
         ready.push({ ...event, workerSource: source });
         continue;
@@ -77,7 +77,11 @@ export const defineDeliver = (deps: DispatchServices & {
       if (sentBack.length) { sentBack = sentBack.slice(0, 1); ready.length = 0; }
       else ready.splice(1);
     }
-    const delivery = yield* store.prepare({ queue: target, target: first, events: ready.map((e) => e.key), sentBack: sentBack.map((s) => s.post), message: deliveryMessage({ events: ready, sentBack, tag }), at: now() });
+    // Tell builds a named verdict's prompt from the held plan or returned draft after authorization.
+    const event = ready[0] ?? sentBack[0]!.event;
+    const namedVerdict = !isOrderKind(event.kind) && store.dispatch.assignmentFor(event.key)?.startsWith('slack:');
+    const message = namedVerdict ? '' : deliveryMessage({ events: ready, sentBack, tag });
+    const delivery = yield* store.prepare({ queue: target, target: first, events: ready.map((e) => e.key), sentBack: sentBack.map((s) => s.post), message, at: now() });
     return { delivery: delivery.id, events: ready.length, sentBack: sentBack.length, waiting };
   });
 
@@ -91,6 +95,13 @@ export const defineDeliver = (deps: DispatchServices & {
     const items = yield* store.deliveryEvents(id);
     const stale = new Set<string>();
     for (const event of items) {
+      if (event.source === 'discord' && event.kind === 'plan approved' && store.dispatch.assignmentFor(event.key)?.startsWith('slack:')) {
+        // A restart can precede Discord's first successful listing. Wait for the original watch to confirm the channel.
+        const source = deps.sources.find(s => s.id === event.source);
+        if (!source?.acceptsReminder?.(event)) {
+          return yield* Effect.fail(new OutsideServiceUnavailable({ service: 'Discord', reason: 'the original channel watch is unconfirmed' }));
+        }
+      }
       if (event.source !== 'slack' && !event.source.startsWith('project:')) continue;
       const source = deps.sources.find((s) => s.id === event.source);
       if (event.withdrawn || !source?.authorize) { stale.add(event.key); continue; }

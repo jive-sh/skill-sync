@@ -322,7 +322,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 
 ## Comment watch
 
-See [PR Watch](docs/pr-watch.md) for review requests, intake channels and Slack drafting.
+See [PR Watch](docs/pr-watch.md) for review requests, intake channels and [opening threads for existing requests](docs/pr-watch.md#open-threads-for-existing-review-requests).
 
 Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
 somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it to the assigned agent
@@ -520,9 +520,10 @@ Choose channels and a T3 project with that access in mind.
 Slack's [rate limits](https://docs.slack.dev/apis/web-api/rate-limits/) apply per workspace and method.
 Internal and Marketplace-approved apps get Tier 3 for history and replies (50 or more requests per minute).
 Affected unlisted installs get one request per minute and 15 messages per page. This polling watch targets Tier 3.
-It spaces requests, respects HTTP 429 `Retry-After` and checks changed threads plus eight tracked threads
-per channel in rotation on each turn. It also checks older history one page per turn for new mentions in older threads.
-Busy channels and old threads can take multiple turns. Slack can omit some [reactor IDs](https://docs.slack.dev/reference/methods/reactions.get/).
+Each scheduled scan reads every page and thread in each watched Slack channel. A push notification can
+trigger an earlier read of a single thread. The adapter spaces requests and respects HTTP 429 `Retry-After`,
+so a full scan of a busy channel can take longer than the polling interval.
+Slack can omit some [reactor IDs](https://docs.slack.dev/reference/methods/reactions.get/).
 The bot withholds reaction approval when it cannot identify the requester’s 👍 or someone behind a 👎.
 It retries unresolved account lookups on the next read and ignores confirmed bots.
 The requester can still give a typed verdict.
@@ -607,7 +608,20 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   people’s messages there. Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each
   channel and nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
-Bind a T3 webhook task to the **Comment Router** thread of each watched project. Add the task URLs to
+**Named Slack harnesses.** Set `"harness": "review-agent"` on a Slack or Discord channel in `commentWatch.sources`
+and define `review-agent` in [`harnesses`](docs/pr-watch.md#draft-through-slack). Keep the channel’s `project`.
+New conversations there bypass the dispatch split. Comment watch saves `slack:review-agent` as the owner for
+follow-ups, approvals, rejections, retries and draft corrections. A rejection authorizes no work. If the agent
+is unavailable, the watch keeps the assignment. It never falls back to T3. Keep the harness defined until
+existing conversations finish. Changing the channel setting does not move them.
+
+For ordinary approvals, the named agent uses its existing permissions. PR Watch itself handles
+[approved requests to open threads for existing PRs](docs/pr-watch.md#open-threads-for-existing-review-requests)
+in the rule’s Slack destination. This action requires named Slack harnesses for both the channel and the
+rule’s `brief.harness`, which independently selects the brief writer. Check the reply’s **Harness** line for
+the conversation owner and `skill-sync watching` for the rule’s brief writer.
+
+**T3 deliveries.** Bind a T3 webhook task to the **Comment Router** thread of each project that uses T3. Add the task URLs to
 `~/.jive/comment-watch-t3.json`. Each URL can wake its thread, so make the file readable by you alone.
 
 ```json
@@ -632,8 +646,11 @@ The task prompt uses the following fields to carry out the delivery.
 | `prUrl` | the pull request's link, or empty |
 | `agent` | for starting a PR thread, the provider (`claude` or `codex`) of the first inference subscription in the configured order that may be tried now, read as the delivery is sent; empty where none may |
 
-If a project has no configured webhook or T3 is unavailable, its deliveries stay queued. If the settings file cannot be
-read or names an invalid source, `skill-sync watching` explains why the watch could not start.
+The watch can start without `~/.jive/comment-watch-t3.json` when every source is a Slack or Discord channel
+assigned to a named Slack harness and every PR Watch rule uses a named Slack brief writer. Other configurations
+require a readable, valid T3 settings file. Keep webhooks for any older T3 conversations still in use.
+If a project has no configured webhook or T3 is unavailable, its T3 deliveries stay queued.
+Run `skill-sync watching` to check for startup errors.
 
 A Comment Router thread runs on the model T3 has set for it: skill-sync does not change it. T3 offers a thread's model
 selection only through its own MCP endpoint, which needs a T3 credential granted by OAuth consent, and skill-sync holds
@@ -652,10 +669,11 @@ The dispatch experiment compares three ways a draft reply to a comment gets writ
 The unit of assignment is a conversation on one watch database. The unit of measurement is one request for a draft,
 including a separate request when the style check sends a draft back.
 
-**The rule.** Which variant a new conversation gets is the flag rule `skill-sync-dispatch-v1`, kept in the watch's own
+**The rule.** A channel with an explicit `harness` uses that route, including `"t3"` to select T3 directly.
+For other eligible conversations the flag rule is `skill-sync-dispatch-v1`, kept in the watch's own
 database, `~/.jive/comment-watch/comment-watch.db` (tables `flag_rules` and `flag_shares`). [OpenFeature](https://openfeature.dev)
-reads those tables for every new conversation. Dispatch is always on. By default, `t3` gets 100% of new
-conversations. Set the split in whole percentages that add up to 100. Omitted variants get 0%.
+reads those tables for each new conversation in the split. Dispatch is always on. By default, `t3` gets 100% of
+that split. Set the split in whole percentages that add up to 100. Omitted variants get 0%.
 
 ```sh
 skill-sync flag show
@@ -696,7 +714,7 @@ OTLP/HTTP protobuf to `/v1/metrics`. A full `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
 ingestion requires the organization's Maple endpoint and its existing protected OTLP headers. Keep credentials out of
 project files. Restart the daemon to load environment changes.
 
-**What runs.** Comment watch › Find comments evaluates the rule for each new conversation, then saves the source
+**What runs.** Comment watch › Find comments selects the route for each new conversation, then saves the source
 cursor, unique comment and winning assignment together in SQLite. Discord uses the thread starter or reply chain root,
 Slack uses the watched workspace and thread root, and Docs, Confluence and GitHub use their source conversation
 references. Conversations known before the experiment stay on T3. Comment watch › Deliver comments batches T3 requests
@@ -880,7 +898,11 @@ project, to a name within [Discord’s limit](https://docs.discord.com/developer
 after a lost response, it skips the edit. Discord does not document a conditional rename, so a change between the
 final read and the write can still race it. A failed rename leaves posting and implementation independent.
 
-**How Discord and Slack work starts and finishes.** On Discord, Comment watch uses the original plan’s channel and message ID to identify
+**How T3 work starts and finishes on Discord and Slack.** These worker reports, check-ins and verified
+completions apply to T3 approvals, including legacy T3 conversations and plans drafted by `native` or `custom`.
+A named Slack harness reports its own result or blocker without a T3 child or T3 verification.
+
+On Discord, Comment watch uses the original plan’s channel and message ID to identify
 one approved change. It ignores bot messages and reactions when looking for approvals and keeps the IDs of linked
 updates in the Discord cursor. The webhook
 includes the exact Markdown opening to use when proposing an update. An unlinked reply stays ordinary conversation.
@@ -1050,6 +1072,8 @@ The scan skips messages already recorded or answered. It checks typed verdicts a
 linked updates, just as it does for new messages. It never reconstructs a closed plan or treats historical likes as new.
 
 **Missing replies.** Comment watch asks the same harness for a correction immediately when a draft fails formatting or style checks.
+For a named Slack approval, a correction asks only for revised wording and a reminder asks only for the
+existing result. Neither authorizes repeating the work.
 The correction includes the reason and the original request when available. During silence, **Comment watch › Request missing replies**
 asks again every ten minutes, including after a restart. The request keeps the original reply key and assignment.
 A lost delivery receipt retries the same request. A new reminder gets a new delivery ID. A draft waiting to post
@@ -1078,7 +1102,8 @@ second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 s
 **Total**: 13h 20m 47s
 ```
 
-- **Harness** shows the request's saved variant (`t3`, `native`, `custom` or `slack:<name>`). Approvals and worker updates use `t3`.
+- **Harness** shows the request's saved variant (`t3`, `native`, `custom` or `slack:<name>`). Named Slack
+  conversations keep `slack:<name>` on approval. T3 worker updates use `t3`.
 - **Read** runs from the original message timestamp to just before the watch requests 👀. It shows `unknown` if the
   timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. For a 👍 reaction or a
   plan approval, Read runs from when the watch detects it to the first request to an agent. Discord does not
@@ -1116,8 +1141,13 @@ leaves older replies without a recorded dispatch, automatic plan acknowledgement
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
   that closes is read one last time.
-- **Each delivery once.** Outside the experiment a recorded delivery is sent again under the same replay ID until T3 takes it. An
-  approved Discord or Slack plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
+- **Missing replies.** Find compares the visible conversation with queued work on every full Slack scan.
+  A missing request since the watch began goes through intake. When a named harness owes a report after
+  handoff, Find queues a report request through the existing reminder workflow. A still-approved plan
+  can recover even after a misrouted handoff was withdrawn. Recovery never repeats the approved action.
+- **Each delivery once.** T3 retries use the same replay ID until T3 takes the delivery. A named Slack harness
+  reconciles an uncertain send by looking for the original request in Slack. On the T3 path, an approved
+  Discord or Slack plan goes to its owner before the start acknowledgement. Other services require the acknowledgement
   before delivery. A 👍 taken back and given again is the same approval.
 - **Each reply once.** Before it posts, it records that it is about to, and the posts with the same words already there. After
   a post whose answer it never got, or a daemon stopped there, it waits a minute, reads the conversation and takes a post
@@ -1167,8 +1197,8 @@ commands and `skill-sync watching` know of it is one implementation of `ISourceK
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 How a delivery reaches an agent is one implementation of `IDispatcher` (`dispatch/interface.ts`) for each route, supplied
 where the watch starts (`service.ts`): `dispatch/t3.ts` for T3, and `dispatch/drafting.ts` over a drafting session for
-`native` (`dispatch/native.ts`) and `custom` (`harness/`). Which route a conversation takes is the dispatch experiment's
-(`dispatch/experiment.ts`), evaluated through the feature flags service (`flags/`), which is all the dispatch code depends on.
+`native` (`dispatch/native.ts`), `custom` (`harness/`) and named Slack agents (`dispatch/slack.ts`).
+The dispatch experiment (`dispatch/experiment.ts`) checks channel overrides before consulting the feature flags service (`flags/`).
 
 ## Configuration
 

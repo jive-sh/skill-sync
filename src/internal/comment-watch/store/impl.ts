@@ -18,11 +18,13 @@ import { ACKNOWLEDGEMENT, asAgents, DELAY_NOTICE, isPlan, withoutTag } from '../
 import { reminderMessage } from '../message';
 import { updatesPlan } from '../source/discord-channel/approval';
 import { ACTIVE_POST } from './posts';
+import { harnessReportReminder } from '../approval-reminders';
 import { CURRENT_REDRAFT } from './redrafts';
 import { DELAYED, DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
 import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, runOrdinal, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, Refused, SourceEvent, Target, type EventKind, type ICommentSource } from '../source/interface';
 import type { Delivery } from '../t3';
+import type { ThreadRequest } from './interface';
 import { afterFailure, afterRead, asSet, KeptPlace } from '../watching';
 import { ReplyKindTaken, THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError, type CommentRead, type Found, type ICommentStore, type KnownEvent, type PartReceipt, type Post, type Purpose, type ReminderSources, type ReplyTiming, type SentBack, type Style, type StyleVerdict, type UpdateKind } from './interface';
 
@@ -53,9 +55,14 @@ const COMPLETIONS_VIEW = `CREATE VIEW IF NOT EXISTS comment_completions AS
     JOIN comment_posts p ON p.key = a.key AND p.id = a.verified_post
     WHERE a.state = 'completed' AND p.purpose = 'reply' AND p.posted_post IS NOT NULL`;
 
-// A typed verdict names the person's reply in post. The reference always names the original plan,
+const QUEUED_DECISION = "found = 'queued' AND kind IN ('plan approved', 'plan rejected') AND json_valid(ref)";
+// A typed Discord verdict names the person's reply in post. The reference always names the original plan,
 // including on rows written before hub notifications and on verdicts about a linked update.
-const DISCORD_DECISION = "source = 'discord' AND found = 'queued' AND kind IN ('plan approved', 'plan rejected') AND json_valid(ref)";
+const DISCORD_DECISION = `source = 'discord' AND ${QUEUED_DECISION}`;
+const SLACK_DECISION = `source = 'slack' AND ${QUEUED_DECISION}`;
+// Multi-path json_extract compares optional watch fields as part of a JSON array, including missing values.
+const slackWatch = (ref: 'ref' | '?1') => `json_extract(${ref}, '$.team', '$.bot', '$.channel', '$.project', '$.watchId', '$.generation', '$.root')`;
+const slackPlan = (ref: 'ref' | '?1') => `COALESCE(json_extract(${ref}, '$.plan'), json_extract(${ref}, '$.message'))`;
 // Untimed providers also keep receipts until all image references have been read back.
 const REPLY_PARTS = `CREATE TABLE IF NOT EXISTS comment_reply_parts (
   id TEXT NOT NULL REFERENCES comment_posts (id), part INTEGER NOT NULL, post TEXT NOT NULL, url TEXT NOT NULL,
@@ -71,6 +78,7 @@ const SCHEMA = [
     opening TEXT, acknowledgement_line TEXT, found_at REAL NOT NULL, delivery TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS discord_plan_decisions ON comments (json_extract(ref, '$.channel'), json_extract(ref, '$.message')) WHERE ${DISCORD_DECISION}`,
+  `CREATE INDEX IF NOT EXISTS slack_plan_decisions ON comments (${slackWatch('ref')}, ${slackPlan('ref')}) WHERE ${SLACK_DECISION}`,
   `CREATE INDEX IF NOT EXISTS comments_undelivered ON comments (target_key) WHERE found = 'queued' AND delivery IS NULL`,
   `CREATE TABLE IF NOT EXISTS comment_deliveries (
     id TEXT PRIMARY KEY, target_key TEXT NOT NULL, target TEXT NOT NULL, prepared_at REAL NOT NULL, told_at REAL
@@ -228,7 +236,8 @@ const PENDING_REDRAFT = `${SENT_BACK} AND s.delivery IS NULL AND ${CURRENT_REDRA
  * Whether delivery `d` is still to be told: not told, not withdrawn whole, and not a request for a check-in that was
  * closed before it was told, which no report could answer any more.
  */
-const UNTOLD = `told_at IS NULL AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.delivery = d.id AND w.whole = 1)
+const UNTOLD = `told_at IS NULL AND NOT EXISTS (SELECT 1 FROM comment_ambiguous_handoffs h WHERE h.delivery = d.id)
+  AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.delivery = d.id AND w.whole = 1)
   AND NOT EXISTS (SELECT 1 FROM comment_progress_requests r WHERE r.delivery = d.id AND r.closed_at IS NOT NULL)
   AND NOT EXISTS (SELECT 1 FROM comment_reminders r WHERE r.delivery = d.id AND r.cancelled_at IS NOT NULL)`;
 /** What an update is kept as: the same words for what it covers, the hour's request or the ended run, are the same post. */
@@ -292,7 +301,7 @@ export class SqliteCommentStore implements ICommentStore {
     this.images.cleanup();
     this.metrics = new DispatchMetrics();
     for (const statement of REMINDER_SCHEMA) db.run(statement);
-    this.dispatch = new SqliteDispatch(db, experiment);
+    this.dispatch = new SqliteDispatch(db, experiment, id => held.remove(heldMessage(id)));
     this.settlements = new SqliteSettlements(db);
     this.titles = new SqliteThreadTitles(db);
     this.feedback = new SqliteFeedback(db, held);
@@ -300,6 +309,23 @@ export class SqliteCommentStore implements ICommentStore {
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
     const reminderEvent = `SELECT ${of}, (${LEGACY_COMMENT}) AS legacy FROM comments c`;
     this.sql = {
+      threadRequests: db.query<EventRow & { delivery: string; withdrawn: number }, [string, string]>(`
+        SELECT ${of}, c.delivery, w.withdrawn_at IS NOT NULL AS withdrawn
+        FROM comment_event_conversations e JOIN comments c ON e.key = c.key
+        JOIN comment_deliveries d ON d.id = c.delivery
+        LEFT JOIN comment_withdrawals w ON w.key = c.key AND w.delivery = d.id
+        WHERE e.source = ? AND e.conversation = ? AND c.found = 'queued' AND c.kind IN ('comment','plan approved')
+          AND d.told_at IS NOT NULL
+          AND (w.key IS NULL OR (c.kind = 'plan approved' AND w.whole = 1 AND w.withdrawn_at > d.told_at
+            AND NOT EXISTS (SELECT 1 FROM comment_routes r WHERE r.key = c.key)))
+          AND NOT EXISTS (SELECT 1 FROM comment_withdrawals other WHERE other.key = c.key AND other.delivery <> d.id)
+          AND NOT EXISTS (SELECT 1 FROM comment_thread_repairs repair WHERE repair.key = c.key)
+          AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose IN ('reply','edit'))
+          AND NOT EXISTS (SELECT 1 FROM discord_attempts a WHERE a.key = c.key)
+          AND NOT EXISTS (SELECT 1 FROM comment_reminders m WHERE m.key = c.key AND m.cancelled_at IS NULL)
+          AND NOT EXISTS (SELECT 1 FROM comment_settle_signals s WHERE s.source = e.source AND s.conversation = e.conversation AND s.settled = 1)`),
+      requestReport: db.query('INSERT INTO comment_thread_repairs(key, original, observed_at) VALUES (?, ?, ?)'),
+      routeReport: db.query('UPDATE comments SET target_key = ? WHERE key = ?'),
       processed: db.query<{ id: string }, [string]>('SELECT id FROM comment_notices WHERE id = ?'),
       notice: db.query('INSERT OR IGNORE INTO comment_notices VALUES (?, ?)'),
       discover: db.query('INSERT OR IGNORE INTO comment_discovery VALUES (?, ?, ?)'),
@@ -373,6 +399,10 @@ export class SqliteCommentStore implements ICommentStore {
         `SELECT key FROM comments WHERE ${DISCORD_DECISION}
           AND json_extract(ref, '$.channel') = json_extract(?1, '$.channel')
           AND json_extract(ref, '$.message') = json_extract(?1, '$.message') LIMIT 1`),
+      slackDecision: db.query<{ key: string }, [string]>(
+        `SELECT key FROM comments WHERE ${SLACK_DECISION}
+          AND ${slackWatch('ref')} = ${slackWatch('?1')}
+          AND ${slackPlan('ref')} = ${slackPlan('?1')} LIMIT 1`),
       insert: db.query<{ key: string }, [string, string, Found, string, string, string, string, string, string, string | null, string | null, number]>(
         `INSERT INTO comments (key, source, found, kind, post, target_key, target, ref, url, opening, acknowledgement_line, found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (key) DO NOTHING RETURNING key`),
@@ -525,17 +555,21 @@ export class SqliteCommentStore implements ICommentStore {
         if (this.sql.known.get(event.key) !== null) continue;
         // Approval and rejection have distinct event keys. Under this IMMEDIATE transaction the first
         // queued verdict settles the plan, even if the polling cursor still contains it after a push.
-        if (source === 'discord' && !isOrderKind(event.kind) && this.sql.discordDecision.get(event.ref)) continue;
+        if (!isOrderKind(event.kind)) {
+          if (source === 'discord' && this.sql.discordDecision.get(event.ref)) continue;
+          if (source === 'slack' && this.sql.slackDecision.get(event.ref)) continue;
+        }
         const found = classify({ event, ...listed });
         // Written before its row is committed: a row without its words could not be delivered.
         if (found === 'queued') this.held.write({ name: heldEvent(event.key), text: JSON.stringify(event) });
-        const route = found === 'queued' && isOrderKind(event.kind);
-        const queue = route ? this.dispatch.assign(source, event, choices, targetKey(event.target)) : targetKey(event.target);
+        const fallback = targetKey(event.target);
+        const route = found === 'queued' ? this.dispatch.assign(source, event, choices, fallback) : undefined;
+        const queue = route ?? fallback;
         const row = this.sql.insert.get(event.key, source, found, event.kind, event.post, queue, JSON.stringify(event.target), event.ref, event.url, event.opening, event.acknowledgementLine, at);
         if (row !== null && found === 'queued') {
           if (route) this.dispatch.attach(source, event);
           taken.push(row.key);
-          if (pickup && route && event.kind !== 'reaction') {
+          if (pickup && isOrderKind(event.kind) && event.kind !== 'reaction') {
             this.sql.discover.run(event.key, pickup.platform, Number(pickup.fallback || pickup.key !== event.key));
             const early = this.sql.earlyRead.get(event.key);
             if (early) {
@@ -766,6 +800,7 @@ export class SqliteCommentStore implements ICommentStore {
       const { worker, verified, progress, blocked: blockedWords } = report;
       const event = this.sql.event.get(key);
       if (!event || !isWorkerSource(event.source) || !this.sql.assigned.get(key)) return { refused: 'this approval has no delivery' };
+      if (this.dispatch.assignmentFor(key)?.startsWith('slack:')) return { refused: 'only the assigned Slack harness can report this approval' };
       const previous = this.sql.worker.get(key);
       const same = previous?.attempt === worker.attempt;
       // A later turn in the same child, after a turn that ended with no Done, such as one a Blocked post ended, reopens the
@@ -919,6 +954,41 @@ export class SqliteCommentStore implements ICommentStore {
     for (const { id } of this.sql.refuseCheckIns.all('the worker turn ended before this check-in was posted', key)) this.held.remove(heldPost(id));
   }
 
+  private missingReports(source: string, conversation: string): ThreadRequest[] {
+    return this.sql.threadRequests.all(source, conversation).flatMap(row => {
+      const event = known(row);
+      const route = this.dispatch.existingOwner(source, event);
+      if (!route || (event.kind === 'plan approved' && !route.assignment.startsWith('slack:'))) return [];
+      return [{ conversation, event, delivery: row.delivery, assignment: route.assignment, withdrawnAfterDelivery: !!row.withdrawn }];
+    });
+  }
+
+  *threadRequests(source: string, conversation: string) {
+    return yield* this.attempt('read unanswered requests in the thread', () => this.missingReports(source, conversation));
+  }
+
+  *requestReport(request: ThreadRequest, text: string, at: number) {
+    return yield* this.attempt('queue the missing report', () => this.db.transaction(() => {
+      const { event, conversation, delivery, assignment } = request;
+      // A reply could land while the source was confirming access. The same scan or
+      // a restart cannot inject a second recovery for the same request.
+      if (!this.missingReports(event.source, conversation).some(r =>
+        r.event.key === event.key && r.delivery === delivery && r.assignment === assignment)) return false;
+      const route = this.dispatch.existingOwner(event.source, event);
+      if (!route || route.assignment !== assignment) return false;
+      if (!this.dispatch.assignmentFor(event.key)) {
+        this.dispatch.attach(event.source, event);
+        this.sql.routeReport.run(route.queue, event.key);
+      }
+      if (!this.held.has(heldEvent(event.key))) {
+        const restored: SourceEvent = { ...event, text, title: '', where: null, conversation: null };
+        this.held.write({ name: heldEvent(event.key), text: JSON.stringify(restored) });
+      }
+      this.sql.requestReport.run(event.key, delivery, at);
+      return true;
+    }).immediate());
+  }
+
   *remindersDue(now: number, sources: ReminderSources) {
     return yield* this.attempt('list unanswered deliveries', () =>
       this.sql.remindersDue.all(now).filter((row) => acceptsReminder(sources, row)).map((row) => row.key));
@@ -932,11 +1002,15 @@ export class SqliteCommentStore implements ICommentStore {
       const delivery = keyOf({ of: key, id: `reminder-${due.sequence}` });
       // Older releases deleted the request at Tell. Their reminders still have the link and original delivery ID.
       const words = this.held.has(heldEvent(key)) ? decodeEvent(this.held.read(heldEvent(key))).text : undefined;
-      const text = reminderMessage({
-        event, delivery, original: due.original, words, correction: due.correction, refusal: due.refusal,
-        reasons: due.reasons === null ? [] : decodePosts(due.reasons),
-        worker: event.kind === 'plan approved' ? this.sql.worker.get(key) : null,
-      });
+      const request = {
+        original: due.original, words, refusal: due.refusal, reasons: due.reasons === null ? [] : decodePosts(due.reasons),
+      };
+      const text = event.kind === 'plan approved' && this.dispatch.assignmentFor(key)?.startsWith('slack:')
+        ? harnessReportReminder(request)
+        : reminderMessage({
+          ...request, event, delivery, correction: due.correction,
+          worker: event.kind === 'plan approved' ? this.sql.worker.get(key) : null,
+        });
       // The third confirmed reminder has had its full interval to receive a response. The fourth and later prompts continue.
       // A legacy delivery receipt alone cannot rule out an answer posted outside the tracked reply path.
       if ((event.legacy !== 1 || words !== undefined) && this.sql.delayed.get(key)) {

@@ -11,6 +11,7 @@ import { watches, type CommentNotice, type Pickup } from '../notice';
 import { Cause, Effect, Exit, Option, Schema, Semaphore } from 'effect';
 import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type ICommentSource, type Listed } from '../source/interface';
 import type { Found, ICommentStore } from '../store/interface';
+import { reconcile } from './reconcile';
 
 export const FIND_WORKFLOW = 'Find comments';
 
@@ -88,6 +89,10 @@ export const defineFind = (deps: {
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });
     const cleanup: string[] = [];
+    if (!notice && listing.observedThreads) {
+      const repairs = yield* reconcile(deps.store, source, listing.observedThreads, deps.now);
+      cleanup.push(`${listing.observedThreads.length} threads checked, ${repairs} missing reports queued`);
+    }
     if (source.removeDeletedImage && !notice) {
       for (const image of yield* deps.store.images.tracked(source.id)) {
         const result = yield* Effect.result(Effect.gen(() => source.removeDeletedImage!(image)));
@@ -124,7 +129,7 @@ export const defineFind = (deps: {
     return { queued, notes: done.flatMap((d) => d.notes) };
   });
 
-  const FIND = defineStep({ name: 'Find', runs: 'deterministic', shared: true, at, description: 'Reads every source the settings name, queues each new comment for an agent once, and shows 👀 on it until it is answered.', success: Read, reason: (r) => [`${r.queued} queued`, ...r.notes].join('; ') });
+  const FIND = defineStep({ name: 'Find', runs: 'deterministic', shared: true, at, description: 'Reads each source, queues new requests, checks visible threads for missing replies and keeps 👀 on unanswered comments.', success: Read, reason: (r) => [`${r.queued} queued`, ...r.notes].join('; ') });
   const workflow = defineWorkflow({
     at, item: null, description: 'Reads every place this machine watches and queues each new comment for an agent.', steps: () => [FIND],
     graph: () => [

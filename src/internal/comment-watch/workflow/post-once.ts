@@ -8,7 +8,8 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Schema } from 'effect';
 import { holdsAcknowledgementLine, sameWords } from '../protocol';
-import { ServiceUnavailable, type ICommentSource, type Refused, type SignInExpired } from '../source/interface';
+import { authorizeHarnessResult } from '../replies';
+import { isOrderKind, ServiceUnavailable, type ICommentSource, type PreparedReply, type Refused, type SignInExpired } from '../source/interface';
 import type { ICommentStore, WatchStoreError } from '../store/interface';
 import { positioned, unavailableImages, unsupported, type UploadedImage } from '../images';
 import { postParts } from './post-parts';
@@ -45,7 +46,18 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;
     const images = yield* store.images.load(id, post.event.key);
-    if (images.length && source.authorize) yield* source.authorize(post.event);
+    const approval = !isOrderKind(post.event.kind) && (source.id === 'slack' ||
+      (post.purpose === 'reply' && store.dispatch.assignmentFor(post.event.key)?.startsWith('slack:')));
+    // Style review and preparation can outlive approval. Re-run the check only for new sends, after receipt recovery.
+    const authorizeSend = approval ? authorizeHarnessResult(source, post.event) : Effect.void;
+    const guarded = (reply: PreparedReply): PreparedReply => !approval ? reply : ({
+      parts: input => reply.parts(input),
+      *send(content, files) {
+        yield* authorizeSend;
+        return yield* reply.send(content, files);
+      },
+    });
+    if (images.length && !approval && source.authorize) yield* source.authorize(post.event);
     const posts = yield* source.thread(post.event);
     const provider = images.length && source.images ? yield* source.images(post.event) : undefined;
     if (images.length && !provider) return yield* refused(unsupported);
@@ -58,6 +70,12 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
       const uploaded: UploadedImage[] = [];
       for (const [slot, image] of images.entries()) {
         const receipt = yield* store.images.receipt(id, slot, image);
+        // recordPosting follows every completed upload. Recover the message with those receipts before checking a resend.
+        if (approval && post.thereBefore !== null && receipt.previous !== null) {
+          uploaded.push({ ...image, remote: receipt.previous });
+          continue;
+        }
+        yield* authorizeSend;
         const remote = yield* provider.upload(image, receipt);
         if (receipt.previous !== remote) yield* receipt.save(remote);
         uploaded.push({ ...image, remote });
@@ -90,7 +108,7 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
       }
       const { first, sent } = yield* postParts({ store, post, posts, parts, files, now,
         filesThread: () => source.thread(post.event),
-        prepared: prepared ?? { parts: () => parts, send: text => source.reply(post.event, text, uploaded) },
+        prepared: guarded(prepared ?? { parts: () => parts, send: text => source.reply(post.event, text, uploaded) }),
       });
       for (const image of uploaded) yield* provider.verify(image);
       yield* store.recordPosted({ id, post: first.post, url: first.url, at: now() });
@@ -99,7 +117,7 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     if (prepared !== undefined && footer !== '') {
       const parts = prepared.parts({ text: post.text, footer });
       if (parts.length > 1) {
-        const { first, sent } = yield* postParts({ store, post, posts, prepared, parts, now });
+        const { first, sent } = yield* postParts({ store, post, posts, prepared: guarded(prepared), parts, now });
         yield* store.recordPosted({ id, post: first.post, url: first.url, at: now() });
         return { outcome: sent ? 'posted' : 'already there', post: first.post, url: first.url, why: sent ? '' : 'an earlier try posted it' };
       }
@@ -115,8 +133,9 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
       const decision = yield* store.delayNotice(post.event.key, deps.sources);
       if (decision === 'obsolete') return yield* refused('the response is no longer overdue');
       if (decision === 'wait') return held('the current watch has not confirmed this request');
-      if (source.authorize) yield* source.authorize(post.event);
+      if (!approval && source.authorize) yield* source.authorize(post.event);
     }
+    yield* authorizeSend;
     yield* store.recordPosting({ id, thereBefore: same.map((p) => p.post), at: now() });
     const made = yield* pipe(
       Effect.gen(() => prepared === undefined || footer === '' ? source.reply(post.event, text) : prepared.send(text)),

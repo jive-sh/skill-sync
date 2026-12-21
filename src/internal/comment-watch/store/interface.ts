@@ -191,8 +191,13 @@ export interface IProgressUpdates {
 }
 
 export interface ICommentStore {
+  /** Read the delivery facts for the conversation the source just listed. */
+  threadRequests(source: string, conversation: string): Effect.fn.Return<readonly ThreadRequest[], WatchStoreError>;
+  requestReport(request: ThreadRequest, text: string, at: number): Effect.fn.Return<boolean, WatchStoreError>;
   readonly images: SqliteImages;
   readonly dispatch: {
+    /** The persisted conversation route. Default worker decisions have no drafting assignment. */
+    assignmentFor(key: string): Assignment | undefined;
     original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
     refuseDraft(input: { readonly delivery: string; readonly key: string; readonly reason: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   };
@@ -297,4 +302,12 @@ export interface ICommentStore {
   unansweredComments(source: string): ReadonlyArray<Pick<SourceEvent, 'ref'>>;
   /** Whether the newest of what was queued in an event's conversation is a rejected plan: they have said nothing since. */
   standsRejected(key: string): boolean;
+}
+
+export interface ThreadRequest {
+  readonly conversation: string;
+  readonly event: KnownEvent;
+  readonly delivery: string;
+  readonly assignment: Assignment;
+  readonly withdrawnAfterDelivery: boolean;
 }

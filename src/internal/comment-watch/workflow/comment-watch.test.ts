@@ -1243,7 +1243,14 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   expect(sent.message).toContain(other.text);
   expect(sent.message).not.toContain(key);
   if (stage === 'prepared') expect(sent.id).toBe(prepared!.id);
-  expect(rows(folder, 'SELECT key FROM comment_withdrawals')).toEqual([{ key }]);
+  if (stage === 'queued') {
+    // Prepare refuses a stale acknowledgement before a delivery exists to withdraw.
+    expect(rows(folder, "SELECT key, delivery FROM comments WHERE kind = 'plan approved'")).toEqual([{ key, delivery: null }]);
+    expect(rows(folder, "SELECT key FROM comment_posts WHERE purpose = 'acknowledgement' AND refused IS NOT NULL AND posted_at IS NULL")).toEqual([{ key }]);
+    expect(fs.readdirSync(watchHeld(folder))).not.toContain(`event-${key}.json`);
+  } else {
+    expect(rows(folder, 'SELECT key FROM comment_withdrawals')).toEqual([{ key }]);
+  }
   expect(await Effect.runPromise(Effect.gen(() => next.store.toDeliver()))).toEqual([]);
 }, 60_000);
 

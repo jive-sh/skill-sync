@@ -504,6 +504,8 @@ export class SqliteCommentStore implements ICommentStore {
       standingUpdate: db.query<{ id: string; posted_url: string | null }, [string]>(`SELECT post.id, post.posted_url FROM comment_posts post
         JOIN comment_updates u ON u.id = post.id WHERE u.covers = ? AND ${ACTIVE_POST} ORDER BY post.rowid LIMIT 1`),
       refused: db.query<null, [string, string]>('UPDATE comment_posts SET refused = ? WHERE id = ? AND posted_at IS NULL'),
+      refusedApproval: db.query<{ key: string }, [string]>(`SELECT c.key FROM comments c JOIN comment_posts p ON p.key = c.key
+        WHERE p.id = ? AND p.purpose = 'acknowledgement' AND p.refused IS NOT NULL AND c.delivery IS NULL`),
       postedHere: db.query<{ id: string }, [string, string]>(`
         SELECT p.id FROM comment_posts p JOIN comments c ON c.key = p.key
         WHERE c.source = ?1 AND (p.posted_post = ?2 OR p.id IN (SELECT id FROM comment_reply_parts WHERE post = ?2))`),
@@ -1189,6 +1191,9 @@ export class SqliteCommentStore implements ICommentStore {
   *recordRefused({ id, why }: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record a refusal', () => {
       this.sql.refused.run(why, id);
+      // A terminal refusal during Prepare has no delivery whose cleanup could release the plan.
+      const approval = this.sql.refusedApproval.get(id);
+      if (approval) this.held.remove(heldEvent(approval.key));
       this.held.remove(heldPost(id));
     });
   }

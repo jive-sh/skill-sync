@@ -286,6 +286,9 @@ export const otherLiveRunner = (folders: WorkflowFolders, now: number): string |
   }
 };
 
+export const workerEnabled = (limits: { agents: number; runs: number | null } | undefined | null) =>
+  limits != null && limits.agents > 0 && (limits.runs === null || limits.runs > 0);
+
 /**
  * Starts the workflow on this machine's copy of the skill, once no other process runs it. Waits, checking every minute,
  * while one does, so the runner a machine had before hands over by stopping. Gives the runner, or why there is none.
@@ -371,6 +374,10 @@ export const startSkillRefinement = async (input: {
         return {
           sendFeedback,
           workOnce: async () => {
+            // The local picker already checks these limits. A managed claim must respect a
+            // local pause too, without interrupting feedback delivery to other machines.
+            const limits = await Effect.runPromise(service.platform.storage.budgets.limitsOf(WORKFLOW));
+            if (!workerEnabled(limits)) return false;
             const result = await managed.workOnce({ deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config, writer });
             if (result.installedTask !== undefined) outbox.recordInstallation(result.installedTask);
             // An idle turn logs nothing; a step taken from the organization is the worker's only sign in the log that it works.

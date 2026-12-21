@@ -6,7 +6,7 @@ import { Database } from 'bun:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { engineDatabase, locateSkillCopy, platformDatabase } from './paths';
-import { otherLiveRunner } from './service';
+import { otherLiveRunner, workerEnabled } from './service';
 
 const root = path.join(import.meta.dir, '../../../.synctest', `runner-start-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -62,4 +62,12 @@ test('a live runner heartbeating on the same engine database holds the work; a s
   live.close();
   expect(otherLiveRunner(folders, now)).toContain(`process ${process.ppid} runs it`);
   expect(fs.existsSync(platformDatabase(folders))).toBe(false);
+});
+
+test('a local pause also prevents taking remote refinement work', () => {
+  expect(workerEnabled({ agents: 1, runs: null })).toBe(true);
+  expect(workerEnabled({ agents: 1, runs: 1 })).toBe(true);
+  expect(workerEnabled({ agents: 0, runs: 1 })).toBe(false);
+  expect(workerEnabled({ agents: 1, runs: 0 })).toBe(false);
+  expect(workerEnabled(undefined)).toBe(false);
 });

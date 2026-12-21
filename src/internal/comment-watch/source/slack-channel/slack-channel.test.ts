@@ -8,7 +8,8 @@ import { afterRead } from '../../watching';
 import { replaceSlackTokens, slackBotOf } from './bot';
 import { readSlackTokens, saveSlackTokens } from './credentials';
 import { CHANNEL, FakeSlack, MENTION, tokens } from './fake-slack.test';
-import { isSlackChannel, slackChannelOfLink } from './settings';
+import { slackChannelKind } from './kind';
+import { isSlackChannel, slackChannelOfLink, slackTokenFile } from './settings';
 import { KEPT_OPEN } from '../kept-open';
 
 const root = path.join(import.meta.dir, '../../../../../.synctest', 'slack-' + crypto.randomUUID());
@@ -488,4 +489,46 @@ test("the bot's own mention or the tag in any case starts explicit feedback, an 
   expect(followups.map((e) => ({ text: e.text, explicitFeedback: e.explicitFeedback, pendingPlan: e.pendingPlan }))).toEqual([
     { text: '@CLANKER FEEDBACK: typed tag', explicitFeedback: 'typed tag', pendingPlan: plan },
   ]);
+});
+
+const installation = { appId: 'AAPP', teamId: 'TONE', botUser: 'UAGENT', tokenFile: 'comment-watch-slack-tokens-bubble' };
+
+test('Comment Watch and dashboard verify the same Slack installation, with no extra API call for unbound tokens', async () => {
+  const home = path.join(root, crypto.randomUUID());
+  const file = slackTokenFile(home, installation);
+  const slack = new FakeSlack();
+  const client = slack.client();
+  const defaults = slackTokenFile(home);
+  expect(defaults).toBe(path.join(home, '.jive', 'comment-watch-slack-tokens'));
+  expect(file).toBe(defaults + '-bubble');
+  expect(await run(() => slackBotOf({ client, tokens }))).toMatchObject({ state: 'valid' });
+  expect(slack.requests.some(r => r.url.includes('bots.info'))).toBe(false);
+  let restarts = 0;
+  const replace = (binding: typeof installation) => run(() => replaceSlackTokens({
+    slack: binding, client, file, tokens, restart: async () => { restarts++; },
+  }));
+  for (const mismatch of [{ teamId: 'TOTHER' }, { botUser: 'UOTHER' }, { appId: 'AOTHER' }]) {
+    const result = await replace({ ...installation, ...mismatch });
+    expect(result).toMatchObject({ state: 'invalid' });
+    expect(JSON.stringify(result)).not.toContain('xox');
+  }
+  expect(fs.existsSync(file)).toBe(false);
+  expect(restarts).toBe(0);
+  expect(await replace(installation)).toMatchObject({ state: 'valid' });
+  expect(restarts).toBe(1);
+  expect(fs.existsSync(defaults)).toBe(false);
+  expect(await run(() => slackBotOf({ client, tokenFile: file, slack: { ...installation, appId: 'AOTHER' } })))
+    .toMatchObject({ state: 'invalid' });
+  const source = (appId: string) => slackChannelKind.sources({
+    deps: { client, home, signIn() { throw new Error('unexpected sign-in'); } },
+    settings: {
+      tag: 'clanker', slack: { ...installation, appId },
+      sources: [{ kind: 'slack-channel', channel: CHANNEL, project: 'work' }],
+    },
+  })[0]!;
+  slack.requests.length = 0;
+  await expect(run(() => source('AOTHER').newSince(Option.none()))).rejects.toBeDefined();
+  expect(slack.requests.some(r => r.url.includes('conversations.'))).toBe(false);
+  await run(() => source('AAPP').newSince(Option.none()));
+  expect(slack.requests.some(r => r.url.includes('conversations.history'))).toBe(true);
 });

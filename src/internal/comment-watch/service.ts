@@ -38,7 +38,10 @@ import { Recent } from './recent';
 import { commentWatchPlatform } from './platform';
 import { harnessFolder, harnessLog, t3File, watchDatabase, watchEngineDatabase, watchFolder, watchHeld } from './paths';
 import { handOver } from './replies';
-import { readSettings } from './settings';
+import { readWatches, type CommentWatchSettings } from './settings';
+import { channelDispatch } from './dispatch/slack';
+import { startReviewWatch } from '../pr-watch/service';
+import type { PrSettings } from '../pr-watch/settings';
 import type { ICommentSource } from './source/interface';
 import { CommandSignIn } from './source/sign-in';
 import { sourcesOf } from './source/sources';
@@ -108,6 +111,7 @@ export const makeCommentWatch = (input: {
   readonly told: ITold;
   /** Additional drafting routes and their availability. */
   readonly variants?: ReadonlyArray<ExperimentVariant>;
+  readonly channelHarnesses?: { home: string; slack?: CommentWatchSettings['slack']; sources: CommentWatchSettings['sources']; harnesses: PrSettings['harnesses'] };
   /** What gives each new conversation its variant; OpenFeature on the watch's own flag rules where a test gives none. */
   readonly flags?: IFeatureFlags;
   /** What judges each reply against the style guide. */
@@ -126,7 +130,8 @@ export const makeCommentWatch = (input: {
   const platform = commentWatchPlatform(folder);
   ensureLimits(folder);
   const database = new Database(watchDatabase(folder));
-  const variants = input.variants ?? [];
+  const channel = input.channelHarnesses && channelDispatch({ ...input.channelHarnesses, activeSources: sources, folder });
+  const variants = [...(input.variants ?? []), ...(channel?.variants ?? [])];
   const routes: DispatchRoutes = {
     variants: new Map<string, IDispatcher>([[T3_VARIANT, new T3Dispatcher(told)], ...variants.flatMap((v) => ('route' in v ? [[v.name, v.route] as const] : []))]),
     unavailable: new Map(variants.flatMap((v) => ('unavailable' in v ? [[v.name, v.unavailable] as const] : []))),
@@ -135,7 +140,7 @@ export const makeCommentWatch = (input: {
   Effect.runSync(Effect.gen(() => rules.define(startingRule)));
   // One OpenFeature domain for each watch database, so two watches in one process never read each other's rules.
   const flags = input.flags ?? Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))));
-  const experiment = new DispatchExperiment({ flags, variants: new Set(routes.variants.keys()) });
+  const experiment = new DispatchExperiment({ flags, channelRoutes: channel?.channelRoutes, variants: new Set(routes.variants.keys()) });
   const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)), experiment);
   let stopped = false;
   const pending = new Set<Promise<unknown>>();
@@ -257,6 +262,7 @@ export const makeCommentWatch = (input: {
     find: () => whileRunning(find), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
       stopped = true;
+      channel?.stop();
       if (settlementWake !== undefined) clearTimeout(settlementWake);
       try {
         await runtime.dispose();
@@ -344,24 +350,26 @@ export const startCommentWatch = async (input: {
 }): Promise<CommentWatch> => {
   const { home } = input;
   const cannot = (reason: string) => watchingNothing({ why: reason, watching: { state: 'not watching', reason } });
-  const settings = await Effect.runPromise(Effect.result(readSettings(input.settingsFile)));
+  const settings = await Effect.runPromise(Effect.result(readWatches(input.settingsFile)));
   if (settings._tag === 'Failure') return cannot(settings.failure);
-  if (settings.success.sources.length === 0) return watchingNothing({ why: 'this machine\'s settings name nothing to watch', watching: { state: 'nothing set up' } });
+  const { comments, prs } = settings.success;
+  if (comments.sources.length === 0) return watchingNothing({ why: 'this machine\'s settings name nothing to watch', watching: { state: 'nothing set up' } });
   const t3 = await Effect.runPromise(Effect.result(readT3Settings(t3File(home))));
   // 👀 on a comment nobody can be told of would say an agent has it.
   if (t3._tag === 'Failure') return cannot(t3.failure);
   const subscriptions = await Effect.runPromise(Effect.result(readInferenceSubscriptions(input.settingsFile)));
   if (subscriptions._tag === 'Failure') return cannot(subscriptions.failure);
   const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
-  const { tag } = settings.success;
-  const sources = sourcesOf({ settings: settings.success, client, signIn: (by) => new CommandSignIn({ ...by, home }), home });
+  const { tag } = comments;
+  const sources = sourcesOf({ settings: comments, client, signIn: (by) => new CommandSignIn({ ...by, home }), home });
   const folder = watchFolder(home);
   const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   const account = copy?.accountFolder ?? path.join(home, '.claude');
   const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, subscriptions: subscriptions.success });
-  const repositories = repositoryProjects(settings.success.sources);
+  const repositories = repositoryProjects(comments.sources);
+  const transport = new CommentRouterWebhooks({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) });
   const told = new T3({
-    transport: new CommentRouterWebhooks({ settings: t3.success, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) }),
+    transport,
     // A repository named for two projects never gets this far: the settings are refused (`decodeSettings`).
     projectOfRepository: (repository) => ('twice' in repositories ? undefined : repositories.get(repository)),
   });
@@ -372,11 +380,14 @@ export const startCommentWatch = async (input: {
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
     writerModel: describeSubscriptions(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
+    channelHarnesses: { home, slack: comments.slack, sources: comments.sources, harnesses: prs.harnesses },
     variants: experimentVariants({ folder, sources, claudeCommand: input.claudeCommand, account, agents }),
   });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
+  let reviews: ReturnType<typeof startReviewWatch>;
   try {
     await watch.runtime.runPromise(Effect.void);
+    reviews = startReviewWatch({ home, settings: prs, transport, client });
   } catch (cause) {
     await watch.stop();
     throw cause;
@@ -412,6 +423,7 @@ export const startCommentWatch = async (input: {
     notWatching: null,
     stop: async () => {
       stopped = true;
+      reviews.stop();
       for (const timer of timers) clearTimeout(timer);
       await watch.stop();
     },
@@ -422,7 +434,7 @@ export const startCommentWatch = async (input: {
     watching: () => Effect.runPromise(Effect.gen(function* () {
       const places: Array<ReturnType<typeof watchedPlace>> = [];
       for (const source of sources) places.push(...(yield* watch.store.watched(source)).map(watchedPlace));
-      return { state: 'watching' as const, places };
+      return { state: 'watching' as const, places, ...(prs.watch.rules.length ? { reviews: reviews.status() } : {}) };
     })),
   };
 };

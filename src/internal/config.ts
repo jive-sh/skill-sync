@@ -1,3 +1,4 @@
+import { parseSettings } from "./machine-jsonc";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
@@ -13,7 +14,12 @@ import { join, relative, sep } from "node:path";
  */
 
 const JIVE_HOME = join(homedir(), ".jive");
-export const CONFIG_PATH = join(JIVE_HOME, "skill-sync.json");
+export function settingsPath(home: string): string {
+  const jsonc = join(home, "skill-sync.jsonc");
+  const legacy = join(home, "skill-sync.json");
+  return existsSync(jsonc) || !existsSync(legacy) ? jsonc : legacy;
+}
+export const CONFIG_PATH = settingsPath(JIVE_HOME);
 const STATE_PATH = join(JIVE_HOME, "skill-sync-state.json");
 /**
  * The sync token, written at sign-in so the daemon is still signed in after a restart, a reboot or an
@@ -32,7 +38,7 @@ export const CONTROL_SOCKET = process.platform === "win32"
 /** Managed by Claude's own cloud sync; see `Settings.exclude`. */
 const DEFAULT_EXCLUDE = ["synced"] as const;
 
-/** What `~/.jive/skill-sync.json` holds: nothing secret, so it can live in a file. */
+/** What `~/.jive/skill-sync.jsonc` holds: nothing secret, so it can live in a file. */
 export interface Settings {
   readonly endpoint: string;
   /**
@@ -86,8 +92,10 @@ export function loadSettings(): Settings | undefined {
 
 function readJson<T>(path: string): T {
   try {
-    return JSON.parse(readFileSync(path, "utf-8")) as T;
-  } catch {
+    const text = readFileSync(path, "utf-8");
+    return (path === CONFIG_PATH ? parseSettings(text) : JSON.parse(text)) as T;
+  } catch (cause) {
+    if (path === CONFIG_PATH) throw new Error(`${path}: ${String(cause)}`);
     return {} as T;
   }
 }

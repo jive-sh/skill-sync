@@ -9,6 +9,8 @@ const Project = Schema.NonEmptyString;
 
 /** A channel the machine's Discord bot reads, and the T3 project whose Comment Router answers what is left for it there. */
 export const DiscordChannelSettings = Schema.Struct({
+  id: Schema.optionalKey(Schema.NonEmptyString),
+  harness: Schema.optionalKey(Schema.NonEmptyString),
   kind: Schema.Literal('discord-channel'),
   channel: Snowflake,
   project: Project,

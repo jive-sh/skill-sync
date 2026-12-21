@@ -165,11 +165,11 @@ export class DiscordApi {
     return body;
   }
 
-  /** Posts a message that replies to none, pinging no one. */
-  *post(input: { readonly channel: string; readonly content: string; readonly nonce?: string }): Effect.fn.Return<Message, SourceFailure> {
+  /** Ping only the explicitly requested user, never mentions in supplied text. */
+  *post(input: { readonly channel: string; readonly content: string; readonly nonce?: string; readonly mention?: string }): Effect.fn.Return<Message, SourceFailure> {
     const { body } = yield* this.mapped(this.api.send({
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
-      body: { content: input.content, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [] },
+      body: { content: input.content, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [], ...(input.mention ? { users: [input.mention] } : {}) },
         ...(input.nonce === undefined ? {} : { nonce: input.nonce, enforce_nonce: true }) },
       // A retry of a settlement notice needs to check that the thread is still active.
       retry: input.nonce === undefined,

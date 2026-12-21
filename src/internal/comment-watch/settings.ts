@@ -1,6 +1,8 @@
+import { prSettings } from '../pr-watch/settings';
+import { parseSettings, updateSettings } from '../machine-jsonc';
 import { ProjectWatchChange, type ProjectSettings } from './source/project/settings';
 /**
- * WHAT THIS MACHINE WATCHES, from `commentWatch` in `~/.jive/skill-sync.json`. The code knows kinds of sources and nothing
+ * WHAT THIS MACHINE WATCHES, from `commentWatch` in `~/.jive/skill-sync.jsonc`. The code knows kinds of sources and nothing
  * about any one of them: every Doc, repository, page, person and T3 project is named here, on the machine that watches them.
  * What each kind's entries hold, and how a watch change alters them, is that kind's (`source/kinds.ts`).
  */
@@ -12,7 +14,7 @@ import { ConfluencePageWatchChange, type ConfluencePageSettings } from './source
 import { DiscordChannelWatchChange, type DiscordChannelSettings } from './source/discord-channel/settings';
 import { GitHubPullRequestsWatchChange, repositoryProjects, type GitHubPullRequestsSettings } from './source/github-pull-requests/settings';
 import { GoogleDocWatchChange, GoogleSignIn, type GoogleDocSettings } from './source/google-doc/settings';
-import { SlackChannelWatchChange, type SlackChannelSettings } from './source/slack-channel/settings';
+import { SlackApp, SlackChannelWatchChange, type SlackChannelSettings } from './source/slack-channel/settings';
 import { KINDS } from './source/kinds';
 
 export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings | ProjectSettings;
@@ -20,6 +22,7 @@ export interface CommentWatchSettings {
   /** The name that tags the agent wherever comments are watched, without its @. In Discord and Slack a mention of the bot tags it too. */
   readonly tag: string;
   readonly google?: GoogleSignIn;
+  readonly slack?: SlackApp;
   readonly sources: ReadonlyArray<SourceSettings>;
 }
 
@@ -27,6 +30,7 @@ const Listed = Schema.decodeUnknownEffect(Schema.Struct({
   tag: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/))),
   sources: Schema.Array(Schema.Unknown),
   google: Schema.optionalKey(GoogleSignIn),
+  slack: Schema.optionalKey(SlackApp),
 }), { onExcessProperty: 'error' });
 const formatIssue = SchemaIssue.makeFormatterDefault();
 
@@ -45,7 +49,7 @@ export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings
   if (twice !== undefined) return yield* Effect.fail(`${twice} is named twice`);
   const projects = repositoryProjects(sources);
   if ('twice' in projects) return yield* Effect.fail(`${projects.twice} is named for two T3 projects: a repository's pull requests go to one project's Comment Router`);
-  return { tag: listed.tag ?? DEFAULT_TAG, sources, ...(listed.google === undefined ? {} : { google: listed.google }) };
+  return { ...listed, tag: listed.tag ?? DEFAULT_TAG, sources };
 });
 
 /** A change to what is watched, from a watch command: each kind's own. */
@@ -54,12 +58,19 @@ export type WatchChange = typeof WatchChange.Type;
 
 const SettingsFile = Schema.Record(Schema.String, Schema.Unknown);
 const readFile = (file: string) => Effect.try({
-  try: () => Schema.decodeUnknownSync(SettingsFile)(fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {}),
+  try: () => Schema.decodeUnknownSync(SettingsFile)(fs.existsSync(file) ? parseSettings(fs.readFileSync(file, 'utf8')) : {}),
   catch: (cause) => String(cause),
 });
-const watchSettings = (raw: unknown) => raw === undefined
+const watchSettings = (raw: unknown): Effect.Effect<CommentWatchSettings, string> => raw === undefined
   ? Effect.succeed({ tag: DEFAULT_TAG, sources: [] } satisfies CommentWatchSettings)
   : decodeSettings(raw);
+
+export const readWatches = (file: string) => Effect.gen(function* () {
+  const raw = yield* readFile(file);
+  const comments = yield* watchSettings(raw['commentWatch']);
+  const prs = yield* Effect.try({ try: () => prSettings(raw, comments), catch: (e) => String(e) });
+  return { comments, prs };
+});
 
 /** What a settings file says to watch: no source where it names none. */
 export const readSettings = (file: string): Effect.Effect<CommentWatchSettings, string> =>
@@ -76,6 +87,7 @@ export const changeSettings = (file: string, input: unknown) => Effect.gen(funct
   const raw = yield* readFile(file);
   const current = yield* watchSettings(raw['commentWatch']);
   const changed = changedSettings(current, change);
+  yield* Effect.try({ try: () => prSettings(raw, changed), catch: (e) => String(e) });
   if (changed === current) return false;
   const original = raw['commentWatch'];
   const commentWatch = {
@@ -86,7 +98,7 @@ export const changeSettings = (file: string, input: unknown) => Effect.gen(funct
     try: () => {
       const temporary = file + '.' + randomUUID();
       try {
-        fs.writeFileSync(temporary, JSON.stringify({ ...raw, commentWatch }, null, 2) + '\n', { flag: 'wx', mode: fs.statSync(file).mode & 0o777 });
+        fs.writeFileSync(temporary, updateSettings(fs.readFileSync(file, 'utf8'), 'commentWatch', commentWatch), { flag: 'wx', mode: fs.statSync(file).mode & 0o777 });
         fs.renameSync(temporary, file);
       } finally {
         fs.rmSync(temporary, { force: true });

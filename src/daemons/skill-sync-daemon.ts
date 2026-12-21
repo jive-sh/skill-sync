@@ -25,7 +25,7 @@ import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } fro
 import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { FlagChange } from "../internal/comment-watch/flags/interface";
-import { changeSettings, type WatchChange } from "../internal/comment-watch/settings";
+import { changeSettings, readWatches, type WatchChange } from "../internal/comment-watch/settings";
 import { CommentNotice } from "../internal/comment-watch/notice";
 import { Schema as WireSchema } from "effect";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
@@ -64,7 +64,7 @@ import {
  * `skill-sync feedback`, becomes tested changes to the synced skills. It reports the workflow's queue and runs to the hub for
  * the dashboard's Skill refinement tab, and takes that tab's limit changes.
  *
- * On a machine whose settings name somewhere to watch (`commentWatch` in `~/.jive/skill-sync.json`), it also runs the comment
+ * On a machine whose settings name somewhere to watch (`commentWatch` in `~/.jive/skill-sync.jsonc`), it also runs the comment
  * watch (`startCommentWatch`): each new comment left there is queued once, and each reply to one is posted once.
  *
  * It keeps itself on the latest published version (`autoUpgrade`): every 5 minutes it asks the package
@@ -93,10 +93,16 @@ exitWhenUninstalled();
 
 const settings = loadSettings();
 if (settings === undefined) {
-  console.error("~/.jive/skill-sync.json needs an endpoint and a machine name");
+  console.error(`${CONFIG_PATH} needs an endpoint and a machine name`);
   // Zero, not one: the service manager restarts a daemon that fails, and a file nobody has fixed would
   // only fill the log.
   process.exit(0);
+}
+// Invalid PR destinations must fail before starting any poller.
+const validated = Effect.runSync(Effect.result(readWatches(CONFIG_PATH)));
+if (validated._tag === "Failure") {
+  console.error(`${CONFIG_PATH}: ${validated.failure}`);
+  process.exit(1);
 }
 const states = loadStates();
 
@@ -405,6 +411,7 @@ async function useWatch<A>(use: (watch: CommentWatch) => Promise<A>): Promise<A>
 
 /** Stops the running watch once what it is doing is done, and starts it again on what the settings and credentials say now. */
 async function restartWatch(previous: CommentWatch): Promise<void> {
+  await Effect.runPromise(readWatches(CONFIG_PATH));
   await Promise.allSettled(activeWatchRequests);
   await previous.stop?.();
   currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
@@ -425,13 +432,15 @@ function changeWatch(change: WatchChange, reply: Reply): void {
   });
 }
 
-const slackFile = slackTokenFile(watchOptions.home);
 let slackReport = 0;
 
 function reportSlackBot(): void {
   const report = ++slackReport;
   void Effect.runPromise(Effect.provide(
-    Effect.gen(function* () { return yield* slackBotOf({ client: yield* HttpClient.HttpClient, tokenFile: slackFile }); }),
+    Effect.gen(function* () {
+      const { comments: { slack } } = yield* readWatches(CONFIG_PATH);
+      return yield* slackBotOf({ client: yield* HttpClient.HttpClient, slack, tokenFile: slackTokenFile(watchOptions.home, slack) });
+    }),
     FetchHttpClient.layer,
   )).then((bot) => {
     if (report === slackReport) socket?.send(JSON.stringify({ type: "slackBot", bot } satisfies DaemonMessage));
@@ -442,8 +451,10 @@ function setSlackTokens(tokens: SlackTokens): void {
   edited = edited.then(async () => {
     const bot = await Effect.runPromise(Effect.provide(
       Effect.gen(function* () {
+        const { comments: { slack } } = yield* readWatches(CONFIG_PATH);
         return yield* replaceSlackTokens({
-          client: yield* HttpClient.HttpClient, file: slackFile, tokens, restart: async () => restartWatch(await currentWatch),
+          client: yield* HttpClient.HttpClient, slack, file: slackTokenFile(watchOptions.home, slack),
+          tokens, restart: async () => restartWatch(await currentWatch),
         });
       }),
       FetchHttpClient.layer,

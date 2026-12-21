@@ -1,4 +1,5 @@
 /** Slack Web API. Channel discovery and all writes use the bot. Only conversations.replies uses the user's history access. */
+import { createHash } from 'node:crypto';
 import { Effect, Option, Schema, pipe } from 'effect';
 import type { HttpClient } from 'effect/http';
 import { isSlackTokens, type SlackTokens } from '../../../wire';
@@ -6,7 +7,7 @@ import { positioned, type ImageProvider, type UploadedImage } from '../../images
 import { HttpApi } from '../http-api';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../interface';
 import { INVALID_TOKENS, readSlackTokens } from './credentials';
-import { ChannelId } from './settings';
+import { ChannelId, type SlackApp } from './settings';
 
 const ORIGIN = 'https://slack.com';
 const Failure = Schema.Struct({ ok: Schema.Literal(false), error: Schema.String });
@@ -115,7 +116,7 @@ export class SlackApi {
   private readonly people = new Map<string, boolean>();
   private signedIn: { bot: HttpApi; user: HttpApi; identity: Bot } | undefined;
 
-  constructor(private readonly input: { readonly client: HttpClient.HttpClient; readonly now?: () => number } &
+  constructor(private readonly input: { readonly client: HttpClient.HttpClient; readonly now?: () => number; readonly slack?: SlackApp | undefined } &
     ({ readonly tokenFile: string } | { readonly tokens: SlackTokens })) {}
 
   readonly now = () => this.input.now ? this.input.now() : Date.now();
@@ -137,6 +138,22 @@ export class SlackApi {
     const url = URL.parse(me.url);
     if (!me.bot_id || reader.bot_id || reader.user_id === me.user_id || reader.team_id !== me.team_id || !url || url.protocol !== 'https:' || !url.hostname.endsWith('.slack.com')) {
       return yield* Effect.fail(expired('Slack needs a bot and a user in the same workspace'));
+    }
+    const expected = this.input.slack;
+    if (expected) {
+      if (me.team_id !== expected.teamId || me.user_id !== expected.botUser) {
+        return yield* Effect.fail(expired('The bot token does not match commentWatch.slack.teamId and botUser'));
+      }
+      // auth.test knows the bot, but only bots.info identifies the app. This uses the existing users:read scope.
+      const { bot: found } = yield* this.request({
+        api: bot, method: 'bots.info', query: { bot: me.bot_id },
+        schema: Schema.Struct({ ...Success, bot: Schema.Struct({
+          id: Schema.String, app_id: Schema.String, user_id: Schema.optionalKey(Schema.String),
+        }) }),
+      });
+      if (found.id !== me.bot_id || found.app_id !== expected.appId || (found.user_id !== undefined && found.user_id !== me.user_id)) {
+        return yield* Effect.fail(expired('The bot token does not match the configured commentWatch.slack app'));
+      }
     }
     const identity = { id: me.user_id, botId: me.bot_id, team: me.team_id, name: me.user, origin: url.origin };
     this.signedIn = { bot, user, identity };
@@ -199,6 +216,21 @@ export class SlackApi {
     );
     if (human !== 'unknown') this.people.set(user, human);
     return human;
+  }
+
+  /** Slack's bot_message subtype sometimes omits user. Bind the configured app user to its bot ID. */
+  *botUser(user: string): Effect.fn.Return<{ id: string; botId?: string }, SourceFailure> {
+    const identity = yield* this.identity();
+    const found = (yield* this.call({ method: 'users.info', query: { user }, schema: Schema.Struct({
+      ...Success, user: Schema.Struct({
+        id: Schema.String, team_id: Schema.String, is_bot: Schema.Boolean,
+        profile: Schema.optionalKey(Schema.Struct({ bot_id: Schema.optionalKey(Schema.NonEmptyString) })),
+      }),
+    }) })).user;
+    if (!found.is_bot || found.team_id !== identity.team || found.id !== user || found.id === identity.id) {
+      return yield* Effect.fail(refused('The Slack harness needs another bot user in this workspace'));
+    }
+    return { id: user, ...(found.profile?.bot_id ? { botId: found.profile.bot_id } : {}) };
   }
 
   *eyes(input: Location & { show: boolean }): Effect.fn.Return<void, SourceFailure> {
@@ -267,6 +299,64 @@ export class SlackApi {
       reply_broadcast: false, unfurl_links: false, unfurl_media: false,
     } });
     if (sent.channel !== input.channel) return yield* Effect.fail(unavailable('Slack returned a different channel for the reply'));
+    return sent.ts;
+  }
+
+  /** A stable block ID survives a lost chat.postMessage response. Callers serialize sends for a given request. */
+  *postOnce(input: {
+    channel: string; root?: string; requestId: string; text: string; mention?: string; link?: { url: string; label: string };
+  }): Effect.fn.Return<string, SourceFailure> {
+    const { channel, root, mention, link, requestId } = input;
+    if (!requestId || !input.text.trim() || (mention !== undefined && !/^[UW][A-Z0-9]+$/.test(mention))) {
+      return yield* Effect.fail(refused('Invalid Slack request ID, message or mention'));
+    }
+    const me = yield* this.identity();
+    yield* this.channel(channel);
+    const marker = 'skill-sync-' + createHash('sha256').update(JSON.stringify([me.team, channel, root, requestId])).digest('hex');
+    const matches = (m: Message) => (m.user === me.id || m.bot_id === me.botId) && Option.contains(firstBlockId(m), marker);
+    if (root) {
+      const messages = yield* this.thread({ channel, root });
+      const existing = messages.find(m => m.thread_ts === root && m.ts !== root && matches(m));
+      if (existing) return existing.ts;
+    } else {
+      let page = yield* this.history({ channel });
+      for (;;) {
+        const existing = page.messages.find(m => (!m.thread_ts || m.thread_ts === m.ts) && matches(m));
+        if (existing) return existing.ts;
+        if (!page.has_more && !page.response_metadata?.next_cursor) break;
+        const latest = page.messages.at(-1)!.ts;
+        page = yield* this.history({ channel, latest });
+        if (page.messages.length && page.messages[0]!.ts >= latest) {
+          return yield* Effect.fail(unavailable('Slack history did not advance'));
+        }
+      }
+    }
+    // Only the explicit mention and link can generate Slack markup, never PR text or model output.
+    const escape = (s: string) => s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const prefix = mention ? '<@' + mention + '>' : '';
+    const blocks = [];
+    let text = (prefix ? prefix + ' ' : '') + escape(input.text);
+    if (link) {
+      if (!URL.canParse(link.url) || !/^https:\/\/[^<>|\\\s]+$/.test(link.url)) {
+        return yield* Effect.fail(refused('Invalid Slack link'));
+      }
+      text += ' <' + escape(link.url) + '|' + escape(link.label.replaceAll('|', '–')) + '>';
+      if (Array.from(text).length > 3000) return yield* Effect.fail(refused('Slack link is too long'));
+      blocks.push({ type: 'section', block_id: marker, text: { type: 'mrkdwn', verbatim: true, text } });
+    } else {
+      if (prefix) blocks.push({ type: 'section', block_id: marker, text: { type: 'mrkdwn', verbatim: true, text: prefix } });
+      const chars = Array.from(input.text);
+      for (let i = 0; i < chars.length; i += 3000) {
+        blocks.push({ type: 'section', ...(!blocks.length ? { block_id: marker } : {}),
+          text: { type: 'plain_text', emoji: false, text: chars.slice(i, i + 3000).join('') } });
+      }
+    }
+    if (Array.from(text).length > 40_000) return yield* Effect.fail(refused('Slack message is too long'));
+    const sent = yield* this.call({ method: 'chat.postMessage', writeTo: channel, schema: Posted, body: {
+      channel, ...(root ? { thread_ts: root, reply_broadcast: false } : {}), text, blocks, parse: 'none',
+      unfurl_links: false, unfurl_media: false,
+    } });
+    if (sent.channel !== channel) return yield* Effect.fail(unavailable('Slack returned a different channel'));
     return sent.ts;
   }
 

@@ -56,6 +56,9 @@ export class FakeSlack extends FakeService {
     if (method === 'auth.test') return Response.json({ ok: true, url: 'https://workspace.slack.com/',
       ...(user ? { user: 'reader', user_id: 'UREADER', team_id: this.readerTeam } : { user: 'watch', user_id: 'UAGENT', team_id: 'TONE', bot_id: 'BAGENT' }) });
     if (user !== (method === 'conversations.replies')) return error('not_allowed_token_type');
+    if (method === 'bots.info') return query.get('bot') === 'BAGENT'
+      ? Response.json({ ok: true, bot: { id: 'BAGENT', app_id: 'AAPP', user_id: 'UAGENT' } })
+      : error('bot_not_found');
     if (method === 'conversations.info') return Response.json({ ok: true, channel: this.channel });
     if (method === 'conversations.history') {
       const latest = query.get('latest');

@@ -104,6 +104,8 @@ const Ref = Schema.fromJsonString(Schema.Struct({
   channel: Schema.String,
   message: Schema.String,
   watchId: Schema.optionalKey(Schema.String),
+  /** The watched channel for a new conversation first seen in a child thread. */
+  parent: Schema.optionalKey(Schema.String),
   /** Absent on older comments and where the bot could not start threads. */
   thread: Schema.optionalKey(Schema.String),
   reactor: Schema.optionalKey(Schema.String),
@@ -521,8 +523,10 @@ export class DiscordChannelSource implements ICommentSource {
         return verdict === undefined ? [listed] : verdict === null ? [] : [{ before: false, event: verdict }];
       }).map((listed) => {
         const ref = Schema.decodeUnknownSync(Ref)(listed.event.ref);
-        const watchId = reminderProjects.get(ref.channel)?.watchId;
-        const event = watchId ? { ...listed.event, ref: JSON.stringify({ ...ref, watchId }) } : listed.event;
+        const settings = reminderProjects.get(ref.channel);
+        const parent = settings?.harness && settings.channel !== ref.channel ? settings.channel : undefined;
+        const watchId = settings?.watchId;
+        const event = watchId || parent ? { ...listed.event, ref: JSON.stringify({ ...ref, watchId, parent }) } : listed.event;
         return { ...listed, event, conversation: conversationOf(ref) };
       }),
       settles,

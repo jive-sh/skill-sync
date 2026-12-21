@@ -322,6 +322,8 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 
 ## Comment watch
 
+See [PR Watch](docs/pr-watch.md) for review requests, intake channels and Slack drafting.
+
 Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
 somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it to the assigned agent
 (T3 by default), and posts the answer once. A machine whose settings name nothing runs none of this and makes no files for it.
@@ -430,7 +432,7 @@ so pages on another Confluence site are watched the same way. Watching a page ag
 project. `skill-sync unwatch page <page-link>` stops watching it, and Tab after `unwatch page` offers the watched pages'
 links. Run `skill-sync watch channel <channel-link> <project>` to watch a Discord channel, with the link Copy Link gives
 on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-link>` to stop; Tab after `unwatch channel`
-offers the watched channels. These commands save the change in `~/.jive/skill-sync.json` and reload the comment watch in the running daemon.
+offers the watched channels. These commands save the change in `~/.jive/skill-sync.jsonc` and reload the comment watch in the running daemon.
 
 **Watching project tickets.** Anyone who can comment on a watched ticket can ask Clanker for a reply.
 Choose a T3 project whose Comment Router and agents may read the ticket, including restricted comments.
@@ -525,7 +527,7 @@ The bot withholds reaction approval when it cannot identify the requester’s �
 It retries unresolved account lookups on the next read and ignores confirmed bots.
 The requester can still give a typed verdict.
 
-**Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.json`, beside what is there. The daemon reads it when it starts,
+**Setting it up.** To configure Doc watches or set the tag, add `commentWatch` to `~/.jive/skill-sync.jsonc`, beside what is there. The daemon reads it when it starts,
 and the watch commands reload it. Check what is active with `skill-sync watching` (below):
 
 ```json
@@ -613,7 +615,7 @@ Bind a T3 webhook task to the **Comment Router** thread of each watched project.
 ```
 
 When upgrading from 0.16.x, replace the old `router` and `projects` keys with `commentRouters`. Add a `project` to
-each GitHub watch entry in `~/.jive/skill-sync.json`, then restart the daemon to load the two files.
+each GitHub watch entry in `~/.jive/skill-sync.jsonc`, then restart the daemon to load the two files.
 
 For T3 deliveries, the daemon selects both the project and the destination. A Doc or Confluence comment is answered in Comment Router.
 A PR comment is passed to the thread for the PR URL, starting that thread on the first delivery. Set the task's filter
@@ -1169,7 +1171,7 @@ where the watch starts (`service.ts`): `dispatch/t3.ts` for T3, and `dispatch/dr
 
 ## Configuration
 
-`~/.jive/skill-sync.json` holds the endpoint and the machine name, written on first run, what the machine watches (above)
+`~/.jive/skill-sync.jsonc` holds the endpoint and the machine name, written on first run, what the machine watches (above)
 where you add it, and `inferenceSubscriptions`: the order every agent step of the comment watch and skill refinement runs
 in. Each entry names a provider whose CLI runs it (`claude` or `codex`), the account it runs as (its folder's name in the
 home folder, as the dashboard names accounts, or an absolute path) and the model it asks for:

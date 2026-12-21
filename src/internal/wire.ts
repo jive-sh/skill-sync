@@ -54,7 +54,7 @@ export type SignInClaim =
   | { readonly state: "expired" };
 
 /**
- * The header every daemon request names its configured machine in (`machine` in `~/.jive/skill-sync.json`).
+ * The header every daemon request names its configured machine in (`machine` in `~/.jive/skill-sync.jsonc`).
  * The service names a machine only from its token's row, and refuses a request whose header names another
  * machine (`MachineMismatch`), so a token copied from one machine onto another cannot write as the first.
  */

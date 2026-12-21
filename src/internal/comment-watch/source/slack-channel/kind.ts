@@ -16,7 +16,7 @@ export const slackChannelKind: ISourceKind = {
   sources: ({ settings, deps }) => {
     const channels = settings.sources.filter(isSlackChannel);
     return channels.length === 0 ? [] : [new SlackChannelSource({
-      channels, tag: settings.tag, api: new SlackApi({ client: deps.client, tokenFile: slackTokenFile(deps.home) }),
+      channels, tag: settings.tag, api: new SlackApi({ client: deps.client, tokenFile: slackTokenFile(deps.home, settings.slack), slack: settings.slack }),
     })];
   },
   change: ({ settings, change }) => {

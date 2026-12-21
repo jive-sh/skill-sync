@@ -1,5 +1,6 @@
+import { parseSettings, updateSettings } from '../machine-jsonc';
 /**
- * THE INFERENCE SUBSCRIPTIONS EVERY AGENT STEP RUNS ON, IN ORDER: `inferenceSubscriptions` in `~/.jive/skill-sync.json`, the
+ * THE INFERENCE SUBSCRIPTIONS EVERY AGENT STEP RUNS ON, IN ORDER: `inferenceSubscriptions` in `~/.jive/skill-sync.jsonc`, the
  * machine owner's configuration. Each names the provider whose CLI runs it, the account it runs as and the model it asks for.
  * Code tries them in this order and skips one that is limited until its reset (`selectWriter`); no workflow step names one.
  */
@@ -35,7 +36,7 @@ export const describeSubscriptions = (settings: ReadonlyArray<InferenceSubscript
   settings.length === 0 ? 'no inference subscription' : settings.map((s) => `${subscriptionName(s)} (${s.model})`).join(', ');
 
 const readFile = (file: string) => Effect.try({
-  try: () => JSON.parse(fs.readFileSync(file, 'utf8')) as unknown,
+  try: () => parseSettings(fs.readFileSync(file, 'utf8')) as unknown,
   catch: (cause) => `${file} could not be read: ${String(cause)}`,
 });
 
@@ -66,7 +67,7 @@ export const ensureInferenceSubscriptions = (input: { readonly file: string; rea
     try: () => {
       const temporary = `${input.file}.${randomUUID()}`;
       try {
-        fs.writeFileSync(temporary, JSON.stringify({ ...raw, [SUBSCRIPTIONS_KEY]: subscriptions }, null, 2) + '\n', { flag: 'wx', mode: fs.statSync(input.file).mode & 0o777 });
+        fs.writeFileSync(temporary, updateSettings(fs.readFileSync(input.file, 'utf8'), SUBSCRIPTIONS_KEY, subscriptions), { flag: 'wx', mode: fs.statSync(input.file).mode & 0o777 });
         fs.renameSync(temporary, input.file);
       } finally {
         fs.rmSync(temporary, { force: true });

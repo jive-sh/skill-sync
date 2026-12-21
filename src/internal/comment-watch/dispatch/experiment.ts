@@ -6,7 +6,11 @@ export const DISPATCH_FLAG = 'skill-sync-dispatch-v1';
 export const dispatchAlwaysOn = `${DISPATCH_FLAG} is always on. Use skill-sync flag split ${DISPATCH_FLAG} t3=100 to send all new conversations to T3.`;
 export const T3_VARIANT = 't3';
 export const DISPATCH_VARIANTS = [T3_VARIANT, 'native', 'custom'] as const;
-export type Assignment = typeof DISPATCH_VARIANTS[number];
+export type Assignment = typeof DISPATCH_VARIANTS[number] | `slack:${string}`;
+export interface Origin {
+  readonly source: string;
+  readonly ref: string;
+}
 
 export const startingRule = {
   flag: DISPATCH_FLAG,
@@ -15,13 +19,19 @@ export const startingRule = {
 } satisfies Omit<FlagRule, 'changedAt'>;
 
 export interface IDispatchExperiment {
-  assignmentOf(conversation: string): Effect.fn.Return<Assignment>;
+  assignmentOf(conversation: string, origin?: Origin): Effect.fn.Return<Assignment>;
 }
 
 export class DispatchExperiment implements IDispatchExperiment {
-  constructor(private readonly input: { readonly flags: IFeatureFlags; readonly variants: ReadonlySet<string> }) {}
+  constructor(private readonly input: {
+    readonly flags: IFeatureFlags;
+    readonly variants: ReadonlySet<string>;
+    readonly channelRoutes?: ((origin: Origin) => Assignment | undefined) | undefined;
+  }) {}
 
-  *assignmentOf(conversation: string): Effect.fn.Return<Assignment> {
+  *assignmentOf(conversation: string, origin?: Origin): Effect.fn.Return<Assignment> {
+    const override = origin && this.input.channelRoutes?.(origin);
+    if (override !== undefined) return override;
     const choice = yield* this.input.flags.variant({ flag: DISPATCH_FLAG, subject: conversation, fallback: T3_VARIANT });
     return DISPATCH_VARIANTS.find((variant) => variant === choice && this.input.variants.has(variant)) ?? T3_VARIANT;
   }

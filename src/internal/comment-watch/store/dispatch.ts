@@ -127,21 +127,22 @@ export class SqliteDispatch {
     const { experiment } = this;
     const pending = yield* Effect.try({
       try: () => {
-        const missing = new Set<string>();
+        const missing = new Map<string, string>();
         for (const { event, before } of listing.events) {
           if (before || !isOrderKind(event.kind) || this.sql.known.get(event.key)) continue;
           const conversation = conversationKey(source, event);
-          if (!this.sql.route.get(conversation)) missing.add(conversation);
+          if (!this.sql.route.get(conversation)) missing.set(conversation, event.ref);
         }
         return missing;
       },
       catch: () => new WatchStoreError({ reason: 'could not read conversation assignments' }),
     });
     if (source.startsWith('project:')) {
-      for (const conversation of pending) choices.set(conversation, T3_VARIANT);
+      for (const conversation of pending.keys()) choices.set(conversation, T3_VARIANT);
       return choices;
     }
-    yield* Effect.forEach(pending, (conversation) => Effect.map(Effect.gen(() => experiment.assignmentOf(conversation)), (choice) => {
+    yield* Effect.forEach(pending, ([conversation, ref]) => Effect.gen(function* () {
+      const choice = yield* experiment.assignmentOf(conversation, { source, ref });
       choices.set(conversation, choice);
     }), { concurrency: 8 });
     return choices;

@@ -196,14 +196,16 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
         const pull = current.get(url);
         const job = pull && jobFor(pull);
         if (prior && (prior.owner !== owner || prior.job !== job)) {
-          const outcome = prior.owner !== owner ? 'changed' : 'revoked';
-          // Retire only a rootless claim. A later review request needs a fresh approval.
-          if (outcome === 'revoked') {
-            if (active.has(prior.job)) return prior;
-            db.run('UPDATE jobs SET done=1 WHERE id=? AND review_owner=? AND thread IS NULL', [prior.job, owner]);
+          if (prior.owner !== owner) {
+            db.run("UPDATE review_selections SET outcome='changed' WHERE approval=? AND position=?", [approval!, i]);
+            return { ...prior, outcome: 'changed' };
           }
-          db.run('UPDATE review_selections SET outcome=? WHERE approval=? AND position=?', [outcome, approval!, i]);
-          return { ...prior, outcome };
+          // All approvals sharing this rootless job saw the same withdrawal.
+          // A later request must not reopen it without a fresh approval.
+          if (active.has(prior.job)) return prior;
+          db.run('UPDATE jobs SET done=1 WHERE id=? AND review_owner=? AND thread IS NULL', [prior.job, owner]);
+          db.run("UPDATE review_selections SET outcome='revoked' WHERE job=? AND owner=? AND outcome IS NULL", [prior.job, owner]);
+          return { ...prior, outcome: 'revoked' };
         }
         if (!pull || !job) throw new Error('Selection includes a PR outside the current review requests');
         candidates.set(job, { pull, viaSlack: false, review: pull });

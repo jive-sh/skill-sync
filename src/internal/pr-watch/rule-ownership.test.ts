@@ -42,17 +42,24 @@ function fixture() {
 test('a lost automatic publish response cannot transfer the retry to a manual rule after restart', async () => {
   const { start, io, calls } = fixture();
   const publish = io.publish;
-  io.publish = async job => { await publish(job); throw new Error('lost receipt'); };
+  const attempts: { key: string; rule: string }[] = [];
+  io.publish = async job => {
+    attempts.push({ key: job.key, rule: job.rule.id });
+    if (attempts.length > 1) return;
+    await publish(job);
+    throw new Error('lost receipt');
+  };
   const watch = start([{ ...automatic, onFirstRun: 'includeExisting' }, named]);
   await watch.run();
   watch.stop();
 
-  io.publish = publish;
   const next = start([named, automatic]);
   expect(await next.enqueueReviews(named.id, [pull.url])).toEqual([{ url: pull.url, thread: 'root' }]);
   await next.idle();
   await next.run();
-  expect(calls).toEqual(['open automatic', 'draft automatic t3', 'publish automatic root brief', 'publish automatic root brief']);
+  const sent = { key: keyOf({ of: destination, id: pull.id }), rule: automatic.id };
+  expect(attempts).toEqual([sent, sent]);
+  expect(calls).toEqual(['open automatic', 'draft automatic t3', 'publish automatic root brief']);
 });
 
 test('the selected rule owns the retry even when an automatic rule scans the destination first', async () => {

@@ -208,6 +208,41 @@ test('only the original approval recovers its links when a PR URL now identifies
   } finally { watch.stop(); }
 });
 
+test('a withdrawal closes every approval waiting for the same missing thread and a fresh approval can open it', async () => {
+  const pull = { id: 'P1', number: 1, repository: 'acme/repo', url: first, title: 'Change', head: 'abc' };
+  let eligible = true;
+  let available = false;
+  const reviews = reviewScans(settings);
+  const open = mock(async () => {
+    if (!available) throw new Error('offline');
+    return '2.000003';
+  });
+  const watch = makePrWatch({
+    home: folder(), rules: [settings.watch.rules[0]!], pollSeconds: 60,
+    openThread: reviews.trackThreads(open), draft: async () => 'Brief', publish: async () => {},
+    readIntake: async () => ({ texts: [], cursor: '0' }),
+  }, { viewer: async () => 'alice', reviews: async () => eligible ? [pull] : [], lookup: async () => pull });
+  reviews.onReady(watch.enqueueReviews);
+  const other = { ...input, url: input.url + '1' };
+  try {
+    for (const plan of [input, other]) {
+      await expect(reviews.action(plan)).rejects.toBeInstanceOf(ReviewPending);
+      await watch.idle();
+    }
+    eligible = false;
+    const reply = await reviews.action(input);
+    expect(reply).toContain('no longer matches');
+    available = eligible = true;
+    await watch.poll();
+    await watch.idle();
+    expect(await reviews.action(other)).toBe(reply);
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(await reviews.action({ ...input, url: input.url + '2' })).toContain('/p2000003');
+    await watch.idle();
+    expect(await reviews.action(other)).toBe(reply);
+  } finally { watch.stop(); }
+});
+
 test('a transient verification failure retries, while a revoked request or changed account ends the action', async () => {
   const { action, onReady } = reviewScans(settings);
   onReady(async () => { throw new Error('Cannot verify GitHub review requests'); });

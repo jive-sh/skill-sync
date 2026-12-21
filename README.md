@@ -422,15 +422,21 @@ daemon never deletes it.
   to the agent. This confirms receipt. The agent reports the result separately. A completed code change
   has a **Done** reply starting with `- Done in <commit link>.`
 - **Two commands work everywhere.** A comment starting `clanker APPROVED` approves the pending plan in its
-  conversation, as a 👍 does, and one starting `clanker COMPLETE` settles the discussion after the agent's Done.
+  conversation, as a 👍 does, and one starting `clanker COMPLETE` settles the discussion.
   The tag matches in any case, with or without its @, and the word must be in capitals, as `clanker FEEDBACK`'s is:
   `clanker complete` is an ordinary comment. A command is for the watch, so no agent is asked to answer a COMPLETE.
-- **Anyone settles a discussion after the agent's Done**, with a `clanker COMPLETE` or a fresh ✅ (🎉 on GitHub, which
-  has no ✅ reaction) on the discussion's first post or on the latest Done. The watch never adds a ✅ of its own and
-  accepts a signal from any person. **Comment watch › Settle plan** settles each discussion once per Done, however
-  many signals it gets and however often a run is retried. It leaves the discussion open, and records why, while any
-  event in its conversation has no reply, a plan posted after the Done isn't rejected, or a comment after the Done
-  has no agent post after it: a signal given then settles nothing, and a new one is needed once the work is done.
+- **Anyone settles a discussion at any time**, with a `clanker COMPLETE` or a ✅ (🎉 on GitHub, which has no ✅
+  reaction) on the discussion's first post or on the agent's latest Done. No Done has to come first, and a pending
+  plan or an unanswered comment doesn't hold it back: your signal always wins. A ✅ counts however and whenever it was
+  added, even before the watch first saw the discussion. The rule reads only the discussion's posts and reactions as
+  they are now, so every read gives the same answer. The watch never adds a ✅ of its own and accepts a signal from any
+  person. **Comment watch › Settle plan** settles each discussion once, however many signals it gets and however often
+  a run is retried.
+- **A comment in a settled discussion gets one fixed reply from the watch**: “🤖: This thread is already settled. Start a
+  new comment thread for anything new.” No agent is asked to answer it. The watch posts this reply once per comment,
+  even after a retry or a restart, with no footer and no style check. It then settles the discussion again in the
+  same way, so a Docs comment the reply reopened is resolved again. Only comments that would otherwise go to the agent
+  get this reply; people talking among themselves, reactions and plan approvals get none.
   - **Discord:** the bot posts “Marked as done. Resolving conversation…” in its own public thread and waits at least
     five seconds. If the conversation is still settled, the bot archives and permanently deletes the thread and its
     replies, then deletes the channel message that started it. If either management permission is missing at the
@@ -438,15 +444,13 @@ daemon never deletes it.
     send a new `clanker COMPLETE` in the thread.
   - **Slack:** the discussion is marked settled in the watch's records and the thread stays open for replies.
   - **GitHub:** a review thread is resolved; a comment in the pull request's own conversation, which GitHub can't
-    resolve, is marked settled. The pull request stays open.
+    resolve, is marked settled. The pull request stays open. That conversation is the whole pull request, so a later
+    comment there starts a new discussion and gets no fixed reply.
   - **Google Docs:** the original comment is resolved, by a reply that only resolves it, as the editor does. Only
     `clanker COMPLETE` works there, since Google shows programs no reactions.
   - **Confluence:** an inline comment is resolved; a footer discussion is marked settled, and so is an inline comment
     on an unpublished draft. A ✅ settles nothing yet: the reaction query tells only whether this account reacted,
     and it counts once that query is shown to give how many people did. `clanker COMPLETE` always works.
-
-  Discord and Slack date no reaction, so a ✅ on the first post counts only if it wasn't there when the watch first saw
-  the Done; a ✅ on the Done itself always counts. On GitHub a 🎉 counts once it was given after the Done.
 - **On Discord, anyone in the watched conversation can approve a pending plan or a linked update** with 👍 or a reply
   starting with `clanker APPROVED`. An example, correction or addendum
   beginning with `For [this plan](…),` links to the pending plan. Approval covers that plan and its linked updates in
@@ -1209,15 +1213,16 @@ separately.
   page per channel and active bot thread each turn. It asks Discord who reacted, including when the count stays the same.
   Discord does not date reactions. On first watch or upgrade, the first scan of each historical page records existing
   likes without answering them. New likes on older pages can take a full pass through the history to reach the agent.
-- **Each discussion settled once per Done, by a person.** **Find comments** takes each settle signal once, with its
+- **Each discussion settled once, by a person.** **Find comments** takes each settle signal once, with its
   source's cursor, in `comment_settle_signals`; **Comment watch › Settle plan** acts on each once and records what became
-  of it. The database holds a discussion to one settling signal per Done, so a retry, a restart or a second signal
-  changes nothing more. Before a source changes anything it reads the discussion again. The watch records a
-  refusal and stops processing that signal. If the service is temporarily unavailable, the watch retries the step,
-  even after a restart.
+  of it. The database holds a discussion to one settling signal, so a retry, a restart or a second signal changes
+  nothing more. A comment found in a settled discussion is kept as `settled` instead of being queued for an agent;
+  once its fixed reply is posted, one more signal settles the discussion again. The watch records a refusal and stops
+  processing that signal. If the service is temporarily unavailable, the watch retries the step, even after a restart.
 - **Discord deletion is limited to the bot’s public thread and its original channel message.** Before archiving
   or deleting the thread, the bot checks ownership, the watched parent channel, both management permissions,
-  the latest Done and the person’s signal. A new reply, an unseen like or a locked or reopened thread stops deletion.
+  and that the person’s signal is still in the thread. A reply after the signal or a locked or reopened thread stops
+  deletion.
   The bot deletes a thread only after recording Discord’s confirmation that it archived the thread for this
   settlement. An existing archive or an archive whose confirmation was lost stays intact. The bot checks the
   original message in the watched channel again before deleting it. Discord handles the two deletions separately,
@@ -1233,7 +1238,7 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled, and `settlement.ts` for the rule every source reads its posts by), and everything the settings, the watch
+comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled). A source only reports a discussion's posts and the reactions on its first post and latest Done, and resolves or deletes it when told to; `settlement.ts` holds the one rule that decides what settles a discussion, and the workflow decides when to answer and settle again, and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 How a delivery reaches an agent is one implementation of `IDispatcher` (`dispatch/interface.ts`) for each route, supplied

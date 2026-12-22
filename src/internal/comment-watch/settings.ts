@@ -1,6 +1,5 @@
 import { decodeHarnesses, type Harnesses } from '../harnesses';
 import { readMachineSettings, updateSettings } from '../machine-jsonc';
-import { ProjectWatchChange, type ProjectSettings } from './source/project/settings';
 /**
  * WHAT THIS MACHINE WATCHES, from `commentWatch` in `~/.jive/skill-sync.jsonc`. The code knows kinds of sources and nothing
  * about any one of them: every Doc, repository, page, person and T3 project is named here, on the machine that watches them.
@@ -16,9 +15,13 @@ import { GitHubPullRequestsWatchChange, repositoryProjects, type GitHubPullReque
 import { GoogleDocWatchChange, GoogleSignIn, type GoogleDocSettings } from './source/google-doc/settings';
 import { SlackApp } from '../slack/app';
 import { SlackChannelWatchChange, type SlackChannelSettings } from './source/slack-channel/settings';
+import { gitHubProjectsWatch } from './source/github-projects/settings';
+import { jiraWatch } from './source/jira/settings';
+import { linearWatch } from './source/linear/settings';
+import type { TicketSettings } from './source/ticket-watch';
 import { KINDS } from './source/kinds';
 
-export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings | ProjectSettings;
+export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings | TicketSettings;
 export interface CommentWatchSettings {
   /** The name that tags the agent wherever comments are watched, without its @. In Discord and Slack a mention of the bot tags it too. */
   readonly tag: string;
@@ -42,6 +45,7 @@ export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings
   const sources = yield* Effect.forEach(listed.sources, (source, i): Effect.Effect<SourceSettings, string> => {
     const kind = typeof source === 'object' && source !== null && 'kind' in source ? source.kind : undefined;
     const known = KINDS.find((k) => k.kind === kind);
+    if (kind === 'project') return Effect.fail(`source ${i + 1}'s kind "project" is now a kind for each platform: write "jira", "linear" or "github-projects", whichever its link is on, and keep the rest of the entry`);
     if (known === undefined) return Effect.fail(`source ${i + 1}'s kind is none of ${KINDS.map((k) => k.kind).join(', ')}`);
     return Effect.mapError(known.decode(source), (why) => `source ${i + 1} (${known.kind}): ${why}`);
   });
@@ -54,7 +58,7 @@ export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings
 });
 
 /** A change to what is watched, from a watch command: each kind's own. */
-export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members, ...ProjectWatchChange.members]);
+export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members, ...jiraWatch.Change.members, ...linearWatch.Change.members, ...gitHubProjectsWatch.Change.members]);
 export type WatchChange = typeof WatchChange.Type;
 
 const watchSettings = (raw: unknown): Effect.Effect<CommentWatchSettings, string> => raw === undefined

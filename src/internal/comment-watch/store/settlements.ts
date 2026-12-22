@@ -1,26 +1,22 @@
 import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
-import { keyOf } from '../key';
 import { Target, type SettleSignal } from '../source/interface';
 import { WatchStoreError, type ISettlements, type KeptNotice, type KeptSignal } from './interface';
 
 interface SignalRow {
-  key: string; source: string; discussion: string; conversation: string; ref: string; target: string; url: string; said: string; again: number; begun: number;
+  key: string; source: string; discussion: string; conversation: string; ref: string; target: string; url: string; said: string; begun: number;
 }
 interface NoticeRow { there_before: string | null; tried_at: number | null; post: string | null; url: string | null; refused: string | null }
 
 const targetOf = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
 const postsOf = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
-/** What a signal to settle a discussion again says it was, for the step's record. */
-export const SETTLED_AGAIN = 'a comment after the discussion was settled';
-
 /**
  * Whether signal `s` makes its discussion settled: it settled it, or it was taken and is not acted on yet. A person's signal
  * always wins, so from the moment it is taken nothing more in the discussion goes to an agent; only a source's refusal, which
  * finishes it unsettled, leaves the discussion open.
  */
-const SETTLING = 's.again = 0 AND (s.settled = 1 OR s.finished_at IS NULL)';
+const SETTLING = '(s.settled = 1 OR s.finished_at IS NULL)';
 
 /** Whether the discussion of the comment whose key is `key` (an SQL expression) is settled, as `SETTLING` says. */
 export const inSettledDiscussion = (key: string) => `EXISTS (SELECT 1 FROM comment_event_conversations e
@@ -28,8 +24,8 @@ export const inSettledDiscussion = (key: string) => `EXISTS (SELECT 1 FROM comme
 
 /**
  * Each settle signal a source gave, once, with what became of it, and the conversation each event found is in. A discussion
- * is settled by one signal at most: the database holds that, whatever runs or retries. A signal to settle it again, after the
- * watch answered a comment there, has its source settle it once more and never counts as its settlement.
+ * is settled by one signal at most: the database holds that, whatever runs or retries. That signal is queued again, with what its
+ * source needs now, for as long as its place shows the discussion open.
  */
 export class SqliteSettlements implements ISettlements {
   private readonly sql;
@@ -38,21 +34,23 @@ export class SqliteSettlements implements ISettlements {
     db.run(`CREATE TABLE IF NOT EXISTS comment_settle_signals (
       key TEXT PRIMARY KEY, source TEXT NOT NULL, discussion TEXT NOT NULL, conversation TEXT NOT NULL, ref TEXT NOT NULL,
       target TEXT NOT NULL, url TEXT NOT NULL, said TEXT NOT NULL, open TEXT, found_at REAL NOT NULL,
-      finished_at REAL, outcome TEXT, settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)), resume_at REAL,
-      again INTEGER NOT NULL DEFAULT 0 CHECK (again IN (0, 1))
+      finished_at REAL, outcome TEXT, settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)), resume_at REAL
     )`);
     if (db.query("SELECT 1 FROM pragma_table_info('comment_settle_signals') WHERE name = 'resume_at'").get() === null) {
       db.run('ALTER TABLE comment_settle_signals ADD COLUMN resume_at REAL');
-    }
-    // Since 0.31.36 a signal can settle its discussion again; `open` is kept only for signals from before.
-    if (db.query("SELECT 1 FROM pragma_table_info('comment_settle_signals') WHERE name = 'again'").get() === null) {
-      db.run('ALTER TABLE comment_settle_signals ADD COLUMN again INTEGER NOT NULL DEFAULT 0 CHECK (again IN (0, 1))');
     }
     db.run('CREATE UNIQUE INDEX IF NOT EXISTS comment_discussions_settled ON comment_settle_signals (source, discussion) WHERE settled = 1');
     db.run(`CREATE TABLE IF NOT EXISTS comment_settle_notices (
       signal TEXT NOT NULL REFERENCES comment_settle_signals (key), notice TEXT NOT NULL CHECK (notice IN ('resolving', 'missing permission')),
       there_before TEXT, tried_at REAL, post TEXT, url TEXT, refused TEXT, PRIMARY KEY (signal, notice)
     )`);
+    // From 0.31.36 to 0.33.0 a reply in a settled discussion kept a second signal to settle it again. `open` is kept only for signals from before 0.31.36.
+    db.transaction(() => {
+      if (db.query("SELECT 1 FROM pragma_table_info('comment_settle_signals') WHERE name = 'again'").get() === null) return;
+      db.run('DELETE FROM comment_settle_notices WHERE signal IN (SELECT key FROM comment_settle_signals WHERE again = 1)');
+      db.run('DELETE FROM comment_settle_signals WHERE again = 1');
+      db.run('ALTER TABLE comment_settle_signals DROP COLUMN again');
+    }).immediate();
     // Events found before 0.31.10 have no conversation here.
     db.run(`CREATE TABLE IF NOT EXISTS comment_event_conversations (
       key TEXT PRIMARY KEY REFERENCES comments (key), source TEXT NOT NULL, conversation TEXT NOT NULL
@@ -66,23 +64,25 @@ export class SqliteSettlements implements ISettlements {
       pending: db.query<{ key: string }, [number]>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?) ORDER BY found_at, rowid'),
       next: db.query<{ at: number }, [number]>('SELECT resume_at AS at FROM comment_settle_signals WHERE finished_at IS NULL AND resume_at > ? ORDER BY resume_at LIMIT 1'),
       // An unfinished signal has an outcome only once `advance` confirmed a change of its source's.
-      get: db.query<SignalRow, [string, number]>(`SELECT ${columns}, again, outcome IS NOT NULL AS begun FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
-      settledBy: db.query<{ outcome: string }, [string, string, string]>(`SELECT outcome FROM comment_settle_signals
-        WHERE source = ? AND discussion = ? AND (key <> ? OR finished_at IS NOT NULL) AND settled = 1`),
+      get: db.query<SignalRow, [string, number]>(`SELECT ${columns}, outcome IS NOT NULL AS begun FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
+      // Another signal settled it, or has begun to: a signal settles nothing beside it.
+      settledBy: db.query<{ outcome: string }, [string, string, string]>(`SELECT COALESCE(outcome, 'it is being settled again') AS outcome FROM comment_settle_signals
+        WHERE source = ? AND discussion = ? AND key <> ? AND (settled = 1 OR (finished_at IS NULL AND outcome IS NOT NULL))`),
       isSettled: db.query<{ key: string }, [string, string]>(`SELECT key FROM comment_settle_signals s WHERE source = ? AND discussion = ? AND ${SETTLING}`),
       inSettled: db.query<{ key: string }, [string]>(`SELECT 1 AS key WHERE ${inSettledDiscussion('?1')}`),
       settling: db.query<{ key: string }, [string]>(`SELECT s.key FROM comment_event_conversations e JOIN comment_settle_signals s
-        ON s.source = e.source AND s.discussion = e.conversation WHERE e.key = ? AND s.again = 0 AND s.finished_at IS NULL`),
-      // The discussion a comment is in is its conversation where it is settled whole: a thread, or a comment and its replies.
-      again: db.query<null, [string, number, string, string]>(`INSERT INTO comment_settle_signals (${columns}, found_at, again)
-        SELECT ?1, s.source, s.discussion, s.conversation, s.ref, s.target, s.url, '${SETTLED_AGAIN}', ?2, 1
-        FROM comment_event_conversations e JOIN comment_settle_signals s ON s.source = e.source AND s.discussion = e.conversation AND s.settled = 1
-        WHERE e.key = ?3 AND e.source = ?4 ON CONFLICT (key) DO NOTHING`),
+        ON s.source = e.source AND s.discussion = e.conversation WHERE e.key = ? AND s.finished_at IS NULL`),
+      settleStillOpen: db.query<null, [string, string, string]>(`UPDATE comment_settle_signals SET ref = ?, finished_at = NULL, outcome = NULL, resume_at = NULL
+        WHERE source = ? AND discussion = ? AND settled = 1 AND finished_at IS NOT NULL`),
       advance: db.query<null, [string, string, number | null, string, string]>(
-        'UPDATE comment_settle_signals SET ref = ?, outcome = ?, resume_at = ?, settled = 1 - again WHERE key = ? AND ref = ? AND finished_at IS NULL'),
+        'UPDATE comment_settle_signals SET ref = ?, outcome = ?, resume_at = ? WHERE key = ? AND ref = ? AND finished_at IS NULL'),
       finish: db.query<null, [number, string, number, string]>(
-        'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = ? * (1 - again) WHERE key = ? AND finished_at IS NULL'),
-      notice: db.query<NoticeRow, [string, string]>('SELECT there_before, tried_at, post, url, refused FROM comment_settle_notices WHERE signal = ? AND notice = ?'),
+        'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = MAX(settled, ?) WHERE key = ? AND finished_at IS NULL'),
+      // That a discussion is being resolved is said once in it: a post made for another of its signals counts.
+      notice: db.query<NoticeRow, [string, string]>(`SELECT n.there_before, n.tried_at, n.post, n.url, n.refused FROM comment_settle_notices n
+        JOIN comment_settle_signals s ON s.key = n.signal JOIN comment_settle_signals own ON own.key = ?1
+        WHERE n.notice = ?2 AND (n.signal = own.key OR (n.notice = 'resolving' AND n.post IS NOT NULL AND s.source = own.source AND s.discussion = own.discussion))
+        ORDER BY n.post IS NULL, n.signal <> own.key LIMIT 1`),
       noticeTried: db.query<null, [string, string, string, number]>(`INSERT INTO comment_settle_notices (signal, notice, there_before, tried_at) VALUES (?, ?, ?, ?)
         ON CONFLICT (signal, notice) DO UPDATE SET there_before = excluded.there_before, tried_at = excluded.tried_at`),
       noticeNotPosted: db.query<null, [string, string]>('UPDATE comment_settle_notices SET there_before = NULL, tried_at = NULL WHERE signal = ? AND notice = ? AND post IS NULL'),
@@ -118,8 +118,8 @@ export class SqliteSettlements implements ISettlements {
     return this.sql.settling.get(key) !== null;
   }
 
-  settleAgain({ key, source, at }: Parameters<ISettlements['settleAgain']>[0]) {
-    this.sql.again.run(keyOf({ of: key, id: 'settle again' }), at, key, source);
+  *settleStillOpen({ source, discussion, ref }: Parameters<ISettlements['settleStillOpen']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt(() => this.sql.settleStillOpen.run(ref, source, discussion).changes === 1);
   }
 
   *pending(now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
@@ -131,7 +131,7 @@ export class SqliteSettlements implements ISettlements {
   }
 
   *get(key: string, now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key, now)), (r) => ({ ...r, target: targetOf(r.target), again: r.again === 1, begun: r.begun === 1 })));
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key, now)), (r) => ({ ...r, target: targetOf(r.target), begun: r.begun === 1 })));
   }
 
   *noticeOf({ key, notice }: Parameters<ISettlements['noticeOf']>[0]): Effect.fn.Return<KeptNotice, WatchStoreError> {

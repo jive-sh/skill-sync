@@ -363,12 +363,16 @@ test("Tab offers dispatch only for split", async () => {
   for (const action of ["on", "off"]) expect((await invoke(["--compgen", "flag", action, "skill"])).stdout).toBe("");
   expect((await invoke(["--compgen", "flag", ""])).stdout.split("\n").filter((line) => line !== "").map((line) => line.split("\t")[0])).toEqual(["off", "on", "show", "split"]);
 });
-test("watch project and unwatch project send a normalized link to the daemon", async () => {
+
+test.each([
+  { kind: "jira", given: "https://ORG.atlassian.net/browse/APP", link: "https://org.atlassian.net/projects/APP", other: "https://github.com/orgs/org/projects/3" },
+  { kind: "linear", given: "https://linear.app/team/project/name-abcdef123456/issues", link: "https://linear.app/team/project/abcdef123456", other: "https://org.atlassian.net/projects/APP" },
+  { kind: "github-projects", given: "https://github.com/orgs/org/projects/3/views/9", link: "https://github.com/orgs/org/projects/3", other: "https://github.com/org/repo" },
+])("watch $kind and unwatch $kind send a normalized link to the daemon, and refuse any other", async ({ kind, given, link, other }) => {
   const changes: unknown[] = [];
   const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
-  const link = "https://github.com/orgs/org/projects/3";
-  expect((await invoke(["watch", "project", link + "/views/9", "p"], daemon)).exitCode).toBe(0);
-  expect((await invoke(["unwatch", "project", link], daemon)).exitCode).toBe(0);
-  expect((await invoke(["watch", "project", "https://github.com/org/repo", "p"], daemon)).exitCode).toBe(2);
-  expect(changes).toEqual([{ action: "watch", kind: "project", link, project: "p" }, { action: "unwatch", kind: "project", link }]);
+  expect((await invoke(["watch", kind, given, "p"], daemon)).exitCode).toBe(0);
+  expect((await invoke(["unwatch", kind, given], daemon)).exitCode).toBe(0);
+  for (const args of [["watch", kind, other, "p"], ["watch", kind, given], ["unwatch", kind, other]]) expect((await invoke(args, daemon)).exitCode).toBe(2);
+  expect(changes).toEqual([{ action: "watch", kind, link, project: "p" }, { action: "unwatch", kind, link }]);
 });

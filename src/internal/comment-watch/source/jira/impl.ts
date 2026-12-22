@@ -1,10 +1,18 @@
+/**
+ * A Jira Cloud project's tickets, as one source. One ticket is one discussion, but in Jira Service Management its internal
+ * notes and its public replies are two: an answer goes to those who could read the comment. Jira can't close a comment, and
+ * its REST API gives no reactions, so only `clanker COMPLETE` settles a ticket's discussion, and it stays open.
+ */
 import { Effect, Option, Schema } from 'effect';
 import { unavailableImages, type ImageProvider, type ReplyImage, type UploadedImage } from '../../images';
 import type { JiraOAuth } from './jira-oauth';
 import type { ISiteSession } from '../confluence-page/session';
 import { failureOf } from '../http-api';
-import type { SourceFailure, ThreadPost } from '../interface';
-import { denied, incomplete, type Comment, type Member, type Membership, type Project, type Ticket } from './interface';
+import type { HistoryWindow, ICommentSource, Listing, NoticePlace, ReminderEvent, SettleSignal, SourceEvent, SourceFailure, ThreadPost } from '../interface';
+import { keptOpen } from '../kept-open';
+import type { TicketSettings } from '../ticket-watch';
+import { denied, incomplete, TicketComments, type Comment, type Discussion, type DiscussionState, type ITicketPlatform, type Member, type Membership, type Ticket } from '../tickets';
+import { untitled } from '../untitled';
 
 const service = 'Jira';
 const numeric = Schema.String.check(Schema.isPattern(/^\d+$/));
@@ -68,11 +76,65 @@ const document = (text: string, images?: ReadonlyArray<UploadedImage>) => ({
   })),
 });
 
-export class JiraProject implements Project {
-  readonly replyFormat = 'plain';
+/** A ticket as read: what a reply to one of its comments, or an image in one, is bound to. */
+interface JiraTicket extends Ticket {
+  readonly issue: string;
+  readonly viewer: string;
+  readonly desk: boolean;
+  readonly rows: ReadonlyMap<string, Row>;
+  readonly url: (comment: string) => string;
+}
+
+export class JiraSource implements ICommentSource, ITicketPlatform<JiraTicket> {
+  readonly service = service;
   readonly namespace: string;
-  constructor(private readonly link: URL, private readonly session: ISiteSession | JiraOAuth) {
-    this.namespace = 'jira:' + link.origin;
+  readonly id: string;
+  readonly settings: ICommentSource['settings'];
+  readonly replyFormat = 'plain';
+  readonly maxPostBytes = Option.none<number>();
+  readonly titleContext = untitled.titleContext;
+  readonly applyTitle = untitled.applyTitle;
+  readonly settle = keptOpen.settle;
+  private readonly link: URL;
+  private readonly session: ISiteSession | JiraOAuth;
+  private readonly comments: TicketComments<JiraTicket>;
+
+  constructor(input: { readonly watch: TicketSettings; readonly tag: string; readonly session: ISiteSession | JiraOAuth }) {
+    const { watch, tag, session } = input;
+    this.link = new URL(watch.link);
+    this.namespace = 'jira:' + this.link.origin;
+    this.session = session;
+    this.comments = new TicketComments({ watch, tag, platform: this });
+    this.id = this.comments.id;
+    this.settings = this.comments.settings;
+  }
+
+  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, history?: HistoryWindow): Effect.fn.Return<Listing, SourceFailure> {
+    return yield* this.comments.listing(cursor, history);
+  }
+
+  acceptsReminder(event: ReminderEvent) {
+    return this.comments.acceptsReminder(event);
+  }
+
+  *authorize(event: Pick<SourceEvent, 'ref' | 'target'>): Effect.fn.Return<void, SourceFailure> {
+    yield* this.comments.authorize(event);
+  }
+
+  *thread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
+    return (yield* this.comments.current(event)).posts;
+  }
+
+  /** The ticket holds every discussion about it, so a post links the comment it is on. */
+  *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
+    return Option.some({ ref: signal.ref, opening: signal.url });
+  }
+
+  *showReceived() { return { changed: 0, failed: [] }; }
+  *removeNotices() { return { removed: 0, failed: [] }; }
+
+  *states(discussions: ReadonlyArray<Discussion<JiraTicket>>): Effect.fn.Return<ReadonlyMap<string, DiscussionState>, SourceFailure> {
+    return new Map(discussions.map(({ id }) => [id, { closed: true, checks: Option.none() }]));
   }
 
   private *call<A>(path: string, schema: Schema.Codec<A, unknown>, body?: object, file?: ReplyImage): Effect.fn.Return<A, SourceFailure> {
@@ -128,7 +190,7 @@ export class JiraProject implements Project {
     }
   }
 
-  *ticket(member: Member, membership: Membership): Effect.fn.Return<Ticket, SourceFailure> {
+  *ticket(member: Member, membership: Membership): Effect.fn.Return<JiraTicket, SourceFailure> {
     const path = pathFor(member.id);
     const issue = yield* this.call(`${path}?fields=${fields},summary,description`, Issue);
     if (issue.id !== member.id || issue.fields.project.id !== membership.project || scope(issue.fields) !== member.scope) return yield* Effect.fail(denied(service));
@@ -144,7 +206,7 @@ export class JiraProject implements Project {
         start += page.values.length;
       }
     }
-    const records = new Map<string, Row>();
+    const rows = new Map<string, Row>();
     const comments: Comment[] = [];
     const url = (id: string) => `${this.link.origin}/browse/${encodeURIComponent(issue.key)}?focusedCommentId=${id}`;
     for (let start = 0; ;) {
@@ -157,7 +219,7 @@ export class JiraProject implements Project {
         if (desk ? access === undefined || original.visibility || (original.jsdPublic !== undefined && original.jsdPublic !== access)
           : original.jsdPublic === false) continue;
         const row = access === undefined ? original : { ...original, jsdPublic: access };
-        records.set(row.id, row);
+        rows.set(row.id, row);
         comments.push({
           id: row.id, post: row.id, url: url(row.id), created: row.created, kind: 'comment',
           author: row.author.displayName, mine: row.author.accountId === membership.viewer, bot: row.author.accountType === 'app',
@@ -172,13 +234,13 @@ export class JiraProject implements Project {
     return {
       ...(joinedAt === undefined ? {} : { joinedAt }),
       title: `${issue.key} ${issue.fields.summary}`, description: jiraText(issue.fields.description), comments,
-      images: original => this.images(issue.id, membership.viewer, desk || !!records.get(original.id)?.visibility),
-      post: (original, text, images) => this.reply({ ...(images ? { images } : {}), row: records.get(original.id)!, text, desk, issue: issue.id, viewer: membership.viewer, url }),
+      issue: issue.id, viewer: membership.viewer, desk, rows, url,
     };
   }
 
-  private *images(issue: string, viewer: string, restricted: boolean): Effect.fn.Return<ImageProvider, SourceFailure> {
-    if (restricted) return yield* Effect.fail(unavailableImages('Jira issue attachments cannot preserve a restricted or service desk comment’s audience.'));
+  *images(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
+    const { ticket: { issue, viewer, desk, rows }, post } = yield* this.comments.current(event);
+    if (desk || rows.get(post.id)?.visibility) return yield* Effect.fail(unavailableImages('Jira issue attachments cannot preserve a restricted or service desk comment’s audience.'));
     const jira = this;
     const list = function* () {
       const result = yield* jira.call(pathFor(issue) + '?fields=attachment', Schema.Struct({
@@ -206,8 +268,9 @@ export class JiraProject implements Project {
     };
   }
 
-  private *reply(input: { images?: ReadonlyArray<UploadedImage>; row: Row; text: string; desk: boolean; issue: string; viewer: string; url: (id: string) => string }): Effect.fn.Return<ThreadPost, SourceFailure> {
-    const { row, text, desk, issue, viewer } = input;
+  *reply(event: Pick<SourceEvent, 'ref'>, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure> {
+    const { ticket: { issue, viewer, desk, rows, url }, post } = yield* this.comments.current(event);
+    const row = rows.get(post.id)!;
     const current = yield* this.call(pathFor(issue) + '/comment/' + row.id, Row);
     if (current.id !== row.id || (current.jsdPublic !== undefined && current.jsdPublic !== row.jsdPublic) ||
       audience(current, false) !== audience(row, false) || jiraText(current.body) !== jiraText(row.body)) return yield* Effect.fail(denied(service));
@@ -217,8 +280,8 @@ export class JiraProject implements Project {
     }
     const made = desk
       ? yield* this.call(requestPath(issue), RequestComment, { body: text, public: row.jsdPublic })
-      : yield* this.call(pathFor(issue) + '/comment', Row, { body: document(text, input.images), ...(row.visibility ? { visibility: row.visibility } : {}) });
+      : yield* this.call(pathFor(issue) + '/comment', Row, { body: document(text, images), ...(row.visibility ? { visibility: row.visibility } : {}) });
     if (made.author.accountId !== viewer || ('public' in made ? made.public !== row.jsdPublic : audience(made, false) !== audience(row, false))) return yield* Effect.fail(incomplete(service));
-    return { post: made.id, url: input.url(made.id), author: 'this account', text, mine: true };
+    return { post: made.id, url: url(made.id), author: 'this account', text, mine: true };
   }
 }

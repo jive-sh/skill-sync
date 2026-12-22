@@ -201,7 +201,7 @@ test('a poll costs 1 point, reads a pull request in full only when its updatedAt
   github.asked.length = 0;
   const quiet = await read();
   expect(github.asked.map((a) => ({ name: a.name, cost: a.cost, plans: a.variables.plans }))).toEqual([{ name: 'Poll', cost: 1, plans: [github.nodeId(plan)] }]);
-  expect(quiet.notes).toEqual(['1 point, 4000 left this hour; 0 of 10 pull requests read in full, 1 plans and discussions checked for reactions']);
+  expect(quiet.notes).toEqual(['1 point, 4000 left this hour; 0 of 10 pull requests read in full, 1 plans, discussions and review threads checked']);
   github.asked.length = 0;
   github.now += 60;
   github.note({ on: 3, text: 'chatter' });
@@ -554,6 +554,40 @@ test('a reply in a line thread goes to its first comment, and in the conversatio
 
 const settle = (source: ICommentSource, signal: Listing['settles'][number]) => Effect.runPromise(Effect.gen(() => source.settle(signal)));
 const DONE = '- Done in https://github.com/o/r/commit/0123. I renamed it.';
+
+test("each discussion is given whole: a review thread is open until it is resolved, which every poll sees, and the pull request's own conversation is closed", async () => {
+  const { github, pull, read } = await setUp();
+  const top = github.note({ on: pull, text: '@clanker rename this', kind: 'line', by: 'a-reader' });
+  const plan = github.note({ on: pull, text: PLAN, kind: 'line', thread: top.id });
+  const approved = github.note({ on: pull, text: 'clanker APPROVED', kind: 'line', thread: top.id });
+  const asked = github.note({ on: pull, text: '@clanker and the title?' });
+  const { events, threads } = await read();
+  const inReview = `${REPO}#${pull}/${top.id}`;
+  const thread = threads.find((t) => t.discussion === inReview)!;
+  expect(thread).toMatchObject({ conversation: inReview, closed: false });
+  expect(thread.posts.map(({ post, mine, text, approvalKey }) => ({ post, mine, text, approvalKey }))).toEqual([
+    { post: `line:${top.id}`, mine: false, text: '@clanker rename this', approvalKey: undefined },
+    { post: `line:${plan.id}`, mine: true, text: PLAN, approvalKey: events.find((e) => e.event.kind === 'plan approved')!.event.key },
+    { post: `line:${approved.id}`, mine: true, text: 'clanker APPROVED', approvalKey: undefined },
+  ]);
+  const own = threads.filter((t) => t.conversation === `${REPO}#${pull}`);
+  expect(own.map(({ discussion, closed, posts }) => ({ discussion, closed, posts: posts.map((p) => p.post) }))).toEqual([
+    { discussion: `${REPO}#${pull}/${github.nodeId(asked)}`, closed: true, posts: [`conversation:${asked.id}`] },
+  ]);
+  // Resolving a thread changes no pull request's `updatedAt`, so the pull request isn't read in full for it.
+  const closed = async () => {
+    github.now += 60;
+    github.asked.length = 0;
+    const listing = await read();
+    return { asked: github.asked.map((a) => a.name), closed: listing.threads.filter((t) => t.discussion === inReview).map((t) => t.closed) };
+  };
+  await closed();
+  expect(await closed()).toEqual({ asked: ['Poll'], closed: [false] });
+  github.resolved.add(top.id);
+  expect(await closed()).toEqual({ asked: ['Poll'], closed: [true] });
+  github.resolved.clear();
+  expect(await closed()).toEqual({ asked: ['Poll'], closed: [false] });
+});
 
 test.each(['🎉 on the first post', '🎉 on the Done'] as const)("in a review thread, anyone's %s resolves the thread once, whenever it was given, and the pull request stays open", async (given) => {
   const { github, pull, read, source } = await setUp();

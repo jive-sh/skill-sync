@@ -11,7 +11,10 @@ import type { WatchChange } from "./comment-watch/settings";
 import type { ListedSkill } from "./wire";
 import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
 import { channelOfLink } from "./comment-watch/source/discord-channel/settings";
-import { projectLink } from "./comment-watch/source/project/settings";
+import { gitHubProjectsWatch } from "./comment-watch/source/github-projects/settings";
+import { jiraWatch } from "./comment-watch/source/jira/settings";
+import { linearWatch } from "./comment-watch/source/linear/settings";
+import type { TicketKind } from "./comment-watch/source/ticket-watch";
 import { slackChannelOfLink } from "./comment-watch/source/slack-channel/settings";
 import { watchingLines } from "./comment-watch/watched";
 import { prWatchingLines } from "./pr-watch/watching";
@@ -53,6 +56,9 @@ class FeedbackNotRead extends Data.TaggedError("FeedbackNotRead")<{ readonly mes
 class ReplyNotPosted extends Data.TaggedError("ReplyNotPosted")<{ readonly message: string }> {}
 class FlagNotChanged extends Data.TaggedError("FlagNotChanged")<{ readonly message: string }> {}
 class UpgradeFailed extends Data.TaggedError("UpgradeFailed")<{ readonly message: string }> {}
+
+/** Each kind of ticket project, with its platform in the words the commands print. */
+const TICKETS = { jira: { ...jiraWatch, platform: "Jira Cloud" }, linear: { ...linearWatch, platform: "Linear" }, "github-projects": { ...gitHubProjectsWatch, platform: "GitHub" } };
 
 export const skillSync = Cli.make("skill-sync", {
   login: Cli.command({
@@ -165,15 +171,9 @@ export const skillSync = Cli.make("skill-sync", {
         yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page, project });
       },
     }),
-    project: Cli.command({
-      description: "watch a Jira Cloud, Linear or GitHub project and send tagged comments to a T3 project",
-      *run({ args }) {
-        const [link, project] = args;
-        const normalized = projectLink(link ?? "");
-        if (normalized._tag === "None" || !project || args.length !== 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch project <Jira Cloud, Linear or GitHub project link> <T3 project id>", exitCode: 2 });
-        yield* runWatchChange({ action: "watch", kind: "project", link: normalized.value, project });
-      },
-    }),
+    jira: watchTickets("jira"),
+    linear: watchTickets("linear"),
+    "github-projects": watchTickets("github-projects"),
     slack: Cli.command({
       description: "watch a Slack channel for messages that mention this machine's bot, in its threads too",
       *run({ args }) {
@@ -224,18 +224,9 @@ export const skillSync = Cli.make("skill-sync", {
           : Cli.command({ description: "not a page", *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
       },
     }),
-    project: Cli.choose({
-      description: "stop watching a Jira Cloud, Linear or GitHub project by link",
-      *choices() {
-        return (yield* placesForTab).flatMap((place) => place.kind === "project" ? [place.link] : []);
-      },
-      next: (link) => {
-        const normalized = projectLink(link);
-        return normalized._tag === "Some"
-          ? watchCommand({ action: "unwatch", kind: "project", link: normalized.value })
-          : Cli.command({ description: "invalid project link", *run() { return yield* new Cli.CliError({ message: "expected a Jira Cloud, Linear or GitHub project link", exitCode: 2 }); } });
-      },
-    }),
+    jira: unwatchTickets("jira"),
+    linear: unwatchTickets("linear"),
+    "github-projects": unwatchTickets("github-projects"),
     slack: Cli.choose({
       description: "stop watching a Slack channel by link or ID",
       *choices() {
@@ -484,6 +475,36 @@ function pullWatch(action: "watch" | "unwatch") {
   });
 }
 
+function watchTickets(kind: TicketKind) {
+  const { linkOf, expected, platform } = TICKETS[kind];
+  return Cli.command({
+    description: `watch a ${platform} project and send tagged comments to a T3 project: \`skill-sync watch ${kind} <project link> <T3 project id>\`. Watched again with another T3 project, that one answers from then on`,
+    *run({ args }) {
+      const [link, project] = args;
+      if (link === undefined || !project || args.length > 2) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <project link> <T3 project id>`, exitCode: 2 });
+      const found = linkOf(link);
+      if (found._tag === "None") return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 });
+      yield* runWatchChange({ action: "watch", kind, link: found.value, project });
+    },
+  });
+}
+
+function unwatchTickets(kind: TicketKind) {
+  const { linkOf, expected, platform } = TICKETS[kind];
+  return Cli.choose({
+    description: `stop watching a ${platform} project by link`,
+    *choices() {
+      return (yield* placesForTab).flatMap((place) => place.kind === kind ? [place.link] : []);
+    },
+    next: (link) => {
+      const found = linkOf(link);
+      return found._tag === "Some"
+        ? watchCommand({ action: "unwatch", kind, link: found.value })
+        : Cli.command({ description: "invalid project link", *run() { return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 }); } });
+    },
+  });
+}
+
 function watchCommand(change: WatchChange) {
   return Cli.command({
     description: change.action === "watch" ? "add this comment watch" : "remove this comment watch",
@@ -496,7 +517,7 @@ function watchCommand(change: WatchChange) {
 
 /** What a watch change names, in the words the command prints. */
 const changeTarget = (change: WatchChange): string => {
-  if (change.kind === "project") return change.link + (change.action === "watch" ? ", answered by project " + change.project : "");
+  if (change.kind === "jira" || change.kind === "linear" || change.kind === "github-projects") return change.link + (change.action === "watch" ? ", answered by project " + change.project : "");
   if (change.kind === "doc") return change.document;
   if (change.kind === "channel" || change.kind === "slack") return (change.kind === "slack" ? "Slack" : "Discord") + " channel " + change.channel + (change.action === "watch" ? ", answered by project " + change.project : "");
   if (change.kind === "pr") return change.repository + " by " + change.author + (change.action === "watch" ? ", passed on by project " + change.project : "");

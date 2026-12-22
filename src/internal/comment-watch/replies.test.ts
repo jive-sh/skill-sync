@@ -186,7 +186,7 @@ const setUp = (over: Partial<SourceEvent>) => {
   const doc = docPlace().source();
   const e = event(over);
   const source = e.target.kind === 'project' ? doc : pulls;
-  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
+  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
   const give = (text: string, key = e.key) => Effect.runSync(handOver({ store, sources: [pulls, doc], tag: 'clanker', now: () => 2 })({ key, text }));
   const kept = (id: string) => Effect.runSync(Effect.gen(() => store.post({ id, now: 3 })));
   return { db, store, give, kept, source: source.id };
@@ -261,7 +261,7 @@ test.each([
 test("after a 👎 no words go into that conversation until they write there again, but the approved plan's Done in still does", () => {
   const { store, give, source } = setUp({});
   const there = (key: string, kind: SourceEvent['kind']) => event({ key, kind, ref: event({}).ref });
-  const take = (e: SourceEvent, at: number) => Effect.runSync(Effect.gen(() => store.take({ source, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], cursor: String(at), watched: [], notes: [] }, classify: () => 'queued', at })));
+  const take = (e: SourceEvent, at: number) => Effect.runSync(Effect.gen(() => store.take({ source, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: String(at), watched: [], notes: [] }, classify: () => 'queued', at })));
   take(there('d'.repeat(24), 'plan approved'), 2);
   take(there('b'.repeat(24), 'plan rejected'), 3);
   const rejected = give('- It failed.');

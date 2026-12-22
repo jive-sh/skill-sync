@@ -20,7 +20,7 @@ import { updatesPlan } from '../source/discord-channel/approval';
 import { ACTIVE_POST } from './posts';
 import { harnessReportReminder } from '../approval-reminders';
 import { CURRENT_REDRAFT } from './redrafts';
-import { DELAYED, DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, type Reminder } from './reminders';
+import { DELAYED, DUE_REMINDERS, LEGACY_COMMENT, OBSOLETE_REMINDER, REMINDER_DETAIL, REMINDER_SCHEMA, WAITING, type Reminder } from './reminders';
 import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, runOrdinal, type Worker, type WorkerReport } from '../worker';
 import { isOrderKind, Refused, SourceEvent, Target, type EventKind, type ICommentSource } from '../source/interface';
 import type { Delivery } from '../t3';
@@ -272,6 +272,9 @@ const TIMED = `(p.purpose = 'reply' OR (p.purpose = 'progress' AND (${FIXED}) IS
 /** Failed drafts, including the originals in a prepared delivery. A retry must see the same inputs under its delivery ID. */
 const SENT_BACK = `comment_post_styles s JOIN comment_posts p ON p.id = s.id JOIN comments c ON c.key = p.key WHERE s.verdict = 'sent back'`;
 const PENDING_REDRAFT = `${SENT_BACK} AND s.delivery IS NULL AND ${CURRENT_REDRAFT}`;
+/** Whether event `c` was withdrawn (`w`) from its delivery `d` before that was ever sent: no agent has seen it. */
+const NEVER_SENT = `((d.told_at IS NULL OR d.told_at > w.withdrawn_at)
+  AND NOT EXISTS (SELECT 1 FROM comment_dispatches x WHERE x.delivery = d.id AND x.dispatched_at <= w.withdrawn_at))`;
 /**
  * Whether delivery `d` is still to be told: not told, not withdrawn whole, and not a request for a check-in that was
  * closed before it was told, which no report could answer any more.
@@ -301,6 +304,10 @@ const heldPost = (id: string) => `post-${id}.md`;
 type KeptPost = Omit<Parameters<ICommentStore['addPost']>[0], 'purpose'> & { readonly purpose: Parameters<ICommentStore['addPost']>[0]['purpose'] | 'settled' };
 
 const known = (r: EventRow): KnownEvent => ({ key: r.key, source: r.source, kind: r.kind as EventKind, post: r.post, target: decodeTarget(r.target), ref: r.ref, url: r.url, opening: r.opening, acknowledgementLine: r.acknowledgement_line });
+
+/** Whether a harness turn drafts the answer, so a turn that ended without one leaves nothing running. A T3 worker owns every other. */
+const draftedByHarness = ({ event, assignment }: Pick<ThreadRequest, 'event' | 'assignment'>): boolean =>
+  assignment.startsWith('slack:') || (assignment !== T3_VARIANT && isOrderKind(event.kind));
 
 type ReminderRow = EventRow & { readonly legacy: number };
 const acceptsReminder = (sources: ReminderSources, row: ReminderRow) => {
@@ -353,21 +360,34 @@ export class SqliteCommentStore implements ICommentStore {
     const of = 'c.key, c.source, c.kind, c.post, c.target, c.ref, c.url, c.opening, c.acknowledgement_line';
     const reminderEvent = `SELECT ${of}, (${LEGACY_COMMENT}) AS legacy FROM comments c`;
     this.sql = {
-      threadRequests: db.query<EventRow & { delivery: string; withdrawn: number }, [string, string]>(`
-        SELECT ${of}, c.delivery, w.withdrawn_at IS NOT NULL AS withdrawn
+      threadRequests: db.query<EventRow & { delivery: string; handed_over: ThreadRequest['handedOver']; replied: number; start_kept: number; stopped: number }, [string, string]>(`
+        SELECT ${of}, c.delivery,
+          CASE WHEN w.key IS NULL THEN 'told' WHEN ${NEVER_SENT} THEN 'never sent' ELSE 'withdrawn' END AS handed_over,
+          EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose IN ('reply','edit','settled')) AS replied,
+          EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose = 'acknowledgement') AS start_kept,
+          EXISTS (SELECT 1 FROM comment_progress_requests q WHERE q.key = c.key AND q.outcome = 'not watched'
+            AND q.attempt = (SELECT MAX(a.attempt) FROM discord_attempts a WHERE a.key = c.key)) AS stopped
         FROM comment_event_conversations e JOIN comments c ON e.key = c.key
         JOIN comment_deliveries d ON d.id = c.delivery
         LEFT JOIN comment_withdrawals w ON w.key = c.key AND w.delivery = d.id
-        WHERE e.source = ? AND e.conversation = ? AND c.found = 'queued' AND c.kind IN ('comment','plan approved')
-          AND d.told_at IS NOT NULL
-          AND (w.key IS NULL OR (c.kind = 'plan approved' AND w.whole = 1 AND w.withdrawn_at > d.told_at
-            AND NOT EXISTS (SELECT 1 FROM comment_routes r WHERE r.key = c.key)))
-          AND NOT EXISTS (SELECT 1 FROM comment_withdrawals other WHERE other.key = c.key AND other.delivery <> d.id)
-          AND NOT EXISTS (SELECT 1 FROM comment_thread_repairs repair WHERE repair.key = c.key)
-          AND NOT EXISTS (SELECT 1 FROM comment_posts p WHERE p.key = c.key AND p.purpose IN ('reply','edit'))
-          AND NOT EXISTS (SELECT 1 FROM discord_attempts a WHERE a.key = c.key)
-          AND NOT EXISTS (SELECT 1 FROM comment_reminders m WHERE m.key = c.key AND m.cancelled_at IS NULL)
-          AND NOT EXISTS (SELECT 1 FROM comment_settle_signals s WHERE s.source = e.source AND s.conversation = e.conversation AND s.settled = 1)`),
+        WHERE e.source = ? AND e.conversation = ? AND c.found = 'queued' AND c.kind NOT IN ('plan rejected','reaction')
+          AND ((w.key IS NULL AND d.told_at IS NOT NULL) OR (w.key IS NOT NULL AND ${NEVER_SENT})
+            OR (c.kind = 'plan approved' AND w.whole = 1 AND w.withdrawn_at > d.told_at
+              AND NOT EXISTS (SELECT 1 FROM comment_routes r WHERE r.key = c.key)))
+          AND NOT EXISTS (SELECT 1 FROM comment_withdrawals other WHERE other.key = c.key AND other.delivery <> d.id)`),
+      repaired: db.query<{ key: string }, [string]>('SELECT key FROM comment_thread_repairs WHERE key = ?'),
+      forgetRepair: db.query<null, [string]>('DELETE FROM comment_thread_repairs WHERE key = ?'),
+      waiting: db.query<{ key: string }, [string]>(`SELECT key FROM (${WAITING}) WHERE key = ?`),
+      workedOn: db.query<{ key: string }, [string]>(`SELECT key FROM discord_attempts WHERE key = ?1
+        UNION ALL SELECT key FROM comment_reminders WHERE key = ?1 AND cancelled_at IS NULL LIMIT 1`),
+      forgetWithdrawal: db.query<null, [string, string]>('DELETE FROM comment_withdrawals WHERE delivery = ? AND key = ?'),
+      toDeliverAgain: db.query<null, [string]>('UPDATE comments SET delivery = NULL WHERE key = ?'),
+      // Nothing is in it any more and it was never sent: the same comments again make the same delivery.
+      emptyDelivery: db.query<{ id: string }, [string]>(`SELECT id FROM comment_deliveries d WHERE id = ? AND told_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM comments c WHERE c.delivery = d.id) AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.delivery = d.id)
+        AND NOT EXISTS (SELECT 1 FROM comment_post_styles s WHERE s.delivery = d.id) AND NOT EXISTS (SELECT 1 FROM comment_dispatches x WHERE x.delivery = d.id)`),
+      forgetRun: db.query<null, [string, string]>('DELETE FROM comment_runs WHERE delivery = ? AND key = ?'),
+      forgetDelivery: db.query<null, [string]>('DELETE FROM comment_deliveries WHERE id = ?'),
       requestReport: db.query('INSERT INTO comment_thread_repairs(key, original, observed_at) VALUES (?, ?, ?)'),
       routeReport: db.query('UPDATE comments SET target_key = ? WHERE key = ?'),
       processed: db.query<{ id: string }, [string]>('SELECT id FROM comment_notices WHERE id = ?'),
@@ -531,7 +551,8 @@ export class SqliteCommentStore implements ICommentStore {
         `SELECT id FROM comment_posts p WHERE posted_at IS NULL AND refused IS NULL AND (posting_at IS NULL OR posting_at <= ?)
          AND (purpose <> 'acknowledgement' OR EXISTS (
            SELECT 1 FROM discord_attempts a WHERE a.key = p.key AND a.claimed_at IS NOT NULL AND a.state IN ('running', 'completed')
-         ))
+         ) OR (EXISTS (SELECT 1 FROM comments c JOIN comment_deliveries d ON d.id = c.delivery WHERE c.key = p.key AND d.told_at IS NOT NULL)
+           AND NOT EXISTS (SELECT 1 FROM comment_posts r WHERE r.key = p.key AND r.purpose = 'reply')))
          AND ((purpose <> 'progress' AND NOT EXISTS (SELECT 1 FROM discord_attempts a WHERE a.verified_post = p.id))
            OR EXISTS (SELECT 1 FROM discord_attempts a WHERE a.key = p.key AND a.state = 'completed' AND a.claimed_at IS NULL
              AND (a.verified_post = p.id OR EXISTS (SELECT 1 FROM comment_updates u WHERE u.id = p.id AND u.kind = 'blocked' AND u.covers = a.run)))
@@ -634,7 +655,7 @@ export class SqliteCommentStore implements ICommentStore {
           this.feedback.capture({ event, at });
         }
         if (row !== null && found === 'settled') {
-          // The watch answers it itself, then has its discussion settled again once that reply is posted (`recordPosted`).
+          // The watch answers it itself, and where that reply opens its discussion again, the next listing shows it open and it is settled again.
           // Explicit feedback still reaches skill refinement; there is no plan left to refine.
           this.settlements.place({ key: row.key, source, conversation: listed.conversation });
           this.keepSettledReply({ event, tag: tag ?? '', at });
@@ -868,8 +889,8 @@ export class SqliteCommentStore implements ICommentStore {
       const previous = this.sql.worker.get(key);
       const same = previous?.attempt === worker.attempt;
       // A later turn in the same child, after a turn that ended with no Done, such as one a Blocked post ended, reopens the
-      // attempt: the person's answer, or another follow-up, started it.
-      const reopens = same && previous.state === 'completed' && previous.verified_post === null && AT_WORK.includes(worker.state)
+      // attempt: the person's answer, or another follow-up, started it. So does one after a turn cut off, once its owner goes on with it.
+      const reopens = same && ['completed', 'cancelled', 'interrupted'].includes(previous.state) && previous.verified_post === null && AT_WORK.includes(worker.state)
         && worker.run !== previous.run && worker.run !== report.firstRun;
       if (same) {
         // A report of the task's first run must be the run this attempt holds. A later run in the same child replaces it.
@@ -1018,39 +1039,77 @@ export class SqliteCommentStore implements ICommentStore {
     for (const { id } of this.sql.refuseCheckIns.all('the worker turn ended before this check-in was posted', key)) this.held.remove(heldPost(id));
   }
 
-  private missingReports(source: string, conversation: string): ThreadRequest[] {
-    return this.sql.threadRequests.all(source, conversation).flatMap(row => {
+  private requestsIn(source: string, conversation: string): ReadonlyArray<ThreadRequest> {
+    return this.sql.threadRequests.all(source, conversation).map((row) => {
       const event = known(row);
-      const route = this.dispatch.existingOwner(source, event);
-      if (!route || (event.kind === 'plan approved' && !route.assignment.startsWith('slack:'))) return [];
-      return [{ conversation, event, delivery: row.delivery, assignment: route.assignment, withdrawnAfterDelivery: !!row.withdrawn }];
+      return {
+        conversation, event, delivery: row.delivery, assignment: this.dispatch.existingOwner(source, event)?.assignment ?? T3_VARIANT,
+        handedOver: row.handed_over, replied: row.replied === 1, startMessageKept: row.start_kept === 1, checkInsStopped: row.stopped === 1,
+      };
     });
   }
 
-  *threadRequests(source: string, conversation: string) {
-    return yield* this.attempt('read unanswered requests in the thread', () => this.missingReports(source, conversation));
+  /** The request as it was read, where nothing has changed for it since: its reply can land while its source is asked. */
+  private stillStands({ event, conversation, delivery, assignment, handedOver }: ThreadRequest): boolean {
+    return this.requestsIn(event.source, conversation).some((r) => r.event.key === event.key && r.delivery === delivery
+      && r.assignment === assignment && r.handedOver === handedOver && !r.replied);
   }
 
-  *requestReport(request: ThreadRequest, text: string, at: number) {
+  private nothingGetsReport({ event, assignment, handedOver }: ThreadRequest): boolean {
+    if (this.sql.repaired.get(event.key) !== null) return false;
+    if (draftedByHarness({ event, assignment })) {
+      return (handedOver === 'told' || assignment.startsWith('slack:')) && this.sql.workedOn.get(event.key) === null && !this.settlements.isInSettledDiscussion(event.key);
+    }
+    // A reminder asks for every other report in time, but none asks after a worker turn that was cut off.
+    const state = this.sql.worker.get(event.key)?.state;
+    return handedOver === 'told' && (state === 'cancelled' || state === 'interrupted');
+  }
+
+  *threadRequests(source: string, conversation: string): Effect.fn.Return<ReadonlyArray<ThreadRequest>, WatchStoreError> {
+    return yield* this.attempt('read the requests in a thread', () => this.requestsIn(source, conversation));
+  }
+
+  *lacksReportRequest(request: ThreadRequest): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt('check for a missing report', () => this.nothingGetsReport(request));
+  }
+
+  *requestReport(request: ThreadRequest, text: string, at: number): Effect.fn.Return<boolean, WatchStoreError> {
     return yield* this.attempt('queue the missing report', () => this.db.transaction(() => {
-      const { event, conversation, delivery, assignment } = request;
-      // A reply could land while the source was confirming access. The same scan or
-      // a restart cannot inject a second recovery for the same request.
-      if (!this.missingReports(event.source, conversation).some(r =>
-        r.event.key === event.key && r.delivery === delivery && r.assignment === assignment)) return false;
-      const route = this.dispatch.existingOwner(event.source, event);
-      if (!route || route.assignment !== assignment) return false;
-      if (!this.dispatch.assignmentFor(event.key)) {
-        this.dispatch.attach(event.source, event);
-        this.sql.routeReport.run(route.queue, event.key);
-      }
-      if (!this.held.has(heldEvent(event.key))) {
-        const restored: SourceEvent = { ...event, text, title: '', where: null, conversation: null };
-        this.held.write({ name: heldEvent(event.key), text: JSON.stringify(restored) });
+      const { event, delivery, assignment } = request;
+      if (!this.stillStands(request) || !this.nothingGetsReport(request)) return false;
+      if (draftedByHarness({ event, assignment })) {
+        const route = this.dispatch.existingOwner(event.source, event);
+        if (route && !this.dispatch.assignmentFor(event.key)) {
+          this.dispatch.attach(event.source, event);
+          this.sql.routeReport.run(route.queue, event.key);
+        }
+        if (!this.held.has(heldEvent(event.key))) this.holdAgain({ event, text });
       }
       this.sql.requestReport.run(event.key, delivery, at);
+      // Something newer, such as a rejection of the plan, can rule the report out: then nothing is asked, now or later.
+      if (this.sql.waiting.get(event.key) !== null) return true;
+      this.sql.forgetRepair.run(event.key);
+      return false;
+    }).immediate());
+  }
+
+  *deliverAgain(request: ThreadRequest, text: string): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt('deliver a withdrawn approval', () => this.db.transaction(() => {
+      const { event, delivery } = request;
+      if (request.handedOver !== 'never sent' || !this.stillStands(request)) return false;
+      this.holdAgain({ event, text });
+      this.sql.forgetWithdrawal.run(delivery, event.key);
+      this.sql.forgetRun.run(delivery, event.key);
+      this.sql.toDeliverAgain.run(event.key);
+      if (this.sql.emptyDelivery.get(delivery) !== null) this.sql.forgetDelivery.run(delivery);
       return true;
     }).immediate());
+  }
+
+  /** Holds a request's words again, from its thread: they were let go once it was handed over or withdrawn. */
+  private holdAgain({ event, text }: { readonly event: KnownEvent; readonly text: string }) {
+    const restored: SourceEvent = { ...event, text, title: '', where: null, conversation: null };
+    this.held.write({ name: heldEvent(event.key), text: JSON.stringify(restored) });
   }
 
   *remindersDue(now: number, sources: ReminderSources) {
@@ -1232,10 +1291,7 @@ export class SqliteCommentStore implements ICommentStore {
   *recordPosted(input: { readonly id: string; readonly post: string; readonly url: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     yield* this.attempt('record a post', () => {
       const row = this.sql.post.get(input.id);
-      this.db.transaction(() => {
-        this.sql.posted.run(input.at, input.post, input.url, input.id);
-        if (row?.purpose === 'settled') this.settlements.settleAgain({ key: row.key, source: row.source, at: input.at });
-      }).immediate();
+      this.sql.posted.run(input.at, input.post, input.url, input.id);
       // A comment answered as settled only after it was found queued (`answerSettled`) has its words held too.
       if (row?.purpose === 'reply' || row?.purpose === 'edit' || row?.purpose === 'settled') {
         this.held.remove(heldEvent(row.key));

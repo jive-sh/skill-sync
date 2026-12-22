@@ -44,7 +44,7 @@ const UNANSWERED = `SELECT c.key, COALESCE(d.told_at, h.dispatched_at) AS since
  * even on older databases where no draft file or experiment run survives. Nothing in a settled discussion waits: no reply
  * of an agent's is posted there.
  */
-const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDERS})
+export const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDERS})
   SELECT c.key, c.source, c.target_key, c.delivery AS original, request.since AS reported,
     MAX(request.since,
       COALESCE((SELECT MAX(MAX(s.checked_at, COALESCE(d.told_at,0))) FROM comment_posts p

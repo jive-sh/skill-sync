@@ -107,7 +107,15 @@ export class FakeGitHub extends FakeService {
       .map((p) => ({ id: `PR_${p.number}`, url: `https://github.com/${p.repo}/pull/${p.number}`, number: p.number, title: p.title, updatedAt: this.iso(p.updated) })), 50, cursor);
   };
   private visible(repo: string): boolean { return [...this.repositories].some((r) => r.toLowerCase() === repo.toLowerCase()); }
-  private readonly plans = (ids: ReadonlyArray<string>) => ids.map((id) => { const n = this.noteNode(id); return n === undefined ? null : { id, reactions: this.reactions(n) }; });
+  private threadNode(id: string): Note | undefined { return this.notes.find((n) => `PRRT_${n.id}` === id); }
+  private readonly threads = (pull: number, cursor: string | null) => this.after(this.notes.filter((n) => n.kind === 'line' && n.pull === pull && n.thread === undefined && !n.pending)
+    .map((n) => ({ id: `PRRT_${n.id}`, isResolved: this.resolved.has(n.id), comments: { nodes: [{ fullDatabaseId: String(n.id) }] } })), 100, cursor);
+  private readonly plans = (ids: ReadonlyArray<string>) => ids.map((id) => {
+    const thread = this.threadNode(id);
+    if (thread !== undefined) return { id, isResolved: this.resolved.has(thread.id) };
+    const n = this.noteNode(id);
+    return n === undefined ? null : { id, reactions: this.reactions(n) };
+  });
 
   private async graphql({ query, variables }: { readonly query: string; readonly variables: any }): Promise<Response> {
     const name = /^(?:query|mutation) (\w+)/.exec(query)![1]!;
@@ -145,7 +153,7 @@ export class FakeGitHub extends FakeService {
     if (name === 'Plans') return ok({ plans: this.plans(v.plans) });
     if (name === 'Details') return ok({ found: v.ids.map((id: string) => {
       const pull = this.pulls.find((p) => `PR_${p.number}` === id);
-      return pull === undefined ? null : { id, url: `https://github.com/${pull.repo}/pull/${pull.number}`, number: pull.number, title: pull.title, author: { login: pull.author }, repository: { nameWithOwner: pull.repo }, comments: this.comments(pull.number, 30, null), reviews: this.reviews(pull.number, 30, null) };
+      return pull === undefined ? null : { id, url: `https://github.com/${pull.repo}/pull/${pull.number}`, number: pull.number, title: pull.title, author: { login: pull.author }, repository: { nameWithOwner: pull.repo }, comments: this.comments(pull.number, 30, null), reviews: this.reviews(pull.number, 30, null), reviewThreads: this.threads(pull.number, null) };
     }) });
     if (name === 'MoreComments') return ok({ found: { comments: this.comments(Number(v.id.slice(3)), 100, v.before) } });
     if (name === 'MoreReviews') return ok({ found: { reviews: this.reviews(Number(v.id.slice(3)), 30, v.before) } });
@@ -153,11 +161,10 @@ export class FakeGitHub extends FakeService {
     if (name === 'ReviewThreads') {
       const pull = this.pulls.find((p) => p.number === v.number && p.repo.toLowerCase() === `${v.owner}/${v.name}`.toLowerCase());
       if (pull === undefined) return ok({ found: null });
-      const roots = this.notes.filter((n) => n.kind === 'line' && n.pull === pull.number && n.thread === undefined && !n.pending);
-      return ok({ found: { pullRequest: { reviewThreads: this.after(roots.map((n) => ({ id: `PRRT_${n.id}`, isResolved: this.resolved.has(n.id), comments: { nodes: [{ fullDatabaseId: String(n.id) }] } })), 100, v.after ?? null) } } });
+      return ok({ found: { pullRequest: { reviewThreads: this.threads(pull.number, v.after ?? null) } } });
     }
     if (name === 'ResolveThread') {
-      const root = this.notes.find((n) => `PRRT_${n.id}` === v.id);
+      const root = this.threadNode(v.id);
       if (root === undefined) return { data: { resolveReviewThread: null }, errors: [{ type: 'NOT_FOUND', path: ['resolveReviewThread'], message: 'Could not resolve to a node.' }] };
       this.resolved.add(root.id);
       return ok({ resolveReviewThread: { thread: { id: v.id, isResolved: true } } });

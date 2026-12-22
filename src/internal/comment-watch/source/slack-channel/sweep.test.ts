@@ -51,7 +51,7 @@ test('a scheduled scan observes every page and unchanged thread, including a lat
   for (let i = 0; i < 6; i++) slack.say({ text: 'Standalone ' + i });
   const baseline = await scan();
   expect(baseline.events).toEqual([]);
-  expect(baseline.observedThreads).toHaveLength(7);
+  expect(baseline.threads).toHaveLength(7);
   const roots = Array.from({ length: 11 }, (_, i) => slack.say({ text: MENTION + ' request ' + i }));
   const requests = await scan();
   expect(requests.events).toHaveLength(11);
@@ -72,14 +72,14 @@ test('a scheduled scan observes every page and unchanged thread, including a lat
   expect(urls.filter(url => url.pathname.endsWith('/conversations.history'))).toHaveLength(9);
   expect(new Set(urls.filter(url => url.pathname.endsWith('/conversations.replies')).map(url => url.searchParams.get('ts'))))
     .toEqual(new Set([old, ...roots]));
-  const saved = voted.observedThreads!.find(t => t.conversation === conversation(target))!;
+  const saved = voted.threads.find(t => t.conversation === conversation(target))!;
   const expected = await run(() => source.thread(request));
   expect(saved.posts).toEqual(expected.map(p => p.post === reply.post ? { ...p, approvalKey } : p));
   const repeated = await scan();
   expect(repeated.events).toEqual([]);
-  expect(repeated.observedThreads!.find(t => t.conversation === conversation(target))).toEqual(saved);
+  expect(repeated.threads.find(t => t.conversation === conversation(target))).toEqual(saved);
   slack.reactors({ ts, name: '+1' }).clear();
-  expect((await scan()).observedThreads!.flatMap(t => t.posts.filter(p => p.approvalKey))).toEqual([]);
+  expect((await scan()).threads.flatMap(t => t.posts.filter(p => p.approvalKey))).toEqual([]);
   slack.say({ thread_ts: old, text: MENTION + ' new mention' });
   expect((await scan()).events.map(e => e.event.text)).toEqual(['@clanker new mention']);
 });
@@ -109,7 +109,7 @@ test('typed approval stays attached to its plan only until superseded, edited, o
   await run(() => source.reply(request, plan));
   slack.say({ thread_ts: root, text: 'clanker APPROVED' });
   const approved = await scan();
-  const keys = async () => (await scan()).observedThreads!.flatMap(t => t.posts.flatMap(p => p.approvalKey ?? []));
+  const keys = async () => (await scan()).threads.flatMap(t => t.posts.flatMap(p => p.approvalKey ?? []));
   expect(await keys()).toEqual([approved.events[0]!.event.key]);
   await run(() => source.reply(request, plan + ' I will also check CI.'));
   expect(await keys()).toEqual([]);
@@ -140,12 +140,12 @@ test('a tracked thread missing from channel history is still read and a refused 
   });
   const refused = await scan();
   expect(refused.events).toEqual([]);
-  expect(refused.observedThreads).toEqual([]);
+  expect(refused.threads).toEqual([]);
   slack.faults.push({
     on: r => r.url.includes('conversations.history'),
     does: { answer: () => Response.json({ ok: true, messages: [] }) },
   });
   const retry = await scan();
-  expect(retry.observedThreads!.map(t => t.conversation)).toEqual([conversation(root)]);
+  expect(retry.threads.map(t => t.conversation)).toEqual([conversation(root)]);
   expect(retry.events.map(e => e.event.kind)).toEqual(['plan approved']);
 });

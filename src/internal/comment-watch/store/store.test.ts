@@ -18,7 +18,7 @@ const event = (key: string, target: Target = A): SourceEvent => ({ key, kind: 'c
 const place: NamedPlace = { id: 'd', kind: 'google-doc', name: 'A Doc', link: 'https://example.invalid/d', missing: null, entries: [{ id: 't.1', name: 'A tab', link: 'https://example.invalid/d/t.1', missing: null, pulls: null, coveredBy: null }] };
 const settings: ReadonlyArray<NamedPlace> = [{ ...place, name: null, entries: place.entries.map((e) => ({ ...e, name: null })) }];
 const source = { id: 's', settings };
-const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false, conversation: 'one' })), settles: [], watched: [place], notes: [] });
+const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false, conversation: 'one' })), settles: [], threads: [], watched: [place], notes: [] });
 const setUp = () => {
   const files = new Map<string, string>();
   const held: IHeld = { has: (name) => files.has(name), write: ({ name, text }) => { files.set(name, text); }, read: (name) => { const t = files.get(name); if (t === undefined) throw new Error(`no ${name}`); return t; }, remove: (name) => { files.delete(name); } };
@@ -209,7 +209,7 @@ test('a settle signal is taken once with its listing, and its discussion is sett
   take(store, signalled('2', 'first', 'second'));
   expect(run(() => store.settlements.pending())).toEqual(['first', 'second']);
   const first = Option.getOrThrow(run(() => store.settlements.get('first')));
-  expect(first).toEqual({ ...signal('first'), source: 's', again: false, begun: false });
+  expect(first).toEqual({ ...signal('first'), source: 's', begun: false });
   expect(run(() => store.settlements.settledBy(first))).toEqual(Option.none());
   const progress = { signal: first, ref: 'confirmed archive', outcome: 'archived' };
   expect(run(() => store.settlements.advance(progress))).toBe(true);
@@ -270,7 +270,7 @@ test('a signal found before its discussion was left open for a missing permissio
   expect(run(() => settlements.leftOpenWith(kept('later')))).toEqual(Option.none());
 });
 
-test('a comment in a settled discussion gets the watch’s fixed reply once, wakes no agent, and its posted reply settles the discussion again once', () => {
+test('a comment in a settled discussion gets the watch’s fixed reply once and wakes no agent', () => {
   const { store } = setUp();
   const settling: SettleSignal = { key: 'complete', discussion: 'one', conversation: 'one', ref: '{"settled":true}', target: A, url: 'https://example.invalid/one', said: 'clanker COMPLETE' };
   take(store, { ...listing('1'), settles: [settling] });
@@ -293,15 +293,43 @@ test('a comment in a settled discussion gets the watch’s fixed reply once, wak
   expect(run(() => store.settlements.pending())).toEqual([]);
   run(() => store.recordPosted({ id: id!, post: 'reply', url: 'https://example.invalid/reply', at: 5 }));
   run(() => store.recordPosted({ id: id!, post: 'reply', url: 'https://example.invalid/reply', at: 6 }));
-  const [again] = run(() => store.settlements.pending());
-  expect(run(() => store.settlements.pending())).toHaveLength(1);
-  const signal = Option.getOrThrow(run(() => store.settlements.get(again!)));
-  expect(signal).toEqual({ ...settling, key: again!, source: 's', said: 'a comment after the discussion was settled', again: true, begun: false });
-  // Settling it again never counts as the discussion's settlement, so it can run however often the discussion is settled.
-  expect(run(() => store.settlements.settledBy(signal))).toEqual(Option.some('resolved the comment'));
-  run(() => store.settlements.finish({ key: again!, outcome: 'resolved the comment', settled: true, at: 7 }));
-  expect(store.settlements.isSettled({ source: 's', discussion: 'one' })).toBe(true);
   expect(run(() => store.settlements.pending())).toEqual([]);
+});
+
+test('a settled discussion its place shows open is settled again by the same signal, one try at a time, and stays settled whatever comes of it', () => {
+  const { store: { settlements }, store } = setUp();
+  const settling: SettleSignal = { key: 'complete', discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'https://example.invalid/one', said: 'clanker COMPLETE' };
+  take(store, { ...listing('1'), settles: [settling, { ...settling, key: 'elsewhere', discussion: 'two', conversation: 'two' }] });
+  const stillOpen = (discussion: string, ref: string) => run(() => settlements.settleStillOpen({ source: 's', discussion, ref }));
+  // Neither is settled yet: the first settling of a discussion is not started over.
+  expect([stillOpen('one', '{"now":1}'), stillOpen('two', '{"now":1}')]).toEqual([false, false]);
+  run(() => settlements.finish({ key: 'complete', outcome: 'resolved the comment', settled: true, at: 2 }));
+  run(() => settlements.finish({ key: 'elsewhere', outcome: 'left open: someone posted', settled: false, at: 2 }));
+  expect(run(() => settlements.pending())).toEqual([]);
+  expect([stillOpen('one', '{"now":2}'), stillOpen('one', '{"now":3}'), stillOpen('two', '{"now":2}'), stillOpen('unknown', '{}')]).toEqual([true, false, false, false]);
+  expect(run(() => settlements.pending())).toEqual(['complete']);
+  expect(run(() => settlements.get('complete'))).toEqual(Option.some({ ...settling, ref: '{"now":2}', source: 's', begun: false }));
+  run(() => settlements.finish({ key: 'complete', outcome: 'left open: someone posted', settled: false, at: 7 }));
+  expect(settlements.isSettled({ source: 's', discussion: 'one' })).toBe(true);
+  expect(stillOpen('one', '{"now":4}')).toBe(true);
+});
+
+test('a database from 0.31.36 to 0.33.0 loses only the signals that settled a discussion again, with their notices', () => {
+  const { db, held, store } = setUp();
+  const signal = (key: string): SettleSignal => ({ key, discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'https://example.invalid/one', said: 'clanker COMPLETE' });
+  take(store, { ...listing('1'), settles: [signal('complete'), signal('again')] });
+  run(() => store.settlements.finish({ key: 'complete', outcome: 'resolved the comment', settled: true, at: 2 }));
+  for (const key of ['complete', 'again']) run(() => store.settlements.recordNoticeTried({ key, notice: 'resolving', thereBefore: [], at: 2 }));
+  db.run('ALTER TABLE comment_settle_signals ADD COLUMN again INTEGER NOT NULL DEFAULT 0 CHECK (again IN (0, 1))');
+  db.run("UPDATE comment_settle_signals SET again = 1 WHERE key = 'again'");
+  for (const upgraded of [new SqliteCommentStore(db, held, t3Only), new SqliteCommentStore(db, held, t3Only)]) {
+    expect(run(() => upgraded.settlements.pending())).toEqual([]);
+    expect(upgraded.settlements.isSettled({ source: 's', discussion: 'one' })).toBe(true);
+  }
+  expect(db.query('SELECT key FROM comment_settle_signals').all()).toEqual([{ key: 'complete' }]);
+  expect(db.query('SELECT signal FROM comment_settle_notices').all()).toEqual([{ signal: 'complete' }]);
+  expect(db.query("SELECT 1 FROM pragma_table_info('comment_settle_signals') WHERE name = 'again'").all()).toEqual([]);
+  expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
 });
 
 test('a comment in an unsettled discussion, or a settled one of another source, is queued as ever', () => {
@@ -609,7 +637,7 @@ test('a style refusal leaves the comment unanswered until a reply is posted', ()
 test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the tables every source shares, once', () => {
   const { store, db, held } = setUp();
   const discord = (key: string, post: string, thread: string): SourceEvent => ({ ...event(key, B), post, ref: JSON.stringify({ channel: 'C', message: post, thread }) });
-  run(() => store.take({ source: 'discord', listing: { cursor: '1', events: [discord('starter', 'T1', 'T1'), discord('later', 'M2', 'T1'), discord('older', 'T2', 'T2')].map((e) => ({ event: e, before: false, conversation: e.post })), settles: [], watched: [], notes: [] }, classify: () => 'queued', at: 1 }));
+  run(() => store.take({ source: 'discord', listing: { cursor: '1', events: [discord('starter', 'T1', 'T1'), discord('later', 'M2', 'T1'), discord('older', 'T2', 'T2')].map((e) => ({ event: e, before: false, conversation: e.post })), settles: [], threads: [], watched: [], notes: [] }, classify: () => 'queued', at: 1 }));
   const posted = (key: string, text: string, post: string) => {
     const id = run(() => store.addPost({ key, purpose: 'reply', text, at: 2 }));
     run(() => store.recordPosted({ id, post, url: `https://example.invalid/${post}`, at: 3 }));

@@ -9,6 +9,9 @@ import { titledReply } from './title';
 
 export type Handed = { readonly waiting: string } | { readonly refused: string } | { readonly id: string };
 
+/** Why an agent's words for a settled discussion are not posted. */
+export const IN_SETTLED_DISCUSSION = 'its thread is already settled, so nothing more is posted there';
+
 /** Validate a named result against the watch that supplied the approval, including on a later posting attempt. */
 export const authorizeHarnessResult = (source: Pick<ICommentSource, 'id' | 'authorize' | 'acceptsReminder'> | undefined, event: KnownEvent) =>
   Effect.gen(function* (): Effect.fn.Return<void, SourceFailure> {
@@ -30,7 +33,8 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
   (input: { readonly key: string; readonly text: string; readonly harnessDelivery?: string }): Effect.Effect<Handed, WatchStoreError> => pipe(Effect.gen(function* (): Effect.fn.Return<Handed, WatchStoreError> {
     const { store, tag, now } = deps;
     const found = yield* store.event(input.key);
-    if (Option.isNone(found)) return { refused: `${input.key} is no comment this machine was told of` };
+    // One the watch answered with its fixed reply, the discussion having been settled, is no longer queued for an agent.
+    if (Option.isNone(found)) return { refused: store.isOnSettledThread(input.key) ? IN_SETTLED_DISCUSSION : `${input.key} is no comment this machine was told of` };
     const event = found.value;
     const approved = event.kind === 'plan approved';
     // The "Done in" of a plan they approved is still its own; any other reply waits for what they say after a 👎.

@@ -2,7 +2,7 @@ import { Effect, Option, Schema } from 'effect';
 import type { SiteRequest, SiteResponse } from '../confluence-page/session';
 import type { HttpApi } from '../http-api';
 import type { SourceFailure } from '../interface';
-import { denied } from './interface';
+import { denied } from '../tickets';
 
 export const atlassian = 'https://api.atlassian.com';
 const Sites = Schema.Array(Schema.Struct({ id: Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9-]+$/)), url: Schema.String }));

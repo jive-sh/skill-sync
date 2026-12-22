@@ -214,6 +214,12 @@ export const asAgents = (input: { readonly text: string; readonly opening: strin
   return withoutTag({ text: [AGENT_PREFIX, ...(input.opening === null || words.startsWith(input.opening) ? [] : [input.opening]), words].join(' '), tag: input.tag });
 };
 
+/** What an acknowledgement says: its words, and where the place can hide one, the line it is known by. */
+export const acknowledgementText = (input: {
+  readonly event: { readonly opening: string | null; readonly acknowledgementLine: string | null }; readonly text: string; readonly tag: string;
+}): string =>
+  [asAgents({ text: input.text, opening: input.event.opening, tag: input.tag }), ...(input.event.acknowledgementLine === null ? [] : [input.event.acknowledgementLine])].join('\n\n');
+
 export const SENTENCES_PER_BULLET = 2;
 
 /** A line that starts a bullet: `-`, `*` or `+`, or a number and a dot or bracket. */

@@ -16,7 +16,7 @@
  *
  * Code holds each to its shape, and says why where words miss it. All pure.
  */
-import { AGENT_PREFIX, asAgents, DONE, isDone, isPlan, PLAN, replyRefusal, sentencesIn, withoutAgentPrefix } from './protocol';
+import { AGENT_PREFIX, afterOpening, asAgents, DONE, isDone, isPlan, PLAN, replyRefusal, sentencesIn, withoutAgentPrefix } from './protocol';
 
 /** How long after a worker turn starts, or after the plan's last check-in, the next one is asked for. */
 export const PROGRESS_EVERY_SECONDS = 3600;
@@ -36,6 +36,9 @@ const RECOMMENDED = /\s*\(recommended\)(\.?)$/i;
 /** The words of a Blocked post's last bullet, the watch's own, either side of the agent's tag. */
 const ANSWER_BEFORE_TAG = 'Answer by replying with @';
 const ANSWER_AFTER_TAG = ": a reply without the tag doesn't reach the agent.";
+
+/** Whether an agent's post is a check-in, reported by its parent or not: work is underway, and nothing is answered. */
+export const isCheckIn = (text: string): boolean => /^\d+ hour check-in:/.test(afterOpening(text));
 
 /** The whole hours a check-in asked for at `askedAt` counts since its worker turn started; at least one. */
 export const checkInHours = (input: { readonly turnStartedAt: number; readonly askedAt: number }): number =>

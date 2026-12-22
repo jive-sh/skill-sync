@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
 import type { ISiteSession, SiteRequest } from '../confluence-page/session';
-import { ProjectSource } from './impl';
-import { JiraProject, jiraText } from './jira';
+import type { ThreadSnapshot } from '../interface';
+import { KEPT_OPEN } from '../kept-open';
+import { JiraSource, jiraText } from './impl';
 
 const link = 'https://company.atlassian.net/projects/PRJ';
-const settings = { kind: 'project', link, project: 'team', watchId: 'watch', generation: 'generation' } as const;
+const settings = { kind: 'jira', link, project: 'team', watchId: 'watch', generation: 'generation' } as const;
 const date = (offset: number) => new Date(Date.now() + offset * 1000).toISOString();
 const text = (value: string) => ({ type: 'text', text: value });
 const doc = (value: string) => ({ type: 'doc', content: [{ type: 'paragraph', content: [text(value)] }] });
@@ -20,6 +21,10 @@ class JiraSite implements ISiteSession {
   readonly original = { ...row('3', '@clanker check'), visibility };
   readonly public = row('4', '@clanker question');
   readonly writes: unknown[] = [];
+  /** Comments added after the four above, the public ones on a service desk among them. */
+  readonly more: ReturnType<typeof row>[] = [];
+  readonly publicReplies = new Set<string>();
+  ticketReads = 0;
   readonly project = { id: '22', key: 'PRJ', name: 'Product', projectTypeKey: 'software' };
   readonly fields = { created: date(-100), updated: date(-30), summary: 'Summary', description: doc('Description'), project: this.project };
   readonly changes: { created: number; items: { to: string }[] }[] = [];
@@ -39,20 +44,25 @@ class JiraSite implements ISiteSession {
       expect(Option.getOrThrow(maybeBody)).toMatchObject({ jql: 'project = 22 ORDER BY id ASC' });
       return ok({ isLast: true, issues: this.visible ? [issue] : [] });
     }
-    if (path.startsWith('/rest/api/3/issue/42?')) return ok({ ...issue, fields: { ...this.fields, project: { ...this.project, id: this.currentProject } } });
+    if (path.startsWith('/rest/api/3/issue/42?')) {
+      this.ticketReads += 1;
+      return ok({ ...issue, fields: { ...this.fields, project: { ...this.project, id: this.currentProject } } });
+    }
     const internal = { id: '3', author, public: false, body: '@clanker check' };
-    if (path.startsWith('/rest/servicedeskapi/request/42/comment?')) return ok({ start: 0, isLastPage: true, values: [internal] });
+    if (path.startsWith('/rest/servicedeskapi/request/42/comment?')) return ok({ start: 0, isLastPage: true, values: [internal, ...this.more.map((r) => ({ ...internal, id: r.id, public: this.publicReplies.has(r.id) }))] });
     if (path === '/rest/servicedeskapi/request/42/comment/3') return ok(internal);
     if (path.includes('/comment?')) {
       const startAt = Number(new URL(path, link).searchParams.get('startAt'));
       const comments = this.project.projectTypeKey === 'service_desk'
-        ? [{ ...row('3', '@clanker check'), created: this.original.created }, this.public]
-        : [this.first, this.restricted, this.original, this.public];
+        ? [{ ...row('3', '@clanker check'), created: this.original.created }, this.public, ...this.more]
+        : [this.first, this.restricted, this.original, this.public, ...this.more];
       if (this.lost) return { status: 403, json: null, text: 'never disclose me' };
       return ok({ startAt, comments: comments.slice(startAt, startAt + 2), total: comments.length });
     }
     if (path.endsWith('/comment/3')) return ok(this.project.projectTypeKey === 'service_desk'
       ? { ...row('3', '@clanker check'), jsdPublic: false } : this.original);
+    const added = this.more.find(({ id }) => path === `/rest/api/3/issue/42/comment/${id}`);
+    if (added !== undefined) return ok(added);
     if (path.endsWith('/comment')) {
       const body = Option.getOrThrow(maybeBody);
       this.writes.push({ path, body });
@@ -64,7 +74,7 @@ class JiraSite implements ISiteSession {
 
 test('Jira reads only the original audience and preserves its group identifier, including on follow-ups', async () => {
   const site = new JiraSite();
-  const source = new ProjectSource(settings, 'clanker', new JiraProject(new URL(link), site));
+  const source = new JiraSource({ watch: settings, tag: 'clanker', session: site });
   await Effect.runPromise(Effect.gen(function* () {
     const baseline = yield* source.newSince(Option.none());
     site.fields.updated = date(20);
@@ -101,7 +111,7 @@ test('Jira reads only the original audience and preserves its group identifier, 
 test('Jira Service Management sends an internal reply and skips an unknown audience', async () => {
   const site = new JiraSite();
   site.project.projectTypeKey = 'service_desk';
-  const source = new ProjectSource(settings, 'clanker', new JiraProject(new URL(link), site));
+  const source = new JiraSource({ watch: settings, tag: 'clanker', session: site });
   await Effect.runPromise(Effect.gen(function* () {
     const baseline = yield* source.newSince(Option.none());
     site.fields.updated = date(20);
@@ -109,6 +119,71 @@ test('Jira Service Management sends an internal reply and skips an unknown audie
     expect(events).toHaveLength(1);
     yield* source.reply(events[0]!.event, '🤖: answer');
     expect(site.writes).toEqual([{ path: '/rest/servicedeskapi/request/42/comment', body: { public: false, body: '🤖: answer' } }]);
+  }));
+});
+
+const watched = (site: JiraSite) => new JiraSource({ watch: settings, tag: 'clanker', session: site });
+const textsOf = (threads: ReadonlyArray<ThreadSnapshot>) => threads.map(({ posts }) => posts.map((post) => post.text));
+
+test('a Jira ticket is one thread, closed from the start, which `clanker COMPLETE` settles and leaves open', async () => {
+  const site = new JiraSite();
+  site.more.push(row('6', 'clanker COMPLETE'), { ...row('7', 'clanker COMPLETE'), created: date(-50) });
+  const source = watched(site);
+  await Effect.runPromise(Effect.gen(function* () {
+    const baseline = yield* source.newSince(Option.none());
+    expect(baseline).toMatchObject({ threads: [], settles: [] });
+    site.fields.updated = date(-10);
+    const { events, settles, threads } = yield* source.newSince(Option.some(baseline.cursor));
+    // The comments a group alone reads are never in a thread with the others.
+    expect(textsOf(threads)).toEqual([['clanker COMPLETE', 'For the public', '@clanker question', 'clanker COMPLETE'], ['A private detail', '@clanker check']]);
+    expect(threads.map(({ closed }) => closed)).toEqual([true, true]);
+    expect(events.map(({ conversation }) => conversation).sort()).toEqual(threads.map(({ conversation }) => conversation).sort());
+    // One from before the ticket was watched settles nothing.
+    expect(settles.map(({ discussion, said }) => ({ discussion, said }))).toEqual([{ discussion: threads[0]!.discussion, said: 'clanker COMPLETE' }]);
+    const signal = settles[0]!;
+    expect(yield* source.settle(signal)).toEqual({ settled: KEPT_OPEN });
+    expect(site.writes).toEqual([]);
+    expect(yield* source.noticePlace(signal)).toEqual(Option.some({ ref: signal.ref, opening: signal.url }));
+    yield* source.reply({ ref: signal.ref }, '🤖: notice');
+    expect(site.writes).toEqual([{ path: '/rest/api/3/issue/42/comment', body: { body: { ...doc('🤖: notice'), version: 1 } } }]);
+  }));
+});
+
+test('every poll gives the threads of a Jira ticket that did not change, which is read again only after a restart', async () => {
+  const site = new JiraSite();
+  const source = watched(site);
+  await Effect.runPromise(Effect.gen(function* () {
+    const baseline = yield* source.newSince(Option.none());
+    site.fields.updated = date(-10);
+    const read = yield* source.newSince(Option.some(baseline.cursor));
+    expect(read.threads).toHaveLength(2);
+    const { ticketReads } = site;
+    const again = yield* source.newSince(Option.some(read.cursor));
+    expect(again.threads).toEqual(read.threads);
+    expect(again.events).toEqual([]);
+    expect(site.ticketReads).toBe(ticketReads);
+    const restarted = watched(site);
+    expect((yield* restarted.newSince(Option.some(again.cursor))).threads).toEqual(read.threads);
+    expect(site.ticketReads).toBe(ticketReads + 1);
+    site.visible = false;
+    expect((yield* source.newSince(Option.some(again.cursor))).threads).toEqual([]);
+  }));
+});
+
+test("a service desk ticket's internal notes and public replies are two threads, each settled and answered on its own", async () => {
+  const site = new JiraSite();
+  site.project.projectTypeKey = 'service_desk';
+  site.more.push(row('8', '@clanker customer question'), row('9', 'clanker COMPLETE'));
+  site.publicReplies.add('8');
+  const source = watched(site);
+  await Effect.runPromise(Effect.gen(function* () {
+    const baseline = yield* source.newSince(Option.none());
+    site.fields.updated = date(-10);
+    const { settles, threads } = yield* source.newSince(Option.some(baseline.cursor));
+    expect(textsOf(threads)).toEqual([['@clanker check', 'clanker COMPLETE'], ['@clanker customer question']]);
+    expect(settles.map(({ discussion }) => discussion)).toEqual([threads[0]!.discussion]);
+    yield* source.reply({ ref: settles[0]!.ref }, '🤖: notice');
+    expect(site.writes).toEqual([{ path: '/rest/servicedeskapi/request/42/comment', body: { public: false, body: '🤖: notice' } }]);
   }));
 });
 

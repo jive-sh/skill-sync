@@ -1,6 +1,6 @@
 /**
- * WHAT THE WATCH SAYS IN A DISCUSSION ABOUT SETTLING IT, on any source, once per signal and notice, whatever is lost on the
- * way: as for a reply (`post-once.ts`), the discussion is the record of what landed. The posts of the same words there before
+ * WHAT THE WATCH SAYS IN A DISCUSSION ABOUT SETTLING IT, on any source, whatever is lost on the way: that it is being resolved,
+ * once per discussion, and which permission is missing, once per signal. As for a reply (`post-once.ts`), the discussion is the record of what landed. The posts of the same words there before
  * a try are noted, and one that was not there then is that try's.
  */
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';

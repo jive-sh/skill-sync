@@ -22,6 +22,7 @@ export const harnessReportReminder = (input: {
  * A delivery receipt is not a Claim. A Claim is not a result. A completed task may still need verification or a decision.
  * Keep asking from the latest report until the current turn has a usable result. The post queue owns accepted drafts,
  * even during retries. A refused draft needs the owner again. A previous turn's Blocked post cannot answer a new turn.
+ * A turn that was cut off is asked about once, where its thread shows no answer (`comment_thread_repairs`).
  */
 export const APPROVAL_REMINDERS = `SELECT c.key, COALESCE(recovery.told_at, a.reported_at, d.told_at, h.dispatched_at) AS since
   FROM comments c JOIN comment_deliveries d ON d.id = c.delivery
@@ -31,7 +32,10 @@ export const APPROVAL_REMINDERS = `SELECT c.key, COALESCE(recovery.told_at, a.re
   LEFT JOIN comment_deliveries recovery ON recovery.id = r.delivery
   WHERE c.source IN ('discord', 'slack') AND c.kind = 'plan approved' AND c.found = 'queued' AND COALESCE(d.told_at, h.dispatched_at) IS NOT NULL
     AND NOT ${NAMED_SLACK}
-    AND (a.key IS NULL OR a.state IN ('queued', 'running', 'waiting', 'completed') OR (a.state = 'failed' AND recovery.told_at IS NOT NULL))
+    AND (a.key IS NULL OR a.state IN ('queued', 'running', 'waiting', 'completed') OR (a.state = 'failed' AND recovery.told_at IS NOT NULL)
+      OR (a.state IN ('cancelled', 'interrupted') AND EXISTS (SELECT 1 FROM comment_thread_repairs repair WHERE repair.key = c.key
+        AND NOT EXISTS (SELECT 1 FROM comment_reminders m JOIN comment_deliveries asked ON asked.id = m.delivery
+          WHERE m.key = c.key AND m.cancelled_at IS NULL AND asked.told_at >= repair.observed_at))))
     AND NOT EXISTS (SELECT 1 FROM comment_withdrawals w WHERE w.key = c.key)
     AND NOT EXISTS (SELECT 1 FROM comment_progress_requests q WHERE q.key = c.key
       AND (q.closed_at IS NULL OR (q.attempt = a.attempt AND q.outcome = 'not watched')))

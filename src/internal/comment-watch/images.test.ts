@@ -51,7 +51,7 @@ function setup(limit?: number) {
   let visible = false;
   const source: ICommentSource = {
     ...untitled, ...keptOpen, settings: [], id: 'example', maxPostBytes: Option.fromNullishOr(limit),
-    *newSince() { return { events: [], cursor: '', notes: [], watched: [], settles: [] }; },
+    *newSince() { return { events: [], cursor: '', notes: [], watched: [], settles: [], threads: [] }; },
     *showReceived() { return { changed: 0, failed: [] }; },
     *removeNotices() { return { removed: 0, failed: [] }; },
     *thread() { return posts; },
@@ -79,7 +79,7 @@ function setup(limit?: number) {
   const event: SourceEvent = { key, kind: 'comment', target: { kind: 'project', id: 'p' }, ref: '{}', post: 'comment', url: 'u',
     title: 'test', text: 'request', conversation: null, where: null, opening: null, acknowledgementLine: null };
   Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ before: false, event, conversation: 'thread' }],
-    settles: [], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
+    settles: [], threads: [], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
   const give = (text: string) => Effect.runSync(handOver({ sources: [source], store, tag: 'clanker', now })({ key, text }));
   const make = (id: string) => Effect.runPromise(Effect.result(postOnce({ sources: [source], store: new SqliteCommentStore(db, held, t3Only), now })(id)));
   return { store, event, posts, uploads, give, make, resume() { visible = true; seconds += 120; } };

@@ -11,7 +11,7 @@ import { describeFailure, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STE
 import { Effect, Option, pipe, Result, Schema } from 'effect';
 import { deliveryMessage, type DeliveryEvent } from '../message';
 import { isWorkerSource } from '../worker';
-import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
+import { ACKNOWLEDGEMENT, acknowledgementText } from '../protocol';
 import { isOrderKind, type SourceEvent } from '../source/interface';
 import { release, send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
@@ -24,10 +24,6 @@ export const DELIVER_WORKFLOW = 'Deliver comments';
 
 const Prepared = Schema.Struct({ delivery: Schema.NullOr(Schema.String), events: Schema.Finite, sentBack: Schema.Finite, waiting: Schema.Array(Schema.String) });
 const DeliverOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
-
-/** What an acknowledgement says: its words, and where the place can hide one, the line it is known by. */
-export const acknowledgementText = (input: { readonly event: Pick<SourceEvent, 'opening' | 'acknowledgementLine'>; readonly text: string; readonly tag: string }): string =>
-  [asAgents({ text: input.text, opening: input.event.opening, tag: input.tag }), ...(input.event.acknowledgementLine === null ? [] : [input.event.acknowledgementLine])].join('\n\n');
 
 export const defineDeliver = (deps: DispatchServices & {
   readonly platform: WorkflowPlatform<never>;

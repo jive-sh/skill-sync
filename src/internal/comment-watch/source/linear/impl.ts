@@ -1,8 +1,15 @@
-import { Effect, Schema } from 'effect';
+/**
+ * A Linear project's issues, as one source. Each top-level comment with its replies is one discussion, as Linear resolves
+ * them: settling one resolves its comment thread. A resolved thread takes no requests.
+ */
+import { Effect, Option, Schema } from 'effect';
 import { markdownImage, unavailableImages, type ImageProvider } from '../../images';
+import { missingWhereForbidden } from '../forbidden';
 import type { HttpApi } from '../http-api';
-import type { SourceFailure, ThreadPost } from '../interface';
-import { denied, incomplete, PageInfo, type Comment, type Member, type Membership, type Project, type Ticket } from './interface';
+import { Refused, type HistoryWindow, type ICommentSource, type Listing, type NoticePlace, type ReminderEvent, type SettleSignal, type Settled, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import type { TicketSettings } from '../ticket-watch';
+import { denied, incomplete, PageInfo, TicketComments, type Check, type Comment, type Discussion, type DiscussionState, type ITicketPlatform, type Member, type Membership, type Ticket } from '../tickets';
+import { untitled } from '../untitled';
 
 const service = 'Linear';
 const Identity = { viewer: Schema.Struct({ id: Schema.String }), organization: Schema.Struct({ id: Schema.String, urlKey: Schema.String }) };
@@ -47,13 +54,116 @@ const comment = (c: typeof Posted.Type, viewer: string): Comment => ({
   url: c.url, kind: 'comment', text: c.body, created: c.createdAt, thread: c.parent?.id ?? c.id, audience: 'issue',
 });
 
-export class LinearProject implements Project {
+/** ✅, by the name Linear gives it. */
+const SETTLES = 'white_check_mark';
+/** Comments one query asks about. */
+const COMMENTS_A_QUERY = 100;
+const States = Schema.Struct({ comments: Schema.Struct({ nodes: Schema.Array(Schema.Struct({
+  id: Schema.String, resolvedAt: Schema.NullOr(Schema.String),
+  reactions: Schema.Array(Schema.Struct({ id: Schema.String, emoji: Schema.String, createdAt: Schema.String, user: Schema.NullOr(Schema.Struct({ id: Schema.String })) })),
+})) }) });
+const Resolved = Schema.Struct({ commentResolve: Schema.Struct({ success: Schema.Boolean }) });
+const GraphQL = Schema.Struct({
+  errors: Schema.optionalKey(Schema.Array(Schema.Struct({ extensions: Schema.optionalKey(Schema.Struct({ type: Schema.optionalKey(Schema.String) })) }))),
+  data: Schema.optionalKey(Schema.Unknown),
+});
+
+/** An issue as read: what a reply to one of its comments, or an image in one, is bound to. */
+interface LinearTicket extends Ticket {
+  readonly issue: string;
+  readonly viewer: string;
+  readonly shared: boolean;
+  /** Each comment that starts a thread, by its id. */
+  readonly roots: ReadonlyMap<string, typeof Thread.Type>;
+}
+
+export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicket> {
+  readonly service = service;
   readonly namespace = 'linear';
-  constructor(private readonly link: URL, private readonly api: HttpApi, private readonly assets?: HttpApi) {}
+  readonly id: string;
+  readonly settings: ICommentSource['settings'];
+  readonly replyFormat = 'markdown';
+  readonly maxPostBytes = Option.none<number>();
+  readonly titleContext = untitled.titleContext;
+  readonly applyTitle = untitled.applyTitle;
+  private readonly link: URL;
+  private readonly api: HttpApi;
+  private readonly assets: HttpApi | undefined;
+  private readonly comments: TicketComments<LinearTicket>;
+
+  constructor(input: { readonly watch: TicketSettings; readonly tag: string; readonly api: HttpApi; readonly assets?: HttpApi }) {
+    const { watch, tag, api, assets } = input;
+    this.link = new URL(watch.link);
+    this.api = api;
+    this.assets = assets;
+    this.comments = new TicketComments({ watch, tag, platform: this });
+    this.id = this.comments.id;
+    this.settings = this.comments.settings;
+  }
+
+  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, history?: HistoryWindow): Effect.fn.Return<Listing, SourceFailure> {
+    return yield* this.comments.listing(cursor, history);
+  }
+
+  acceptsReminder(event: ReminderEvent) {
+    return this.comments.acceptsReminder(event);
+  }
+
+  *authorize(event: Pick<SourceEvent, 'ref' | 'target'>): Effect.fn.Return<void, SourceFailure> {
+    yield* this.comments.authorize(event);
+  }
+
+  *thread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
+    return (yield* this.comments.current(event)).posts;
+  }
+
+  /** Resolves the comment thread. Read again first: one resolved or gone already is left as it is. */
+  *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
+    const maybeFound = yield* this.comments.discussionNow(signal);
+    if (Option.isNone(maybeFound)) return { settled: 'the comment thread is gone already' };
+    const { ticket, post } = maybeFound.value;
+    if (ticket.roots.get(post.thread)?.resolvedAt !== null) return { settled: 'the comment thread was resolved already' };
+    const source = this;
+    const maybeMissing = yield* missingWhereForbidden(function* () {
+      const { commentResolve } = yield* source.request('mutation ResolveThread($id:String!) { commentResolve(id:$id) { success } }', { id: post.thread }, Resolved);
+      if (!commentResolve.success) return yield* Effect.fail(incomplete(service));
+    }, {
+      permission: "the write scope on this watch's Linear access token",
+      grant: 'authorize its Linear OAuth application again with the write scope and save the new token in ~/.jive/comment-watch-linear-token on the machine this watch runs on',
+    });
+    return Option.isSome(maybeMissing) ? { missing: maybeMissing.value } : { settled: 'resolved the comment thread' };
+  }
+
+  *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
+    return Option.flatMap(yield* this.comments.discussionNow(signal), ({ ticket, post }) =>
+      (ticket.roots.get(post.thread)?.resolvedAt === null ? Option.some({ ref: signal.ref, opening: null }) : Option.none()));
+  }
+
+  *showReceived() { return { changed: 0, failed: [] }; }
+  *removeNotices() { return { removed: 0, failed: [] }; }
+
+  *states(discussions: ReadonlyArray<Discussion<LinearTicket>>): Effect.fn.Return<ReadonlyMap<string, DiscussionState>, SourceFailure> {
+    const ids = [...new Set(discussions.flatMap(({ original, maybeDone }) => [original.thread, original.id, ...Option.toArray(maybeDone).map((done) => done.id)]))];
+    const now = new Map<string, (typeof States)['Type']['comments']['nodes'][number]>();
+    for (let at = 0; at < ids.length; at += COMMENTS_A_QUERY) {
+      const { comments } = yield* this.request(`query WatchThreads($ids:[ID!]!) {
+        comments(first:${COMMENTS_A_QUERY},filter:{id:{in:$ids}}) { nodes { id resolvedAt reactions { id emoji createdAt user { id } } } }
+      }`, { ids: ids.slice(at, at + COMMENTS_A_QUERY) }, States);
+      for (const node of comments.nodes) now.set(node.id, node);
+    }
+    const checksOn = (post: Comment): ReadonlyArray<Check> => (now.get(post.id)?.reactions ?? [])
+      .filter((r) => r.emoji === SETTLES).map((r) => ({ person: r.user?.id ?? r.id, created: r.createdAt }));
+    return new Map(discussions.map(({ id, original, maybeDone }) => [id, {
+      closed: now.get(original.thread)?.resolvedAt !== null,
+      checks: Option.some({ emoji: '✅', original: checksOn(original), done: Option.match(maybeDone, { onNone: () => [], onSome: checksOn }) }),
+    }]));
+  }
 
   private *request<A>(query: string, variables: object, schema: Schema.Codec<A, unknown>): Effect.fn.Return<A, SourceFailure> {
-    const { body } = yield* this.api.send({ method: 'POST', url: 'https://api.linear.app/graphql', body: { query, variables }, retry: false },
-      Schema.Struct({ errors: Schema.optionalKey(Schema.Array(Schema.Unknown)), data: Schema.Unknown }));
+    const { body } = yield* this.api.send({ method: 'POST', url: 'https://api.linear.app/graphql', body: { query, variables }, retry: false }, GraphQL);
+    if (body.errors?.some((e) => e.extensions?.type === 'forbidden')) {
+      return yield* Effect.fail(new Refused({ service, status: 403, reason: 'Linear answered with an error of type forbidden', plain: "the signed-in account isn't allowed to" }));
+    }
     if (body.errors?.length) return yield* Effect.fail(incomplete(service));
     return yield* Effect.mapError(Schema.decodeUnknownEffect(schema)(body.data), () => incomplete(service));
   }
@@ -102,7 +212,7 @@ export class LinearProject implements Project {
     }
   }
 
-  *ticket(member: Member, membership: Membership): Effect.fn.Return<Ticket, SourceFailure> {
+  *ticket(member: Member, membership: Membership): Effect.fn.Return<LinearTicket, SourceFailure> {
     const rows: Array<typeof Thread.Type> = [];
     const seen = new Set<string>();
     let after: string | null = null;
@@ -120,7 +230,7 @@ export class LinearProject implements Project {
       const { hasNextPage, endCursor } = issue.comments.pageInfo;
       if (!hasNextPage) {
         // An external sync can forward a reply beyond the Linear issue. Never fall back to an unthreaded comment.
-        const roots = new Map(rows.filter((c) => !c.parent && !c.resolvedAt && !c.externalThread && !c.syncedWith?.length).map((c) => [c.id, c]));
+        const roots = new Map(rows.filter((c) => !c.parent && !c.externalThread && !c.syncedWith?.length).map((c) => [c.id, c]));
         const comments = rows.flatMap((row): Comment[] => {
           const root = roots.get(row.parent?.id ?? row.id);
           if (!root || row.externalThread || row.syncedWith?.length || row.documentContentId !== root.documentContentId ||
@@ -129,8 +239,8 @@ export class LinearProject implements Project {
         });
         const joinedAt = yield* this.latestMove(member.id, membership.project);
         return { ...(joinedAt === undefined ? {} : { joinedAt }), title: `${issue.identifier} ${issue.title}`, description: issue.description ?? '', comments,
-          images: original => this.images(issue.sharedAccess.isShared || !!original.location || !!roots.get(original.thread)?.documentContentId),
-          post: (original, text) => this.reply({ issue: issue.id, viewer: viewer.id, original, text, document: roots.get(original.thread)!.documentContentId }) };
+          takesRequests: (c) => roots.get(c.thread)?.resolvedAt === null,
+          issue: issue.id, viewer: viewer.id, shared: issue.sharedAccess.isShared, roots };
       }
       if (!endCursor || seen.has(endCursor)) return yield* Effect.fail(incomplete(service));
       seen.add(endCursor);
@@ -138,10 +248,11 @@ export class LinearProject implements Project {
     }
   }
 
-  private *images(shared: boolean): Effect.fn.Return<ImageProvider, SourceFailure> {
+  *images(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
+    const { ticket: { shared, roots }, post } = yield* this.comments.current(event);
     const project = this;
     const assets = this.assets;
-    if (!assets || shared) return yield* Effect.fail(unavailableImages('Linear images need an unshared issue and private Linear storage.'));
+    if (!assets || shared || post.location || roots.get(post.thread)?.documentContentId) return yield* Effect.fail(unavailableImages('Linear images need an unshared issue and private Linear storage.'));
     return {
       *upload(image, receipt) {
         if (receipt.previous) {
@@ -175,14 +286,16 @@ export class LinearProject implements Project {
     };
   }
 
-  private *reply(input: { issue: string; viewer: string; original: Comment; text: string; document: string | null }): Effect.fn.Return<ThreadPost, SourceFailure> {
-    const parent = input.document ? { documentContentId: input.document } : { issueId: input.issue };
+  *reply(event: Pick<SourceEvent, 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
+    const { ticket: { issue, viewer, roots }, post } = yield* this.comments.current(event);
+    const document = roots.get(post.thread)!.documentContentId;
+    const parent = document ? { documentContentId: document } : { issueId: issue };
     const { commentCreate } = yield* this.request(`mutation WatchReply($input:CommentCreateInput!) {
       commentCreate(input:$input) { success comment { ${postedFields} } }
-    }`, { input: { ...parent, parentId: input.original.thread, body: input.text } }, Made);
+    }`, { input: { ...parent, parentId: post.thread, body: text } }, Made);
     const made = commentCreate.comment;
-    if (!commentCreate.success || made.parent?.id !== input.original.thread || made.user?.id !== input.viewer ||
-      (input.document ? made.documentContentId !== input.document : made.issueId !== input.issue)) return yield* Effect.fail(incomplete(service));
-    return comment(made, input.viewer);
+    if (!commentCreate.success || made.parent?.id !== post.thread || made.user?.id !== viewer ||
+      (document ? made.documentContentId !== document : made.issueId !== issue)) return yield* Effect.fail(incomplete(service));
+    return comment(made, viewer);
   }
 }

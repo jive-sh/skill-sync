@@ -10,11 +10,11 @@ import { Effect, Option, Result, Schema } from 'effect';
 import { created, ordinaryRequest, type Pickup } from '../../notice';
 import { positioned, unavailableImages, type ImageProvider, type UploadedImage } from '../../images';
 import { keyOf } from '../../key';
-import { isAgents, isForTheAgent } from '../../protocol';
+import { AGENT_PREFIX, isAgents, isForTheAgent } from '../../protocol';
 import { settleSignals } from '../../settlement';
-import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } from '../../verdicts';
+import { approvals, newestPlan, readConversation, VERDICT_KIND, type Reaction, type Reading, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
 import { missingWhereForbidden } from '../forbidden';
 import { KEPT_OPEN, keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
@@ -57,7 +57,11 @@ const conversationOf = (input: { readonly page: string; readonly thread: PageThr
 /** Whether an agent wrote a post: one starting with 🤖, with this watch's colon or without it. */
 const isAgentsHere = (text: string): boolean => isAgents(text) || text.trimStart().startsWith('🤖');
 
+/** What a reading is on its page: the post it is, or for a reaction, the plan and its verdict, the same however often it is given again. */
+const eventOf = (reading: Reading<PagePost>): string => (reading.kind === 'reaction verdict' ? `${reading.plan.id}/${reading.verdict}` : reading.post.id);
+
 interface ReadPage { readonly page: string; readonly meta: PageMeta; readonly threads: ReadonlyArray<PageThread> }
+interface FoundThread { readonly ref: (typeof Ref)['Type']; readonly meta: PageMeta; readonly thread: PageThread }
 
 export class ConfluencePageSource implements ICommentSource {
   readonly id: string;
@@ -97,35 +101,49 @@ export class ConfluencePageSource implements ICommentSource {
 
     const events: Listed[] = [];
     const settles: SettleSignal[] = [];
+    const snapshots: ThreadSnapshot[] = [];
     for (const { page, meta, threads } of read) {
       const project = this.set.pages.find((p) => p.page === page)!.project;
-      const open = threads.filter((t) => !t.resolved);
       // Only the newest plan's reactions can decide anything (`verdicts.ts`).
-      const plans = open.flatMap((thread) => {
+      const plans = threads.filter((t) => !t.resolved).flatMap((thread) => {
         const plan = newestPlan(this.said({ posts: thread.posts, me }));
         return plan === undefined ? [] : [plan.id];
       });
       const reactions = plans.length === 0 ? new Map<string, ReadonlyArray<Reaction>>() : yield* this.verdictReactionsOn({ page, posts: plans });
-      for (const thread of open) {
+      for (const thread of threads) {
         const conversation = conversationOf({ page, thread });
         const common = {
           title: meta.title, where: thread.where, ref: JSON.stringify({ page, root: thread.root, location: thread.location } satisfies (typeof Ref)['Type']),
           target: { kind: 'project' as const, id: project }, opening: null, acknowledgementLine: null,
         };
         const said = this.said({ posts: thread.posts, me }).map((s) => ({ ...s, reactions: reactions.get(s.post.id) ?? [] }));
+        const readings = readConversation({ posts: said, tag: this.set.tag });
+        const approved = new Map(approvals(readings).map((r) => [r.plan, this.eventKey({ page, reading: r })] as const));
+        snapshots.push({
+          discussion: conversation, conversation, ref: common.ref,
+          // Nothing resolves a footer discussion, and this watch resolves no inline comment of a draft (`settle`).
+          closed: thread.resolved || thread.location === 'footer' || isDraft(meta),
+          posts: thread.posts.map((post) => {
+            const approvalKey = approved.get(post);
+            const shown = this.threadPost({ post, me });
+            // An answer of `@ozyman42/confluence-review-loop` has no colon after its 🤖.
+            return { ...shown, ...(isAgentsHere(post.text) && !isAgents(post.text) ? { text: post.text.replace('🤖', AGENT_PREFIX) } : {}), ...(approvalKey === undefined ? {} : { approvalKey }) };
+          }),
+        });
+        // Nothing in a thread someone resolved is taken as a request.
+        if (thread.resolved) continue;
         // A thread is one discussion. Reactions are no fact here until the reaction query is shown to give how many people
         // left each: it says only whether this account did.
         if (said.length > 0) settles.push(...settleSignals({
           facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none() },
           source: this.id, discussion: conversation, conversation, ref: common.ref, target: common.target, url: said[0]!.post.link, idOf: (post) => post.id,
         }));
-        for (const reading of readConversation({ posts: said, tag: this.set.tag })) {
+        for (const reading of readings) {
           if (reading.kind === 'reaction verdict') {
             const { plan } = reading;
-            // Taken back and given again, it is the same verdict on the same plan.
-            const id = `${plan.id}/${reading.verdict}`;
+            const id = eventOf(reading);
             events.push({ before: !was.pages.includes(page), conversation, event: {
-              ...common, key: keyOf({ of: this.id, id: `${page}/${id}` }), post: id, kind: VERDICT_KIND[reading.verdict], text: plan.text, url: plan.link,
+              ...common, key: this.eventKey({ page, reading }), post: id, kind: VERDICT_KIND[reading.verdict], text: plan.text, url: plan.link,
               conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(plan) + 1), me }),
             } });
             continue;
@@ -133,7 +151,7 @@ export class ConfluencePageSource implements ICommentSource {
           const { post } = reading;
           const plan = reading.kind === 'reply verdict' ? reading.plan : undefined;
           events.push({ before: !was.pages.includes(page), conversation, event: {
-            ...common, key: keyOf({ of: this.id, id: `${page}/${post.id}` }), post: post.id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment',
+            ...common, key: this.eventKey({ page, reading }), post: post.id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment',
             text: (plan ?? post).text, url: post.link, conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(post) + 1), me }),
             ...(reading.kind === 'comment' ? feedbackFields({ words: post.text, tag: this.set.tag, pendingPlan: Option.map(reading.pendingPlan, (pending) => pending.text) }) : {}),
           } });
@@ -146,6 +164,7 @@ export class ConfluencePageSource implements ICommentSource {
     return {
       events,
       settles,
+      threads: snapshots,
       // A page that could not be read was not read: what is on it when it can be is from before.
       cursor: pickup ? Option.getOrThrow(cursor) : JSON.stringify({ pages: this.set.pages.map((p) => p.page).filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
       watched: [this.place(entries)],
@@ -169,7 +188,7 @@ export class ConfluencePageSource implements ICommentSource {
       const looked = threads.filter((t) => !t.resolved).flatMap((thread) => readConversation({ posts: this.said({ posts: thread.posts, me }), tag: this.set.tag }).flatMap((reading) => {
         if (reading.kind !== 'comment') return [];
         const { post } = reading;
-        const key = keyOf({ of: this.id, id: `${page}/${post.id}` });
+        const key = this.eventKey({ page, reading });
         const state = desired(key);
         return state === 'ignore' ? [] : [{ post, key, wanted: state === 'show' }];
       }));
@@ -196,7 +215,17 @@ export class ConfluencePageSource implements ICommentSource {
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
     const { thread } = yield* this.threadOf(event);
     const me = yield* this.me();
-    return thread.posts.map((p) => ({ post: p.id, ...(p.files ? { files: p.files } : {}), author: p.authorId === me ? 'this account' : this.names.get(p.authorId) ?? 'someone', text: p.text, url: p.link, mine: p.authorId === me }));
+    return thread.posts.map((post) => this.threadPost({ post, me }));
+  }
+
+  private threadPost({ post, me }: { readonly post: PagePost; readonly me: string }): ThreadPost {
+    const mine = post.authorId === me;
+    return { post: post.id, ...(post.files ? { files: post.files } : {}), author: mine ? 'this account' : this.names.get(post.authorId) ?? 'someone', text: post.text, url: post.link, mine };
+  }
+
+  /** The key of the event a reading of a page's comments is. */
+  private eventKey({ page, reading }: { readonly page: string; readonly reading: Reading<PagePost> }): string {
+    return keyOf({ of: this.id, id: `${page}/${eventOf(reading)}` });
   }
 
   /** Confluence posts nothing of its own when a comment is answered. */
@@ -207,10 +236,12 @@ export class ConfluencePageSource implements ICommentSource {
   /**
    * Resolves an inline comment a COMPLETE was given in, through REST v2's update of it. A footer discussion has nothing to
    * resolve, so it is only marked settled, and so is a draft's inline comment, which the watch writes on through the editor's
-   * GraphQL alone. Read again first: one resolved already is left as it is.
+   * GraphQL alone. Read again first: one resolved or gone already is left as it is.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
-    const { ref, meta, thread } = yield* this.threadOf(signal);
+    const maybeFound = yield* this.findThread(signal);
+    if (Option.isNone(maybeFound)) return { settled: 'the comment is gone already' };
+    const { ref, meta, thread } = maybeFound.value;
     if (thread.resolved) return { settled: 'the inline comment was resolved already' };
     if (ref.location === 'footer') return yield* keptOpen.settle(signal);
     if (isDraft(meta)) return { settled: `${KEPT_OPEN}: the page is an unpublished draft, whose inline comments this watch does not resolve` };
@@ -224,10 +255,9 @@ export class ConfluencePageSource implements ICommentSource {
     return Option.isSome(maybeMissing) ? { missing: maybeMissing.value } : { settled: 'resolved the inline comment' };
   }
 
-  /** The comment's own thread, but where it is resolved: a reply would add to a closed one. */
+  /** The comment's own thread, but where it is resolved, since a reply would add to a closed one, or gone. */
   *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
-    const { thread } = yield* this.threadOf(signal);
-    return thread.resolved ? Option.none() : Option.some({ ref: signal.ref, opening: null });
+    return Option.flatMap(yield* this.findThread(signal), ({ thread }) => (thread.resolved ? Option.none() : Option.some({ ref: signal.ref, opening: null })));
   }
 
   *images(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
@@ -383,12 +413,22 @@ export class ConfluencePageSource implements ICommentSource {
     return all;
   }
 
-  private *threadOf(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<{ readonly ref: (typeof Ref)['Type']; readonly meta: PageMeta; readonly thread: PageThread }, SourceFailure> {
+  /** The thread an event or signal is on, as the page has it now; none where the page or the comment is gone. */
+  private *findThread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<Option.Option<FoundThread>, SourceFailure> {
     const ref = yield* this.refOf(event);
-    const meta = yield* this.existingPage(ref.page);
+    const maybeMeta = yield* this.pageMeta(ref.page);
+    if (Option.isNone(maybeMeta)) return Option.none();
+    const meta = maybeMeta.value;
     const thread = (yield* this.threads({ page: ref.page, meta })).find((t) => t.root === ref.root && t.location === ref.location);
-    if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `comment ${ref.root} is no longer on page ${ref.page}`, status: null, plain: 'the comment is no longer on the page' }));
-    return { ref, meta, thread };
+    return thread === undefined ? Option.none() : Option.some({ ref, meta, thread });
+  }
+
+  private *threadOf(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<FoundThread, SourceFailure> {
+    const maybeFound = yield* this.findThread(event);
+    if (Option.isSome(maybeFound)) return maybeFound.value;
+    const ref = yield* this.refOf(event);
+    yield* this.existingPage(ref.page);
+    return yield* Effect.fail(new Refused({ service: SERVICE, reason: `comment ${ref.root} is no longer on page ${ref.page}`, status: null, plain: 'the comment is no longer on the page' }));
   }
 
   private *replyOnPublished(input: { readonly images?: ReadonlyArray<UploadedImage>; readonly ref: (typeof Ref)['Type']; readonly text: string }): Effect.fn.Return<string, SourceFailure> {

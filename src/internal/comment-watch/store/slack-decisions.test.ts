@@ -112,7 +112,7 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
       url: 'https://example.invalid', title: '', text: plan, where: null, conversation: null, opening: null, acknowledgementLine: null,
     });
     const listing = (events: SourceEvent[]): Listing => ({
-      cursor: '1', notes: [], watched: [], settles: [], events: events.map(event => ({ event, before: false, conversation: 'thread' })),
+      cursor: '1', notes: [], watched: [], settles: [], threads: [], events: events.map(event => ({ event, before: false, conversation: 'thread' })),
     });
     const polled = verdict('polled', 'plan approved', { message: '3' });
     await run(() => store.take({ source: 'slack', at: 1, classify: () => 'queued', listing: listing([polled]) }));

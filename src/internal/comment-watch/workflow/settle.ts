@@ -6,9 +6,8 @@
  * no more of it. One the source refuses leaves the discussion open. One it lacks a permission for leaves it open too, and the
  * workflow posts there which permission is missing and how to give it. A signal given after that tries again.
  *
- * A comment in a settled discussion gets the watch's own fixed reply (`find.ts`), and once that is posted a signal to settle
- * it again: the source settles it once more the same way, since the reply may have reopened it (a Doc's comment). That never
- * counts as the discussion's settlement, and is not announced again.
+ * A discussion its place still shows open after that is settled again on each poll (`reconcile.ts`), by the same signal: a
+ * reply or a person reopened it. It is not announced again.
  */
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
@@ -45,7 +44,7 @@ export const defineSettle = (deps: {
   });
   const check = defineStep({
     name: 'Check work', runs: 'deterministic', at,
-    description: 'Checks that the discussion is not settled already, unless the signal settles it again after the watch answered a comment there.',
+    description: 'Checks that no other signal settled the discussion.',
     success: Checked, reason: (checked) => checked.why,
   });
   const announce = defineStep({
@@ -64,9 +63,8 @@ export const defineSettle = (deps: {
   const postNotice = postSettlementNotice({ settlements, tag: deps.tag, now: deps.now });
   const sourceOf = (signal: KeptSignal) => Option.fromNullishOr(deps.sources.find((s) => s.id === signal.source));
 
-  /** Why a signal settles nothing: its discussion was settled by another; none where it settles it, or settles it again. */
+  /** Why a signal settles nothing: its discussion was settled by another; none where it settles it. */
   const keptOpen = (signal: KeptSignal) => Effect.gen(function* () {
-    if (signal.again) return Option.none<string>();
     const maybeSettled = Option.map(yield* settlements.settledBy(signal), (outcome) => `already settled: ${outcome}`);
     return Option.isSome(maybeSettled) ? maybeSettled : yield* settlements.leftOpenWith(signal);
   });
@@ -88,7 +86,6 @@ export const defineSettle = (deps: {
     const maybeSignal = yield* settlements.get(key, deps.now());
     if (Option.isNone(maybeSignal)) return ACTED_ON;
     const signal = maybeSignal.value;
-    if (signal.again) return 'not posted: the discussion is only settled again';
     if (signal.begun) return 'not posted: its source is settling it already';
     const maybeSource = sourceOf(signal);
     if (Option.isNone(maybeSource)) return 'not posted: this machine no longer watches it';
@@ -140,7 +137,7 @@ export const defineSettle = (deps: {
   });
 
   const workflow = defineWorkflow<typeof Outcome.Type>({
-    at, item: 'discussion', finishedWord: 'settled', description: 'Settles each discussion a person signals is finished, once, and again after the watch answers a comment there. It says in the discussion that it is being resolved, or which permission is missing.',
+    at, item: 'discussion', finishedWord: 'settled', description: 'Settles each discussion a person signals is finished, and again while its place still shows it open. It says in the discussion that it is being resolved, or which permission is missing.',
     steps: () => [pick, check, announce, settle, explain], fedBy: [FIND_WORKFLOW], picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'settle signals', items: yield* settlements.pending(deps.now()) }], waits: [] };
@@ -150,8 +147,8 @@ export const defineSettle = (deps: {
       { from: RUN_STARTS, to: pick.name, when: 'a settle signal was found' },
       { from: pick.name, to: RUN_ENDS, when: 'nothing pending' },
       { from: pick.name, to: check.name, when: 'a signal picked' },
-      { from: check.name, to: RUN_ENDS, when: 'settled already' },
-      { from: check.name, to: announce.name, when: 'not settled yet, or to settle again' },
+      { from: check.name, to: RUN_ENDS, when: 'settled by another signal' },
+      { from: check.name, to: announce.name, when: 'not settled by another signal' },
       { from: announce.name, to: settle.name, when: 'posted, or the discussion takes no post' },
       { from: settle.name, to: RUN_ENDS, when: 'settled, left open or refused' },
       { from: settle.name, to: explain.name, when: 'a permission is missing' },

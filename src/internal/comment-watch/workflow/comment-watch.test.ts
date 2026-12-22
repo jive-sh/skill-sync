@@ -1,4 +1,4 @@
-import { FakeProject } from "../source/project/github.test";
+import { FakeProject } from "../source/github-projects/github-projects.test";
 /**
  * Find, Deliver and Post on the real engine and platform storage in a scratch folder, over fakes of each service: the same
  * tests for every kind of place. A restart is a second service on the same folder.
@@ -14,8 +14,7 @@ import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
 import { keyOf } from '../key';
 import { acknowledgementLine, RESOLVING, SETTLED_REPLY } from '../protocol';
-import { IN_SETTLED_DISCUSSION } from './post';
-import { handOver } from '../replies';
+import { handOver, IN_SETTLED_DISCUSSION } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
 import { experimentVariants, FIND_EVERY_SECONDS, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
 import { WriterError, type InferenceSubscription } from '../../writer/interface';
@@ -1739,7 +1738,7 @@ test.each([false, true])('confirmed Slack replies clear only the bot receipt bef
 }, 60000);
 
 for (const { name, make } of PLACES) {
-  test(`${name}: a comment in a settled discussion gets the watch's one fixed reply, wakes no agent, and the discussion is settled again`, async () => {
+  test(`${name}: each unanswered comment in a settled discussion gets the watch's fixed reply once, and wakes no agent`, async () => {
     const place = make();
     const folder = folderFor();
     const t3 = new FakeT3();
@@ -1756,31 +1755,30 @@ for (const { name, make } of PLACES) {
     place.post('make a logo', 'clanker COMPLETE');
     await find(folder, watch);
     await settleAll(folder, watch);
-    expect(rows(folder, 'SELECT said, settled, again FROM comment_settle_signals')).toEqual([{ said: 'clanker COMPLETE', settled: 1, again: 0 }]);
+    const settled = [{ said: 'clanker COMPLETE', settled: 1, finished: 1 }];
+    const signalsOf = () => rows(folder, 'SELECT said, settled, finished_at IS NOT NULL AS finished FROM comment_settle_signals');
+    expect(signalsOf()).toEqual(settled);
+    // The reply waits for the discussion to be settled, and is tried again a turn later.
+    ahead += FIND_EVERY_SECONDS + 1;
+    await post(watch);
+    expect(place.holding(SETTLED_REPLY)).toEqual([`🤖: ${SETTLED_REPLY}`]);
     place.later();
     place.reply('make a logo', 'and a favicon too');
     await find(folder, watch);
     await post(watch);
     expect(t3.woken).toHaveLength(1);
-    expect(place.holding(SETTLED_REPLY)).toEqual([`🤖: ${SETTLED_REPLY}`]);
-    expect(rows(folder, "SELECT found, delivery IS NULL AS undelivered FROM comments WHERE found = 'settled'")).toEqual([{ found: 'settled', undelivered: 1 }]);
-    await settleAll(folder, watch);
-    expect(rows(folder, 'SELECT said, settled, again, outcome IS NOT NULL AS acted FROM comment_settle_signals ORDER BY rowid')).toEqual([
-      { said: 'clanker COMPLETE', settled: 1, again: 0, acted: 1 },
-      { said: 'a comment after the discussion was settled', settled: 0, again: 1, acted: 1 },
-    ]);
-    // Found, posted and settled again, and after a restart, it is answered once and settled again once.
+    expect(place.holding(SETTLED_REPLY)).toHaveLength(2);
+    expect(rows(folder, "SELECT delivery IS NULL AS undelivered FROM comments WHERE found = 'settled' ORDER BY rowid")).toEqual([{ undelivered: 0 }, { undelivered: 1 }]);
+    // Read again, and after a restart, neither is answered again, and the discussion its place shows closed is not settled again.
     await find(folder, watch);
     await post(watch);
-    await settleAll(folder, watch);
+    expect(signalsOf()).toEqual(settled);
     await stop(watch);
     const next = await start();
     await find(folder, next);
     await post(next);
-    await settleAll(folder, next);
-    expect(place.holding(SETTLED_REPLY)).toHaveLength(1);
-    expect(rows(folder, 'SELECT COUNT(*) AS n FROM comment_settle_signals')).toEqual([{ n: 2 }]);
-    // A discussion settled again is not said to be resolved again.
+    expect(place.holding(SETTLED_REPLY)).toHaveLength(2);
+    expect(signalsOf()).toEqual(settled);
     expect(place.holding(RESOLVING)).toEqual([`🤖: ${RESOLVING}`]);
     // The watch's own words: no agent, no style check, no footer.
     expect(t3.woken).toHaveLength(1);
@@ -1887,7 +1885,7 @@ for (const { name, make } of PLACES) {
     await settleAll(folder, watch);
     expect(signals(folder).at(-1)).toEqual({ settled: 1, finished: 1 });
     expect(place.holding('I can’t resolve this conversation')).toHaveLength(1);
-    expect(place.holding(RESOLVING)).toEqual([NOTICE, NOTICE]);
+    expect(place.holding(RESOLVING)).toEqual([NOTICE]);
   }, 60_000);
 
   test(`${name}: a comment read in the same pass as the COMPLETE reaches no agent, and gets the fixed reply once the discussion is settled`, async () => {
@@ -1905,9 +1903,7 @@ for (const { name, make } of PLACES) {
     await post(watch);
     expect(settledReplies(place)).toEqual([`🤖: ${SETTLED_REPLY}`]);
     await settleAll(folder, watch);
-    expect(rows(folder, 'SELECT said, settled FROM comment_settle_signals ORDER BY rowid')).toEqual([
-      { said: 'clanker COMPLETE', settled: 1 }, { said: 'a comment after the discussion was settled', settled: 0 },
-    ]);
+    expect(rows(folder, 'SELECT said, settled FROM comment_settle_signals')).toEqual([{ said: 'clanker COMPLETE', settled: 1 }]);
     expect(t3.woken).toEqual([]);
   }, 60_000);
 
@@ -2057,22 +2053,45 @@ test('a Slack thread the bot was called into midway stays open once settled: its
   expect(slack.messages.some((m) => m.ts === root)).toBeTrue();
 }, 60_000);
 
-test('a Doc comment the fixed reply reopened is resolved again', async () => {
-  const place = docPlace();
+test.each([
+  { name: 'a Google Doc', make: () => {
+    const place = docPlace();
+    return { place, reopen: () => { for (const thread of place.doc.threads) thread.status = 'OPEN'; }, isOpen: () => place.doc.threads.some((thread) => thread.status !== 'RESOLVED') };
+  } },
+  { name: 'pull requests', make: () => {
+    const place = pullsPlace();
+    return { place, reopen: () => { place.github.resolved.clear(); }, isOpen: () => place.github.resolved.size === 0 };
+  } },
+])('$name: a settled discussion that is open again is resolved on the next poll without a second notice, and one that is resolved is left alone', async ({ make }) => {
+  const { place, reopen, isOpen } = make();
   const folder = folderFor();
-  const watch = await watchOn({ folder, sources: [place.source()], told: new FakeT3() });
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [place.source()] });
+  const watch = await start();
+  await find(folder, watch);
+  place.later();
   place.comment('make a logo');
   place.post('make a logo', 'clanker COMPLETE');
   await find(folder, watch);
   await settleAll(folder, watch);
-  const [thread] = place.doc.threads;
-  expect(thread).toMatchObject({ status: 'RESOLVED' });
-  place.reply('make a logo', 'and a favicon too');
-  thread!.status = 'OPEN';
-  await find(folder, watch);
+  ahead += FIND_EVERY_SECONDS + 1;
   await post(watch);
-  expect(place.holding(SETTLED_REPLY)).toHaveLength(1);
+  const settling = async () => (await Promise.all(place.service.requests.map((request) => place.isSettling(request)))).filter(Boolean).length;
+  const signals = [{ said: 'clanker COMPLETE', settled: 1, finished: 1 }];
+  const kept = () => rows(folder, 'SELECT said, settled, finished_at IS NOT NULL AS finished FROM comment_settle_signals');
+  expect([isOpen(), await settling()]).toEqual([false, 1]);
+  await find(folder, watch);
   await settleAll(folder, watch);
-  expect(thread).toMatchObject({ status: 'RESOLVED' });
+  expect(await settling()).toBe(1);
+  reopen();
+  await find(folder, watch);
+  expect(kept()).toEqual([{ ...signals[0]!, finished: 0 }]);
+  await stop(watch);
+  const restarted = await start();
+  await settleAll(folder, restarted);
+  expect([isOpen(), await settling(), kept()]).toEqual([false, 2, signals]);
+  await find(folder, restarted);
+  await settleAll(folder, restarted);
+  expect(await settling()).toBe(2);
+  expect(place.holding(RESOLVING)).toEqual([`🤖: ${RESOLVING}`]);
 }, 60_000);
-

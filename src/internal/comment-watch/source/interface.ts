@@ -166,11 +166,14 @@ export interface NoticePlace { readonly ref: string; readonly opening: string | 
 /**
  * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reports the facts `settlement.ts` reads
  * signals from, and carries out a settle. What settling changes (a thread closed, a comment resolved, nothing but the watch's
- * record) is each source's own behaviour. The workflow calls it again after it answers a comment on a settled thread, so a
- * place where that answer reopens the thread ends settled. The workflow, not the source, posts what it says about settling.
+ * record) is each source's own behaviour. The workflow calls it again whenever a listing shows a settled discussion that is
+ * not closed (`ThreadSnapshot.closed`). The workflow, not the source, posts what it says about settling.
  */
 export interface IConversationSettlement {
-  /** Settles the discussion a signal is for, whether or not it is settled already; or says why it can't now. */
+  /**
+   * Settles the discussion a signal is for, or says why it can't now. It reads the place again before it changes anything: a
+   * discussion already closed or gone is settled, and nothing is written.
+   */
   settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure>;
   /**
    * Where the workflow posts in the discussion about settling it: none where it is closed already, since a post would reopen
@@ -181,8 +184,8 @@ export interface IConversationSettlement {
 
 /** What a source found. It may give an event again, and gives each until its place no longer holds it: the store takes each once. */
 export interface Listing {
-  /** Complete, ordered thread snapshots. An omitted thread says nothing about its state. */
-  readonly observedThreads?: readonly ObservedThread[];
+  /** Each thread it read whole, as it is now. A thread left out says nothing about its state. */
+  readonly threads: ReadonlyArray<ThreadSnapshot>;
   readonly events: ReadonlyArray<Listed>;
   /** Each settle signal it read, given again on later listings like an event: the store takes each once. */
   readonly settles: ReadonlyArray<SettleSignal>;
@@ -201,13 +204,25 @@ export interface ReplyPart {
   readonly url: string;
 }
 
-export interface ObservedThread {
+/**
+ * A thread as one read found it: what its platform shows, and nothing about what is answered or due, which the workflow
+ * judges the same way on every source (`workflow/reconcile.ts`).
+ */
+export interface ThreadSnapshot {
+  /** The discussion it is, as a settle signal names it (`SettleSignal.discussion`). */
+  readonly discussion: string;
+  /** The conversation its events are in (`Listed.conversation`). */
   readonly conversation: string;
-  readonly posts: readonly ThreadPost[];
+  /** What its source needs to settle the discussion as it is now (`SettleSignal.ref`). */
+  readonly ref: string;
+  /** Every post, oldest first. */
+  readonly posts: ReadonlyArray<ThreadPost>;
+  /** Settling it would change nothing on the platform: it is resolved there, or it is of a kind that can't be closed. */
+  readonly closed: boolean;
 }
 
 export interface ThreadPost extends ReplyPart {
-  /** The decision that still applies to this exact plan, if confirmed by this read. */
+  /** The key of the approval (`SourceEvent.key`) that stands for this plan as this read shows it. */
   readonly approvalKey?: string;
   readonly author: string;
   /** Individually addressable messages, where the service splits a reply. */

@@ -98,6 +98,36 @@ test('a resolved thread is never answered', async () => {
   expect(fresh(await list(source, first.cursor), first)).toEqual([]);
 });
 
+test("each thread is given whole on every read: a published page's inline thread is open until it is resolved and again once it is reopened, a footer thread and a draft's are closed", async () => {
+  const { site, source } = make();
+  site.pages.get(DRAFT)!.status = 'current';
+  const first = await list(source, null);
+  const root = site.post({ page: DRAFT, author: SOMEONE, text: '@clanker rename it', selection: 'the text' });
+  const plan = site.post({ page: DRAFT, parent: root, text: '🤖: **Plan**\n- I will rename it.' });
+  const approved = site.post({ page: DRAFT, parent: root, author: SOMEONE, text: 'clanker APPROVED' });
+  const footer = site.post({ page: DRAFT, location: 'footer', text: '@clanker summarize this page' });
+  const threadOf = (listing: Listing, conversation: string) => listing.threads.filter((t) => t.conversation === conversation);
+  const inline = `${DRAFT}/inline/${root}`;
+  const read = await list(source, first.cursor);
+  const [thread, ...others] = threadOf(read, inline);
+  expect(others).toEqual([]);
+  expect(thread).toMatchObject({ discussion: inline, ref: JSON.stringify({ page: DRAFT, root, location: 'inline' }), closed: false });
+  expect(thread!.posts.map(({ post, mine, text, approvalKey }) => ({ post, mine, text, approvalKey }))).toEqual([
+    { post: root, mine: false, text: '@clanker rename it', approvalKey: undefined },
+    { post: plan, mine: true, text: '🤖: **Plan**\n- I will rename it.', approvalKey: read.events.find((e) => e.event.kind === 'plan approved')!.event.key },
+    { post: approved, mine: false, text: 'clanker APPROVED', approvalKey: undefined },
+  ]);
+  expect(threadOf(read, `${DRAFT}/footer/${footer}`).map((t) => t.closed)).toEqual([true]);
+  const closed = async () => threadOf(await list(source, read.cursor), inline).map((t) => t.closed);
+  expect(await closed()).toEqual([false]);
+  site.comment(root)!.resolution = 'resolved';
+  expect(await closed()).toEqual([true]);
+  site.comment(root)!.resolution = 'reopened';
+  expect(await closed()).toEqual([false]);
+  site.pages.get(DRAFT)!.status = 'draft';
+  expect(await closed()).toEqual([true]);
+});
+
 test('footer comments are read and answered like inline ones', async () => {
   const { site, source } = make();
   const first = await list(source, null);

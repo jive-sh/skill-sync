@@ -118,13 +118,9 @@ export interface SentBack {
 
 type Taken = Pick<ICommentSource, 'id' | 'settings'>;
 
-/**
- * A settle signal as the watch keeps it: with the source that gave it, and whether it settles its discussion again after the
- * watch answered a comment there (`again`), which never counts as the discussion's settlement.
- */
+/** A settle signal as the watch keeps it, with the source that gave it. */
 export interface KeptSignal extends SettleSignal {
   readonly source: string;
-  readonly again: boolean;
   /** Its source has confirmed a change towards settling the discussion already (`ISettlements.advance`). */
   readonly begun: boolean;
 }
@@ -142,7 +138,7 @@ export interface KeptNotice {
 interface NoticeOf { readonly key: string; readonly notice: SettlementNotice }
 
 export interface ISettlements {
-  /** What became so far of a notice about a signal, which is posted once per signal. */
+  /** What became so far of a notice about a signal. That its discussion is being resolved is said once, whatever signals it gets and however often it is settled. */
   noticeOf(input: NoticeOf): Effect.fn.Return<KeptNotice, WatchStoreError>;
   /** Kept before a notice is sent, so one whose answer is lost is found again instead of posted twice. */
   recordNoticeTried(input: NoticeOf & { readonly thereBefore: ReadonlyArray<string>; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
@@ -172,13 +168,13 @@ export interface ISettlements {
   /** Whether the discussion of the event found as `key` has a signal to settle it that is not acted on yet. */
   isSettling(key: string): boolean;
   /**
-   * After the watch's fixed reply to a comment in a settled discussion was posted, keeps a signal to settle that discussion
-   * again, once per comment, from what its settlement was given. Runs inside the transaction that records the post.
+   * Queues the signal that settled a discussion again, with what its source needs to settle it as a listing shows it now, since
+   * its place still has it open. Whether it was queued now: not where the discussion is not settled, or is being settled.
    */
-  settleAgain(input: { readonly key: string; readonly source: string; readonly at: number }): void;
-  /** Reserve this settlement for the signal that made the first confirmed change, even while its next write waits. */
+  settleStillOpen(input: { readonly source: string; readonly discussion: string; readonly ref: string }): Effect.fn.Return<boolean, WatchStoreError>;
+  /** Keeps a confirmed change towards settling, which reserves the discussion for this signal even while its next write waits. */
   advance(input: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string; readonly resumeAt?: number }): Effect.fn.Return<boolean, WatchStoreError>;
-  /** Ends a signal with what became of it, once; one that settled its discussion is the one signal that ever does. */
+  /** Ends a signal with what became of it. One that settled its discussion is the one signal that ever does, and stays so whatever a later try of it does. */
   finish(input: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 }
 
@@ -235,12 +231,19 @@ export interface IProgressUpdates {
   due(input: { readonly key: string; readonly now: number }): Effect.fn.Return<Option.Option<ProgressDue>, WatchStoreError>;
   /** No update is asked for an attempt from now on: its place is no longer watched. Once; a later call changes nothing. */
   stop(input: { readonly key: string; readonly attempt: number; readonly now: number }): Effect.fn.Return<void, WatchStoreError>;
+  /** Asks for updates again on the plan's latest attempt, whose place is watched again. Whether they were stopped. */
+  resume(key: string): Effect.fn.Return<boolean, WatchStoreError>;
 }
 
 export interface ICommentStore {
-  /** Read the delivery facts for the conversation the source just listed. */
+  /** What was handed over for each request in a conversation the source just listed that an agent is to answer. */
   threadRequests(source: string, conversation: string): Effect.fn.Return<readonly ThreadRequest[], WatchStoreError>;
+  /** Whether nothing the watch keeps would get the request its answer: no worker, draft, reminder or earlier report request. */
+  lacksReportRequest(request: ThreadRequest): Effect.fn.Return<boolean, WatchStoreError>;
+  /** Has the request's owner asked for the missing report, once. Whether it was queued now. */
   requestReport(request: ThreadRequest, text: string, at: number): Effect.fn.Return<boolean, WatchStoreError>;
+  /** Puts an approval whose handoff was withdrawn before it was sent back among what is to deliver. Whether it was now. */
+  deliverAgain(request: ThreadRequest, text: string): Effect.fn.Return<boolean, WatchStoreError>;
   readonly images: SqliteImages;
   readonly dispatch: {
     /** The persisted conversation route. Default worker decisions have no drafting assignment. */
@@ -281,8 +284,8 @@ export interface ICommentStore {
   /** A target's queued events in no delivery yet, oldest first, with the source each is from. An approval whose acknowledgement was refused is in none. */
   undelivered(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError>;
   /**
-   * A queued comment or approval whose discussion was settled after it was found, in `delivery` (none, or one not told yet):
-   * the watch answers it with its fixed reply instead of an agent, as if it had been found then. Once: whether it was answered so now.
+   * A queued comment or approval whose discussion was settled after it was found, in `delivery` (none where it is in none):
+   * the watch answers it with its fixed reply as if it had been found then. Once: whether it was answered so now.
    */
   answerSettled(input: { readonly event: Pick<SourceEvent, 'key' | 'opening'>; readonly delivery: string | null; readonly tag: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
   /** A target's drafts sent back and in no delivery yet, oldest first. */
@@ -363,5 +366,12 @@ export interface ThreadRequest {
   readonly event: KnownEvent;
   readonly delivery: string;
   readonly assignment: Assignment;
-  readonly withdrawnAfterDelivery: boolean;
+  /** Its delivery reached the agent; it was withdrawn after it did; or it was withdrawn before it was ever sent. */
+  readonly handedOver: 'told' | 'withdrawn' | 'never sent';
+  /** A reply to it is kept, whatever became of that reply. */
+  readonly replied: boolean;
+  /** For an approval: its start message is kept, posted or not. */
+  readonly startMessageKept: boolean;
+  /** For an approval: no check-in is asked for its latest attempt any more (`IProgressUpdates.stop`). */
+  readonly checkInsStopped: boolean;
 }

@@ -47,7 +47,7 @@ const open = (folder: string, experiment: IDispatchExperiment = t3Only) => {
   const store = new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), experiment);
   const take = (...events: SourceEvent[]) => run(() => store.take({
     source: source.id, at: 10, classify: () => 'queued',
-    listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false, conversation: event.ref })), settles: [] },
+    listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false, conversation: event.ref })), settles: [], threads: [] },
   }));
   const prepare = async (key: string) => {
     const queue = (await run(() => store.toDeliver()))[0]!;

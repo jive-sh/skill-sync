@@ -8,7 +8,7 @@ import { isPlan, isReceipt, type MissingPermission } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Said } from '../../verdicts';
 import { latestDone, settleSignals } from '../../settlement';
 import type { NamedPlace } from '../../watching';
-import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type ObservedThread, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
 import { missingWhereForbidden } from '../forbidden';
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
@@ -53,6 +53,8 @@ const conversationOf = (input: { team: string; channel: string; root: string }) 
 const key = (ref: Pick<Ref, 'team' | 'channel' | 'message'>) => keyOf({ of: 'slack', id: postId(ref) });
 /** A thread's messages and their edits, as one fingerprint. */
 const contentsOf = (messages: ReadonlyArray<Message>) => keyOf({ of: 'slack-thread', id: JSON.stringify(messages.map(({ ts, text, edited }) => ({ ts, text, edited }))) });
+/** What deleting a thread needs of it: it is deleted only as it is here, but for what the watch says there. */
+const settlementOf = (messages: ReadonlyArray<Message>) => ({ last: messages.at(-1)!.ts, contents: contentsOf(messages), stage: 'new' }) satisfies Ref['settlement'];
 const link = (input: { bot: Bot; channel: string; message?: string }) =>
   `${input.bot.origin}/archives/${input.channel}${input.message ? '/p' + input.message.replace('.', '') : ''}`;
 const place = (input: { channel: string; bot?: Bot; name?: string; missing?: string }): NamedPlace => ({
@@ -98,7 +100,7 @@ export class SlackChannelSource implements ICommentSource {
     const watched: NamedPlace[] = [];
     const events: Listed[] = [];
     const settles: SettleSignal[] = [];
-    const observedThreads: ObservedThread[] = [];
+    const snapshots: ThreadSnapshot[] = [];
     const looking: Ref[] = [];
     const pending = unanswered().flatMap((event) => Option.toArray(Schema.decodeUnknownOption(Ref)(event.ref)))
       .filter((ref) => ref.team === bot.team && ref.bot === bot.id);
@@ -119,21 +121,21 @@ export class SlackChannelSource implements ICommentSource {
       watched.push(place({ channel, bot, name }));
       events.push(...found);
       settles.push(...signals);
-      observedThreads.push(...read.success.observedThreads);
+      snapshots.push(...read.success.snapshots);
       looking.push(...state.looking.filter(ref => !focus || ref.message === focus.post));
     }
     this.last = looking;
-    if (focus && !watched.length) return { watched, events, settles, notes: [], cursor: Option.getOrThrow(cursor) };
+    if (focus && !watched.length) return { watched, events, settles, threads: [], notes: [], cursor: Option.getOrThrow(cursor) };
     this.settled.clear();
     return {
-      watched, events, settles, observedThreads, cursor: JSON.stringify({ team: bot.team, bot: bot.id, channels } satisfies Cursor),
+      watched, events, settles, threads: snapshots, cursor: JSON.stringify({ team: bot.team, bot: bot.id, channels } satisfies Cursor),
       notes: [`${watched.filter((p) => !p.missing).length} Slack channels read, ${events.length} new comments and verdicts`],
     };
   }
 
   private *readChannel(input: {
     settings: SlackChannelSettings; bot: Bot; before: Channel | undefined; pending: ReadonlyArray<Ref>; pickup: Pickup | undefined; history: HistoryWindow | undefined;
-  }): Effect.fn.Return<{ state: Channel; name: string; found: Listed[]; signals: SettleSignal[]; observedThreads: ObservedThread[] }, SourceFailure> {
+  }): Effect.fn.Return<{ state: Channel; name: string; found: Listed[]; signals: SettleSignal[]; snapshots: ThreadSnapshot[] }, SourceFailure> {
     const { settings, bot } = input;
     const { channel, project } = settings;
     const name = yield* this.api.channel(channel);
@@ -142,11 +144,19 @@ export class SlackChannelSource implements ICommentSource {
     let page: { messages: readonly Message[]; has_more?: boolean; response_metadata?: { next_cursor?: string } } = pickup ? { messages: [] } : yield* this.api.history({ channel });
     const after = page.messages[0]?.ts ?? input.before?.after ?? '0';
     const before: Channel = input.before ?? { after, since, threads: [], looking: [], inspected: {} };
-    const observedThreads: ObservedThread[] = [];
+    const snapshots: ThreadSnapshot[] = [];
     const known = pickup ? undefined : input.history?.known;
-    const observe = (root: string, messages: readonly Message[], approved?: string) => observedThreads.push({
-      conversation: conversationOf({ team: bot.team, channel, root }), posts: threadPosts(bot, channel, messages, approved),
-    });
+    const observe = (input: { readonly root: string; readonly start: string | undefined; readonly messages: ReadonlyArray<Message>; readonly approved?: string | undefined }) => {
+      const { root, messages, approved } = input;
+      const id = conversationOf({ team: bot.team, channel, root });
+      const start = input.start ?? messages.find((message) => isForTheBot({ message, bot, tag: this.input.tag }))?.ts;
+      snapshots.push({
+        discussion: id, conversation: id, posts: threadPosts(bot, channel, messages, approved),
+        ref: JSON.stringify(this.settleRef({ settings, bot, root, message: start ?? root, messages })),
+        // A thread the bot was called into midway is people's own, and is never deleted.
+        closed: start !== root,
+      });
+    };
 
     // Reactions and edits need not advance latest_reply. Each scheduled scan covers every
     // page and thread, while a push notice stays scoped to its verified conversation.
@@ -173,7 +183,7 @@ export class SlackChannelSource implements ICommentSource {
         !known(key({ team: bot.team, channel, message: m.ts }))) read.set(root, before.after);
       else if (m.thread_ts || m.latest_reply || inspected[root]) {
         if (!read.has(root)) read.set(root, inspected[root] ?? before.since);
-      } else observe(root, [m]);
+      } else observe({ root, start: undefined, messages: [m] });
     }
     if (pickup) {
       const { notice } = pickup;
@@ -210,7 +220,7 @@ export class SlackChannelSource implements ICommentSource {
       // The initial listing observes history without replaying old mentions or approvals.
       const boundary = known && from > before.since ? before.since : from;
       if (!input.before || (!previous && last <= boundary)) {
-        observe(root, result.success);
+        observe({ root, start: previous?.start, messages: result.success });
         continue;
       }
       // A Slack app can have a user ID. Verify authors before treating their words as orders or verdicts.
@@ -219,7 +229,7 @@ export class SlackChannelSource implements ICommentSource {
         messages, bot, watch: settings, tag: this.input.tag, start: Option.fromNullishOr(previous?.start),
         after: boundary, previous,
       });
-      if (Option.isNone(start)) { observe(root, result.success); inspected[root] = last; continue; }
+      if (Option.isNone(start)) { observe({ root, start: undefined, messages: result.success }); inspected[root] = last; continue; }
       delete inspected[root];
       let decided = previous?.decided;
       const plan = newestPlan(posts);
@@ -239,7 +249,7 @@ export class SlackChannelSource implements ICommentSource {
           readings = readConversation({ posts, tag });
         }
       }
-      observe(root, result.success, plan && requester && approvalConfirmed && plan.ts >= start.value ? plan.ts : undefined);
+      observe({ root, start: start.value, messages: result.success, approved: plan && requester && approvalConfirmed && plan.ts >= start.value ? plan.ts : undefined });
       const unanswered = known && unansweredOrders(posts, tag);
       for (const reading of readings) {
         const reaction = reading.kind === 'reaction verdict';
@@ -290,7 +300,7 @@ export class SlackChannelSource implements ICommentSource {
         ...(decided ? { decided } : {}), ...(reactionVerdict ? { reaction: reactionVerdict } : {}),
       });
     }
-    return { name, found, signals, observedThreads, state: {
+    return { name, found, signals, snapshots, state: {
       after: after > before.after ? after : before.after, since: before.since,
       threads: [...threads.values()], looking: [...waiting.values()], inspected,
     } };
@@ -303,6 +313,13 @@ export class SlackChannelSource implements ICommentSource {
       if (mine({ message, bot }) || (humanMessage(message) && (yield* this.api.person(message.user!)) === true)) authored.push(message);
     }
     return authored;
+  }
+
+  /** What `settle` is given of a thread, as it is now: `message` is the post its discussion starts with. */
+  private settleRef(input: { settings: Pick<Ref, 'channel' | 'project' | 'watchId' | 'generation'>; bot: Bot; root: string; message: string; messages: ReadonlyArray<Message> }): Ref {
+    const { settings, bot, root, message, messages } = input;
+    return { team: bot.team, bot: bot.id, project: settings.project, channel: settings.channel, root, message,
+      ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}), settlement: settlementOf(messages) };
   }
 
   /**
@@ -322,9 +339,7 @@ export class SlackChannelSource implements ICommentSource {
     const maybeDone = Option.filter(latestDone(posts), (done) => done.ts !== original.ts);
     const onOriginal = yield* checks(original);
     const onDone = Option.isSome(maybeDone) ? yield* checks(maybeDone.value) : [];
-    const ref = { team: bot.team, bot: bot.id, project, channel, root, message: original.ts,
-      ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}),
-      settlement: { last: messages.at(-1)!.ts, contents: contentsOf(messages), stage: 'new' } } satisfies Ref;
+    const ref = this.settleRef({ settings, bot, root, message: original.ts, messages });
     const conversation = conversationOf({ team: bot.team, channel, root });
     return settleSignals({
       facts: { posts, tag: this.input.tag, original, checks: Option.some({ emoji: '✅', original: onOriginal, done: onDone }) },
@@ -335,20 +350,22 @@ export class SlackChannelSource implements ICommentSource {
 
   /**
    * Deletes the thread: its replies, then the message that started it, which Slack would otherwise leave as a placeholder over
-   * them. Slack can't restore a message, so the signal is read again from the thread as it is now, and the watch's notice stays
+   * them. Slack can't restore a message, so a signal to settle it is read again from the thread as it is now, and the watch's notice stays
    * there five seconds before the first deletion. A thread the bot was called into midway is people's own, and stays open.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
     const { bot, ref } = yield* this.where(signal);
-    const { settlement, channel, root } = ref;
-    if (settlement === undefined || ref.message !== root) return yield* keptOpen.settle(signal);
-    const { last, contents, stage } = settlement;
+    const { channel, root } = ref;
+    if (ref.message !== root) return yield* keptOpen.settle(signal);
     const read = yield* Effect.result(Effect.gen(() => this.api.thread(ref)));
     if (Result.isFailure(read)) {
-      if (read.failure._tag === 'Refused' && read.failure.status === 404) return { settled: stage === 'deleting' ? DELETED : 'the thread is gone already' };
+      if (read.failure._tag === 'Refused' && read.failure.status === 404) return { settled: ref.settlement?.stage === 'deleting' ? DELETED : 'the thread is gone already' };
       return yield* Effect.fail(read.failure);
     }
     const messages = read.success;
+    // A signal found before 0.33.0 says nothing of its thread: it is settled as it is now.
+    const settlement = ref.settlement ?? settlementOf(messages);
+    const { last, contents, stage } = settlement;
     const isNotice = (message: Message) => mine({ message, bot }) && isReceipt(postedText(message));
     if (messages.some((message) => message.ts > last && !isNotice(message))) return { open: 'someone posted in the thread after the signal' };
     const resumeWith = (next: typeof stage) => JSON.stringify({ ...ref, settlement: { ...settlement, stage: next } } satisfies Ref);
@@ -359,7 +376,7 @@ export class SlackChannelSource implements ICommentSource {
         messages: yield* this.authored({ messages: discussion, bot }), bot, watch: ref, tag: this.input.tag, start: Option.some(ref.message), after: '0',
       });
       const given = yield* this.threadSettleSignals({ settings: ref, bot, root, start: ref.message, posts, messages: discussion });
-      if (!given.some(({ key }) => key === signal.key)) return { open: 'the settlement signal is no longer in the thread' };
+      if (given.length === 0) return { open: 'no signal to settle the thread is left in it' };
       const maybeMissing = yield* this.missingDeletionRight(messages.filter((message) => !mine({ message, bot })));
       if (Option.isSome(maybeMissing)) return { missing: maybeMissing.value };
       return stage === 'new' ? { settled: 'the thread can be deleted', resumeWith: resumeWith('announced'), resumeAfterSeconds: 5 }

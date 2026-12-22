@@ -496,6 +496,15 @@ daemon never deletes it.
   - **Confluence:** an inline comment is resolved; a footer discussion is marked settled, and so is an inline comment
     on an unpublished draft. A ✅ settles nothing yet: the reaction query tells only whether this account reacted,
     and it counts once that query is shown to give how many people did. `clanker COMPLETE` always works.
+  - **Linear:** the comment thread is resolved, and the issue stays as it is.
+  - **Jira:** the ticket's discussion is marked settled, since Jira can't close comments. Only `clanker COMPLETE` works
+    there, since [Jira's public API gives no reactions](https://jira.atlassian.com/browse/JRACLOUD-78153).
+  - **GitHub Projects:** an issue's discussion is marked settled, and so is a pull request's own conversation. An inline
+    review thread is resolved. The signal there is a 🎉, as on any pull request.
+- **A settled discussion that is still open is settled again.** Every read says of each thread whether it is closed on
+  its service: deleted, resolved, or of a kind nothing can close. While a settled one is open, because someone reopened
+  it or a reply did, the watch settles it again on the next read, without posting the notice again. In Slack and Discord
+  that deletes whatever was posted in the thread since.
 - **A missing permission is said in the discussion, on every source.** The watch posts one notice that names the
   permission and how to grant it, and leaves the discussion open. Grant the permission, then reply `clanker COMPLETE`
   there to try again.
@@ -505,12 +514,14 @@ daemon never deletes it.
   - **GitHub:** the Write role in the repository, for the account signed in to `gh`.
   - **Google Docs:** Editor access to the Doc, for the account the machine posts as.
   - **Confluence:** permission to comment in the space, for the account signed in to Chrome.
+  - **Linear:** the `write` scope on the access token.
 - **A comment in a settled discussion gets one fixed reply from the watch**: “🤖: This thread is already settled. Start a
   new comment thread for anything new.” No agent is asked to answer it. A discussion counts as settled from the moment
   the watch reads the signal, so a comment read in the same pass as a `clanker COMPLETE` gets this reply too, and so
-  does one whose discussion is settled before its agent is told of it. The watch posts this reply once per comment,
-  even after a retry or a restart, with no footer and no style check. It posts it after the discussion is settled,
-  then settles the discussion again in the same way, so a Docs comment the reply reopened is resolved again. A plan
+  does one whose discussion is settled before its agent is told of it. While the thread is open, a comment an agent was
+  told of and never answered gets it as well. The watch posts this reply once per comment,
+  even after a retry or a restart, with no footer and no style check. It posts it after the discussion is settled. Where
+  the reply reopens the thread, as in Docs, the next read has it resolved again. A plan
   approval there gets this reply too: it starts no work and reaches no agent. People talking among themselves,
   reactions and rejections get none. A `clanker FEEDBACK` comment there gets the reply and still reaches skill
   refinement.
@@ -544,33 +555,44 @@ on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-l
 offers the watched channels. These commands save the change in `~/.jive/skill-sync.jsonc` and reload the comment watch in the running daemon.
 
 **Watching project tickets.** Anyone who can comment on a watched ticket can ask Clanker for a reply.
+Jira, Linear and GitHub Projects are three kinds of source, each with its own command.
 Choose a T3 project whose Comment Router and agents may read the ticket, including restricted comments.
 Use the provider’s project link and the T3 project ID from this machine’s Comment Router settings.
 
 ```sh
-skill-sync watch project 'https://github.com/orgs/example/projects/7' "$T3_PROJECT_ID"
+skill-sync watch jira 'https://example.atlassian.net/jira/software/projects/APP/boards/2' "$T3_PROJECT_ID"
+skill-sync watch linear 'https://linear.app/example/project/release-abc123def456/overview' "$T3_PROJECT_ID"
+skill-sync watch github-projects 'https://github.com/orgs/example/projects/7' "$T3_PROJECT_ID"
 skill-sync watching
-skill-sync unwatch project 'https://github.com/orgs/example/projects/7'
+skill-sync unwatch jira 'https://example.atlassian.net/projects/APP'
 ```
 
-The same commands accept Jira Cloud project links such as `https://example.atlassian.net/jira/software/projects/APP/boards/2`
-and Linear links such as `https://linear.app/example/project/release-abc123def456/overview`.
 A view or board link selects its whole project. The listing shows the destination and last read or failure.
-Watch the same link again to redirect it. Tab after `unwatch project` offers watched links.
+Watch the same link again to redirect it. Tab after `unwatch jira`, `unwatch linear` or `unwatch github-projects` offers
+that kind's watched links.
 
-- **GitHub Projects** uses the existing `gh` login. It needs [project read access](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects)
+Before 0.35.0 the three shared the kind `project`. An entry that still has it stops the comment watch from loading, and
+the error names the entry. In `~/.jive/skill-sync.jsonc`, change its `"kind": "project"` to `"jira"`, `"linear"` or
+`"github-projects"`, whichever its link is on, and keep the rest of the entry.
+
+- **GitHub Projects** (`github-projects`) takes an issue's comments as one thread. On a pull request, each inline review
+  thread is a thread, and the pull request's other comments are one. It uses the existing `gh` login. It needs [project read access](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects)
   and permission to read and comment on the relevant issues and pull requests. Clanker replies to inline reviews
   [under the first comment](https://docs.github.com/en/rest/pulls/comments#create-a-reply-for-a-review-comment).
   It links the original comment in the main conversation. Draft, archived and inaccessible items are skipped.
-- **Jira Cloud** uses the same background Chrome session as Confluence on macOS. Elsewhere, supply a local
+- **Jira Cloud** (`jira`) takes a ticket's comments as one thread. In Jira Service Management, internal notes and replies
+  to the customer are two threads, so an answer to an internal note never lands where the customer sees it. Comments
+  restricted to a role or group are a thread of their own. It uses the same background Chrome session as Confluence on macOS. Elsewhere, supply a local
   [Jira OAuth access token](https://developer.atlassian.com/cloud/jira/platform/oauth-2-3lo-apps/) for the selected site in
   `~/.jive/comment-watch-jira-token`. The account needs access to its profile, project, tickets and comments,
   plus permission to comment. Replies keep the [role or group restriction](https://developer.atlassian.com/cloud/jira/platform/rest/v3/api-group-issue-comments/).
   Service Management also needs permission to [comment on requests](https://developer.atlassian.com/cloud/jira/service-desk/rest/api-group-request/).
   The watch skips comments whose public or internal status is unavailable there, or whose restrictions cannot be reproduced.
-- **Linear** uses a local [OAuth access token](https://linear.app/developers/oauth-2-0-authentication) with
-  `read` and `comments:create` in `~/.jive/comment-watch-linear-token`. Replies stay under the issue comment that
-  started the thread. The watch skips resolved threads and threads synced to another service.
+- **Linear** (`linear`) takes each top-level comment and its replies as one thread, since Linear resolves them one thread
+  at a time. It uses a local [OAuth access token](https://linear.app/developers/oauth-2-0-authentication) with
+  `read` and `comments:create` in `~/.jive/comment-watch-linear-token`. To let the watch resolve settled threads, also
+  grant it `write`. Replies stay under the issue comment that
+  started the thread. The watch answers nothing in resolved threads and skips threads synced to another service.
 
 Keep each token file private to the daemon user (mode `0600`). The local OAuth client must renew the access token
 in place before expiry. Keep credentials out of links, settings and synced folders.
@@ -1259,10 +1281,19 @@ separately.
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
   that closes is read one last time.
-- **Missing replies.** Find compares the visible conversation with queued work on every full Slack scan.
-  A missing request since the watch began goes through intake. When a named harness owes a report after
-  handoff, Find queues a report request through the existing reminder workflow. A still-approved plan
-  can recover even after a misrouted handoff was withdrawn. Recovery never repeats the approved action.
+- **What a thread shows is backed by a task.** On every scheduled read, each source gives every thread it reads with its
+  posts in order and whether it is closed on its service. **Find comments** compares that with the watch's records, by
+  one set of rules for every source, and queues what is missing at the step that does it:
+  - a settled discussion whose thread is still open: **Settle plan** settles it;
+  - a comment in a settled discussion with no reply: **Post reply** posts the fixed reply;
+  - an approved plan with nothing saying work began: **Post reply** posts “Plan is approved, working on it...”;
+  - work the thread says is underway, whose hourly progress updates have stopped: they start again;
+  - an approved plan whose delivery was withdrawn before it was sent: **Deliver comments** sends it;
+  - a request handed over that nothing answers: the agent that has it is asked once for its report. For a request T3
+    has, that comes from the reminder after ten minutes, and from this check only where its worker was stopped.
+
+  Each request gets one task of a kind, however often its thread is read. Asking for a report never repeats the approved
+  action. A missing Slack request since the watch began goes through intake.
 - **Each delivery once.** T3 retries use the same replay ID until T3 takes the delivery. A named Slack harness
   reconciles an uncertain send by looking for the original request in Slack. If the watch cannot confirm
   the acknowledgement, delivery waits. A 👍 taken back and given again is the same approval.
@@ -1278,8 +1309,9 @@ separately.
   Find comments checks reactions on each read and retries failed cleanup without reposting the answer. In Discord and Slack, where a read gives only new messages, the read keeps
   which comments to look at again. On restart the daemon also checks unanswered Discord and Slack comments from the queue, even
   those missing from the last read, without delivering them again.
-- **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, and the reactions on
-  open plans. A pull request's comments are read only when it changed. A Confluence page costs more: each read asks for
+- **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, the reactions on
+  open plans, and which review threads are resolved. A pull request's comments are read only when it changed. For Jira,
+  Linear and GitHub Projects the watch reads each ticket with a discussion once after a restart, and then when it changes. A Confluence page costs more: each read asks for
   the page, its inline and footer comments, and the replies of each thread, one request each. In Discord the watch
   reads new messages, checks unanswered comments and open plans, and revisits the latest 100 messages and one older
   page per channel and active bot thread each turn. It asks Discord who reacted, including when the count stays the same.
@@ -1290,7 +1322,9 @@ separately.
   of it. The database holds a discussion to one settling signal, so a retry, a restart or a second signal changes
   nothing more. A discussion is settled once a signal is taken, until its source refuses it. A comment found in a
   settled discussion is kept as `settled` instead of being queued for an agent, and **Deliver comments** checks again
-  just before it tells the agent; once the fixed reply is posted, one more signal settles the discussion again. The watch records a refusal and stops
+  just before it tells the agent. While a read shows a settled discussion's thread open, **Find comments** queues the
+  same signal again, and the source reads the thread as it is now before it changes anything: one already resolved or
+  deleted is left alone. The watch records a refusal and stops
   processing that signal. If the service is temporarily unavailable, the watch retries the step, even after a restart.
 - **Each notice about settling once.** The watch records each notice in `comment_settle_notices` before it posts. After a
   post whose answer it never got, or a daemon stopped there, it waits a minute and looks for the notice in the discussion.
@@ -1320,9 +1354,9 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled). A source only reports a discussion's posts and the reactions on its first post and latest Done, and resolves or deletes it when told to, or names the permission it lacks; `settlement.ts` holds the one rule that decides what settles a discussion, and the workflow decides when to answer and settle again and posts every notice about settling, and everything the settings, the watch
+comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled). A source only reports a discussion's posts, whether its thread is closed and the reactions on its first post and latest Done, and resolves or deletes it when told to, or names the permission it lacks; `settlement.ts` holds the one rule that decides what settles a discussion, `workflow/reconcile.ts` the one place that decides what a thread still needs, and the workflow posts every notice about settling, and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
-`source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
+`source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/`, `slack-channel/`, `jira/`, `linear/` and `github-projects/`.
 How a delivery reaches an agent is one implementation of `IDispatcher` (`dispatch/interface.ts`) for each route, supplied
 where the watch starts (`service.ts`): `dispatch/t3.ts` for T3, and `dispatch/drafting.ts` over a drafting session for
 `native` (`dispatch/native.ts`), `custom` (`harness/`) and named Slack agents (`dispatch/slack.ts`).

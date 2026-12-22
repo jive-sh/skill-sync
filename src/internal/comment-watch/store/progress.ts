@@ -12,7 +12,7 @@ import { WatchStoreError, type IProgressUpdates, type ProgressDue } from './inte
 
 /**
  * How a request was closed: the owning parent's check-in is the hour's, the one that says it gave no update is, the worker turn ended first,
- * or its place is no longer watched, so no check-in is asked for that attempt again.
+ * or its place was not watched any more, so no check-in is asked for that attempt until it is watched again (`resume`).
  */
 export type ProgressOutcome = 'reported' | 'fallback' | 'work ended' | 'not watched';
 
@@ -97,6 +97,8 @@ export class SqliteProgress implements IProgressUpdates {
         'INSERT INTO comment_progress_requests (id, key, attempt, asked_at, delivery) VALUES (?, ?, ?, ?, ?)'),
       stopped: db.query<null, [string, string, number, number, ProgressOutcome]>(
         'INSERT INTO comment_progress_requests (id, key, attempt, asked_at, closed_at, outcome) VALUES (?1, ?2, ?3, ?4, ?4, ?5) ON CONFLICT (id) DO NOTHING'),
+      resume: db.query<null, [string]>(`DELETE FROM comment_progress_requests WHERE key = ?1 AND outcome = 'not watched'
+        AND attempt = (SELECT MAX(b.attempt) FROM discord_attempts b WHERE b.key = ?1)`),
       close: db.query<null, [number, ProgressOutcome, string | null, string]>(
         'UPDATE comment_progress_requests SET closed_at = ?, outcome = ?, post = ? WHERE id = ? AND closed_at IS NULL'),
       redrafted: db.query<null, [string, string]>("UPDATE comment_progress_requests SET post = ? WHERE id = ? AND outcome = 'reported'"),
@@ -128,6 +130,10 @@ export class SqliteProgress implements IProgressUpdates {
     yield* this.attempt('stop asking for progress', () => {
       this.sql.stopped.run(keyOf({ of: key, id: `progress\nnot watched\n${attempt}` }), key, attempt, now, 'not watched');
     });
+  }
+
+  *resume(key: string): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt('ask for progress again', () => this.sql.resume.run(key).changes > 0);
   }
 
   /** What is due for a plan at `now`, inside a transaction of the caller's; none where nothing is. */

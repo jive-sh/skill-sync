@@ -4,7 +4,7 @@ import type { HttpClient } from 'effect/http';
 import { created, type Pickup } from '../../notice';
 import { keyOf } from '../../key';
 import { EYES_REPLY, isAgents, isEyes, isOrder, isReceipt } from '../../protocol';
-import { readConversation, VERDICT_KIND, type Reading, type Said } from '../../verdicts';
+import { approvals, readConversation, VERDICT_KIND, type Reading, type Said } from '../../verdicts';
 import { settleSignals } from '../../settlement';
 import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
@@ -13,7 +13,7 @@ import { DriveImages, DRIVE } from './images';
 import type { TrackedImage } from '../../store/images';
 import { unavailableImages, type ImageProvider } from '../../images';
 import { HttpApi } from '../http-api';
-import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type NoticePlace, type ReminderEvent, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type NoticePlace, type ReminderEvent, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
 import { missingWhereForbidden } from '../forbidden';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
@@ -115,6 +115,7 @@ export class GoogleDocSource implements ICommentSource {
     const tabOf = threadTabs({ doc, known: was.threads });
     const events: Listed[] = [];
     const settles: SettleSignal[] = [];
+    const threads: ThreadSnapshot[] = [];
     for (const thread of doc.comments ?? []) {
       if (pickup && (pickup.notice.conversation !== thread.commentId || thread.status === 'RESOLVED')) continue;
       const tab = tabOf.get(thread.commentId);
@@ -130,14 +131,23 @@ export class GoogleDocSource implements ICommentSource {
         source: this.id, discussion: thread.commentId, conversation: thread.commentId, ref, target: { kind: 'project', id: project },
         url: this.url(tab), idOf: ({ post }) => post.postId,
       }));
-      for (const reading of this.readingsOf(posts)) {
+      const readings = this.readingsOf(posts);
+      const approved = new Map(approvals(readings).flatMap((r) => (r.kind === 'reply verdict' ? [[r.plan.post, this.eventKey({ thread, post: r.post.post })] as const] : [])));
+      threads.push({
+        discussion: thread.commentId, conversation: thread.commentId, ref, closed: thread.status === 'RESOLVED',
+        posts: posts.map((post) => {
+          const approvalKey = approved.get(post);
+          return { ...this.threadPost({ thread, post }), ...(approvalKey === undefined ? {} : { approvalKey }) };
+        }),
+      });
+      for (const reading of readings) {
         // Google's APIs show no reactions on comments, so every verdict here is a reply.
         if (reading.kind === 'reaction verdict') continue;
         const { post, i } = reading.post;
         if (this.isReplied(posts, i)) continue;
         const plan = reading.kind === 'reply verdict' ? reading.plan.post : undefined;
         const id = `${thread.commentId}/${post.postId}`;
-        const key = keyOf({ of: this.id, id });
+        const key = this.eventKey({ thread, post });
         // Tab coverage, resolution and earlier replies are visible only in the Docs comment listing.
         // Reuse the existing eyes reply before assembling context or routing a draft.
         if (pickup && !plan && (pickup.notice.post === post.postId || (post === thread.headPost && pickup.notice.post === thread.commentId)) &&
@@ -172,6 +182,7 @@ export class GoogleDocSource implements ICommentSource {
     return {
       events,
       settles,
+      threads,
       cursor: JSON.stringify({
         covered: Object.fromEntries(covering),
         threads: Object.fromEntries([...tabOf].filter(([, tab]) => covering.has(tab))),
@@ -244,7 +255,7 @@ export class GoogleDocSource implements ICommentSource {
       const waiting = this.readingsOf(posts).flatMap((reading) => {
         if (reading.kind !== 'comment') return [];
         const { i, post } = reading.post;
-        const key = keyOf({ of: this.id, id: `${thread.commentId}/${post.postId}` });
+        const key = this.eventKey({ thread, post });
         const state = desired(key);
         const receipt = eyes.find((e) => e > i);
         if (receipt === undefined) return state === 'show' ? [{ key, post }] : [];
@@ -289,23 +300,23 @@ export class GoogleDocSource implements ICommentSource {
 
   /**
    * Resolves the comment a COMPLETE was given in, the way the Docs editor does: a reply that only resolves it. Read again
-   * first: one resolved already is left as it is. A reply can reopen a resolved comment, so the workflow calls this again
-   * after it answers one.
+   * first: one resolved or gone already is left as it is. A reply reopens a resolved comment, so the next listing shows it
+   * open and the workflow calls this again.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
     const { commentId } = yield* this.refOf(signal);
-    const thread = yield* this.commentThread(signal);
-    if (thread.status === 'RESOLVED') return { settled: 'the comment was resolved already' };
+    const maybeThread = yield* this.findThread(signal);
+    if (Option.isNone(maybeThread)) return { settled: 'the comment is gone already' };
+    if (maybeThread.value.status === 'RESOLVED') return { settled: 'the comment was resolved already' };
     const maybeMissing = yield* missingWhereForbidden(() => this.batch({ requests: [{ addCommentReply: { commentId, post: { commentAction: 'RESOLVE' } } }] }), {
       permission: 'Editor access to this Doc for the account posting this', grant: 'have the Doc’s owner click Share and set that account to Editor',
     });
     return Option.isSome(maybeMissing) ? { missing: maybeMissing.value } : { settled: 'resolved the comment' };
   }
 
-  /** The comment's own thread, but where it is resolved: a reply would reopen it. */
+  /** The comment's own thread, but where it is resolved, since a reply would reopen it, or gone. */
   *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
-    const { status } = yield* this.commentThread(signal);
-    return status === 'RESOLVED' ? Option.none() : Option.some({ ref: signal.ref, opening: null });
+    return Option.flatMap(yield* this.findThread(signal), (thread) => (thread.status === 'RESOLVED' ? Option.none() : Option.some({ ref: signal.ref, opening: null })));
   }
 
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
@@ -339,13 +350,17 @@ export class GoogleDocSource implements ICommentSource {
     return { post: `${commentId}/${post}`, author: 'this account', text, url: this.url(undefined), mine: true };
   }
 
-  /** The comment an event or signal is on, as the Doc has it now. */
-  private *commentThread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<CommentThread, SourceFailure> {
+  /** The comment an event or signal is on, as the Doc has it now; none where it is no longer in the Doc. */
+  private *findThread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<Option.Option<CommentThread>, SourceFailure> {
     const doc = yield* this.read();
     const { commentId } = yield* this.refOf(event);
-    const thread = (doc.comments ?? []).find((t) => t.commentId === commentId);
-    if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
-    return thread;
+    return Option.fromNullishOr((doc.comments ?? []).find((t) => t.commentId === commentId));
+  }
+
+  private *commentThread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<CommentThread, SourceFailure> {
+    const maybeThread = yield* this.findThread(event);
+    if (Option.isNone(maybeThread)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
+    return maybeThread.value;
   }
 
   private *read(): Effect.fn.Return<Doc, SourceFailure> {
@@ -361,6 +376,11 @@ export class GoogleDocSource implements ICommentSource {
 
   private *refOf(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<typeof Ref.Type> {
     return yield* Effect.orDie(Schema.decodeUnknownEffect(Ref)(event.ref));
+  }
+
+  /** The key of the event a post of a thread is. */
+  private eventKey({ thread, post }: { readonly thread: CommentThread; readonly post: Post }): string {
+    return keyOf({ of: this.id, id: `${thread.commentId}/${post.postId}` });
   }
 
   private threadPost(input: { readonly thread: CommentThread; readonly post: Post }): ThreadPost {

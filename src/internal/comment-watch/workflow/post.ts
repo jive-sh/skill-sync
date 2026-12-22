@@ -11,7 +11,7 @@ import { OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type Wor
 import { Effect, Option, pipe, Result, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
 import { afterOpening } from '../protocol';
-import { authorizeHarnessResult } from '../replies';
+import { authorizeHarnessResult, IN_SETTLED_DISCUSSION } from '../replies';
 import { isOrderKind, type ICommentSource, type SourceFailure } from '../source/interface';
 import type { ICommentStore, Style } from '../store/interface';
 import { judgeStyle, titleLengthFailure } from '../style';
@@ -21,8 +21,6 @@ export const POST_WORKFLOW = 'Post reply';
 
 /** The posts for an agent's work: none of them is made in a settled discussion. */
 const AGENTS_WORK: ReadonlySet<string> = new Set(['reply', 'progress', 'delay']);
-/** Why such a post is not made. */
-export const IN_SETTLED_DISCUSSION = 'its thread is already settled, so nothing more is posted there';
 
 const NoticesRemoved = Schema.Struct({ removed: Schema.Finite, failed: Schema.Array(Schema.String) });
 const PostOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean, blocked: Schema.NullOr(Schema.String) });

@@ -78,7 +78,7 @@ test('only configured Slack and Discord channels override the experiment, includ
     const events = [item, { ...item, key: 'decision', kind: 'plan approved' as const, ref: slackRef(CHANNEL, '124') }];
     await run(() => store.take({
       source: 'slack', at: 10, classify: () => 'queued',
-      listing: { cursor: '1', notes: [], watched: [], events: events.map(event => ({ event, before: false, conversation: event.ref })), settles: [] },
+      listing: { cursor: '1', notes: [], watched: [], events: events.map(event => ({ event, before: false, conversation: event.ref })), settles: [], threads: [] },
     }));
     expect(store.dispatch.assignmentFor(item.key)).toBe('slack:reviewer');
     expect(store.dispatch.assignmentFor('decision')).toBe('slack:reviewer');
@@ -101,7 +101,7 @@ test('a named Slack planning turn can inspect workflows but cannot submit or req
     const store = new SqliteCommentStore(db, heldIn(input.folder), { *assignmentOf() { return 'slack:reviewer' as const; } });
     await run(() => store.take({
       source: 'slack', at: 10, classify: () => 'queued',
-      listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, conversation: item.ref }], settles: [] },
+      listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, conversation: item.ref }], settles: [], threads: [] },
     }));
     const queue = (await run(() => store.toDeliver()))[0]!;
     const delivery = await run(() => store.prepare({ target, queue, events: [item.key], sentBack: [], message: 'Which two?', at: 11 }));
@@ -265,7 +265,7 @@ async function verdict(kind: 'plan approved' | 'plan rejected', approvalFor: Dis
   const event = { ...item, kind, ref: slackRef(channel), text, conversation: [{ author: 'Ana', text: 'Which requests?' }] };
   await run(() => store.take({
     source: 'slack', at: 10, classify: () => 'queued',
-    listing: { cursor: '1', notes: [], watched: [], events: [{ event, before: false, conversation: event.ref }], settles: [] },
+    listing: { cursor: '1', notes: [], watched: [], events: [{ event, before: false, conversation: event.ref }], settles: [], threads: [] },
   }));
   const queue = (await run(() => store.toDeliver()))[0]!;
   const prepare = (post?: string) => run(() => store.prepare({

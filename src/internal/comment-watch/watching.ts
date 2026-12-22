@@ -6,6 +6,7 @@
 import { Schema } from 'effect';
 import type { ReadState } from '../read-state';
 import type { SourceSettings } from './settings';
+import type { TicketKind } from './source/ticket-watch';
 
 /** An entry as a read found it. `id` is the settings' own name for it, which nothing shows. */
 export interface NamedEntry {
@@ -116,7 +117,15 @@ export interface WatchedSlackChannel extends ReadState {
   readonly name: string | null;
   readonly link: string;
 }
-export type WatchedPlace = (ReadState & { readonly kind: 'project'; readonly link: string; readonly name: string | null; readonly project: string }) | WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
+/** A project of tickets on Jira, Linear or GitHub. */
+export interface WatchedTickets extends ReadState {
+  readonly kind: TicketKind;
+  readonly link: string;
+  readonly name: string | null;
+  /** The T3 project its comments go to. */
+  readonly project: string;
+}
+export type WatchedPlace = WatchedTickets | WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
 
 /** What the running daemon watches, or why it watches nothing. */
 export type Watching =

@@ -55,7 +55,7 @@ const approved = (source: WorkerSource) => {
     key: KEY, kind: 'plan approved' as const, post: 'plan', target, ref: '{}', url: 'https://example.invalid', title: 'A plan',
     text: 'Implement it.', where: null, conversation: null, opening: null, acknowledgementLine: null,
   };
-  const listing = { cursor: '1', events: [{ event, before: false, conversation: 'one' }], settles: [], watched: [], notes: [] };
+  const listing = { cursor: '1', events: [{ event, before: false, conversation: 'one' }], settles: [], threads: [], watched: [], notes: [] };
   run(() => store.take({ source, listing, classify: () => 'queued', at: 1 }));
   const { id } = run(() => store.prepare({ target, events: [KEY], sentBack: [], message: 'the approval', at: 2 }));
   run(() => store.recordDispatch({ id, at: 3 }));

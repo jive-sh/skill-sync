@@ -73,7 +73,7 @@ const setUp = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
   const draft = async (key: string, text?: string) => {
     await run(() => store.take({
       source: source.id, at: clock, classify: () => 'queued',
-      listing: { cursor: String(++taken), notes: [], watched: [], events: [{ event: comment(key, text), before: false, conversation: key }], settles: [] },
+      listing: { cursor: String(++taken), notes: [], watched: [], events: [{ event: comment(key, text), before: false, conversation: key }], settles: [], threads: [] },
     }));
     const queue = (await run(() => store.toDeliver()))[0]!;
     const delivery = await run(() => store.prepare({ target, queue, events: [key], sentBack: [], message: `New comment ${key}: ${text ?? comment(key).text}`, at: clock }));

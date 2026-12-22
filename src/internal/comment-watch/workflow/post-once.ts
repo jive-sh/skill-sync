@@ -43,7 +43,7 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
 
     if (post.mayHaveJustLanded) return held('it was tried a moment ago, and its conversation may not show it yet');
     // The discussion is settled first, so a reply made meanwhile can't hold that up (a Discord thread is deleted only as a
-    // person left it); a reply that reopens it then has it settled again.
+    // person left it). Where that reply reopens it, the next poll has it settled again.
     if (post.purpose === 'settled' && store.settlements.isSettling(post.event.key)) return held('its discussion is being settled first');
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;

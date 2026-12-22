@@ -831,6 +831,29 @@ test('in the thread, a clanker APPROVED or a 👍 on the bot\'s plan approves it
   expect(events.filter((e) => e.kind === 'comment').map((e) => ({ post: e.post, text: e.text }))).toEqual([{ post: pingedYes, text: 'yes' }]);
 });
 
+test("the bot's thread is given whole on every read, the message it was started on first, and closed only once that message is gone", async () => {
+  const discord = new FakeDiscord();
+  discord.readsEveryMessage = true;
+  const source = sourceOn(discord);
+  const { cursor } = await list(source, null);
+  const { asked: thread, reply: plan, cursor: planned } = await answered({ discord, source, cursor, text: 'rename the channel', reply: '🤖: **Plan**\n- Rename the channel.' });
+  const read = await list(source, planned);
+  const approved = discord.say({ channel: thread, by: SAM, text: 'clanker APPROVED' });
+  const { cursor: decided, events, threads } = await list(source, read.cursor);
+  expect(threads.map(({ discussion, conversation, closed }) => ({ discussion, conversation, closed }))).toEqual([{ discussion: thread, conversation: thread, closed: false }]);
+  expect(threads[0]!.posts.map(({ post, mine, text, approvalKey }) => ({ post, mine, text, approvalKey }))).toEqual([
+    { post: thread, mine: false, text: '@clanker rename the channel', approvalKey: undefined },
+    { post: plan.post, mine: true, text: '🤖: **Plan**\n- Rename the channel.', approvalKey: events.find((e) => e.event.kind === 'plan approved')!.event.key },
+    { post: approved, mine: false, text: 'clanker APPROVED', approvalKey: undefined },
+  ]);
+  const again = await list(source, decided);
+  expect(again.threads).toEqual(threads);
+  // The watch deletes a thread only with the message it was started on, so without that one there is nothing left to do.
+  const { messages } = discord.channels.get(CHANNEL.id)!;
+  messages.splice(messages.findIndex((m) => m.id === thread), 1);
+  expect((await list(source, again.cursor)).threads.map(({ discussion, closed }) => ({ discussion, closed }))).toEqual([{ discussion: thread, closed: true }]);
+});
+
 test("a restart restores 👀 after a style refusal dropped from Discord's cursor and a reply in the existing thread clears it", async () => {
   const discord = new FakeDiscord();
   without(discord, DISCORD_PERMISSION.CREATE_PUBLIC_THREADS);
@@ -1861,7 +1884,7 @@ test('after an unconfirmed archive leaves a signal open, a later COMPLETE on the
   expect(await pendingSignals(restarted)).toHaveLength(1);
   await settleAll(restarted);
   expect(signals(current.folder).map(s => [s.said, s.settled])).toEqual([['✅ on the Done', 0], ['clanker COMPLETE', 1]]);
-  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST', 'PATCH', 'DELETE', 'DELETE']);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['PATCH', 'DELETE', 'DELETE']);
   expect(discord.channels.has(thread)).toBeFalse();
   expect(discord.message(thread)).toBeUndefined();
 }, 60_000);
@@ -2069,7 +2092,7 @@ test.each([
   expect(discord.message(thread)).toBeUndefined();
 }, 60_000);
 
-test('a thread deletion refused after the permission check is recorded once and never retried on a reopened thread', async () => {
+test('a thread whose deletion was refused stays archived and is not tried again until it is reopened with a new post, which has it removed', async () => {
   const { discord, current, thread, done } = await readyToSettle();
   discord.react({ message: done, emoji: '✅', by: JO });
   discord.faults.push({ on: deleting(thread), does: missingPermissions });
@@ -2082,19 +2105,19 @@ test('a thread deletion refused after the permission check is recorded once and 
   expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(true);
   const restarted = await restart(discord, current);
   await settleAll(restarted);
-  // Reopening the old thread and finishing another plan cannot authorize deleting the earlier discussion.
+  expect(discord.requests.filter(deleting(thread))).toHaveLength(1);
+  // Its discussion is settled, so once it is open again it is settled again, for whatever it holds by then.
   discord.channels.get(thread)!.channel.thread_metadata.archived = false;
   const next = discord.say({ channel: thread, by: BOT_AUTHOR, text: discord.message(done)!.content });
   discord.message(next)!.timestamp = '2026-12-15T10:01:00Z';
   discord.react({ message: next, emoji: '✅', by: ALEX });
   await restarted.find();
   await settleAll(restarted);
+  expect(signals(current.folder).filter((s) => s.settled)).toEqual([{ said: '✅ on the Done', outcome: removed, settled: 1 }]);
   expect(signals(current.folder).at(-1)?.outcome).toStartWith('already settled:');
-  expect(discord.requests.filter((r) => r.method === 'PATCH')).toHaveLength(1);
-  expect(discord.requests.filter(deleting(thread))).toHaveLength(1);
-  expect(discord.requests.filter(deletingStarter(thread))).toHaveLength(0);
-  expect(discord.message(thread)?.author.id).toBe(ALEX.id);
-  expect(discord.channels.has(thread)).toBe(true);
+  expect(discord.posted.filter(({ body }) => JSON.stringify(body).includes(resolving))).toHaveLength(1);
+  expect(discord.channels.has(thread)).toBe(false);
+  expect(discord.message(thread)).toBeUndefined();
 }, 60_000);
 
 test('a legacy signal cannot delete a thread, and a newer Done invalidates a pending signal', async () => {

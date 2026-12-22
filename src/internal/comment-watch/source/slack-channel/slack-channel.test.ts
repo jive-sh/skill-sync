@@ -545,7 +545,7 @@ test('a deletion cut off part way goes on from what is left, and one whose answe
 test.each([
   { change: 'someone posts', open: 'someone posted in the thread after the signal' },
   { change: 'a message is edited', open: 'the thread changed after the signal' },
-  { change: 'the signal is taken back', open: 'the settlement signal is no longer in the thread' },
+  { change: 'the signal is taken back', open: 'no signal to settle the thread is left in it' },
 ])('where $change before the deletion, the thread stays as it is', async ({ change, open }) => {
   const { slack, source, list, root } = await planned();
   const check = slack.reactors({ ts: root, name: 'white_check_mark' });
@@ -621,12 +621,42 @@ test('a thread people started and called the bot into later is theirs: it is mar
   const root = slack.say({ text: 'A discussion between people' });
   slack.say({ text: MENTION + ' what do you think?', thread_ts: root });
   slack.say({ text: 'clanker COMPLETE', thread_ts: root });
-  const { settles } = await list();
+  const { settles, threads } = await list();
+  // Nothing is left to do there, so it is never settled again.
+  expect(threads.map(({ discussion, closed }) => ({ discussion, closed }))).toEqual([{ discussion: settles[0]!.discussion, closed: true }]);
   expect(await settle(source, settles[0]!)).toEqual({ settled: KEPT_OPEN });
   // So is one whose signal was read before the watch deleted threads.
-  const { settlement: _, ...before } = JSON.parse(settles[0]!.ref);
-  expect(await settle(source, { ...settles[0]!, ref: JSON.stringify({ ...before, message: root }) })).toEqual({ settled: KEPT_OPEN });
+  expect(await settle(source, beforeDeletion(settles[0]!))).toEqual({ settled: KEPT_OPEN });
   expect(await deletions(slack)).toEqual([]);
+});
+
+/** A signal as releases before 0.33.0 kept it: without what its thread held. */
+const beforeDeletion = (signal: SettleSignal): SettleSignal => {
+  const { settlement: _, ...ref } = JSON.parse(signal.ref);
+  return { ...signal, ref: JSON.stringify(ref) };
+};
+
+test('a thread started for the bot that a release before 0.33.0 marked settled and left there is deleted, as it is now', async () => {
+  const { slack, source, complete } = await planned();
+  const { signal } = await complete();
+  expect(await settle(source, await onward(source, await onward(source, beforeDeletion(signal))))).toEqual({ settled: 'deleted the thread' });
+  expect(slack.messages).toEqual([]);
+});
+
+test('each thread read is given whole on every read, with its posts in order, and open until it is deleted', async () => {
+  const { source, list, root, plan, complete } = await planned();
+  const said = async () => (await list()).threads.map(({ discussion, conversation, posts, closed }) => ({
+    discussion, conversation, closed, posts: posts.map(({ post, mine, text }) => ({ post, mine, text: text.split('\n')[0] })),
+  }));
+  const id = `TONE/${CHANNEL}/${root}`;
+  const thread = { discussion: id, conversation: id, closed: false, posts: [
+    { post: id, mine: false, text: `${MENTION} rename` }, { post: `TONE/${CHANNEL}/${plan}`, mine: true, text: '🤖: **Plan**' },
+  ] };
+  expect(await said()).toEqual([thread]);
+  expect(await said()).toEqual([thread]);
+  const { signal } = await complete();
+  await settle(source, await onward(source, await onward(source, signal)));
+  expect(await said()).toEqual([]);
 });
 
 test("the bot's own mention or the tag in any case starts explicit feedback, an untagged FEEDBACK: in its thread is not for the agent at all, and a comment while its plan waits names the plan", async () => {

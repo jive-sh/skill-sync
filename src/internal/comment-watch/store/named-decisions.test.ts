@@ -32,7 +32,7 @@ const setup = (source = 'slack', assignment: Assignment = harness) => {
   const store = open(assignment);
   const take = (watch: SqliteCommentStore, ...events: SourceEvent[]) => run(() => watch.take({
     source, at: 1, classify: () => 'queued',
-    listing: { cursor: '1', notes: [], watched: [], settles: [], events: events.map(event => ({ event, before: false, conversation: event.ref })) },
+    listing: { cursor: '1', notes: [], watched: [], settles: [], threads: [], events: events.map(event => ({ event, before: false, conversation: event.ref })) },
   }));
   const sources = [{ id: source }];
   return { db, store, take, open, sources };

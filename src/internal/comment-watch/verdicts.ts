@@ -103,6 +103,12 @@ export const readConversation = <P>(input: { readonly posts: ReadonlyArray<Said<
   return readings;
 };
 
+/** The approval that stands for each plan: a person's reply or their reaction, and none where they rejected it as well. */
+export const approvals = <P>(readings: ReadonlyArray<Reading<P>>): ReadonlyArray<Exclude<Reading<P>, { readonly kind: 'comment' }>> => {
+  const verdicts = readings.filter((r) => r.kind !== 'comment');
+  return verdicts.filter((v) => v.verdict === 'approved' && !verdicts.some((other) => other.verdict === 'rejected' && other.plan === v.plan));
+};
+
 const newestPlanIndex = (posts: ReadonlyArray<Pick<Said<unknown>, 'role' | 'text'>>): number => posts.findLastIndex((p) => p.role === 'agent' && isPlan(p.text));
 
 /** The newest plan of a conversation: the one post whose reactions can decide anything, which a place reads them for. */

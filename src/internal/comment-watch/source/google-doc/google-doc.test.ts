@@ -534,6 +534,32 @@ test('a 👀 Google refused is tried again after the next read', async () => {
 const settle = (source: ICommentSource, signal: Listing['settles'][number]) => Effect.runPromise(Effect.gen(() => source.settle(signal)));
 const DONE = '🤖: - Done in https://github.com/o/r/commit/0123. I renamed it.';
 
+test('each comment is given whole on every read, open until it is resolved, and one that is resolved is still given', async () => {
+  const { doc } = docPlace();
+  const read = reader(on(doc, 't.1'));
+  await read();
+  const thread = doc.comment({ tab: 't.1', text: '@clanker rename it', by: 'A reader' });
+  const plan = doc.replyTo(thread, { text: '🤖: **Plan**\n- I will rename it.' });
+  const approved = doc.replyTo(thread, { text: 'clanker APPROVED', by: 'A reader' });
+  const { events, threads } = await read();
+  const snapshot = {
+    discussion: thread.commentId, conversation: thread.commentId, ref: JSON.stringify({ commentId: thread.commentId }), closed: false,
+    posts: [
+      { post: `${thread.commentId}/${thread.headPost.postId}`, mine: false, text: '@clanker rename it' },
+      { post: `${thread.commentId}/${plan.postId}`, mine: true, text: '🤖: **Plan**\n- I will rename it.', approvalKey: events.find((e) => e.event.kind === 'plan approved')!.event.key },
+      { post: `${thread.commentId}/${approved.postId}`, mine: false, text: 'clanker APPROVED' },
+    ],
+  };
+  expect(threads).toHaveLength(1);
+  expect(threads[0]).toMatchObject(snapshot);
+  expect(threads[0]!.posts.filter((p) => p.approvalKey !== undefined)).toHaveLength(1);
+  expect((await read()).threads).toEqual(threads);
+  thread.status = 'RESOLVED';
+  expect((await read()).threads).toEqual([{ ...threads[0]!, closed: true }]);
+  thread.status = 'OPEN';
+  expect((await read()).threads).toEqual(threads);
+});
+
 test('a COMPLETE, whoever gives it, resolves the comment once with no Done, the way the editor does, and is read again the same', async () => {
   const { doc } = docPlace();
   const source = on(doc, 't.1');

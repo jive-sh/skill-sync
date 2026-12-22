@@ -103,9 +103,9 @@ export const defineFind = (deps: {
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });
     const cleanup: string[] = [];
-    if (!notice && listing.observedThreads) {
-      const repairs = yield* reconcile(deps.store, source, listing.observedThreads, deps.now);
-      cleanup.push(`${listing.observedThreads.length} threads checked, ${repairs} missing reports queued`);
+    if (!notice) {
+      const missing = yield* reconcile({ store: deps.store, source, threads: listing.threads, tag: deps.tag, now: deps.now });
+      cleanup.push(`${listing.threads.length} threads checked`, ...missing);
     }
     if (source.removeDeletedImage && !notice) {
       for (const image of yield* deps.store.images.tracked(source.id)) {
@@ -143,7 +143,7 @@ export const defineFind = (deps: {
     return { queued, notes: done.flatMap((d) => d.notes) };
   });
 
-  const FIND = defineStep({ name: 'Find', runs: 'deterministic', shared: true, at, description: 'Reads each source, queues new requests, checks visible threads for missing replies and keeps 👀 on unanswered comments.', success: Read, reason: (r) => [`${r.queued} queued`, ...r.notes].join('; ') });
+  const FIND = defineStep({ name: 'Find', runs: 'deterministic', shared: true, at, description: 'Reads each source, queues new requests and whatever its threads still need, and keeps 👀 on unanswered comments.', success: Read, reason: (r) => [`${r.queued} queued`, ...r.notes].join('; ') });
   const workflow = defineWorkflow({
     at, item: null, description: 'Reads every place this machine watches and queues each new comment for an agent.', steps: () => [FIND],
     graph: () => [

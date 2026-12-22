@@ -65,7 +65,7 @@ export const definePost = (deps: {
     const post = yield* store.post({ id, now: now() });
     // Nothing for an agent's work is posted in a settled discussion; one tried already is left to Post to find.
     if (AGENTS_WORK.has(post.purpose) && post.thereBefore === null && Option.isNone(post.posted) && post.refused === null &&
-        store.settlements.isInSettledDiscussion(post.event.key) && !(yield* store.images.hasDeliveredPart(id))) {
+        (yield* store.settlements.isInSettledDiscussion(post.event.key)) && !(yield* store.images.hasDeliveredPart(id))) {
       yield* store.recordRefused({ id, why: IN_SETTLED_DISCUSSION });
       return { verdict: 'not posted' as const, reasons: [IN_SETTLED_DISCUSSION], by: 'its discussion is settled' };
     }
@@ -73,7 +73,7 @@ export const definePost = (deps: {
     // Check before judging a new draft. After a send attempt, Post must look for a lost receipt before refusing a retry.
     const { event } = post;
     if (post.thereBefore === null && post.purpose === 'reply' && !isOrderKind(event.kind) && Option.isNone(post.posted) && post.refused === null &&
-        store.dispatch.assignmentFor(event.key)?.startsWith('slack:')) {
+        (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:')) {
       const allowed = yield* Effect.result(authorizeHarnessResult(deps.sources.find(s => s.id === event.source), event));
       if (Result.isFailure(allowed)) {
         const error = allowed.failure;

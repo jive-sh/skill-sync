@@ -156,7 +156,7 @@ export class DiscordChannelSource implements ICommentSource {
     return thread === undefined || thread === channel || thread === message;
   }
 
-  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => [], history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, unanswered?: () => Effect.fn.Return<ReadonlyArray<Pick<SourceEvent, 'ref'>>, WatchStoreError>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
     const was: Cursor = Option.isNone(cursor) ? { after: {}, looking: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const bot = yield* this.bot();
     const focus = pickup?.notice;
@@ -209,11 +209,11 @@ export class DiscordChannelSource implements ICommentSource {
         } else {
           direct = message;
           if (isReadable(input) && isComment(input) && !this.completes(input) &&
-              verdictOfText({ text: textOf(input), tag: this.set.tag }) === null && pickup.eligible(key, message.id) &&
+              verdictOfText({ text: textOf(input), tag: this.set.tag }) === null && (yield* pickup.eligible(key, message.id)) &&
               !message.reactions?.some(r => r.me && r.emoji.name === EYES)) {
             const confirmed = pickup.requested(key, created(message.timestamp));
             const done = yield* Effect.result(Effect.gen(() => this.api.react({ ...at, emoji: EYES, reacted: true })));
-            if (Result.isSuccess(done)) { confirmed(); marked = key; }
+            if (Result.isSuccess(done)) { yield* confirmed(); marked = key; }
           }
         }
       }
@@ -250,7 +250,7 @@ export class DiscordChannelSource implements ICommentSource {
     const comments: Looked[] = [];
     let read = 0;
     let unreadable = 0;
-    const take = (reading: Taken, channel: Channel, recovered = false) => {
+    const take = (reading: Taken, channel: Channel, recovered = false) => Effect.gen({ self: this }, function* () {
       const plan = [...plans.values()].find((p) => p.channel === reading.looked.message.channel_id &&
         (p.channel === p.parent ? reading.ancestors.includes(p.message) : p.conversation === p.channel) &&
         compareSnowflakes(p.message, reading.event.post) < 0);
@@ -258,7 +258,9 @@ export class DiscordChannelSource implements ICommentSource {
       if (recovered && reading.verdict !== null) {
         if (plan?.digest === undefined || plan.updates?.some((id) => compareSnowflakes(id, reading.event.post) >= 0)) return;
         if (reading.to !== plan.message && !plan.updates?.includes(reading.to)) return;
-        if (['approved', 'rejected'].some((verdict) => history?.known(this.keyOf({ channel: plan.channel, message: `${plan.message}/${verdict}` })))) return;
+        for (const verdict of ['approved', 'rejected']) {
+          if (history && (yield* history.known(this.keyOf({ channel: plan.channel, message: `${plan.message}/${verdict}` })))) return;
+        }
         // Suppress an invalid or losing signal. A verified decision replaces this entry below.
         decided.set(reading.event.key, null);
       }
@@ -272,7 +274,7 @@ export class DiscordChannelSource implements ICommentSource {
         replies.set(plan.message, [...replies.get(plan.message) ?? [], reading]);
       }
       comments.push(reading.looked);
-    };
+    });
 
     // Keep successes even if Discord won't return context for another message in this window.
     const revisit = (place: HistoryPlace) => Effect.gen({ self: this }, function* () {
@@ -295,15 +297,15 @@ export class DiscordChannelSource implements ICommentSource {
       for (const message of late ? [late] : result.success) {
         if (compareSnowflakes(message.id, place.through) > 0 || answered.has(message.id) ||
             !isComment({ message, bot, tag: this.set.tag }) || this.completes({ message, bot }) ||
-            history.known(this.keyOf({ channel: id, message: message.id }))) continue;
+            (yield* history.known(this.keyOf({ channel: id, message: message.id })))) continue;
         const checked = yield* Effect.result(Effect.gen(() => this.missed({ place, message, bot })));
         if (Result.isFailure(checked)) {
           if (focus) return yield* Effect.fail(checked.failure);
           retryHistory.add(id);
           historyNotes.push(`history for ${id}/${message.id} could not be read: ${checked.failure.reason}`);
         } else if (Option.isSome(checked.success)) {
-          if (late && checked.success.value.verdict === null) pickup?.eligible(checked.success.value.event.key, message.id);
-          take(checked.success.value, place.channel, true);
+          if (late && pickup && checked.success.value.verdict === null) yield* pickup.eligible(checked.success.value.event.key, message.id);
+          yield* take(checked.success.value, place.channel, true);
           revisited++;
         }
       }
@@ -367,7 +369,7 @@ export class DiscordChannelSource implements ICommentSource {
       this.notePlans({ channel: found.channel, plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
       for (const message of messages.filter((m) => isComment({ message: m, bot, tag: this.set.tag }) && !this.completes({ message: m, bot }))) {
         const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
-        take(taken, found.channel);
+        yield* take(taken, found.channel);
       }
 
       yield* revisit({ channel: found.channel, project, through: previous, startsThreads: can.startsThreads, own });
@@ -406,7 +408,7 @@ export class DiscordChannelSource implements ICommentSource {
         threads[thread.id] = { parent: channel, after: inThread.at(-1)?.id ?? from };
         this.notePlans({ channel: found.channel, plans, messages: inThread, bot, parent: channel, conversationOf: () => thread.id });
         yield* revisit({ channel: found.channel, project, through: from, thread });
-        for (const reading of readings) take(reading, found.channel);
+        for (const reading of readings) yield* take(reading, found.channel);
         settles.push(...signals);
         snapshots.push(snapshot);
       }
@@ -463,7 +465,7 @@ export class DiscordChannelSource implements ICommentSource {
 
     // 0.27.0 dropped unanswered comments after a style refusal. Restore their references without replaying deliveries.
     const pending = new Map(was.looking.filter((w) => continuing.has(w.parent ?? w.channel)).map((w) => [w.message, w]));
-    if (!focus && !this.restored) for (const event of unanswered()) {
+    if (!focus && !this.restored && unanswered) for (const event of yield* unanswered()) {
       const ref = yield* this.refOf(event);
       if (ref.watchId !== reminderProjects.get(ref.channel)?.watchId) continue;
       if (pending.has(ref.message)) continue;
@@ -538,7 +540,7 @@ export class DiscordChannelSource implements ICommentSource {
     const failed: string[] = [];
     let changed = 0;
     for (const { key, message } of this.last) {
-      const state = desired(key);
+      const state = yield* desired(key);
       const wanted = state === 'show';
       const shown = (message.reactions ?? []).some((r) => r.me && r.emoji.name === EYES);
       if (state === 'ignore' || wanted === shown) {

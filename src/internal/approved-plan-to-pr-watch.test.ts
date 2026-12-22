@@ -79,13 +79,13 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     });
 
   let now = Date.now() / 1000;
-  const start = () => {
+  const start = async () => {
     let clock = 0;
     const api = new SlackApi({ client: slack.client(), tokens, now: () => clock += 5000 });
     const io = delivery({ home, settings, transport: { send }, slack: api });
     const sources = [slack.source(join(home, 'tokens'), 'project', channels)];
     // As the daemon runs them: each on its own engine and records, joined only by the workflow directory.
-    const host = hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport: { send }, client: slack.client(), platform }, {
+    const host = await hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport: { send }, client: slack.client(), platform }, {
       gh,
       io: { ...io, openThread: async job => {
         if (delayed && job.pr.url === first.url) await delayed.promise;
@@ -93,7 +93,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       } },
     }));
     const prs = host.reviews;
-    const watch = makeCommentWatch({
+    const watch = await makeCommentWatch({
       folder: home, sources, told,
       channelHarnesses: { home, sources: channels, harnesses: settings.harnesses },
       tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
@@ -112,6 +112,8 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       const find = watch.platform.steps.declaredWorkflows().find(w => w.name === FIND_WORKFLOW)!;
       now += FIND_EVERY_SECONDS;
       await watch.runtime.runPromise(find.startOn({ turn: now }, { wait: true }));
+      // Find leaves Deliver starting: joining that start keeps it from looking idle before its run exists.
+      await watch.deliver();
       await idle(DELIVER_WORKFLOW);
       now += FIND_EVERY_SECONDS;
       await watch.deliver();
@@ -127,9 +129,9 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     } };
   };
 
-  let active!: ReturnType<typeof start>;
+  let active!: Awaited<ReturnType<typeof start>>;
   try {
-    active = start();
+    active = await start();
     await active.prs.turn();
     await active.turn();
     const request = slack.say({ text: MENTION + ' open review threads for #42 and #41' });
@@ -194,18 +196,18 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const pending = await Effect.runPromise(Effect.gen(() => active.watch.store.toPost(now)));
     expect(pending).toHaveLength(1);
     await active.stop();
-    active = start();
+    active = await start();
     await active.prs.turn();
     const result = await Effect.runPromise(Effect.gen(() => active.watch.store.post({ id: pending[0]!, now })));
     expect(result.event).toMatchObject({ source: 'slack', kind: 'plan approved' });
-    expect(active.watch.store.dispatch.assignmentFor(result.event.key)).toBe('slack:reviewer');
+    expect(await Effect.runPromise(Effect.gen(() => active.watch.store.dispatch.assignmentFor(result.event.key)))).toBe('slack:reviewer');
     await active.turn();
     await active.post();
     await active.turn();
     await active.post();
 
     await expect(submit(approval)).rejects.toThrow('approval');
-    expect(active.watch.store.isAnswered(result.event.key)).toBe(true);
+    expect(await Effect.runPromise(Effect.gen(() => active.watch.store.isAnswered(result.event.key)))).toBe(true);
     expect(slack.posts).toHaveLength(7);
     expect(slack.posts.every(p => p.channel === CHANNEL)).toBe(true);
     const replies = slack.posts.filter(p => p.thread_ts === request);

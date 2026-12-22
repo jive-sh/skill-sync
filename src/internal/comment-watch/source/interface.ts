@@ -238,7 +238,7 @@ export interface Shown { readonly changed: number; readonly failed: ReadonlyArra
 
 export interface Receipts extends Pick<Pickup, 'claimReply' | 'releaseReply'> {
   /** Leave a receipt on an untracked message alone. */
-  readonly desired: (key: string) => 'show' | 'clear' | 'ignore';
+  readonly desired: (key: string) => Effect.fn.Return<'show' | 'clear' | 'ignore', WatchStoreError>;
   /** Call once before an add. On success confirm each message that add acknowledged. */
   readonly requested: () => (key: string, messageAt: number) => Effect.fn.Return<void, WatchStoreError>;
 }
@@ -256,7 +256,7 @@ export interface HistoryWindow {
   readonly now: number;
   readonly since: number;
   readonly dueBefore: number;
-  readonly known: (key: string) => boolean;
+  readonly known: (key: string) => Effect.fn.Return<boolean, WatchStoreError>;
 }
 
 export type ReminderEvent = Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'> & {
@@ -275,7 +275,7 @@ export interface ICommentSource extends IConversationTitles, IConversationSettle
   /** Its places and their entries as the settings alone name them, for what no read has come to. */
   readonly settings: ReadonlyArray<NamedPlace>;
   /** A source that reads only new messages can also revisit unanswered comments for 👀 after a restart. */
-  newSince(cursor: Option.Option<string>, unanswered?: () => ReadonlyArray<Pick<SourceEvent, 'ref'>>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure>;
+  newSince(cursor: Option.Option<string>, unanswered?: () => Effect.fn.Return<ReadonlyArray<Pick<SourceEvent, 'ref'>>, WatchStoreError>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError>;
   /** Reconcile the listing with Find's desired receipts. Failed changes are retried on the next listing. */
   showReceived(input: Receipts): Effect.fn.Return<Shown, WatchStoreError>;
   /** Remove only this bot's receipt from the exact request. Find reconciles a failed removal. */

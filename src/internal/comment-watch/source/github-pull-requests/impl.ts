@@ -5,6 +5,7 @@
 import { Effect, Option, Result, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
 import type { RepositoryAuthor } from './settings';
+import type { WatchStoreError } from '../../store/interface';
 import type { NamedPlace } from '../../watching';
 import { HttpApi, type Answer } from '../http-api';
 import { repositoryImages } from './images';
@@ -70,7 +71,7 @@ export class GitHubPullRequestsSource implements ICommentSource {
     this.graph = new GitHubGraphQL(this.api);
   }
 
-  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
     const was = Option.isNone(cursor) ? { since: {}, open: {} } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const spent = nothingSpent();
     if (pickup) {
@@ -94,11 +95,11 @@ export class GitHubPullRequestsSource implements ICommentSource {
       const post = node.__typename === 'PullRequestReview' ? 'review:' + node.id :
         (node.__typename === 'IssueComment' ? 'conversation:' : 'line:') + node.fullDatabaseId;
       const words = { text: node.body, tag: this.set.tag };
-      if (isOrder(words) && ordinaryRequest(words) && pickup.eligible(key, post) &&
+      if (isOrder(words) && ordinaryRequest(words) && (yield* pickup.eligible(key, post)) &&
           !node.reactionGroups?.some(g => g.content === 'EYES' && g.viewerHasReacted)) {
         const confirmed = pickup.requested(key, created(node.createdAt));
         const done = yield* Effect.result(Effect.gen(() => this.graph.ask(q.ADD_EYES, { id: node.id }, spent)));
-        if (Result.isSuccess(done)) confirmed();
+        if (Result.isSuccess(done)) yield* confirmed();
       }
       const entries = yield* this.details([{ id: pull.id, pair: pairKey(pair), since, updatedAt: '' }], spent);
       const valid = entries.filter(e => same(e.pull.repository.nameWithOwner, notice.resource) && e.pull.author &&
@@ -182,12 +183,13 @@ export class GitHubPullRequestsSource implements ICommentSource {
     };
   }
 
-  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
-    const changes = this.eyes.flatMap((e) => {
-      const state = desired(e.key);
-      if (state === 'ignore' || e.shown === (state === 'show')) return [];
-      return [{ ...e, eyes: !e.shown }];
-    });
+  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
+    const changes = [];
+    for (const e of this.eyes) {
+      const state = yield* desired(e.key);
+      if (state === 'ignore' || e.shown === (state === 'show')) continue;
+      changes.push({ ...e, eyes: !e.shown });
+    }
     const failed: string[] = [];
     for (const { subject, eyes, key, messageAt } of changes) {
       const confirm = eyes ? requested() : undefined;

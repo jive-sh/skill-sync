@@ -38,9 +38,12 @@ export function* postParts(input: {
   if (thereBefore !== null && next !== undefined) {
     // A lost response can be recovered only from a new, unclaimed message after the confirmed prefix.
     const start = last === undefined ? 0 : messages.findIndex((m) => m.post === last.post) + 1;
-    const found = messages.slice(start).find((m) => matches(m, confirmed.length) && !prior.has(m.post) &&
-      !store.postedHere({ source: post.event.source, post: m.post }));
-    if (input.files && !found && messages.slice(start).some(m => !prior.has(m.post) && m.text.trim() === next.trim() && !store.postedHere({ source: post.event.source, post: m.post }))) {
+    const unclaimed: ReplyPart[] = [];
+    for (const m of messages.slice(start)) {
+      if (!prior.has(m.post) && !(yield* store.postedHere({ source: post.event.source, post: m.post }))) unclaimed.push(m);
+    }
+    const found = unclaimed.find((m) => matches(m, confirmed.length));
+    if (input.files && !found && unclaimed.some((m) => m.text.trim() === next.trim())) {
       return yield* Effect.fail(unverified());
     }
     if (found !== undefined) {

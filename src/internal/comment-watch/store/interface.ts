@@ -162,11 +162,11 @@ export interface ISettlements {
    * Whether a source's discussion is settled: a person's signal settled it, or was taken and is not acted on yet, since a
    * signal always wins. Runs inside the transaction that takes a listing, after its signals are taken.
    */
-  isSettled(input: { readonly source: string; readonly discussion: string }): boolean;
+  isSettled(input: { readonly source: string; readonly discussion: string }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Whether the discussion of the event found as `key` is settled, as `isSettled` says. */
-  isInSettledDiscussion(key: string): boolean;
+  isInSettledDiscussion(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   /** Whether the discussion of the event found as `key` has a signal to settle it that is not acted on yet. */
-  isSettling(key: string): boolean;
+  isSettling(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   /**
    * Queues the signal that settled a discussion again, with what its source needs to settle it as a listing shows it now, since
    * its place still has it open. Whether it was queued now: not where the discussion is not settled, or is being settled.
@@ -247,7 +247,7 @@ export interface ICommentStore {
   readonly images: SqliteImages;
   readonly dispatch: {
     /** The persisted conversation route. Default worker decisions have no drafting assignment. */
-    assignmentFor(key: string): Assignment | undefined;
+    assignmentFor(key: string): Effect.fn.Return<Assignment | undefined, WatchStoreError>;
     original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
     refuseDraft(input: { readonly delivery: string; readonly key: string; readonly reason: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   };
@@ -266,12 +266,12 @@ export interface ICommentStore {
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once
    * or not at all. Gives the events it queued.
    */
-  take(input: { readonly source: string; readonly listing: Listing; readonly pickup?: { readonly id?: string; readonly key?: string; readonly platform: string; readonly fallback: boolean }; readonly classify: (listed: Listed) => Found; readonly tag?: string; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
-  processed(id: string): boolean;
-  known(key: string): boolean;
-  claimReceipt(input: { source: string; thread: string; at: number; windowMs: number }): boolean;
-  releaseReceipt(source: string, thread: string): void;
-  earlyRead(read: CommentRead): void;
+  take(input: { readonly source: string; readonly listing: Listing; readonly pickup?: { readonly id?: string; readonly key?: string; readonly platform: string; readonly fallback: boolean }; readonly classify: (listed: Listed) => Effect.fn.Return<Found, WatchStoreError>; readonly tag?: string; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  processed(id: string): Effect.fn.Return<boolean, WatchStoreError>;
+  known(key: string): Effect.fn.Return<boolean, WatchStoreError>;
+  claimReceipt(input: { source: string; thread: string; at: number; windowMs: number }): Effect.fn.Return<boolean, WatchStoreError>;
+  releaseReceipt(source: string, thread: string): Effect.fn.Return<void, WatchStoreError>;
+  earlyRead(read: CommentRead): Effect.fn.Return<void, WatchStoreError>;
   recordRead(read: CommentRead): Effect.fn.Return<void, WatchStoreError>;
   /** A source's listing failed: `why` for a record, `plain` for a person. Gives whether it had been working until now. */
   listingFailed(input: { readonly source: Taken; readonly why: string; readonly plain: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
@@ -348,17 +348,17 @@ export interface ICommentStore {
   /** It never will be made: the service, or the protocol, won't have it. */
   recordRefused(input: { readonly id: string; readonly why: string }): Effect.fn.Return<void, WatchStoreError>;
   /** Whether a post of a source is one this machine made, whatever its text says now. */
-  postedHere(input: { readonly source: string; readonly post: string }): boolean;
+  postedHere(input: { readonly source: string; readonly post: string }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Whether an event is one to answer. */
-  isQueued(key: string): boolean;
+  isQueued(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   /** Whether an event is a comment in a discussion already settled, which the watch answered itself. */
-  isOnSettledThread(key: string): boolean;
+  isOnSettledThread(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   /** Whether a reply to an event has been posted. */
-  isAnswered(key: string): boolean;
+  isAnswered(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   /** Queued comments with no posted reply, including those already delivered. */
-  unansweredComments(source: string): ReadonlyArray<Pick<SourceEvent, 'ref'>>;
+  unansweredComments(source: string): Effect.fn.Return<ReadonlyArray<Pick<SourceEvent, 'ref'>>, WatchStoreError>;
   /** Whether the newest of what was queued in an event's conversation is a rejected plan: they have said nothing since. */
-  standsRejected(key: string): boolean;
+  standsRejected(key: string): Effect.fn.Return<boolean, WatchStoreError>;
 }
 
 export interface ThreadRequest {

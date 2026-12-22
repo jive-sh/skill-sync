@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import { version } from '../../../../package.json';
 import type { AcpLaunch } from '../../writer/interface';
-import { HarnessLogError, type Direction } from './log';
+import { HarnessLogError, type SessionRecorder } from './log';
 
 /** The agent reached its subscription's usage limit: ACP's Quota exceeded, with the reset time where the agent knows it. */
 export class AgentQuotaExceeded extends Data.TaggedError('AgentQuotaExceeded')<{ readonly message: string; readonly maybeResetsAt: Option.Option<number> }> {}
@@ -36,8 +36,8 @@ export interface DraftRequest {
   /** The model to pick where the agent offers one by this name as its session's model option. */
   readonly model: string;
   readonly timeoutMs: number;
-  /** Called with each message either side sends, as it crosses. A throw fails the connection. */
-  readonly record: (entry: { readonly direction: Direction; readonly message: unknown }) => void;
+  /** Run with each message either side sends, before it crosses. A failure fails the connection. */
+  readonly record: SessionRecorder['record'];
 }
 
 export interface IAcpClient {
@@ -67,12 +67,12 @@ const refused = (request: acp.RequestPermissionRequest): acp.RequestPermissionRe
 };
 
 /** Copies each message onto `record` as it crosses `stream`, in both directions. */
-const recorded = (stream: acp.Stream, record: DraftRequest['record']): acp.Stream => {
-  const sent = new TransformStream<acp.AnyMessage, acp.AnyMessage>({ transform(message, out) { record({ direction: 'sent', message }); out.enqueue(message); } });
+const recorded = (stream: acp.Stream, record: (...entry: Parameters<DraftRequest['record']>) => Promise<void>): acp.Stream => {
+  const sent = new TransformStream<acp.AnyMessage, acp.AnyMessage>({ async transform(message, out) { await record({ direction: 'sent', message }); out.enqueue(message); } });
   void sent.readable.pipeTo(stream.writable).catch(() => { /* The connection reports a closed agent itself. */ });
   return {
     writable: sent.writable,
-    readable: stream.readable.pipeThrough(new TransformStream<acp.AnyMessage, acp.AnyMessage>({ transform(message, out) { record({ direction: 'received', message }); out.enqueue(message); } })),
+    readable: stream.readable.pipeThrough(new TransformStream<acp.AnyMessage, acp.AnyMessage>({ async transform(message, out) { await record({ direction: 'received', message }); out.enqueue(message); } })),
   };
 };
 
@@ -96,9 +96,9 @@ const runTurn = async (request: DraftRequest, signal: AbortSignal): Promise<stri
   let initialized = false;
   // The log's own failure, kept: the connection it breaks reports only that it closed.
   let maybeLogFailure: Option.Option<unknown> = Option.none();
-  const record: DraftRequest['record'] = (entry) => {
+  const record = async (...entry: Parameters<DraftRequest['record']>) => {
     try {
-      request.record(entry);
+      await Effect.runPromise(Effect.gen(() => request.record(...entry)));
     } catch (e) {
       if (Option.isNone(maybeLogFailure)) maybeLogFailure = Option.some(e);
       throw e;

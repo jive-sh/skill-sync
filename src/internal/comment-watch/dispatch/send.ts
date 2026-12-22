@@ -8,7 +8,7 @@ import type { ICommentStore, KnownEvent, WatchStoreError } from '../store/interf
 import type { Delivery } from '../t3';
 import { keyOf, targetKey } from '../key';
 import { approvedPrompt } from './approved';
-import { T3_VARIANT } from './experiment';
+import { T3_VARIANT, type Assignment } from './experiment';
 import { Dispatched, type DispatchRoutes, type ApprovedTurn } from './interface';
 
 export interface DispatchServices {
@@ -69,7 +69,13 @@ export const send = (deps: DispatchServices) => (delivery: Delivery, items: Read
     const exclusive = Option.isSome(run) && run.value.queue !== targetKey(delivery.target);
     const event = items.length === 1 ? items[0] : undefined;
     // A missing claim normally indicates a router control. Never let that fallback take a named conversation.
-    const named = items.map(item => store.dispatch.assignmentFor(item.key)).find(route => route?.startsWith('slack:'));
+    let named: Assignment | undefined;
+    for (const item of items) {
+      const route = yield* store.dispatch.assignmentFor(item.key);
+      if (!route?.startsWith('slack:')) continue;
+      named = route;
+      break;
+    }
     const service = named ?? assignment;
     const failed = (reason: string) => new ServiceUnavailable({ service, reason, plain: `${service} has no confirmed result` });
     if (named || assignment.startsWith('slack:')) {

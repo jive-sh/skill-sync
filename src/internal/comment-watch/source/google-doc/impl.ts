@@ -8,6 +8,7 @@ import { approvals, readConversation, VERDICT_KIND, type Reading, type Said } fr
 import { settleSignals } from '../../settlement';
 import { Recent } from '../../recent';
 import type { GoogleDocSettings } from './settings';
+import type { WatchStoreError } from '../../store/interface';
 import type { NamedPlace } from '../../watching';
 import { DriveImages, DRIVE } from './images';
 import type { TrackedImage } from '../../store/images';
@@ -92,7 +93,7 @@ export class GoogleDocSource implements ICommentSource {
    * Every comment and reply for the agent that no agent has replied to yet, on every tab under a listed top-level tab, each
    * time: whether one is already queued is the store's to know, by its key. One there before the watch was is no different.
    */
-  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
     const doc = yield* this.read();
     const was = Option.isNone(cursor) ? { threads: {} } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const present = tabIds(doc);
@@ -151,16 +152,16 @@ export class GoogleDocSource implements ICommentSource {
         // Tab coverage, resolution and earlier replies are visible only in the Docs comment listing.
         // Reuse the existing eyes reply before assembling context or routing a draft.
         if (pickup && !plan && (pickup.notice.post === post.postId || (post === thread.headPost && pickup.notice.post === thread.commentId)) &&
-            pickup.eligible(key, id) && !posts.slice(i + 1).some(p => p.author?.me && isEyes(p.content ?? '')) &&
+            (yield* pickup.eligible(key, id)) && !posts.slice(i + 1).some(p => p.author?.me && isEyes(p.content ?? '')) &&
             !this.justShown.isRecent({ item: thread.commentId, now: this.now() }) &&
-            pickup.claimReply?.(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS) !== false) {
+            (pickup.claimReply === undefined || (yield* pickup.claimReply(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS)))) {
           this.justShown.mark({ item: thread.commentId, now: this.now() });
           const confirmed = pickup.requested(key, post.createTime ? created(post.createTime) : pickup.notice.createdAt ?? NaN);
           const result = yield* Effect.result(Effect.gen(() => this.batch({ requests: [{ addCommentReply: { commentId: thread.commentId, post: { content: EYES_REPLY } } }] })));
-          if (Result.isSuccess(result)) confirmed();
+          if (Result.isSuccess(result)) yield* confirmed();
           else if (result.failure._tag !== 'ServiceUnavailable') {
             this.justShown.forget(thread.commentId);
-            pickup.releaseReply?.(thread.commentId);
+            if (pickup.releaseReply) yield* pickup.releaseReply(thread.commentId);
           }
         }
         events.push({ before: false, conversation: thread.commentId, event: {
@@ -233,7 +234,7 @@ export class GoogleDocSource implements ICommentSource {
    * Google's APIs have no reactions, so 👀 is a reply in the comment's thread, deleted once it is answered: an edit of it into
    * the answer would notify nobody.
    */
-  *showReceived({ desired, requested, claimReply, releaseReply }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
+  *showReceived({ desired, requested, claimReply, releaseReply }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
     if (this.last === null) return { changed: 0, failed: [] };
     const { doc, tabOf, covering } = this.last;
     const failed: string[] = [];
@@ -249,23 +250,26 @@ export class GoogleDocSource implements ICommentSource {
       const posts = postsOf(thread);
       const isMine = (p: Post) => p.author?.me === true;
       const eyes = posts.flatMap((p, i) => (isMine(p) && isEyes(p.content ?? '') ? [i] : []));
-      const needed = new Map<number, ReturnType<typeof desired>>();
+      const needed = new Map<number, 'show' | 'clear' | 'ignore'>();
       // One reply can acknowledge several posts. Keep it until every tracked post
       // it covers is answered, and leave receipts for untracked posts alone.
-      const waiting = this.readingsOf(posts).flatMap((reading) => {
-        if (reading.kind !== 'comment') return [];
+      const waiting: Array<{ readonly key: string; readonly post: Post }> = [];
+      for (const reading of this.readingsOf(posts)) {
+        if (reading.kind !== 'comment') continue;
         const { i, post } = reading.post;
         const key = this.eventKey({ thread, post });
-        const state = desired(key);
+        const state = yield* desired(key);
         const receipt = eyes.find((e) => e > i);
-        if (receipt === undefined) return state === 'show' ? [{ key, post }] : [];
+        if (receipt === undefined) {
+          if (state === 'show') waiting.push({ key, post });
+          continue;
+        }
         const prior = needed.get(receipt);
         if (!prior || (prior !== 'show' && state !== 'ignore')) needed.set(receipt, state);
-        return [];
-      });
+      }
       for (const e of eyes.filter((i) => (!needed.has(i) || needed.get(i) === 'clear') && posts[i] !== thread.headPost)) yield* tried('👀 could not be deleted', { requests: [{ deleteCommentReply: { commentId: thread.commentId, postId: posts[e]!.postId } }] });
       if (!waiting.length || this.justShown.isRecent({ item: thread.commentId, now: this.now() }) ||
-          claimReply?.(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS) === false) continue;
+          (claimReply !== undefined && !(yield* claimReply(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS)))) continue;
       this.justShown.mark({ item: thread.commentId, now: this.now() });
       const confirm = requested();
       const failure = yield* tried('👀 could not be posted', { requests: [{ addCommentReply: { commentId: thread.commentId, post: { content: EYES_REPLY } } }] });
@@ -275,7 +279,7 @@ export class GoogleDocSource implements ICommentSource {
       // It was not posted: nothing to wait for.
       if (failure === 'Refused' || failure === 'SignInExpired') {
         this.justShown.forget(thread.commentId);
-        releaseReply?.(thread.commentId);
+        if (releaseReply) yield* releaseReply(thread.commentId);
       }
     }
     return { changed, failed };

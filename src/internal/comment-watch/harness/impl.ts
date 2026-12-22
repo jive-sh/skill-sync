@@ -84,7 +84,7 @@ export class AgentHarness implements IDraftingSession {
   /** The draft from the first subscription in order that takes it. A usage limit or an agent that cannot run moves it to the next. */
   private draft({ id, message }: { readonly id: string; readonly message: string }) {
     const { folder, log, acp, selection, timeoutMs } = this.config;
-    return selection.run((subscription) => Effect.gen(function* () {
+    return selection.run((subscription) => Effect.scoped(Effect.gen(function* () {
       const maybeLaunch = subscription.acpAgent();
       if (Option.isNone(maybeLaunch)) return yield* Effect.fail(subscriptionUnavailable(subscription.tool, 'has no Agent Client Protocol agent on this machine'));
       const session = randomUUID();
@@ -102,12 +102,9 @@ export class AgentHarness implements IDraftingSession {
           })}`)),
           AgentUnavailable: (e) => Effect.fail(subscriptionUnavailable(subscription.tool, e.reason)),
         }),
-        Effect.ensuring(Effect.sync(() => {
-          recorder.close();
-          fs.rmSync(cwd, { recursive: true, force: true });
-        })),
+        Effect.ensuring(Effect.sync(() => { fs.rmSync(cwd, { recursive: true, force: true }); })),
       );
-    }));
+    })));
   }
 
   release(id: string) { fs.rmSync(this.receipt(id), { force: true }); }

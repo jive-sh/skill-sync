@@ -1,4 +1,3 @@
-import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
 import { DispatchExperiment } from '../dispatch/experiment';
@@ -10,7 +9,7 @@ import { ACKNOWLEDGEMENT, EYES_REPLY } from '../protocol';
 import { Refused, type ICommentSource, type SettleSignal, type SourceEvent, type ThreadPost, type ThreadSnapshot } from '../source/interface';
 import { keptOpen } from '../source/kept-open';
 import { untitled } from '../source/untitled';
-import { SqliteCommentStore } from '../store/impl';
+import { emptyDatabase, openStore } from '../fakes/opened-store.test';
 import type { ThreadRequest } from '../store/interface';
 import type { WorkerReport } from '../worker';
 import { missingTasks, reconcile, type MissingTask } from './reconcile';
@@ -71,7 +70,7 @@ const setUp = ({ event, authorize, harness = 't3' }: { readonly event: SourceEve
     read: (name) => files.get(name)!, write: ({ name, text }) => { files.set(name, text); }, remove: (name) => { files.delete(name); },
   };
   const experiment = harness === 't3' ? t3Only : new DispatchExperiment({ flags: { *variant() { return harness; } }, variants: new Set(['t3', harness]) });
-  const store = new SqliteCommentStore(new Database(':memory:'), held, experiment);
+  const store = openStore(emptyDatabase(), held, experiment);
   const source: ICommentSource = {
     ...untitled, ...keptOpen, settings: [], id: 'slack', maxPostBytes: Option.none(),
     ...(authorize === undefined ? {} : { authorize }),
@@ -82,7 +81,7 @@ const setUp = ({ event, authorize, harness = 't3' }: { readonly event: SourceEve
     *reply() { return yield* Effect.fail(new Refused({ service: 'example', status: 403, plain: 'no', reason: 'no' })); },
   };
   const listing = { cursor: '1', events: [{ event, before: false, conversation: 'thread' }], settles: [], threads: [], watched: [], notes: [] };
-  run(() => store.take({ source: source.id, listing, classify: () => 'queued', at: 1 }));
+  run(() => store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: 1 }));
   return {
     store, source,
     prepare: () => run(() => store.prepare({ target, events: [event.key], sentBack: [], message: 'the request', at: 2 })).id,
@@ -90,7 +89,7 @@ const setUp = ({ event, authorize, harness = 't3' }: { readonly event: SourceEve
       run(() => store.recordDispatch({ id, at: TOLD_AT }));
       run(() => store.recordTold({ id, at: TOLD_AT }));
     },
-    signal: () => run(() => store.take({ source: source.id, listing: { ...listing, events: [], settles: [complete] }, classify: () => 'queued', at: 4 })),
+    signal: () => run(() => store.take({ source: source.id, listing: { ...listing, events: [], settles: [complete] }, *classify() { return 'queued'; }, at: 4 })),
     poll: (snapshot: ThreadSnapshot, now = NOW) => Effect.runSync(reconcile({ store, source, threads: [snapshot], tag: 'clanker', now: () => now })),
     dueReports: (now = NOW) => run(() => store.remindersDue(now, [source])),
   };
@@ -153,7 +152,7 @@ test('a plan its thread shows underway, with its check-ins stopped, has them ask
   const { store, prepare, tell, poll } = setUp({ event: approval });
   tell(prepare());
   const claim = run(() => store.reportWorker({ key: 'approval', report: working('running'), tag: 'clanker', at: 10 }));
-  if (claim.id === undefined) throw new Error(JSON.stringify(claim));
+  if (!('id' in claim)) throw new Error(JSON.stringify(claim));
   run(() => store.recordPosted({ id: claim.id, post: 'started', url: 'https://example.invalid/started', at: 10 }));
   run(() => store.progress.stop({ key: 'approval', attempt: 1, now: 20 }));
   const overdue = 10 + PROGRESS_EVERY_SECONDS;
@@ -189,7 +188,7 @@ test('a thread that says work is underway whose worker turn was cut off has its 
   const { store, prepare, tell, poll, dueReports } = setUp({ event: approval });
   tell(prepare());
   const claim = run(() => store.reportWorker({ key: 'approval', report: working('running'), tag: 'clanker', at: 10 }));
-  if (claim.id === undefined) throw new Error(JSON.stringify(claim));
+  if (!('id' in claim)) throw new Error(JSON.stringify(claim));
   run(() => store.recordPosted({ id: claim.id, post: 'started', url: 'https://example.invalid/started', at: 10 }));
   expect(poll(thread([plan, started]))).toEqual([]);
   run(() => store.reportWorker({ key: 'approval', report: working('cancelled'), tag: 'clanker', at: 20 }));

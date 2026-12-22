@@ -7,6 +7,7 @@ import { unansweredOrders } from '../../intake';
 import { isPlan, isReceipt, type MissingPermission } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Said } from '../../verdicts';
 import { latestDone, settleSignals } from '../../settlement';
+import type { WatchStoreError } from '../../store/interface';
 import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
 import { missingWhereForbidden } from '../forbidden';
@@ -91,7 +92,7 @@ export class SlackChannelSource implements ICommentSource {
     this.settings = input.channels.map(({ channel }) => place({ channel }));
   }
 
-  *newSince(cursor: Option.Option<string>, unanswered: () => ReadonlyArray<Pick<SourceEvent, 'ref'>> = () => [], history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, unanswered?: () => Effect.fn.Return<ReadonlyArray<Pick<SourceEvent, 'ref'>>, WatchStoreError>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
     const bot = yield* this.api.identity();
     const was = Option.isSome(cursor) ? yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value)) : undefined;
     const previous = was?.team === bot.team && was.bot === bot.id ? was.channels : {};
@@ -102,7 +103,7 @@ export class SlackChannelSource implements ICommentSource {
     const settles: SettleSignal[] = [];
     const snapshots: ThreadSnapshot[] = [];
     const looking: Ref[] = [];
-    const pending = unanswered().flatMap((event) => Option.toArray(Schema.decodeUnknownOption(Ref)(event.ref)))
+    const pending = (unanswered === undefined ? [] : yield* unanswered()).flatMap((event) => Option.toArray(Schema.decodeUnknownOption(Ref)(event.ref)))
       .filter((ref) => ref.team === bot.team && ref.bot === bot.id);
     for (const settings of this.input.channels) {
       const { channel } = settings;
@@ -111,7 +112,7 @@ export class SlackChannelSource implements ICommentSource {
       if (focus && !before) continue;
       const read = yield* Effect.result(Effect.gen(() => this.readChannel({ settings, bot, before, pending, pickup, history })));
       if (Result.isFailure(read)) {
-        if (read.failure._tag === 'ServiceUnavailable') return yield* Effect.fail(read.failure);
+        if (read.failure._tag === 'ServiceUnavailable' || read.failure._tag === 'WatchStoreError') return yield* Effect.fail(read.failure);
         if (before) channels[channel] = before;
         watched.push(place({ channel, bot, missing: read.failure.plain }));
         continue;
@@ -135,7 +136,7 @@ export class SlackChannelSource implements ICommentSource {
 
   private *readChannel(input: {
     settings: SlackChannelSettings; bot: Bot; before: Channel | undefined; pending: ReadonlyArray<Ref>; pickup: Pickup | undefined; history: HistoryWindow | undefined;
-  }): Effect.fn.Return<{ state: Channel; name: string; found: Listed[]; signals: SettleSignal[]; snapshots: ThreadSnapshot[] }, SourceFailure> {
+  }): Effect.fn.Return<{ state: Channel; name: string; found: Listed[]; signals: SettleSignal[]; snapshots: ThreadSnapshot[] }, SourceFailure | WatchStoreError> {
     const { settings, bot } = input;
     const { channel, project } = settings;
     const name = yield* this.api.channel(channel);
@@ -180,7 +181,7 @@ export class SlackChannelSource implements ICommentSource {
       if (tracked) read.set(root, tracked.after);
       else if (m.ts === root && m.ts > before.after && isForTheBot({ message: m, bot, tag: this.input.tag })) read.set(root, '0');
       else if (known && m.ts === root && m.ts > before.since && !m.edited && isForTheBot({ message: m, bot, tag: this.input.tag }) &&
-        !known(key({ team: bot.team, channel, message: m.ts }))) read.set(root, before.after);
+        !(yield* known(key({ team: bot.team, channel, message: m.ts })))) read.set(root, before.after);
       else if (m.thread_ts || m.latest_reply || inspected[root]) {
         if (!read.has(root)) read.set(root, inspected[root] ?? before.since);
       } else observe({ root, start: undefined, messages: [m] });
@@ -197,10 +198,10 @@ export class SlackChannelSource implements ICommentSource {
             (yield* this.api.person(message.user!)) === true) {
           const ref = { channel, project, team: bot.team, bot: bot.id, root, message: message.ts };
           const id = key(ref);
-          if (pickup.eligible(id, postId(ref)) && !message.reactions?.some(r => r.name === 'eyes' && r.users.includes(bot.id))) {
+          if ((yield* pickup.eligible(id, postId(ref))) && !message.reactions?.some(r => r.name === 'eyes' && r.users.includes(bot.id))) {
             const confirmed = pickup.requested(id, Number(message.ts));
             const shown = yield* Effect.result(Effect.gen(() => this.api.eyes({ ...ref, show: true })));
-            if (Result.isSuccess(shown)) confirmed();
+            if (Result.isSuccess(shown)) yield* confirmed();
           }
         }
         read.set(root, from);
@@ -262,7 +263,7 @@ export class SlackChannelSource implements ICommentSource {
               ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}) });
           }
           if (!known || !unanswered?.has(message) || message.ts <= before.since || message.edited ||
-              known(key({ team: bot.team, channel, message: message.ts }))) continue;
+              (yield* known(key({ team: bot.team, channel, message: message.ts })))) continue;
         }
         if (reading.kind !== 'comment') {
           if (!requesters.has(reading.plan) || reading.plan.ts < start.value || reading.plan.ts === previous?.decided) continue;
@@ -454,13 +455,13 @@ export class SlackChannelSource implements ICommentSource {
     yield* this.api.eyes({ ...ref, show: false });
   }
 
-  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
+  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
     const failed: string[] = [];
     let changed = 0;
     const api = this.api;
     for (const ref of this.last) {
       const id = key(ref);
-      const state = desired(id);
+      const state = yield* desired(id);
       if (state === 'ignore') continue;
       const show = state === 'show';
       const done = yield* Effect.result(Effect.gen(function* () {

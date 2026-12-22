@@ -54,7 +54,7 @@ export const defineDeliver = (deps: DispatchServices & {
     const waiting: string[] = [];
     for (const { event, source } of yield* store.undelivered(target)) {
       // Settled since it was found: the watch answers it itself, before an approval's start message could be posted.
-      if (answeredWhenSettled(event.kind) && store.settlements.isInSettledDiscussion(event.key) &&
+      if (answeredWhenSettled(event.kind) && (yield* store.settlements.isInSettledDiscussion(event.key)) &&
           (yield* store.answerSettled({ event, delivery: null, tag, at: now() }))) { waiting.push('answered by the watch: its discussion is settled'); continue; }
       if (event.kind !== 'plan approved') { ready.push(event); continue; }
       const result = yield* Effect.result(acknowledged(event));
@@ -73,7 +73,7 @@ export const defineDeliver = (deps: DispatchServices & {
     }
     // Tell builds a named verdict's prompt from the held plan or returned draft after authorization.
     const event = ready[0] ?? sentBack[0]!.event;
-    const namedVerdict = !isOrderKind(event.kind) && store.dispatch.assignmentFor(event.key)?.startsWith('slack:');
+    const namedVerdict = !isOrderKind(event.kind) && (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:');
     const message = namedVerdict ? '' : deliveryMessage({ events: ready, sentBack, tag });
     const delivery = yield* store.prepare({ queue: target, target: first, events: ready.map((e) => e.key), sentBack: sentBack.map((s) => s.post), message, at: now() });
     return { delivery: delivery.id, events: ready.length, sentBack: sentBack.length, waiting };
@@ -90,12 +90,12 @@ export const defineDeliver = (deps: DispatchServices & {
     const stale = new Set<string>();
     for (const event of items) {
       // Its discussion was settled since it was found: no agent is told, and the watch answers it itself.
-      if (answeredWhenSettled(event.kind) && store.settlements.isInSettledDiscussion(event.key)) {
+      if (answeredWhenSettled(event.kind) && (yield* store.settlements.isInSettledDiscussion(event.key))) {
         stale.add(event.key);
         yield* store.answerSettled({ event, delivery: id, tag, at: now() });
         continue;
       }
-      if (event.source === 'discord' && event.kind === 'plan approved' && store.dispatch.assignmentFor(event.key)?.startsWith('slack:')) {
+      if (event.source === 'discord' && event.kind === 'plan approved' && (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:')) {
         // A restart can precede Discord's first successful listing. Wait for the original watch to confirm the channel.
         const source = deps.sources.find(s => s.id === event.source);
         if (!source?.acceptsReminder?.(event)) {

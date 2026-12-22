@@ -7,11 +7,11 @@
 import { runner, runSystemWorkflows } from '../local-platform';
 import { z } from 'zod';
 import type { WorkflowHost } from '../workflows';
+import { startLimits } from '../workflow-limits';
 import {
-  describeFailure, newRunId, oneTurnAtATime, queueOrder, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL, START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
+  describeFailure, newRunId, oneTurnAtATime, queueOrder, START_LIMIT_SECONDS, TURN_LIMIT_MS,
 } from '@jive-sh/workflow-platform';
-import { Database } from 'bun:sqlite';
-import { Effect, Layer, ManagedRuntime, Option, pipe, Result } from 'effect';
+import { Effect, Exit, Layer, ManagedRuntime, Option, pipe, Result, Scope } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
@@ -46,7 +46,7 @@ import { authorizedOrigin } from './approval';
 import type { ICommentSource } from './source/interface';
 import { CommandSignIn } from './source/sign-in';
 import { sourcesOf } from './source/sources';
-import { SqliteCommentStore } from './store/impl';
+import { openCommentStore } from './store/impl';
 import { defineCommentWatch } from './workflow/comment-watch';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FEEDBACK_WORKFLOW, handOverWith, type HandOverFeedback } from './workflow/feedback';
@@ -59,6 +59,7 @@ import { TITLE_WORKFLOW } from './workflow/thread-title';
 import { CommentRouterWebhooks, readT3Settings, t3File } from '../comment-router';
 import { T3, type ITold } from './t3';
 import { repositoryProjects } from './source/github-pull-requests/settings';
+import { openWatchDatabase } from './watch-database';
 import { watchedPlace } from './watched';
 import type { Watching } from './watching';
 
@@ -85,22 +86,11 @@ export type ChangedFlag = { readonly flag: ShownFlag } | { readonly refused: str
  * One run of each at a time: a read overlapping the last would only read the same stretch twice. Hand over feedback, the one
  * workflow with an agent step, also starts at one agent. Set once, never changed here.
  */
-const ensureLimits = (folder: string) => {
-  const db = new Database(watchDatabase(folder), { create: true });
-  try {
-    db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    for (const workflow of [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW]) {
-      if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) !== null) continue;
-      db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
-      if (workflow === FEEDBACK_WORKFLOW) db.query(SET_WORKFLOW_BUDGET_SQL).run(workflow, 1, Date.now() / 1000);
-    }
-  } finally {
-    db.close();
-  }
-};
+const STARTING_LIMITS = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW]
+  .map((workflow) => ({ workflow, agents: workflow === FEEDBACK_WORKFLOW ? 1 : 0 }));
 
 /** The watch on one folder and its sources; a test gives sources and Jev over fakes. */
-export const makeCommentWatch = (input: {
+export const makeCommentWatch = async (input: {
   readonly folder: string;
   readonly sources: ReadonlyArray<ICommentSource>;
   /** T3 handles its assigned conversations and all workflow control messages. */
@@ -125,20 +115,23 @@ export const makeCommentWatch = (input: {
   const { folder, sources, told, jev, tag, writer, writerModel } = input;
   const now = input.now ?? (() => Date.now() / 1000);
   const platform = commentWatchPlatform(folder);
-  ensureLimits(folder);
-  const database = new Database(watchDatabase(folder));
   const channel = input.channelHarnesses && channelDispatch({ ...input.channelHarnesses, activeSources: sources, folder });
   const variants = [...(input.variants ?? []), ...(channel?.variants ?? [])];
   const routes: DispatchRoutes = {
     variants: new Map<string, IDispatcher>([[T3_VARIANT, new T3Dispatcher(told)], ...variants.flatMap((v) => ('route' in v ? [[v.name, v.route] as const] : []))]),
     unavailable: new Map(variants.flatMap((v) => ('unavailable' in v ? [[v.name, v.unavailable] as const] : []))),
   };
-  const rules = new SqliteFlagRules(database, now);
-  Effect.runSync(Effect.gen(() => rules.define(startingRule)));
-  // One OpenFeature domain for each watch database, so two watches in one process never read each other's rules.
-  const flags = input.flags ?? Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))));
-  const experiment = new DispatchExperiment({ flags, channelRoutes: channel?.channelRoutes, variants: new Set(routes.variants.keys()) });
-  const store = new SqliteCommentStore(database, heldIn(watchHeld(folder)), experiment);
+  const databaseScope = Scope.makeUnsafe();
+  const opening = Effect.gen(function* () {
+    const database = yield* openWatchDatabase(watchDatabase(folder));
+    const rules = new SqliteFlagRules(database, now);
+    yield* rules.define(startingRule);
+    // One OpenFeature domain for each watch database, so two watches in one process never read each other's rules.
+    const flags = input.flags ?? (yield* pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))));
+    const experiment = new DispatchExperiment({ flags, channelRoutes: channel?.channelRoutes, variants: new Set(routes.variants.keys()) });
+    return { rules, store: yield* openCommentStore({ database, held: heldIn(watchHeld(folder)), experiment, now: now() }) };
+  });
+  const { rules, store } = await Effect.runPromise(pipe(opening, Scope.provide(databaseScope), Effect.onError((cause) => Scope.close(databaseScope, Exit.failCause(cause)))));
   let stopped = false;
   const pending = new Set<Promise<unknown>>();
   const whileRunning = (work: () => Promise<unknown>) => {
@@ -161,6 +154,7 @@ export const makeCommentWatch = (input: {
     // The platform's own workflows (Retention) run in the same engine.
     Layer.mergeAll(watch.layer, store.metrics.exporter, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(runner('comment-watch', watchEngineDatabase(folder))),
+    Layer.provideMerge(Layer.effectDiscard(startLimits(watchDatabase(folder), STARTING_LIMITS))),
   ));
 
   const start = (workflow: string, payload: object, wait = false) => {
@@ -261,7 +255,7 @@ export const makeCommentWatch = (input: {
         await runtime.dispose();
       } finally {
         await Promise.allSettled(pending);
-        database.close();
+        await Effect.runPromise(Scope.close(databaseScope, Exit.void));
       }
     },
   };
@@ -372,7 +366,7 @@ export const startCommentWatch = async (input: {
   });
   // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
   const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
-  const watch = makeCommentWatch({
+  const watch = await makeCommentWatch({
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
@@ -411,7 +405,7 @@ export const startCommentWatch = async (input: {
     workflows: { platform: watch.platform, events: [{
       workflow: FIND_WORKFLOW, event: 'scan', directOnly: true,
       description: 'Start a scan of all configured comment sources. The normal reconciliation rules apply.',
-      schema: z.toJSONSchema(z.strictObject({})),
+      schema: async () => z.toJSONSchema(z.strictObject({})),
       validate: fields => z.strictObject({}).parse(fields),
       async submit({ arrived }) {
         await watch.find(arrived);

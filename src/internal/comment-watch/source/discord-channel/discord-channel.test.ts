@@ -45,7 +45,7 @@ test('a Gateway wake validates the guild, bot, cursor and explicit mention befor
   const wake = (message: string, tenant = GUILD, bot = BOT.id) => run(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', platform: 'discord', bot, tenant, resource: CHANNEL.id, conversation: CHANNEL.id,
       post: message, id: '1'.repeat(64), kind: 'comment', fallback: false },
-    eligible: () => true, requested: (_, messageAt) => () => { seen.push(messageAt); },
+    *eligible() { return true; }, requested: (_, messageAt) => function* () { seen.push(messageAt); },
   }));
   await wake(post, 'other');
   await wake(post, GUILD, 'other');
@@ -203,7 +203,7 @@ test('👀 shows on each queued comment until its reply is recorded, through a r
   const key = keyOf({ of: 'discord', id: `${CHANNEL.id}/${asked}` });
   const queued = new Set([key]);
   const answered = new Set<string>();
-  const show = (s: DiscordChannelSource) => run(() => s.showReceived({ desired: (k) => !queued.has(k) ? 'ignore' : answered.has(k) ? 'clear' : 'show', requested: () => function* () {} }));
+  const show = (s: DiscordChannelSource) => run(() => s.showReceived({ *desired(k) { return !queued.has(k) ? 'ignore' : answered.has(k) ? 'clear' : 'show'; }, requested: () => function* () {} }));
   expect(await show(source)).toEqual({ changed: 1, failed: [] });
   expect([...discord.message(asked)!.bot_reactions]).toEqual(['👀']);
   expect([...discord.message(before)!.bot_reactions]).toEqual([]);
@@ -258,10 +258,10 @@ test("a limit reached is waited out as Discord's answer says, and read again", a
 test('no token says where to set one, and a token Discord refuses says to set a new one', async () => {
   const none = await tried(() => make({ token: null }).source.newSince(Option.none()));
   expect(Result.isFailure(none) && none.failure).toMatchObject({ _tag: 'SignInExpired' });
-  expect(Result.isFailure(none) && none.failure.plain).toStartWith('Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in ');
+  expect(Result.isFailure(none) && 'plain' in none.failure && none.failure.plain).toStartWith('Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in ');
   const { source, file } = make({ token: 'a-token-discord-refuses' });
   const refused = await tried(() => source.newSince(Option.none()));
-  expect(Result.isFailure(refused) && refused.failure.plain).toBe(`Discord refused the bot token in ${file}: set a new one on the skill-sync dashboard`);
+  expect(Result.isFailure(refused) && 'plain' in refused.failure && refused.failure.plain).toBe(`Discord refused the bot token in ${file}: set a new one on the skill-sync dashboard`);
 });
 
 test('the bot the dashboard shows: none, who Discord says it is, or why Discord refuses it', async () => {

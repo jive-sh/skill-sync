@@ -9,6 +9,7 @@ import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeJev } from '../fakes/fake-jev.test';
+import { beforeMigrations } from '../fakes/opened-store.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
@@ -30,7 +31,7 @@ import { watchedPlace } from '../watched';
 import type { HandOverFeedback } from './feedback';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `comment-watch-${Date.now().toString(36)}`);
-type Watch = ReturnType<typeof makeCommentWatch>;
+type Watch = Awaited<ReturnType<typeof makeCommentWatch>>;
 const open: Watch[] = [];
 /** How far the watch's clock is ahead of this machine's, in seconds. */
 let ahead = 0;
@@ -46,7 +47,7 @@ const watchOn = async (input: {
   readonly folder: string; readonly sources: ReadonlyArray<ICommentSource>; readonly told: FakeT3; readonly jev?: FakeJev;
   readonly writer?: FakeWriter; readonly handOverFeedback?: HandOverFeedback; readonly variants?: ReadonlyArray<ExperimentVariant>;
 }): Promise<Watch> => {
-  const watch = makeCommentWatch({
+  const watch = await makeCommentWatch({
     ...input, jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead,
     writer: input.writer ?? new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
     handOverFeedback: input.handOverFeedback ?? refinementIntake(path.join(input.folder, 'refinement')).handOver,
@@ -105,14 +106,9 @@ const reviewTitles = async (folder: string, watch: Watch) => {
   await until('every title reviewed', () => rows<{ n: number }>(folder, 'SELECT COUNT(*) AS n FROM comment_title_suggestions WHERE finished_at IS NULL')[0]!.n === 0);
   await idle(watch, 'Review thread title');
 };
-/** Hands words over without waiting for them to be posted. */
+/** Hands words over, and waits for the run that posts them. */
 const give = async (watch: Watch, key: string, text: string): Promise<Replied> => {
-  const realNow = Date.now;
-  const until = realNow();
-  // The command's patience is cut short: what it would wait for is what these tests look at.
-  let asked = 0;
-  Date.now = () => { asked += 1; return asked === 1 ? until - 60_000 : realNow(); };
-  try { return await watch.reply({ key, text }); } finally { Date.now = realNow; await idle(watch, 'Post reply'); }
+  try { return await watch.reply({ key, text }); } finally { await idle(watch, 'Post reply'); }
 };
 
 test('a notification cannot acknowledge a source before its first successful scan', async () => {
@@ -122,10 +118,10 @@ test('a notification cannot acknowledge a source before its first successful sca
   const notice = { type: 'commentEvent', id: 'f'.repeat(64), platform: 'google-doc', resource: place.doc.document,
     tenant: 'org', conversation: 'thread', post: 'post', kind: 'comment', fallback: false } as const;
   await expect(watch.receive(notice)).rejects.toThrow();
-  expect(watch.store.processed(notice.id)).toBe(false);
+  expect(await Effect.runPromise(Effect.gen(() => watch.store.processed(notice.id)))).toBe(false);
   await find(folder, watch);
   await watch.receive(notice);
-  expect(watch.store.processed(notice.id)).toBe(true);
+  expect(await Effect.runPromise(Effect.gen(() => watch.store.processed(notice.id)))).toBe(true);
 }, 30000);
 
 test('one authenticated Docs wake survives duplicate delivery and restart without waking another source or posting a second receipt', async () => {
@@ -192,7 +188,7 @@ test('Docs reminders skip answered legacy comments and closed discussions before
   const key = await Effect.runPromise(Effect.gen(function* () {
     const listing = yield* source.newSince(Option.none());
     const event = listing.events[0]!.event;
-    const events = yield* store.take({ source: source.id, listing, classify: () => 'queued', at: 1 });
+    const events = yield* store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: 1 });
     // Before dispatch tracking the delivery receipt was the only record of sending the request.
     const original = yield* store.prepare({ target: event.target, events, sentBack: [], message: 'first question', at: 2 });
     yield* store.recordTold({ id: original.id, at: 3 });
@@ -552,7 +548,7 @@ for (const { name, make, fromBefore } of PLACES) {
     })({ key, text: RENAME_PLAN }));
     expect(handed).toHaveProperty('id');
     await post(watch);
-    expect(watch.store.isAnswered(key)).toBeFalse();
+    expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
     const plan = place.holding(RENAME_PLAN)[0]!;
     const footer = plan.split('\n\n').at(-1);
     if (make === docPlace) expect(footer).toMatch(/^Harness: t3\nRead: .+\nWaiting: .+\nAgentic: .+\nTotal: .+$/);
@@ -687,7 +683,7 @@ for (const { name, make, fromBefore } of PLACES) {
     const posted = await give(watch, key, correction);
     expect(posted).toMatchObject({ posted: expect.any(String) });
     expect(await give(watch, key, correction)).toEqual(posted);
-    expect(place.holding('Rename it')).toEqual([`🤖: ${correction}`]);
+    expect(place.holding('Rename it')).toEqual([expect.stringMatching(/^🤖: - Rename it\.\n\n/)]);
     expect(jev.asked).toEqual([...drafts, correction]);
     expect(styles(folder)).toEqual([...drafts.map(() => 'sent back'), 'passes']);
   }, 60_000);
@@ -913,6 +909,7 @@ test('a Doc comment an earlier version kept as from before is looked at again, a
   try {
     db.query(`INSERT INTO comments (key, source, found, kind, post, target_key, target, ref, url, found_at) VALUES (?, 'google-doc:doc-1', 'before', 'comment', ?, 'project a-project', '{}', '{}', 'https://example.invalid', 1)`)
       .run(keyOf({ of: 'google-doc:doc-1', id: `${thread.commentId}/${thread.headPost.postId}` }), `${thread.commentId}/${thread.headPost.postId}`);
+    beforeMigrations(db);
   } finally { db.close(); }
   const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
   await find(folder, watch);
@@ -1017,7 +1014,7 @@ test('an acknowledgement with its hidden line is found on GitHub with no record 
     expect([place.holding('plan approval').length, t3.woken.length]).toEqual([1, 1]);
     expect(await give(watch, keyOfComment(t3), '- Done in https://example.invalid/2. I renamed the tab.')).toMatchObject({ posted: expect.any(String) });
     expect(place.holding('plan approval')).toEqual([`🤖: ${text}\n\n${wording(line)}`]);
-    expect(place.holding('Done in https://example.invalid/2')).toEqual(['🤖: - Done in https://example.invalid/2. I renamed the tab.']);
+    expect(place.holding('Done in https://example.invalid/2')).toEqual([expect.stringMatching(/^🤖: - Done in https:\/\/example\.invalid\/2\. I renamed the tab\.\n\n/)]);
     await stop(watch);
   }
 }, 90_000);
@@ -1039,7 +1036,7 @@ test('a full Docs plan keeps its approval target when its timing receipt is retr
   })({ key, text: plan }));
   expect(handed).toHaveProperty('id');
   await post(watch);
-  expect(watch.store.isAnswered(key)).toBeFalse();
+  expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
   expect(place.holding(RENAME_PLAN)).toEqual([`🤖: ${plan}`]);
   const receipt = place.holding('Harness:')[0]!;
   expect(receipt).toContain('Total:');
@@ -1120,13 +1117,13 @@ test('Slack keeps 👀 through redrafting, restart and a lost response, then rec
   expect(handed).toHaveProperty('id');
   await post(next);
   expect(slack.posts).toHaveLength(1);
-  expect(next.store.isAnswered(key)).toBe(false);
+  expect(await Effect.runPromise(Effect.gen(() => next.store.isAnswered(key)))).toBe(false);
   await find(folder, next);
   expect(eyes.has('UAGENT')).toBe(true);
   ahead += 61;
   await post(next);
   await find(folder, next);
-  expect(next.store.isAnswered(key)).toBe(true);
+  expect(await Effect.runPromise(Effect.gen(() => next.store.isAnswered(key)))).toBe(true);
   expect([...eyes]).toEqual(['UOTHER']);
   expect(slack.posts).toHaveLength(1);
   expectTimedSlack(slack, ts, '🤖: ' + ANSWER);
@@ -1167,14 +1164,14 @@ test('Slack retries a lost image reply with the same footer after its last image
   expect(handed).toHaveProperty('id');
   slack.faults.push({ on: r => r.url.endsWith('/chat.postMessage'), does: 'lost' });
   await post(watch);
-  expect(watch.store.isAnswered(key)).toBeFalse();
+  expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
   const message = slack.messages.at(-1)!;
   expect(postedFiles(message)).toEqual([{ remote: 'F1', alt: 'First', after: 1 }, { remote: 'F2', alt: 'Last', after: 2 }]);
   expect(postedText(message)).toStartWith('🤖: - I checked the first image.\n- I checked the last image.\n\n**Harness:** t3\n');
   expect(postedText(message)).toBe(slack.posts[0]!.text);
   ahead += 61;
   await post(watch);
-  expect(watch.store.isAnswered(key)).toBeTrue();
+  expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeTrue();
   expect(uploads).toEqual(['First', 'Last']);
   expect(slack.posts).toHaveLength(1);
 }, 30_000);
@@ -1216,8 +1213,8 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   const { task, thread, run } = slackTask(key);
   const other = { ...event, key: keyOf({ of: 'another', id: key }), kind: 'comment' as const, text: 'Keep this request.' };
   const takeOther = () => Effect.runPromise(Effect.gen(() => first.store.take({ source: 'other',
-    listing: { ...listing, events: [{ event: other, before: false, conversation: other.ref }] }, classify: () => 'queued', at: 2 })));
-  await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, classify: () => 'queued', at: 1 })));
+    listing: { ...listing, events: [{ event: other, before: false, conversation: other.ref }] }, *classify() { return 'queued'; }, at: 2 })));
+  await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, *classify() { return 'queued'; }, at: 1 })));
   if (stage === 'recovery') {
     await deliver(first);
     expect(told.woken).toHaveLength(1);
@@ -1288,7 +1285,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   expect(told.woken.at(-1)!.message).toContain('t3_thread_read.thread');
   expect(told.woken.at(-1)!.message).toContain('already posted there');
   expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: Plan is approved, working on it...' });
-  expect(first.watch.store.isAnswered(key)).toBeFalse();
+  expect(await Effect.runPromise(Effect.gen(() => first.watch.store.isAnswered(key)))).toBeFalse();
   expect(rows(folder, 'SELECT * FROM discord_attempts')).toEqual([]);
   expect(slack.posts).toHaveLength(2);
 
@@ -1680,7 +1677,7 @@ test('overlapping project watches deliver once and a lost ticket reply is recogn
   const restarted = await start();
   await post(restarted);
   await find(folder, restarted);
-  expect(restarted.store.isAnswered(key)).toBe(true);
+  expect(await Effect.runPromise(Effect.gen(() => restarted.store.isAnswered(key)))).toBe(true);
   expect(fixture.written).toHaveLength(1);
   expect(told.keys()).toEqual([key]);
 }, 60_000);
@@ -1725,7 +1722,7 @@ test.each([false, true])('confirmed Slack replies clear only the bot receipt bef
   });
   const key = keyOfComment(told);
   expect(await give(watch, key, ANSWER)).toHaveProperty('posted');
-  expect(watch.store.isAnswered(key)).toBeTrue();
+  expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeTrue();
   expect(eyes.has('UAGENT')).toBe(fail);
   const calls = slack.requests.map(r => new URL(r.url).pathname);
   expect(calls.indexOf('/api/reactions.remove')).toBeGreaterThan(calls.indexOf('/api/chat.postMessage'));

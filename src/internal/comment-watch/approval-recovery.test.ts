@@ -1,11 +1,9 @@
-import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
 import { Effect } from 'effect';
 import { APPROVAL_REMINDERS, approvalReminderMessage } from './approval-reminders';
 import type { IHeld } from './held';
 import { keyOf } from './key';
-import { t3Only } from './fakes/fake-t3.test';
-import { SqliteCommentStore } from './store/impl';
+import { beforeMigrations, emptyDatabase, openedAsWatch, openStore } from './fakes/opened-store.test';
 import { workerReport, type WorkerReport, type WorkerSource } from './worker';
 
 const KEY = '048cc4d09d9b0952ac330e34';
@@ -43,23 +41,24 @@ const decode = (source: WorkerSource, fields: object): WorkerReport => {
 };
 const run = <A, E>(f: () => Effect.fn.Return<A, E>): A => Effect.runSync(Effect.gen(f));
 const approved = (source: WorkerSource) => {
-  const db = new Database(':memory:');
+  const db = emptyDatabase();
   const files = new Map<string, string>();
   const held: IHeld = {
     has: (name) => files.has(name),
     read: (name) => files.get(name)!, write: ({ name, text }) => { files.set(name, text); }, remove: (name) => { files.delete(name); },
   };
-  const store = new SqliteCommentStore(db, held, t3Only);
+  const store = openStore(db, held);
   const target = { kind: 'project', id: 'p' } as const;
   const event = {
     key: KEY, kind: 'plan approved' as const, post: 'plan', target, ref: '{}', url: 'https://example.invalid', title: 'A plan',
     text: 'Implement it.', where: null, conversation: null, opening: null, acknowledgementLine: null,
   };
   const listing = { cursor: '1', events: [{ event, before: false, conversation: 'one' }], settles: [], threads: [], watched: [], notes: [] };
-  run(() => store.take({ source, listing, classify: () => 'queued', at: 1 }));
+  run(() => store.take({ source, listing, *classify() { return 'queued'; }, at: 1 }));
   const { id } = run(() => store.prepare({ target, events: [KEY], sentBack: [], message: 'the approval', at: 2 }));
   run(() => store.recordDispatch({ id, at: 3 }));
-  const pending = () => db.query(APPROVAL_REMINDERS).all();
+  const reminders = openedAsWatch(db);
+  const pending = () => Effect.runSync(reminders.execute(APPROVAL_REMINDERS));
   expect(pending()).toEqual([]);
   run(() => store.recordTold({ id, at: 4 }));
   const send = (report: WorkerReport, at: number) => run(() => store.reportWorker({ key: KEY, report, tag: 'clanker', at }));
@@ -104,7 +103,6 @@ test('Discord keeps one start from launch through a Blocked turn, a provider swi
   expect(send(decode('discord', resumed), 14)).toHaveProperty('refused');
   expect(db.query("SELECT id FROM comment_posts WHERE purpose = 'acknowledgement'").all()).toEqual([start]);
   expect(db.query("SELECT id FROM comment_posts WHERE purpose = 'reply'").all()).toEqual([done]);
-  db.close();
 });
 
 test('a starting Discord receipt requires the exact first run, assignment and a live child without pending requests', () => {
@@ -167,7 +165,7 @@ test.each(['discord', 'slack'] as const)('%s: a settled child needs a verified r
     expect(pending()).toEqual([{ key: KEY, since: 5 }]);
     const final = decode(source, fields);
     const post = send(final, 6);
-    if (post.id === undefined) throw new Error(JSON.stringify(post));
+    if (!('id' in post)) throw new Error(JSON.stringify(post));
     const id = post.id;
     expect(send(final, 7)).toEqual(post);
     expect(run(() => store.toPost(8))).toEqual([post.id]);
@@ -175,8 +173,7 @@ test.each(['discord', 'slack'] as const)('%s: a settled child needs a verified r
     expect(pending()).toEqual([]);
     run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['shorten it'] }, at: 9 }));
     expect(pending()).toHaveLength(1);
-    db.close();
-  }
+    }
 });
 
 test('settlement cannot stand in for a matching, finished run or release work with pending requests', () => {
@@ -189,10 +186,9 @@ test('settlement cannot stand in for a matching, finished run or release work wi
     const text = JSON.stringify({ ...terminal('discord'), ...fields, verified: VERIFIED });
     expect(workerReport({ text, project: 'p', source: 'discord', key: KEY })).toHaveProperty('refused');
   }
-  const { db, send } = approved('discord');
+  const { send } = approved('discord');
   const result = decode('discord', { verified: VERIFIED });
   expect(send({ ...result, worker: { ...result.worker, node: 'other' } }, 5)).toHaveProperty('refused');
-  db.close();
 });
 
 test('an inherited Claim needs a fresh report before any public hourly check-in, including after restart', () => {
@@ -201,18 +197,18 @@ test('an inherited Claim needs a fresh report before any public hourly check-in,
   const running = { ...report, worker: { ...report.worker, state: 'running' as const } };
   send(running, 5);
   db.run('DROP TABLE comment_progress_inherited');
+  beforeMigrations(db);
   for (let i = 0; i < 2; i++) {
-    const restarted = new SqliteCommentStore(db, held, t3Only);
+    const restarted = openStore(db, held);
     expect(run(() => restarted.progress.pending(7200))).toEqual([]);
     expect(pending()).toEqual([{ key: KEY, since: 5 }]);
   }
   send(running, 7201);
-  const restarted = new SqliteCommentStore(db, held, t3Only);
+  const restarted = openStore(db, held);
   expect(run(() => restarted.progress.pending(7202))).toEqual([KEY]);
   send(decode('discord', { blocked: BLOCKED }), 7203);
   expect(pending()).toEqual([]);
   expect(run(() => restarted.progress.pending(14400))).toEqual([]);
-  db.close();
 });
 
 test('a Discord reminder steers the owner with the same assignment before and after the Claim', () => {
@@ -226,7 +222,7 @@ test('a Discord reminder steers the owner with the same assignment before and af
 });
 
 test('a failed worker is reminded only after recovery delivery, reusing the recovery operation and same child', () => {
-  const { db, store, send, pending } = approved('discord');
+  const { store, send, pending } = approved('discord');
   const report = decode('discord', {});
   const worker = { ...report.worker, state: 'failed' as const };
   send({ ...report, worker }, 5);
@@ -248,7 +244,6 @@ test('a failed worker is reminded only after recovery delivery, reusing the reco
   expect(send({ ...replacement, worker: { ...replacement.worker, task: task + 'x' } }, 7)).toHaveProperty('refused');
   expect(send(replacement, 8)).toHaveProperty('id');
   expect(pending()).toEqual([]);
-  db.close();
 });
 
 test.each(['discord', 'slack'] as const)('%s: a resumed turn that fails before its Claim gets one recovery without a fake start', (source) => {
@@ -269,7 +264,6 @@ test.each(['discord', 'slack'] as const)('%s: a resumed turn that fails before i
   expect(db.query('SELECT run, state, claimed_at FROM discord_attempts').all()).toEqual([{ run: runId(3), state: 'failed', claimed_at: null }]);
   expect(db.query('SELECT delivery FROM comment_approval_recoveries').all()).toEqual([{ delivery: keyOf({ of: KEY, id: runId(3) }) }]);
   expect(run(() => store.toPost(9))).toEqual([]);
-  db.close();
 
   const done = approved(source);
   expect(done.send(decode(source, { verified: VERIFIED }), 5)).toHaveProperty('id');

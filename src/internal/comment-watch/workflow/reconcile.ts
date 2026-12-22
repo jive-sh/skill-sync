@@ -96,7 +96,7 @@ export const reconcile = (input: {
 
   for (const thread of input.threads) {
     if (!thread.closed && (yield* store.settlements.settleStillOpen({ source: source.id, discussion: thread.discussion, ref: thread.ref }))) queued.push('settle');
-    const settled = store.settlements.isSettled({ source: source.id, discussion: thread.discussion });
+    const settled = yield* store.settlements.isSettled({ source: source.id, discussion: thread.discussion });
     for (const { task, request, text } of missingTasks({ thread, settled, requests: yield* store.threadRequests(source.id, thread.conversation) })) {
       if (yield* queueTask({ task, request, text })) queued.push(task);
     }

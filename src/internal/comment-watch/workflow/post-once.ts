@@ -44,12 +44,12 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     if (post.mayHaveJustLanded) return held('it was tried a moment ago, and its conversation may not show it yet');
     // The discussion is settled first, so a reply made meanwhile can't hold that up (a Discord thread is deleted only as a
     // person left it). Where that reply reopens it, the next poll has it settled again.
-    if (post.purpose === 'settled' && store.settlements.isSettling(post.event.key)) return held('its discussion is being settled first');
+    if (post.purpose === 'settled' && (yield* store.settlements.isSettling(post.event.key))) return held('its discussion is being settled first');
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;
     const images = yield* store.images.load(id, post.event.key);
     const approval = !isOrderKind(post.event.kind) && (source.id === 'slack' ||
-      (post.purpose === 'reply' && store.dispatch.assignmentFor(post.event.key)?.startsWith('slack:')));
+      (post.purpose === 'reply' && (yield* store.dispatch.assignmentFor(post.event.key))?.startsWith('slack:')));
     // Style review and preparation can outlive approval. Re-run the check only for new sends, after receipt recovery.
     const authorizeSend = approval ? authorizeHarnessResult(source, post.event) : Effect.void;
     const guarded = (reply: PreparedReply): PreparedReply => !approval ? reply : ({
@@ -134,7 +134,14 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     }
     const text = post.text + footer;
     const same = posts.filter((p) => p.mine && (hidden === null ? sameWords(p.text, text) : holdsAcknowledgementLine({ text: p.text, line: hidden })));
-    const landed = hidden !== null ? same[0] : post.thereBefore === null ? undefined : same.find((p) => !post.thereBefore!.includes(p.post) && !store.postedHere({ source: source.id, post: p.post }));
+    let landed = hidden !== null ? same[0] : undefined;
+    if (hidden === null && post.thereBefore !== null) {
+      for (const p of same) {
+        if (post.thereBefore.includes(p.post) || (yield* store.postedHere({ source: source.id, post: p.post }))) continue;
+        landed = p;
+        break;
+      }
+    }
     if (landed !== undefined) {
       yield* store.recordPosted({ id, post: landed.post, url: landed.url, at: now() });
       return { outcome: 'already there', post: landed.post, url: landed.url, why: 'an earlier try posted it' };

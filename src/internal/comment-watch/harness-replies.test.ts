@@ -26,7 +26,7 @@ async function fixture(harness = 'reviewer', vote = '+1') {
   const told = new FakeT3();
   const jev = new FakeJev();
   const now = () => Date.now() / 1000;
-  const watch = makeCommentWatch({
+  const watch = await makeCommentWatch({
     folder, sources, told, tag: 'clanker', now, jev, writer: new FakeWriter(), writerModel: 'fake',
     handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver,
     channelHarnesses: { home: folder, sources: channels, harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } },
@@ -42,7 +42,7 @@ async function fixture(harness = 'reviewer', vote = '+1') {
   const event = listing.events[0]!.event;
   expect(event.kind).toBe(vote === '+1' ? 'plan approved' : 'plan rejected');
   const { key, target } = event;
-  await run(() => store.take({ source: source.id, listing, classify: () => 'queued', at: now() }));
+  await run(() => store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: now() }));
   const [queue] = await run(() => store.toDeliver());
   const prepare = (post?: string) => run(() => store.prepare({
     queue: queue!, target, events: post ? [] : [key], sentBack: post ? [post] : [], message: '', at: now(),

@@ -26,7 +26,7 @@ test('Confluence validates the parent page and acknowledges only the changed thr
   const changed = await run(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', id: 'a'.repeat(64), platform: 'confluence', tenant: SITE, resource: DRAFT,
       conversation: DRAFT, post, kind: 'comment', fallback: false },
-    eligible: () => true, requested: (_, at) => () => { seen.push(at); expect(site.requests.some(r => r.path.includes('/children'))).toBe(false); },
+    *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); expect(site.requests.some(r => r.path.includes('/children'))).toBe(false); },
   }));
   expect(seen).toHaveLength(1);
   expect(changed.events.some(e => e.event.post === post)).toBe(true);
@@ -151,7 +151,7 @@ test('👀 shows on each queued comment until its reply is recorded, and one nev
   const key = keyOf({ of: source.id, id: `${DRAFT}/${asked}` });
   const queued = new Set([key]);
   const answered = new Set<string>();
-  const show = () => run(() => source.showReceived({ desired: (k) => !queued.has(k) ? 'ignore' : answered.has(k) ? 'clear' : 'show', requested: () => function* () {} }));
+  const show = () => run(() => source.showReceived({ *desired(k) { return !queued.has(k) ? 'ignore' : answered.has(k) ? 'clear' : 'show'; }, requested: () => function* () {} }));
   expect(await show()).toEqual({ changed: 1, failed: [] });
   expect([...site.reactions.get(asked)!]).toEqual(['1f440']);
   expect(await show()).toEqual({ changed: 0, failed: [] });

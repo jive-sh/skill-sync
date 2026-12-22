@@ -1,5 +1,5 @@
 import type { localPlatform } from './local-platform';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { isWorkflowSlug, slugOf } from './wire';
@@ -16,7 +16,8 @@ export interface WorkflowEvent {
   readonly workflow: string;
   readonly event: string;
   readonly description: string;
-  readonly schema: Record<string, unknown>;
+  /** The fields it takes, described as they stand now. */
+  readonly schema: () => Promise<Record<string, unknown>>;
   readonly directOnly?: boolean;
   readonly validate?: (fields: Record<string, unknown>, origin: Origin) => void;
   readonly submit: (input: { fields: Record<string, unknown>; requestId: string; arrived: number; origin: Origin }) => Promise<unknown>;
@@ -67,7 +68,8 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
     const { entry, platform, events } = host;
     if (operation === 'describe') {
       z.strictObject({}).parse(args);
-      return { name: entry.name, description: entry.description, events: events.map(({ event, description, schema, directOnly }) => ({ event, description, schema, ...(directOnly && { directOnly }) })) };
+      return { name: entry.name, description: entry.description, events: await Promise.all(events.map(async ({ event, description, schema, directOnly }) =>
+        ({ event, description, schema: await schema(), ...(directOnly && { directOnly }) }))) };
     }
     if (operation === 'submitEvent') {
       const { event, fields, requestId, approval } = submission.parse(args);
@@ -80,10 +82,12 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
         : approval ? await authorize(approval) : undefined;
       if (!origin) throw new Unavailable('This request needs a current approval.');
       definition.validate?.(fields, origin);
-      const arrived = platform.bindEvent(stable, direct ? null : key(machineKey, origin.url, approval!),
-        key(workflow, event, canonical(fields), canonical(origin)));
-      if (arrived === undefined) throw new Unavailable('Request ID or approval already bound to a different submission.');
-      return definition.submit({ fields, requestId: stable, arrived, origin });
+      const maybeArrived = await Effect.runPromise(platform.bindEvent({
+        request: stable, approval: direct ? null : key(machineKey, origin.url, approval!),
+        fingerprint: key(workflow, event, canonical(fields), canonical(origin)),
+      }));
+      if (Option.isNone(maybeArrived)) throw new Unavailable('Request ID or approval already bound to a different submission.');
+      return definition.submit({ fields, requestId: stable, arrived: maybeArrived.value, origin });
     }
     const filter = operation === 'getTask' ? z.strictObject({ task: id }).parse(args)
       : z.strictObject({ limit: z.int().min(1).max(100).default(25) }).parse(args);

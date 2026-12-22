@@ -1,12 +1,13 @@
 /** OpenFeature assigns each new conversation once. The watch keeps that assignment across changes to the split. */
-import type { Effect } from 'effect';
+import { Schema, type Effect } from 'effect';
 import type { FlagRule, IFeatureFlags } from '../flags/interface';
 
 export const DISPATCH_FLAG = 'skill-sync-dispatch-v1';
 export const dispatchAlwaysOn = `${DISPATCH_FLAG} is always on. Use skill-sync flag split ${DISPATCH_FLAG} t3=100 to send all new conversations to T3.`;
 export const T3_VARIANT = 't3';
 export const DISPATCH_VARIANTS = [T3_VARIANT, 'native', 'custom'] as const;
-export type Assignment = typeof DISPATCH_VARIANTS[number] | `slack:${string}`;
+export const Assignment = Schema.Union([Schema.Literals(DISPATCH_VARIANTS), Schema.TemplateLiteral(['slack:', Schema.String])]);
+export type Assignment = typeof Assignment.Type;
 export interface Origin {
   readonly source: string;
   readonly ref: string;

@@ -1,4 +1,7 @@
-import type { Database } from 'bun:sqlite';
+import { Data, Effect, pipe } from 'effect';
+import { Column, Query, Table } from 'effect-qb';
+import { databaseFailure, openDatabase, type Database } from '../../database';
+import { outboxMigrations } from './outbox-migrations';
 
 export interface FeedbackToSend {
   readonly item: string;
@@ -6,45 +9,79 @@ export interface FeedbackToSend {
   readonly earlierTries?: string;
 }
 
-/** Uses a database dedicated to the managed worker, separate from the legacy intake and engine. */
-export const makeFeedbackOutbox = (db: Database) => {
-  db.run(`CREATE TABLE IF NOT EXISTS feedback_outbox (
-    item TEXT PRIMARY KEY,
-    text TEXT NOT NULL,
-    earlier_tries TEXT,
-    remote_task TEXT
-  )`);
-  db.run('CREATE TABLE IF NOT EXISTS legacy_refinement_cutover (done INTEGER PRIMARY KEY CHECK (done = 1))');
-  db.run('CREATE TABLE IF NOT EXISTS managed_refinement_proof (task TEXT PRIMARY KEY)');
-  const insert = db.query('INSERT INTO feedback_outbox (item, text, earlier_tries) VALUES (?, ?, ?) ON CONFLICT (item) DO NOTHING');
-  const content = db.query<{ text: string; earlier_tries: string | null }, [string]>('SELECT text, earlier_tries FROM feedback_outbox WHERE item = ?');
-  const head = db.query<{ item: string; text: string; earlier_tries: string | null }, []>('SELECT item, text, earlier_tries FROM feedback_outbox WHERE remote_task IS NULL ORDER BY item LIMIT 1');
-  const acknowledge = db.query('UPDATE feedback_outbox SET remote_task = ? WHERE item = ? AND remote_task IS NULL');
+export class OutboxError extends Data.TaggedError('OutboxError')<{ readonly reason: string }> {
+  override get message(): string { return this.reason; }
+}
 
-  const enqueue = db.transaction(({ item, text, earlierTries }: FeedbackToSend) => {
-    const previous = content.get(item);
-    if (previous !== null && (previous.text !== text || previous.earlier_tries !== (earlierTries ?? null))) {
-      throw new Error('Feedback ' + item + ' is already queued with different content');
+const feedback = Table.make('feedback_outbox', {
+  item: Column.text().pipe(Column.primaryKey),
+  text: Column.text(),
+  earlier_tries: Column.text().pipe(Column.nullable),
+  remote_task: Column.text().pipe(Column.nullable),
+});
+const cutover = Table.make('legacy_refinement_cutover', { done: Column.int().pipe(Column.primaryKey) });
+const proof = Table.make('managed_refinement_proof', { task: Column.text().pipe(Column.primaryKey) });
+
+const attempt = <A, E, R>(what: string, work: Effect.Effect<A, E, R>): Effect.Effect<A, OutboxError, R> =>
+  Effect.mapError(work, (e) => (e instanceof OutboxError ? e : new OutboxError({ reason: `${what}: ${databaseFailure(e)}` })));
+
+/** The outbox's own file, dedicated to the managed worker and separate from the legacy intake and engine. */
+export const openOutboxDatabase = (filename: string) =>
+  attempt('the feedback outbox could not be opened', openDatabase({ filename, migrations: outboxMigrations, migrationsTable: 'feedback_outbox_migrations' }));
+
+export const makeFeedbackOutbox = ({ execute, transaction }: Database) => {
+  const enqueue = ({ item, text, earlierTries }: FeedbackToSend) => attempt(`Feedback ${item} could not be queued`, transaction(Effect.gen(function* () {
+    const [previous] = yield* execute(pipe(
+      Query.select({ text: feedback.text, earlierTries: feedback.earlier_tries }), Query.from(feedback), Query.where(Query.eq(feedback.item, item)),
+    ));
+    if (previous === undefined) {
+      yield* execute(Query.insert(feedback, { item, text, earlier_tries: earlierTries ?? null }));
+    } else if (previous.text !== text || previous.earlierTries !== (earlierTries ?? null)) {
+      return yield* new OutboxError({ reason: `Feedback ${item} is already queued with different content` });
     }
-    insert.run(item, text, earlierTries ?? null);
-  });
-  const cutOver = () => db.query('SELECT done FROM legacy_refinement_cutover WHERE done = 1').get() !== null;
-  const recordInstallation = db.query('INSERT OR IGNORE INTO managed_refinement_proof (task) SELECT remote_task FROM feedback_outbox WHERE remote_task = ? LIMIT 1');
-  const installedRealFeedback = () => db.query('SELECT task FROM managed_refinement_proof LIMIT 1').get() !== null;
-  const commitLegacy = db.transaction((items: ReadonlyArray<FeedbackToSend>) => {
-    if (cutOver()) return;
-    for (const item of items) enqueue(item);
-    db.run('INSERT INTO legacy_refinement_cutover (done) VALUES (1)');
-  });
+  })));
 
-  const deliverNext = async (send: (item: FeedbackToSend) => Promise<{ readonly task: string }>): Promise<boolean> => {
-    const row = head.get();
-    if (row === null) return false;
-    const result = await send({ item: row.item, text: row.text, ...(row.earlier_tries === null ? {} : { earlierTries: row.earlier_tries }) });
-    if (typeof result.task !== 'string' || result.task.length === 0) throw new Error('Feedback acknowledgement did not name a task');
-    acknowledge.run(result.task, row.item);
+  const cutOver = () => attempt('the move to managed refinement could not be read', Effect.map(
+    execute(pipe(Query.select({ done: cutover.done }), Query.from(cutover), Query.where(Query.eq(cutover.done, 1)))),
+    (rows) => rows.length > 0,
+  ));
+
+  const commitLegacy = (items: ReadonlyArray<FeedbackToSend>) => attempt('the legacy queue could not be moved', transaction(Effect.gen(function* () {
+    if (yield* cutOver()) return;
+    yield* Effect.forEach(items, enqueue, { discard: true });
+    yield* execute(Query.insert(cutover, { done: 1 }));
+  })));
+
+  /** Records that a task was installed, as proof of real managed work, only where this machine's own feedback made it. */
+  const recordInstallation = (task: string) => attempt(`the install of ${task} could not be recorded`, transaction(Effect.gen(function* () {
+    const sent = yield* execute(pipe(
+      Query.select({ item: feedback.item }), Query.from(feedback), Query.where(Query.eq(feedback.remote_task, task)), Query.limit(1),
+    ));
+    if (sent.length > 0) yield* execute(pipe(Query.insert(proof, { task }), Query.onConflict('task', {})));
+  })));
+
+  const installedRealFeedback = () => attempt('the proof of managed work could not be read', Effect.map(
+    execute(pipe(Query.select({ task: proof.task }), Query.from(proof), Query.limit(1))),
+    (rows) => rows.length > 0,
+  ));
+
+  /** Sends the oldest item not yet acknowledged; false when there is none. A failure of `send` is passed on as it came. */
+  const deliverNext = (send: (item: FeedbackToSend) => Promise<{ readonly task: string }>): Effect.Effect<boolean, unknown> => Effect.gen(function* () {
+    const [row] = yield* attempt('the feedback outbox could not be read', execute(pipe(
+      Query.select({ item: feedback.item, text: feedback.text, earlierTries: feedback.earlier_tries }),
+      Query.from(feedback), Query.where(Query.isNull(feedback.remote_task)), Query.orderBy(feedback.item), Query.limit(1),
+    )));
+    if (row === undefined) return false;
+    const { task } = yield* Effect.tryPromise({
+      try: () => send({ item: row.item, text: row.text, ...(row.earlierTries === null ? {} : { earlierTries: row.earlierTries }) }),
+      catch: (cause) => cause,
+    });
+    if (typeof task !== 'string' || task.length === 0) return yield* new OutboxError({ reason: 'Feedback acknowledgement did not name a task' });
+    yield* attempt(`the receipt of ${row.item} could not be recorded`, execute(pipe(
+      Query.update(feedback, { remote_task: task }), Query.where(Query.and(Query.eq(feedback.item, row.item), Query.isNull(feedback.remote_task))),
+    )));
     return true;
-  };
+  });
 
-  return { enqueue, deliverNext, cutOver, commitLegacy, recordInstallation: (task: string) => { recordInstallation.run(task); }, installedRealFeedback };
+  return { enqueue, deliverNext, cutOver, commitLegacy, recordInstallation, installedRealFeedback };
 };

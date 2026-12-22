@@ -852,7 +852,7 @@ test('an item no writer could take stays held through skill edits until a writer
       Layer.succeed(Writer, writers.writer),
       SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(skillFile).mtimeMs, editedBy: 'testbox' }] }),
     ),
-    () => false,
+    async () => false,
     writers,
   );
   try {
@@ -961,7 +961,7 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
       Layer.succeed(Writer, writers.writer),
       SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
-    () => false,
+    async () => false,
     writers,
   );
   try {

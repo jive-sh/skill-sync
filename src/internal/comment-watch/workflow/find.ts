@@ -10,7 +10,7 @@ import { describeFailure, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatf
 import { watches, type CommentNotice, type Pickup } from '../notice';
 import { Cause, Effect, Exit, Option, Schema, Semaphore } from 'effect';
 import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type EventKind, type ICommentSource, type Listed } from '../source/interface';
-import type { Found, ICommentStore } from '../store/interface';
+import type { Found, ICommentStore, WatchStoreError } from '../store/interface';
 import { reconcile } from './reconcile';
 
 export const FIND_WORKFLOW = 'Find comments';
@@ -28,10 +28,10 @@ export const answeredWhenSettled = (kind: EventKind): boolean => kind === 'plan 
  * away. A comment or an approval in a discussion already settled is the watch's to answer, and no agent's: a discussion
  * settled whole is its conversation (`Listed.conversation`).
  */
-export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore }) => ({ event, before, conversation }: Listed): Found => {
-  if (isOrderKind(event.kind) && input.store.postedHere({ source: input.source.id, post: event.post })) return 'agent';
+export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore }) => function* ({ event, before, conversation }: Listed): Effect.fn.Return<Found, WatchStoreError> {
+  if (isOrderKind(event.kind) && (yield* input.store.postedHere({ source: input.source.id, post: event.post }))) return 'agent';
   if (before) return 'before';
-  return answeredWhenSettled(event.kind) && input.store.settlements.isSettled({ source: input.source.id, discussion: conversation }) ? 'settled' : 'queued';
+  return answeredWhenSettled(event.kind) && (yield* input.store.settlements.isSettled({ source: input.source.id, discussion: conversation })) ? 'settled' : 'queued';
 };
 
 export const defineFind = (deps: {
@@ -52,7 +52,7 @@ export const defineFind = (deps: {
   const locks = new Map(deps.sources.map(source => [source, Semaphore.makeUnsafe(1)]));
   const readSource = (source: ICommentSource, notice?: CommentNotice) => locks.get(source)!.withPermit(Effect.gen(function* () {
     const empty = { queued: 0, notes: [] as string[] };
-    if (notice && deps.store.processed(notice.id)) return empty;
+    if (notice && (yield* deps.store.processed(notice.id))) return empty;
     const cursor = yield* deps.store.cursorOf(source.id);
     // A push cannot establish a first-watch boundary or replace the initial listing.
     if (notice && Option.isNone(cursor)) return yield* Effect.fail(new ServiceUnavailable({
@@ -64,8 +64,8 @@ export const defineFind = (deps: {
     let matched: string | undefined;
     const pickup: Pickup | undefined = notice && {
       notice, claimReply, releaseReply,
-      eligible: (key, post) => {
-        if (deps.store.known(key) || deps.store.postedHere({ source: source.id, post })) return false;
+      *eligible(key, post) {
+        if ((yield* deps.store.known(key)) || (yield* deps.store.postedHere({ source: source.id, post }))) return false;
         matched = key;
         return true;
       },
@@ -77,11 +77,11 @@ export const defineFind = (deps: {
     // The history pass shares the listing's cursor and verdicts. A failed transaction advances neither clock.
     const now = deps.now();
     const listing = yield* source.newSince(cursor, () => deps.store.unansweredComments(source.id), notice && notice.platform !== 'discord' ? undefined : {
-      now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, known: (key) => deps.store.isQueued(key) || deps.store.isOnSettledThread(key),
+      now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, *known(key) { return (yield* deps.store.isQueued(key)) || (yield* deps.store.isOnSettledThread(key)); },
     }, pickup);
     // A candidate verified directly can precede a provider's list response. Do not acknowledge it
     // until the normal intake has either committed it or identified it as an existing event.
-    if (matched && !deps.store.known(matched) && !listing.events.some(l => l.event.key === matched && !l.before)) {
+    if (matched && !(yield* deps.store.known(matched)) && !listing.events.some(l => l.event.key === matched && !l.before)) {
       return yield* Effect.fail(new ServiceUnavailable({
         service: source.id, reason: 'the notified post is missing from the conversation', plain: 'waiting for a consistent conversation',
       }));
@@ -93,7 +93,10 @@ export const defineFind = (deps: {
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({
       shown: Effect.gen(() => source.showReceived({
-        desired: (key) => !deps.store.isQueued(key) ? 'ignore' : deps.store.isAnswered(key) ? 'clear' : 'show',
+        *desired(key) {
+          if (!(yield* deps.store.isQueued(key))) return 'ignore';
+          return (yield* deps.store.isAnswered(key)) ? 'clear' : 'show';
+        },
         claimReply, releaseReply,
         requested: () => {
           const eyesAt = deps.now();

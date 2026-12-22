@@ -30,10 +30,10 @@ export interface PrWatch {
 }
 
 /** Its workflows on an engine of their own, in its folder under `home`; a test defines them over fakes. */
-export const hostReviews = (home: string, define: (platform: ReturnType<typeof prWatchPlatform>) => ReturnType<typeof defineReviews>) => {
+export const hostReviews = async (home: string, define: (platform: ReturnType<typeof prWatchPlatform>) => ReturnType<typeof defineReviews>) => {
   const folder = prWatchFolder(home);
   const platform = prWatchPlatform(folder);
-  const reviews = define(platform);
+  const reviews = await define(platform);
   const runtime = ManagedRuntime.make(pipe(
     // The platform's own workflows (Retention) run in the same engine.
     Layer.mergeAll(reviews.layer, platform.system.layer as Layer.Layer<never>),
@@ -44,7 +44,7 @@ export const hostReviews = (home: string, define: (platform: ReturnType<typeof p
   return {
     platform, reviews, runtime,
     async stop() {
-      reviews.stop();
+      await reviews.stop();
       await runtime.dispose();
     },
   };
@@ -88,7 +88,7 @@ const start = async (input: PrWatchStart): Promise<PrWatch> => {
   if (read.success === undefined) return { watching: () => ({ state: 'nothing set up' }) };
   const { settings, client, transport } = read.success;
   const said = (what: string) => (e: unknown) => console.error(`[pr watch] ${what}: ${describeFailure(e)}`);
-  const host = hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport, client, platform }));
+  const host = await hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport, client, platform }));
   const { reviews, platform, runtime } = host;
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {

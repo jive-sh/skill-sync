@@ -15,8 +15,8 @@ const named: Rule = {
 const automatic: Rule = { ...named, id: 'automatic', brief: { ...named.brief, harness: 't3' } };
 const pull: Pull = { id: 'P1', number: 1, repository: 'org/repo', url: 'https://github.com/org/repo/pull/1', title: 'PR', head: 'abc' };
 const destination = 'slack-channel/COUT';
-const cleanup: (() => void)[] = [];
-afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-owner-'));
@@ -31,8 +31,8 @@ function fixture() {
     async draft({ rule }) { calls.push('draft ' + rule.id + ' ' + rule.brief.harness); return 'brief'; },
     async publish({ rule, thread, brief }) { calls.push('publish ' + rule.id + ' ' + thread + ' ' + brief); },
   };
-  const start = (rules: Rule[], channel = destination) => {
-    const watch = makePrWatch({ home, ...io, rules, pollSeconds: 60, destinationKey: () => channel }, gh);
+  const start = async (rules: Rule[], channel = destination) => {
+    const watch = await makePrWatch({ home, ...io, rules, pollSeconds: 60, destinationKey: () => channel }, gh);
     cleanup.push(watch.stop);
     return { ...watch, run: async () => { await watch.poll(); await watch.idle(); } };
   };
@@ -49,11 +49,11 @@ test('a lost automatic publish response cannot transfer the retry to a manual ru
     await publish(job);
     throw new Error('lost receipt');
   };
-  const watch = start([{ ...automatic, onFirstRun: 'includeExisting' }, named]);
+  const watch = await start([{ ...automatic, onFirstRun: 'includeExisting' }, named]);
   await watch.run();
-  watch.stop();
+  await watch.stop();
 
-  const next = start([named, automatic]);
+  const next = await start([named, automatic]);
   expect(await next.enqueueReviews(named.id, [pull.url])).toEqual([{ url: pull.url, thread: 'root' }]);
   await next.idle();
   await next.run();
@@ -66,13 +66,13 @@ test('the selected rule owns the retry even when an automatic rule scans the des
   const { start, io, calls } = fixture();
   const draft = io.draft;
   io.draft = async job => { await draft(job); return null; };
-  const first = start([automatic, named]);
+  const first = await start([automatic, named]);
   await first.run();
   await first.enqueueReviews(named.id, [pull.url]);
   await first.idle();
-  first.stop();
+  await first.stop();
   io.draft = draft;
-  const next = start([automatic, named]);
+  const next = await start([automatic, named]);
   await next.run();
   await next.run();
   expect(calls).toEqual(['open named', 'draft named claude', 'draft named claude', 'publish named root brief']);
@@ -80,16 +80,16 @@ test('the selected rule owns the retry even when an automatic rule scans the des
 
 test('intake cannot revive a saved manual brief after revocation, even across a restart', async () => {
   const { start, io, calls, gh } = fixture();
-  const first = start([named]);
+  const first = await start([named]);
   await first.run();
   let searches = 0;
   gh.reviews = async () => ++searches === 1 ? [pull] : [];
   await first.enqueueReviews(named.id, [pull.url]);
   await first.idle();
-  first.stop();
+  await first.stop();
 
   io.readIntake = async () => ({ texts: [pull.url], cursor: '2.0' });
-  const next = start([named]);
+  const next = await start([named]);
   await next.run();
   expect(calls).toEqual(['open named', 'draft named claude']);
   // Even when both sources match, recheck the request immediately before posting.
@@ -106,10 +106,10 @@ test('a different rule, brief route or review filter cannot inherit or reassign 
   const { start, io, calls } = fixture();
   const draft = io.draft;
   io.draft = async () => null;
-  const first = start([named]);
+  const first = await start([named]);
   await first.enqueueReviews(named.id, [pull.url]);
   await first.idle();
-  first.stop();
+  await first.stop();
 
   io.draft = draft;
   for (const changed of [
@@ -119,17 +119,17 @@ test('a different rule, brief route or review filter cannot inherit or reassign 
     { ...named, needsMyReview: false, needsTeamReview: true },
     { ...named, destination: 'alias' },
   ]) {
-    const watch = start([changed]);
+    const watch = await start([changed]);
     await watch.run();
     expect(await watch.enqueueReviews(changed.id, [pull.url])).toEqual([{ url: pull.url, thread: 'root' }]);
     await watch.idle();
-    watch.stop();
+    await watch.stop();
   }
-  const elsewhere = start([named], 'slack-channel/COTHER');
+  const elsewhere = await start([named], 'slack-channel/COTHER');
   await elsewhere.run();
-  elsewhere.stop();
+  await elsewhere.stop();
   expect(calls).toEqual(['open named']);
-  await start([named]).run();
+  await (await start([named])).run();
   expect(calls).toEqual(['open named', 'draft named claude', 'publish named root brief']);
 });
 
@@ -144,7 +144,7 @@ test('an approval during an automatic draft reuses the root and fences the late 
     started.resolve();
     return release.promise;
   };
-  const watch = start([{ ...automatic, onFirstRun: 'includeExisting' }, named]);
+  const watch = await start([{ ...automatic, onFirstRun: 'includeExisting' }, named]);
   await watch.poll();
   await started.promise;
   expect(await watch.enqueueReviews(named.id, [pull.url])).toEqual([{ url: pull.url, thread: 'root' }]);
@@ -162,7 +162,7 @@ test('a manual claim during an intake draft requires a fresh review check from t
   io.readIntake = async () => ({ texts: [pull.url], cursor: '1.0' });
   io.draft = async () => { calls.push('draft'); started.resolve(); return release.promise; };
   gh.reviews = async () => [];
-  const watch = start([{ ...named, onFirstRun: 'includeExisting' }]);
+  const watch = await start([{ ...named, onFirstRun: 'includeExisting' }]);
   await watch.poll();
   await started.promise;
   gh.reviews = async () => [pull];
@@ -191,13 +191,13 @@ test('upgrading old jobs preserves published receipts and roots without adopting
     db.run('INSERT INTO jobs VALUES (?, ?, NULL, NULL, 1)', [keyOf({ of: destination, id: published.id }), 'published']);
   } finally { db.close(); }
   gh.reviews = async () => [pull, published];
-  const watch = start([named]);
+  const watch = await start([named]);
   expect(await watch.enqueueReviews(named.id, [pull.url, published.url])).toEqual([
     { url: pull.url, thread: 'old-root' }, { url: published.url, thread: 'published' },
   ]);
   await watch.idle();
-  watch.stop();
-  await start([automatic, named]).run();
+  await watch.stop();
+  await (await start([automatic, named])).run();
   expect(calls).toEqual(['draft named claude', 'publish named old-root brief']);
 });
 
@@ -206,14 +206,14 @@ test('a claim while an automatic job checks the head stops the old publication',
   const checking = Promise.withResolvers<void>();
   const release = Promise.withResolvers<Pull>();
   gh.lookup = async () => { checking.resolve(); return release.promise; };
-  const watch = start([{ ...automatic, onFirstRun: 'includeExisting' }, named]);
+  const watch = await start([{ ...automatic, onFirstRun: 'includeExisting' }, named]);
   await watch.poll();
   await checking.promise;
   await watch.enqueueReviews(named.id, [pull.url]);
   release.resolve(pull);
   await watch.idle();
   expect(calls).toEqual(['open automatic', 'draft automatic t3']);
-  watch.stop();
+  await watch.stop();
 
   // A newer head found by intake alone cannot become the requested revision.
   io.readIntake = async () => ({ texts: [pull.url], cursor: '2.0' });
@@ -221,7 +221,7 @@ test('a claim while an automatic job checks the head stops the old publication',
   io.draft = async ({ pr }) => { heads.push(pr.head); return 'brief'; };
   const updated = { ...pull, head: 'def' };
   gh.lookup = async () => updated;
-  const next = start([automatic, named]);
+  const next = await start([automatic, named]);
   await next.run();
   expect(heads).toEqual(['abc']);
   expect(calls).toEqual(['open automatic', 'draft automatic t3']);

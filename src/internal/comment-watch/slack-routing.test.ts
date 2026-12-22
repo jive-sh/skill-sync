@@ -36,7 +36,7 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
     tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
     handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver,
   });
-  let watch!: ReturnType<typeof makeCommentWatch>;
+  let watch!: Awaited<ReturnType<typeof makeCommentWatch>>;
   const idle = async (workflow: string) => {
     const deadline = Date.now() + 10_000;
     while (await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow))) {
@@ -48,6 +48,8 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
     const workflow = watch.platform.steps.declaredWorkflows().find(w => w.name === FIND_WORKFLOW)!;
     now += FIND_EVERY_SECONDS;
     await watch.runtime.runPromise(workflow.startOn({ turn: now }, { wait: true }));
+    // Find leaves Deliver starting: joining that start keeps it from looking idle before its run exists.
+    await watch.deliver();
     await idle(DELIVER_WORKFLOW);
   };
   const deliver = async () => {
@@ -57,7 +59,7 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
   };
 
   try {
-    watch = start();
+    watch = await start();
     await find();
     const root = slack.say({ text: MENTION + ' review my pull requests' });
     await find();
@@ -87,7 +89,7 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
     expect(approval.prompt).not.toContain('Never take actions');
 
     await watch.stop();
-    watch = start();
+    watch = await start();
     await find();
     await deliver();
     expect(slack.posts).toHaveLength(2);

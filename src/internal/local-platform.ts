@@ -1,12 +1,13 @@
 /** A single platform setup for all local workflows. Keep their durable stores in place across upgrades. */
-import { Database } from 'bun:sqlite';
 import { SqliteClient } from '@effect/sql-sqlite-bun';
-import { Crypto, Duration, Effect, Layer, Option } from 'effect';
+import { Duration, Layer, Option } from 'effect';
 import { ClusterWorkflowEngine, RunnerAddress, SingleRunner } from 'effect/cluster';
+import { Digest } from 'effect/crypto';
 import { createWorkflowPlatform, sqliteStorage, type ProcessIdentity, type RunLightNow, type TextStore } from '@jive-sh/workflow-platform';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { bindEvent, type EventBinding } from './workflow-event-bindings';
 
 const runLightNow: RunLightNow = (command, options) => {
   const r = Bun.spawnSync([...command], { stdout: 'pipe', stderr: 'pipe', ...(options?.env === undefined ? {} : { env: { ...process.env, ...options.env } }) });
@@ -66,24 +67,7 @@ export const localPlatform = (config: {
       budgetsFile: () => config.records, processes: { thisProcess, isAlive },
     }),
   });
-  /** A retry can recover the same run, but may never replace the input of an approved event. */
-  const bindEvent = (request: string, approval: string | null, fingerprint: string) => {
-    const db = new Database(config.records, { create: true });
-    try {
-      db.exec(`PRAGMA busy_timeout = 3000;
-        CREATE TABLE IF NOT EXISTS workflow_event_bindings (
-          request TEXT PRIMARY KEY, approval TEXT UNIQUE, fingerprint TEXT NOT NULL,
-          arrived INTEGER NOT NULL
-        )`);
-      return db.transaction(() => {
-        db.run('INSERT OR IGNORE INTO workflow_event_bindings VALUES (?, ?, ?, ?)', [request, approval, fingerprint, Date.now()]);
-        return db.query<{ arrived: number }, [string, string | null, string]>(
-          'SELECT arrived FROM workflow_event_bindings WHERE request=? AND approval IS ? AND fingerprint=?'
-        ).get(request, approval, fingerprint)?.arrived;
-      }).immediate();
-    } finally { db.close(); }
-  };
-  return { ...platform, bindEvent };
+  return { ...platform, bindEvent: (binding: EventBinding) => bindEvent(config.records, binding) };
 };
 
 /** Starts the platform's own workflows (Retention), each on its own schedule, until the returned call stops them. */
@@ -103,17 +87,11 @@ export const runSystemWorkflows = ({ platform, run, said }: {
   return () => { for (const timer of timers) clearTimeout(timer.next); };
 };
 
-/** Bun's WebCrypto, as the cluster's message storage needs it. */
-const CryptoLive = Layer.succeed(Crypto.Crypto, Crypto.make({
-  randomBytes: (size) => globalThis.crypto.getRandomValues(new Uint8Array(size)),
-  digest: (algorithm, data) => Effect.promise(async () => new Uint8Array(await globalThis.crypto.subtle.digest(algorithm, new Uint8Array(data)))),
-}));
-
 export const runner = (name: string, filename: string) => ClusterWorkflowEngine.layer.pipe(
   Layer.provideMerge(SingleRunner.layer({
     runnerStorage: 'sql',
     shardingConfig: { runnerAddress: Option.some(RunnerAddress.make(name, process.pid)), entityTerminationTimeout: Duration.minutes(10) },
   })),
   Layer.provideMerge(SqliteClient.layer({ filename, busyTimeout: Duration.seconds(1) })),
-  Layer.provideMerge(CryptoLive),
+  Layer.provideMerge(Digest.layerWebCrypto),
 );

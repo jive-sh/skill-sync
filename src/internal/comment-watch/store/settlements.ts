@@ -1,26 +1,34 @@
-import type { Database } from 'bun:sqlite';
-import { Effect, Option, Schema } from 'effect';
-import { Target, type SettleSignal } from '../source/interface';
+import { Effect, Option, pipe } from 'effect';
+import { Function, Query, Table } from 'effect-qb';
+import { databaseFailure, type Database } from '../../database';
+import type { SettleSignal } from '../source/interface';
 import { WatchStoreError, type ISettlements, type KeptNotice, type KeptSignal } from './interface';
+import { c, eventConversations, settlementNotices, signals } from './tables';
 
-interface SignalRow {
-  key: string; source: string; discussion: string; conversation: string; ref: string; target: string; url: string; said: string; begun: number;
-}
-interface NoticeRow { there_before: string | null; tried_at: number | null; post: string | null; url: string | null; refused: string | null }
-
-const targetOf = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
-const postsOf = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
+const s = Table.alias(signals, 's');
+const e = Table.alias(eventConversations, 'e');
+const n = Table.alias(settlementNotices, 'n');
+const own = Table.alias(signals, 'own');
 
 /**
  * Whether signal `s` makes its discussion settled: it settled it, or it was taken and is not acted on yet. A person's signal
  * always wins, so from the moment it is taken nothing more in the discussion goes to an agent; only a source's refusal, which
  * finishes it unsettled, leaves the discussion open.
  */
-const SETTLING = '(s.settled = 1 OR s.finished_at IS NULL)';
+const SETTLING = Query.or(Query.eq(s.settled, true), Query.isNull(s.finished_at));
 
-/** Whether the discussion of the comment whose key is `key` (an SQL expression) is settled, as `SETTLING` says. */
-export const inSettledDiscussion = (key: string) => `EXISTS (SELECT 1 FROM comment_event_conversations e
-  JOIN comment_settle_signals s ON s.source = e.source AND s.discussion = e.conversation WHERE e.key = ${key} AND ${SETTLING})`;
+const OF_THE_SAME_DISCUSSION = Query.and(Query.eq(s.source, e.source), Query.eq(s.discussion, e.conversation));
+
+/** Whether the discussion of the comment `c` is settled, as `SETTLING` says. */
+export const IN_SETTLED_DISCUSSION = Query.exists(pipe(
+  Query.select({ value: e.key }), Query.from(e), Query.innerJoin(s, OF_THE_SAME_DISCUSSION), Query.where(Query.and(Query.eq(e.key, c.key), SETTLING)),
+));
+
+/** A wait for its source's next write is over, or none was set. */
+const due = (now: number) => Query.or(Query.isNull(s.resume_at), Query.lte(s.resume_at, now));
+
+const attempt = <A, E, R>(work: Effect.Effect<A, E, R>) =>
+  Effect.mapError(work, (error) => new WatchStoreError({ reason: `discussion settlement: ${databaseFailure(error)}` }));
 
 /**
  * Each settle signal a source gave, once, with what became of it, and the conversation each event found is in. A discussion
@@ -28,156 +36,166 @@ export const inSettledDiscussion = (key: string) => `EXISTS (SELECT 1 FROM comme
  * source needs now, for as long as its place shows the discussion open.
  */
 export class SqliteSettlements implements ISettlements {
-  private readonly sql;
-
-  constructor(db: Database) {
-    db.run(`CREATE TABLE IF NOT EXISTS comment_settle_signals (
-      key TEXT PRIMARY KEY, source TEXT NOT NULL, discussion TEXT NOT NULL, conversation TEXT NOT NULL, ref TEXT NOT NULL,
-      target TEXT NOT NULL, url TEXT NOT NULL, said TEXT NOT NULL, open TEXT, found_at REAL NOT NULL,
-      finished_at REAL, outcome TEXT, settled INTEGER NOT NULL DEFAULT 0 CHECK (settled IN (0, 1)), resume_at REAL
-    )`);
-    if (db.query("SELECT 1 FROM pragma_table_info('comment_settle_signals') WHERE name = 'resume_at'").get() === null) {
-      db.run('ALTER TABLE comment_settle_signals ADD COLUMN resume_at REAL');
-    }
-    db.run('CREATE UNIQUE INDEX IF NOT EXISTS comment_discussions_settled ON comment_settle_signals (source, discussion) WHERE settled = 1');
-    db.run(`CREATE TABLE IF NOT EXISTS comment_settle_notices (
-      signal TEXT NOT NULL REFERENCES comment_settle_signals (key), notice TEXT NOT NULL CHECK (notice IN ('resolving', 'missing permission')),
-      there_before TEXT, tried_at REAL, post TEXT, url TEXT, refused TEXT, PRIMARY KEY (signal, notice)
-    )`);
-    // From 0.31.36 to 0.33.0 a reply in a settled discussion kept a second signal to settle it again. `open` is kept only for signals from before 0.31.36.
-    db.transaction(() => {
-      if (db.query("SELECT 1 FROM pragma_table_info('comment_settle_signals') WHERE name = 'again'").get() === null) return;
-      db.run('DELETE FROM comment_settle_notices WHERE signal IN (SELECT key FROM comment_settle_signals WHERE again = 1)');
-      db.run('DELETE FROM comment_settle_signals WHERE again = 1');
-      db.run('ALTER TABLE comment_settle_signals DROP COLUMN again');
-    }).immediate();
-    // Events found before 0.31.10 have no conversation here.
-    db.run(`CREATE TABLE IF NOT EXISTS comment_event_conversations (
-      key TEXT PRIMARY KEY REFERENCES comments (key), source TEXT NOT NULL, conversation TEXT NOT NULL
-    )`);
-    db.run('CREATE INDEX IF NOT EXISTS comment_event_conversations_of ON comment_event_conversations (source, conversation)');
-    const columns = 'key, source, discussion, conversation, ref, target, url, said';
-    this.sql = {
-      signal: db.query<null, [string, string, string, string, string, string, string, string, number]>(
-        `INSERT INTO comment_settle_signals (${columns}, found_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (key) DO NOTHING`),
-      place: db.query<null, [string, string, string]>('INSERT INTO comment_event_conversations (key, source, conversation) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
-      pending: db.query<{ key: string }, [number]>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?) ORDER BY found_at, rowid'),
-      next: db.query<{ at: number }, [number]>('SELECT resume_at AS at FROM comment_settle_signals WHERE finished_at IS NULL AND resume_at > ? ORDER BY resume_at LIMIT 1'),
-      // An unfinished signal has an outcome only once `advance` confirmed a change of its source's.
-      get: db.query<SignalRow, [string, number]>(`SELECT ${columns}, outcome IS NOT NULL AS begun FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
-      // Another signal settled it, or has begun to: a signal settles nothing beside it.
-      settledBy: db.query<{ outcome: string }, [string, string, string]>(`SELECT COALESCE(outcome, 'it is being settled again') AS outcome FROM comment_settle_signals
-        WHERE source = ? AND discussion = ? AND key <> ? AND (settled = 1 OR (finished_at IS NULL AND outcome IS NOT NULL))`),
-      isSettled: db.query<{ key: string }, [string, string]>(`SELECT key FROM comment_settle_signals s WHERE source = ? AND discussion = ? AND ${SETTLING}`),
-      inSettled: db.query<{ key: string }, [string]>(`SELECT 1 AS key WHERE ${inSettledDiscussion('?1')}`),
-      settling: db.query<{ key: string }, [string]>(`SELECT s.key FROM comment_event_conversations e JOIN comment_settle_signals s
-        ON s.source = e.source AND s.discussion = e.conversation WHERE e.key = ? AND s.finished_at IS NULL`),
-      settleStillOpen: db.query<null, [string, string, string]>(`UPDATE comment_settle_signals SET ref = ?, finished_at = NULL, outcome = NULL, resume_at = NULL
-        WHERE source = ? AND discussion = ? AND settled = 1 AND finished_at IS NOT NULL`),
-      advance: db.query<null, [string, string, number | null, string, string]>(
-        'UPDATE comment_settle_signals SET ref = ?, outcome = ?, resume_at = ? WHERE key = ? AND ref = ? AND finished_at IS NULL'),
-      finish: db.query<null, [number, string, number, string]>(
-        'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = MAX(settled, ?) WHERE key = ? AND finished_at IS NULL'),
-      // That a discussion is being resolved is said once in it: a post made for another of its signals counts.
-      notice: db.query<NoticeRow, [string, string]>(`SELECT n.there_before, n.tried_at, n.post, n.url, n.refused FROM comment_settle_notices n
-        JOIN comment_settle_signals s ON s.key = n.signal JOIN comment_settle_signals own ON own.key = ?1
-        WHERE n.notice = ?2 AND (n.signal = own.key OR (n.notice = 'resolving' AND n.post IS NOT NULL AND s.source = own.source AND s.discussion = own.discussion))
-        ORDER BY n.post IS NULL, n.signal <> own.key LIMIT 1`),
-      noticeTried: db.query<null, [string, string, string, number]>(`INSERT INTO comment_settle_notices (signal, notice, there_before, tried_at) VALUES (?, ?, ?, ?)
-        ON CONFLICT (signal, notice) DO UPDATE SET there_before = excluded.there_before, tried_at = excluded.tried_at`),
-      noticeNotPosted: db.query<null, [string, string]>('UPDATE comment_settle_notices SET there_before = NULL, tried_at = NULL WHERE signal = ? AND notice = ? AND post IS NULL'),
-      noticePosted: db.query<null, [string, string, string, string]>('UPDATE comment_settle_notices SET post = ?, url = ? WHERE signal = ? AND notice = ?'),
-      noticeRefused: db.query<null, [string, string, string]>(`INSERT INTO comment_settle_notices (signal, notice, refused) VALUES (?, ?, ?)
-        ON CONFLICT (signal, notice) DO UPDATE SET refused = excluded.refused`),
-      leftOpenWith: db.query<{ outcome: string }, [string, string, string]>(`SELECT s.outcome FROM comment_settle_signals s
-        JOIN comment_settle_notices n ON n.signal = s.key AND n.notice = 'missing permission'
-        WHERE s.source = ? AND s.discussion = ? AND s.settled = 0 AND s.finished_at >= (SELECT found_at FROM comment_settle_signals WHERE key = ?)
-        ORDER BY s.finished_at DESC LIMIT 1`),
-    };
-  }
+  constructor(private readonly database: Database) {}
 
   /** These writes join the transaction that takes a listing, with its events and its cursor. */
-  capture({ source, signal, at }: { readonly source: string; readonly signal: SettleSignal; readonly at: number }) {
+  *capture({ source, signal, at }: { readonly source: string; readonly signal: SettleSignal; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     const { key, discussion, conversation, ref, target, url, said } = signal;
-    this.sql.signal.run(key, source, discussion, conversation, ref, JSON.stringify(target), url, said, at);
+    yield* attempt(this.database.execute(pipe(
+      Query.insert(signals, { key, source, discussion, conversation, ref, target, url, said, found_at: at }), Query.onConflict('key', {}),
+    )));
   }
 
-  place({ key, source, conversation }: { readonly key: string; readonly source: string; readonly conversation: string }) {
-    this.sql.place.run(key, source, conversation);
+  *place({ key, source, conversation }: { readonly key: string; readonly source: string; readonly conversation: string }): Effect.fn.Return<void, WatchStoreError> {
+    yield* attempt(this.database.execute(pipe(Query.insert(eventConversations, { key, source, conversation }), Query.onConflict('key', {}))));
   }
 
-  isSettled({ source, discussion }: Parameters<ISettlements['isSettled']>[0]): boolean {
-    return this.sql.isSettled.get(source, discussion) !== null;
+  *isSettled({ source, discussion }: Parameters<ISettlements['isSettled']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
+    const found = yield* attempt(this.database.execute(pipe(
+      Query.select({ key: s.key }), Query.from(s), Query.where(Query.and(Query.eq(s.source, source), Query.eq(s.discussion, discussion), SETTLING)), Query.limit(1),
+    )));
+    return found.length > 0;
   }
 
-  isInSettledDiscussion(key: string): boolean {
-    return this.sql.inSettled.get(key) !== null;
+  *isInSettledDiscussion(key: string): Effect.fn.Return<boolean, WatchStoreError> {
+    const found = yield* attempt(this.database.execute(pipe(
+      Query.select({ key: e.key }), Query.from(e), Query.innerJoin(s, OF_THE_SAME_DISCUSSION), Query.where(Query.and(Query.eq(e.key, key), SETTLING)), Query.limit(1),
+    )));
+    return found.length > 0;
   }
 
-  isSettling(key: string): boolean {
-    return this.sql.settling.get(key) !== null;
+  *isSettling(key: string): Effect.fn.Return<boolean, WatchStoreError> {
+    const found = yield* attempt(this.database.execute(pipe(
+      Query.select({ key: e.key }), Query.from(e), Query.innerJoin(s, OF_THE_SAME_DISCUSSION),
+      Query.where(Query.and(Query.eq(e.key, key), Query.isNull(s.finished_at))), Query.limit(1),
+    )));
+    return found.length > 0;
   }
 
   *settleStillOpen({ source, discussion, ref }: Parameters<ISettlements['settleStillOpen']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.settleStillOpen.run(ref, source, discussion).changes === 1);
+    const queued = yield* attempt(this.database.execute(pipe(
+      Query.update(signals, { ref, finished_at: null, outcome: null, resume_at: null }),
+      Query.where(Query.and(
+        Query.eq(signals.source, source), Query.eq(signals.discussion, discussion), Query.eq(signals.settled, true), Query.isNotNull(signals.finished_at),
+      )),
+      Query.returning({ key: signals.key }),
+    )));
+    return queued.length === 1;
   }
 
   *pending(now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.pending.all(now).map((r) => r.key));
+    const rows = yield* attempt(this.database.execute(pipe(
+      Query.select({ key: s.key }), Query.from(s), Query.where(Query.and(Query.isNull(s.finished_at), due(now))), Query.orderBy(s.found_at), Query.orderBy(s.rowid),
+    )));
+    return rows.map((r) => r.key);
   }
 
   *nextResume(now: number): Effect.fn.Return<Option.Option<number>, WatchStoreError> {
-    return yield* this.attempt(() => Option.fromNullishOr(this.sql.next.get(now)?.at));
+    const [next] = yield* attempt(this.database.execute(pipe(
+      Query.select({ at: s.resume_at }), Query.from(s), Query.where(Query.and(Query.isNull(s.finished_at), Query.gt(s.resume_at, now))),
+      Query.orderBy(s.resume_at), Query.limit(1),
+    )));
+    return Option.fromNullishOr(next?.at);
   }
 
   *get(key: string, now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key, now)), (r) => ({ ...r, target: targetOf(r.target), begun: r.begun === 1 })));
+    const [found] = yield* attempt(this.database.execute(pipe(
+      Query.select({
+        key: s.key, source: s.source, discussion: s.discussion, conversation: s.conversation, ref: s.ref, target: s.target, url: s.url, said: s.said, outcome: s.outcome,
+      }),
+      Query.from(s), Query.where(Query.and(Query.eq(s.key, key), Query.isNull(s.finished_at), due(now))),
+    )));
+    if (found === undefined) return Option.none();
+    // An unfinished signal has an outcome only once `advance` confirmed a change of its source's.
+    const { outcome, ...signal } = found;
+    return Option.some({ ...signal, begun: outcome !== null });
   }
 
   *noticeOf({ key, notice }: Parameters<ISettlements['noticeOf']>[0]): Effect.fn.Return<KeptNotice, WatchStoreError> {
-    return yield* this.attempt(() => {
-      const row = this.sql.notice.get(key, notice);
-      return {
-        maybeTried: row === null || row.tried_at === null || row.there_before === null ? Option.none() : Option.some({ thereBefore: postsOf(row.there_before), at: row.tried_at }),
-        maybePosted: row === null || row.post === null || row.url === null ? Option.none() : Option.some({ post: row.post, url: row.url }),
-        maybeRefused: Option.fromNullishOr(row?.refused),
-      };
-    });
+    // That a discussion is being resolved is said once in it: a post made for another of its signals counts.
+    const [row] = yield* attempt(this.database.execute(pipe(
+      Query.select({ thereBefore: n.there_before, triedAt: n.tried_at, post: n.post, url: n.url, refused: n.refused }),
+      Query.from(n), Query.innerJoin(s, Query.eq(s.key, n.signal)), Query.innerJoin(own, Query.eq(own.key, key)),
+      Query.where(Query.and(Query.eq(n.notice, notice), Query.or(
+        Query.eq(n.signal, own.key),
+        Query.and(Query.eq(n.notice, 'resolving'), Query.isNotNull(n.post), Query.eq(s.source, own.source), Query.eq(s.discussion, own.discussion)),
+      ))),
+      Query.orderBy(Query.isNull(n.post)), Query.orderBy(Query.neq(n.signal, own.key)), Query.limit(1),
+    )));
+    if (row === undefined) return { maybeTried: Option.none(), maybePosted: Option.none(), maybeRefused: Option.none() };
+    const { thereBefore, triedAt, post, url, refused } = row;
+    return {
+      maybeTried: triedAt === null || thereBefore === null ? Option.none() : Option.some({ thereBefore, at: triedAt }),
+      maybePosted: post === null || url === null ? Option.none() : Option.some({ post, url }),
+      maybeRefused: Option.fromNullishOr(refused),
+    };
   }
 
   *recordNoticeTried({ key, notice, thereBefore, at }: Parameters<ISettlements['recordNoticeTried']>[0]): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.noticeTried.run(key, notice, JSON.stringify(thereBefore), at));
+    const tried = { there_before: thereBefore, tried_at: at };
+    yield* attempt(this.database.execute(pipe(
+      Query.insert(settlementNotices, { signal: key, notice, ...tried }), Query.onConflict(['signal', 'notice'], { update: tried }),
+    )));
   }
 
   *recordNoticeNotPosted({ key, notice }: Parameters<ISettlements['recordNoticeNotPosted']>[0]): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.noticeNotPosted.run(key, notice));
+    yield* attempt(this.database.execute(pipe(
+      Query.update(settlementNotices, { there_before: null, tried_at: null }),
+      Query.where(Query.and(Query.eq(settlementNotices.signal, key), Query.eq(settlementNotices.notice, notice), Query.isNull(settlementNotices.post))),
+    )));
   }
 
   *recordNoticePosted({ key, notice, post, url }: Parameters<ISettlements['recordNoticePosted']>[0]): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.noticePosted.run(post, url, key, notice));
+    yield* attempt(this.database.execute(pipe(
+      Query.update(settlementNotices, { post, url }), Query.where(Query.and(Query.eq(settlementNotices.signal, key), Query.eq(settlementNotices.notice, notice))),
+    )));
   }
 
   *recordNoticeRefused({ key, notice, why }: Parameters<ISettlements['recordNoticeRefused']>[0]): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.noticeRefused.run(key, notice, why));
+    yield* attempt(this.database.execute(pipe(
+      Query.insert(settlementNotices, { signal: key, notice, refused: why }), Query.onConflict(['signal', 'notice'], { update: { refused: why } }),
+    )));
   }
 
   *leftOpenWith(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.leftOpenWith.get(signal.source, signal.discussion, signal.key)), (r) => r.outcome));
+    const [found] = yield* attempt(this.database.execute(pipe(
+      Query.select({ outcome: s.outcome }), Query.from(s),
+      Query.innerJoin(n, Query.and(Query.eq(n.signal, s.key), Query.eq(n.notice, 'missing permission'))),
+      Query.innerJoin(own, Query.eq(own.key, signal.key)),
+      Query.where(Query.and(
+        Query.eq(s.source, signal.source), Query.eq(s.discussion, signal.discussion), Query.eq(s.settled, false), Query.gte(s.finished_at, own.found_at),
+      )),
+      Query.orderBy(s.finished_at, 'desc'), Query.limit(1),
+    )));
+    return Option.fromNullishOr(found?.outcome);
   }
 
   *settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.settledBy.get(signal.source, signal.discussion, signal.key)), (r) => r.outcome));
+    // Another signal settled it, or has begun to: a signal settles nothing beside it.
+    const [found] = yield* attempt(this.database.execute(pipe(
+      Query.select({ outcome: Function.coalesce(s.outcome, 'it is being settled again') }), Query.from(s),
+      Query.where(Query.and(
+        Query.eq(s.source, signal.source), Query.eq(s.discussion, signal.discussion), Query.neq(s.key, signal.key),
+        Query.or(Query.eq(s.settled, true), Query.and(Query.isNull(s.finished_at), Query.isNotNull(s.outcome))),
+      )),
+      Query.limit(1),
+    )));
+    return Option.fromNullishOr(found?.outcome);
   }
 
   *advance({ signal, ref, outcome, resumeAt }: Parameters<ISettlements['advance']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
-    return yield* this.attempt(() => this.sql.advance.run(ref, outcome, resumeAt ?? null, signal.key, signal.ref).changes === 1);
+    const advanced = yield* attempt(this.database.execute(pipe(
+      Query.update(signals, { ref, outcome, resume_at: resumeAt ?? null }),
+      Query.where(Query.and(Query.eq(signals.key, signal.key), Query.eq(signals.ref, signal.ref), Query.isNull(signals.finished_at))),
+      Query.returning({ key: signals.key }),
+    )));
+    return advanced.length === 1;
   }
 
-  *finish({ key, outcome, settled, at }: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
-    yield* this.attempt(() => this.sql.finish.run(at, outcome, settled ? 1 : 0, key));
-  }
-
-  private attempt<A>(work: () => A) {
-    return Effect.try({ try: work, catch: (e) => new WatchStoreError({ reason: `discussion settlement: ${String(e)}` }) });
+  *finish({ key, outcome, settled, at }: Parameters<ISettlements['finish']>[0]): Effect.fn.Return<void, WatchStoreError> {
+    yield* attempt(this.database.execute(pipe(
+      Query.update(signals, { finished_at: at, outcome, settled: Query.or(Query.eq(signals.settled, true), Query.literal(settled)) }),
+      Query.where(Query.and(Query.eq(signals.key, key), Query.isNull(signals.finished_at))),
+    )));
   }
 }

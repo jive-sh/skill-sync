@@ -6,13 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { docPlace } from '../fakes/places.test';
 import { FakeT3, t3Only } from '../fakes/fake-t3.test';
+import { beforeMigrations, openedAsWatch, openStore, upgrade } from '../fakes/opened-store.test';
 import { FeatureFlags } from '../flags/interface';
 import { FeatureFlagsLive } from '../flags/impl';
 import { SqliteFlagRules } from '../flags/rules';
 import { heldIn } from '../held';
 import { keyOf } from '../key';
 import type { SourceEvent } from '../source/interface';
-import { SqliteCommentStore } from '../store/impl';
+import type { SqliteCommentStore } from '../store/impl';
 import { conversationKey } from './conversation';
 import { DraftingDispatcher, type IDraftingSession } from './drafting';
 import { DISPATCH_FLAG, DISPATCH_VARIANTS as VARIANTS, DispatchExperiment, startingRule, type Assignment, type IDispatchExperiment } from './experiment';
@@ -44,9 +45,9 @@ const run = <A, E>(f: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.
 const open = (folder: string, experiment: IDispatchExperiment = t3Only) => {
   const db = new Database(path.join(folder, 'watch.db'), { create: true });
   connections.push(db);
-  const store = new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), experiment);
+  const store = openStore(db, heldIn(path.join(folder, 'held')), experiment);
   const take = (...events: SourceEvent[]) => run(() => store.take({
-    source: source.id, at: 10, classify: () => 'queued',
+    source: source.id, at: 10, *classify() { return 'queued'; },
     listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false, conversation: event.ref })), settles: [], threads: [] },
   }));
   const prepare = async (key: string) => {
@@ -78,7 +79,7 @@ test('a new conversation starts on t3 and keeps its assignment through changes t
   const folder = scratch();
   const db = new Database(path.join(folder, 'watch.db'), { create: true });
   connections.push(db);
-  const rules = new SqliteFlagRules(db, () => 10);
+  const rules = new SqliteFlagRules(openedAsWatch(db), () => 10);
   await run(() => rules.define(startingRule));
   const flags = Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: path.join(folder, 'watch.db') }))));
   const { take } = open(folder, new DispatchExperiment({ flags, variants: new Set(VARIANTS) }));
@@ -111,9 +112,7 @@ test('a conversation table from before the harness, whose CHECK allowed only off
   db.run("INSERT INTO comment_conversations VALUES ('kept', 'native', 's1'), ('legacy', 'off', 's2')");
   db.run('CREATE TABLE legacy_routes (conversation TEXT REFERENCES comment_conversations(conversation))');
   db.run("INSERT INTO legacy_routes VALUES ('legacy')");
-  db.run('PRAGMA foreign_keys = ON');
-  new SqliteCommentStore(db, heldIn(path.join(folder, 'held')), t3Only);
-  expect(db.query('PRAGMA foreign_keys').get()).toEqual({ foreign_keys: 1 });
+  upgrade(db, { foreignKeys: true });
   expect(db.query('PRAGMA foreign_key_check').all()).toEqual([]);
   expect(db.query('SELECT * FROM legacy_routes JOIN comment_conversations USING(conversation)').get())
     .toEqual({ conversation: 'legacy', assignment: 't3', session: 's2' });
@@ -136,6 +135,7 @@ test.each([
   await run(() => first.store.recordDispatch({ id: delivery.id, at: 12 }));
   const original = Option.getOrThrow(await run(() => first.store.dispatch.original(delivery.id)));
   first.db.run('UPDATE comment_conversations SET assignment = ?', [saved]);
+  beforeMigrations(first.db);
   const next = open(folder, fixed('native'));
   expect(Option.getOrThrow(await run(() => next.store.dispatch.original(delivery.id)))).toEqual(original);
   expect(await run(() => next.store.untold(original.queue))).toEqual(Option.some(delivery));
@@ -275,7 +275,7 @@ test.each(['native', 'custom', 'slack:reviewer'] as const)('a confirmed %s refus
   place.doc.replyTo(thread, { text: 'Unrelated follow-up' });
   await first.take({ ...comment('a', thread.commentId), post: `${thread.commentId}/${thread.headPost.postId}` });
   const original = await first.prepare('a');
-  const turns: Array<{ id: string; session: string; resume: number; message: string }> = [];
+  const turns: Array<{ id: string; session: string; resume: boolean; message: string }> = [];
   const session: IDraftingSession = {
     service: assignment, resumes: assignment === 'native',
     *turn({ id, run, message, beforeSend }) {
@@ -311,7 +311,7 @@ test.each(['native', 'custom', 'slack:reviewer'] as const)('a confirmed %s refus
   expect(await attempt(next, delivery, 16)).toBe('accepted');
   expect(await attempt(next, delivery, 17)).toBe('accepted');
   expect(turns).toHaveLength(2);
-  expect(turns[1]).toMatchObject({ id: reminder.delivery, session: turns[0]!.session, resume: 1 });
+  expect(turns[1]).toMatchObject({ id: reminder.delivery, session: turns[0]!.session, resume: true });
   if (assignment !== 'native') {
     expect(turns[1]!.message).toContain('Which release fixed this?');
     expect(turns[1]!.message).not.toContain('Unrelated follow-up');

@@ -24,7 +24,7 @@ const submit: WorkflowRequest = { ...describe, operation: 'submitEvent', args };
 const origin = { url: 'https://example.test/approval', channel: 'C1', assignment: 'slack:writer' };
 const input = z.strictObject({ title: z.string(), records: z.array(z.number()) });
 const event: WorkflowEvent = {
-  workflow: name, event: 'submit', description: 'Submit a change.', schema: z.toJSONSchema(input),
+  workflow: name, event: 'submit', description: 'Submit a change.', schema: async () => z.toJSONSchema(input),
   validate: fields => input.parse(fields),
   submit: async ({ requestId, arrived }) => ({ requestId, arrived }),
 };
@@ -41,7 +41,7 @@ test('the catalog names each workflow by its slug alone, and excludes collisions
   const { directory } = fixture();
   expect(directory.catalog).toEqual([{ workflow, name, description: 'A declaration.' }]);
   const data = await directory.execute(describe);
-  expect(data).toEqual({ name, description: 'A declaration.', events: [{ event: event.event, description: event.description, schema: event.schema }] });
+  expect(data).toEqual({ name, description: 'A declaration.', events: [{ event: event.event, description: event.description, schema: await event.schema() }] });
   expect(fixture(temporary(), [name, 'Publish-change 2']).directory.catalog).toEqual([]);
   await expect(directory.execute({ ...describe, workflow: 'another-publish-change-2' })).rejects.toThrow('Unknown');
   // The hub routes by key and sends the slug: a machine-qualified ID is not one of this daemon's workflows.

@@ -4,13 +4,12 @@ import { Effect, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { t3Only } from '../fakes/fake-t3.test';
+import { emptyDatabase, openStore } from '../fakes/opened-store.test';
 import { heldIn } from '../held';
 import { keyOf } from '../key';
 import type { Pickup } from '../notice';
 import type { Listing, SourceEvent } from '../source/interface';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
-import { SqliteCommentStore } from './impl';
 
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(effect));
 const plan = '🤖: **Plan**\n- I will rename the tab.';
@@ -26,7 +25,7 @@ test.each([
   const open = () => new Database(join(home, 'comments.db'));
   let db = open();
   const start = () => ({
-    store: new SqliteCommentStore(db, heldIn(join(home, 'held')), t3Only),
+    store: openStore(db, heldIn(join(home, 'held'))),
     source: slack.source(join(home, 'tokens')),
   });
   try {
@@ -38,7 +37,7 @@ test.each([
       return run(() => source.newSince(from, () => store.unansweredComments(source.id), pickup ? undefined : history, pickup));
     };
     const take = (listing: Listing, pickup?: Pickup) => run(() => store.take({
-      source: source.id, at: 1, listing, classify: () => 'queued', ...(pickup && { pickup: pickup.notice }),
+      source: source.id, at: 1, listing, *classify() { return 'queued'; }, ...(pickup && { pickup: pickup.notice }),
     }));
     await take(await read());
     const root = slack.say({ text: MENTION + ' rename the tab' });
@@ -54,7 +53,7 @@ test.each([
       return {
         notice: { type: 'commentEvent', id: (reaction ? 'a' : 'b').repeat(64), platform: 'slack', tenant: 'TONE',
           resource: CHANNEL, conversation: root, post, kind: reaction ? 'reaction' : 'comment', fallback: false },
-        eligible: () => false, requested: () => () => {},
+        *eligible() { return false; }, requested: () => function* () {},
       };
     };
     const approved = first === 'plan approved';
@@ -82,13 +81,13 @@ test.each([
     const later = await read(opposite);
     expect(later.events).toMatchObject([{ event: { kind: approved ? 'plan rejected' : 'plan approved' } }]);
     expect(await take(later, opposite)).toEqual([]);
-    expect(store.processed(opposite.notice.id)).toBe(true);
+    expect(await run(() => store.processed(opposite.notice.id))).toBe(true);
     expect(await cursor()).toEqual(before);
     const poll = await read();
     expect(poll.events.map(item => item.event.key)).toEqual([later.events[0]!.event.key]);
     expect(await take(poll)).toEqual([]);
     expect(await cursor()).toEqual(Option.some(poll.cursor));
-    expect(store.known(later.events[0]!.event.key)).toBe(false);
+    expect(await run(() => store.known(later.events[0]!.event.key))).toBe(false);
 
     await run(() => source.reply(request, plan));
     slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
@@ -102,10 +101,10 @@ test.each([
 });
 
 test('Slack decisions are scoped to the watch and committed with the notice', async () => {
-  const db = new Database(':memory:');
+  const db = emptyDatabase();
   const home = mkdtempSync(join(tmpdir(), 'slack-decisions-'));
   try {
-    const store = new SqliteCommentStore(db, heldIn(home), t3Only);
+    const store = openStore(db, heldIn(home));
     const verdict = (key: string, kind: SourceEvent['kind'], watch: Record<string, string> = {}): SourceEvent => ({
       key, kind, post: key, target: { kind: 'project', id: 'project' },
       ref: JSON.stringify({ team: 'TONE', bot: 'UAGENT', channel: CHANNEL, project: 'project', root: '1', message: '2', ...watch }),
@@ -115,7 +114,7 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
       cursor: '1', notes: [], watched: [], settles: [], threads: [], events: events.map(event => ({ event, before: false, conversation: 'thread' })),
     });
     const polled = verdict('polled', 'plan approved', { message: '3' });
-    await run(() => store.take({ source: 'slack', at: 1, classify: () => 'queued', listing: listing([polled]) }));
+    await run(() => store.take({ source: 'slack', at: 1, *classify() { return 'queued'; }, listing: listing([polled]) }));
     const pushed = listing([
       verdict('late veto', 'plan rejected', { message: '3' }),
       verdict('veto', 'plan rejected'), verdict('late', 'plan approved'),
@@ -125,16 +124,16 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
       verdict('bot', 'plan approved', { bot: 'UBOT' }), verdict('project', 'plan approved', { project: 'other' }),
     ]);
     const take = () => run(() => store.take({
-      source: 'slack', at: 1, pickup: { platform: 'slack', id: 'notice', fallback: false }, classify: () => 'queued',
+      source: 'slack', at: 1, pickup: { platform: 'slack', id: 'notice', fallback: false }, *classify() { return 'queued'; },
       listing: pushed,
     }));
     db.run("CREATE TRIGGER interrupt BEFORE INSERT ON comment_notices BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
     await expect(take()).rejects.toThrow();
-    expect(store.known('veto')).toBe(false);
-    expect(store.processed('notice')).toBe(false);
+    expect(await run(() => store.known('veto'))).toBe(false);
+    expect(await run(() => store.processed('notice'))).toBe(false);
     db.run('DROP TRIGGER interrupt');
     expect(await take()).toEqual(['veto', 'watch', 'generation', 'team', 'channel', 'bot', 'project']);
-    expect(store.processed('notice')).toBe(true);
+    expect(await run(() => store.processed('notice'))).toBe(true);
   } finally {
     db.close();
     rmSync(home, { recursive: true, force: true });

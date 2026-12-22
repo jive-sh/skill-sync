@@ -1,11 +1,10 @@
 /** Making one post, without the workflow around it: what decides whether it is made, found made, or tried again. */
 import { expect, test } from 'bun:test';
-import { Database } from 'bun:sqlite';
 import { Effect, Option, Result } from 'effect';
 import type { IHeld } from '../held';
 import { pullsPlace } from '../fakes/places.test';
 import { t3Only } from '../fakes/fake-t3.test';
-import { SqliteCommentStore } from '../store/impl';
+import { emptyDatabase, openStore } from '../fakes/opened-store.test';
 import { THREAD_SHOWS_A_POST_AFTER_SECONDS } from '../store/interface';
 import { postOnce } from './post-once';
 
@@ -18,9 +17,9 @@ const setUp = async () => {
   const listing = await Effect.runPromise(Effect.gen(() => source.newSince(Option.none())));
   const files = new Map<string, string>();
   const held: IHeld = { has: (name) => files.has(name), write: ({ name, text }) => { files.set(name, text); }, read: (name) => files.get(name)!, remove: (name) => { files.delete(name); } };
-  const store = new SqliteCommentStore(new Database(':memory:'), held, t3Only);
+  const store = openStore(emptyDatabase(), held, t3Only);
   const event = { key: 'a'.repeat(24), kind: 'line comment' as const, post: 'line:102', target: { kind: 'pull request' as const, url: 'u' }, ref: JSON.stringify({ repository: 'some-owner/some-repo', pull: 1, thread: String(place.github.notes.find((n) => n.body.includes('a question'))!.id) }), url: 'u', title: 't', text: 'x', where: null, conversation: null, opening: null, acknowledgementLine: null };
-  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { ...listing, events: [{ event, before: false, conversation: event.ref }] }, classify: () => 'queued', at: 0 })));
+  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { ...listing, events: [{ event, before: false, conversation: event.ref }] }, *classify() { return 'queued'; }, at: 0 })));
   let now = 1000;
   const id = Effect.runSync(Effect.gen(() => store.addPost({ key: event.key, purpose: 'acknowledgement', text: '🤖: an answer', at: now })));
   const make = () => Effect.runPromise(Effect.result(postOnce({ sources: [source], store, now: () => now })(id)));

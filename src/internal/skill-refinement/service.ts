@@ -15,18 +15,17 @@ import { z } from 'zod';
 import type { WorkflowHost } from '../workflows';
 import {
   claimsCounting,
-  describeFailure, KEEP_RUNNING_EVERY_SECONDS, newRunId, oneTurnAtATime, planRunStarts, runsNow, SET_WORKFLOW_BUDGET_SQL, SET_WORKFLOW_RUNS_SQL,
-  START_LIMIT_SECONDS, TURN_LIMIT_MS, WORKFLOW_BUDGET_SQL,
+  describeFailure, KEEP_RUNNING_EVERY_SECONDS, newRunId, oneTurnAtATime, planRunStarts, runsNow, START_LIMIT_SECONDS, TURN_LIMIT_MS,
 } from '@jive-sh/workflow-platform';
-import { Database } from 'bun:sqlite';
-import { Effect, Layer, ManagedRuntime, pipe } from 'effect';
+import { Effect, Layer, ManagedRuntime, pipe, Scope } from 'effect';
+import { Column, Query, Table } from 'effect-qb';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { judgeVersion } from './evals/cases';
 import { itemId, makeIntake } from './feedback/intake';
 import { importLegacyFeedback } from './feedback/import-legacy';
-import { makeFeedbackOutbox, type FeedbackToSend } from './feedback/outbox';
+import { makeFeedbackOutbox, openOutboxDatabase, type FeedbackToSend } from './feedback/outbox';
 import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedWorkerFiles } from './managed-worker-files';
 import { managedWriter, type ManagedWriter } from './managed-writer';
@@ -46,6 +45,8 @@ import { Writer } from '../writer/interface';
 import { liveWriters } from '../writer/live';
 import { describeSubscriptions, readInferenceSubscriptions, type InferenceSubscriptionSetting } from '../writer/subscriptions';
 import type { WriterSelection } from '../writer/selection';
+import { openToRead } from '../database';
+import { setWorkflowLimit, startLimits } from '../workflow-limits';
 import type { LimitChange, RefinementPageData } from '../wire';
 
 export interface ServiceConfig {
@@ -69,26 +70,12 @@ export interface ServiceConfig {
  * EACH WORKFLOW STARTS AT ONE RUN AND ONE AGENT (`spawn-subthread` section 2, step 3): set once, never changed here; the
  * owner changes them in the `workflow_budgets` table.
  */
-const ensureLimits = (folders: WorkflowFolders) => {
-  const db = new Database(platformDatabase(folders), { create: true });
-  try {
-    db.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    for (const workflow of [WORKFLOW, CONSOLIDATION]) {
-      if (db.query(WORKFLOW_BUDGET_SQL).get(workflow) === null) {
-        db.query(SET_WORKFLOW_BUDGET_SQL).run(workflow, 1, Date.now() / 1000);
-        db.query(SET_WORKFLOW_RUNS_SQL).run(workflow, 1, Date.now() / 1000);
-      }
-    }
-  } finally {
-    db.close();
-  }
-};
+const STARTING_LIMITS = [WORKFLOW, CONSOLIDATION].map((workflow) => ({ workflow, agents: 1 }));
 
 /** The workflow, its engine and its modules, on one machine's folders; a test gives fake modules. */
-export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Writer | SkillFiles>, legacyCutOver = () => false, writers?: WriterSelection) => {
+export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Writer | SkillFiles>, legacyCutOver: () => Promise<boolean> = async () => false, writers?: WriterSelection) => {
   const { folders } = config;
   fs.mkdirSync(intakeFolder(folders), { recursive: true });
-  ensureLimits(folders);
   const platform = skillRefinementPlatform(folders);
   const intake = makeIntake({ intake: intakeFolder(folders), intakes: config.intakes, installed: installedFolder(folders) });
   // Everything a run reads beyond the item: an item that ended without an install runs again once any of it changes.
@@ -107,6 +94,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     Layer.mergeAll(maintenance.layer as Layer.Layer<never>, consolidation.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(runner('skill-refinement', engineDatabase(folders))),
     Layer.provideMerge(modules),
+    Layer.provideMerge(Layer.effectDiscard(startLimits(platformDatabase(folders), STARTING_LIMITS))),
   );
   const runtime = ManagedRuntime.make(layer);
   let importing = false;
@@ -116,7 +104,9 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
 
   /** One turn: each workflow's list read into its task queue, then the runs the limits keep, started and left to the engine. */
   const turn = oneTurnAtATime(async (stillCurrent) => {
-    if (importing || legacyCutOver()) return;
+    if (importing || await legacyCutOver()) return;
+    // The starting limits are set as the runtime is built, and a workflow with none starts nothing.
+    await runtime.runPromise(Effect.void);
     const declared = platform.steps.declaredWorkflows();
     for (const d of declared) {
       if (d.pending === undefined) continue;
@@ -141,7 +131,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     });
     for (const p of plans) {
       for (let i = 0; i < p.start; i++) {
-        if (importing || legacyCutOver() || !stillCurrent()) return;
+        if (importing || await legacyCutOver() || !stillCurrent()) return;
         const run = newRunId();
         startsInFlight += 1;
         try {
@@ -172,7 +162,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     } finally { checkingRetries = false; }
   };
 
-  const copyDrainedQueue = (input: { readonly managedCompletedRealWork: boolean; readonly commit: (items: ReadonlyArray<FeedbackToSend>) => void }) =>
+  const copyDrainedQueue = (input: { readonly managedCompletedRealWork: boolean; readonly commit: (items: ReadonlyArray<FeedbackToSend>) => Promise<void> }) =>
     importLegacyFeedback({
       ...input,
       withDrainedLegacyQueue: async (read) => {
@@ -257,33 +247,35 @@ export interface SkillRefinementRunner {
 /** Why this machine runs no workflow, in a line for the daemon's log and the dashboard. */
 export type NotRunning = { readonly notRunning: string };
 
+/** SQLite's own list of what a file holds, and the engine's runner registrations; the engine makes and writes them. */
+const schemaObjects = Table.make('sqlite_master', { name: Column.text() });
+const runners = Table.make('cluster_runners', { address: Column.text(), last_heartbeat: Column.text() });
+
 /**
  * Another live process running this workflow on the same engine database: the runner a machine had before the daemon
  * took the work over (`skill-refinement.service`), or a copy started by hand. Read from the engine's own runner
  * registrations, each named `<host>:<pid>` and heartbeating while it lives.
  */
-export const otherLiveRunner = (folders: WorkflowFolders, now: number): string | null => {
+export const otherLiveRunner = async (folders: WorkflowFolders, now: number): Promise<string | null> => {
   const file = engineDatabase(folders);
   if (!fs.existsSync(file)) return null;
-  const db = new Database(file, { readonly: true });
-  try {
-    if (db.query(`SELECT 1 FROM sqlite_master WHERE name = 'cluster_runners'`).get() === null) return null;
-    const rows = db.query('SELECT address, last_heartbeat FROM cluster_runners').all() as ReadonlyArray<{ address: string; last_heartbeat: string }>;
-    for (const row of rows) {
-      const pid = Number(row.address.split(':').pop());
-      const beat = Date.parse(`${row.last_heartbeat.replace(' ', 'T')}Z`);
-      if (!Number.isInteger(pid) || pid === process.pid || Number.isNaN(beat) || now - beat > RUNNER_HEARTBEAT_STALE_MS) continue;
-      try {
-        process.kill(pid, 0);
-        return `process ${pid} runs it (heartbeat ${new Date(beat).toISOString()})`;
-      } catch {
-        // Gone: its row is left from before.
-      }
+  const registered = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const { execute } = yield* openToRead(file);
+    const made = yield* execute(pipe(Query.select({ name: schemaObjects.name }), Query.from(schemaObjects), Query.where(Query.eq(schemaObjects.name, 'cluster_runners'))));
+    return made.length === 0 ? [] : yield* execute(pipe(Query.select({ address: runners.address, heartbeat: runners.last_heartbeat }), Query.from(runners)));
+  })));
+  for (const { address, heartbeat } of registered) {
+    const pid = Number(address.split(':').pop());
+    const beat = Date.parse(`${heartbeat.replace(' ', 'T')}Z`);
+    if (!Number.isInteger(pid) || pid === process.pid || Number.isNaN(beat) || now - beat > RUNNER_HEARTBEAT_STALE_MS) continue;
+    try {
+      process.kill(pid, 0);
+      return `process ${pid} runs it (heartbeat ${new Date(beat).toISOString()})`;
+    } catch {
+      // Gone: its row is left from before.
     }
-    return null;
-  } finally {
-    db.close();
   }
+  return null;
 };
 
 export const workerEnabled = (limits: { agents: number; runs: number | null } | undefined | null) =>
@@ -326,7 +318,7 @@ export const startSkillRefinement = async (input: {
   if (copy === null) return input.onState({ notRunning: 'this machine has no copy of the autonomous-skill-refinement skill' });
   let waitingFor = '';
   for (;;) {
-    const other = otherLiveRunner(copy.folders, Date.now());
+    const other = await otherLiveRunner(copy.folders, Date.now());
     if (other === null) break;
     if (other !== waitingFor) input.onState({ notRunning: `waiting to take over: ${other}` });
     waitingFor = other;
@@ -345,10 +337,15 @@ export const startSkillRefinement = async (input: {
   };
   const writers = liveWriters({ home: input.home, scratch: runFolder(config.folders, 'writer-scratch'), claudeCommand: input.claudeCommand, subscriptions: config.subscriptions });
   if (writers === undefined) return input.onState({ notRunning: `no configured inference subscription can run on this machine (${describeSubscriptions(config.subscriptions)})` });
-  const service = makeService(config, liveModules(config, input, writers), () => outbox?.cutOver() ?? false, writers);
+  // A machine's first start has no such folder yet, and the outbox opens before the service makes its own folders.
+  fs.mkdirSync(config.folders.local, { recursive: true });
   const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
-  const outboxDb = input.managed !== undefined || fs.existsSync(outboxPath) ? new Database(outboxPath) : undefined;
-  const outbox = outboxDb === undefined ? undefined : makeFeedbackOutbox(outboxDb);
+  // Open as long as the daemon runs: nothing closes the scope but the process ending.
+  const outbox = input.managed !== undefined || fs.existsSync(outboxPath)
+    ? makeFeedbackOutbox(await Effect.runPromise(Scope.provide(openOutboxDatabase(outboxPath), Scope.makeUnsafe())))
+    : undefined;
+  const cutOver = async () => outbox !== undefined && await Effect.runPromise(outbox.cutOver());
+  const service = makeService(config, liveModules(config, input, writers), cutOver, writers);
   let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
   console.log(`[skill refinement] working from ${copy.skillFolder}; Jev key ${config.typesafeApiKey().length > 0 ? 'set' : 'NOT set: Classify fails until it is'}; generative writers: ${writers.tools.join(', ')}`);
   // The engine starts with the runtime; resumed runs continue from their records.
@@ -360,14 +357,14 @@ export const startSkillRefinement = async (input: {
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(MANAGED_WORKER_WAIT_SECONDS * 1000); },
-      deliverNext: outbox.deliverNext,
+      deliverNext: (send) => Effect.runPromise(outbox.deliverNext(send)),
       connect: async () => {
         const connection = await managed.connect();
         const sendFeedback = makeManagedIntake({ site: connection.site, token: connection.intakeToken });
         const files = makeManagedWorkerFiles({ site: connection.site, token: connection.workToken });
         managedOutbox = outbox;
-        if (!outbox.cutOver() && outbox.installedRealFeedback()) {
-          await service.copyDrainedQueue({ managedCompletedRealWork: true, commit: outbox.commitLegacy }).catch(() => {
+        if (!await cutOver() && await Effect.runPromise(outbox.installedRealFeedback())) {
+          await service.copyDrainedQueue({ managedCompletedRealWork: true, commit: (items) => Effect.runPromise(outbox.commitLegacy(items)) }).catch(() => {
             // Existing managed work can proceed while a legacy run finishes or the import is retried.
           });
         }
@@ -379,7 +376,7 @@ export const startSkillRefinement = async (input: {
             const limits = await Effect.runPromise(service.platform.storage.budgets.limitsOf(WORKFLOW));
             if (!workerEnabled(limits)) return false;
             const result = await managed.workOnce({ deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config, writer });
-            if (result.installedTask !== undefined) outbox.recordInstallation(result.installedTask);
+            if (result.installedTask !== undefined) await Effect.runPromise(outbox.recordInstallation(result.installedTask));
             // An idle turn logs nothing; a step taken from the organization is the worker's only sign in the log that it works.
             if (result.worked) {
               console.log(`[skill refinement] the managed worker took a step of managed work and reported it${result.installedTask === undefined ? '' : `; it installed task ${result.installedTask}`}`);
@@ -428,10 +425,10 @@ export const startSkillRefinement = async (input: {
   // Each queue counted when it may have changed, for the dashboard's queues over time; only the process running the workflow records them.
   platform.queueCounts.record((count) => service.runtime.runPromise(count));
   const addFeedback: SkillRefinementRunner['addFeedback'] = async ({ slug, text, arrived = new Date() }) => {
-    const destination = outbox?.cutOver() ? outbox : managedOutbox;
+    const destination = await cutOver() ? outbox : managedOutbox;
     if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
     const item = itemId({ arrived, slug });
-    destination.enqueue({ item, text });
+    await Effect.runPromise(destination.enqueue({ item, text }));
     return item;
   };
   const feedback = z.strictObject({
@@ -442,7 +439,7 @@ export const startSkillRefinement = async (input: {
     workflows: { platform, events: [{
       workflow: WORKFLOW, event: 'feedback', directOnly: true,
       description: 'Queue feedback for skill refinement. Existing pause settings and limits still apply.',
-      schema: z.toJSONSchema(feedback),
+      schema: async () => z.toJSONSchema(feedback),
       validate: fields => feedback.parse(fields),
       async submit({ fields, requestId, arrived }) {
         const { slug, text } = feedback.parse(fields);
@@ -471,12 +468,7 @@ export const startSkillRefinement = async (input: {
       if (!platform.steps.declaredWorkflows().some((d) => d.name === workflow)) throw new Error(`no workflow ${workflow} runs here`);
       if (value !== null && (!Number.isInteger(value) || value < 0)) throw new Error(`a limit is a whole number of 0 or more, not ${value}`);
       if (value === null && limit === 'agents') throw new Error('the agents\' limit needs a number');
-      const db = new Database(platformDatabase(copy.folders));
-      try {
-        db.query(limit === 'runs' ? SET_WORKFLOW_RUNS_SQL : SET_WORKFLOW_BUDGET_SQL).run(workflow, value, Date.now() / 1000);
-      } finally {
-        db.close();
-      }
+      await Effect.runPromise(setWorkflowLimit(platformDatabase(copy.folders), { workflow, limit, value }));
       // A run past a lower limit stands down at its next agent step; a higher one starts more at once.
       platform.wakes.runPlanChanged({ workflow, source: `its ${limit === 'runs' ? 'run' : 'agents\''} limit set from the dashboard` });
       service.kick();

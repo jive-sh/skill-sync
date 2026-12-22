@@ -29,7 +29,7 @@ async function approvedReply(harness = 'reviewer') {
   const jev = new FakeJev();
   let time = Date.now() / 1000;
   const now = () => time;
-  const watch = makeCommentWatch({
+  const watch = await makeCommentWatch({
     folder, sources, told: new FakeT3(), tag: 'clanker', now, jev, writer: new FakeWriter(), writerModel: 'fake',
     handOverFeedback: refinementIntake(join(folder, 'refinement')).handOver,
     channelHarnesses: { home: folder, sources: channels, harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } },
@@ -45,7 +45,7 @@ async function approvedReply(harness = 'reviewer') {
     const listing = yield* source.newSince(Option.some(request.cursor));
     const { key, target, kind } = listing.events[0]!.event;
     expect(kind).toBe('plan approved');
-    yield* store.take({ source: source.id, listing, classify: () => 'queued', at: now() });
+    yield* store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: now() });
     const [queue] = yield* store.toDeliver();
     const delivery = yield* store.prepare({ queue: queue!, target, events: [key], sentBack: [], message: '', at: now() });
     yield* store.recordDispatch({ id: delivery.id, at: now(), exclusive: true });

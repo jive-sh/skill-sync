@@ -30,16 +30,16 @@ test('a stale receipt visible after cleanup is checked again without replaying t
   const request = (await scan()).events[0]!.event;
   await run(() => source.reply(request, '🤖: - I checked the build.'));
   const clear = () => run(() => source.showReceived({
-    desired: key => key === request.key ? 'clear' : 'ignore',
+    *desired(key) { return key === request.key ? 'clear' : 'ignore'; },
     requested: () => function* () { throw new Error('an answered request must never get another receipt'); },
   }));
   await clear();
-  await scan(() => true);
+  await scan(function* () { return true; });
   const reactors = slack.reactors({ ts, name: 'eyes' });
   reactors.add('UAGENT');
   reactors.add('UOTHER');
   slack.messages[0] = { ...slack.messages[0]!, reactions: [{ name: 'eyes', users: [...reactors] }] };
-  expect((await scan(() => true)).events).toEqual([]);
+  expect((await scan(function* () { return true; })).events).toEqual([]);
   expect((await clear()).changed).toBe(1);
   expect([...reactors]).toEqual(['UOTHER']);
 });
@@ -96,9 +96,9 @@ test('a scheduled scan recovers only missing, unanswered requests from within th
   slack.say({ text: MENTION + ' dropped root' });
   const keys = (await scan()).events.map(e => e.event.key);
   restart();
-  const recovered = await scan(() => false);
+  const recovered = await scan(function* () { return false; });
   expect(recovered.events.map(e => e.event.text).sort()).toEqual(['@clanker dropped reply', '@clanker dropped root']);
-  expect((await scan(key => keys.includes(key))).events).toEqual([]);
+  expect((await scan(function* (key) { return keys.includes(key); })).events).toEqual([]);
 });
 
 test('typed approval stays attached to its plan only until superseded, edited, or rejected', async () => {

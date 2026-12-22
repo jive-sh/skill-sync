@@ -28,8 +28,8 @@ function pull(number: number): Pull {
 }
 const first = pull(41), second = pull(42), omitted = pull(43);
 const requests = [first, second, omitted];
-const cleanup: (() => void)[] = [];
-afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
 async function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'approved-reviews-'));
@@ -47,20 +47,20 @@ async function fixture() {
     return 'Brief for change ' + pr.number;
   });
   cleanup.push(() => invoke.mockRestore());
-  const start = () => {
+  const start = async () => {
     let clock = 0;
     const slack = new SlackApi({ client: fake.client(), tokens, now: () => clock += 5000 });
     const { onScan, context } = reviewScans(settings);
     const io = delivery({ home, settings, transport: { send }, slack });
-    const watch = makePrWatch({ ...settings.watch, home, ...io, onScan }, gh);
+    const watch = await makePrWatch({ ...settings.watch, home, ...io, onScan }, gh);
     cleanup.push(watch.stop);
     return { ...watch, context };
   };
-  const watch = start();
+  const watch = await start();
   await watch.poll();
   await watch.idle();
   for (const { url } of requests) {
-    expect(watch.context(CHANNEL)).toContain(url + ' (review requested, recorded on first scan without a thread)');
+    expect(await watch.context(CHANNEL)).toContain(url + ' (review requested, recorded on first scan without a thread)');
   }
   expect(fake.posts).toHaveLength(0);
   expect(invoke).not.toHaveBeenCalled();
@@ -91,8 +91,8 @@ test('an approved selection opens separate Slack threads with matching briefs an
     return { url, thread: root.ts };
   });
 
-  watch.stop();
-  const restarted = start();
+  await watch.stop();
+  const restarted = await start();
   await restarted.poll();
   await restarted.idle();
   expect(await restarted.enqueueReviews(plan.ruleId, plan.urls)).toEqual(receipts);

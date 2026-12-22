@@ -18,7 +18,7 @@ import { FakeT3 } from '../fakes/fake-t3.test';
 import { heldIn } from '../held';
 import { harnessFolder, harnessLog, watchDatabase, watchHeld } from '../paths';
 import type { SourceEvent } from '../source/interface';
-import { SqliteCommentStore } from '../store/impl';
+import { openStore } from '../fakes/opened-store.test';
 import { SubprocessAcpClient } from './acp';
 import { FAKE_AGENT, FAKE_MODEL } from './fake-acp-agent.test';
 import { AgentHarness } from './impl';
@@ -59,7 +59,7 @@ const setUp = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
   const now = () => clock;
   const db = new Database(watchDatabase(folder), { create: true });
   connections.push(db);
-  const store = new SqliteCommentStore(db, heldIn(watchHeld(folder)), harnessOnly);
+  const store = openStore(db, heldIn(watchHeld(folder)), harnessOnly);
   const log = new SqliteHarnessLog(harnessLog(folder), now);
   const harness = new AgentHarness({
     folder: harnessFolder(folder), log, acp: new SubprocessAcpClient(), selection: selectWriter(subscriptions, now), timeoutMs: 20_000,
@@ -72,7 +72,7 @@ const setUp = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
   /** A new comment, delivered: its first Tell starts the harness turn, and the Tell it wakes hands the draft over. */
   const draft = async (key: string, text?: string) => {
     await run(() => store.take({
-      source: source.id, at: clock, classify: () => 'queued',
+      source: source.id, at: clock, *classify() { return 'queued'; },
       listing: { cursor: String(++taken), notes: [], watched: [], events: [{ event: comment(key, text), before: false, conversation: key }], settles: [], threads: [] },
     }));
     const queue = (await run(() => store.toDeliver()))[0]!;
@@ -215,7 +215,7 @@ test.skipIf(process.platform === 'win32').each(ADAPTERS)(
     expect(launch).toMatchObject({ command: path.join(nodeBin, 'node'), args: [installedScript({ packageName, command })] });
     expect(launch.env['PATH']).toBe([nodeBin, serviceBin, shellBin].join(':'));
     const reply = await run(() => new SubprocessAcpClient().draft({
-      launch, cwd: home, instructions: DRAFTING_INSTRUCTIONS, message: 'Which petals are fused?', model: FAKE_MODEL, timeoutMs: 20_000, record: () => {},
+      launch, cwd: home, instructions: DRAFTING_INSTRUCTIONS, message: 'Which petals are fused?', model: FAKE_MODEL, timeoutMs: 20_000, *record() {},
     }));
     expect(reply).toBe('- The fake agent answered.');
   },
@@ -251,7 +251,7 @@ test('deleting the harness log leaves the watch database untouched, and the next
   await draft('a');
   // Nothing but the log is written to its file.
   expect(logRows<{ name: string }>("SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'messages_search_%' ORDER BY name").map((t) => t.name))
-    .toEqual(['messages', 'messages_search', 'sessions']);
+    .toEqual(['harness_log_migrations', 'messages', 'messages_search', 'sessions']);
   const watchTables = (db.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as Array<{ name: string }>).map((t) => t.name);
   const snapshot = () => Object.fromEntries(watchTables.map((name) => [name, db.query(`SELECT * FROM "${name}"`).all()]));
   const before = snapshot();

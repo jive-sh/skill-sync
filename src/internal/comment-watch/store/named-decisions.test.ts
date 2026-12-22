@@ -1,15 +1,13 @@
-import { afterEach, expect, test } from 'bun:test';
-import { Database } from 'bun:sqlite';
+import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
 import type { Assignment } from '../dispatch/experiment';
+import { emptyDatabase, openStore } from '../fakes/opened-store.test';
 import type { IHeld } from '../held';
 import { targetKey } from '../key';
 import type { SourceEvent } from '../source/interface';
-import { SqliteCommentStore } from './impl';
+import type { SqliteCommentStore } from './impl';
 import { REMINDER_INTERVAL_SECONDS } from './reminders';
 
-const databases: Database[] = [];
-afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>) => Effect.runSync(Effect.gen(effect));
 const target = { kind: 'project', id: 'project' } as const;
 const harness = 'slack:reviewer';
@@ -20,18 +18,16 @@ const event = (key: string, kind: SourceEvent['kind'], root = 'root'): SourceEve
 });
 
 const setup = (source = 'slack', assignment: Assignment = harness) => {
-  const db = new Database(':memory:');
-  databases.push(db);
-  db.run('PRAGMA foreign_keys = ON');
+  const db = emptyDatabase();
   const files = new Map<string, string>();
   const held: IHeld = {
     has: name => files.has(name), read: name => files.get(name)!,
     write: ({ name, text }) => { files.set(name, text); }, remove: name => { files.delete(name); },
   };
-  const open = (choice: Assignment) => new SqliteCommentStore(db, held, { *assignmentOf() { return choice; } });
+  const open = (choice: Assignment) => openStore(db, held, { *assignmentOf() { return choice; } });
   const store = open(assignment);
   const take = (watch: SqliteCommentStore, ...events: SourceEvent[]) => run(() => watch.take({
-    source, at: 1, classify: () => 'queued',
+    source, at: 1, *classify() { return 'queued'; },
     listing: { cursor: '1', notes: [], watched: [], settles: [], threads: [], events: events.map(event => ({ event, before: false, conversation: event.ref })) },
   }));
   const sources = [{ id: source }];
@@ -54,7 +50,7 @@ test.each(['slack', 'discord'])('%s decisions keep the named conversation across
   take(next, event('approve', 'plan approved'), event('reject', 'plan rejected'));
   expect(run(() => next.toDeliver())).toEqual([queue]);
   for (const key of ['approve', 'reject']) {
-    expect(next.dispatch.assignmentFor(key)).toBe(harness);
+    expect(run(() => next.dispatch.assignmentFor(key))).toBe(harness);
     const { id } = prepare(next, queue, [key]);
     expect(original(next, id)).toMatchObject({ key, assignment: harness, session, queue });
     run(() => next.recordTold({ id, at: 4 }));
@@ -74,7 +70,7 @@ test('a verdict seen first binds the harness and a refusal or style redraft can 
   expect(run(() => store.remindersDue(5, sources))).toEqual(['approve']);
   const reminder = Option.getOrThrow(run(() => store.remind({ key: 'approve', now: 5, sources })));
   expect(reminder.target).toBe(queue);
-  expect(original(store, reminder.delivery)).toMatchObject({ assignment: harness, reminder: 1, session, queue });
+  expect(original(store, reminder.delivery)).toMatchObject({ assignment: harness, reminder: true, session, queue });
   const { message } = Option.getOrThrow(run(() => store.untold(queue)));
   expect(message).toContain('missing bullets');
   expect(message).toContain('Do not start');
@@ -92,7 +88,7 @@ test('a verdict seen first binds the harness and a refusal or style redraft can 
 test.each(['native', 'custom', 't3'] as const)('a %s drafting assignment keeps worker approvals', choice => {
   const { store, take, sources } = setup('slack', choice);
   take(store, event('request', 'comment'), event('approve', 'plan approved'));
-  expect(store.dispatch.assignmentFor('approve')).toBeUndefined();
+  expect(run(() => store.dispatch.assignmentFor('approve'))).toBeUndefined();
   const { id } = prepare(store, targetKey(target), ['approve']);
   run(() => store.recordTold({ id, at: 5 }));
   const now = REMINDER_INTERVAL_SECONDS + 5;
@@ -115,7 +111,7 @@ test.each(['queued', 'prepared', 'ambiguous', 'told'] as const)('legacy %s decis
   }
   open('t3');
   const next = open('t3');
-  expect(next.dispatch.assignmentFor('approve')).toBe(harness);
+  expect(run(() => next.dispatch.assignmentFor('approve'))).toBe(harness);
   if (state === 'queued' || state === 'prepared') {
     expect(run(() => next.toDeliver())).toEqual([queue]);
     const { id } = prepared ?? prepare(next, queue, ['approve']);
@@ -130,7 +126,7 @@ test.each(['queued', 'prepared', 'ambiguous', 'told'] as const)('legacy %s decis
     }
     expect(run(() => next.remindersDue(1001, sources))).toEqual(['approve']);
     const { delivery } = Option.getOrThrow(run(() => next.remind({ key: 'approve', now: 1001, sources })));
-    expect(original(next, delivery)).toMatchObject({ assignment: harness, queue, reminder: 1 });
+    expect(original(next, delivery)).toMatchObject({ assignment: harness, queue, reminder: true });
     expect(Option.getOrThrow(run(() => next.untold(queue))).message).toContain('Do not start');
     expect(db.query('SELECT told_at FROM comment_deliveries WHERE id = ?').get(prepared!.id))
       .toEqual({ told_at: state === 'told' ? 4 : null });
@@ -169,7 +165,7 @@ test('a worker already bound to an approval keeps its task during legacy recover
   db.run(`INSERT INTO discord_attempts (key, attempt, owner, task, node, provider, thread, run, state, reported_at)
     VALUES ('approve', 1, 'owner', 'task', 'node', 'provider', 'thread', 'run', 'running', 5)`);
   const next = open('t3');
-  expect(next.dispatch.assignmentFor('approve')).toBeUndefined();
+  expect(run(() => next.dispatch.assignmentFor('approve'))).toBeUndefined();
   expect(run(() => next.toDeliver())).toEqual([]);
   expect(db.query('SELECT task FROM discord_attempts').get()).toEqual({ task: 'task' });
 });

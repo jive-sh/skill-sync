@@ -13,6 +13,7 @@ import { keyOf } from '../../key';
 import { AGENT_PREFIX, isAgents, isForTheAgent } from '../../protocol';
 import { settleSignals } from '../../settlement';
 import { approvals, newestPlan, readConversation, VERDICT_KIND, type Reaction, type Reading, type Said } from '../../verdicts';
+import type { WatchStoreError } from '../../store/interface';
 import type { NamedPlace } from '../../watching';
 import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
 import { missingWhereForbidden } from '../forbidden';
@@ -83,7 +84,7 @@ export class ConfluencePageSource implements ICommentSource {
     this.settings = [this.place(set.pages.map((p) => ({ id: p.page, name: null, link: pageLink({ site: set.site, page: p.page }), missing: null, pulls: null, coveredBy: null })))];
   }
 
-  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure> {
+  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
     const was = Option.isNone(cursor) ? { pages: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const me = yield* this.me();
     const read: ReadPage[] = [];
@@ -179,19 +180,20 @@ export class ConfluencePageSource implements ICommentSource {
    * Shows 👀, the session account's reaction, on each queued comment until a reply to it is recorded, and takes it off once one
    * is. A 👀 on a comment never queued here is left alone: another automation on the account may have put it there.
    */
-  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, import('../../store/interface').WatchStoreError> {
+  *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
     if (this.last === null) return { changed: 0, failed: [] };
     const { me } = this.last;
     const failed: string[] = [];
     let changed = 0;
     for (const { page, threads } of this.last.pages) {
-      const looked = threads.filter((t) => !t.resolved).flatMap((thread) => readConversation({ posts: this.said({ posts: thread.posts, me }), tag: this.set.tag }).flatMap((reading) => {
-        if (reading.kind !== 'comment') return [];
+      const looked: Array<{ readonly post: PagePost; readonly key: string; readonly wanted: boolean }> = [];
+      for (const reading of threads.filter((t) => !t.resolved).flatMap((thread) => readConversation({ posts: this.said({ posts: thread.posts, me }), tag: this.set.tag }))) {
+        if (reading.kind !== 'comment') continue;
         const { post } = reading;
         const key = this.eventKey({ page, reading });
-        const state = desired(key);
-        return state === 'ignore' ? [] : [{ post, key, wanted: state === 'show' }];
-      }));
+        const state = yield* desired(key);
+        if (state !== 'ignore') looked.push({ post, key, wanted: state === 'show' });
+      }
       if (looked.length === 0) continue;
       const shown = yield* Effect.result(Effect.gen(() => this.eyesOn({ page, posts: looked.map((l) => l.post.id) })));
       if (Result.isFailure(shown)) {
@@ -356,7 +358,7 @@ export class ConfluencePageSource implements ICommentSource {
     return meta.value;
   }
 
-  private *changedThread(input: { page: string; meta: PageMeta; me: string; pickup: Pickup }): Effect.fn.Return<ReadonlyArray<PageThread>, SourceFailure> {
+  private *changedThread(input: { page: string; meta: PageMeta; me: string; pickup: Pickup }): Effect.fn.Return<ReadonlyArray<PageThread>, SourceFailure | WatchStoreError> {
     const { page, meta, me, pickup } = input;
     const id = pickup.notice.post;
     if (!/^\d+$/.test(id)) return [];
@@ -372,12 +374,12 @@ export class ConfluencePageSource implements ICommentSource {
       const candidate = threadOf({ ...common, replies: parent ? [item.value] : [] }).posts.find(p => p.id === id);
       const key = keyOf({ of: this.id, id: page + '/' + id });
       if (candidate && this.said({ posts: [candidate], me })[0]?.role === 'order' &&
-          ordinaryRequest({ text: candidate.text, tag: this.set.tag }) && pickup.eligible(key, id)) {
+          ordinaryRequest({ text: candidate.text, tag: this.set.tag }) && (yield* pickup.eligible(key, id))) {
         const shown = yield* this.eyesOn({ page, posts: [id] });
         if (!shown.has(id)) {
           const confirmed = pickup.requested(key, created(candidate.createdAt));
           const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: id, reacted: true })));
-          if (Result.isSuccess(done)) confirmed();
+          if (Result.isSuccess(done)) yield* confirmed();
         }
       }
       const replies = yield* this.every(path + encodeURIComponent(root.value.id) + '/children?body-format=storage&sort=created-date&limit=' + LIMIT);

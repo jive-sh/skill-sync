@@ -41,7 +41,7 @@ test('Slack checks the workspace and acknowledges the tagged reply before readin
   const seen: number[] = [];
   const receive = (tenant: string) => run(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'slack', tenant, resource: CHANNEL, conversation: root, post, kind: 'comment', fallback: false },
-    eligible: () => true, requested: (_, at) => () => { seen.push(at); },
+    *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
   }));
   slack.requests.length = 0;
   expect((await receive('TOTHER')).cursor).toBe(Option.getOrThrow(cursor));
@@ -144,12 +144,12 @@ test('unwatching even the last Slack channel invalidates its cursor, pending rep
   slack.say({ text: MENTION + ' while unwatched' });
   Effect.runSync(changeSettings(settings, watch));
   const again = start();
-  const resumed = await run(() => again.newSince(Option.some(old.cursor), () => [event]));
+  const resumed = await run(() => again.newSince(Option.some(old.cursor), function* () { return [event]; }));
   expect(resumed.events).toEqual([]);
   expect(Result.isFailure(await Effect.runPromise(Effect.result(Effect.gen(() => again.thread(event)))))).toBe(true);
   slack.say({ text: 'A follow-up to the old request', thread_ts: rootTs });
   slack.say({ text: MENTION + ' after rewatch' });
-  const next = await run(() => start().newSince(Option.some(resumed.cursor), () => [event]));
+  const next = await run(() => start().newSince(Option.some(resumed.cursor), function* () { return [event]; }));
   expect(next.events.map((e) => e.event.text)).toEqual(['@clanker after rewatch']);
 });
 

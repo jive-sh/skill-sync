@@ -43,12 +43,12 @@ test('a set account folder decides the copy, and one without the skill means no 
   expect(locateSkillCopy({ home: homeWith('none', []), claudeConfigDir: undefined })).toBeNull();
 });
 
-test('a live runner heartbeating on the same engine database holds the work; a stale or dead one does not', () => {
+test('a live runner heartbeating on the same engine database holds the work; a stale or dead one does not', async () => {
   const home = homeWith('runners', ['.claude']);
   const folders = locateSkillCopy({ home, claudeConfigDir: undefined })!.folders;
   const now = Date.parse('2026-11-17T11:00:00Z');
   const beat = (at: number) => new Date(at).toISOString().replace('T', ' ').slice(0, 19);
-  expect(otherLiveRunner(folders, now)).toBeNull();
+  expect(await otherLiveRunner(folders, now)).toBeNull();
   const db = new Database(engineDatabase(folders), { create: true });
   db.run('CREATE TABLE cluster_runners (machine_id INTEGER PRIMARY KEY, address TEXT, runner TEXT, healthy INTEGER, last_heartbeat TEXT)');
   // This test process is alive; a pid this large is not.
@@ -56,11 +56,11 @@ test('a live runner heartbeating on the same engine database holds the work; a s
   insert.run('skill-refinement:4194000', beat(now - 5_000));
   insert.run(`skill-refinement:${process.ppid}`, beat(now - 120_000));
   db.close();
-  expect(otherLiveRunner(folders, now)).toBeNull();
+  expect(await otherLiveRunner(folders, now)).toBeNull();
   const live = new Database(engineDatabase(folders));
   live.query('INSERT INTO cluster_runners (address, runner, healthy, last_heartbeat) VALUES (?, \'{}\', 1, ?)').run(`skill-refinement:${process.ppid}`, beat(now - 5_000));
   live.close();
-  expect(otherLiveRunner(folders, now)).toContain(`process ${process.ppid} runs it`);
+  expect(await otherLiveRunner(folders, now)).toContain(`process ${process.ppid} runs it`);
   expect(fs.existsSync(platformDatabase(folders))).toBe(false);
 });
 

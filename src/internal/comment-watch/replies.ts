@@ -34,13 +34,13 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const { store, tag, now } = deps;
     const found = yield* store.event(input.key);
     // One the watch answered with its fixed reply, the discussion having been settled, is no longer queued for an agent.
-    if (Option.isNone(found)) return { refused: store.isOnSettledThread(input.key) ? IN_SETTLED_DISCUSSION : `${input.key} is no comment this machine was told of` };
+    if (Option.isNone(found)) return { refused: (yield* store.isOnSettledThread(input.key)) ? IN_SETTLED_DISCUSSION : `${input.key} is no comment this machine was told of` };
     const event = found.value;
     const approved = event.kind === 'plan approved';
     // The "Done in" of a plan they approved is still its own; any other reply waits for what they say after a 👎.
-    if (event.kind === 'plan rejected' || (!approved && store.standsRejected(event.key))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
+    if (event.kind === 'plan rejected' || (!approved && (yield* store.standsRejected(event.key)))) return { refused: 'the plan was rejected: change nothing and post nothing until their next comment there' };
     const source = deps.sources.find((s) => s.id === event.source);
-    const assignment = approved ? store.dispatch.assignmentFor(event.key) : undefined;
+    const assignment = approved ? yield* store.dispatch.assignmentFor(event.key) : undefined;
     const harness = assignment?.startsWith('slack:');
     if (harness || input.harnessDelivery !== undefined) {
       if (!harness || assignment === 'slack:' || !input.harnessDelivery) return { refused: 'only the assigned Slack harness can report this approval' };

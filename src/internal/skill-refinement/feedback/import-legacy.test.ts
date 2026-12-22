@@ -13,7 +13,7 @@ test('legacy feedback is copied intact only after managed work is proven and the
       opened = true;
       return read((async function* () { yield* source; })());
     },
-    commit: (items) => { copied.push(...items); },
+    commit: async (items) => { copied.push(...items); },
   });
   expect(await importQueue(false)).toBe(0);
   expect(opened).toBe(false);

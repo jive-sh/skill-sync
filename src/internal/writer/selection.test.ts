@@ -15,6 +15,9 @@ const prompt = { system: 'system', prompt: 'reply' };
 const now = Date.parse('2026-12-01T19:00:00Z') / 1000;
 const utc = (s: string) => Date.parse(s) / 1000;
 
+/** The reset a used-up reading states: the 6 o'clock hours away, as one within the minute counts as passed. */
+const reset = new Date().getUTCHours() < 12 ? { text: '6pm', hour: 18 } : { text: '6am', hour: 6 };
+
 /** A command at `home/<tool>` running `source` under sh. */
 const commandIn = (home: string, tool: string, source: string) => {
   const executable = join(home, tool);
@@ -30,7 +33,7 @@ function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed o
   const claude = options.claude === undefined ? undefined : claudeWriter({
     claudeCommand: commandIn(home, 'claude', `
 if [ "$1" = auth ]; then printf '%s\\n' '${options.claude === 'signed out' ? '{"loggedIn":false}' : '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org","orgId":"org-fixture","subscriptionType":"max"}'}'; exit 0; fi
-if [ "$2" = /usage ]; then printf '%s\\n' '${options.claude === 'full' ? 'Current week (all models): 100% used · resets 6am (UTC)' : 'Current session: 2% used'}'; exit 0; fi
+if [ "$2" = /usage ]; then printf '%s\\n' '${options.claude === 'full' ? `Current week (all models): 100% used · resets ${reset.text} (UTC)` : 'Current session: 2% used'}'; exit 0; fi
 if [ '${options.claude}' = 'partial' ] && [ "$(cat)" = candidate ]; then
 printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets 6am (UTC)","total_cost_usd":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}'
 exit 0
@@ -190,7 +193,8 @@ test.skipIf(process.platform === 'win32')('a limit the reading shows used up ski
   expect(failure._tag).toBe('OutsideServiceUnavailable');
   const reason = failure._tag === 'OutsideServiceUnavailable' ? failure.reason : '';
   expect(reason).toContain('claude:.claude its weekly limit is used up');
-  expect(reason).toMatch(/retry at \d{4}-\d{2}-\d{2}T06:00:00\.000Z$/);
+  expect(reason).toMatch(/retry at \d{4}-\d{2}-\d{2}T\d{2}:00:00\.000Z$/);
+  expect(new Date(reason.slice(-24)).getUTCHours()).toBe(reset.hour);
 });
 
 test.each([

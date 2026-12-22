@@ -1,5 +1,4 @@
 import { afterAll, expect, test } from 'bun:test';
-import { Database } from 'bun:sqlite';
 import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +11,7 @@ import { handOver } from './replies';
 import { STYLE_GUIDE } from './style';
 import type { SourceEvent } from './source/interface';
 import { t3Only } from './fakes/fake-t3.test';
-import { SqliteCommentStore } from './store/impl';
+import { emptyDatabase, openStore } from './fakes/opened-store.test';
 import { CommentRouterWebhooks, readT3Settings } from '../comment-router';
 import { T3 } from './t3';
 
@@ -180,13 +179,13 @@ test('no T3 file says what it is for', () => {
 let folders = 0;
 const setUp = (over: Partial<SourceEvent>) => {
   folders += 1;
-  const db = new Database(':memory:');
-  const store = new SqliteCommentStore(db, heldIn(path.join(root, `held-${folders}`)), t3Only);
+  const db = emptyDatabase();
+  const store = openStore(db, heldIn(path.join(root, `held-${folders}`)), t3Only);
   const pulls = pullsPlace().source();
   const doc = docPlace().source();
   const e = event(over);
   const source = e.target.kind === 'project' ? doc : pulls;
-  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
+  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: '1', watched: [], notes: [] }, *classify() { return 'queued'; }, at: 1 })));
   const give = (text: string, key = e.key) => Effect.runSync(handOver({ store, sources: [pulls, doc], tag: 'clanker', now: () => 2 })({ key, text }));
   const kept = (id: string) => Effect.runSync(Effect.gen(() => store.post({ id, now: 3 })));
   return { db, store, give, kept, source: source.id };
@@ -255,13 +254,13 @@ test.each([
 ])('words $name are refused, with nothing kept to post', ({ over, text }) => {
   const { store, give } = setUp(over);
   expect('refused' in give(text)).toBe(true);
-  expect(Effect.runSync(Effect.gen(() => store.toPost(Infinity)))).toEqual([]);
+  expect(Effect.runSync(Effect.gen(() => store.toPost(Number.MAX_SAFE_INTEGER)))).toEqual([]);
 });
 
 test("after a 👎 no words go into that conversation until they write there again, but the approved plan's Done in still does", () => {
   const { store, give, source } = setUp({});
   const there = (key: string, kind: SourceEvent['kind']) => event({ key, kind, ref: event({}).ref });
-  const take = (e: SourceEvent, at: number) => Effect.runSync(Effect.gen(() => store.take({ source, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: String(at), watched: [], notes: [] }, classify: () => 'queued', at })));
+  const take = (e: SourceEvent, at: number) => Effect.runSync(Effect.gen(() => store.take({ source, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: String(at), watched: [], notes: [] }, *classify() { return 'queued'; }, at })));
   take(there('d'.repeat(24), 'plan approved'), 2);
   take(there('b'.repeat(24), 'plan rejected'), 3);
   const rejected = give('- It failed.');
@@ -295,7 +294,7 @@ test('a final style refusal stands for the same words and leaves a correction to
   const correction = give('- The build failed.');
   if (!('id' in correction)) throw new Error('the corrected draft was not queued');
   expect(kept(correction.id)).toMatchObject({ text: '🤖: - The build failed.', style: null, refused: null });
-  expect(Effect.runSync(Effect.gen(() => store.toPost(Infinity)))).toEqual([correction.id]);
+  expect(Effect.runSync(Effect.gen(() => store.toPost(Number.MAX_SAFE_INTEGER)))).toEqual([correction.id]);
 });
 
 test('words sent back are refused at once if handed over again, with why', () => {

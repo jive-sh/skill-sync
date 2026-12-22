@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
-import { Database } from 'bun:sqlite';
 import { Effect, Option, pipe, Result } from 'effect';
 import { DISPATCH_FLAG, DispatchExperiment, DISPATCH_VARIANTS, startingRule } from '../dispatch/experiment';
+import { emptyDatabase, openedAsWatch } from '../fakes/opened-store.test';
 import { FeatureFlagsLive } from './impl';
 import { FeatureFlags, type FlagChange, type IFeatureFlags } from './interface';
 import { bucketOf } from './provider';
@@ -13,8 +13,8 @@ const runAsync = <A, E>(f: () => Effect.fn.Return<A, E>): Promise<A> => Effect.r
 /** Flag rules in a fresh database of their own, and OpenFeature evaluating them under a domain no other test shares. */
 const setUp = () => {
   let clock = 100;
-  const db = new Database(':memory:');
-  const rules = new SqliteFlagRules(db, () => clock);
+  const db = emptyDatabase();
+  const rules = new SqliteFlagRules(openedAsWatch(db), () => clock);
   const flags = Effect.runSync(pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: `flags-test-${crypto.randomUUID()}` }))));
   return { db, rules, flags, tick: (seconds: number) => { clock += seconds; } };
 };

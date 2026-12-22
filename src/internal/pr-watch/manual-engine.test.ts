@@ -14,8 +14,8 @@ const rule: Rule = {
 function pull(number: number): Pull {
   return { id: 'P' + number, number, url: 'https://github.com/org/repo/pull/' + number, repository: 'org/repo', head: 'abc', title: 'PR' };
 }
-const cleanup: (() => void)[] = [];
-afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-manual-'));
@@ -31,8 +31,8 @@ function fixture() {
     async draft({ thread }) { calls.push('draft ' + thread); return 'brief'; },
     async publish({ thread }) { calls.push('publish ' + thread); },
   };
-  const start = (configured = rule) => {
-    const watcher = makePrWatch({
+  const start = async (configured = rule) => {
+    const watcher = await makePrWatch({
       home, ...io, rules: [configured], pollSeconds: 60, destinationKey: () => 'slack/C2',
       onScan: (_, scan) => { if (scan) scans.push(scan); },
     }, gh);
@@ -44,16 +44,16 @@ function fixture() {
 
 test('only selected baselines reopen, and published threads survive retries and rule aliases', async () => {
   const { start, scans, calls } = fixture();
-  const watch = start();
+  const watch = await start();
   await watch.poll();
   const url = pull(2).url;
   expect(await watch.enqueueReviews(rule.id, [url])).toEqual([{ url, thread: null }]);
   await watch.idle();
-  expect(scans[0]!.sample().map(row => row.receipt)).toEqual([
-    { thread: null, done: 1 }, { thread: 'thread-2', done: 1 }, { thread: null, done: 1 },
+  expect((await scans[0]!.sample()).map(row => row.receipt)).toEqual([
+    { thread: null, done: true }, { thread: 'thread-2', done: true }, { thread: null, done: true },
   ]);
-  watch.stop();
-  const next = start({ ...rule, id: 'other', destination: 'alias' });
+  await watch.stop();
+  const next = await start({ ...rule, id: 'other', destination: 'alias' });
   await next.poll();
   expect(await next.enqueueReviews('other', [url])).toEqual([{ url, thread: 'thread-2' }]);
   await next.idle();
@@ -62,7 +62,7 @@ test('only selected baselines reopen, and published threads survive retries and 
 
 test('every URL must match the configured rule’s current canonical review search, including known threads', async () => {
   const { start, calls, gh, scans } = fixture();
-  const watch = start();
+  const watch = await start();
   await watch.poll();
   const url = pull(1).url;
   await watch.enqueueReviews(rule.id, [pull(2).url]);
@@ -80,23 +80,23 @@ test('every URL must match the configured rule’s current canonical review sear
   }
   gh.viewer = async () => 'bob';
   await expect(watch.enqueueReviews(rule.id, [url])).rejects.toThrow('account changed');
-  expect(scans[0]!.sample()[0]!.receipt).toEqual({ thread: null, done: 1 });
+  expect((await scans[0]!.sample())[0]!.receipt).toEqual({ thread: null, done: true });
   expect(calls).toEqual([]);
-  watch.stop();
-  const intake = start({ ...rule, needsTeamReview: false });
+  await watch.stop();
+  const intake = await start({ ...rule, needsTeamReview: false });
   await expect(intake.enqueueReviews(rule.id, [url])).rejects.toThrow('rule');
 });
 
 test('a database failure rolls back the entire selection before any delivery starts', async () => {
   const { start, home, calls, scans } = fixture();
-  const watch = start();
+  const watch = await start();
   await watch.poll();
   const db = new Database(join(home, '.jive', 'pr-watch', 'watch.db'));
   try {
     db.exec(`CREATE TRIGGER fail_second BEFORE UPDATE OF done ON jobs
       WHEN EXISTS (SELECT 1 FROM jobs WHERE done=0) BEGIN SELECT RAISE(ABORT, 'batch failure'); END`);
     await expect(watch.enqueueReviews(rule.id, [pull(1).url, pull(2).url])).rejects.toThrow('batch failure');
-    expect(scans[0]!.sample().every(row => row.receipt?.done === 1)).toBe(true);
+    expect((await scans[0]!.sample()).every(row => row.receipt?.done)).toBe(true);
     expect(calls).toEqual([]);
   } finally { db.close(); }
 });
@@ -106,7 +106,7 @@ test('manual requests and polls share active jobs and return an existing thread 
   const release = Promise.withResolvers<string>();
   const drafting = Promise.withResolvers<void>();
   io.draft = async () => { drafting.resolve(); return release.promise; };
-  const watch = start();
+  const watch = await start();
   const url = pull(1).url;
   await Promise.all([watch.enqueueReviews(rule.id, [url, url]), watch.enqueueReviews(rule.id, [url]), watch.poll()]);
   await drafting.promise;
@@ -121,13 +121,13 @@ test('the delivery cap also applies to manual batches and overflow survives rest
   const { start, calls, gh } = fixture();
   const requests = [1, 2, 4, 5, 6, 7].map(pull);
   gh.reviews = async () => requests;
-  const watch = start();
+  const watch = await start();
   await watch.poll();
   await watch.enqueueReviews(rule.id, requests.map(p => p.url));
   await watch.idle();
   expect(calls.filter(c => c.startsWith('open'))).toHaveLength(4);
-  watch.stop();
-  const next = start();
+  await watch.stop();
+  const next = await start();
   await next.poll();
   await next.idle();
   expect(calls.filter(c => c.startsWith('open'))).toEqual(requests.map(p => 'open ' + p.number));
@@ -135,7 +135,7 @@ test('the delivery cap also applies to manual batches and overflow survives rest
 
 test('a reload while verifying a selection leaves the baseline untouched', async () => {
   const { start, calls, gh } = fixture();
-  const watch = start();
+  const watch = await start();
   await watch.poll();
   const searching = Promise.withResolvers<void>();
   const release = Promise.withResolvers<Pull[]>();
@@ -143,11 +143,11 @@ test('a reload while verifying a selection leaves the baseline untouched', async
   gh.reviews = async () => { searching.resolve(); return release.promise; };
   const pending = watch.enqueueReviews(rule.id, [pull(1).url]);
   await searching.promise;
-  watch.stop();
+  await watch.stop();
   release.resolve([pull(1)]);
   await expect(pending).rejects.toThrow();
   gh.reviews = reviews;
-  const next = start();
+  const next = await start();
   await next.poll();
   await next.idle();
   expect(calls).toEqual([]);
@@ -155,7 +155,7 @@ test('a reload while verifying a selection leaves the baseline untouched', async
 
 test('a first scan that completes during manual verification pins the GitHub account', async () => {
   const { start, gh, calls } = fixture();
-  const watch = start();
+  const watch = await start();
   const searching = Promise.withResolvers<void>();
   const release = Promise.withResolvers<Pull[]>();
   const reviews = gh.reviews;
@@ -172,7 +172,7 @@ test('a first scan that completes during manual verification pins the GitHub acc
 
 test('a PR also linked in intake must still be review eligible before manual publication', async () => {
   const { start, gh, calls } = fixture();
-  const watch = start();
+  const watch = await start();
   const request = pull(3);
   gh.reviews = async () => [request];
   await watch.poll();

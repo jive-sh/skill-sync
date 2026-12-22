@@ -896,8 +896,8 @@ harness and each agent exchanged, exactly as it crossed (`messages.message`), th
 the delivery, the subscription and when it started), and a full-text index over every string in each message
 (`messages_search`, SQLite FTS5). Nothing is summarized or dropped as it is written: what matters is decided when the log
 is searched, as [The bitter lesson for agent memory](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory#deferring-compression-until-query-time)
-recommends. A message that cannot be written stops its session, so no turn runs unlogged. Nothing else is written to the
-file, so its size is the log's whole footprint. Deleting it loses only the log: the watch's queue and history are in
+recommends. A message that cannot be written stops its session, so no turn runs unlogged. Beside them the file holds only the record
+of its schema changes. Deleting it while the daemon is stopped, with the `-wal` and `-shm` files SQLite keeps beside it, loses only the log: the watch's queue and history are in
 `comment-watch.db`, and the next session makes the log again. To search it:
 
 ```sh
@@ -1350,6 +1350,11 @@ separately.
   posted, with the flag rules, the workflow engine's database and the harness log. It keeps unanswered requests in
   separate files until a reply lands. Delivery text and native or harness receipts stay until delivery, and drafts stay
   until posted or returned to the agent.
+- **How its database is read and changed:** every query is built with [effect-qb](https://www.npmjs.com/package/effect-qb) from table definitions
+  whose columns carry Effect schemas (`store/tables.ts`), and runs on Effect's SqlClient. Hand-written SQL lives only in
+  the `*-migrations.ts` files, which Effect's migrator runs once each, in one transaction, when the database is opened. The other
+  databases (PR Watch's jobs, the harness log, the feedback outbox) work the same way. A test in `database.test.ts` fails
+  the build on SQL or a SQLite driver anywhere else.
 
 **One page, two answering daemons.** `@ozyman42/confluence-review-loop` also answers `@clanker` on Confluence pages, from the
 same account. A page watched by both gets two replies to each comment, so watch each page with one of them. Neither

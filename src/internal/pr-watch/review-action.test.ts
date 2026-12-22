@@ -30,13 +30,13 @@ function folder() {
 }
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-function fixture(home = folder()) {
+async function fixture(home = folder()) {
   const scans = reviewScans(settings);
   const pull = { id: 'P1', number: 1, repository: 'acme/repo', url: first, title: 'Change', head: 'abc' };
   const github = { viewer: async () => 'alice', reviews: mock(async () => [pull]), lookup: async () => pull };
   const open = mock(async () => '3.000004');
   const sent = Promise.withResolvers<void>();
-  const { platform, reviews, stop } = hostReviews(home, (own) => defineReviews(own, settings, scans, startBrief => makePrWatch({
+  const { platform, reviews, stop } = await hostReviews(home, (own) => defineReviews(own, settings, scans, startBrief => makePrWatch({
     home, ...settings.watch, onScan: scans.onScan, startBrief, openThread: open, draft: async () => 'Brief',
     readIntake: async () => ({ texts: [], cursor: '0' }), publish: async () => { sent.resolve(); },
   }, github)));
@@ -46,12 +46,12 @@ function fixture(home = folder()) {
 }
 
 test('a selection requires validated fields, a matching destination and a current review request', async () => {
-  const f = fixture();
+  const f = await fixture();
   const fields = { ruleId: 'direct', urls: [first] };
   try {
     await f.reviews.turn();
-    expect(JSON.stringify(f.event.schema)).toContain(first);
-    expect(JSON.stringify(f.event.schema)).not.toContain('Change');
+    expect(JSON.stringify(await f.event.schema())).toContain(first);
+    expect(JSON.stringify(await f.event.schema())).not.toContain('Change');
     for (const id of ['removed', 'other', 'router', 'intake']) {
       await expect(f.submit({ ...fields, ruleId: id })).rejects.toThrow();
     }
@@ -66,7 +66,7 @@ test('a selection requires validated fields, a matching destination and a curren
 });
 
 test('a retry after failed verification yields a real platform task and one publication, with a stable receipt', async () => {
-  const f = fixture();
+  const f = await fixture();
   const fields = { ruleId: 'direct', urls: [first] };
   try {
     await f.reviews.turn();
@@ -87,17 +87,18 @@ test('a retry after failed verification yields a real platform task and one publ
 test('a pre-platform receipt is adopted once without reopening the thread or requiring a new review', async () => {
   const home = folder();
   const pull = { id: 'P1', number: 1, repository: 'acme/repo', url: first, title: 'Change', head: 'abc' };
-  const legacy = makePrWatch({
+  const legacy = await makePrWatch({
     home, ...settings.watch, openThread: async () => '5.000006', draft: async () => 'Brief',
     readIntake: async () => ({ texts: [], cursor: '0' }), publish: async () => {},
   }, { viewer: async () => 'alice', reviews: async () => [pull], lookup: async () => pull });
   await legacy.enqueueReviews(rule.id, [first], input.url);
   await legacy.idle();
-  legacy.stop();
+  await legacy.stop();
   const db = new Database(prWatchDatabase(prWatchFolder(home)));
   db.run('ALTER TABLE review_selections DROP COLUMN task');
+  db.run('DROP TABLE review_jobs_migrations');
   db.close();
-  const f = fixture(home);
+  const f = await fixture(home);
   try {
     const fields = { ruleId: rule.id, urls: [first] };
     const receipt = await f.submit(fields);
@@ -109,7 +110,7 @@ test('a pre-platform receipt is adopted once without reopening the thread or req
 });
 
 test('a directly authorized request uses the configured destination and cannot supply a link origin', async () => {
-  const f = fixture();
+  const f = await fixture();
   const origin = { direct: true, url: 'https://untrusted.slack.com', channel: '', assignment: '' };
   try {
     const fields = { ruleId: 'direct', urls: [first] };
@@ -124,16 +125,16 @@ test('a directly authorized request uses the configured destination and cannot s
 test('a task saved while comment watch kept the records is replaced once, and its thread is not opened again', async () => {
   const home = folder();
   const fields = { ruleId: 'direct', urls: [first] };
-  const before = fixture(home);
+  const before = await fixture(home);
   await before.submit(fields);
   await before.sent.promise;
   await before.stop();
   const db = new Database(prWatchDatabase(prWatchFolder(home)));
   db.run("UPDATE review_selections SET task='old-records-1'");
-  db.run('PRAGMA user_version = 0');
+  db.run('DROP TABLE review_jobs_migrations');
   db.close();
 
-  const f = fixture(home);
+  const f = await fixture(home);
   let task: unknown;
   try {
     const receipt = await f.submit(fields);
@@ -143,10 +144,28 @@ test('a task saved while comment watch kept the records is replaced once, and it
     expect(f.open).not.toHaveBeenCalled();
   } finally { await f.stop(); }
 
-  const again = fixture(home);
+  const again = await fixture(home);
   try {
     expect(await again.submit(fields)).toMatchObject({ taskId: task });
   } finally { await again.stop(); }
+});
+
+test('a task saved by the last version that kept no record of its migrations is still the one named', async () => {
+  const home = folder();
+  const fields = { ruleId: 'direct', urls: [first] };
+  const before = await fixture(home);
+  const { taskId } = await before.submit(fields) as { taskId: string };
+  await before.sent.promise;
+  await before.stop();
+  const db = new Database(prWatchDatabase(prWatchFolder(home)));
+  db.run('DROP TABLE review_jobs_migrations');
+  db.run('PRAGMA user_version = 1');
+  db.close();
+
+  const f = await fixture(home);
+  try {
+    expect(await f.submit(fields)).toMatchObject({ taskId, reviews: [{ url: first, thread: '3.000004' }] });
+  } finally { await f.stop(); }
 });
 
 test('only the original approval recovers its links when a PR URL now identifies a different pull request', async () => {
@@ -154,24 +173,24 @@ test('only the original approval recovers its links when a PR URL now identifies
   const original = { id: 'P1', number: 1, repository: 'acme/repo', url: first, title: 'Change', head: 'abc' };
   let current = original;
   const open = mock(async ({ pr }: Job) => pr === original ? '2.000003' : '3.000004');
-  const start = () => {
-    const watch = makePrWatch({
+  const start = async () => {
+    const watch = await makePrWatch({
       home, rules: [settings.watch.rules[0]!], pollSeconds: 60,
       openThread: open, draft: async () => 'Brief', publish: async () => {},
       readIntake: async () => ({ texts: [], cursor: '0' }),
     }, { viewer: async () => 'alice', reviews: async () => [current], lookup: async () => current });
     return { ...watch, action: ({ url }: { url: string }) => watch.enqueueReviews(rule.id, [first], url) };
   };
-  let watch = start();
+  let watch = await start();
   try {
     await watch.action(input);
     await watch.idle();
     const reply = await watch.action(input);
     expect(reply).toEqual([{ url: first, thread: '2.000003' }]);
     await watch.idle();
-    watch.stop();
+    await watch.stop();
     current = { ...original, id: 'replacement' };
-    watch = start();
+    watch = await start();
     expect(await watch.action(input)).toEqual(reply);
     expect(open).toHaveBeenCalledTimes(1);
     await watch.action({ url: input.url + '1' });
@@ -179,7 +198,7 @@ test('only the original approval recovers its links when a PR URL now identifies
     expect(await watch.action({ url: input.url + '1' })).toEqual([{ url: first, thread: '3.000004' }]);
     await watch.idle();
     expect(open).toHaveBeenCalledTimes(2);
-  } finally { watch.stop(); }
+  } finally { await watch.stop(); }
 });
 
 test('a withdrawal closes every approval waiting for the same missing thread and a fresh approval can open it', async () => {
@@ -190,7 +209,7 @@ test('a withdrawal closes every approval waiting for the same missing thread and
     if (!available) throw new Error('offline');
     return '2.000003';
   });
-  const watch = makePrWatch({
+  const watch = await makePrWatch({
     home: folder(), rules: [settings.watch.rules[0]!], pollSeconds: 60,
     openThread: open, draft: async () => 'Brief', publish: async () => {},
     readIntake: async () => ({ texts: [], cursor: '0' }),
@@ -215,5 +234,5 @@ test('a withdrawal closes every approval waiting for the same missing thread and
     expect(await select({ url: input.url + '2' })).toEqual([{ url: first, thread: '2.000003' }]);
     await watch.idle();
     expect(await select(other)).toEqual(reply);
-  } finally { watch.stop(); }
+  } finally { await watch.stop(); }
 });

@@ -39,14 +39,14 @@ test('direct review → one Slack root → T3 receipt survives restart → one f
   const start = () => makePrWatch({ ...settings.watch, home, ...io }, {
     viewer: async () => 'me', reviews: async () => eligible ? [pull] : [], lookup: async () => pull,
   });
-  let watch = start();
+  let watch = await start();
   const poll = async () => { await watch.poll(); await watch.idle(); };
   try {
     await poll();
     eligible = true;
     await poll();
-    watch.stop();
-    watch = start();
+    await watch.stop();
+    watch = await start();
     await poll();
     expect(fake.posts).toHaveLength(1);
     expect(fake.posts[0]?.text).toBe('<@UREADER> PR <https://github.com/acme/repo/pull/42|acme/repo#42 hello>');
@@ -66,7 +66,7 @@ test('direct review → one Slack root → T3 receipt survives restart → one f
     await poll();
     expect(fake.posts).toHaveLength(2);
     expect(requests).toHaveLength(1);
-  } finally { watch.stop(); }
+  } finally { await watch.stop(); }
 });
 
 test('Slack intake skips old roots, bot output and ordinary replies and reads past one page', async () => {
@@ -154,7 +154,7 @@ test('Slack drafting sees only the destination’s current requests and delivery
   let failing = false;
   const draft = Promise.withResolvers<string>();
   const drafting = Promise.withResolvers<void>();
-  const watch = makePrWatch({
+  const watch = await makePrWatch({
     ...settings.watch, home, ...io, onScan, report: () => {},
     draft: async () => { drafting.resolve(); return draft.promise; },
   }, {
@@ -167,13 +167,13 @@ test('Slack drafting sees only the destination’s current requests and delivery
     lookup: async () => fresh,
   });
   try {
-    expect(context('COTHER')).toBeUndefined();
-    expect(context(CHANNEL)).toContain('First scan pending');
+    expect(await context('COTHER')).toBeUndefined();
+    expect(await context(CHANNEL)).toContain('First scan pending');
     await watch.poll();
     matches = [existing, fresh];
     await watch.poll();
     await drafting.promise;
-    const before = context(CHANNEL)!;
+    const before = (await context(CHANNEL))!;
     expect(before).toContain('Rule work in acme');
     expect(before).toContain('direct requests');
     expect(before).toContain('account alice');
@@ -183,19 +183,19 @@ test('Slack drafting sees only the destination’s current requests and delivery
     expect(reads).toBe(2);
     draft.resolve('Review');
     await watch.idle();
-    expect(context(CHANNEL)).toContain(fresh.url + ' (review requested, brief published)');
+    expect(await context(CHANNEL)).toContain(fresh.url + ' (review requested, brief published)');
     expect(reads).toBe(3);
-    expect(context('COTHER')).toBeUndefined();
+    expect(await context('COTHER')).toBeUndefined();
     expect(status()[0]).not.toHaveProperty('sample');
     matches = [fresh];
     await watch.poll();
-    expect(context(CHANNEL)).not.toContain(existing.url);
+    expect(await context(CHANNEL)).not.toContain(existing.url);
     failing = true;
     await watch.poll();
-    expect(context(CHANNEL)).toContain('Latest scan failed');
-    expect(context(CHANNEL)).not.toContain(fresh.url);
-    expect(context(CHANNEL)).not.toContain('private error');
-  } finally { watch.stop(); }
+    expect(await context(CHANNEL)).toContain('Latest scan failed');
+    expect(await context(CHANNEL)).not.toContain(fresh.url);
+    expect(await context(CHANNEL)).not.toContain('private error');
+  } finally { await watch.stop(); }
 });
 
 test('review context labels partial results and caps large queues without leaking unrelated rules', async () => {
@@ -210,7 +210,7 @@ test('review context labels partial results and caps large queues without leakin
   });
   const { context, onScan } = reviewScans(config);
   const url = 'https://github.com/acme/repo/pull/';
-  const watch = makePrWatch({
+  const watch = await makePrWatch({
     home, ...io, ...config.watch, rules: [intake], onScan, report: () => {},
     readIntake: async () => ({ texts: Array.from({ length: 15 }, (_, i) => url + (i + 1)), cursor: '1.0' }),
     draft: async () => null,
@@ -225,8 +225,8 @@ test('review context labels partial results and caps large queues without leakin
   try {
     await watch.poll();
     await watch.idle();
-    const text = context(CHANNEL)!;
-    expect(context('123')).toBeUndefined();
+    const text = (await context(CHANNEL))!;
+    expect(await context('123')).toBeUndefined();
     expect(text).not.toContain('unrelated');
     expect(text).toContain('intake link');
     expect(text).toContain('14 matches');
@@ -235,7 +235,7 @@ test('review context labels partial results and caps large queues without leakin
     expect(text).not.toContain(url + '2 ');
     expect(text).toContain('thread pending');
     expect(text.length).toBeLessThan(2400);
-    watch.stop();
-    expect(context(CHANNEL)).toContain('delivery status unknown');
-  } finally { watch.stop(); }
+    await watch.stop();
+    expect(await context(CHANNEL)).toContain('delivery status unknown');
+  } finally { await watch.stop(); }
 });

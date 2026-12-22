@@ -115,7 +115,7 @@ export function reviewScans(settings: PrSettings) {
     }
   };
 
-  const context = (channel: string, message?: string): string | undefined => {
+  const context = async (channel: string, message?: string): Promise<string | undefined> => {
     const lines = ['PR Watch opens one thread per new match in this channel and posts a review brief there. Authorship alone does not qualify.'];
     let remaining = 2300 - lines.join('\n').length;
     const add = (line: string) => {
@@ -139,7 +139,7 @@ export function reviewScans(settings: PrSettings) {
         : state.failing ? 'Latest scan failed. Current matches unknown.' : 'First scan pending. Current matches unknown.';
       if (!add(`Rule ${rule.id} in ${rule.organization} watches ${inputs}. ${suffix}`)) return [...lines, 'More rules omitted.'].join('\n');
       if (!scan) continue;
-      const rows = scan.sample();
+      const rows = await scan.sample();
       for (const { url, receipt, review } of rows) {
         const status = !receipt ? 'delivery status unknown'
           : receipt.withdrawn ? 'review request withdrawn before a thread was confirmed'

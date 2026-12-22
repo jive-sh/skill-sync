@@ -1,18 +1,17 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { Database } from 'bun:sqlite';
 import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { answerText, type runSlackHarness } from '../../slack-harness';
 import { FakeT3 } from '../fakes/fake-t3.test';
+import { emptyDatabase, openStore } from '../fakes/opened-store.test';
 import { heldIn } from '../held';
 import { DiscordApi } from '../../discord/api';
 import { BOT, CHANNEL as DISCORD_CHANNEL, FakeDiscord } from '../../discord/fake-discord.test';
 import { DiscordChannelSource } from '../source/discord-channel/impl';
 import { CHANNEL, FakeSlack } from '../source/slack-channel/fake-slack.test';
 import type { SourceEvent } from '../source/interface';
-import { SqliteCommentStore } from '../store/impl';
 import { WatchStoreError } from '../store/interface';
 import { timingFooter } from '../workflow/reply-timing';
 import { authorizedOrigin } from '../approval';
@@ -72,16 +71,16 @@ test('only configured Slack and Discord channels override the experiment, includ
   expect(await choose('slack', 'CT3')).toBe('t3');
   expect(await choose('doc', CHANNEL)).toBe('custom');
   expect(() => channelDispatch({ ...input, harnesses: {} })).toThrow('Unknown Comment watch harness');
-  const db = new Database(':memory:');
+  const db = emptyDatabase();
   try {
-    const store = new SqliteCommentStore(db, heldIn(input.folder), experiment);
+    const store = openStore(db, heldIn(input.folder), experiment);
     const events = [item, { ...item, key: 'decision', kind: 'plan approved' as const, ref: slackRef(CHANNEL, '124') }];
     await run(() => store.take({
-      source: 'slack', at: 10, classify: () => 'queued',
+      source: 'slack', at: 10, *classify() { return 'queued'; },
       listing: { cursor: '1', notes: [], watched: [], events: events.map(event => ({ event, before: false, conversation: event.ref })), settles: [], threads: [] },
     }));
-    expect(store.dispatch.assignmentFor(item.key)).toBe('slack:reviewer');
-    expect(store.dispatch.assignmentFor('decision')).toBe('slack:reviewer');
+    expect(await run(() => store.dispatch.assignmentFor(item.key))).toBe('slack:reviewer');
+    expect(await run(() => store.dispatch.assignmentFor('decision'))).toBe('slack:reviewer');
     expect(await run(() => store.toDeliver())).toHaveLength(1);
   } finally {
     db.close();
@@ -96,11 +95,11 @@ test('a named Slack planning turn can inspect workflows but cannot submit or req
     prompts.push(request.prompt);
     return '- I will check.';
   });
-  const db = new Database(':memory:');
+  const db = emptyDatabase();
   try {
-    const store = new SqliteCommentStore(db, heldIn(input.folder), { *assignmentOf() { return 'slack:reviewer' as const; } });
+    const store = openStore(db, heldIn(input.folder), { *assignmentOf() { return 'slack:reviewer' as const; } });
     await run(() => store.take({
-      source: 'slack', at: 10, classify: () => 'queued',
+      source: 'slack', at: 10, *classify() { return 'queued'; },
       listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, conversation: item.ref }], settles: [], threads: [] },
     }));
     const queue = (await run(() => store.toDeliver()))[0]!;
@@ -141,7 +140,7 @@ test('a Slack draft claims once, resumes the frozen request and returns only tex
     delivery: { id: 'delivery', target, message: 'One untrusted question.' },
     items: [{ ...item, source: 'slack' }], exclusive: true, wake,
     beforeSend: Effect.sync(() => { claims++; }),
-    run: Option.some({ assignment: 'slack:reviewer', session: 's', key: item.key, queue: 'q', dispatched: null, answered: null, resume: 0, reminder: 0 }),
+    run: Option.some({ assignment: 'slack:reviewer', session: 's', key: item.key, queue: 'q', dispatched: null, answered: null, resume: false, reminder: false }),
   };
   const first = channelDispatch(input, async request => {
     calls.push(request);
@@ -260,11 +259,11 @@ async function verdict(kind: 'plan approved' | 'plan rejected', approvalFor: Dis
     prompts.push(request.prompt);
     return prompts.length === 1 ? response : '• I corrected the wording.';
   });
-  const db = new Database(':memory:');
-  const store = new SqliteCommentStore(db, heldIn(input.folder), channelExperiment(channels));
+  const db = emptyDatabase();
+  const store = openStore(db, heldIn(input.folder), channelExperiment(channels));
   const event = { ...item, kind, ref: slackRef(channel), text, conversation: [{ author: 'Ana', text: 'Which requests?' }] };
   await run(() => store.take({
-    source: 'slack', at: 10, classify: () => 'queued',
+    source: 'slack', at: 10, *classify() { return 'queued'; },
     listing: { cursor: '1', notes: [], watched: [], events: [{ event, before: false, conversation: event.ref }], settles: [], threads: [] },
   }));
   const queue = (await run(() => store.toDeliver()))[0]!;
@@ -300,7 +299,7 @@ test.each(['plan approved', 'plan rejected'] as const)('%s keeps the router for 
     let jobs = 0;
     const f = await verdict(kind, () => { jobs++; return undefined; }, channel);
     try {
-      expect(f.store.dispatch.assignmentFor(item.key)).toBeUndefined();
+      expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toBeUndefined();
       expect(await f.attempt()).toBe('accepted');
       expect(f.routed).toHaveBeenCalledTimes(1);
       expect(f.told.posts).toEqual([f.delivery]);
@@ -396,7 +395,7 @@ test('a rejected plan stays local even when the named harness is unavailable', a
   let jobs = 0;
   const f = await verdict('plan rejected', () => { jobs++; return undefined; });
   try {
-    expect(f.store.dispatch.assignmentFor(item.key)).toBe('slack:reviewer');
+    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toBe('slack:reviewer');
     expect(await f.attempt()).toBe('accepted');
     f.variants.delete('slack:reviewer');
     expect(await f.attempt()).toBe('accepted');

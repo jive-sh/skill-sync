@@ -17,14 +17,14 @@ const Selection = Schema.Struct({
   origin: Schema.Struct({ url: Schema.String, assignment: Schema.String, channel: Schema.String, direct: Schema.optionalKey(Schema.Boolean) }),
 });
 type Start = (workflow: string, payload: object, wait: boolean) => Promise<unknown>;
-type Watch = ReturnType<typeof makePrWatch>;
+type Watch = Awaited<ReturnType<typeof makePrWatch>>;
 
-export function defineReviews(platform: WorkflowPlatform<never>, settings: PrSettings, scans: ReturnType<typeof reviewScans>,
-  make: (startBrief: (key: string, run: string) => Promise<unknown>) => Watch) {
+export async function defineReviews(platform: WorkflowPlatform<never>, settings: PrSettings, scans: ReturnType<typeof reviewScans>,
+  make: (startBrief: (key: string, run: string) => Promise<unknown>) => Promise<Watch>) {
   const { defineStep, defineWorkflow } = platform.steps;
   const at = import.meta.path;
   let start: Start = async () => { throw new Error('Workflow engine has not started'); };
-  const watch = make((key, run) => start(BRIEF, { key, run }, true));
+  const watch = await make((key, run) => start(BRIEF, { key, run }, true));
   const rules = settings.watch.rules.filter(r => r.needsMyReview || r.needsTeamReview);
   const destination = (rule: Rule) => settings.destinations.get(rule.destination)!;
   function validate(ruleId: string, origin: Origin) {
@@ -83,11 +83,12 @@ export function defineReviews(platform: WorkflowPlatform<never>, settings: PrSet
   const event: WorkflowEvent = {
     workflow: PR_WATCH, event: 'requestReviews',
     description: 'Request one thread per selected PR. Use canonical GitHub URLs for current review requests only. Retry the same request to read thread receipts.',
-    get schema() {
+    async schema() {
       const channels = new Set(rules.map(rule => destination(rule).channel));
+      const queues = await Promise.all([...channels].map(channel => scans.context(channel)));
       return { ...z.toJSONSchema(Fields), description: [
         'Review rules: ' + rules.map(r => r.id + ' in ' + r.organization).join(', '),
-        ...[...channels].map(channel => scans.context(channel)).filter(Boolean),
+        ...queues.filter(Boolean),
       ].join('\n') };
     },
     validate(fields, origin) {
@@ -102,11 +103,11 @@ export function defineReviews(platform: WorkflowPlatform<never>, settings: PrSet
       // The selection ledger binds the original run to its receipts. An attempt that
       // failed before committing needs a fresh execution id, even for the same request.
       const read = () => watch.selectedReviews(origin.url, ruleId, urls);
-      let saved = read();
+      let saved = await read();
       if (!saved || saved.retry || !saved.task) {
         const payload = { run: requestId + '/' + crypto.randomUUID(), selection: { ruleId, urls, origin } };
         await start(PR_WATCH, payload, true);
-        saved = read();
+        saved = await read();
       }
       if (!saved?.task) throw new Error('Selection was not recorded');
       const task = await Effect.runPromise(platform.storage.tasks.taskId({ workflow: PR_WATCH, item: saved.task }));

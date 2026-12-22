@@ -1,5 +1,4 @@
 import { afterEach, expect, test } from 'bun:test';
-import { Database } from 'bun:sqlite';
 import { Effect, Option } from 'effect';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -7,7 +6,7 @@ import path from 'node:path';
 import { FakeService, FakeSignIn } from '../fakes/fake-fetch.test';
 import { HttpApi } from './source/http-api';
 import { repositoryImages } from './source/github-pull-requests/images';
-import { t3Only } from './fakes/fake-t3.test';
+import { emptyDatabase, openStore } from './fakes/opened-store.test';
 import { heldIn } from './held';
 import { markdownImage, parseImageDraft, unavailableImages, type ImageProvider, type ImageReceipt } from './images';
 import { handOver } from './replies';
@@ -16,7 +15,6 @@ import { attachmentImage, storageImages, textToStorage } from './source/confluen
 import { postedFiles, postedText } from '../slack/api';
 import { keptOpen } from './source/kept-open';
 import { untitled } from './source/untitled';
-import { SqliteCommentStore } from './store/impl';
 import { postOnce } from './workflow/post-once';
 
 const key = '1'.repeat(24);
@@ -27,9 +25,7 @@ const draft = (file = 'draft/one.png') => JSON.stringify({ parts: [
   { text: '- This is the first image.' }, { path: file, alt: 'One' },
   { text: '- This is the second image.' }, { path: 'draft/two.png', alt: 'Two' },
 ] });
-const dbs: Database[] = [];
 afterEach(() => {
-  for (const db of dbs.splice(0)) db.close();
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -37,11 +33,9 @@ function setup(limit?: number) {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(directory, 'one.png'), png);
   fs.writeFileSync(path.join(directory, 'two.png'), png);
-  const db = new Database(':memory:');
-  dbs.push(db);
-  db.run('PRAGMA foreign_keys=ON');
+  const db = emptyDatabase();
   const held = heldIn(root);
-  const store = new SqliteCommentStore(db, held, t3Only);
+  const store = openStore(db, held);
   const posts: ThreadPost[] = [];
   const uploads: string[] = [];
   let seconds = 100;
@@ -79,9 +73,9 @@ function setup(limit?: number) {
   const event: SourceEvent = { key, kind: 'comment', target: { kind: 'project', id: 'p' }, ref: '{}', post: 'comment', url: 'u',
     title: 'test', text: 'request', conversation: null, where: null, opening: null, acknowledgementLine: null };
   Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ before: false, event, conversation: 'thread' }],
-    settles: [], threads: [], cursor: '1', watched: [], notes: [] }, classify: () => 'queued', at: 1 })));
+    settles: [], threads: [], cursor: '1', watched: [], notes: [] }, *classify() { return 'queued'; }, at: 1 })));
   const give = (text: string) => Effect.runSync(handOver({ sources: [source], store, tag: 'clanker', now })({ key, text }));
-  const make = (id: string) => Effect.runPromise(Effect.result(postOnce({ sources: [source], store: new SqliteCommentStore(db, held, t3Only), now })(id)));
+  const make = (id: string) => Effect.runPromise(Effect.result(postOnce({ sources: [source], store: openStore(db, held), now })(id)));
   return { store, event, posts, uploads, give, make, resume() { visible = true; seconds += 120; } };
 }
 

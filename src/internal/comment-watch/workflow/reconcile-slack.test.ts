@@ -37,9 +37,9 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
   }
   invoke.mockResolvedValue(report);
   let now = Date.now() / 1000;
-  const start = () => {
+  const start = async () => {
     const source = slack.source(join(home, 'tokens'), 'project', channels);
-    const watch = makeCommentWatch({
+    const watch = await makeCommentWatch({
       folder: home, sources: [source], told, approvalFor,
       channelHarnesses: { home, sources: channels, harnesses: { reviewer } },
       tag: 'clanker', now: () => now, jev, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
@@ -58,6 +58,8 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
       await watch.runtime.runPromise(find.startOn({ turn: now }, { wait: true }));
       await watch.remind();
       await idle(REMIND_WORKFLOW);
+      // Find and Remind leave Deliver starting: joining that start keeps it from looking idle before its run exists.
+      await watch.deliver();
       await idle(DELIVER_WORKFLOW);
       now += FIND_EVERY_SECONDS;
       await watch.deliver();
@@ -68,7 +70,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     return { source, watch, turn };
   };
 
-  let active = start();
+  let active = await start();
   try {
     await active.turn();
     const root = slack.say({ text: 'Review queue' });
@@ -83,7 +85,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     const { source, watch: { store } } = active;
     const { key, id, queue } = await Effect.runPromise(Effect.gen(function* () {
       const listing = yield* source.newSince(yield* store.cursorOf(source.id));
-      const [key] = yield* store.take({ source: source.id, listing, at: now, classify: () => 'queued' });
+      const [key] = yield* store.take({ source: source.id, listing, at: now, *classify() { return 'queued'; } });
       const approval = listing.events.find(item => item.event.key === key)!.event;
       expect(approval.kind).toBe('plan approved');
       const queue = targetKey(approval.target);
@@ -110,7 +112,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     if (state.endsWith('already answered')) slack.say({ thread_ts: root, user: 'UAGENT', bot_id: 'BAGENT', text: '🤖: - I checked the request.' });
     // A withdrawn delivery needs reconciliation on the first scan, before a silence timeout.
     now += state.startsWith('told and ') || state === 'told' ? REMINDER_INTERVAL_SECONDS : 2;
-    active = start();
+    active = await start();
     expect(await Effect.runPromise(Effect.gen(() => active.watch.store.remindersDue(now, [active.source])))).toEqual([]);
     await active.turn();
     const recover = state === 'told' || state === 'told then withdrawn' || redraft;
@@ -125,13 +127,13 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
       if (redraft) {
         expect(slack.posts).toHaveLength(1);
         await active.watch.stop();
-        active = start();
+        active = await start();
         await active.turn();
         expect(invoke.mock.calls[2]?.[0].prompt).toContain('Unconfirmed draft');
         // Collect the asynchronous draft on its next wake, before the reminder interval.
         await active.turn();
       }
-      expect(active.watch.store.isAnswered(key)).toBeTrue();
+      expect(await Effect.runPromise(Effect.gen(() => active.watch.store.isAnswered(key)))).toBeTrue();
       expect(slack.posts[1]).toMatchObject({ thread_ts: root, text: expect.stringContaining(report) });
     }
 

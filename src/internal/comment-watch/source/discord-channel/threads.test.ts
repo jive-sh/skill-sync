@@ -10,6 +10,7 @@ import path from 'node:path';
 import { discordInviteLink } from '../../../wire';
 import { DraftingDispatcher, type IDraftingSession } from '../../dispatch/drafting';
 import type { IFeatureFlags } from '../../flags/interface';
+import { beforeMigrations } from '../../fakes/opened-store.test';
 import { FakeJev } from '../../fakes/fake-jev.test';
 import { FakeT3 } from '../../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../../fakes/fake-writer.test';
@@ -61,7 +62,7 @@ const answered = async (input: { readonly discord: FakeDiscord; readonly source:
 
 // ------------------------------------------------------------------------------------------------- the watch's workflows
 
-type Watch = ReturnType<typeof makeCommentWatch>;
+type Watch = Awaited<ReturnType<typeof makeCommentWatch>>;
 const open: Watch[] = [];
 afterEach(async () => { for (const watch of open.splice(0)) await watch.stop(); }, 20_000);
 
@@ -88,7 +89,7 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
   const advance = (seconds: number) => { elapsed += seconds; };
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch(source) });
+  const watch = await makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch(source) });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -122,9 +123,9 @@ test('a Gateway notification waits for a rewatched channel to establish its own 
   const previous = await list(sourceOn(discord, 'first'), null);
   const gap = discord.say({ text: `<@${BOT.id}> between watches` });
   const again = sourceOn(discord, 'second');
-  const receive = (cursor: string, post: string) => run(() => again.newSince(Option.some(cursor), () => [], {
-    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, known: () => false,
-  }, { notice: noticeFor(post), eligible: () => true, requested: () => () => {} }));
+  const receive = (cursor: string, post: string) => run(() => again.newSince(Option.some(cursor), function* () { return []; }, {
+    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, *known() { return false; },
+  }, { notice: noticeFor(post), *eligible() { return true; }, requested: () => function* () {} }));
   await expect(receive(previous.cursor, gap)).rejects.toThrow();
   expect(discord.message(gap)!.bot_reactions.size).toBe(0);
   const current = await list(again, previous.cursor);
@@ -145,7 +146,7 @@ test('a direct Gateway post omitted by the channel page is queued once without m
   const notice = noticeFor(post);
   discord.faults.push({ on: r => r.url.includes('/messages?after='), does: { answer: () => Response.json([]) } });
   await watch.receive(notice);
-  expect(watch.store.processed(notice.id)).toBe(true);
+  expect(await run(() => watch.store.processed(notice.id))).toBe(true);
   expect(rows(folder, 'SELECT post FROM comments')).toEqual([{ post }]);
   expect(await run(() => watch.store.cursorOf('discord'))).toEqual(previous);
   await watch.receive(notice);
@@ -170,15 +171,15 @@ test('a transient missing message or active thread cannot be acknowledged before
   const notice = noticeFor(post, asked);
   discord.faults.push({ on: r => r.url.endsWith('/messages/' + post), does: { answer: () => Response.json({ code: 10008 }, { status: 404 }) } });
   await expect(watch.receive(notice)).rejects.toThrow();
-  expect(watch.store.processed(notice.id)).toBe(false);
+  expect(await run(() => watch.store.processed(notice.id))).toBe(false);
   discord.faults.push({ on: r => r.url.endsWith('/threads/active'), does: { answer: () => Response.json({ threads: [], members: [] }) } });
   await expect(watch.receive(notice)).rejects.toThrow();
-  expect(watch.store.processed(notice.id)).toBe(false);
+  expect(await run(() => watch.store.processed(notice.id))).toBe(false);
   expect(rows(folder, 'SELECT post FROM comments')).toHaveLength(0);
   await find();
   await watch.receive(notice);
   await until('a single delivery', () => told.keys().length === 1);
-  expect(watch.store.processed(notice.id)).toBe(true);
+  expect(await run(() => watch.store.processed(notice.id))).toBe(true);
   expect(rows(folder, 'SELECT post FROM comments')).toEqual([{ post }]);
   expect(rows(folder, 'SELECT fallback FROM comment_discovery')).toEqual([{ fallback: 1 }]);
 }, 30000);
@@ -264,8 +265,8 @@ test('an active thread discovered late delivers a tag below the channel cursor o
   thread.thread_metadata.archived = false;
   await find();
   const key = commentKey({ channel: asked, message: follow });
-  expect(watch.store.isQueued(key)).toBeTrue();
-  expect(watch.store.isQueued(commentKey({ channel: asked, message: done }))).toBeFalse();
+  expect(await run(() => watch.store.isQueued(key))).toBeTrue();
+  expect(await run(() => watch.store.isQueued(commentKey({ channel: asked, message: done })))).toBeFalse();
   await until('the missed follow-up', () => told.keys().includes(key));
   await idle(watch, 'Deliver comments');
   expect(discord.message(follow)!.bot_reactions.has('👀')).toBeTrue();
@@ -306,8 +307,8 @@ test('watching the last channel again ignores tags and plan reactions from the g
   const resumed = await list(again, old.cursor);
   expect(resumed.events).toEqual([]);
   const fresh = discord.say({ channel: asked, text: `<@${BOT.id}> after rewatch` });
-  const next = await run(() => again.newSince(Option.some(resumed.cursor), () => [], {
-    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, known: () => false,
+  const next = await run(() => again.newSince(Option.some(resumed.cursor), function* () { return []; }, {
+    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, *known() { return false; },
   }));
   expect(next.events.map(({ event }) => event.post)).toEqual([fresh]);
 });
@@ -335,7 +336,7 @@ test('a delay notice leaves 👀 and reminders in place until the answer arrives
     await find();
     expect(discord.posted).toHaveLength(i < 4 ? 0 : 1);
     expect(eyes()).toBeTrue();
-    expect(watch.store.isAnswered(key)).toBeFalse();
+    expect(await run(() => watch.store.isAnswered(key))).toBeFalse();
   }
   expect(discord.messagesIn(root).filter((m) => m.type === 0).map((m) => m.content)).toEqual([
     '🤖: I’m still waiting for a reply after three reminders. I’ll keep asking until I get one.',
@@ -360,9 +361,10 @@ test('an unavailable history page leaves new deliveries intact and the next swee
   discord.readsEveryMessage = true;
   const fresh = discord.say({ text: '@clanker new' });
   discord.faults.push({ on: (r) => r.url.endsWith(`/channels/${missed}`), does: 'unreachable' });
-  const sweep = (cursor: string, now: number) => run(() => source.newSince(Option.some(cursor), () => [], {
-    now, since: now - 7 * 86400, dueBefore: now - 3600, known: (key) => now > messageTime &&
-      [earlier, later, fresh].some((message) => key === commentKey({ channel: CHANNEL.id, message })),
+  const sweep = (cursor: string, now: number) => run(() => source.newSince(Option.some(cursor), function* () { return []; }, {
+    now, since: now - 7 * 86400, dueBefore: now - 3600, *known(key) {
+      return now > messageTime && [earlier, later, fresh].some((message) => key === commentKey({ channel: CHANNEL.id, message }));
+    },
   }));
   const failed = await sweep(through.cursor, messageTime);
   expect(failed.events.map((e) => e.event.post)).toEqual([fresh, earlier, later]);
@@ -381,8 +383,8 @@ test('the seven-day cutoff excludes older messages even if the first read was ea
   discord.say({ text: '@clanker an old question' });
   const passed = await list(source, first.cursor);
   discord.readsEveryMessage = true;
-  const later = await run(() => source.newSince(Option.some(passed.cursor), () => [], {
-    now: messageTime + 8 * 86400, since: messageTime + 86400, dueBefore: messageTime + 7 * 86400, known: () => false,
+  const later = await run(() => source.newSince(Option.some(passed.cursor), function* () { return []; }, {
+    now: messageTime + 8 * 86400, since: messageTime + 86400, dueBefore: messageTime + 7 * 86400, *known() { return false; },
   }));
   expect(later.events).toEqual([]);
 });
@@ -399,8 +401,8 @@ test.each(['requester', 'other', 'edited', 'replaced'])('a missed typed approval
   if (scenario === 'edited') discord.message(reply.post)!.content = '🤖: **Plan**\n- I will hide dates.';
   if (scenario === 'replaced') discord.say({ channel: asked, by: BOT_AUTHOR, text: '🤖: **Plan**\n- I will replace dates.' });
   discord.readsEveryMessage = true;
-  const reread = await run(() => sourceOn(discord).newSince(Option.some(passed.cursor), () => [], {
-    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, known: () => false,
+  const reread = await run(() => sourceOn(discord).newSince(Option.some(passed.cursor), function* () { return []; }, {
+    now: messageTime, since: messageTime - 604800, dueBefore: messageTime - 3600, *known() { return false; },
   }));
   expect(reread.events.map(({ event }) => [event.kind, event.post])).toEqual(scenario === 'requester' || scenario === 'other' ? [['plan approved', verdict]] : []);
   expect((await list(sourceOn(discord), reread.cursor)).events).toEqual([]);
@@ -413,7 +415,7 @@ test('a native draft passes through style and Discord timing, resumes for follow
   const discord = new FakeDiscord();
   const jev = new FakeJev();
   let enabled = true;
-  const turns: Array<{ session: string; resume: number }> = [];
+  const turns: Array<{ session: string; resume: boolean }> = [];
   const plan = '**Plan**\n- I will rename it.';
   const native: IDraftingSession = {
     service: 'Claude Code',
@@ -442,8 +444,8 @@ test('a native draft passes through style and Discord timing, resumes for follow
   await find();
   await until('native resumption', () => turns.length === 2);
   await idle(watch, 'Deliver comments');
-  expect(turns[0]!.resume).toBe(0);
-  expect(turns[1]).toEqual({ session: turns[0]!.session, resume: 1 });
+  expect(turns[0]!.resume).toBe(false);
+  expect(turns[1]).toEqual({ session: turns[0]!.session, resume: true });
   expect(told.posts).toEqual([]);
   discord.react({ message: discord.posted[0]!.id, by: ALEX, emoji: '👍' });
   await find();
@@ -680,6 +682,7 @@ test.each([false, true])('an upgrade recognizes a lost 0.31.21 receipt without r
   try {
     db.run('ALTER TABLE comment_reply_durations DROP COLUMN assignment');
     db.run("UPDATE comment_conversations SET assignment = 'off'");
+    beforeMigrations(db);
   } finally { db.close(); }
   const restarted = await watching(discord, jev, folder, () => now() + 90);
   expect(await restarted.reply(key, text)).toEqual({ posted: first.url });
@@ -874,7 +877,7 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   expect([...discord.message(refused)!.bot_reactions]).toEqual(['👀']);
 
   // Replay 0.27.0's answer to showReceived. The following listing drops the message from the saved cursor.
-  await run(() => source.showReceived({ desired: (key) => watch.store.isQueued(key) ? 'clear' : 'ignore', requested: () => { throw new Error('unexpected add'); } }));
+  await run(() => source.showReceived({ *desired(key) { return (yield* watch.store.isQueued(key)) ? 'clear' : 'ignore'; }, requested: () => { throw new Error('unexpected add'); } }));
   await find();
   expect([...discord.message(refused)!.bot_reactions]).toEqual([]);
   expect(JSON.parse(Option.getOrThrow(await run(() => watch.store.cursorOf(source.id)))).looking).toEqual([]);
@@ -890,9 +893,9 @@ test("a restart restores 👀 after a style refusal dropped from Discord's curso
   expect(stepRecords(folder, 'Find').at(-1)!.reason).toStartWith('0 queued');
   const event = Option.getOrThrow(await run(() => restarted.watch.store.event(refusedKey)));
   expect(JSON.parse(event.ref)).toEqual({ channel: CHANNEL.id, message: refused });
-  expect(restarted.watch.store.isAnswered(refusedKey)).toBe(false);
+  expect(await run(() => restarted.watch.store.isAnswered(refusedKey))).toBe(false);
   expect(await restarted.reply(refusedKey, '- It works.')).toMatchObject({ posted: expect.stringContaining(`/${refused}/`) });
-  expect(restarted.watch.store.isAnswered(refusedKey)).toBe(true);
+  expect(await run(() => restarted.watch.store.isAnswered(refusedKey))).toBe(true);
   expect((await run(() => restarted.source.thread(event))).map((p) => p.text)).toEqual(['@clanker test', `🤖: - It works.\n\n${instantFooter}`]);
   await restarted.find();
   expect([...discord.message(refused)!.bot_reactions]).toEqual([]);
@@ -1117,7 +1120,7 @@ test('the workflow acknowledges approval before the claim and a like on the rece
   expect(discord.posted).toHaveLength(1);
   expect(told.woken[0]!.message).toContain('already posted there');
   const approval = told.keys()[0]!;
-  expect(watch.store.isAnswered(approval)).toBeFalse();
+  expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(approval)))).toBeFalse();
   const taskId = `node:delegated-task:command%3Amcp%3Ascope%3Adelegate-task%3Adiscord-${approval}-1`;
   const threadId = taskId.replace('node:', 'thread:');
   const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
@@ -2459,7 +2462,7 @@ test('three different people request, approve a linked revision and settle the w
   for (const bad of ['- Done.', done.replace('passed.', 'failed.'), done.replace('worker-thread', 'wrong-thread'), workerStatus({ status: 'failed', verified: evidence('I changed it.') }), completion('I changed it.', 2), workerStatus({ status: 'completed', verified: evidence('I changed it.').split('\n')[0]! })]) {
     expect(await second.reply(approval, bad)).toHaveProperty('refused');
   }
-  expect(second.watch.store.isAnswered(approval)).toBe(false);
+  expect(await run(() => second.watch.store.isAnswered(approval))).toBe(false);
   expect(rows(first.folder, 'SELECT * FROM comment_completions')).toEqual([]);
   expect(discord.posted).toHaveLength(5);
   jev.fragmentsIn.add('Suffix added.');
@@ -2473,7 +2476,7 @@ test('three different people request, approve a linked revision and settle the w
   // The same completion again gives its link. Another is refused with that link, never given it as its own.
   expect(await second.reply(approval, done)).toEqual(result);
   expect(await second.reply(approval, completion('I changed the suffix.'))).toEqual({ refused: `this comment already has a reply at ${result.posted}` });
-  expect(second.watch.store.isAnswered(approval)).toBe(true);
+  expect(await run(() => second.watch.store.isAnswered(approval))).toBe(true);
   expect(rows(first.folder, 'SELECT * FROM comment_completions')).toMatchObject([{
     work_id: approval, source: 'discord', ref: JSON.stringify({ channel: thread, message: planId, thread }),
     run_id: 'run-1', post: discord.posted.at(-1)!.id,

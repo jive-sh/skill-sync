@@ -12,7 +12,7 @@ import { KEPT_OPEN } from '../kept-open';
 
 const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor))));
 /** Shows 👀, with the events in `answered` taken as having a reply recorded, as the store keeps them. */
-const show = (source: ICommentSource, answered: ReadonlySet<string> = new Set()) => Effect.runPromise(Effect.gen(() => source.showReceived({ desired: (key) => answered.has(key) ? 'clear' : 'show', requested: () => function* () {} })));
+const show = (source: ICommentSource, answered: ReadonlySet<string> = new Set()) => Effect.runPromise(Effect.gen(() => source.showReceived({ *desired(key) { return answered.has(key) ? 'clear' : 'show'; }, requested: () => function* () {} })));
 const texts = (l: Listing) => l.events.map((e) => e.event.text).sort();
 const kinds = (l: Listing) => l.events.map((e) => e.event.kind);
 const reader = (source: ICommentSource) => { let cursor: string | null = null; return async () => { const l = await list(source, cursor); cursor = l.cursor; return l; }; };
@@ -38,7 +38,7 @@ test('the signed repository and watched author must match before GitHub gets an 
   const receive = (tenant: string, candidate = post) => Effect.runPromise(Effect.gen(() => source.newSince(cursor, undefined, undefined, {
     notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'github', tenant, resource: REPO,
       conversation: String(pull), post: github.nodeId(candidate), kind: 'comment', fallback: false },
-    eligible: () => true, requested: (_, at) => () => { seen.push(at); },
+    *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
   })));
   github.asked.length = 0;
   expect((await receive('43')).events).toHaveLength(0);
@@ -494,7 +494,7 @@ test('👀 goes on no comment that is not queued', async () => {
   const { github, pull, read, source } = await setUp();
   const o = github.note({ on: pull, text: '@clanker one of ours, its 🤖: edited away' });
   await read();
-  expect(await Effect.runPromise(Effect.gen(() => source.showReceived({ desired: () => 'ignore', requested: () => { throw new Error('unexpected add'); } })))).toEqual({ changed: 0, failed: [] });
+  expect(await Effect.runPromise(Effect.gen(() => source.showReceived({ *desired() { return 'ignore'; }, requested: () => { throw new Error('unexpected add'); } })))).toEqual({ changed: 0, failed: [] });
   expect(github.eyes(o)).toBe(0);
 });
 
@@ -521,7 +521,7 @@ test.each([
   const { github, source } = pullsPlace();
   github.faults.push({ on: () => true, does: { answer } });
   const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none()))));
-  expect(Result.isFailure(got) && got.failure.plain).toBe("GitHub's limit on requests is reached");
+  expect(Result.isFailure(got) && 'plain' in got.failure && got.failure.plain).toBe("GitHub's limit on requests is reached");
 });
 
 test("GitHub's clock decides what was before: an answer without it fails the listing", async () => {

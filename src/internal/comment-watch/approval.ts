@@ -15,7 +15,7 @@ export async function authorizedOrigin(store: ICommentStore, sources: readonly I
     const items = yield* store.deliveryEvents(approval);
     const [event] = items;
     if (items.length !== 1 || !event || event.withdrawn || event.key !== run.key || event.kind !== 'plan approved' ||
-        store.dispatch.assignmentFor(event.key) !== run.assignment) return;
+        (yield* store.dispatch.assignmentFor(event.key)) !== run.assignment) return;
     const original = yield* store.undelivered(run.queue, approval);
     if (original.length !== 1 || original[0]?.event.key !== run.key || original[0].event.ref !== event.ref ||
         !original[0].event.text.trim() || (yield* store.sentBack(run.queue, approval)).length) return;

@@ -1,7 +1,9 @@
+import type { Effect } from 'effect';
 import type { CommentNotice } from './notice-schema';
 import { commandOf } from './protocol';
 import { verdictOfText } from './verdicts';
 import type { ICommentSource } from './source/interface';
+import type { WatchStoreError } from './store/interface';
 
 export { CommentNotice } from './notice-schema';
 
@@ -16,11 +18,11 @@ export const watches = (source: ICommentSource, event: CommentNotice) => {
 /** A notice is a hint. Only a source can validate a message with its own provider and watch cursor. */
 export interface Pickup {
   readonly notice: CommentNotice;
-  readonly eligible: (key: string, post: string) => boolean;
-  readonly claimReply?: (thread: string, atMs: number, windowMs: number) => boolean;
-  readonly releaseReply?: (thread: string) => void;
+  readonly eligible: (key: string, post: string) => Effect.fn.Return<boolean, WatchStoreError>;
+  readonly claimReply?: (thread: string, atMs: number, windowMs: number) => Effect.fn.Return<boolean, WatchStoreError>;
+  readonly releaseReply?: (thread: string) => Effect.fn.Return<void, WatchStoreError>;
   /** Capture the request time immediately. Commit it only when the provider confirms the receipt. */
-  readonly requested: (key: string, messageAt: number) => () => void;
+  readonly requested: (key: string, messageAt: number) => () => Effect.fn.Return<void, WatchStoreError>;
 }
 
 /** Commands and votes must reach the source's full plan and settlement checks first. */

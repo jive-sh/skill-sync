@@ -30,7 +30,7 @@ const gh: GitHub = {
   lookup: async ref => pulls.find(p => p.number === ref.number) ?? null,
 };
 const origin = { channel: CHANNEL, assignment: 'slack:reviewer', url: 'https://workspace.slack.com/archives/' + CHANNEL + '/p1000000' };
-function start(home: string, slack: FakeSlack, crashAtRoot?: () => void, github = gh) {
+async function start(home: string, slack: FakeSlack, crashAtRoot?: () => void, github = gh) {
   const invoke = spyOn(harness, 'runSlackHarness').mockImplementation(async ({ prompt }) => {
     const pr = selected.find(p => prompt.includes(p.url) && prompt.includes(p.head));
     if (!pr) throw new Error('Unexpected harness request');
@@ -40,7 +40,7 @@ function start(home: string, slack: FakeSlack, crashAtRoot?: () => void, github 
   let clock = 0;
   const api = new SlackApi({ client: slack.client(), tokens, now: () => clock += 5000 });
   const io = delivery({ home, settings, transport: { send: transport }, slack: api });
-  const { reviews, stop } = hostReviews(home, (platform) => defineReviewWatch({ home, settings, client: slack.client(), transport: { send: transport }, platform }, {
+  const { reviews, stop } = await hostReviews(home, (platform) => defineReviewWatch({ home, settings, client: slack.client(), transport: { send: transport }, platform }, {
     gh: github, io: { ...io,
       openThread: async job => {
         if (!crashAtRoot) return io.openThread(job);
@@ -63,7 +63,7 @@ if (import.meta.main && process.argv[2] === '--crash-at-root') {
   const home = process.argv[3]!;
   const slack = new FakeSlack();
   const accepted = Promise.withResolvers<void>();
-  const first = start(home, slack, accepted.resolve);
+  const first = await start(home, slack, accepted.resolve);
   await first.turn();
   await first.submit();
   await accepted.promise;
@@ -73,7 +73,7 @@ if (import.meta.main && process.argv[2] === '--crash-at-root') {
 } else {
   test.each([{ revoked: false }, { revoked: true }])('recover Slack roots after a crash before the first timestamp was saved (revoked = $revoked)', async ({ revoked }) => {
     const home = mkdtempSync(join(tmpdir(), 'approval-crash-'));
-    let restarted: ReturnType<typeof start> | undefined;
+    let restarted: Awaited<ReturnType<typeof start>> | undefined;
     try {
       const child = Bun.spawnSync([process.execPath, import.meta.path, '--crash-at-root', home], { timeout: 10_000 });
       expect(child.exitCode, child.stderr.toString()).toBe(crashExit);
@@ -86,7 +86,7 @@ if (import.meta.main && process.argv[2] === '--crash-at-root') {
       const slack = new FakeSlack();
       const { ts, ...root }: Message = await Bun.file(join(home, 'root.json')).json();
       expect(slack.say(root)).toBe(ts);
-      restarted = start(home, slack, undefined, { ...gh, reviews: async () => revoked ? [] : pulls });
+      restarted = await start(home, slack, undefined, { ...gh, reviews: async () => revoked ? [] : pulls });
       await restarted.turn();
       const deadline = Date.now() + 6000;
       while (!revoked && slack.posts.length < 3 && Date.now() < deadline) await Bun.sleep(20);

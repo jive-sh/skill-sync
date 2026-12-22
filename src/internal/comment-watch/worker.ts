@@ -8,19 +8,19 @@ export const isWorkerSource = (source: string): source is WorkerSource => source
 
 /** The owner copies delegate_task or task_status alongside the child from t3_thread_read. */
 const Id = Schema.NonEmptyString.check(Schema.isPattern(/^[^\s]+$/));
-const Status = Schema.Literals(['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'interrupted']);
+export const WorkerState = Schema.Literals(['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'interrupted']);
 const Report = Schema.fromJsonString(Schema.Struct({
   attempt: Schema.Finite,
   task: Schema.Struct({
     taskId: Id, childNodeId: Id, childThreadId: Id, childRunId: Id, providerInstanceId: Id,
-    status: Schema.Union([Status, Schema.Literal('starting')]),
+    status: Schema.Union([WorkerState, Schema.Literal('starting')]),
     hasPendingQuestion: Schema.Boolean, pendingApproval: Schema.NullOr(Schema.Struct({ requestId: Id })),
     hasPendingChildRuns: Schema.Boolean, workState: Schema.Literals(['working', 'waiting_for_children', 'result_available']),
-    latestTerminalRunId: Schema.NullOr(Id), latestTerminalStatus: Schema.optionalKey(Schema.NullOr(Status)),
+    latestTerminalRunId: Schema.NullOr(Id), latestTerminalStatus: Schema.optionalKey(Schema.NullOr(WorkerState)),
   }),
   thread: Schema.Struct({
     threadId: Id, parentThreadId: Id, relationshipToParent: Schema.Literal('subagent'), projectId: Id, providerInstanceId: Id, activeRunId: Schema.NullOr(Id),
-    latestRunId: Id, pendingRequestCount: Schema.Finite, status: Status, archived: Schema.Boolean, settled: Schema.Boolean,
+    latestRunId: Id, pendingRequestCount: Schema.Finite, status: WorkerState, archived: Schema.Boolean, settled: Schema.Boolean,
   }),
   verified: Schema.optionalKey(Schema.Unknown),
   progress: Schema.optionalKey(Schema.String),
@@ -36,13 +36,13 @@ export interface Worker {
   readonly provider: string;
   readonly thread: string;
   readonly run: string;
-  readonly state: 'queued' | 'running' | 'waiting' | 'failed' | 'cancelled' | 'interrupted' | 'completed';
+  readonly state: typeof WorkerState.Type;
 }
 /**
  * The states of a worker whose turn runs, waiting on one of its own requests included: its plan gets a check-in each hour
  * (`progress.ts`), and any other state ends them.
  */
-export const AT_WORK: ReadonlyArray<Worker['state']> = ['running', 'waiting'];
+export const AT_WORK: readonly [Worker['state'], ...ReadonlyArray<Worker['state']>] = ['running', 'waiting'];
 
 export interface WorkerReport {
   readonly worker: Worker;
@@ -58,7 +58,7 @@ export interface WorkerReport {
 
 const decode = Schema.decodeUnknownOption(Report);
 /** The statuses of a task or run that has ended. */
-const ENDED: ReadonlyArray<typeof Status.Type> = ['failed', 'cancelled', 'completed', 'interrupted'];
+const ENDED: ReadonlyArray<typeof WorkerState.Type> = ['failed', 'cancelled', 'completed', 'interrupted'];
 // Keep a reported post, a result or a check-in, in a single Discord message, including the bot prefix and timing footer.
 const MAX_REPORTED_POST_LENGTH = 1700;
 const completion = /^- Done in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\/[a-f\d]{40})\. [^\n]+\r?\n- The \[[^\]\n]+\]\((https:\/\/[^\s)]+)\) passed\.$/i;

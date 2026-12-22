@@ -94,9 +94,10 @@ sends each request over that key's connection, so a rename never moves access to
 - A machine that never had an ID of its own (its ID was made up as `machine-<n>` when keys arrived) shows "No ID" on
   the dashboard, and its sessions are refused until you run `skill-sync login --id <id>` on it or give it an ID on the
   dashboard.
-- A daemon whose `~/.jive/skill-sync.jsonc` still has `"machine"` does not start. It logs
-  `… still has "machine": "<name>" … delete the "machine" line from <file>`, checks the file every 10 seconds, and
-  starts once the line is gone.
+- A daemon whose `~/.jive/skill-sync.jsonc` still has `"machine"`, or that cannot use the file for any other reason,
+  does not sync or sign in. It logs what to fix (`… still has "machine": "<name>" … delete the "machine" line from
+  <file>`), answers every `skill-sync` command with that message, and keeps upgrading itself, so a newer release can
+  still reach it. It checks the file every 10 seconds and starts once the file is fixed.
 
 ## Adding a skill from an agent
 

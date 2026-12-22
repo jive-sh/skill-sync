@@ -7,12 +7,13 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { workflowDirectory, workflowReply } from "../internal/workflows";
 import { name, version } from "../../package.json";
 import {
-  CONFIG_PATH, RETIRED_MACHINE_KEY_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, RetiredMachineSetting, saveStates, saveToken,
+  CONFIG_PATH, RETIRED_MACHINE_KEY_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken, settingsProblem,
   stateFor, type Config, type Settings,
 } from "../internal/config";
 import { deleteRetiredMachineKey, readRetiredMachineKey } from "../internal/machine";
 import { jiveMachine, type JiveMachine } from "../internal/jive-daemon";
 import { serve, type ControlRequest, type Reply } from "../internal/control";
+import { runWhileSettingsRefused } from "../internal/settings-refusal";
 import { describe, register } from "../internal/folders";
 import {
   authHeaders, claimSignInRequest, fetchServer, openSignInRequest, SessionEnded, signInClaimSignature, SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected,
@@ -99,40 +100,24 @@ const MAX_REFINEMENT_MESSAGE_BYTES = 900_000;
 
 exitWhenUninstalled();
 
-/** How often a daemon refused for its settings (`RetiredMachineSetting`) checks whether they were fixed. */
+/** How often a daemon refused for its settings checks whether they were fixed. */
 const SETTINGS_RECHECK_MS = 10_000;
 
-/**
- * The settings, or, while they still have the retired `machine` field, no answer at all: the daemon says once what to
- * change and checks the file every `SETTINGS_RECHECK_MS`. Once the field is gone it exits with 1, so the service
- * manager starts it again on the fixed file; it does not sync, report or sign in before then.
- */
-async function loadSettingsOrWait(): Promise<Settings | undefined> {
-  try {
-    return loadSettings();
-  } catch (cause) {
-    if (!(cause instanceof RetiredMachineSetting)) throw cause;
-    console.error(cause.message);
-    return await new Promise<never>(() => {
-      setInterval(() => {
-        try {
-          loadSettings();
-        } catch (stillRefused) {
-          if (stillRefused instanceof RetiredMachineSetting) return;
-        }
-        process.exit(1);
-      }, SETTINGS_RECHECK_MS);
-    });
+// A settings file the daemon cannot use never stops upgrades: it keeps upgrading, answers every request with what to fix,
+// and exits with 1 once the file is fixed, so the service manager starts it again on the fixed file.
+const settingsRefusal = settingsProblem();
+if (settingsRefusal !== undefined) {
+  const serving = await runWhileSettingsRefused({
+    refusal: settingsRefusal, serve, upgrade: () => autoUpgrade({ packageName: name }), recheck: settingsProblem,
+    restart: () => process.exit(1), recheckMs: SETTINGS_RECHECK_MS,
+  });
+  if (!serving) {
+    console.log("another skill-sync daemon is already running for this user; standing down");
+    process.exit(0);
   }
+  await new Promise<never>(() => undefined);
 }
-
-const settings = await loadSettingsOrWait();
-if (settings === undefined) {
-  console.error(`${CONFIG_PATH} needs an endpoint`);
-  // Zero, not one: the service manager restarts a daemon that fails, and a file nobody has fixed would
-  // only fill the log.
-  process.exit(0);
-}
+const settings: Settings = loadSettings()!;
 const states = loadStates();
 /**
  * This machine's identity on the service: its Jive machine key, which jive-daemon keeps and signs with. Asked for when

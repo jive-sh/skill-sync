@@ -67,7 +67,7 @@ export interface Config extends Settings {
 export class RetiredMachineSetting extends Error {
   constructor(readonly file: string, readonly machine: unknown) {
     super(`${file} still has "machine": ${JSON.stringify(machine)}. A machine is now named by its key and its ID is set on the `
-      + `dashboard (https://skill-sync.jive.sh/#computers), so delete the "machine" line from ${file}. The daemon starts once it is gone.`);
+      + `dashboard (https://skill-sync.jive.sh/#computers), so delete the "machine" line from ${file}. Until then the daemon only keeps itself up to date; it syncs once the line is gone.`);
   }
 }
 
@@ -100,6 +100,15 @@ export function loadSettings(): Settings | undefined {
   if (settings.machine !== undefined) throw new RetiredMachineSetting(CONFIG_PATH, settings.machine);
   if (!settings.endpoint) return undefined;
   return { endpoint: settings.endpoint, exclude: settings.exclude ?? DEFAULT_EXCLUDE };
+}
+
+/** Why the daemon cannot use the settings file (`loadSettings` refused it or found no endpoint), or undefined when it can. */
+export function settingsProblem(): string | undefined {
+  try {
+    return loadSettings() === undefined ? `${CONFIG_PATH} needs an endpoint` : undefined;
+  } catch (cause) {
+    return cause instanceof Error ? cause.message : String(cause);
+  }
 }
 
 function readJson<T>(path: string): T {

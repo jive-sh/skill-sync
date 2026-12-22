@@ -15,7 +15,7 @@ const WRITTEN = new Set([0, 19]);
 /** Discord's notice in a channel that a thread was started on a message there. */
 export const THREAD_CREATED = 18;
 
-/** The notices about settling a thread before 0.31.39, which opened without 🤖:. */
+/** The notices about settling a thread before 0.33.0, which opened without 🤖:. */
 const EARLIER_NOTICES = new Set([RESOLVING, ...['Manage Threads', 'Manage Messages', 'Manage Threads and Manage Messages'].map((permissions) => `Marked as done. I need ${permissions} in this channel to remove the conversation.`)]);
 export const isEarlierNotice = (text: string): boolean => EARLIER_NOTICES.has(text);
 /** Whether a message says its thread is being resolved, as it is written now or as an earlier release wrote it. */

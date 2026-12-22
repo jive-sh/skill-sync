@@ -73,7 +73,10 @@ for (const { file, watch, reason, stopped, status: expected } of [
     } finally {
       log = await stop();
     }
-    expect(log.split('\n').find((line) => line.startsWith(stopped + ': ' + settings))).toContain(reason);
+    const stops = stopped + ': ' + settings;
+    expect(log).toContain(stops);
+    // The reason can continue on the next line.
+    expect(log.slice(log.indexOf(stops))).toContain(reason);
   }, 45_000);
 }
 

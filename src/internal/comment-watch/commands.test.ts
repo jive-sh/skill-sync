@@ -36,8 +36,10 @@ function startDaemon(home: string) {
   return { daemon, cli, watching, stop };
 }
 
-for (const { file, watch, reason } of [
-  { file: 'skill-sync.json', watch: { commentWatch: { sources: 'invalid' } }, reason: 'sources' },
+const notWatching = (reason: string) => ({ state: 'not watching', reason: expect.stringContaining(reason) });
+
+for (const { file, watch, reason, stopped, status: expected } of [
+  { file: 'skill-sync.json', watch: { commentWatch: { sources: 'invalid' } }, reason: 'sources', stopped: 'comment watch', status: notWatching('sources') },
   {
     file: 'skill-sync.jsonc',
     watch: {
@@ -47,7 +49,9 @@ for (const { file, watch, reason } of [
         brief: { skill: 'pr-brief', harness: 't3' },
       }] },
     },
-    reason: 'destination missing',
+    // Comment watch says only what stops comment watch.
+    reason: 'destination missing', stopped: 'PR Watch',
+    status: { ...notWatching('names no Comment Router'), prWatch: notWatching('destination missing') },
   },
 ]) {
   test.skipIf(process.platform === 'win32')(`invalid watch settings in ${file} stop only the watches`, async () => {
@@ -61,7 +65,7 @@ for (const { file, watch, reason } of [
     try {
       const status = await watching();
       expect(status.code).toBe(0);
-      expect(JSON.parse(status.out)).toMatchObject({ state: 'not watching', reason: expect.stringContaining(reason) });
+      expect(JSON.parse(status.out)).toMatchObject(expected);
       expect(await cli('list')).toMatchObject({ code: 1, err: expect.stringContaining('this machine is signed out') });
       expect(daemon.exitCode).toBeNull();
       expect(existsSync(join(dir, 'comment-watch', 'comment-watch.db'))).toBeFalse();
@@ -69,8 +73,7 @@ for (const { file, watch, reason } of [
     } finally {
       log = await stop();
     }
-    expect(log).toContain('comment watch: ' + settings);
-    expect(log).toContain(reason);
+    expect(log.split('\n').find((line) => line.startsWith(stopped + ': ' + settings))).toContain(reason);
   }, 45_000);
 }
 

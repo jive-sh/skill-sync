@@ -492,7 +492,8 @@ function changeWatch(change: WatchChange, reply: Reply): void {
     const previous = await currentWatch;
     const changed = await Effect.runPromise(changeWatchSettings(CONFIG_PATH, change));
     // A repeat also retries a reload that previously failed.
-    if (changed || previous.notWatching !== null) await restartWatches(previous);
+    const reload = changed || previous.notWatching !== null || (await currentPrWatch).watching().state === "not watching";
+    if (reload) await restartWatches(previous);
     const state = await currentWatch;
     const unavailable = state.notWatching !== null && (await state.watching()).state === "not watching" ? state.notWatching : null;
     reply.send({ type: "watchChanged", changed, unavailable });

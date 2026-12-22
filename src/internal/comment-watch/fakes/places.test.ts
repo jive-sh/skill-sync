@@ -36,8 +36,10 @@ export interface Place {
   readonly remove: (text: string) => void;
   readonly isReply: (request: Request) => Promise<boolean> | boolean;
   readonly isEyes: (request: Request) => Promise<boolean> | boolean;
-  /** The next time the watch settles a discussion there, the service says this account may not. */
-  readonly forbidSettling: () => void;
+  /** A request that closes a discussion. */
+  readonly isSettling: (request: Request) => Promise<boolean> | boolean;
+  /** What the service answers a request this account may not make. */
+  readonly forbidden: () => Response;
 }
 
 const bodyOf = async (request: Request) => JSON.stringify(await request.clone().json().catch(() => ''));
@@ -65,8 +67,8 @@ export const docPlace = (): Place & { readonly doc: FakeGoogleDoc } => {
     remove: (text) => { for (const t of doc.threads) { const i = t.replies.findIndex((p) => (p.content ?? '').includes(text)); if (i >= 0) t.replies.splice(i, 1); } },
     isReply: async (request) => request.method === 'POST' && /addCommentReply/.test(await bodyOf(request)) && !(await bodyOf(request)).includes('👀'),
     isEyes: async (request) => request.method === 'POST' && (await bodyOf(request)).includes('👀'),
-    forbidSettling: () => { doc.faults.push({ on: async (r) => (await bodyOf(r)).includes('"RESOLVE"'), does: { answer: () =>
-      Response.json({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'The caller does not have permission' } }, { status: 403 }) } }); },
+    isSettling: async (request) => (await bodyOf(request)).includes('"RESOLVE"'),
+    forbidden: () => Response.json({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'The caller does not have permission' } }, { status: 403 }),
   };
 };
 
@@ -95,8 +97,8 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
     remove: (text) => { const i = github.notes.findIndex((n) => n.body.includes(text)); if (i >= 0) github.notes.splice(i, 1); },
     isReply: (request) => request.method === 'POST' && !request.url.endsWith('/graphql'),
     isEyes: async (request) => request.method === 'POST' && (await bodyOf(request)).includes('EYES'),
-    forbidSettling: () => { github.faults.push({ on: async (r) => (await bodyOf(r)).includes('resolveReviewThread'), does: { answer: () =>
-      Response.json({ data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', path: ['resolveReviewThread'], message: 'Resource not accessible by personal access token' }] }) } }); },
+    isSettling: async (request) => (await bodyOf(request)).includes('resolveReviewThread'),
+    forbidden: () => Response.json({ data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', path: ['resolveReviewThread'], message: 'Resource not accessible by personal access token' }] }),
   };
 };
 

@@ -1740,7 +1740,7 @@ test('a refused rename leaves the ordinary answer posted and the thread answerin
 }, 60_000);
 
 type LiveWatch = Awaited<ReturnType<typeof watching>>;
-const resolving = 'Marked as done. Resolving conversation…';
+const resolving = '🤖: Marked as done. Resolving conversation…';
 const removed = 'archived and deleted the thread and its original channel message';
 const settleTurn = async (live: LiveWatch) => {
   const before = stepRecords(live.folder, 'Check work').length;
@@ -1794,9 +1794,7 @@ test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)("a 
   await current.find();
   await settleTurn(current);
   expect(discord.messagesIn(thread).at(-1)).toMatchObject({ author: { id: BOT.id }, content: resolving, mentions: [] });
-  expect(discord.posted.at(-1)!.body).toMatchObject({
-    content: resolving, allowed_mentions: { parse: [] }, enforce_nonce: true, nonce: expect.stringMatching(/^[0-9a-f]{24}$/),
-  });
+  expect(discord.posted.at(-1)!.body).toMatchObject({ content: resolving, allowed_mentions: { parse: [] } });
   current.advance(4);
   expect(await run(() => current.watch.store.settlements.pending(current.now()))).toEqual([]);
   await current.watch.settle();
@@ -1920,6 +1918,8 @@ test.each(['restart', 'lost notice response', 'competing signals'])('a single no
   expect(discord.messagesIn(thread).at(-1)?.content).toBe(resolving);
   expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
   const restarted = await restart(discord, current);
+  // Until then the thread may not show a post whose answer was lost.
+  if (scenario === 'lost notice response') restarted.advance(61);
   if (scenario !== 'restart') await settleTurn(restarted);
   expect(await pendingSignals(restarted)).toHaveLength(1);
   expect(await run(() => restarted.watch.store.settlements.pending(restarted.now()))).toEqual([]);
@@ -1942,19 +1942,19 @@ test('a refused notice leaves the thread and original message intact', async () 
   const start = discord.requests.length;
   discord.faults.push({ on: r => r.method === 'POST' && r.url.endsWith(`/channels/${thread}/messages`), does: missingPermissions });
   await settleAll(current);
-  expect(signals(current.folder)[0]).toMatchObject({ settled: 0, outcome: expect.stringMatching(/^not settled: /) });
+  expect(signals(current.folder)[0]).toMatchObject({ settled: 0, outcome: 'left open: the settlement notice could not be confirmed' });
   expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST']);
   expect(discord.messagesIn(thread).some(m => m.content === resolving)).toBe(false);
   expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
   expect(discord.message(thread)?.author.id).toBe(ALEX.id);
 }, 60_000);
 
-test.each(['id', 'channel', 'author', 'bot', 'type', 'content', 'edit time', 'attachment'])('when the original message changes its %s the watch makes no writes', async (change) => {
+test.each(['id', 'channel', 'author', 'bot', 'type', 'content', 'edit time', 'attachment'])('when the original message changes its %s the watch says it is resolving and removes nothing', async (change) => {
   const { discord, current, thread } = await readyToSettle();
   const start = discord.requests.length;
   const starter = discord.message(thread)!;
   if (change === 'id') discord.faults.push({
-    on: r => r.method === 'GET' && r.url.endsWith(`/channels/${CHANNEL.id}/messages/${thread}`),
+    on: r => r.method === 'GET' && r.url.endsWith(`/channels/${CHANNEL.id}/messages/${thread}`) && discord.messagesIn(thread).at(-1)?.content === resolving,
     does: { answer: () => Response.json({ ...starter, id: '123' }) },
   });
   if (change === 'channel') starter.channel_id = '123';
@@ -1966,7 +1966,7 @@ test.each(['id', 'channel', 'author', 'bot', 'type', 'content', 'edit time', 'at
   if (change === 'attachment') starter.attachments = [{ id: '123', filename: 'other.txt' }];
   await settleAll(current);
   expect(signals(current.folder)[0]?.settled).toBe(0);
-  expect(discord.requests.slice(start).filter(r => r.method !== 'GET')).toEqual([]);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST']);
   expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
   expect(discord.messagesIn(CHANNEL.id)).toContain(starter);
 }, 60_000);
@@ -2041,7 +2041,7 @@ test.each([
   { missing: 'Manage Threads', bits: DISCORD_PERMISSION.MANAGE_THREADS },
   { missing: 'Manage Messages', bits: DISCORD_PERMISSION.MANAGE_MESSAGES },
   { missing: 'Manage Threads and Manage Messages', bits: DISCORD_PERMISSION.MANAGE_THREADS | DISCORD_PERMISSION.MANAGE_MESSAGES },
-])('without $missing the acknowledgement names the missing grant once and keeps the conversation open', async ({ missing, bits }) => {
+])('without $missing the thread says once which permission is missing and how to give it, and stays open', async ({ missing, bits }) => {
   const { discord, current, thread, done } = await readyToSettle();
   const granted = discord.permissions;
   without(discord, bits);
@@ -2049,16 +2049,19 @@ test.each([
   discord.react({ message: done, emoji: '✅', by: JO });
   await current.find();
   await settleAll(current);
-  const warning = `Marked as done. I need ${missing} in this channel to remove the conversation.`;
-  expect(signals(current.folder)).toHaveLength(2);
-  expect(signals(current.folder)[0]).toEqual({ said: '✅ on the Done', outcome: `left open: ${warning}`, settled: 0 });
-  expect(discord.messagesIn(thread).at(-1)).toMatchObject({ author: { id: BOT.id }, content: warning, mentions: [] });
+  const permission = `the ${missing} permission${missing.includes(' and ') ? 's' : ''} in <#${CHANNEL.id}>`;
+  const leftOpen = { said: '✅ on the Done', outcome: `left open: I need ${permission}`, settled: 0 };
+  expect(signals(current.folder)).toEqual([leftOpen, leftOpen]);
+  expect(discord.messagesIn(thread).at(-2)?.content).toBe(resolving);
+  expect(discord.messagesIn(thread).at(-1)).toMatchObject({ author: { id: BOT.id }, mentions: [], content:
+    `🤖: I can’t resolve this conversation, so I left it open. I need ${permission}. To grant it, hover over <#${CHANNEL.id}> in the channel list, click its cog icon, open Permissions, add this bot and allow ${missing}. Then reply “clanker COMPLETE” here.` });
   discord.permissions = granted;
   const restarted = await restart(discord, current);
   await settleAll(restarted);
-  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST']);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST', 'POST']);
   expect(discord.channels.get(thread)!.channel.thread_metadata.archived).toBe(false);
   expect(discord.message(thread)?.author.id).toBe(ALEX.id);
+  restarted.advance(1);
   discord.say({ channel: thread, by: SAM, text: 'clanker COMPLETE' });
   await restarted.find();
   await settleAll(restarted);
@@ -2108,7 +2111,23 @@ test('a legacy signal cannot delete a thread, and a newer Done invalidates a pen
   discord.say({ channel: thread, by: BOT_AUTHOR, text: discord.message(done)!.content });
   await settleAll(current);
   expect(signals(current.folder)[0]?.settled).toBe(0);
-  expect(discord.requests.slice(start).filter(r => r.method !== 'GET')).toEqual([]);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['POST']);
+  expect(discord.channels.has(thread)).toBe(true);
+}, 60_000);
+
+test('a thread whose notice an earlier release posted is removed with no second notice', async () => {
+  const { discord, current, thread } = await readyToSettle();
+  const [key] = await pendingSignals(current);
+  const signal = Option.getOrThrow(await run(() => current.watch.store.settlements.get(key!)));
+  const ref = JSON.parse(signal.ref);
+  ref.settlement.cleanup.stage = 'notifying';
+  expect(await run(() => current.watch.store.settlements.advance({ signal, ref: JSON.stringify(ref), outcome: 'posting the settlement notice' }))).toBeTrue();
+  discord.say({ channel: thread, by: BOT_AUTHOR, text: 'Marked as done. Resolving conversation…' });
+  const start = discord.requests.length;
+  const restarted = await restart(discord, current);
+  await settleAll(restarted);
+  expect(signals(current.folder)).toEqual([{ said: '✅ on the Done', outcome: removed, settled: 1 }]);
+  expect(discord.requests.slice(start).filter(r => r.method !== 'GET').map(r => r.method)).toEqual(['PATCH', 'DELETE', 'DELETE']);
 }, 60_000);
 
 test('a pending archive saved before starter verification cannot delete anything after an upgrade', async () => {
@@ -2343,7 +2362,8 @@ test.each(['locked', 'newest changed', 'reopened', 'missing time'])('a ✅ keeps
   await settleAll(current);
   expect(signals(current.folder)).toEqual([{ said: '✅ on the Done', outcome: expect.stringMatching(/^left open: /), settled: 0 }]);
   expect(metadata.archived).toBe(false);
-  expect(discord.messagesIn(thread).some(m => m.content === resolving)).toBe(false);
+  // The workflow says so before the thread is checked, except in a locked thread, which it leaves as it is.
+  expect(discord.messagesIn(thread).some(m => m.content === resolving)).toBe(change !== 'locked');
   expect(discord.requests.some((r) => r.method === 'PATCH')).toBe(false);
 }, 60_000);
 

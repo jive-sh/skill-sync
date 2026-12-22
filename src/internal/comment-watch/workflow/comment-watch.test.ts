@@ -13,7 +13,7 @@ import { FakeT3 } from '../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
 import { keyOf } from '../key';
-import { acknowledgementLine, SETTLED_REPLY } from '../protocol';
+import { acknowledgementLine, RESOLVING, SETTLED_REPLY } from '../protocol';
 import { IN_SETTLED_DISCUSSION } from './post';
 import { handOver } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
@@ -90,8 +90,14 @@ const KEPT = 'kept: its source does not change this title';
 const TOO_LONG = 'The suggested title has 5 words. Shorten it to 3 or fewer words or omit the title and resubmit.';
 /** One run of Settle plan, waited for until every settle signal has its outcome. */
 const settleAll = async (folder: string, watch: Watch) => {
-  await watch.settle();
-  await until('every settle signal acted on', () => rows<{ n: number }>(folder, 'SELECT COUNT(*) AS n FROM comment_settle_signals WHERE finished_at IS NULL')[0]!.n === 0);
+  await until('every settle signal acted on', async () => {
+    await watch.settle();
+    await idle(watch, 'Settle plan');
+    // Slack waits before it deletes a thread: that time passes here at once.
+    const { left, resume } = rows<{ left: number; resume: number | null }>(folder, 'SELECT COUNT(*) AS left, MIN(COALESCE(resume_at, 0)) AS resume FROM comment_settle_signals WHERE finished_at IS NULL')[0]!;
+    ahead += Math.max(0, (resume ?? 0) - (Date.now() / 1000 + ahead));
+    return left === 0;
+  });
   await idle(watch, 'Settle plan');
 };
 /** One run of Review thread title, waited for until every suggestion has its outcome. */
@@ -1255,7 +1261,7 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   expect(await Effect.runPromise(Effect.gen(() => next.store.toDeliver()))).toEqual([]);
 }, 60_000);
 
-test('Slack posts only the claimed worker’s result, recovering a lost post across a restart, and a person settles it once, leaving it open', async () => {
+test('Slack posts only the claimed worker’s result, recovering a lost post across a restart, and a person settles it once, deleting its thread', async () => {
   const slack = new FakeSlack();
   const folder = folderFor();
   const told = new FakeT3();
@@ -1360,30 +1366,19 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   await find(folder, second.watch);
   await settleAll(folder, second.watch);
   await stop(second.watch);
-  // A restart takes no signal twice, and another person's ✅ on the request finds the discussion settled already.
+  expect(rows(folder, 'SELECT said, outcome, settled FROM comment_settle_signals')).toEqual([{ said: '✅ on the Done', outcome: 'deleted the thread', settled: 1 }]);
+  // The notice was the last post, and the thread went with everything in it.
+  expect(slack.posts).toHaveLength(4);
+  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: `🤖: ${RESOLVING}` });
+  expect(slack.messages.filter((m) => m.ts === root || m.thread_ts === root)).toEqual([]);
+  // A restart settles nothing again.
+  const toldBefore = told.woken.length;
   const third = await start();
   await find(folder, third.watch);
-  const onRequest = slack.reactors({ ts: root, name: 'white_check_mark' });
-  onRequest.add('UPERSON');
-  await find(folder, third.watch);
   await settleAll(folder, third.watch);
-  expect(rows(folder, 'SELECT said, outcome, settled FROM comment_settle_signals ORDER BY rowid')).toEqual([
-    { said: '✅ on the Done', outcome: KEPT_OPEN, settled: 1 },
-    { said: '✅ on the first post', outcome: `already settled: ${KEPT_OPEN}`, settled: 0 },
-  ]);
-  expect([[...onPlan], [...onDone], [...onRequest], [...approval]]).toEqual([['UOTHER'], ['UOTHER'], ['UPERSON'], ['UPERSON']]);
-  // In the settled thread, people talking is left alone, and a follow-up that mentions the bot gets the watch's one
-  // fixed reply, not the agent.
-  const toldBefore = told.woken.length;
-  slack.say({ thread_ts: root, text: 'Thanks, that looks right.' });
-  await find(folder, third.watch);
-  expect(told.woken.length).toBe(toldBefore);
-  slack.say({ thread_ts: root, text: MENTION + ' What about the next tab?' });
-  await find(folder, third.watch);
   await post(third.watch);
-  expect(told.woken.length).toBe(toldBefore);
   expect(slack.posts).toHaveLength(4);
-  expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: `🤖: ${SETTLED_REPLY}` });
+  expect(told.woken).toHaveLength(toldBefore);
 }, 90_000);
 
 /** A Slack plan approved and its worker claimed, with the turns its updates need. */
@@ -1785,6 +1780,8 @@ for (const { name, make } of PLACES) {
     await settleAll(folder, next);
     expect(place.holding(SETTLED_REPLY)).toHaveLength(1);
     expect(rows(folder, 'SELECT COUNT(*) AS n FROM comment_settle_signals')).toEqual([{ n: 2 }]);
+    // A discussion settled again is not said to be resolved again.
+    expect(place.holding(RESOLVING)).toEqual([`🤖: ${RESOLVING}`]);
     // The watch's own words: no agent, no style check, no footer.
     expect(t3.woken).toHaveLength(1);
     expect(writer.requests).toEqual([]);
@@ -1802,6 +1799,96 @@ for (const { name, make } of PLACES) {
     return { place, folder, t3, refinement, watch };
   };
   const settledReplies = (place: Place) => place.holding(SETTLED_REPLY);
+
+  /** A discussion a person marked as done, whose signal is found and not acted on yet. */
+  const markedDone = async () => {
+    const up = await watched();
+    up.place.comment('make a logo');
+    await find(up.folder, up.watch);
+    up.place.later();
+    up.place.post('make a logo', 'clanker COMPLETE');
+    await find(up.folder, up.watch);
+    return up;
+  };
+  const settleOnce = async (watch: Watch) => { await watch.settle(); await idle(watch, 'Settle plan'); };
+  const signals = (folder: string) => rows(folder, 'SELECT settled, finished_at IS NOT NULL AS finished FROM comment_settle_signals ORDER BY rowid');
+  const NOTICE = `🤖: ${RESOLVING}`;
+
+  test(`${name}: the discussion says once that it is being resolved, before it is, through a failure to resolve it and a restart`, async () => {
+    const { place, folder, t3, watch } = await markedDone();
+    place.service.faults.push({ on: place.isSettling, does: 'unreachable' });
+    await settleOnce(watch);
+    expect(place.holding(RESOLVING)).toEqual([NOTICE]);
+    expect(signals(folder)).toEqual([{ settled: 0, finished: 0 }]);
+    await stop(watch);
+    const next = await watchOn({ folder, sources: [place.source()], told: t3 });
+    await settleAll(folder, next);
+    expect(place.holding(RESOLVING)).toEqual([NOTICE]);
+    expect(signals(folder)).toEqual([{ settled: 1, finished: 1 }]);
+    // The notice is the watch's own: it is delivered to no agent and signals nothing.
+    await find(folder, next);
+    expect(t3.woken).toHaveLength(1);
+    expect(signals(folder)).toHaveLength(1);
+  }, 60_000);
+
+  test(`${name}: a notice whose answer was lost is found there and not posted again, and the discussion is resolved after it`, async () => {
+    const { place, folder, watch } = await markedDone();
+    place.service.faults.push({ on: place.isReply, does: 'lost' });
+    await settleOnce(watch);
+    ahead += 31;
+    await settleOnce(watch);
+    expect(signals(folder)).toEqual([{ settled: 0, finished: 0 }]);
+    ahead += 31;
+    await settleAll(folder, watch);
+    expect(place.holding(RESOLVING)).toEqual([NOTICE]);
+    expect(signals(folder)).toEqual([{ settled: 1, finished: 1 }]);
+  }, 60_000);
+
+  test(`${name}: a notice that never arrived is posted again before the discussion is resolved`, async () => {
+    const { place, folder, watch } = await markedDone();
+    place.service.faults.push({ on: place.isReply, does: 'unreachable' });
+    await settleOnce(watch);
+    expect(place.holding(RESOLVING)).toEqual([]);
+    ahead += 61;
+    await settleAll(folder, watch);
+    expect(place.holding(RESOLVING)).toEqual([NOTICE]);
+    expect(signals(folder)).toEqual([{ settled: 1, finished: 1 }]);
+  }, 60_000);
+
+  test(`${name}: a notice the service will not take is not tried again, and the discussion is resolved without it`, async () => {
+    const { place, folder, watch } = await markedDone();
+    place.service.faults.push({ on: place.isReply, does: { answer: () => new Response('not allowed', { status: 403 }) } });
+    await settleAll(folder, watch);
+    expect(place.holding(RESOLVING)).toEqual([]);
+    expect(signals(folder)).toEqual([{ settled: 1, finished: 1 }]);
+  }, 60_000);
+
+  test(`${name}: a permission the watch lacks is named in the discussion once, which stays open, and marking it done again tries again`, async () => {
+    const { place, folder, t3, watch } = await markedDone();
+    // Two people mark it done before the watch acts on either.
+    place.post('make a logo', 'clanker COMPLETE');
+    await find(folder, watch);
+    place.service.faults.push({ on: place.isSettling, does: { answer: place.forbidden } });
+    await settleAll(folder, watch);
+    const [missing, ...others] = place.holding('I can’t resolve this conversation');
+    expect(others).toEqual([]);
+    expect(missing).toMatch(/^🤖: I can’t resolve this conversation, so I left it open\. I need .+\. To grant it, .+\. Then reply “clanker COMPLETE” here\.$/);
+    expect(place.holding(RESOLVING)).toEqual([NOTICE]);
+    expect(signals(folder)).toEqual([{ settled: 0, finished: 1 }, { settled: 0, finished: 1 }]);
+    // It is open: a comment there reaches the agent, and the notices are no signals.
+    place.later();
+    place.reply('make a logo', 'and a favicon too');
+    await find(folder, watch);
+    expect(t3.woken).toHaveLength(2);
+    expect(signals(folder)).toHaveLength(2);
+    place.later();
+    place.post('make a logo', 'clanker COMPLETE');
+    await find(folder, watch);
+    await settleAll(folder, watch);
+    expect(signals(folder).at(-1)).toEqual({ settled: 1, finished: 1 });
+    expect(place.holding('I can’t resolve this conversation')).toHaveLength(1);
+    expect(place.holding(RESOLVING)).toEqual([NOTICE, NOTICE]);
+  }, 60_000);
 
   test(`${name}: a comment read in the same pass as the COMPLETE reaches no agent, and gets the fixed reply once the discussion is settled`, async () => {
     const { place, folder, t3, watch } = await watched();
@@ -1934,13 +2021,15 @@ for (const { name, make } of PLACES) {
   }, 60_000);
 }
 
-test('a Slack thread kept open once settled asks its agent for no missing reply, and posts none it gives', async () => {
+test('a Slack thread the bot was called into midway stays open once settled: its agent is asked for no missing reply, and a follow-up gets the fixed reply', async () => {
   const slack = new FakeSlack();
   const folder = folderFor();
   const told = new FakeT3();
   const watch = await watchOn({ folder, told, sources: [slack.source(path.join(folder, 'tokens'))] });
   await find(folder, watch);
-  const root = slack.say({ text: MENTION + ' make a logo' });
+  const root = slack.say({ text: 'The page has no logo.' });
+  await find(folder, watch);
+  slack.say({ thread_ts: root, text: MENTION + ' make a logo' });
   await find(folder, watch);
   expect(told.woken).toHaveLength(1);
   slack.say({ thread_ts: root, text: 'clanker COMPLETE' });
@@ -1955,7 +2044,17 @@ test('a Slack thread kept open once settled asks its agent for no missing reply,
   expect(told.woken).toHaveLength(1);
   expect(rows(folder, 'SELECT COUNT(*) AS n FROM comment_reminders')).toEqual([{ n: 0 }]);
   expect(await give(watch, keyOfComment(told), ANSWER)).toEqual({ refused: IN_SETTLED_DISCUSSION });
-  expect(slack.posts).toEqual([]);
+  expect(slack.posts.map((p) => p.text)).toEqual([`🤖: ${RESOLVING}`]);
+  // People talking there is left alone, and a follow-up that mentions the bot gets the fixed reply, not the agent.
+  slack.say({ thread_ts: root, text: 'Thanks, that looks right.' });
+  await find(folder, watch);
+  slack.say({ thread_ts: root, text: MENTION + ' What about the next tab?' });
+  await find(folder, watch);
+  await post(watch);
+  await settleAll(folder, watch);
+  expect(told.woken).toHaveLength(1);
+  expect(slack.posts.map((p) => p.text)).toEqual([`🤖: ${RESOLVING}`, `🤖: ${SETTLED_REPLY}`]);
+  expect(slack.messages.some((m) => m.ts === root)).toBeTrue();
 }, 60_000);
 
 test('a Doc comment the fixed reply reopened is resolved again', async () => {

@@ -7,13 +7,16 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { workflowDirectory, workflowReply } from "../internal/workflows";
 import { name, version } from "../../package.json";
 import {
-  CONFIG_PATH, MACHINE_KEY_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, RetiredMachineSetting, saveStates, saveToken,
+  CONFIG_PATH, RETIRED_MACHINE_KEY_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, RetiredMachineSetting, saveStates, saveToken,
   stateFor, type Config, type Settings,
 } from "../internal/config";
-import { defaultMachineId, loadMachineKey } from "../internal/machine";
+import { deleteRetiredMachineKey, readRetiredMachineKey } from "../internal/machine";
+import { jiveMachine, type JiveMachine } from "../internal/jive-daemon";
 import { serve, type ControlRequest, type Reply } from "../internal/control";
 import { describe, register } from "../internal/folders";
-import { authHeaders, claimSignInRequest, fetchServer, openSignInRequest, registerMachineKey, TokenOfAnotherMachine, TokenRejected } from "../internal/server";
+import {
+  authHeaders, claimSignInRequest, fetchServer, openSignInRequest, SessionEnded, signInClaimSignature, SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected,
+} from "../internal/server";
 import { describeActivity, isQuiet, syncOnce, type Report } from "../internal/sync";
 import { checkSkillToAdd } from "../internal/skill-check";
 import { writeGlobalInstructions } from "../internal/global-instructions";
@@ -131,12 +134,24 @@ if (settings === undefined) {
   process.exit(0);
 }
 const states = loadStates();
-/** This machine's identity on the service, created on the first run (`loadMachineKey`). */
-const machineKey = loadMachineKey(MACHINE_KEY_PATH);
-/** The machine's ID as the service last said it, for log lines; it is renamed on the dashboard, so it is never stored here. */
+/**
+ * This machine's identity on the service: its Jive machine key, which jive-daemon keeps and signs with. Asked for when
+ * the first session starts, not at boot, so a missing or old jive-daemon is reported where a person looks: the sign-in.
+ */
+let machine: JiveMachine | undefined;
+async function machineKey(): Promise<JiveMachine> {
+  machine ??= await jiveMachine(homedir());
+  return machine;
+}
+/**
+ * The machine's ID as the service said it when the session started: for log lines and the skill refinement worker's
+ * label, so people never see the key in its place. A rename on the dashboard reaches it when the next session starts.
+ */
 let machineId: string | undefined;
 
-/** Set while signed in. Everything that talks to the server reads it; signing out clears it. */
+/** The device token a sign-in gave, while signed in: it only starts sessions (`MachineSessionRequest`). */
+let deviceToken: string | undefined;
+/** Set while a session runs: its token, never the device token. Everything that talks to the server reads it; signing out clears it. */
 let session: Config | undefined;
 /** The signed-in config, for code that only runs during a session. */
 function current(): Config {
@@ -160,11 +175,7 @@ const watchers = new Map<string, FSWatcher>();
 async function registerFolders(): Promise<void> {
   const config = current();
   const request = describe(config);
-  const first = registered === "";
-  // The session's first request: binds a token from before machine keys to this key, and says the machine's ID.
-  if (first) machineId = (await registerMachineKey(config, machineKey)).id;
   const folders = await register(config, request);
-  if (first) console.log(`signed in as ${machineId}: the server confirmed the token is this machine's; syncing with ${config.endpoint}`);
   applyPrefs(folders);
   registered = JSON.stringify(request);
 }
@@ -684,36 +695,71 @@ async function poll(): Promise<void> {
 // ── Signing in and out ──────────────────────────────────────────────────────────────────────────────
 
 /**
- * Starts a session with a token just claimed from a sign-in. Registering this machine's folders is the first call
- * that needs the token, so it doubles as the check that the token works: a failure leaves the daemon
- * signed out, not half-running, and the token unsaved.
+ * Starts a session with `token`, the device token (`startMachineSession`): jive-daemon signs the service's challenge
+ * with this machine's key, and the session token that comes back authorizes everything else. With the key skill-sync
+ * 0.32 and 0.33 made still here, the service moves the machine from it to the Jive key, and the file is deleted.
  */
-async function signIn(token: string): Promise<void> {
-  if (session !== undefined) await signOut();
-  tokenOfAnotherMachine = undefined;
-  session = { ...settings!, token, machineKey: machineKey.key };
-  try {
-    await registerFolders();
-  } catch (cause) {
-    session = undefined;
-    throw cause;
+async function beginSession(token: string): Promise<void> {
+  // Set before jive-daemon is asked: a resume that fails because it is not running yet is retried for this token.
+  deviceToken = token;
+  const key = await machineKey();
+  const device: Config = { ...settings!, token, machineKey: key.publicKey };
+  const retiredKey = readRetiredMachineKey(RETIRED_MACHINE_KEY_PATH);
+  const started = await startMachineSession({ config: device, machine: key, retiredKey });
+  if (deviceToken !== token) return;
+  if (retiredKey !== undefined) {
+    deleteRetiredMachineKey(RETIRED_MACHINE_KEY_PATH);
+    console.log(`deleted ${RETIRED_MACHINE_KEY_PATH}: this machine is now named by its Jive machine key`);
   }
-  saveToken(token);
+  machineId = started.id;
+  sessionRefusal = undefined;
+  session = { ...device, token: started.sessionToken };
+  console.log(`signed in as ${machineId}: the server checked this machine's key's signature; syncing with ${device.endpoint}`);
   connect();
   void poll();
 }
 
 /**
- * Starts a session with the token saved by an earlier sign-in. Not checked first, unlike `signIn`: at boot
- * the network may not be up yet, and a failure for that reason must not sign the machine out. The first
- * poll registers, which is when the server says whose token it is: a rejected token signs out there, and
- * one issued to another machine stops the session (`endRefusedSession`).
+ * Starts a session with a token just claimed from a sign-in: a failure leaves the daemon signed out, not half-running,
+ * and the token unsaved.
+ */
+async function signIn(token: string): Promise<void> {
+  if (deviceToken !== undefined) await signOut();
+  tokenOfAnotherMachine = undefined;
+  try {
+    await beginSession(token);
+  } catch (cause) {
+    stopSession();
+    deviceToken = undefined;
+    throw cause;
+  }
+  saveToken(token);
+}
+
+let sessionRetry: ReturnType<typeof setTimeout> | undefined;
+
+/**
+ * Starts a session with the token saved by an earlier sign-in, again and again until one starts: at boot the network
+ * may not be up yet, and a failure for that reason must not sign the machine out. A refused session (`SessionRefused`),
+ * such as a machine with no ID, is asked for again too. A rejected token signs out, and one issued to another machine
+ * stops there (`endRefusedSession`).
  */
 function resume(token: string): void {
-  session = { ...settings!, token, machineKey: machineKey.key };
-  console.log(`resuming as the machine with key ${machineKey.key} with the token in ${TOKEN_PATH}; checking it with ${session.endpoint}`);
-  connect();
-  void poll();
+  const retrying = sessionRetry !== undefined;
+  if (retrying) clearTimeout(sessionRetry);
+  sessionRetry = undefined;
+  if (!retrying) console.log(`resuming with the sign-in in ${TOKEN_PATH}; starting a session with ${settings!.endpoint}`);
+  beginSession(token).catch((cause: unknown) => {
+    if (cause instanceof SessionRefused) {
+      // Such as a machine with no ID: giving it one on the dashboard lifts the refusal, so the daemon keeps asking.
+      if (sessionRefusal !== cause.message) console.error(`${cause.message}; asking again every ${POLL_DISCONNECTED_MS / 1000} seconds`);
+      sessionRefusal = cause.message;
+    } else {
+      if (endRefusedSession(cause)) return;
+      console.error(`could not start a session: ${describeError(cause)}; trying again in ${POLL_DISCONNECTED_MS / 1000} seconds`);
+    }
+    if (deviceToken === token) sessionRetry = setTimeout(() => resume(token), POLL_DISCONNECTED_MS);
+  });
 }
 
 /**
@@ -721,6 +767,8 @@ function resume(token: string): void {
  * machine's is left for that machine's sake. Returns the session that stopped.
  */
 function stopSession(): Config | undefined {
+  if (sessionRetry !== undefined) clearTimeout(sessionRetry);
+  sessionRetry = undefined;
   const config = session;
   if (config === undefined) return undefined;
   session = undefined;
@@ -734,12 +782,17 @@ function stopSession(): Config | undefined {
   return config;
 }
 
-/** Stops syncing and forgets the token, here and in `TOKEN_PATH`. Returns the session that ended. */
-function endSession(): Config | undefined {
-  const config = stopSession();
-  if (config !== undefined) deleteToken();
-  return config;
+/** Stops syncing and forgets the device token, here and in `TOKEN_PATH`. Returns the device token, if signed in. */
+function endSession(): string | undefined {
+  stopSession();
+  const token = deviceToken;
+  deviceToken = undefined;
+  if (token !== undefined) deleteToken();
+  return token;
 }
+
+/** Why the service refused this machine a session (`SessionRefused`), such as a machine with no ID; until a sign-in. */
+let sessionRefusal: string | undefined;
 
 /**
  * Set when the server said the saved token was issued to another machine. The session is stopped and the
@@ -749,7 +802,7 @@ let tokenOfAnotherMachine: TokenOfAnotherMachine | undefined;
 
 /** What to tell a person about a token issued to another machine, and the one command that fixes it. */
 const describeTokenOfAnotherMachine = (cause: TokenOfAnotherMachine): string =>
-  `The token in ${TOKEN_PATH} was issued to "${cause.tokenMachine}", not to this machine's key in ${MACHINE_KEY_PATH}, `
+  `The token in ${TOKEN_PATH} was issued to "${cause.tokenMachine}", not to this computer's Jive machine key, `
   + `most likely copied from it. skill-sync stopped syncing and reporting here so this machine does not write as "${cause.tokenMachine}". `
   + `Run \`skill-sync login\` to sign this machine in as itself. `
   + `Do not run \`skill-sync logout\` here: it would revoke "${cause.tokenMachine}"'s token and sign that machine out.`;
@@ -761,14 +814,24 @@ const describeTokenOfAnotherMachine = (cause: TokenOfAnotherMachine): string =>
  * sign-in may be refused too.
  */
 function endRefusedSession(cause: unknown): boolean {
+  const ours = (token: string) => token === session?.token || token === deviceToken;
+  if (cause instanceof SessionEnded) {
+    if (session?.token !== cause.token || deviceToken === undefined) return true;
+    // A newer session of this sign-in ended this one; the device token still starts another.
+    console.error(`${cause.message}; starting another`);
+    const token = deviceToken;
+    stopSession();
+    resume(token);
+    return true;
+  }
   if (cause instanceof TokenRejected) {
-    if (session?.token !== cause.token) return true;
+    if (!ours(cause.token)) return true;
     endSession();
     console.error(`${cause.message}; signed out and deleted ${TOKEN_PATH}. Run \`skill-sync login\` to sign in again.`);
     return true;
   }
   if (cause instanceof TokenOfAnotherMachine) {
-    if (session?.token !== cause.token) return true;
+    if (!ours(cause.token)) return true;
     stopSession();
     tokenOfAnotherMachine = cause;
     console.error(describeTokenOfAnotherMachine(cause));
@@ -780,15 +843,18 @@ function endRefusedSession(cause: unknown): boolean {
 /** Why a request that needs the server cannot be made: no session, or a token that is another machine's. */
 const signedOutMessage = (): string => tokenOfAnotherMachine !== undefined
   ? describeTokenOfAnotherMachine(tokenOfAnotherMachine)
+  : sessionRefusal !== undefined ? sessionRefusal
   : "this machine is signed out; run `skill-sync login` first";
 
 /** Revokes the token on the server, forgets it, and stops syncing. Returns whether the revoke succeeded. */
 async function signOut(): Promise<boolean> {
-  const config = endSession();
-  if (config === undefined) return false;
-  // Revoked, not just forgotten: a token copied while it was live would otherwise keep working.
+  const token = endSession();
+  sessionRefusal = undefined;
+  if (token === undefined) return false;
+  // Revoked, not just forgotten: a token copied while it was live would otherwise keep working. The device token
+  // revokes itself, and every session it started with it, so this works while no session runs.
   // A token the server already rejects is as revoked as it can be.
-  const revoked = await fetchServer(config, "/cli/token", { method: "DELETE" })
+  const revoked = await fetchServer({ ...settings!, token, machineKey: machine?.publicKey ?? "" }, "/cli/token", { method: "DELETE" })
     .then((response) => response.ok, (cause: unknown) => cause instanceof TokenRejected);
   console.log(`signed out${revoked ? "" : " (the server could not be reached to revoke the token)"}`);
   return revoked;
@@ -811,11 +877,16 @@ function login(reply: Reply, requestedId: string | null): void {
     loginInProgress = false;
     reply.send({ type: "error", message });
   };
-  openSignInRequest({ endpoint: settings!.endpoint, key: machineKey.key, id: requestedId ?? defaultMachineId() }).then(
-    ({ url, claimSecret, expiresAt }) => {
+  const opened = machineKey().then(async (key) => {
+    const request = await openSignInRequest({ endpoint: settings!.endpoint, key: key.publicKey, ...(requestedId === null ? {} : { id: requestedId }) });
+    // One signature serves every claim of this request: it signs the request's secret, which never changes.
+    return { ...request, signature: await signInClaimSignature({ machine: key, claimSecret: request.claimSecret }) };
+  });
+  opened.then(
+    ({ url, claimSecret, expiresAt, signature }) => {
       reply.send({ type: "open", url });
       const claim = (): void => {
-        claimSignInRequest({ endpoint: settings!.endpoint, claimSecret, machineKey }).then(
+        claimSignInRequest({ endpoint: settings!.endpoint, claimSecret, signature }).then(
           (answer) => {
             if (answer.state === "pending") return void setTimeout(claim, SIGN_IN_CLAIM_MS);
             if (answer.state === "expired") return fail("the sign-in expired before it was approved; run `skill-sync login` again");
@@ -949,7 +1020,7 @@ startSkillRefinement({
   home: homedir(),
   settingsFile: CONFIG_PATH,
   managed: managedDaemon({
-    home: homedir(), machine: machineKey.key, signal: new AbortController().signal,
+    home: homedir(), machineId: () => machineId, signal: new AbortController().signal,
     skillSync: async (path, init) => {
       if (session === undefined) throw new Error(signedOutMessage());
       return await fetchServer(session, path, init);
@@ -988,4 +1059,4 @@ void currentPrWatch.then((prWatch) => {
 });
 const savedToken = loadToken();
 if (savedToken !== undefined) resume(savedToken);
-else console.log(`skill-sync daemon for the machine with key ${machineKey.key}; waiting for \`skill-sync login\``);
+else console.log("skill-sync daemon: waiting for `skill-sync login --id <id>`");

@@ -8,13 +8,15 @@
 
 export { invalidPathReason, isValidPath } from "./internal/path";
 export {
-  DAEMON_VERSION_HEADER, DISCORD_BOT_PERMISSIONS, MACHINE_ID_RULE, MACHINE_KEY_HEADER, MACHINE_MISMATCH_STATUS, UPGRADE_REQUIRED_ERROR, UPGRADE_REQUIRED_STATUS,
-  discordInviteLink, formatWorkflowId, isDiscordBotToken, isMachineId, isMachineKey, isSlackTokens, isSkillName, isWorkflowSlug, machineKeyMessage,
+  DAEMON_VERSION_HEADER, DISCORD_BOT_PERMISSIONS, MACHINE_ID_RULE, MACHINE_KEY_HEADER, MACHINE_MISMATCH_STATUS, MACHINE_NEEDS_ID_ERROR, SESSION_ENDED_ERROR,
+  UPGRADE_REQUIRED_ERROR, UPGRADE_REQUIRED_STATUS,
+  discordInviteLink, formatWorkflowId, isDiscordBotToken, isMachineId, isMachineKey, isRetiredMachineKey, isSlackTokens, isSkillName, isWorkflowSlug,
+  jiveSignedMessage, machineSessionMessage,
   parseWorkflowId, signInClaimMessage, skillOf, slugOf,
 } from "./internal/wire";
 export type {
   AccountIdentity, AccountKey, AccountLimits, AccountUsage, AccountView, MachineAccountReading, MachineAccountView, AddSkillResponse, DaemonMessage, DiscordBot, DiscordBotTokenNotDelivered, SlackBot, SlackTokens, SlackTokensNotDelivered, LocalUse, LocalUseTotal, Money, SessionUse, UsageWindow, DashboardMessage, FileHash, FolderPrefs, FolderState, FolderView, FoldersRequest, FoldersResponse,
-  HubToDaemon, ListedSkill, ListFilesResponse, ListSkillsResponse, LocalSkill, MachineKeyRegistered, MachineKeyRegistration, MachineMismatch, MachineRenameRefused, MachineView,
-  PutFileRequest, RemoteFile, SignInClaim, SignInClaimRequest, SignInRequest, SignInRequestCreated, WorkflowAddress,
+  HubToDaemon, ListedSkill, ListFilesResponse, ListSkillsResponse, LocalSkill, MachineMismatch, MachineRenameRefused, MachineView,
+  MachineSession, MachineSessionRequest, PutFileRequest, RemoteFile, SessionChallenge, SignInClaim, SignInClaimRequest, SignInRequest, SignInRequestCreated, WorkflowAddress,
   LimitChange, LimitName, MachineRefinement, Refinement, RefinementPageData, SkillView, Snapshot, SyncedSkill,
 } from "./internal/wire";

@@ -9,9 +9,13 @@ type TurnInput = Parameters<Managed['workOnce']>[0];
 /** One request to skill-sync's service, signed in as this machine: the managed steps read and install the synced skills through it. */
 export type SkillSyncServiceRequest = Parameters<typeof runManagedTurn>[0]['skillSync'];
 
-export const managedDaemon = ({ home, machine, signal, skillSync }: {
+export const managedDaemon = ({ home, machineId, signal, skillSync }: {
   readonly home: string;
-  readonly machine: string;
+  /**
+   * This machine's ID while it is signed in: the label the workflow platform shows for the worker ("run by <label>").
+   * People see it there, so it is the ID and never the machine's key.
+   */
+  readonly machineId: () => string | undefined;
   readonly signal: AbortSignal;
   readonly skillSync: SkillSyncServiceRequest;
 }): Managed => {
@@ -26,8 +30,10 @@ export const managedDaemon = ({ home, machine, signal, skillSync }: {
     },
     workOnce: async ({ deployment, token, filesForRun, config, writer }: TurnInput) => {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
+      const worker = machineId();
+      if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
       return run({
-        deployment, token, filesForRun, worker: machine, request: managedDeploymentFetch,
+        deployment, token, filesForRun, worker, request: managedDeploymentFetch,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
         jev: { apiKey: config.typesafeApiKey, model: config.jevModel },

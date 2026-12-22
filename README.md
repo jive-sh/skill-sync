@@ -16,7 +16,7 @@ stays signed in through restarts, reboots and upgrades until you run `skill-sync
 token.
 
 ```
-skill-sync login     sign this machine in with your passkey; the daemon starts syncing (--id <id> names a new machine)
+skill-sync login     sign this machine in with your passkey; the daemon starts syncing (--id <id>, required the first time, names it)
 skill-sync logout    revoke this machine's token and stop syncing
 skill-sync list      list the skills that sync, as the server holds them (needs a sign-in)
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
@@ -53,34 +53,49 @@ dashboard.
 
 Each machine has a key and an ID:
 
-- **Key**: the daemon creates an Ed25519 key pair on its first run and keeps the private half in
-  `~/.jive/skill-sync-machine-key.pem`, readable only by your user. The public half is the machine's permanent
-  identity. The service stores everything about a machine (its folders, edits, account readings, workflow access)
-  under its key.
+- **Key**: the computer's Jive machine key, which [jive-daemon](https://github.com/jive-sh/jive) keeps in the Secure
+  Enclave on a Mac, in a TPM on Linux, and otherwise in a file only your user can read. The private half never leaves
+  jive-daemon. The skill-sync daemon asks jive-daemon for the public half and for signatures over its socket,
+  `~/.jive/jive-daemon.sock`, and jive-daemon signs only for the installed skill-sync daemon. The public half is the
+  machine's permanent identity: the service stores everything about a machine (its folders, edits, account
+  readings, workflow access) under it. People never see it.
 - **ID**: the machine's only name, such as `panda`: lowercase letters and digits in words joined by single hyphens,
   at most 63 characters. The service maps each key to one ID, and no two machines share an ID. You change it on the
   dashboard; a taken or invalid ID is refused there with the reason. Because nothing is stored under the ID, a rename
-  changes nothing else.
+  changes nothing else. The dashboard, the refinement tab and the workflow platform's "run by" label all show the ID.
 
-`skill-sync login` registers the key. A machine the service does not know asks for its hostname as its ID, or for
-`skill-sync login --id <id>`; if that ID is taken, the sign-in is refused and says so. A machine the service already
-knows keeps its ID. The daemon proves it holds the key when it collects its token, and names the key on every request.
+The skill-sync daemon needs jive-daemon 0.30.0 or later. When jive-daemon is not running, or is too old to answer, the
+daemon does not sign in and logs that you should run `jive upgrade`, which installs and starts the current jive-daemon.
+
+**Signing in.** The first `skill-sync login` on a computer needs `--id <id>`. Without one, or with an invalid ID or one
+another machine has, the sign-in is refused with the reason. A machine the service already knows keeps its ID, and
+`--id` is ignored. The sign-in gives the daemon a device token, kept in `~/.jive/skill-sync-token.json`, which can do
+one thing: start a session.
+
+**Sessions.** Each time the daemon starts, it asks the service for a one-time challenge with its device token, has
+jive-daemon sign it with the machine key, and sends back the signature. The service checks the signature against the
+key the device token was issued to and answers with a session token, which the daemon keeps only in memory and sends
+on every other request. A new session ends the device token's earlier one, and a daemon whose session ended starts
+another. A copied token file is therefore useless without the computer's key.
 
 A workflow's ID is `<machine ID>.<workflow>`, such as `panda.pr-watch`: the machine's ID, a dot, then the
 workflow's name in lowercase words joined by hyphens. That is the ID the dashboard, the MCP tools and the MCP client
 permissions show and take. The service turns the machine ID into the machine's key, stores `(key, workflow)`, and
 sends each request over that key's connection, so a rename never moves access to another machine.
 
-**Upgrading from a version before machine keys** (0.32.0). Nothing older is accepted:
+**Upgrading from 0.32 or 0.33.** Those versions made their own Ed25519 key in `~/.jive/skill-sync-machine-key.pem`.
 
-- The service refuses a daemon that predates machine keys with HTTP 426 and `run skill-sync upgrade`. Daemons
-  upgrade themselves within 5 minutes.
+- The service refuses a daemon older than 0.34.0 with HTTP 426 and `run skill-sync upgrade`. Daemons upgrade
+  themselves within 5 minutes.
+- On its first session, an upgraded daemon signs the challenge with both keys. The service moves the machine, with
+  everything stored under it, from the old key to the Jive machine key, and the daemon then deletes the `.pem` file.
+  Nothing makes that file any more.
+- A machine that never had an ID of its own (its ID was made up as `machine-<n>` when keys arrived) shows "No ID" on
+  the dashboard, and its sessions are refused until you run `skill-sync login --id <id>` on it or give it an ID on the
+  dashboard.
 - A daemon whose `~/.jive/skill-sync.jsonc` still has `"machine"` does not start. It logs
   `… still has "machine": "<name>" … delete the "machine" line from <file>`, checks the file every 10 seconds, and
   starts once the line is gone.
-- A machine signed in before keys keeps its token. On its first start after the upgrade the daemon binds that token to
-  its new key, and the service moves everything it held under the old name to the key. Each machine's ID was set
-  from the name the dashboard showed for it, made a valid ID (`Panda` became `panda`), else from its old name.
 
 ## Adding a skill from an agent
 
@@ -1335,15 +1350,15 @@ file is the only source of the order. A machine with no such account gets none w
 step: the comment watch still finds, delivers and posts, and Find lesson and skill refinement wait for a subscription. The daemon reads it when it starts, and the comment watch whenever it starts again
 on a watch command. A subscription whose CLI is not installed is left out; a key misspelled or an entry missing a field
 is refused, and the comment watch and skill refinement say why.
-`~/.jive/skill-sync-token.json` holds this machine's token while it is signed in. It is an ordinary file,
+`~/.jive/skill-sync-token.json` holds this machine's device token, which only starts sessions, while it is signed in. It is an ordinary file,
 so anything that can read your home directory can copy the token; signing out, or the server rejecting the
 token, deletes it.
 
 Each token is issued to one machine key, and the server records everything sent with it (folders, edits, account
-readings) as that machine's. A token copied onto another computer without its key file, as when you copy part of
-your home folder to a new one, is refused there: the server answers that the token belongs to the machine it was issued to, and that
+readings) as that machine's. A token copied onto another computer, as when you copy part of
+your home folder to a new one, is refused there, since that computer's Jive machine key is not the one it was issued to: the server answers that the token belongs to the machine it was issued to, and that
 computer's daemon stops syncing and reporting, logs which machine the token belongs to, and answers `list`,
-`add` and `logout` with the same explanation. Run `skill-sync login` on it to sign it in as itself. Do not run
+`add` and `logout` with the same explanation. Run `skill-sync login --id <id>` on it to sign it in as itself. Do not run
 `skill-sync logout` there: it would revoke the other machine's token. The daemon refuses to, and so does the
 server. The CLI reaches the daemon over `~/.jive/skill-sync.sock` (a named pipe on Windows),
 which only your user can open.

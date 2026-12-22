@@ -22,13 +22,13 @@ export function settingsPath(home: string): string {
 export const CONFIG_PATH = settingsPath(JIVE_HOME);
 const STATE_PATH = join(JIVE_HOME, "skill-sync-state.json");
 /**
- * The sync token, written at sign-in so the daemon is still signed in after a restart, a reboot or an
- * upgrade. An ordinary file: anything that can read the home directory can copy the token, and the
- * dashboard can revoke it.
+ * The device token, written at sign-in so the daemon is still signed in after a restart, a reboot or an
+ * upgrade. An ordinary file that anything reading the home directory can copy, but by itself it only starts a session,
+ * which takes this computer's Jive machine key to sign (`MachineSessionRequest`); the dashboard can revoke it.
  */
 export const TOKEN_PATH = join(JIVE_HOME, "skill-sync-token.json");
-/** This machine's key (`loadMachineKey`): the private half of its identity, readable only by this user. */
-export const MACHINE_KEY_PATH = join(JIVE_HOME, "skill-sync-machine-key.pem");
+/** Where skill-sync 0.32 and 0.33 kept the key they made (`readRetiredMachineKey`); deleted once the machine moved to its Jive machine key. */
+export const RETIRED_MACHINE_KEY_PATH = join(JIVE_HOME, "skill-sync-machine-key.pem");
 /**
  * How the CLI reaches the running daemon: a Unix socket in `~/.jive/`, or a named pipe on Windows. Only
  * this user can open either, which is what lets the CLI hand the daemon work that involves the token.
@@ -54,7 +54,7 @@ export interface Settings {
   readonly exclude: ReadonlyArray<string>;
 }
 
-/** Settings plus the token, which the daemon has once signed in, and the machine key every request names (`MACHINE_KEY_HEADER`). */
+/** Settings plus the session token, which the daemon has once a session started, and the machine key every request names (`MACHINE_KEY_HEADER`). */
 export interface Config extends Settings {
   readonly token: string;
   readonly machineKey: string;

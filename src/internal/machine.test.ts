@@ -1,26 +1,52 @@
 import { expect, test } from "bun:test";
-import { createPublicKey, verify } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadMachineKey } from "./machine";
-import { formatWorkflowId, isMachineId, isMachineKey, parseWorkflowId } from "./wire";
+import { deleteRetiredMachineKey, readRetiredMachineKey } from "./machine";
+import { formatWorkflowId, isMachineId, isMachineKey, isRetiredMachineKey, parseWorkflowId } from "./wire";
 
 const temporary = (): string => mkdtempSync(join(tmpdir(), "skill-sync-machine-"));
 
-test("the machine key is created once, readable only by its user, and signs with the public key it names", () => {
+test("a Jive machine key is the raw P-256 point in base64url; the retired Ed25519 key is not one", () => {
+  const { publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const raw = publicKey.export({ format: "der", type: "spki" }).subarray(-65).toString("base64url");
+  expect(raw).toHaveLength(87);
+  expect(isMachineKey(raw)).toBe(true);
+  const retired = generateKeyPairSync("ed25519").publicKey.export({ format: "jwk" }).x as string;
+  expect(isMachineKey(retired)).toBe(false);
+  expect(isRetiredMachineKey(retired)).toBe(true);
+  expect(isRetiredMachineKey(raw)).toBe(false);
+});
+
+test("the retired key is read from its file, signs with the key it names, and is deleted", () => {
   const home = temporary();
   try {
     const file = join(home, ".jive", "skill-sync-machine-key.pem");
-    const created = loadMachineKey(file);
-    expect(isMachineKey(created.key)).toBe(true);
-    if (process.platform !== "win32") expect(statSync(file).mode & 0o777).toBe(0o600);
-    const reloaded = loadMachineKey(file);
-    expect(reloaded.key).toBe(created.key);
-    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: created.key }, format: "jwk" });
-    const signature = Buffer.from(reloaded.sign("skill-sync sign-in claim\nsecret"), "base64url");
-    expect(verify(null, Buffer.from("skill-sync sign-in claim\nsecret"), publicKey, signature)).toBe(true);
-    expect(verify(null, Buffer.from("skill-sync sign-in claim\nother"), publicKey, signature)).toBe(false);
+    expect(readRetiredMachineKey(file)).toBeUndefined();
+    mkdirSync(join(home, ".jive"));
+    const { privateKey } = generateKeyPairSync("ed25519");
+    writeFileSync(file, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 });
+    const retired = readRetiredMachineKey(file);
+    if (retired === undefined) throw new Error("the retired key was not read");
+    expect(isRetiredMachineKey(retired.key)).toBe(true);
+    const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: retired.key }, format: "jwk" });
+    const signature = Buffer.from(retired.sign("skill-sync session\nchallenge"), "base64url");
+    expect(verify(null, Buffer.from("skill-sync session\nchallenge"), publicKey, signature)).toBe(true);
+    expect(verify(null, Buffer.from("skill-sync session\nother"), publicKey, signature)).toBe(false);
+    deleteRetiredMachineKey(file);
+    expect(existsSync(file)).toBe(false);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a key file that is not Ed25519 is no retired key", () => {
+  const home = temporary();
+  try {
+    const file = join(home, "key.pem");
+    writeFileSync(file, generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "pem", type: "pkcs8" }));
+    expect(readRetiredMachineKey(file)).toBeUndefined();
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

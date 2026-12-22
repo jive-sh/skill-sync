@@ -48,16 +48,20 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
   const { grants, server } = await startGrantingDaemon(jive);
   const requests: unknown[] = [];
   const offered: string[] = [];
+  const labels: string[] = [];
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[url, init]: Parameters<typeof fetch>) => {
     const body = JSON.parse(String(init?.body));
     requests.push({
       url: String(url), rpc: body.path, authorization: new Headers(init?.headers).get('authorization'),
     });
-    if (body.path === 'workers:take') offered.push(...body.args[0].steps.map((step: { workflow: string }) => step.workflow));
+    if (body.path === 'workers:take') {
+      offered.push(...body.args[0].steps.map((step: { workflow: string }) => step.workflow));
+      labels.push(body.args[0].worker);
+    }
     return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
   }) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const result = await worker.workOnce({
       deployment: grant.deployment,
@@ -78,11 +82,40 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     expect(grants).toEqual(Array.from({ length: 3 }, () => ({
       _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
     })));
+    // The platform shows this label as "run by <label>", so it is the machine's ID and never its key.
+    expect(labels).toEqual(['fixture-machine']);
   } finally {
     rpc.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmdirSync(jive);
     rmdirSync(home);
+  }
+});
+
+test.skipIf(process.platform === 'win32')('a signed-out machine takes no step, since it has no ID to work under', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const { server } = await startGrantingDaemon(jive);
+  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (..._request: Parameters<typeof fetch>): Promise<Response> => {
+    throw new Error('a signed-out machine reached the deployment');
+  }) as typeof fetch);
+  try {
+    const worker = managedDaemon({ home, machineId: () => undefined, signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const grant = await worker.connect();
+    const failure = await worker.workOnce({
+      deployment: grant.deployment,
+      token: grant.workToken,
+      filesForRun: () => { throw new Error('the fixture has no claimed run'); },
+      config: turnConfig(home),
+      writer: unusedWriter,
+    }).then(() => 'the turn succeeded', (error: Error) => error.message);
+    expect(failure).toBe('this machine is not signed in to skill-sync, so it has no ID to work under');
+    expect(rpc).not.toHaveBeenCalled();
+  } finally {
+    rpc.mockRestore();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -95,7 +128,7 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (..._request: Parameters<typeof fetch>) =>
     new Response('<html>upstream proxy page fixture.work.1</html>', { status: 502 })) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const failure = await worker.workOnce({
       deployment: grant.deployment,
@@ -127,7 +160,7 @@ test.skipIf(process.platform === 'win32')("the organization's refusal of a take 
     }, { status: 560 });
   }) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machine: 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const failure = await worker.workOnce({
       deployment: grant.deployment,

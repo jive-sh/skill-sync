@@ -20,7 +20,7 @@ import type { ListedSkill } from "./wire";
  */
 
 export type ControlRequest =
-  /** `id` is the ID to ask for when the service does not know this machine's key yet; null asks for the hostname. */
+  /** `id` is the ID to ask for when the service does not know this machine's key yet, or knows it with no ID; null for a machine that has one, and the service refuses it for any other. */
   | { readonly type: "login"; readonly id: string | null }
   | { readonly type: "logout" }
   /** The synced list, which the daemon fetches from the server with its token. */

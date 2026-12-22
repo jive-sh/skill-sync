@@ -37,10 +37,25 @@ export interface PutFileRequest {
 }
 
 /**
- * A machine's permanent identity: the public half of the Ed25519 key its daemon creates on first run, as its raw 32
- * bytes in unpadded base64url. Everything the service stores about a machine is stored under this key.
+ * A machine's permanent identity: the public half of its Jive machine key, which jive-daemon keeps in the Secure
+ * Enclave on a Mac, a TPM on Linux, else an owner-only file, and hands out with its `DescribeMachine` request. It is
+ * base64url of the raw uncompressed P-256 point, 65 bytes whose first is 0x04, so 87 characters starting with `B`.
+ * Everything the service stores about a machine is stored under this key. People never see it: they see the ID.
  */
-export const isMachineKey = (value: string): boolean => /^[A-Za-z0-9_-]{43}$/.test(value);
+export const isMachineKey = (value: string): boolean => /^B[A-Za-z0-9_-]{86}$/.test(value);
+
+/**
+ * The key skill-sync 0.32 and 0.33 made for themselves: an Ed25519 public key, 32 bytes in base64url. A machine still
+ * stored under one moves to its Jive machine key the first time an upgraded daemon starts a session, proving both.
+ */
+export const isRetiredMachineKey = (value: string): boolean => /^[A-Za-z0-9_-]{43}$/.test(value);
+
+/**
+ * What jive-daemon's `SignAsMachine` signs for skill-sync when asked to sign `message`: jive's `programSignedMessage`,
+ * which keeps the signature from counting for Jive or any other program. The service checks every machine signature
+ * over this text.
+ */
+export const jiveSignedMessage = (message: string): string => `jive-program-signature\nskill-sync\n${message}`;
 
 /** What a machine ID may be, in words, for every error that refuses one. */
 export const MACHINE_ID_RULE = "lowercase letters and digits in words joined by single hyphens, at most 63 characters";
@@ -74,13 +89,15 @@ export function parseWorkflowId(id: string): WorkflowAddress | undefined {
 
 /**
  * `POST /cli/sign-in-requests`: a request to sign this machine in, approved with the passkey on the page at `url`,
- * from this computer or any other. `key` is the machine's key; `id` is the ID it asks for when the service does not
- * know the key yet (a machine already known keeps its ID). The daemon keeps `claimSecret` in memory and claims the
- * request with it (`SignInClaimRequest`); `url` carries only the request's id, so whoever sees the page cannot claim it.
+ * from this computer or any other. `key` is the machine's key. `id` is the ID the person chose with
+ * `skill-sync login --id`: required when the service does not know the key yet, or knows it without an ID, and
+ * refused when invalid or another machine's. A machine the service knows by an ID keeps it, so `id` may be left out.
+ * The daemon keeps `claimSecret` in memory and claims the request with it (`SignInClaimRequest`); `url` carries only
+ * the request's id, so whoever sees the page cannot claim it.
  */
 export interface SignInRequest {
   readonly key: string;
-  readonly id: string;
+  readonly id?: string;
 }
 export interface SignInRequestCreated {
   readonly url: string;
@@ -89,9 +106,9 @@ export interface SignInRequestCreated {
 }
 
 /**
- * `POST /cli/sign-in-requests/claim`. `signature` is the machine key's Ed25519 signature of `signInClaimMessage`, in
- * unpadded base64url: only the daemon holding the key's private half can collect the token, and each signature names
- * one request's secret, so it cannot be replayed on another.
+ * `POST /cli/sign-in-requests/claim`. `signature` is the machine key's signature of `jiveSignedMessage(signInClaimMessage)`,
+ * from jive-daemon: only the machine holding the key can collect the token, and each signature names one request's
+ * secret, which the service made, so it cannot be replayed on another.
  */
 export interface SignInClaimRequest {
   readonly claimSecret: string;
@@ -109,30 +126,55 @@ export type SignInClaim =
   | { readonly state: "refused"; readonly reason: string };
 
 /**
- * `POST /cli/machine-key`, with the token: binds a token issued before machines had keys to this machine's key, and
- * moves everything the service holds under the machine's old name to that key. `signature` signs `machineKeyMessage`
- * with the key. A token already bound to this key is answered the same way, so a daemon sends it on every start.
+ * A session: what a daemon's requests carry between its start and its end. The token a sign-in gives (the device
+ * token, kept in `~/.jive/skill-sync-token.json`) does nothing by itself but start one. To start one, the daemon asks
+ * for a challenge with the device token (`POST /cli/session-challenges`, answered with `SessionChallenge`), has
+ * jive-daemon sign `jiveSignedMessage(machineSessionMessage(challenge))` with the machine key, and sends the signature
+ * (`POST /cli/sessions`, `MachineSessionRequest`). The answer's `sessionToken` lives only in the daemon's memory and
+ * authorizes every other request. So a copied token file is useless on any computer but the one whose key signed it
+ * in, and each session proves the key again. Starting a session ends the device token's earlier one.
  */
-export interface MachineKeyRegistration {
-  readonly key: string;
+export interface SessionChallenge {
+  /** Good once, for minutes. */
+  readonly challenge: string;
+}
+export const machineSessionMessage = (challenge: string): string => `skill-sync session\n${challenge}`;
+export interface MachineSessionRequest {
+  readonly challenge: string;
   readonly signature: string;
+  /**
+   * The key skill-sync 0.32 and 0.33 made (`isRetiredMachineKey`), while it is on this computer, and its Ed25519
+   * signature of `machineSessionMessage(challenge)`. When the device token's machine is stored under that key, the
+   * service moves the machine and everything stored under it to the Jive machine key; the daemon then deletes it.
+   */
+  readonly retiredKey?: { readonly key: string; readonly signature: string };
 }
-export const machineKeyMessage = (token: string): string => `skill-sync machine key\n${token}`;
-export interface MachineKeyRegistered {
+export interface MachineSession {
   readonly id: string;
+  readonly sessionToken: string;
 }
+
+/**
+ * The `error` of a 401 for a session token the service no longer holds, because a newer session of the same sign-in
+ * started. The device token still works: the daemon starts another session. Every other 401 means the sign-in itself
+ * was revoked or never existed.
+ */
+export const SESSION_ENDED_ERROR = "this session ended: start another with the device token";
 
 /**
  * The header every daemon request names its machine key in. The service names a machine only from its token's row,
  * and refuses a request whose header names another key (`MachineMismatch`), so a token copied from one machine onto
- * another cannot write as the first. A request without it comes from a daemon that predates machine keys, and is
- * refused with `UPGRADE_REQUIRED_STATUS`.
+ * another cannot write as the first. A request without it, or naming a key that is not a Jive machine key, comes
+ * from a daemon older than this one, and is refused with `UPGRADE_REQUIRED_STATUS`.
  */
 export const MACHINE_KEY_HEADER = "x-skill-sync-machine-key";
 
-/** The status, and the error, that refuse a daemon from before machine keys. */
+/** The status, and the error, that refuse a daemon that predates Jive machine keys. */
 export const UPGRADE_REQUIRED_STATUS = 426;
-export const UPGRADE_REQUIRED_ERROR = "this skill-sync predates machine keys and is no longer accepted: run `skill-sync upgrade`";
+export const UPGRADE_REQUIRED_ERROR = "this skill-sync predates Jive machine keys and is no longer accepted: run `skill-sync upgrade`";
+
+/** The 409 `error` for a machine the service knows without an ID: one invented for it was taken away. */
+export const MACHINE_NEEDS_ID_ERROR = `this computer has no ID: sign in with \`skill-sync login --id <id>\`, where the ID is ${MACHINE_ID_RULE}`;
 
 /**
  * The service's answer, with status 403, to a request whose `MACHINE_KEY_HEADER` is not the key its token was
@@ -489,8 +531,11 @@ export interface FolderView {
 export interface MachineView {
   /** The machine's key (`isMachineKey`): it identifies the machine and never changes. */
   readonly key: string;
-  /** The machine's ID (`isMachineId`), its only name, which the dashboard renames. */
-  readonly id: string;
+  /**
+   * The machine's ID (`isMachineId`), its only name, which the dashboard renames. Null for a machine known only
+   * from before machine IDs whose ID was invented for it: it has none until a person picks one.
+   */
+  readonly id: string | null;
   /** True while this machine's daemon holds a connection to the hub. */
   readonly online: boolean;
   /** The version its connected daemon runs; null while offline, or when the daemon is too old to say. */
@@ -516,8 +561,12 @@ export interface Snapshot {
   readonly version: string;
   /** The `latest` version of this package on npm, which every daemon upgrades to; null if npm could not be reached. */
   readonly publishedVersion: string | null;
-  /** The ID of every machine key that appears anywhere in the snapshot, including the machine each file was last edited on. */
-  readonly machineIds: Readonly<Record<string, string>>;
+  /**
+   * The ID of every machine key that appears anywhere in the snapshot, including the machine each file was last edited
+   * on; null for a machine with no ID (`MachineView.id`). Every name the dashboard shows for a machine comes from here
+   * or `MachineView.id`, never from its key.
+   */
+  readonly machineIds: Readonly<Record<string, string | null>>;
   readonly skills: ReadonlyArray<SyncedSkill>;
   readonly machines: ReadonlyArray<MachineView>;
   readonly accounts: ReadonlyArray<AccountView>;

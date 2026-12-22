@@ -368,8 +368,8 @@ async function reportRefinement(): Promise<void> {
   }
   let text = JSON.stringify({ type: "refinement", refinement: state } satisfies DaemonMessage);
   if (text.length > MAX_REFINEMENT_MESSAGE_BYTES) {
-    console.error(`skill refinement: its figures are ${text.length} bytes, over the hub's limit; sending its state without them`);
-    text = JSON.stringify({ type: "refinement", refinement: { state: "notRunning", reason: `its figures (${text.length} bytes) are too big to send` } } satisfies DaemonMessage);
+    console.error(`skill refinement: its report for the dashboard is ${text.length} bytes, over the hub's limit; sending only that it is too big`);
+    text = JSON.stringify({ type: "refinement", refinement: { state: "notRunning", reason: `its report for the dashboard (${text.length} bytes) is too big to send` } } satisfies DaemonMessage);
   }
   if (text === reportedRefinement || socket === undefined) return;
   socket.send(text);

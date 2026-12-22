@@ -37,6 +37,7 @@ import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machine
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
 import { skillRefinementPlatform } from './platform';
+import { thinQueueHistory } from './queue-history';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type AddToSynced, type SyncedNames, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from '../jev/interface';
 import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './workflow/skill-refinement';
@@ -219,6 +220,15 @@ export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'synce
 
 /** The window of each workflow's figures, as the platform's dashboard states it. */
 const FIGURES_HOURS = 24;
+/**
+ * The most the queue history may take of the report the hub gets, whose limit is 900 kB (`MAX_REFINEMENT_MESSAGE_BYTES`):
+ * the rest (the workflows, their figures and runs) was about 35 kB on 2026-12-22.
+ */
+const QUEUE_HISTORY_BUDGET_BYTES = 400_000;
+
+/** The platform's view with its queue history thinned to fit the hub (`thinQueueHistory`); a minute is the finest slot. */
+const thinnedView = <View extends { readonly queueHistory: ReadonlyArray<{ readonly at: number; readonly workflow: string; readonly bucket: string; readonly tasks: number }> }>(view: View): View =>
+  ({ ...view, queueHistory: thinQueueHistory(view.queueHistory, { budgetBytes: QUEUE_HISTORY_BUDGET_BYTES, firstSlotSeconds: 60 }) });
 /** A runner whose heartbeat is older than this is gone, whatever its process does now. */
 const RUNNER_HEARTBEAT_STALE_MS = 60_000;
 /** How long the managed worker waits after a failed connect, and after a turn with nothing to send or work on. */
@@ -451,7 +461,7 @@ export const startSkillRefinement = async (input: {
         if (read !== null) figures[d.name] = read;
       }
       return {
-        view: await Effect.runPromise(platform.view({ now, top: WORKFLOW })),
+        view: thinnedView(await Effect.runPromise(platform.view({ now, top: WORKFLOW }))),
         runsNow: runsNow({ declared, unfinished, newest, claims: claimsCounting(await Effect.runPromise(platform.storage.claims.openAgentClaims()), new Set(unfinished.map((u) => u.run))) }),
         cpu: { limit: os.cpus().length, use: null },
         figures,

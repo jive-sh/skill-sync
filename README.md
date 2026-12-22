@@ -392,7 +392,7 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 
 ## Comment watch
 
-See [PR Watch](docs/pr-watch.md) for review requests, intake channels and [opening threads for existing requests](docs/pr-watch.md#open-threads-for-existing-review-requests).
+[PR Watch](docs/pr-watch.md) is a separate workflow for review requests, intake channels and [opening threads for existing requests](docs/pr-watch.md#open-threads-for-existing-review-requests). The daemon starts each one on its own, and an agent reaches PR Watch only [over MCP](#connect-a-workflow-client-over-mcp).
 
 Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
 somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it to the assigned agent
@@ -464,13 +464,15 @@ daemon never deletes it.
   added, even before the watch first saw the discussion. The rule reads only the discussion's posts and reactions as
   they are now, so every read gives the same answer. The watch never adds a ✅ of its own and accepts a signal from any
   person. **Comment watch › Settle plan** settles each discussion once, however many signals it gets and however often
-  a run is retried.
-  - **Discord:** the bot posts “Marked as done. Resolving conversation…” in its own public thread and waits at least
-    five seconds. If the conversation is still settled, the bot archives and permanently deletes the thread and its
-    replies, then deletes the channel message that started it. If either management permission is missing at the
-    outset, the bot explains what’s missing once and leaves the conversation open. After granting both permissions,
-    send a new `clanker COMPLETE` in the thread.
-  - **Slack:** the discussion is marked settled in the watch's records and the thread stays open for replies.
+  a run is retried. On every source it first posts “🤖: Marked as done. Resolving conversation…” in the discussion, once,
+  even after a retry or a restart. Then the source settles the discussion in its own way:
+  - **Discord:** the bot waits at least five seconds after that notice in its own public thread. If the conversation is
+    still settled, the bot archives and permanently deletes the thread and its replies, then deletes the channel message
+    that started it.
+  - **Slack:** the watch waits at least five seconds after the notice, then permanently deletes the thread's replies and
+    the message that started it. It leaves the thread open if someone posts, edits or deletes a message there after the
+    signal, or takes the signal back. A thread the bot was called into midway belongs to the people in it, so it is only
+    marked settled in the watch's records.
   - **GitHub:** a review thread is resolved; a comment in the pull request's own conversation, which GitHub can't
     resolve, is marked settled. The pull request stays open. That conversation is the whole pull request, so a later
     comment there starts a new discussion and gets no fixed reply.
@@ -479,6 +481,15 @@ daemon never deletes it.
   - **Confluence:** an inline comment is resolved; a footer discussion is marked settled, and so is an inline comment
     on an unpublished draft. A ✅ settles nothing yet: the reaction query tells only whether this account reacted,
     and it counts once that query is shown to give how many people did. `clanker COMPLETE` always works.
+- **A missing permission is said in the discussion, on every source.** The watch posts one notice that names the
+  permission and how to grant it, and leaves the discussion open. Grant the permission, then reply `clanker COMPLETE`
+  there to try again.
+  - **Discord:** Manage Threads and Manage Messages in the watched channel, for the bot.
+  - **Slack:** `chat:write` on the user token. To delete other people's messages, that token must also belong to a
+    workspace owner or admin.
+  - **GitHub:** the Write role in the repository, for the account signed in to `gh`.
+  - **Google Docs:** Editor access to the Doc, for the account the machine posts as.
+  - **Confluence:** permission to comment in the space, for the account signed in to Chrome.
 - **A comment in a settled discussion gets one fixed reply from the watch**: “🤖: This thread is already settled. Start a
   new comment thread for anything new.” No agent is asked to answer it. A discussion counts as settled from the moment
   the watch reads the signal, so a comment read in the same pass as a `clanker COMPLETE` gets this reply too, and so
@@ -576,6 +587,11 @@ Choose channels and a T3 project with that access in mind.
    for [thread history](https://docs.slack.dev/reference/methods/conversations.replies/). Before reading each
    page, posting or reacting, the daemon checks that the bot still belongs to the same active channel. It checks
    again when looking for a reply after a lost response and when marking a completed plan. Only the bot posts.
+   To let the watch delete settled threads, also grant the user `chat:write`. The bot token deletes the bot's own
+   messages, and [Slack allows a bot token no others](https://docs.slack.dev/reference/methods/chat.delete). The user
+   token deletes everyone else's messages, which Slack allows only for a workspace
+   [owner or admin](https://slack.com/help/articles/202395258-Edit-or-delete-messages). Any other user can delete only
+   their own. Without this scope the watch still answers, and a settled thread gets the missing permission notice.
 2. Install or reinstall the app. Invite the bot to the channel and ensure the user can read it.
    A user token with public history access can read all public channels in that workspace. The watch queries
    only configured channels. It needs no event subscription or public callback.
@@ -730,9 +746,10 @@ The task prompt uses the following fields to carry out the delivery.
 | `prUrl` | the pull request's link, or empty |
 | `agent` | for starting a PR thread, the provider (`claude` or `codex`) of the first inference subscription in the configured order that may be tried now, read as the delivery is sent; empty where none may |
 
-The watch can start without `~/.jive/comment-watch-t3.json` when every source is a Slack or Discord channel
-assigned to a named Slack harness and every PR Watch rule uses a named Slack brief writer. Other configurations
-require a readable, valid T3 settings file. Keep webhooks for any older T3 conversations still in use.
+Comment watch can start without `~/.jive/comment-watch-t3.json` when every source is a Slack or Discord channel
+assigned to a named Slack harness. PR Watch can start without it when every rule uses a named Slack brief writer.
+Other configurations require a readable, valid T3 settings file. If only one of the two needs the file, only that one
+stops without it. Keep webhooks for any older T3 conversations still in use.
 If a project has no configured webhook or T3 is unavailable, its T3 deliveries stay queued.
 Run `skill-sync watching` to check for startup errors.
 
@@ -1260,6 +1277,15 @@ separately.
   settled discussion is kept as `settled` instead of being queued for an agent, and **Deliver comments** checks again
   just before it tells the agent; once the fixed reply is posted, one more signal settles the discussion again. The watch records a refusal and stops
   processing that signal. If the service is temporarily unavailable, the watch retries the step, even after a restart.
+- **Each notice about settling once.** The watch records each notice in `comment_settle_notices` before it posts. After a
+  post whose answer it never got, or a daemon stopped there, it waits a minute and looks for the notice in the discussion.
+  It posts again only if the notice isn't there. A notice the service refuses isn't tried again, and Discord then leaves
+  the thread open.
+- **Slack deletion starts only from the thread as the person left it.** Before the first deletion, the watch reads the
+  thread again and checks that its messages are unchanged, the signal is still there and the tokens may delete every
+  message. It deletes other people's messages first, then the bot's, then the message that started the thread. If Slack
+  refuses one, the watch stops, says so and leaves the rest. Slack can't restore a deleted message, and the watch can
+  miss a post made between its last read and a deletion.
 - **Discord deletion is limited to the bot’s public thread and its original channel message.** Before archiving
   or deleting the thread, the bot checks ownership, the watched parent channel, both management permissions,
   and that the person’s signal is still in the thread. A reply after the signal or a locked or reopened thread stops
@@ -1279,7 +1305,7 @@ same account. A page watched by both gets two replies to each comment, so watch 
 checks the other.
 
 The workflow is `src/internal/comment-watch/`, on the workflow platform: **Comment watch**, made of **Find comments**, **Deliver
-comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled). A source only reports a discussion's posts and the reactions on its first post and latest Done, and resolves or deletes it when told to; `settlement.ts` holds the one rule that decides what settles a discussion, and the workflow decides when to answer and settle again, and everything the settings, the watch
+comments**, **Post reply**, **Review thread title**, **Settle plan** and **Hand over feedback**. A kind of place is one implementation of `ICommentSource` (`source/interface.ts`), including how its conversations' titles are read and changed (`IConversationTitles`) and how its discussions are settled (`IConversationSettlement`, with `kept-open.ts` for those it only marks settled). A source only reports a discussion's posts and the reactions on its first post and latest Done, and resolves or deletes it when told to, or names the permission it lacks; `settlement.ts` holds the one rule that decides what settles a discussion, and the workflow decides when to answer and settle again and posts every notice about settling, and everything the settings, the watch
 commands and `skill-sync watching` know of it is one implementation of `ISourceKind` (`source/kind.ts`), listed in
 `source/kinds.ts`: `google-doc/`, `github-pull-requests/`, `confluence-page/`, `discord-channel/` and `slack-channel/`.
 How a delivery reaches an agent is one implementation of `IDispatcher` (`dispatch/interface.ts`) for each route, supplied

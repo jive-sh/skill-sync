@@ -1,6 +1,8 @@
 # PR Watch
 
-Start with direct GitHub review requests. Each new match gets one thread in a watched channel, with a link to the PR and a brief in the thread. A human can follow up through Comment watch. PR Watch does not submit reviews.
+Start with direct GitHub review requests. Each new match gets one thread in a watched channel, with a link to the PR and a brief in the thread. PR Watch does not submit reviews.
+
+PR Watch is a workflow of its own. The skill-sync daemon starts and polls it beside [Comment watch](../README.md#comment-watch), which answers people's comments and has no part in PR Watch. If the destination channel is also a Comment watch source, a person can follow up in the thread and Comment watch answers. An agent reaches PR Watch the way it reaches any workflow, by [submitting an event over MCP](#open-threads-for-existing-review-requests). An error in one workflow's settings leaves the other running, except that PR Watch looks up each rule's destination in `commentWatch.sources`, so it can't start while `commentWatch` can't be read.
 
 ## Prepare the machine
 
@@ -57,7 +59,7 @@ Keep the token pair in `~/.jive/comment-watch-slack-tokens` (mode `0600`) or set
 Restart the daemon after migration or manual edits. Run `skill-sync watching` to check the destination and the latest GitHub scan. The match count includes existing requests recorded silently. Wait for the first successful scan, then request a review from the configured GitHub account on a new PR. Check the destination for its link and the thread for the brief.
 
 - **Inputs** combine by union. `needsMyReview` matches explicit user review requests. A GitHub assignee alone does not qualify. `needsTeamReview` adds requests to your teams. `intakeChannels` adds open PRs linked in top-level messages in those Slack channels even without a review request. Intake reads top-level messages. Only open PRs in the configured organization and unarchived repositories qualify. Enable at least one input and keep the destination out of intake.
-- **First scan** uses `recordExisting` to record current matches silently. Choose `includeExisting` before the first scan to post the backlog. Changing the option later does not replay recorded PRs. The daemon stores progress in `~/.jive/pr-watch/watch.db` and deduplicates by destination and PR ID.
+- **First scan** uses `recordExisting` to record current matches silently. Choose `includeExisting` before the first scan to post the backlog. Changing the option later does not replay recorded PRs. The daemon stores progress in `~/.jive/pr-watch/watch.db` and deduplicates by destination and PR ID. The run records and the workflow engine's database are in the same folder.
 - **Destination** must match one uniquely named Slack or Discord channel in `commentWatch.sources` at startup. For Discord, use `"kind": "discord-channel"` and a quoted numeric channel ID. An optional `mention` is the reviewer's Slack member ID or quoted Discord user ID. Choose a channel whose members can see the PR details and request work in the project.
 - **Disable a rule** by commenting out its entire object, leaving `rules` as a valid array. Leave `draftReview` set to `false`. Poll intervals range from 10 to 86,400 seconds.
 
@@ -144,7 +146,7 @@ updated thread links. Corrections and reminders only request a report on the exi
 
 ## Verify routing and delivery
 
-1. Run `skill-sync watching`. Check the rule ID, destination, GitHub login, last successful scan and match count. The `via` value names the brief writer. The count includes silent matches.
+1. Run `skill-sync watching`. If PR Watch can't start, it prints `PR Watch is not running:` with the reason. With `--json`, PR Watch's state is under `prWatch`. Check the rule ID, destination, GitHub login, last successful scan and match count. The `via` value names the brief writer. The count includes silent matches.
 2. In a new destination conversation, check the plan’s **Harness** line for `slack:review-agent`. Check the configured work channel for the request and the bot’s matching marked reply. A rejected plan should start no work. A correction should ask for revised wording only.
 3. For an approved selection, look for a result per PR. Follow each confirmed thread link or check the destination if the link is pending. An existing thread should be reused. Check for the actual brief in each thread. A queue acknowledgement alone does not confirm publication. If a reply is missing, inspect **Comment watch → Deliver comments → Tell** and the original Slack work thread. Leave the delivery records intact.
 

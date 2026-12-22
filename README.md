@@ -432,11 +432,6 @@ daemon never deletes it.
   they are now, so every read gives the same answer. The watch never adds a ✅ of its own and accepts a signal from any
   person. **Comment watch › Settle plan** settles each discussion once, however many signals it gets and however often
   a run is retried.
-- **A comment in a settled discussion gets one fixed reply from the watch**: “🤖: This thread is already settled. Start a
-  new comment thread for anything new.” No agent is asked to answer it. The watch posts this reply once per comment,
-  even after a retry or a restart, with no footer and no style check. It then settles the discussion again in the
-  same way, so a Docs comment the reply reopened is resolved again. Only comments that would otherwise go to the agent
-  get this reply; people talking among themselves, reactions and plan approvals get none.
   - **Discord:** the bot posts “Marked as done. Resolving conversation…” in its own public thread and waits at least
     five seconds. If the conversation is still settled, the bot archives and permanently deletes the thread and its
     replies, then deletes the channel message that started it. If either management permission is missing at the
@@ -451,6 +446,17 @@ daemon never deletes it.
   - **Confluence:** an inline comment is resolved; a footer discussion is marked settled, and so is an inline comment
     on an unpublished draft. A ✅ settles nothing yet: the reaction query tells only whether this account reacted,
     and it counts once that query is shown to give how many people did. `clanker COMPLETE` always works.
+- **A comment in a settled discussion gets one fixed reply from the watch**: “🤖: This thread is already settled. Start a
+  new comment thread for anything new.” No agent is asked to answer it. A discussion counts as settled from the moment
+  the watch reads the signal, so a comment read in the same pass as a `clanker COMPLETE` gets this reply too, and so
+  does one whose discussion is settled before its agent is told of it. The watch posts this reply once per comment,
+  even after a retry or a restart, with no footer and no style check. It posts it after the discussion is settled,
+  then settles the discussion again in the same way, so a Docs comment the reply reopened is resolved again. Only
+  comments that would otherwise go to the agent get this reply; people talking among themselves, reactions and plan
+  approvals get none. A `clanker FEEDBACK` comment there gets the reply and still reaches skill refinement.
+- **Nothing more of an agent's is posted in a settled discussion.** A reply, an update or a missing reply notice that
+  was not yet posted when the discussion was settled is refused, and `skill-sync reply` says why. The watch asks the
+  agent for no missing reply there.
 - **On Discord, anyone in the watched conversation can approve a pending plan or a linked update** with 👍 or a reply
   starting with `clanker APPROVED`. An example, correction or addendum
   beginning with `For [this plan](…),` links to the pending plan. Approval covers that plan and its linked updates in
@@ -1216,8 +1222,9 @@ separately.
 - **Each discussion settled once, by a person.** **Find comments** takes each settle signal once, with its
   source's cursor, in `comment_settle_signals`; **Comment watch › Settle plan** acts on each once and records what became
   of it. The database holds a discussion to one settling signal, so a retry, a restart or a second signal changes
-  nothing more. A comment found in a settled discussion is kept as `settled` instead of being queued for an agent;
-  once its fixed reply is posted, one more signal settles the discussion again. The watch records a refusal and stops
+  nothing more. A discussion is settled once a signal is taken, until its source refuses it. A comment found in a
+  settled discussion is kept as `settled` instead of being queued for an agent, and **Deliver comments** checks again
+  just before it tells the agent; once the fixed reply is posted, one more signal settles the discussion again. The watch records a refusal and stops
   processing that signal. If the service is temporarily unavailable, the watch retries the step, even after a restart.
 - **Discord deletion is limited to the bot’s public thread and its original channel message.** Before archiving
   or deleting the thread, the bot checks ownership, the watched parent channel, both management permissions,

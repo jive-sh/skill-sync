@@ -501,8 +501,11 @@ daemon never deletes it.
   addresses the agent. On pull requests and Confluence pages, only your own reactions on the latest plan count. Google
   Docs requires a reply, `clanker APPROVED`, because the Docs and Drive APIs omit reactions.
   On every source, Comment watch posts “Plan is approved, working on it...” before it sends the approval
-  to the agent. This confirms receipt. The agent reports the result separately. A completed code change
-  has a **Done** reply starting with `- Done in <commit link>.`
+  to the agent. This confirms receipt. The agent reports the result separately. A completed change
+  has a **Done** reply starting with `- Done in <link>.` and one complete sentence about what changed. The link goes to
+  the commit, or for an edit with no commit, such as one in a Google Doc, to the passage or section it changed. Check
+  style judges only that sentence as English, so the link and the full stop, colon or comma after it never make it a
+  fragment.
 - **Two commands work everywhere.** A comment starting `clanker APPROVED` approves the pending plan in its
   conversation, as a 👍 does, and one starting `clanker COMPLETE` settles the discussion.
   The tag matches in any case, with or without its @, and the word must be in capitals, as `clanker FEEDBACK`'s is:

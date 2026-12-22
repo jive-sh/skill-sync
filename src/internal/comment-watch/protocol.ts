@@ -25,8 +25,11 @@ export { AGENT_PREFIX };
 
 /** What a plan's text starts with, after its opening. */
 export const PLAN = '**Plan**';
+const DONE_WORDS = 'Done in ';
 /** What the agent's **Done**, the report of work it finished, starts with after its opening. */
-export const DONE = '- Done in ';
+export const DONE = `- ${DONE_WORDS}`;
+/** What a Done links to after "Done in": the commit, or where the change has no commit, the passage it changed. */
+export const DONE_LINK = 'Link the commit. Where the change has no commit, as with an edit to a Google Doc or another page, link the passage or section you edited.';
 /** What code posts, after the opening, where a plan is approved; it stays, and the agent's "Done in" is a reply of its own. */
 export const ACKNOWLEDGEMENT = 'Plan is approved, working on it...';
 /** What code shows on a comment as soon as it is queued, until it is answered: a reaction, or where there is none a reply. */
@@ -109,6 +112,15 @@ export const isPlan = (text: string): boolean => isAgents(text) && !isAcknowledg
 
 /** Whether a post is the agent's **Done**: its words, after any opening, start with "- Done in". */
 export const isDone = (text: string): boolean => isAgents(text) && afterOpening(text).startsWith(DONE);
+
+/** "Done in", its link (Markdown or bare) and the full stop, colon or comma that ends it, at the start of a bullet's words. */
+const DONE_OPENING = new RegExp(`^${DONE_WORDS}(?:\\[[^\\]]*\\]\\([^)\\s]+\\)|<?https?:\\/\\/\\S+?>?)[.:,](?:\\s+|$)`, 'u');
+
+/** The words a Done bullet adds after "Done in <link>.", which must be a complete sentence; none for a bullet that doesn't open so. Pure. */
+export const afterDoneLink = (bullet: string): Option.Option<string> => {
+  const opening = DONE_OPENING.exec(bullet);
+  return opening === null ? Option.none() : Option.some(bullet.slice(opening[0].length).trim());
+};
 
 const escaped = (s: string) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
 

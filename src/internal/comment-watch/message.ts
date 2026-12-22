@@ -1,5 +1,5 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, the style guide, each draft sent back, and the command that replies there. Pure. */
-import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, PLAN, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, DONE, DONE_LINK, PLAN, withoutTag } from './protocol';
 import { proposalPrefix } from './source/discord-channel/approval';
 import { MAX_TITLE_WORDS } from './title';
 import { assignment, isWorkerSource, type Worker, type WorkerSource } from './worker';
@@ -128,7 +128,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<Delivery
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
     ] : []),
     ...(events.some((e) => e.kind === 'plan approved' && e.workerSource === undefined) ? [
-      `- plan approved: ${approvalReceipt} Make the change your plan describes and push it. Then reply once with the command under the item. Start the bullet with "- Done in <commit link>." and add one complete sentence about what changed in the same bullet.`,
+      `- plan approved: ${approvalReceipt} Make the change your plan describes and push it. Then reply once with the command under the item. Start the bullet with "${DONE}<link>." and add one complete sentence about what changed in the same bullet. ${DONE_LINK}`,
     ] : []),
     ...(kinds.has('plan rejected') ? ['- plan rejected: change nothing and post nothing. Their next comment in that conversation is their feedback.'] : []),
     ...(sentBack.length > 0 ? ['- For each draft sent back, fix the issues listed with it. Keep the answer, necessary details and direct links. Preserve any plan heading or "Done in" prefix.'] : []),

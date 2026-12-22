@@ -45,7 +45,8 @@ test('the writer gets the same rules for initial drafts and revisions', () => {
     expect(prompt).not.toMatch(/as short as possible|mechanics|unchanged|restat|hundreds/i);
   }
   const approval = deliveryMessage({ events: [{ ...event, kind: 'plan approved' }], sentBack: [], tag: 'clanker' });
-  expect(approval).toContain('- Done in <commit link>.');
+  expect(approval).toContain('Start the bullet with "- Done in <link>." and add one complete sentence about what changed in the same bullet.');
+  expect(approval).toContain('Where the change has no commit, as with an edit to a Google Doc or another page, link the passage or section you edited.');
   expect(approval).toContain('Leave it as it is.');
   for (const rule of STYLE_GUIDE) expect(approval).toContain(rule);
 });
@@ -77,7 +78,7 @@ test.each([
   expect(Object.keys(questions['plain_1']!.criteria)).toEqual(['plain', 'fragments', 'unnatural']);
   expect(questions['plain_1']!.criteria['plain']).toContain('subject and a finite verb');
   expect(questions['plain_1']!.criteria['plain']).toContain('complete imperative');
-  expect(questions['plain_1']!.criteria['plain']).toContain('Done in');
+  expect(questions['plain_1']!.criteria['plain']).not.toContain('Done in');
   expect(questions['links_1']!.criteria['linked']).toContain('Product names and ordinary confirmations do not need links.');
   expect(questions['links_1']!.criteria['linked']).toContain('no specific artifact');
   expect(JSON.stringify(questions)).not.toMatch(/jargon|mechanics|unchanged|restat|shorter|repeat|relevance/i);
@@ -242,4 +243,37 @@ test("an update's heading, its labels and the watch's own bullet are left out of
   // Words that only look like an update's are a reply's, judged whole.
   const reply = '- Done: I added the elapsed time.\n- Keep it (recommended).';
   expect(judgedParts(reply).map((p) => p.text)).toEqual(['Done: I added the elapsed time.', 'Keep it (recommended).']);
+});
+
+const SUMMARY = '[the Summary](https://docs.google.com/document/d/example/edit#heading=h.summary)';
+
+/**
+ * Done bullets for an edit in a Google Doc, as the Comment Router agent wrote them. Check style sent back the first two as
+ * fragments (delivery 00d99143d4b1dedca5702527, reply keys 77360014572d07368d1743d3 and 860ba5229fd8a886eeb1120a), since Jev
+ * judged "Done in <link>" with the sentence. The fake Jev here calls any part holding "Done in" a fragment, as Jev did.
+ */
+test.each([
+  { shape: 'a colon', words: `- Done in ${SUMMARY}: the callback paragraph is now …`, sentence: 'the callback paragraph is now …' },
+  { shape: 'a full stop and a sentence', words: `- Done in ${SUMMARY}. The callback paragraph is now …`, sentence: 'The callback paragraph is now …' },
+  { shape: 'a comma', words: `- Done in ${SUMMARY}, this edit links …`, sentence: 'this edit links …' },
+  { shape: 'a commit link', words: '- Done in https://github.com/o/r/commit/0123. I renamed the tab.', sentence: 'I renamed the tab.' },
+])('a Done bullet with $shape after its link passes: Jev judges only the sentence as English, and the whole bullet for links', async ({ words, sentence }) => {
+  expect(replyRefusal(words)).toBeNull();
+  const jev = new FakeJev();
+  jev.fragmentsIn.add('Done in');
+  const judged = await Effect.runPromise(judgeStyle({ jev, words }));
+  expect(judged.failures).toEqual([]);
+  const questions = styleQuestions(words);
+  expect(questions['plain_1']!.instructions).toEndWith(`Part 1: ${JSON.stringify(sentence)}`);
+  expect(questions['links_1']!.instructions).toEndWith(`Part 1: ${JSON.stringify(words.slice(2))}`);
+});
+
+test.each([
+  { shape: 'a fragment after its link', words: `- Done in ${SUMMARY}: tab renamed.`, flagged: 'tab renamed.' },
+  { shape: 'nothing after its link', words: `- Done in ${SUMMARY}.`, flagged: 'Done in' },
+])('a Done bullet with $shape still fails as a fragment', async ({ words, flagged }) => {
+  const jev = new FakeJev();
+  jev.fragmentsIn.add(flagged);
+  const judged = await Effect.runPromise(judgeStyle({ jev, words }));
+  expect(judged.failures).toEqual([`${judgedParts(words)[0]!.label}: rewrite this fragment as a complete sentence`]);
 });

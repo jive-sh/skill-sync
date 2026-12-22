@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, commandOf, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, partsOf, replyRefusal, RESOLVING, sameWords, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, afterDoneLink, AGENT_PREFIX, asAgents, commandOf, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, partsOf, replyRefusal, RESOLVING, sameWords, withoutTag } from './protocol';
 
 const TAG = 'clanker';
 const MISSING = missingPermissionNotice({ permission: 'the Write role in o/r', grant: 'have an admin of the repository add it', tag: TAG });
@@ -262,4 +262,25 @@ test.each([
   { name: 'a comma after the tag', text: '@clanker, FEEDBACK: always link the run' },
 ])('$name is no explicit feedback', ({ text }) => {
   expect(explicitFeedbackOf({ text, tag: TAG })).toEqual(Option.none());
+});
+
+const SECTION = 'https://docs.google.com/document/d/example/edit#heading=h.summary';
+
+test.each([
+  { name: 'a section link and a colon', bullet: `Done in [the Summary](${SECTION}): the callback paragraph is now …`, sentence: 'the callback paragraph is now …' },
+  { name: 'a section link and a comma', bullet: `Done in [the Summary](${SECTION}), this edit links …`, sentence: 'this edit links …' },
+  { name: 'a section link and a full stop', bullet: `Done in [the Summary](${SECTION}). The callback paragraph is now …`, sentence: 'The callback paragraph is now …' },
+  { name: 'a bare commit link and a full stop', bullet: 'Done in https://github.com/o/r/commit/0123. I renamed it.', sentence: 'I renamed it.' },
+  { name: 'a commit link in angle brackets', bullet: 'Done in <https://github.com/o/r/commit/0123>. I renamed it.', sentence: 'I renamed it.' },
+  { name: 'nothing after the link', bullet: `Done in [the Summary](${SECTION}).`, sentence: '' },
+])('a Done bullet with $name gives the words after its link', ({ bullet, sentence }) => {
+  expect(afterDoneLink(bullet)).toEqual(Option.some(sentence));
+});
+
+test.each([
+  { name: 'no link', bullet: 'Done in one commit.' },
+  { name: 'no mark after the link', bullet: 'Done in https://github.com/o/r/commit/0123 and renamed.' },
+  { name: 'other words first', bullet: 'I am Done in https://github.com/o/r/commit/0123. I renamed it.' },
+])('a bullet with $name has no Done link', ({ bullet }) => {
+  expect(afterDoneLink(bullet)).toEqual(Option.none());
 });

@@ -451,9 +451,10 @@ daemon never deletes it.
   the watch reads the signal, so a comment read in the same pass as a `clanker COMPLETE` gets this reply too, and so
   does one whose discussion is settled before its agent is told of it. The watch posts this reply once per comment,
   even after a retry or a restart, with no footer and no style check. It posts it after the discussion is settled,
-  then settles the discussion again in the same way, so a Docs comment the reply reopened is resolved again. Only
-  comments that would otherwise go to the agent get this reply; people talking among themselves, reactions and plan
-  approvals get none. A `clanker FEEDBACK` comment there gets the reply and still reaches skill refinement.
+  then settles the discussion again in the same way, so a Docs comment the reply reopened is resolved again. A plan
+  approval there gets this reply too: it starts no work and reaches no agent. People talking among themselves,
+  reactions and rejections get none. A `clanker FEEDBACK` comment there gets the reply and still reaches skill
+  refinement.
 - **Nothing more of an agent's is posted in a settled discussion.** A reply, an update or a missing reply notice that
   was not yet posted when the discussion was settled is refused, and `skill-sync reply` says why. The watch asks the
   agent for no missing reply there.

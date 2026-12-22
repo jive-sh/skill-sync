@@ -11,8 +11,8 @@ import type { ListedSkill } from "../wire";
 import { DaemonControl, type AddedSkill, type DaemonError, type IDaemonControl } from "./interface";
 
 class DaemonControlImpl implements IDaemonControl {
-  *login(openSignInPage: (url: string) => Effect.Effect<void>): Effect.fn.Return<string, DaemonError> {
-    const event = yield* finalEvent({ type: "login" }, (event) => event.type === "open" ? openSignInPage(event.url) : Effect.void);
+  *login({ id, openSignInPage }: { readonly id: Option.Option<string>; readonly openSignInPage: (url: string) => Effect.Effect<void> }): Effect.fn.Return<string, DaemonError> {
+    const event = yield* finalEvent({ type: "login", id: Option.getOrNull(id) }, (event) => event.type === "open" ? openSignInPage(event.url) : Effect.void);
     if (event.type !== "signedIn") return yield* unexpected(event);
     return event.machine;
   }

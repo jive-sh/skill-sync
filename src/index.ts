@@ -7,9 +7,14 @@
  */
 
 export { invalidPathReason, isValidPath } from "./internal/path";
-export { DAEMON_VERSION_HEADER, DISCORD_BOT_PERMISSIONS, MACHINE_HEADER, MACHINE_MISMATCH_STATUS, discordInviteLink, isDiscordBotToken, isSlackTokens, isSkillName, skillOf } from "./internal/wire";
+export {
+  DAEMON_VERSION_HEADER, DISCORD_BOT_PERMISSIONS, MACHINE_ID_RULE, MACHINE_KEY_HEADER, MACHINE_MISMATCH_STATUS, UPGRADE_REQUIRED_ERROR, UPGRADE_REQUIRED_STATUS,
+  discordInviteLink, formatWorkflowId, isDiscordBotToken, isMachineId, isMachineKey, isSlackTokens, isSkillName, isWorkflowSlug, machineKeyMessage,
+  parseWorkflowId, signInClaimMessage, skillOf, slugOf,
+} from "./internal/wire";
 export type {
   AccountIdentity, AccountKey, AccountLimits, AccountUsage, AccountView, MachineAccountReading, MachineAccountView, AddSkillResponse, DaemonMessage, DiscordBot, DiscordBotTokenNotDelivered, SlackBot, SlackTokens, SlackTokensNotDelivered, LocalUse, LocalUseTotal, Money, SessionUse, UsageWindow, DashboardMessage, FileHash, FolderPrefs, FolderState, FolderView, FoldersRequest, FoldersResponse,
-  HubToDaemon, ListedSkill, ListFilesResponse, ListSkillsResponse, LocalSkill, MachineMismatch, MachineView, PutFileRequest, RemoteFile, SignInClaim, SignInRequestCreated,
+  HubToDaemon, ListedSkill, ListFilesResponse, ListSkillsResponse, LocalSkill, MachineKeyRegistered, MachineKeyRegistration, MachineMismatch, MachineRenameRefused, MachineView,
+  PutFileRequest, RemoteFile, SignInClaim, SignInClaimRequest, SignInRequest, SignInRequestCreated, WorkflowAddress,
   LimitChange, LimitName, MachineRefinement, Refinement, RefinementPageData, SkillView, Snapshot, SyncedSkill,
 } from "./internal/wire";

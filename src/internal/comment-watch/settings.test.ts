@@ -49,7 +49,7 @@ test('a settings file that names nothing to watch, or is not there, watches noth
   fs.mkdirSync(root, { recursive: true });
   const file = path.join(root, 'skill-sync.json');
   expect(Effect.runSync(readSettings(file))).toEqual({ tag: 'clanker', sources: [] });
-  fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', machine: 'a-machine', exclude: [] }));
+  fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', exclude: [] }));
   expect(Effect.runSync(readSettings(file))).toEqual({ tag: 'clanker', sources: [] });
 });
 

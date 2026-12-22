@@ -1,4 +1,4 @@
-import { Context, type Effect } from "effect";
+import { Context, type Effect, type Option } from "effect";
 import type { DaemonFailed, DaemonNotRunning } from "../control";
 import type { FlagChange, ShownFlag } from "../comment-watch/flags/interface";
 import type { WatchChange } from "../comment-watch/settings";
@@ -28,7 +28,7 @@ export interface IDaemonControl {
    * Signs this machine in. `openSignInPage` is given the page where a passkey approves the sign-in, on this computer or
    * any other, and the method returns the machine's name once the daemon has claimed its token.
    */
-  login(openSignInPage: (url: string) => Effect.Effect<void>): Effect.fn.Return<string, DaemonError>;
+  login(input: { readonly id: Option.Option<string>; readonly openSignInPage: (url: string) => Effect.Effect<void> }): Effect.fn.Return<string, DaemonError>;
   /** Signs this machine out; returns whether the server revoked the token. */
   logout(): Effect.fn.Return<boolean, DaemonError>;
   /** The synced list, as the server holds it. */

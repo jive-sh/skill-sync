@@ -99,7 +99,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     });
     const prs = watch.reviews!;
     const authorize = (approval: string) => authorizedOrigin(watch.store, sources, approval);
-    const directory = workflowDirectory('alex', [{ platform: watch.platform, events: prs.events }], authorize);
+    const directory = workflowDirectory('K'.repeat(43), [{ platform: watch.platform, events: prs.events }], authorize);
     const idle = async (workflow: string) => {
       const deadline = Date.now() + 10_000;
       while (await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow))) {
@@ -137,7 +137,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const [draft] = invoke.mock.calls[0]!;
     expect(draft.prompt).toContain('workflows_list');
     expect(draft.prompt).not.toContain('workflows_submit_event');
-    const base = { type: 'workflowRequest', clientId: 'test', workflow: 'alex-pr-watch' } as const;
+    const base = { type: 'workflowRequest', clientId: 'test', workflow: 'pr-watch' } as const;
     const description = await active.directory.execute({ ...base, id: 'read', operation: 'describe', args: {} });
     expect(description).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ event: 'requestReviews' })]) });
     const submit = (approval: string) => active.directory.execute({

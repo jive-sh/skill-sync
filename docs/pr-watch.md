@@ -118,7 +118,7 @@ brief drafting work without an MCP connector.
 
 ```json
 {
-  "workflow": "alex-pr-watch",
+  "workflow": "panda.pr-watch",
   "event": "requestReviews",
   "fields": {
     "ruleId": "org-reviews",

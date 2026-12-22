@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { commentWatchPlatform } from './comment-watch/platform';
-import { machineId } from './machine';
 import { workflowDirectory, workflowReply, type WorkflowEvent, type WorkflowRequest } from './workflows';
 
 const folders: string[] = [];
@@ -16,7 +15,8 @@ const temporary = () => {
   return folder;
 };
 const name = 'Publish change 2';
-const workflow = 'my-mac-2-publish-change-2';
+const workflow = 'publish-change-2';
+const machineKey = 'A'.repeat(43);
 const describe: WorkflowRequest = { type: 'workflowRequest', id: 'call', operation: 'describe', workflow, clientId: 'client', args: {} };
 const fields = { title: 'title', records: [1, 2] };
 const args = { event: 'submit', fields, requestId: 'one', approval: 'approval' };
@@ -34,19 +34,18 @@ function fixture(folder = temporary(), names = [name], events = [event]) {
     at: import.meta.path, item: null, description: 'A declaration.', steps: () => [], graph: () => [],
   })(current, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
   const host = { platform, events };
-  return { platform, host, directory: workflowDirectory('my-mac-2', [host], async id => id === 'approval' ? origin : undefined) };
+  return { platform, host, directory: workflowDirectory(machineKey, [host], async id => id === 'approval' ? origin : undefined) };
 }
 
-test('exact machine-qualified catalog excludes collisions and private handlers', async () => {
-  expect(['a-b-1', 'a', '10'].every(s => machineId.test(s))).toBeTrue();
-  expect(['', 'a_b', 'A', '-abc', 'abc-', 'a--b', 'a b'].some(s => machineId.test(s))).toBeFalse();
-  const { directory, host } = fixture();
-  expect(directory.catalog.map(w => w.id)).toEqual([workflow]);
+test('the catalog names each workflow by its slug alone, and excludes collisions and private handlers', async () => {
+  const { directory } = fixture();
+  expect(directory.catalog).toEqual([{ workflow, name, description: 'A declaration.' }]);
   const data = await directory.execute(describe);
-  expect(data).toEqual({ ...directory.catalog[0], events: [{ event: event.event, description: event.description, schema: event.schema }] });
-  expect(workflowDirectory('My Machine', [host], async () => undefined).catalog).toEqual([]);
+  expect(data).toEqual({ name, description: 'A declaration.', events: [{ event: event.event, description: event.description, schema: event.schema }] });
   expect(fixture(temporary(), [name, 'Publish-change 2']).directory.catalog).toEqual([]);
   await expect(directory.execute({ ...describe, workflow: 'another-publish-change-2' })).rejects.toThrow('Unknown');
+  // The hub routes by key and sends the slug: a machine-qualified ID is not one of this daemon's workflows.
+  expect(await workflowReply(directory, { ...describe, workflow: 'panda.publish-change-2' })).toBeUndefined();
   expect(await workflowReply(directory, { ...describe, workflow: 'my-mac-2/publish' })).toBeUndefined();
 });
 
@@ -58,7 +57,7 @@ test('listing and reading tasks never return the private queue item or cross wor
   expect(JSON.stringify(tasks)).not.toContain('private');
   const get = { ...describe, operation: 'getTask' as const, args: { task: tasks[0]!.task } };
   expect(await directory.execute(get)).toEqual(tasks[0]!);
-  await expect(directory.execute({ ...get, workflow: 'my-mac-2-other' })).rejects.toThrow('No such task');
+  await expect(directory.execute({ ...get, workflow: 'other' })).rejects.toThrow('No such task');
 });
 
 test('a validated request can recover after restart without spending an approval twice', async () => {
@@ -74,7 +73,7 @@ test('a validated request can recover after restart without spending an approval
     await expect(resumed.execute({ ...submit, args: { ...args, ...changes } })).rejects.toThrow('already bound');
   }
   await expect(resumed.execute({ ...submit, clientId: 'other' })).rejects.toThrow('already bound');
-  const revoked = workflowDirectory('my-mac-2', [fixture(folder).host], async () => undefined);
+  const revoked = workflowDirectory(machineKey, [fixture(folder).host], async () => undefined);
   await expect(revoked.execute(submit)).rejects.toThrow('current approval');
 });
 

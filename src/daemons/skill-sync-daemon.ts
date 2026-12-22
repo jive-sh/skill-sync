@@ -7,12 +7,13 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { workflowDirectory, workflowReply } from "../internal/workflows";
 import { name, version } from "../../package.json";
 import {
-  CONFIG_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken, stateFor,
-  type Config,
+  CONFIG_PATH, MACHINE_KEY_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, RetiredMachineSetting, saveStates, saveToken,
+  stateFor, type Config, type Settings,
 } from "../internal/config";
+import { defaultMachineId, loadMachineKey } from "../internal/machine";
 import { serve, type ControlRequest, type Reply } from "../internal/control";
 import { describe, register } from "../internal/folders";
-import { authHeaders, claimSignInRequest, fetchServer, openSignInRequest, TokenOfAnotherMachine, TokenRejected } from "../internal/server";
+import { authHeaders, claimSignInRequest, fetchServer, openSignInRequest, registerMachineKey, TokenOfAnotherMachine, TokenRejected } from "../internal/server";
 import { describeActivity, isQuiet, syncOnce, type Report } from "../internal/sync";
 import { checkSkillToAdd } from "../internal/skill-check";
 import { writeGlobalInstructions } from "../internal/global-instructions";
@@ -92,14 +93,45 @@ const MAX_REFINEMENT_MESSAGE_BYTES = 900_000;
 
 exitWhenUninstalled();
 
-const settings = loadSettings();
+/** How often a daemon refused for its settings (`RetiredMachineSetting`) checks whether they were fixed. */
+const SETTINGS_RECHECK_MS = 10_000;
+
+/**
+ * The settings, or, while they still have the retired `machine` field, no answer at all: the daemon says once what to
+ * change and checks the file every `SETTINGS_RECHECK_MS`. Once the field is gone it exits with 1, so the service
+ * manager starts it again on the fixed file; it does not sync, report or sign in before then.
+ */
+async function loadSettingsOrWait(): Promise<Settings | undefined> {
+  try {
+    return loadSettings();
+  } catch (cause) {
+    if (!(cause instanceof RetiredMachineSetting)) throw cause;
+    console.error(cause.message);
+    return await new Promise<never>(() => {
+      setInterval(() => {
+        try {
+          loadSettings();
+        } catch (stillRefused) {
+          if (stillRefused instanceof RetiredMachineSetting) return;
+        }
+        process.exit(1);
+      }, SETTINGS_RECHECK_MS);
+    });
+  }
+}
+
+const settings = await loadSettingsOrWait();
 if (settings === undefined) {
-  console.error(`${CONFIG_PATH} needs an endpoint and a machine name`);
+  console.error(`${CONFIG_PATH} needs an endpoint`);
   // Zero, not one: the service manager restarts a daemon that fails, and a file nobody has fixed would
   // only fill the log.
   process.exit(0);
 }
 const states = loadStates();
+/** This machine's identity on the service, created on the first run (`loadMachineKey`). */
+const machineKey = loadMachineKey(MACHINE_KEY_PATH);
+/** The machine's ID as the service last said it, for log lines; it is renamed on the dashboard, so it is never stored here. */
+let machineId: string | undefined;
 
 /** Set while signed in. Everything that talks to the server reads it; signing out clears it. */
 let session: Config | undefined;
@@ -126,8 +158,10 @@ async function registerFolders(): Promise<void> {
   const config = current();
   const request = describe(config);
   const first = registered === "";
+  // The session's first request: binds a token from before machine keys to this key, and says the machine's ID.
+  if (first) machineId = (await registerMachineKey(config, machineKey)).id;
   const folders = await register(config, request);
-  if (first) console.log(`signed in as ${config.machine}: the server confirmed the token is this machine's; syncing with ${config.endpoint}`);
+  if (first) console.log(`signed in as ${machineId}: the server confirmed the token is this machine's; syncing with ${config.endpoint}`);
   applyPrefs(folders);
   registered = JSON.stringify(request);
 }
@@ -417,7 +451,7 @@ async function useWatch<A>(use: (watch: CommentWatch) => Promise<A>): Promise<A>
 
 /** Collect declarations from the running platform instances, including after a settings reload. */
 function directoryFor(config: Config, watch: CommentWatch) {
-  return workflowDirectory(config.machine, [
+  return workflowDirectory(config.machineKey, [
     ...(watch.workflows ? [watch.workflows] : []),
     ...("notRunning" in refinement ? [] : [refinement.workflows]),
   ], approval => watch.authorize?.(approval) ?? Promise.resolve(undefined));
@@ -647,7 +681,7 @@ async function poll(): Promise<void> {
 async function signIn(token: string): Promise<void> {
   if (session !== undefined) await signOut();
   tokenOfAnotherMachine = undefined;
-  session = { ...settings!, token };
+  session = { ...settings!, token, machineKey: machineKey.key };
   try {
     await registerFolders();
   } catch (cause) {
@@ -666,8 +700,8 @@ async function signIn(token: string): Promise<void> {
  * one issued to another machine stops the session (`endRefusedSession`).
  */
 function resume(token: string): void {
-  session = { ...settings!, token };
-  console.log(`resuming as ${session.machine} with the token in ${TOKEN_PATH}; checking it with ${session.endpoint}`);
+  session = { ...settings!, token, machineKey: machineKey.key };
+  console.log(`resuming as the machine with key ${machineKey.key} with the token in ${TOKEN_PATH}; checking it with ${session.endpoint}`);
   connect();
   void poll();
 }
@@ -705,9 +739,9 @@ let tokenOfAnotherMachine: TokenOfAnotherMachine | undefined;
 
 /** What to tell a person about a token issued to another machine, and the one command that fixes it. */
 const describeTokenOfAnotherMachine = (cause: TokenOfAnotherMachine): string =>
-  `${CONFIG_PATH} names this machine "${cause.configuredMachine}", but the token in ${TOKEN_PATH} was issued to "${cause.tokenMachine}", `
+  `The token in ${TOKEN_PATH} was issued to "${cause.tokenMachine}", not to this machine's key in ${MACHINE_KEY_PATH}, `
   + `most likely copied from it. skill-sync stopped syncing and reporting here so this machine does not write as "${cause.tokenMachine}". `
-  + `Run \`skill-sync login\` to sign this machine in as "${cause.configuredMachine}". `
+  + `Run \`skill-sync login\` to sign this machine in as itself. `
   + `Do not run \`skill-sync logout\` here: it would revoke "${cause.tokenMachine}"'s token and sign that machine out.`;
 
 /**
@@ -757,7 +791,7 @@ let loginInProgress = false;
  * request every few seconds until a passkey has approved it, on this computer or any other, or it expires.
  * The claim secret stays in this process, so only this daemon can collect the token.
  */
-function login(reply: Reply): void {
+function login(reply: Reply, requestedId: string | null): void {
   if (loginInProgress) {
     reply.send({ type: "error", message: "a sign-in is already in progress" });
     return;
@@ -767,17 +801,18 @@ function login(reply: Reply): void {
     loginInProgress = false;
     reply.send({ type: "error", message });
   };
-  openSignInRequest({ endpoint: settings!.endpoint, machine: settings!.machine }).then(
+  openSignInRequest({ endpoint: settings!.endpoint, key: machineKey.key, id: requestedId ?? defaultMachineId() }).then(
     ({ url, claimSecret, expiresAt }) => {
       reply.send({ type: "open", url });
       const claim = (): void => {
-        claimSignInRequest({ endpoint: settings!.endpoint, claimSecret }).then(
+        claimSignInRequest({ endpoint: settings!.endpoint, claimSecret, machineKey }).then(
           (answer) => {
             if (answer.state === "pending") return void setTimeout(claim, SIGN_IN_CLAIM_MS);
             if (answer.state === "expired") return fail("the sign-in expired before it was approved; run `skill-sync login` again");
+            if (answer.state === "refused") return fail(answer.reason);
             loginInProgress = false;
             signIn(answer.token).then(
-              () => reply.send({ type: "signedIn", machine: settings!.machine }),
+              () => reply.send({ type: "signedIn", machine: answer.id }),
               (cause) => reply.send({ type: "error", message: `the server refused the sign-in: ${describeError(cause)}` }),
             );
           },
@@ -849,7 +884,7 @@ function add(skill: string, reply: Reply): void {
 }
 
 function handleControl(message: ControlRequest, reply: Reply): void {
-  if (message.type === "login") login(reply);
+  if (message.type === "login") login(reply, message.id);
   // A token issued to another machine is that machine's sign-in: revoking it would sign that machine out.
   else if (message.type === "logout" && tokenOfAnotherMachine !== undefined) reply.send({ type: "error", message: signedOutMessage() });
   else if (message.type === "logout") void signOut().then((revoked) => reply.send({ type: "signedOut", revoked }));
@@ -904,7 +939,7 @@ startSkillRefinement({
   home: homedir(),
   settingsFile: CONFIG_PATH,
   managed: managedDaemon({
-    home: homedir(), machine: settings.machine, signal: new AbortController().signal,
+    home: homedir(), machine: machineKey.key, signal: new AbortController().signal,
     skillSync: async (path, init) => {
       if (session === undefined) throw new Error(signedOutMessage());
       return await fetchServer(session, path, init);
@@ -938,4 +973,4 @@ void currentWatch.then(async (watch) => {
 });
 const savedToken = loadToken();
 if (savedToken !== undefined) resume(savedToken);
-else console.log(`skill-sync daemon for ${settings.machine}; waiting for \`skill-sync login\``);
+else console.log(`skill-sync daemon for the machine with key ${machineKey.key}; waiting for \`skill-sync login\``);

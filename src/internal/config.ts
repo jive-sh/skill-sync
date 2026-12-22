@@ -1,14 +1,13 @@
-import { slug } from "./machine";
 import { parseSettings } from "./machine-jsonc";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
-import { homedir, hostname, userInfo } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join, relative, sep } from "node:path";
 
 /**
  * Per-machine settings, sync state and the sync token, all under `~/.jive/`.
  *
- * A file rather than environment variables: the endpoint and which machine this is differ per computer
+ * A file rather than environment variables: the endpoint differs per computer
  * and have to survive a login, which is exactly what a config file is for and exactly what an environment
  * variable is not. Which folders to sync is not in here: they are detected, and the choice to leave one
  * out is kept on the server so the dashboard can change it and a reinstalled daemon still remembers it.
@@ -28,6 +27,8 @@ const STATE_PATH = join(JIVE_HOME, "skill-sync-state.json");
  * dashboard can revoke it.
  */
 export const TOKEN_PATH = join(JIVE_HOME, "skill-sync-token.json");
+/** This machine's key (`loadMachineKey`): the private half of its identity, readable only by this user. */
+export const MACHINE_KEY_PATH = join(JIVE_HOME, "skill-sync-machine-key.pem");
 /**
  * How the CLI reaches the running daemon: a Unix socket in `~/.jive/`, or a named pipe on Windows. Only
  * this user can open either, which is what lets the CLI hand the daemon work that involves the token.
@@ -51,13 +52,23 @@ export interface Settings {
    * named `synced` from syncing.
    */
   readonly exclude: ReadonlyArray<string>;
-  /** Names this machine on the server: on the dashboard, and as the machine each edit came from. */
-  readonly machine: string;
 }
 
-/** Settings plus the token, which the daemon has once signed in. */
+/** Settings plus the token, which the daemon has once signed in, and the machine key every request names (`MACHINE_KEY_HEADER`). */
 export interface Config extends Settings {
   readonly token: string;
+  readonly machineKey: string;
+}
+
+/**
+ * The settings file still names the machine (`"machine"`), as before machines had keys. The machine is now its key, and
+ * its ID is set on the dashboard, so the field would only mislead; the daemon refuses to start until it is removed.
+ */
+export class RetiredMachineSetting extends Error {
+  constructor(readonly file: string, readonly machine: unknown) {
+    super(`${file} still has "machine": ${JSON.stringify(machine)}. A machine is now named by its key and its ID is set on the `
+      + `dashboard (https://skill-sync.jive.sh/#computers), so delete the "machine" line from ${file}. The daemon starts once it is gone.`);
+  }
 }
 
 /** Sync progress for one folder. Each folder syncs with the server on its own, so each has its own. */
@@ -74,21 +85,21 @@ export interface State {
 export type States = Record<string, State>;
 
 /**
- * The settings, writing a template on first run. Undefined when the file lacks an endpoint or a machine
- * name, which only happens if someone edited it.
+ * The settings, writing a template on first run. Undefined when the file lacks an endpoint, which only happens if
+ * someone edited it. Throws `RetiredMachineSetting` while it still has the `machine` field.
  */
 export function loadSettings(): Settings | undefined {
   if (!existsSync(CONFIG_PATH)) {
     mkdirSync(JIVE_HOME, { recursive: true });
     writeFileSync(CONFIG_PATH, `${JSON.stringify({
       endpoint: "https://skill-sync.jive.sh",
-      machine: machineName(),
       exclude: DEFAULT_EXCLUDE,
     }, null, 2)}\n`);
   }
-  const settings = readJson<Partial<Settings>>(CONFIG_PATH);
-  if (!settings.endpoint || !settings.machine) return undefined;
-  return { endpoint: settings.endpoint, machine: settings.machine, exclude: settings.exclude ?? DEFAULT_EXCLUDE };
+  const settings = readJson<Partial<Settings> & { readonly machine?: unknown }>(CONFIG_PATH);
+  if (settings.machine !== undefined) throw new RetiredMachineSetting(CONFIG_PATH, settings.machine);
+  if (!settings.endpoint) return undefined;
+  return { endpoint: settings.endpoint, exclude: settings.exclude ?? DEFAULT_EXCLUDE };
 }
 
 function readJson<T>(path: string): T {
@@ -148,11 +159,6 @@ export function saveStates(states: States): void {
  * counted as an agent home, `~/.claude-<name>.lock` was filled with skills and the lock could not be released.
  */
 export const isLock = (name: string): boolean => name.endsWith(".lock");
-
-/** `HOSTNAME` is not set on macOS, so the template was writing "unknown" on exactly this machine. */
-function machineName(): string {
-  return slug(hostname().replace(/\.local$/i, "")) || "unknown";
-}
 
 export function hashBytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");

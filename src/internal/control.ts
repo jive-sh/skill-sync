@@ -19,7 +19,8 @@ import type { ListedSkill } from "./wire";
  */
 
 export type ControlRequest =
-  | { readonly type: "login" }
+  /** `id` is the ID to ask for when the service does not know this machine's key yet; null asks for the hostname. */
+  | { readonly type: "login"; readonly id: string | null }
   | { readonly type: "logout" }
   /** The synced list, which the daemon fetches from the server with its token. */
   | { readonly type: "list" }
@@ -42,6 +43,7 @@ export type ControlRequest =
 export type ControlEvent =
   /** Sign-in has started: the page that approves it with a passkey, from a browser on this computer or any other. */
   | { readonly type: "open"; readonly url: string }
+  /** `machine` is the machine's ID. */
   | { readonly type: "signedIn"; readonly machine: string }
   | { readonly type: "signedOut"; readonly revoked: boolean }
   | { readonly type: "list"; readonly skills: ReadonlyArray<ListedSkill> }

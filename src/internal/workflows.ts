@@ -2,7 +2,7 @@ import type { localPlatform } from './local-platform';
 import { Effect } from 'effect';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { machineId, slug, workflowId } from './machine';
+import { isWorkflowSlug, slugOf } from './wire';
 
 export interface Origin {
   readonly url: string;
@@ -28,7 +28,7 @@ export interface WorkflowHost {
 }
 const id = z.string().trim().min(1).max(256);
 const request = z.strictObject({
-  type: z.literal('workflowRequest'), id, workflow: z.string().max(512).regex(machineId),
+  type: z.literal('workflowRequest'), id, workflow: z.string().refine(isWorkflowSlug),
   operation: z.enum(['describe', 'getTask', 'listTasks', 'submitEvent']),
   clientId: id, direct: z.literal(true).optional(), args: z.record(z.string(), z.unknown()),
 });
@@ -45,25 +45,29 @@ const canonical = (input: unknown): string => JSON.stringify(input, (_key, value
     ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
     : value);
 
-export function workflowDirectory(machine: string, hosts: readonly WorkflowHost[], authorize: (approval: string) => Promise<Origin | undefined>) {
+/**
+ * The workflows this daemon offers over the hub, each by its slug: the hub routes a request here by this machine's key,
+ * and shows each workflow to people as `<machine ID>.<slug>`. `machineKey` scopes the submission keys to this machine.
+ */
+export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHost[], authorize: (approval: string) => Promise<Origin | undefined>) {
   const entries = hosts.flatMap(({ platform, events }) => platform.steps.declaredWorkflows()
-    .filter(d => !d.system && machineId.test(machine) && slug(d.name))
+    .filter(d => !d.system && isWorkflowSlug(slugOf(d.name)))
     .map(d => ({
-      entry: { id: workflowId(machine, d.name), name: d.name, description: d.description },
+      entry: { workflow: slugOf(d.name), name: d.name, description: d.description },
       platform, events: events.filter(e => e.workflow === d.name),
     })));
   // A new declaration with the same slug must not silently take over an existing one.
-  const unique = entries.filter(a => entries.filter(b => b.entry.id === a.entry.id).length === 1);
+  const unique = entries.filter(a => entries.filter(b => b.entry.workflow === a.entry.workflow).length === 1);
   const catalog = unique.map(w => w.entry);
 
   const execute = async (input: WorkflowRequest) => {
     const { workflow, args, operation, clientId, direct } = request.parse(input);
-    const host = unique.find(w => w.entry.id === workflow);
+    const host = unique.find(w => w.entry.workflow === workflow);
     if (!host) throw new Unavailable('Unknown or ambiguous workflow on this machine.');
     const { entry, platform, events } = host;
     if (operation === 'describe') {
       z.strictObject({}).parse(args);
-      return { ...entry, events: events.map(({ event, description, schema, directOnly }) => ({ event, description, schema, ...(directOnly && { directOnly }) })) };
+      return { name: entry.name, description: entry.description, events: events.map(({ event, description, schema, directOnly }) => ({ event, description, schema, ...(directOnly && { directOnly }) })) };
     }
     if (operation === 'submitEvent') {
       const { event, fields, requestId, approval } = submission.parse(args);
@@ -71,12 +75,12 @@ export function workflowDirectory(machine: string, hosts: readonly WorkflowHost[
       if (matches.length !== 1) throw new Unavailable('Unknown workflow event.');
       const definition = matches[0]!;
       if (definition.directOnly && !direct) throw new Unavailable('This event requires direct access.');
-      const stable = key(machine, clientId, requestId);
+      const stable = key(machineKey, clientId, requestId);
       const origin = direct ? { url: 'urn:skill-sync:' + stable, channel: '', assignment: '', direct: true }
         : approval ? await authorize(approval) : undefined;
       if (!origin) throw new Unavailable('This request needs a current approval.');
       definition.validate?.(fields, origin);
-      const arrived = platform.bindEvent(stable, direct ? null : key(machine, origin.url, approval!),
+      const arrived = platform.bindEvent(stable, direct ? null : key(machineKey, origin.url, approval!),
         key(workflow, event, canonical(fields), canonical(origin)));
       if (arrived === undefined) throw new Unavailable('Request ID or approval already bound to a different submission.');
       return definition.submit({ fields, requestId: stable, arrived, origin });
@@ -86,7 +90,7 @@ export function workflowDirectory(machine: string, hosts: readonly WorkflowHost[
     const tasks = await Effect.runPromise(platform.tasks.taskSummaries({ workflow: entry.name }));
     // Don't serialize notes, raw prompts, local paths or agent inputs.
     const summary = (t: typeof tasks[number]) => ({
-      task: String(t.id), workflow, status: t.status, tries: t.tries, since: t.since,
+      task: String(t.id), status: t.status, tries: t.tries, since: t.since,
     });
     if ('task' in filter) {
       const task = tasks.find(t => String(t.id) === filter.task);

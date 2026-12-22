@@ -55,7 +55,7 @@ for (const { file, watch, reason } of [
     const dir = join(home, '.jive');
     mkdirSync(dir);
     const settings = join(dir, file);
-    writeFileSync(settings, JSON.stringify({ endpoint: 'https://example.invalid', machine: 'scratch', ...watch }));
+    writeFileSync(settings, JSON.stringify({ endpoint: 'https://example.invalid', ...watch }));
     const { daemon, cli, watching, stop } = startDaemon(home);
     let log: string;
     try {
@@ -80,7 +80,7 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
   mkdirSync(dir);
   mkdirSync(join(home, 'bin'));
   const settings = join(dir, 'skill-sync.json');
-  const original = { endpoint: 'https://example.invalid', machine: 'scratch', exclude: ['keep'] };
+  const original = { endpoint: 'https://example.invalid', exclude: ['keep'] };
   const oldPairs = { kind: 'github-pull-requests', repositories: ['Owner/One', 'Owner/Two'], authors: ['Alice', 'Bob'], project: 'project-1' };
   writeFileSync(settings, JSON.stringify({ ...original, commentWatch: { tag: 'agent', sources: [docSource, oldPairs] } }), { mode: 0o600 });
   writeFileSync(join(dir, 'comment-watch-t3.json'), JSON.stringify({ commentRouters: { 'project-1': 'https://example.invalid/t3' } }));

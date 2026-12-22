@@ -45,11 +45,11 @@ test.each([
 });
 
 test('where the settings name no order, the order the machine ran in is written once, keeping the rest of the file and its mode', async () => {
-  const file = settingsFile({ endpoint: 'https://skill-sync.jive.sh', machine: 'testbox', commentWatch: { sources: [] } });
+  const file = settingsFile({ endpoint: 'https://skill-sync.jive.sh', commentWatch: { sources: [] } });
   let discovered = 0;
   const discover = () => { discovered += 1; return CODEX_FIRST; };
   expect(await Effect.runPromise(ensureInferenceSubscriptions({ file, discovered: discover }))).toEqual({ subscriptions: CODEX_FIRST, written: true });
-  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ endpoint: 'https://skill-sync.jive.sh', machine: 'testbox', commentWatch: { sources: [] }, [SUBSCRIPTIONS_KEY]: CODEX_FIRST });
+  expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ endpoint: 'https://skill-sync.jive.sh', commentWatch: { sources: [] }, [SUBSCRIPTIONS_KEY]: CODEX_FIRST });
   expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   // From then on it is configuration: an order edited in the file stands, and nothing is discovered again.
   const edited = [CODEX_FIRST[1], CODEX_FIRST[0]];

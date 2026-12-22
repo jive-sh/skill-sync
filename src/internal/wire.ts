@@ -12,6 +12,7 @@ export interface RemoteFile {
   readonly hash: string | null;
   /** When this version was edited, in milliseconds since the epoch. The latest edit wins. */
   readonly editedAt: number;
+  /** The ID of the machine the edit came from. */
   readonly updatedBy: string;
 }
 
@@ -36,33 +37,106 @@ export interface PutFileRequest {
 }
 
 /**
- * `POST /cli/sign-in-requests` with `{ machine }`: a request to sign that machine in, approved with the passkey on
- * the page at `url`, from this computer or any other. The daemon keeps `claimSecret` in memory and claims the
- * request with it (`SignInClaim`); `url` carries only the request's id, so whoever sees the page cannot claim it.
+ * A machine's permanent identity: the public half of the Ed25519 key its daemon creates on first run, as its raw 32
+ * bytes in unpadded base64url. Everything the service stores about a machine is stored under this key.
  */
+export const isMachineKey = (value: string): boolean => /^[A-Za-z0-9_-]{43}$/.test(value);
+
+/** What a machine ID may be, in words, for every error that refuses one. */
+export const MACHINE_ID_RULE = "lowercase letters and digits in words joined by single hyphens, at most 63 characters";
+
+/**
+ * A machine's ID: the only name it has, shown on the dashboard and typed in every workflow ID. The service keeps one
+ * per machine key, unique among machines, and it can be renamed on the dashboard, so nothing stores it in place of the key.
+ */
+export const isMachineId = (value: string): boolean => value.length <= 63 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+
+/** Text as ID words: lowercased, with each run of other characters made one hyphen. A workflow's slug is its declared name so made. */
+export const slugOf = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+export const isWorkflowSlug = (value: string): boolean => value.length <= 128 && /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+
+/**
+ * A workflow as people see and type it: `<machine ID>.<workflow slug>`, such as `panda.pr-watch`. Neither part can
+ * hold a dot, so every ID has exactly one reading.
+ */
+export interface WorkflowAddress {
+  readonly machineId: string;
+  readonly workflow: string;
+}
+export const formatWorkflowId = (address: WorkflowAddress): string => `${address.machineId}.${address.workflow}`;
+export function parseWorkflowId(id: string): WorkflowAddress | undefined {
+  const dot = id.indexOf(".");
+  if (dot === -1) return undefined;
+  const machineId = id.slice(0, dot);
+  const workflow = id.slice(dot + 1);
+  return isMachineId(machineId) && isWorkflowSlug(workflow) ? { machineId, workflow } : undefined;
+}
+
+/**
+ * `POST /cli/sign-in-requests`: a request to sign this machine in, approved with the passkey on the page at `url`,
+ * from this computer or any other. `key` is the machine's key; `id` is the ID it asks for when the service does not
+ * know the key yet (a machine already known keeps its ID). The daemon keeps `claimSecret` in memory and claims the
+ * request with it (`SignInClaimRequest`); `url` carries only the request's id, so whoever sees the page cannot claim it.
+ */
+export interface SignInRequest {
+  readonly key: string;
+  readonly id: string;
+}
 export interface SignInRequestCreated {
   readonly url: string;
   readonly claimSecret: string;
   readonly expiresAt: number;
 }
 
-/** `POST /cli/sign-in-requests/claim` with `{ claimSecret }`: the machine's token, once, after the passkey approved it. */
+/**
+ * `POST /cli/sign-in-requests/claim`. `signature` is the machine key's Ed25519 signature of `signInClaimMessage`, in
+ * unpadded base64url: only the daemon holding the key's private half can collect the token, and each signature names
+ * one request's secret, so it cannot be replayed on another.
+ */
+export interface SignInClaimRequest {
+  readonly claimSecret: string;
+  readonly signature: string;
+}
+export const signInClaimMessage = (claimSecret: string): string => `skill-sync sign-in claim\n${claimSecret}`;
+
+/** The machine's token, once, after the passkey approved it, with the ID the machine has. */
 export type SignInClaim =
   | { readonly state: "pending" }
-  | { readonly state: "approved"; readonly token: string }
+  | { readonly state: "approved"; readonly token: string; readonly id: string }
   /** Expired, already claimed, or never created. */
-  | { readonly state: "expired" };
+  | { readonly state: "expired" }
+  /** Approved, but no token can be issued: the reason says what to do. */
+  | { readonly state: "refused"; readonly reason: string };
 
 /**
- * The header every daemon request names its configured machine in (`machine` in `~/.jive/skill-sync.jsonc`).
- * The service names a machine only from its token's row, and refuses a request whose header names another
- * machine (`MachineMismatch`), so a token copied from one machine onto another cannot write as the first.
+ * `POST /cli/machine-key`, with the token: binds a token issued before machines had keys to this machine's key, and
+ * moves everything the service holds under the machine's old name to that key. `signature` signs `machineKeyMessage`
+ * with the key. A token already bound to this key is answered the same way, so a daemon sends it on every start.
  */
-export const MACHINE_HEADER = "x-skill-sync-machine";
+export interface MachineKeyRegistration {
+  readonly key: string;
+  readonly signature: string;
+}
+export const machineKeyMessage = (token: string): string => `skill-sync machine key\n${token}`;
+export interface MachineKeyRegistered {
+  readonly id: string;
+}
 
 /**
- * The service's answer, with status 403, to a request whose `MACHINE_HEADER` is not the machine its token was
- * issued to. `tokenMachine` is the machine the token belongs to.
+ * The header every daemon request names its machine key in. The service names a machine only from its token's row,
+ * and refuses a request whose header names another key (`MachineMismatch`), so a token copied from one machine onto
+ * another cannot write as the first. A request without it comes from a daemon that predates machine keys, and is
+ * refused with `UPGRADE_REQUIRED_STATUS`.
+ */
+export const MACHINE_KEY_HEADER = "x-skill-sync-machine-key";
+
+/** The status, and the error, that refuse a daemon from before machine keys. */
+export const UPGRADE_REQUIRED_STATUS = 426;
+export const UPGRADE_REQUIRED_ERROR = "this skill-sync predates machine keys and is no longer accepted: run `skill-sync upgrade`";
+
+/**
+ * The service's answer, with status 403, to a request whose `MACHINE_KEY_HEADER` is not the key its token was
+ * issued to. `tokenMachine` is the ID of the machine the token belongs to.
  */
 export interface MachineMismatch {
   readonly error: string;
@@ -133,7 +207,7 @@ export interface ListedSkill {
    * Absent from a service that predates the count, so a daemon released first still lists.
    */
   readonly words?: number | null;
-  /** The latest edit of any of its files, and the display name of the machine it came from; null with no files. */
+  /** The latest edit of any of its files, and the ID of the machine it came from; null with no files. */
   readonly editedAt: number | null;
   readonly editedBy: string | null;
 }
@@ -288,7 +362,8 @@ export interface AccountUsage {
 
 /** Daemon → hub, over the daemon's WebSocket. */
 export type DaemonMessage =
-  | { readonly type: "workflowCatalog"; readonly workflows: ReadonlyArray<{id: string; name: string; description: string}> }
+  /** The workflows this daemon runs: each by its slug (`slugOf` its name), which the hub prefixes with the machine ID. */
+  | { readonly type: "workflowCatalog"; readonly workflows: ReadonlyArray<{ workflow: string; name: string; description: string }> }
   | { readonly type: "workflowResult"; readonly id: string; readonly ok: true; readonly value: unknown }
   | { readonly type: "workflowResult"; readonly id: string; readonly ok: false; readonly error: string }
   | { readonly type: "commentAck"; readonly id: string }
@@ -344,7 +419,7 @@ export const discordInviteLink = (applicationId: string): string =>
 
 /** Hub → daemon. `prefs` replaces what syncs; `changed` means another write landed on the server; `setLimit` comes from the dashboard. */
 export type HubToDaemon =
-  | { readonly type: "workflowRequest"; readonly id: string; readonly clientId: string; readonly workflow: string;
+  | { readonly type: "workflowRequest"; readonly id: string; readonly clientId: string; /** The workflow's slug: the hub has already chosen this daemon by its key. */ readonly workflow: string;
       readonly operation: "describe" | "listTasks" | "getTask" | "submitEvent"; readonly args: Record<string, unknown>; readonly direct?: true }
   | import("./comment-watch/notice-schema").CommentNotice
   | { readonly type: "prefs"; readonly folders: ReadonlyArray<FolderPrefs> }
@@ -387,7 +462,7 @@ export type Refinement =
 /** Hub → dashboard, beside the snapshot: one machine's refinement as it last reported it, which outlives its connection. */
 export interface MachineRefinement {
   readonly type: "refinement";
-  readonly machine: string;
+  readonly machineKey: string;
   readonly reportedAt: number;
   readonly refinement: Refinement;
 }
@@ -412,10 +487,10 @@ export interface FolderView {
 }
 
 export interface MachineView {
-  /** The name the machine's daemon uses; it identifies the machine and never changes. */
-  readonly machine: string;
-  /** What the dashboard calls it: renamed there, or the machine name until then. */
-  readonly name: string;
+  /** The machine's key (`isMachineKey`): it identifies the machine and never changes. */
+  readonly key: string;
+  /** The machine's ID (`isMachineId`), its only name, which the dashboard renames. */
+  readonly id: string;
   /** True while this machine's daemon holds a connection to the hub. */
   readonly online: boolean;
   /** The version its connected daemon runs; null while offline, or when the daemon is too old to say. */
@@ -430,7 +505,8 @@ export interface MachineView {
 /** A skill on the synced list, as the server holds it: the version every enabled folder converges on. */
 export interface SyncedSkill {
   readonly name: string;
-  readonly files: ReadonlyArray<FileHash & { readonly updatedBy: string; readonly editedAt: number }>;
+  /** `updatedByKey` is the key of the machine each file was last edited on. */
+  readonly files: ReadonlyArray<FileHash & { readonly updatedByKey: string; readonly editedAt: number }>;
 }
 
 /** Hub → dashboard: the whole picture, resent on every change. It is small, and a diff protocol is not. */
@@ -440,8 +516,8 @@ export interface Snapshot {
   readonly version: string;
   /** The `latest` version of this package on npm, which every daemon upgrades to; null if npm could not be reached. */
   readonly publishedVersion: string | null;
-  /** Display name for every machine name that appears anywhere in the snapshot, including old log entries. */
-  readonly names: Readonly<Record<string, string>>;
+  /** The ID of every machine key that appears anywhere in the snapshot, including the machine each file was last edited on. */
+  readonly machineIds: Readonly<Record<string, string>>;
   readonly skills: ReadonlyArray<SyncedSkill>;
   readonly machines: ReadonlyArray<MachineView>;
   readonly accounts: ReadonlyArray<AccountView>;
@@ -449,7 +525,7 @@ export interface Snapshot {
 
 /** One machine's latest reading of one account folder, as the service keeps it, offline machines included. */
 export interface MachineAccountReading {
-  readonly machine: string;
+  readonly machineKey: string;
   /** When the machine's daemon last sent this account. */
   readonly reportedAt: number;
   readonly usage: AccountUsage;
@@ -457,7 +533,7 @@ export interface MachineAccountReading {
 
 /** One machine's reading as the dashboard shows it: its local use is the sessions counted on this machine. */
 export interface MachineAccountView {
-  readonly machine: string;
+  readonly machineKey: string;
   readonly reportedAt: number;
   readonly usage: Omit<AccountUsage, "local"> & { readonly local: LocalUseTotal };
 }
@@ -469,7 +545,7 @@ export interface MachineAccountView {
 export type AccountKey =
   | { readonly kind: "email"; readonly email: string }
   | { readonly kind: "id"; readonly id: string }
-  | { readonly kind: "unidentified"; readonly machine: string; readonly home: string };
+  | { readonly kind: "unidentified"; readonly machineKey: string; readonly home: string };
 
 /** One account across every machine that has reported it. */
 export interface AccountView {
@@ -480,32 +556,39 @@ export interface AccountView {
   readonly limits: AccountLimits;
   /** Every machine's sessions added up, each session once; `partial` when a machine's could not be read. */
   readonly localTotal: LocalUseTotal;
-  /** Each machine's latest reading, by machine name. */
+  /** Each machine's latest reading, by machine key. */
   readonly machines: ReadonlyArray<MachineAccountView>;
 }
 
 /** Dashboard → hub. */
 export type DashboardMessage =
-  | { readonly type: "setFolder"; readonly machine: string; readonly path: string; readonly enabled: boolean }
+  | { readonly type: "setFolder"; readonly machineKey: string; readonly path: string; readonly enabled: boolean }
   /** Adds a skill to the synced list, or removes it: one list for every machine and folder. */
   | { readonly type: "setSkill"; readonly skill: string; readonly synced: boolean }
-  /** An empty name restores the machine name. */
-  | { readonly type: "renameMachine"; readonly machine: string; readonly name: string }
+  /** Gives the machine a new ID; refused with `MachineRenameRefused` when the ID is taken or not `isMachineId`. */
+  | { readonly type: "renameMachine"; readonly machineKey: string; readonly id: string }
   /** A limit of a machine's workflow, passed to that machine's daemon. */
-  | ({ readonly type: "setLimit"; readonly machine: string } & LimitChange)
+  | ({ readonly type: "setLimit"; readonly machineKey: string } & LimitChange)
   /** A Discord bot token for one machine, passed to its daemon and kept nowhere on the way. */
-  | { readonly type: "setDiscordBotToken"; readonly machine: string; readonly token: string }
-  | ({ readonly type: "setSlackTokens"; readonly machine: string } & SlackTokens);
+  | { readonly type: "setDiscordBotToken"; readonly machineKey: string; readonly token: string }
+  | ({ readonly type: "setSlackTokens"; readonly machineKey: string } & SlackTokens);
+
+/** Hub → the dashboard that asked for a rename: why the machine keeps its ID. */
+export interface MachineRenameRefused {
+  readonly type: "machineRenameRefused";
+  readonly machineKey: string;
+  readonly reason: string;
+}
 
 export interface SlackTokensNotDelivered {
   readonly type: "slackTokensNotDelivered";
-  readonly machine: string;
+  readonly machineKey: string;
   readonly reason: string;
 }
 
 /** Hub → the dashboard that sent a token: it reached no daemon, and nothing kept it. */
 export interface DiscordBotTokenNotDelivered {
   readonly type: "discordBotTokenNotDelivered";
-  readonly machine: string;
+  readonly machineKey: string;
   readonly reason: string;
 }

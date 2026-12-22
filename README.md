@@ -16,7 +16,7 @@ stays signed in through restarts, reboots and upgrades until you run `skill-sync
 token.
 
 ```
-skill-sync login     sign this machine in with your passkey; the daemon starts syncing
+skill-sync login     sign this machine in with your passkey; the daemon starts syncing (--id <id> names a new machine)
 skill-sync logout    revoke this machine's token and stop syncing
 skill-sync list      list the skills that sync, as the server holds them (needs a sign-in)
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
@@ -46,8 +46,41 @@ pressed. Tab never starts the daemon: when none is running, or it does not answe
 instead. Installing or upgrading turns Tab completion on in your shell; `skill-sync --remove-completion` turns
 it off.
 
-Everything else — which folders sync, unticking skills, renaming computers — is on the
+Everything else — which folders sync, unticking skills, changing a computer's ID — is on the
 dashboard.
+
+## Machines, keys and IDs
+
+Each machine has a key and an ID:
+
+- **Key**: the daemon creates an Ed25519 key pair on its first run and keeps the private half in
+  `~/.jive/skill-sync-machine-key.pem`, readable only by your user. The public half is the machine's permanent
+  identity. The service stores everything about a machine (its folders, edits, account readings, workflow access)
+  under its key.
+- **ID**: the machine's only name, such as `panda`: lowercase letters and digits in words joined by single hyphens,
+  at most 63 characters. The service maps each key to one ID, and no two machines share an ID. You change it on the
+  dashboard; a taken or invalid ID is refused there with the reason. Because nothing is stored under the ID, a rename
+  changes nothing else.
+
+`skill-sync login` registers the key. A machine the service does not know asks for its hostname as its ID, or for
+`skill-sync login --id <id>`; if that ID is taken, the sign-in is refused and says so. A machine the service already
+knows keeps its ID. The daemon proves it holds the key when it collects its token, and names the key on every request.
+
+A workflow's ID is `<machine ID>.<workflow>`, such as `panda.pr-watch`: the machine's ID, a dot, then the
+workflow's name in lowercase words joined by hyphens. That is the ID the dashboard, the MCP tools and the MCP client
+permissions show and take. The service turns the machine ID into the machine's key, stores `(key, workflow)`, and
+sends each request over that key's connection, so a rename never moves access to another machine.
+
+**Upgrading from a version before machine keys** (0.32.0). Nothing older is accepted:
+
+- The service refuses a daemon that predates machine keys with HTTP 426 and `run skill-sync upgrade`. Daemons
+  upgrade themselves within 5 minutes.
+- A daemon whose `~/.jive/skill-sync.jsonc` still has `"machine"` does not start. It logs
+  `… still has "machine": "<name>" … delete the "machine" line from <file>`, checks the file every 10 seconds, and
+  starts once the line is gone.
+- A machine signed in before keys keeps its token. On its first start after the upgrade the daemon binds that token to
+  its new key, and the service moves everything it held under the old name to the key. Each machine's ID was set
+  from the name the dashboard showed for it, made a valid ID (`Panda` became `panda`), else from its old name.
 
 ## Adding a skill from an agent
 
@@ -81,7 +114,7 @@ one open, `#accounts`, `#computers` or `#refinement`):
   it. Each limit gets a column with the share used and the time to its reset; then each computer's own use of
   the account over the last 30 days, and when the limits were read. See [Account usage](#account-usage).
 - **Skills & computers**: the synced skills, with the shared version of each and where it was last edited; then each
-  machine (renameable), whether its daemon is running and which version it runs, and its skills folders, one line
+  machine by its ID (which you can change), whether its daemon is running and which version it runs, and its skills folders, one line
   each with its checkbox, state and counts (synced, not synced, and how many synced skills differ here). Opening a
   folder lists its skills and their files. A daemon older than the published version is marked "update pending"; it
   upgrades itself within 5 minutes.
@@ -111,7 +144,7 @@ that daemon’s existing connection. You can leave inbound ports closed.
 
 1. Run `skill-sync login` on the computer that runs the workflow. Sign in to the dashboard and open
    [MCP clients](https://skill-sync.jive.sh/mcp-clients). Name the client and select the workflows
-   it needs. Only online computers advertise workflows. Check the machine name in each ID.
+   it needs. Only online computers advertise workflows. Each ID is `<machine ID>.<workflow>`.
 2. Choose **Read only** to inspect tasks or **Read and submit with approval** for a shared Slack agent.
    Reserve **Read and submit directly** for trusted automation that can act without human approval.
 3. Select **Create token**. The dashboard shows the token once. Save it in the client’s credential
@@ -121,7 +154,7 @@ that daemon’s existing connection. You can leave inbound ports closed.
    [Claude Tag](https://claude.com/docs/claude-tag/admins/connections/custom#add-a-custom-mcp-server),
    open the settings for the **harness channel**, choose **MCP Connector** and use **Fixed headers**.
    Adding the connector at the organization level can give other channels access.
-5. Call `workflows_list`. Pass the exact ID it returns, such as `alex-pr-watch`, as `workflow` to
+5. Call `workflows_list`. Pass the exact ID it returns, such as `panda.pr-watch`, as `workflow` to
    `workflows_describe` for the events and their input schemas. Use `workflows_list_tasks` to find a
    task and `workflows_get_task` with its `task` ID to check its status.
 
@@ -1256,7 +1289,7 @@ The dispatch experiment (`dispatch/experiment.ts`) checks channel overrides befo
 
 ## Configuration
 
-`~/.jive/skill-sync.jsonc` holds the endpoint and the machine name, written on first run, what the machine watches (above)
+`~/.jive/skill-sync.jsonc` holds the endpoint, written on first run, what the machine watches (above)
 where you add it, and `inferenceSubscriptions`: the order every agent step of the comment watch and skill refinement runs
 in. Each entry names a provider whose CLI runs it (`claude` or `codex`), the account it runs as (its folder's name in the
 home folder, as the dashboard names accounts, or an absolute path) and the model it asks for:
@@ -1280,9 +1313,9 @@ is refused, and the comment watch and skill refinement say why.
 so anything that can read your home directory can copy the token; signing out, or the server rejecting the
 token, deletes it.
 
-Each token is issued to one machine, and the server records everything sent with it (folders, edits, account
-readings) as that machine's. A token copied onto another computer, as when you copy your home folder to a new
-one, is refused there: the server answers that the token belongs to the machine it was issued to, and that
+Each token is issued to one machine key, and the server records everything sent with it (folders, edits, account
+readings) as that machine's. A token copied onto another computer without its key file, as when you copy part of
+your home folder to a new one, is refused there: the server answers that the token belongs to the machine it was issued to, and that
 computer's daemon stops syncing and reporting, logs which machine the token belongs to, and answers `list`,
 `add` and `logout` with the same explanation. Run `skill-sync login` on it to sign it in as itself. Do not run
 `skill-sync logout` there: it would revoke the other machine's token. The daemon refuses to, and so does the

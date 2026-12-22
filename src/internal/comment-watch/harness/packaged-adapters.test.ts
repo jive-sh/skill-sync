@@ -42,7 +42,7 @@ const customLine = async (input: { readonly bin: string; readonly provider: stri
   fs.symlinkSync(Bun.which('node')!, path.join(commands, 'node'));
   fs.writeFileSync(path.join(commands, provider), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   fs.writeFileSync(path.join(settings, 'skill-sync.json'), JSON.stringify({
-    endpoint: 'https://example.invalid', machine: 'scratch',
+    endpoint: 'https://example.invalid',
     inferenceSubscriptions: [{ provider, account: '.' + provider, model: 'test' }],
     commentWatch: { tag: 'agent', sources: [{
       kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'project-1' }], tokenCommand: ['/bin/false'],

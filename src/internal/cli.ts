@@ -31,6 +31,15 @@ import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 
 const DASHBOARD = "https://skill-sync.jive.sh/";
 
+/** The settings' excluded names for Tab, which shows candidates even while the settings are refused (`RetiredMachineSetting`); the daemon says why. */
+function excludedForTab(): ReadonlyArray<string> {
+  try {
+    return loadSettings()?.exclude ?? [];
+  } catch {
+    return [];
+  }
+}
+
 /** How long Tab waits for the daemon before showing that it did not answer; it never starts one. */
 const TAB_TIME_LIMIT_SECONDS = 3;
 
@@ -47,11 +56,12 @@ class UpgradeFailed extends Data.TaggedError("UpgradeFailed")<{ readonly message
 export const skillSync = Cli.make("skill-sync", {
   login: Cli.command({
     description: "sign this machine in with your passkey, approved in a browser on this computer or any other; it stays signed in until you log out",
-    *run() {
-      const machine = yield* withDaemon((daemon) => daemon.login((url) => pipe(
+    flags: { id: Cli.flag.string({ description: "the ID a machine the service does not know yet asks for: lowercase letters and digits in hyphen-joined words; the hostname when not given" }) },
+    *run({ flags }) {
+      const machine = yield* withDaemon((daemon) => daemon.login({ id: flags.id, openSignInPage: (url) => pipe(
         Effect.log(`Approve this sign-in with your passkey at ${url} (in a browser on this computer or any other, such as your phone). Waiting…`),
         Effect.andThen(Effect.sync(() => openBrowser(url))),
-      )));
+      ) }));
       yield* Effect.log(`Signed in. ${machine} is syncing; choose what syncs at ${DASHBOARD}`);
     },
   }),
@@ -86,7 +96,7 @@ export const skillSync = Cli.make("skill-sync", {
     description: "put a skill meant for every project on the synced list; give its folder name, which must match the name in its SKILL.md. It must be in a folder skill-sync syncs, with a valid SKILL.md. Repeating it changes nothing",
     *choices() {
       const synced = (yield* listForTab).map((skill) => skill.name);
-      return addableSkills({ folders: detectFolders(), exclude: loadSettings()?.exclude ?? [], synced });
+      return addableSkills({ folders: detectFolders(), exclude: excludedForTab(), synced });
     },
     next: (skill) => Cli.command({
       description: `put ${skill} on the synced list`,

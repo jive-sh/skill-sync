@@ -1,10 +1,11 @@
 /**
  * SETTLE PLAN: one run a settle signal Find read, in code (`settlement.ts`): a `clanker COMPLETE` anywhere in the discussion,
- * or a ✅ (🎉 on GitHub) on its first post or on the agent's latest **Done**, whoever gave it and whenever. A discussion is
- * settled once, by the first signal for it. On every source the workflow first posts there that the conversation is being
- * resolved, once, then has the source settle it as it can (`IConversationSettlement`) and say what it did; the workflow knows
- * no more of it. One the source refuses leaves the discussion open. One it lacks a permission for leaves it open too, and the
- * workflow posts there which permission is missing and how to give it. A signal given after that tries again.
+ * a ✅ (🎉 on GitHub) on its first post or on the agent's latest **Done**, or a person's resolve with the place's own
+ * control, whoever gave it and whenever. A discussion is settled once, by the first signal for it. On every source the
+ * workflow first posts there that the conversation is being resolved, once, but where a person resolved it themselves, then
+ * has the source settle it as it can (`IConversationSettlement`) and say what it did; the workflow knows no more of it. One
+ * the source refuses leaves the discussion open. One it lacks a permission for leaves it open too, and the workflow posts
+ * there which permission is missing and how to give it. A signal given after that tries again.
  *
  * A discussion its place still shows open after that is settled again on each poll (`reconcile.ts`), by the same signal: a
  * reply or a person reopened it. It is not announced again. One a later request opened again (`find.ts`) is settled anew, by
@@ -13,6 +14,7 @@
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import { missingPermissionNotice, RESOLVING } from '../protocol';
+import { resolveSignalKey } from '../settlement';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore, KeptSignal } from '../store/interface';
 import { FIND_WORKFLOW } from './find';
@@ -88,6 +90,8 @@ export const defineSettle = (deps: {
     if (Option.isNone(maybeSignal)) return ACTED_ON;
     const signal = maybeSignal.value;
     if (signal.begun) return 'not posted: its source is settling it already';
+    // A person resolved it, and saw it resolved: a post would open it again, and after they reopen it, say nothing new.
+    if (signal.key === resolveSignalKey(signal)) return 'not posted: a person resolved it';
     const maybeSource = sourceOf(signal);
     if (Option.isNone(maybeSource)) return 'not posted: this machine no longer watches it';
     return yield* postNotice({ source: maybeSource.value, signal, notice: 'resolving', text: RESOLVING });

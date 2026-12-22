@@ -1,6 +1,7 @@
 import { Effect, Option, pipe } from 'effect';
 import { Function, Query, Table } from 'effect-qb';
 import { databaseFailure, type Database } from '../../database';
+import { resolveSignalKey } from '../settlement';
 import type { SettleSignal } from '../source/interface';
 import { WatchStoreError, type ISettlements, type KeptNotice, type KeptSignal } from './interface';
 import { c, eventConversations, settlementNotices, signals } from './tables';
@@ -63,6 +64,19 @@ export class SqliteSettlements implements ISettlements {
       Query.select({ key: e.key }), Query.from(e), Query.innerJoin(s, OF_THE_SAME_DISCUSSION), Query.where(Query.and(Query.eq(e.key, key), SETTLING)), Query.limit(1),
     )));
     return found.length > 0;
+  }
+
+  *isResolvedSince(key: string): Effect.fn.Return<boolean, WatchStoreError> {
+    const [found] = yield* attempt(this.database.execute(pipe(
+      Query.select({ source: e.source, discussion: e.conversation, at: c.found_at }), Query.from(e), Query.innerJoin(c, Query.eq(c.key, e.key)),
+      Query.where(Query.eq(e.key, key)),
+    )));
+    if (found === undefined) return false;
+    const resolved = yield* attempt(this.database.execute(pipe(
+      Query.select({ key: s.key }), Query.from(s),
+      Query.where(Query.and(Query.eq(s.key, resolveSignalKey(found)), SETTLING, Query.gte(s.found_at, found.at))), Query.limit(1),
+    )));
+    return resolved.length > 0;
   }
 
   *isSettling(key: string): Effect.fn.Return<boolean, WatchStoreError> {

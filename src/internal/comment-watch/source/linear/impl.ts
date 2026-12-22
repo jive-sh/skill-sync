@@ -155,6 +155,7 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
       .filter((r) => r.emoji === SETTLES).map((r) => ({ person: r.user?.id ?? r.id, created: r.createdAt }));
     return new Map(discussions.map(({ id, original, maybeDone }) => [id, {
       closed: now.get(original.thread)?.resolvedAt !== null,
+      resolved: typeof now.get(original.thread)?.resolvedAt === 'string',
       checks: Option.some({ emoji: '✅', original: checksOn(original), done: Option.match(maybeDone, { onNone: () => [], onSome: checksOn }) }),
     }]));
   }

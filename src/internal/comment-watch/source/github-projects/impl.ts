@@ -164,6 +164,7 @@ export class GitHubProjectsSource implements ICommentSource, ITicketPlatform<Git
       .map((r) => ({ person: r.user?.login.toLowerCase() ?? r.id, created: r.createdAt }));
     return new Map(discussions.map((d) => [d.id, {
       closed: Option.match(threadOf(d), { onNone: () => true, onSome: (thread) => now.get(thread)?.isResolved !== false }),
+      resolved: Option.match(threadOf(d), { onNone: () => false, onSome: (thread) => now.get(thread)?.isResolved === true }),
       checks: Option.some({ emoji: '🎉', original: checksOn(d.original), done: Option.match(d.maybeDone, { onNone: () => [], onSome: checksOn }) }),
     }]));
   }

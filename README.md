@@ -514,7 +514,8 @@ daemon never deletes it.
   they are now, so every read gives the same answer. The watch never adds a ✅ of its own and accepts a signal from any
   person. **Comment watch › Settle plan** settles each discussion once, however many signals it gets and however often
   a run is retried. On every source it first posts “🤖: Marked as done. Resolving conversation…” in the discussion, once,
-  even after a retry or a restart. Then the source settles the discussion in its own way:
+  even after a retry or a restart, except where a person resolved it themselves (next point). Then the source settles
+  the discussion in its own way:
   - **Discord:** the bot waits at least five seconds after that notice in its own public thread. If the conversation is
     still settled, the bot archives and permanently deletes the thread and its replies, then deletes the channel message
     that started it.
@@ -525,8 +526,8 @@ daemon never deletes it.
   - **GitHub:** a review thread is resolved; a comment in the pull request's own conversation, which GitHub can't
     resolve, is marked settled. The pull request stays open. That conversation is the whole pull request, so a later
     comment there starts a new discussion and gets no fixed reply.
-  - **Google Docs:** the original comment is resolved, by a reply that only resolves it, as the editor does. Only
-    `clanker COMPLETE` works there, since Google shows programs no reactions.
+  - **Google Docs:** the original comment is resolved, by a reply that only resolves it, as the editor does.
+    `clanker COMPLETE` and the editor's ✓ work there, but no ✅, since Google shows programs no reactions.
   - **Confluence:** an inline comment is resolved; a footer discussion is marked settled, and so is an inline comment
     on an unpublished draft. A ✅ settles nothing yet: the reaction query tells only whether this account reacted,
     and it counts once that query is shown to give how many people did. `clanker COMPLETE` always works.
@@ -535,6 +536,15 @@ daemon never deletes it.
     there, since [Jira's public API gives no reactions](https://jira.atlassian.com/browse/JRACLOUD-78153).
   - **GitHub Projects:** an issue's discussion is marked settled, and so is a pull request's own conversation. An inline
     review thread is resolved. The signal there is a 🎉, as on any pull request.
+- **Resolving a discussion with its place's own button is the same as `clanker COMPLETE`.** That button is the ✓ on a
+  Google Docs comment, or Resolve on a Confluence inline comment, a Linear comment thread or a GitHub review thread. It
+  settles a discussion that holds a request for the agent or a reply from it, unless another signal settled it first.
+  Its work stops as after a COMPLETE: no agent is asked to answer it, and what an agent hands over there is refused. The
+  watch posts nothing in it, since a post would open it again: no “Marked as done” notice, no 👀, and no fixed reply to
+  a request read with the resolve. If someone opens it again, the watch resolves it again on the next read, without a
+  notice, as after a COMPLETE, and a request written after that gets the fixed reply. Slack, Discord and Jira have no
+  such button, and neither does the own conversation of a pull request or an issue, so only the signals above settle a
+  discussion there. Discord archives an idle thread by itself, so an archived thread is not settled.
 - **A settled discussion that is still open is settled again.** Every read says of each thread whether it is closed on
   its service: deleted, resolved, or of a kind nothing can close. While a settled one is open, because someone reopened
   it or a reply did, the watch settles it again on the next read, without posting the notice again. In Slack and Discord
@@ -1392,7 +1402,9 @@ separately.
   settled discussion is kept as `settled` instead of being queued for an agent, and **Deliver comments** checks again
   just before it tells the agent. While a read shows a settled discussion's thread open, **Find comments** queues the
   same signal again, and the source reads the thread as it is now before it changes anything: one already resolved or
-  deleted is left alone. The watch records a refusal and stops
+  deleted is left alone. A person's resolve is a signal keyed by its discussion alone, so a discussion gives at most one.
+  **Settle plan** posts no notice for it, and **Post reply** refuses a fixed reply to a comment found before that signal
+  or with it, since the person resolved the discussion with that comment in front of them. The watch records a refusal and stops
   processing that signal. If the service is temporarily unavailable, the watch retries the step, even after a restart.
 - **Each notice about settling once.** The watch records each notice in `comment_settle_notices` before it posts. After a
   post whose answer it never got, or a daemon stopped there, it waits a minute and looks for the notice in the discussion.

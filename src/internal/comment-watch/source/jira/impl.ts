@@ -134,7 +134,7 @@ export class JiraSource implements ICommentSource, ITicketPlatform<JiraTicket> {
   *removeNotices() { return { removed: 0, failed: [] }; }
 
   *states(discussions: ReadonlyArray<Discussion<JiraTicket>>): Effect.fn.Return<ReadonlyMap<string, DiscussionState>, SourceFailure> {
-    return new Map(discussions.map(({ id }) => [id, { closed: true, checks: Option.none() }]));
+    return new Map(discussions.map(({ id }) => [id, { closed: true, resolved: false, checks: Option.none() }]));
   }
 
   private *call<A>(path: string, schema: Schema.Codec<A, unknown>, body?: object, file?: ReplyImage): Effect.fn.Return<A, SourceFailure> {

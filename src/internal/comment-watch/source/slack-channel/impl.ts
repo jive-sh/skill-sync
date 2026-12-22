@@ -343,7 +343,8 @@ export class SlackChannelSource implements ICommentSource {
     const ref = this.settleRef({ settings, bot, root, message: original.ts, messages });
     const conversation = conversationOf({ team: bot.team, channel, root });
     return settleSignals({
-      facts: { posts, tag: this.input.tag, original, checks: Option.some({ emoji: '✅', original: onOriginal, done: onDone }) },
+      // Slack has no control that resolves a thread.
+      facts: { posts, tag: this.input.tag, original, checks: Option.some({ emoji: '✅', original: onOriginal, done: onDone }), resolved: false },
       source: this.id, discussion: conversation, conversation, ref: JSON.stringify(ref), target: { kind: 'project' },
       url: link({ bot, channel, message: original.ts }), idOf: (message) => message.ts,
     });

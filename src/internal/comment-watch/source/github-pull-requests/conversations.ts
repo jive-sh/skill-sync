@@ -116,7 +116,10 @@ export const readConversations = (input: {
           threads.push({ discussion, conversation: name, ref: refOf(thread), posts: posts.map((p) => threadPost(p.post)), closed: reviewThread?.isResolved ?? true });
         }
         settles.push(...settleSignals({
-          facts: { posts, tag: input.tag, original, checks: Option.some({ emoji: '🎉', original: hoorays(original), done: Option.match(maybeDone, { onNone: () => [], onSome: hoorays }) }) },
+          facts: {
+            posts, tag: input.tag, original, checks: Option.some({ emoji: '🎉', original: hoorays(original), done: Option.match(maybeDone, { onNone: () => [], onSome: hoorays }) }),
+            resolved: reviewThread?.isResolved === true,
+          },
           source: 'github', discussion, conversation: name, ref: refOf(thread),
           target: common.target, url: original.url, idOf: (e) => e.id,
         }));

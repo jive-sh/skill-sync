@@ -981,7 +981,8 @@ export class DiscordChannelSource implements ICommentSource {
     const maybeDone = Option.filter(latestDone(posts), (done) => done !== original);
     const onOriginal = Option.isSome(starter) ? yield* this.checkedBy({ message: starter.value, bot }) : [];
     const onDone = Option.isSome(maybeDone) ? yield* this.checkedBy({ message: maybeDone.value.first, bot }) : [];
-    return Option.some({ posts, tag: this.set.tag, original, checks: Option.some({ emoji: CHECK, original: onOriginal, done: onDone }) });
+    // Discord archives an idle thread by itself, so an archived thread is no person's resolve.
+    return Option.some({ posts, tag: this.set.tag, original, checks: Option.some({ emoji: CHECK, original: onOriginal, done: onDone }), resolved: false });
   }
 
   /**

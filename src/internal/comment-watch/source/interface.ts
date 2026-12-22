@@ -138,7 +138,8 @@ export interface Listed {
 
 /**
  * A person's signal that a discussion is settled, as `settlement.ts` reads it from the facts its source reported: a ✅ (🎉 on
- * GitHub) on the discussion's first post or on the agent's latest Done, or a post starting `clanker COMPLETE`.
+ * GitHub) on the discussion's first post or on the agent's latest Done, a post starting `clanker COMPLETE`, or the
+ * discussion resolved with its place's own control.
  */
 export interface SettleSignal {
   /** Names this signal and no other, on every machine, so it is taken once. */

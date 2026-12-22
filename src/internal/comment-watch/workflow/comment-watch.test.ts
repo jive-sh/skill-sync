@@ -2092,3 +2092,111 @@ test.each([
   expect(await settling()).toBe(2);
   expect(place.holding(RESOLVING)).toEqual([`🤖: ${RESOLVING}`]);
 }, 60_000);
+
+/** A place where a person resolves the discussion holding `text` with its own control, and opens it again. */
+const resolvable = [
+  { name: 'a Google Doc', make: () => {
+    const place = docPlace();
+    const threadOf = (text: string) => place.doc.threads.find((thread) => place.doc.posts(thread).some((p) => p.includes(text)))!;
+    return {
+      place,
+      // The editor's ✓ shows as a post with no words that resolves the comment, and its reopen as one that opens it.
+      resolve: (text: string) => { const thread = threadOf(text); thread.status = 'RESOLVED'; thread.replies.push({ postId: `resolve-${thread.replies.length}`, commentAction: 'RESOLVE', author: { displayName: 'The owner', me: true } }); },
+      reopen: (text: string) => { const thread = threadOf(text); thread.status = 'OPEN'; thread.replies.push({ postId: `reopen-${thread.replies.length}`, commentAction: 'REOPEN', author: { displayName: 'The owner', me: true } }); },
+      isOpen: (text: string) => threadOf(text).status !== 'RESOLVED',
+    };
+  } },
+  { name: 'pull requests', make: () => {
+    const place = pullsPlace();
+    const rootOf = (text: string) => { const note = place.github.notes.find((n) => n.body.includes(text))!; return note.thread ?? note.id; };
+    return {
+      place,
+      resolve: (text: string) => { place.github.resolved.add(rootOf(text)); },
+      reopen: (text: string) => { place.github.resolved.delete(rootOf(text)); },
+      isOpen: (text: string) => !place.github.resolved.has(rootOf(text)),
+    };
+  } },
+];
+/** Every request that posts in a discussion, reacts or resolves one. */
+const writesTo = async (place: Place) =>
+  (await Promise.all(place.service.requests.map(async (request) => (await place.isReply(request)) || (await place.isEyes(request)) || (await place.isSettling(request))))).filter(Boolean).length;
+const RESOLVED_BY_A_PERSON = 'resolved by a person';
+
+test.each(resolvable)('$name: a discussion a person resolves while its request is handed over is settled as by COMPLETE, with nothing posted in it, and resolved again without a notice once reopened', async ({ make }) => {
+  const { place, resolve, reopen, isOpen } = make();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const watch = await watchOn({ folder, told, sources: [place.source()] });
+  await find(folder, watch);
+  place.later();
+  place.comment('make a logo');
+  await find(folder, watch);
+  expect(told.woken).toHaveLength(1);
+  place.later();
+  resolve('make a logo');
+  const written = await writesTo(place);
+  await find(folder, watch);
+  await settleAll(folder, watch);
+  const signals = () => rows(folder, 'SELECT said, settled, finished_at IS NOT NULL AS finished FROM comment_settle_signals');
+  expect(signals()).toEqual([{ said: RESOLVED_BY_A_PERSON, settled: 1, finished: 1 }]);
+  // Its work is not chased: the agent is asked for nothing, no missing reply is queued, and what it hands over is not posted.
+  ahead += 3600;
+  await find(folder, watch);
+  await watch.remind();
+  await idle(watch, 'Request missing replies');
+  await deliver(watch);
+  expect(told.woken).toHaveLength(1);
+  expect(rows(folder, 'SELECT (SELECT COUNT(*) FROM comment_reminders) AS reminders, (SELECT COUNT(*) FROM comment_thread_repairs) AS repairs')).toEqual([{ reminders: 0, repairs: 0 }]);
+  expect(await give(watch, keyOfComment(told), ANSWER)).toEqual({ refused: IN_SETTLED_DISCUSSION });
+  await post(watch);
+  // Nothing is posted in it, which would open it again: no notice, no reply, and no resolve of its own.
+  expect(await writesTo(place)).toBe(written);
+  expect([isOpen('make a logo'), place.holding(RESOLVING), place.holding(ANSWER.slice(2))]).toEqual([false, [], []]);
+  // A person opens it again: as after COMPLETE, the watch resolves it again, without a notice, and wakes no agent.
+  place.later();
+  reopen('make a logo');
+  await find(folder, watch);
+  expect(signals()).toEqual([{ said: RESOLVED_BY_A_PERSON, settled: 1, finished: 0 }]);
+  await settleAll(folder, watch);
+  expect([isOpen('make a logo'), signals(), await writesTo(place) - written]).toEqual([false, [{ said: RESOLVED_BY_A_PERSON, settled: 1, finished: 1 }], 1]);
+  await find(folder, watch);
+  await settleAll(folder, watch);
+  expect(await writesTo(place) - written).toBe(1);
+  expect(place.holding(RESOLVING)).toEqual([]);
+  expect(told.woken).toHaveLength(1);
+}, 60_000);
+
+test.each(resolvable)('$name: a request read in the same pass as a person\'s resolve reaches no agent and gets no reply, and one made after a reopen gets the fixed reply', async ({ make }) => {
+  const { place, resolve, reopen, isOpen } = make();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const watch = await watchOn({ folder, told, sources: [place.source()] });
+  await find(folder, watch);
+  place.later();
+  place.comment('make a logo');
+  resolve('make a logo');
+  const written = await writesTo(place);
+  await find(folder, watch);
+  expect(told.woken).toEqual([]);
+  expect(rows(folder, 'SELECT found FROM comments')).toEqual([{ found: 'settled' }]);
+  await settleAll(folder, watch);
+  ahead += FIND_EVERY_SECONDS + 1;
+  await post(watch);
+  await post(watch);
+  expect(rows(folder, 'SELECT said, settled FROM comment_settle_signals')).toEqual([{ said: RESOLVED_BY_A_PERSON, settled: 1 }]);
+  expect([await writesTo(place), place.holding(SETTLED_REPLY), place.holding('👀')]).toEqual([written, [], []]);
+  // Asking there opens it again, as replying in a resolved discussion does: that request gets the fixed reply, as after COMPLETE.
+  place.later();
+  reopen('make a logo');
+  place.reply('make a logo', 'and a favicon too');
+  await find(folder, watch);
+  await settleAll(folder, watch);
+  ahead += FIND_EVERY_SECONDS + 1;
+  await post(watch);
+  expect(told.woken).toEqual([]);
+  expect(place.holding(SETTLED_REPLY)).toEqual([`🤖: ${SETTLED_REPLY}`]);
+  expect(place.holding(RESOLVING)).toEqual([]);
+  await find(folder, watch);
+  await settleAll(folder, watch);
+  expect(isOpen('make a logo')).toBe(false);
+}, 60_000);

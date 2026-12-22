@@ -165,6 +165,11 @@ export interface ISettlements {
   isSettled(input: { readonly source: string; readonly discussion: string }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Whether the discussion of the event found as `key` is settled, as `isSettled` says. */
   isInSettledDiscussion(key: string): Effect.fn.Return<boolean, WatchStoreError>;
+  /**
+   * Whether a person's resolve (`resolveSignalKey`) settles the discussion of the event found as `key`, read with the event or
+   * after it: the person resolved it with the event's comment in front of them, and a reply there would open it again.
+   */
+  isResolvedSince(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   /** Whether the discussion of the event found as `key` has a signal to settle it that is not acted on yet. */
   isSettling(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   /**

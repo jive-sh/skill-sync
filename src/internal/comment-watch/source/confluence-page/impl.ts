@@ -130,14 +130,14 @@ export class ConfluencePageSource implements ICommentSource {
             return { ...shown, ...(isAgentsHere(post.text) && !isAgents(post.text) ? { text: post.text.replace('🤖', AGENT_PREFIX) } : {}), ...(approvalKey === undefined ? {} : { approvalKey }) };
           }),
         });
-        // Nothing in a thread someone resolved is taken as a request.
-        if (thread.resolved) continue;
         // A thread is one discussion. Reactions are no fact here until the reaction query is shown to give how many people
-        // left each: it says only whether this account did.
+        // left each: it says only whether this account did. Resolving an inline comment in the editor settles it.
         if (said.length > 0) settles.push(...settleSignals({
-          facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none() },
+          facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none(), resolved: thread.resolved },
           source: this.id, discussion: conversation, conversation, ref: common.ref, target: common.target, url: said[0]!.post.link, idOf: (post) => post.id,
         }));
+        // Nothing in a thread someone resolved is taken as a request.
+        if (thread.resolved) continue;
         for (const reading of readings) {
           if (reading.kind === 'reaction verdict') {
             const { plan } = reading;

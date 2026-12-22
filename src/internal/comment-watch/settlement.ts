@@ -1,16 +1,18 @@
 /**
  * WHEN A DISCUSSION IS SETTLED, decided one way for every place comments are left. A place reports only facts: the
- * discussion's posts, who wrote each and its words, and, where it can read them, who left a ✅ (🎉 on GitHub) on the post that
- * started the discussion and on the agent's latest **Done**. This rule then decides, the same everywhere and from those facts
- * alone, never from when the watch first saw them or how often it read them:
+ * discussion's posts, who wrote each and its words, where it can read them, who left a ✅ (🎉 on GitHub) on the post that
+ * started the discussion and on the agent's latest **Done**, and whether the place shows the discussion resolved. This rule
+ * then decides, the same everywhere and from those facts alone, never from when the watch first saw them or how often it read
+ * them:
  *
  *   a person's post starting `clanker COMPLETE` settles the discussion, wherever it is in it;
  *   a person's ✅ on the post that started the discussion settles it;
- *   a person's ✅ on the agent's latest Done settles it.
+ *   a person's ✅ on the agent's latest Done settles it;
+ *   a person's resolve with the place's own control (✓ in Google Docs, Resolve elsewhere) settles it, where nothing else does.
  *
  * Whoever gives a signal, it counts, and nothing holds it back: the discussion needs no Done, and neither a pending plan nor an
- * unanswered comment keeps it open. Each signal is named by the post it is on and who gave it, so the same facts give the same
- * signals on every read. All pure.
+ * unanswered comment keeps it open. Each signal is named by the post it is on and who gave it, or for a resolve by the
+ * discussion alone, so the same facts give the same signals on every read. All pure.
  */
 import { Option } from 'effect';
 import { keyOf } from './key';
@@ -31,6 +33,8 @@ export interface SettleFacts<P> {
    * this account left one.
    */
   readonly checks: Option.Option<{ readonly emoji: string; readonly original: ReadonlyArray<string>; readonly done: ReadonlyArray<string> }>;
+  /** The place shows the discussion resolved now. Always false where the place has no control that resolves it. */
+  readonly resolved: boolean;
 }
 
 /** One signal that settles a discussion: the post it is on, and for a reaction, who left it. */
@@ -63,8 +67,17 @@ export const readSettlement = <P>(facts: SettleFacts<P>): ReadonlyArray<SettleGi
 };
 
 /**
+ * The key of the signal a person's resolve gives a discussion: one per discussion, the same on every read. A discussion a
+ * resolve settled is known by this key, and the watch posts nothing in it about settling it, since a post can reopen it.
+ */
+export const resolveSignalKey = (input: { readonly source: string; readonly discussion: string }): string =>
+  keyOf({ of: input.source, id: `resolved/${input.discussion}` });
+
+/**
  * The settle signals a discussion gives now, as the workflow takes them: each named by the place, the discussion, the post it
- * is on and who gave it, so a signal read again is the same signal.
+ * is on and who gave it, so a signal read again is the same signal. A person's resolve gives one where the place shows the
+ * discussion resolved, a request or the agent is in it, and no other signal settles it: the watch resolves a discussion only
+ * after another signal, from the account a person uses too, so where one is in it the resolve adds nothing.
  */
 export const settleSignals = <P>(input: {
   readonly facts: SettleFacts<P>;
@@ -77,7 +90,16 @@ export const settleSignals = <P>(input: {
   readonly url: string;
   /** The place's own id for a post of the discussion, the same on every read. */
   readonly idOf: (post: P) => string;
-}): ReadonlyArray<SettleSignal> => readSettlement(input.facts).map((given) => ({
-  key: keyOf({ of: input.source, id: `settle/${input.discussion}/${input.idOf(given.post)}${Option.match(given.person, { onNone: () => '', onSome: (person) => `/${person}` })}` }),
-  discussion: input.discussion, conversation: input.conversation, ref: input.ref, target: input.target, url: input.url, said: given.said,
-}));
+}): ReadonlyArray<SettleSignal> => {
+  const { source, discussion, conversation, ref, target, url } = input;
+  const where = { discussion, conversation, ref, target, url };
+  const given = readSettlement(input.facts);
+  const resolved = input.facts.resolved && given.length === 0 && input.facts.posts.some((p) => p.role !== 'other');
+  return [
+    ...given.map(({ post, person, said }) => ({
+      ...where, said,
+      key: keyOf({ of: source, id: `settle/${discussion}/${input.idOf(post)}${Option.match(person, { onNone: () => '', onSome: (by) => `/${by}` })}` }),
+    })),
+    ...(resolved ? [{ ...where, key: resolveSignalKey({ source, discussion }), said: 'resolved by a person' }] : []),
+  ];
+};

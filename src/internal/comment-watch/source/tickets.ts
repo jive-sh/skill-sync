@@ -65,6 +65,8 @@ export interface Check { readonly person: string; readonly created: string }
 export interface DiscussionState {
   /** It is resolved, or of a kind the platform can't close (`ThreadSnapshot.closed`). */
   readonly closed: boolean;
+  /** The platform shows it resolved now (`SettleFacts.resolved`): false for a kind it can't resolve. */
+  readonly resolved: boolean;
   /** None where the platform shows programs no reactions. */
   readonly checks: Option.Option<{ readonly emoji: string; readonly original: ReadonlyArray<Check>; readonly done: ReadonlyArray<Check> }>;
 }
@@ -292,6 +294,7 @@ export class TicketComments<T extends Ticket> {
     const posts = discussion.posts.map((said) => (at(said.post) < start && commandOf({ text: said.text, tag }) === 'COMPLETE' ? { ...said, role: 'other' as const } : said));
     const facts: SettleFacts<Comment> = {
       posts, tag, original, checks: Option.map(state.checks, ({ emoji, original, done }) => ({ emoji, original: givers(original), done: givers(done) })),
+      resolved: state.resolved,
     };
     const givenAt = readSettlement(facts).flatMap(({ post, person }) => Option.match(person, {
       onNone: () => [at(post)], onSome: (giver) => checks.filter((check) => giverOf(check) === giver).map(({ created }) => Date.parse(created)),

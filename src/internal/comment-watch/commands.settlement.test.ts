@@ -5,7 +5,7 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { commandOf, isDone, isOrder, openingOf } from './protocol';
-import { readSettlement, settleSignals, type SettleFacts } from './settlement';
+import { readSettlement, resolveSignalKey, settleSignals, type SettleFacts } from './settlement';
 import { readConversation, verdictOfText, type Role, type Said } from './verdicts';
 
 const TAG = 'clanker';
@@ -67,8 +67,8 @@ const ASKED = person({ post: 'asked', text: 'rename it' });
 const noChecks = Option.none<{ readonly emoji: string; readonly original: ReadonlyArray<string>; readonly done: ReadonlyArray<string> }>();
 const checks = (input: { readonly original?: ReadonlyArray<string>; readonly done?: ReadonlyArray<string> }) =>
   Option.some({ emoji: '✅', original: input.original ?? [], done: input.done ?? [] });
-const facts = (input: { readonly posts: ReadonlyArray<Said<string>>; readonly checks?: SettleFacts<string>['checks'] }): SettleFacts<string> =>
-  ({ posts: input.posts, tag: TAG, original: input.posts[0]!.post, checks: input.checks ?? noChecks });
+const facts = (input: { readonly posts: ReadonlyArray<Said<string>>; readonly checks?: SettleFacts<string>['checks']; readonly resolved?: boolean }): SettleFacts<string> =>
+  ({ posts: input.posts, tag: TAG, original: input.posts[0]!.post, checks: input.checks ?? noChecks, resolved: input.resolved ?? false });
 /** What settles a discussion, as `[post, person]`, oldest first. */
 const settledBy = (given: ReturnType<typeof readSettlement<string>>) => given.map((g) => [g.post, Option.getOrNull(g.person)] as const);
 
@@ -134,5 +134,32 @@ test('the same facts give the same signals on every read, each named by its post
   expect(after.filter((s) => before.some((b) => b.key === s.key)).map((s) => s.said)).toEqual(['✅ on the first post', 'clanker COMPLETE']);
   expect(new Set(after.map((s) => s.key)).size).toBe(3);
   expect(after.every((s) => s.discussion === 'T/C/1' && s.conversation === 'T/C/1')).toBe(true);
+});
+
+const signalsOf = (input: Parameters<typeof facts>[0]) => settleSignals({
+  facts: facts(input), source: 'google-doc:doc', discussion: 'comment', conversation: 'comment',
+  ref: '{}', target: { kind: 'project' }, url: 'https://example.invalid/1', idOf: (post) => post,
+});
+
+test.each<{ readonly name: string; readonly input: Parameters<typeof facts>[0]; readonly said: ReadonlyArray<string> }>([
+  { name: 'a person resolving a discussion the agent is in settles it, with no Done and no command', input: { posts: [ASKED, agent({ post: 'plan', text: PLAN })], resolved: true }, said: ['resolved by a person'] },
+  { name: 'a resolve settles a discussion holding only a request', input: { posts: [ASKED], resolved: true }, said: ['resolved by a person'] },
+  { name: 'an open discussion gives no resolve', input: { posts: [ASKED, agent({ post: 'plan', text: PLAN })] }, said: [] },
+  { name: 'a resolved discussion neither the agent nor a request is in settles nothing', input: { posts: [someoneElse({ post: 'talk', text: 'looks good' })], resolved: true }, said: [] },
+  {
+    name: 'a resolve after a COMPLETE is the watch settling it, and adds no signal',
+    input: { posts: [ASKED, person({ post: 'complete', text: 'clanker COMPLETE' })], resolved: true }, said: ['clanker COMPLETE'],
+  },
+  { name: 'a resolve after a ✅ adds no signal', input: { posts: [ASKED], checks: checks({ original: ['sam'] }), resolved: true }, said: ['✅ on the first post'] },
+])('$name', ({ input, said }) => {
+  expect(signalsOf(input).map((s) => s.said)).toEqual([...said]);
+});
+
+test("a resolve is one signal per discussion, the same on every read, and the discussion's own key", () => {
+  const first = signalsOf({ posts: [ASKED], resolved: true });
+  const again = signalsOf({ posts: [ASKED, agent({ post: 'later', text: DONE })], resolved: true });
+  expect(again.map((s) => s.key)).toEqual(first.map((s) => s.key));
+  expect(first.map((s) => s.key)).toEqual([resolveSignalKey({ source: 'google-doc:doc', discussion: 'comment' })]);
+  expect(first[0]!.key).not.toBe(resolveSignalKey({ source: 'google-doc:doc', discussion: 'another comment' }));
 });
 

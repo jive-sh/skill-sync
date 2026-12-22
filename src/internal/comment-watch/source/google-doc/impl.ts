@@ -123,10 +123,11 @@ export class GoogleDocSource implements ICommentSource {
       if (tab === undefined || !covering.has(tab)) continue;
       const posts = postsOf(thread);
       const ref = JSON.stringify({ commentId: thread.commentId } satisfies (typeof Ref)['Type']);
-      // A comment and its replies are one discussion. Google's APIs show programs no reactions on comments, so there are none to count.
+      // A comment and its replies are one discussion. Google's APIs show programs no reactions on comments, so there are none to
+      // count. Resolving it with the editor's ✓ settles it.
       const said = this.said(posts);
       if (said.length > 0) settles.push(...settleSignals({
-        facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none() },
+        facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none(), resolved: thread.status === 'RESOLVED' },
         source: this.id, discussion: thread.commentId, conversation: thread.commentId, ref, target: { kind: 'project' },
         url: this.url(tab), idOf: ({ post }) => post.postId,
       }));
@@ -264,7 +265,8 @@ export class GoogleDocSource implements ICommentSource {
         if (!prior || (prior !== 'show' && state !== 'ignore')) needed.set(receipt, state);
       }
       for (const e of eyes.filter((i) => (!needed.has(i) || needed.get(i) === 'clear') && posts[i] !== thread.headPost)) yield* tried('👀 could not be deleted', { requests: [{ deleteCommentReply: { commentId: thread.commentId, postId: posts[e]!.postId } }] });
-      if (!waiting.length || this.justShown.isRecent({ item: thread.commentId, now: this.now() }) ||
+      // A reply would open a resolved comment again.
+      if (!waiting.length || thread.status === 'RESOLVED' || this.justShown.isRecent({ item: thread.commentId, now: this.now() }) ||
           (claimReply !== undefined && !(yield* claimReply(thread.commentId, this.now(), READS_SHOW_A_POST_AFTER_MS)))) continue;
       this.justShown.mark({ item: thread.commentId, now: this.now() });
       const confirm = requested();

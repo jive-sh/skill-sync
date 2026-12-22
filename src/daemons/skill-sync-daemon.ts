@@ -713,6 +713,7 @@ async function beginSession(token: string): Promise<void> {
   }
   machineId = started.id;
   sessionRefusal = undefined;
+  tokenOfAnotherMachine = undefined;
   session = { ...device, token: started.sessionToken };
   console.log(`signed in as ${machineId}: the server checked this machine's key's signature; syncing with ${device.endpoint}`);
   connect();
@@ -741,8 +742,8 @@ let sessionRetry: ReturnType<typeof setTimeout> | undefined;
 /**
  * Starts a session with the token saved by an earlier sign-in, again and again until one starts: at boot the network
  * may not be up yet, and a failure for that reason must not sign the machine out. A refused session (`SessionRefused`),
- * such as a machine with no ID, is asked for again too. A rejected token signs out, and one issued to another machine
- * stops there (`endRefusedSession`).
+ * such as a machine with no ID, is asked for again too, and so is one refused because the token was issued to another
+ * machine, while nothing syncs. A rejected token signs out (`endRefusedSession`).
  */
 function resume(token: string): void {
   const retrying = sessionRetry !== undefined;
@@ -754,6 +755,11 @@ function resume(token: string): void {
       // Such as a machine with no ID: giving it one on the dashboard lifts the refusal, so the daemon keeps asking.
       if (sessionRefusal !== cause.message) console.error(`${cause.message}; asking again every ${POLL_DISCONNECTED_MS / 1000} seconds`);
       sessionRefusal = cause.message;
+    } else if (cause instanceof TokenOfAnotherMachine && cause.token === token) {
+      // Nothing syncs or reports without a session, and asking for one writes nothing, so the daemon keeps asking: a
+      // service deployed after this daemon upgraded refuses its first sessions this way, and then accepts them.
+      if (tokenOfAnotherMachine === undefined) console.error(`${describeTokenOfAnotherMachine(cause)} Asking again every ${POLL_DISCONNECTED_MS / 1000} seconds.`);
+      tokenOfAnotherMachine = cause;
     } else {
       if (endRefusedSession(cause)) return;
       console.error(`could not start a session: ${describeError(cause)}; trying again in ${POLL_DISCONNECTED_MS / 1000} seconds`);

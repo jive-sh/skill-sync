@@ -131,10 +131,13 @@ export function parseAuthStatus(stdout: string): AuthStatus {
 /**
  * One limit line of `/usage`, as Claude Code 2.1.316 prints it:
  * `Current week (all models): 21% used · resets Nov 3 at 4pm (America/Los_Angeles)`, and 2.1.326:
- * `Current week (Fable): 0% used · resets Nov 18, 12am (UTC)`. The zone is the machine's IANA zone. The
- * reset part is absent while no window is running.
+ * `Current week (Fable): 0% used · resets Nov 18, 12am (UTC)`. 2.1.346 adds how far the window has run before
+ * the reset: `Current session: 11% used · 19m of 5h · resets Dec 22 at 9am (America/Los_Angeles)` and
+ * `Current week (all models): 53% used · day 1 of 7 · resets Dec 28 at 8am (America/Los_Angeles)`; that part is
+ * skipped, since the reset time says the same. The zone is the machine's IANA zone. The reset part is absent while
+ * no window is running.
  */
-const USAGE_LINE = /^Current (session|day|week|month)(?: \(([^)]+)\))?: (\d+(?:\.\d+)?)% used(?: · resets (.+) \(([^()]+)\))?$/;
+const USAGE_LINE = /^Current (session|day|week|month)(?: \(([^)]+)\))?: (\d+(?:\.\d+)?)% used(?: · (?!resets )[^·]+)*(?: · resets (.+) \(([^()]+)\))?$/;
 
 /** The plan limits `claude -p /usage` prints, each line one limit. */
 export function parseUsageOutput(stdout: string, now: number): AccountLimits {

@@ -472,6 +472,44 @@ test("`claude /usage` from 2.1.326 reads with a comma before the time, a time wi
   });
 });
 
+/**
+ * What `claude -p /usage` printed for a Team account with a session running, Claude Code 2.1.346, at
+ * `PROGRESS_USAGE_NOW`, its usage breakdown cut to one line.
+ */
+const claudeUsageOutputWithProgress = `You are currently using your subscription to power your Claude Code usage
+
+Current session: 11% used · 19m of 5h · resets Dec 22 at 9am (America/Los_Angeles)
+Current week (all models): 53% used · day 1 of 7 · resets Dec 28 at 8am (America/Los_Angeles)
+
+What's contributing to your usage?
+Approximate · sessions on this machine only · shares overlap
+
+Last 24h · 120 requests · 2 sessions
+  90%  Start fresh when you switch tasks · run /clear
+`;
+/** 19 minutes into a session that resets at 9am in Los Angeles. */
+const PROGRESS_USAGE_NOW = Date.parse("2026-12-22T12:19:00Z");
+
+test("`claude /usage` from 2.1.346 reads past how far each window has run (`19m of 5h`, `day 1 of 7`)", () => {
+  expect(parseUsageOutput(claudeUsageOutputWithProgress, PROGRESS_USAGE_NOW)).toEqual({
+    state: "reading",
+    asOf: PROGRESS_USAGE_NOW,
+    source: "account",
+    windows: [
+      { name: "5-hour", minutes: 300, usedPercent: 11, resetsAt: Date.parse("2026-12-22T17:00:00Z") },
+      { name: "weekly", minutes: 10080, usedPercent: 53, resetsAt: Date.parse("2026-12-28T16:00:00Z") },
+    ],
+  });
+  // With no weekly line, the session limit is still read, under its own name, rather than reported as a changed shape.
+  const sessionOnly = parseUsageOutput("Current session: 11% used · 19m of 5h · resets Dec 22 at 9am (America/Los_Angeles)\n", PROGRESS_USAGE_NOW);
+  expect(sessionOnly.state === "reading" && sessionOnly.windows).toEqual([
+    { name: "5-hour", minutes: 300, usedPercent: 11, resetsAt: Date.parse("2026-12-22T17:00:00Z") },
+  ]);
+  // A reset time it cannot read is still a changed shape, not skipped as progress.
+  const unreadableReset = parseUsageOutput("Current week (all models): 53% used · day 1 of 7 · resets soon (America/Los_Angeles)\n", PROGRESS_USAGE_NOW);
+  expect(unreadableReset.state === "unknown" && unreadableReset.reason).toContain("`claude /usage` changed shape: reset time");
+});
+
 test.each([
   { name: "an hour with no minutes, in UTC", text: "Nov 18, 6am", timeZone: "UTC", expected: "2026-11-18T06:00:00Z" },
   { name: "a zone west of UTC", text: "Nov 18, 6am", timeZone: "America/New_York", expected: "2026-11-18T11:00:00Z" },

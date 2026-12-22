@@ -104,7 +104,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
       handOverFeedback: refinementIntake(join(home, 'refinement')).handOver,
     });
-    const directory = workflowDirectory('K'.repeat(43), [{ platform: watch.platform, events: [] }, { platform: host.platform, events: prs.events }], async () => undefined);
+    const directory = workflowDirectory('K'.repeat(43), [{ platform: watch.platform, events: [] }, { platform: host.platform, events: prs.events }]);
     const idle = async (workflow: string) => {
       const deadline = Date.now() + 10_000;
       while (await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow))) {

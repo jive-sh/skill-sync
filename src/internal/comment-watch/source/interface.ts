@@ -129,6 +129,11 @@ export interface Listed {
    * (`SettleSignal.discussion`), once that is settled, gets the watch's fixed reply instead of an agent.
    */
   readonly conversation: string;
+  /**
+   * Its place has no second thread to start for anything new, and it was written after every settle signal its discussion
+   * shows: a request like that opens a settled discussion again, instead of getting the watch's fixed reply.
+   */
+  readonly reopens?: boolean;
 }
 
 /**

@@ -12,7 +12,6 @@ import { CHANNEL, FakeSlack } from '../source/slack-channel/fake-slack.test';
 import type { SourceEvent } from '../source/interface';
 import { WatchStoreError } from '../store/interface';
 import { timingFooter } from '../workflow/reply-timing';
-import { authorizedOrigin } from '../approval';
 import { keyOf } from '../key';
 import { send } from './send';
 import { T3Dispatcher } from './t3';
@@ -414,30 +413,4 @@ test.each(['before', 'after', 'changed session'])('a crash around a claim restor
     }
     expect(f.routed).not.toHaveBeenCalled();
   } finally { claim.mockRestore(); f.close(); }
-});
-
-test('a delivery reference is valid only on a live, authorized, initial execution', async () => {
-  const f = await verdict('plan approved');
-  const origin = () => authorizedOrigin(f.store, f.sources, f.delivery.id);
-  try {
-    expect(await origin()).toBeUndefined();
-    expect(await f.attempt()).toBe('waiting');
-    expect(await origin()).toEqual({ url: item.url, channel: CHANNEL, assignment: 'slack:reviewer' });
-    expect(await f.attempt()).toBe('accepted');
-    expect(await origin()).toBeUndefined();
-  } finally { f.close(); }
-});
-
-test('withdrawing an approval while the source check is in flight prevents submission', async () => {
-  const f = await verdict('plan approved');
-  try {
-    expect(await f.attempt()).toBe('waiting');
-    let checked = false;
-    f.sources[0].authorize = function* () {
-      checked = true;
-      yield* Effect.promise(() => run(() => f.store.withdraw({ id: f.delivery.id, keys: [item.key], whole: true, at: 14 })));
-    };
-    expect(await authorizedOrigin(f.store, f.sources, f.delivery.id)).toBeUndefined();
-    expect(checked).toBeTrue();
-  } finally { f.close(); }
 });

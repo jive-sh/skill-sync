@@ -284,4 +284,7 @@ export const watchDatabaseMigrations: Migrations = {
     ]);
     yield* moveDiscordTitles;
   }),
+  '2_reopened_discussions': Effect.gen(function* () {
+    if (!(yield* hasColumn({ table: 'comment_settle_signals', column: 'reopened_by' }))) yield* run(['ALTER TABLE comment_settle_signals ADD COLUMN reopened_by TEXT']);
+  }),
 };

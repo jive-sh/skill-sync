@@ -1,8 +1,7 @@
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Layer, Schema } from 'effect';
 import { z } from 'zod';
-import { harnessNamed } from '../harnesses';
-import type { WorkflowEvent, Origin } from '../workflows';
+import type { WorkflowEvent } from '../workflows';
 import type { makePrWatch } from './engine';
 import type { reviewScans } from './service';
 import type { PrSettings, Rule } from './settings';
@@ -13,9 +12,10 @@ const Fields = z.strictObject({
   ruleId: z.string().regex(/^[\w-]+$/),
   urls: z.array(z.string().max(512).regex(/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/)).min(1).max(20),
 });
+/** `origin` keeps the shape earlier versions stored, so a run they began can resume. */
 const Selection = Schema.Struct({
   ruleId: Schema.String, urls: Schema.Array(Schema.String),
-  origin: Schema.Struct({ url: Schema.String, assignment: Schema.String, channel: Schema.String, direct: Schema.optionalKey(Schema.Boolean) }),
+  origin: Schema.Struct({ url: Schema.String }),
 });
 type Start = (workflow: string, payload: object, wait: boolean) => Promise<unknown>;
 type Watch = Awaited<ReturnType<typeof makePrWatch>>;
@@ -28,16 +28,10 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
   const watch = await make((key, run) => start(BRIEF, { key, run }, true));
   const rules = settings.watch.rules.filter(r => r.needsMyReview || r.needsTeamReview);
   const destination = (rule: Rule) => settings.destinations.get(rule.destination)!;
-  const isSlackHarness = (name: string) => harnessNamed({ harnesses: settings.harnesses, name })?.kind === 'slack';
-  function validate(ruleId: string, origin: Origin) {
+  function validate(ruleId: string) {
     const rule = rules.find(r => r.id === ruleId);
     if (!rule) throw new Error('Unknown or disabled review rule');
-    const dest = destination(rule);
-    if (!origin.direct && (dest.kind !== 'slack-channel' || dest.channel !== origin.channel ||
-      !origin.assignment.startsWith('slack:') || !isSlackHarness(origin.assignment.slice('slack:'.length)) || !isSlackHarness(rule.brief.harness))) {
-      throw new Error('Review rule is unavailable in this channel');
-    }
-    return dest;
+    return destination(rule);
   }
 
   const scan = defineStep({ name: 'Find review requests', runs: 'deterministic', shared: true, at,
@@ -60,7 +54,7 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
     ? scan.run(Effect.tryPromise({ try: () => watch.poll(), catch: () => 'Review scan unavailable' }))
     : select.run(Effect.tryPromise({
       try: async () => {
-        validate(selection.ruleId, selection.origin);
+        validate(selection.ruleId);
         await watch.enqueueReviews(selection.ruleId, selection.urls, selection.origin.url, executionId);
       }, catch: () => 'Could not queue this selection of current review requests',
     })));
@@ -92,15 +86,16 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
         ...queues.filter(Boolean),
       ].join('\n') };
     },
-    validate(fields, origin) {
+    validate(fields) {
       const { ruleId, urls } = Fields.parse(fields);
       if (new Set(urls.map(url => url.toLowerCase())).size !== urls.length) throw new Error('Duplicate PR');
-      validate(ruleId, origin);
+      validate(ruleId);
     },
-    async submit({ fields, origin, requestId }) {
+    async submit({ fields, requestId }) {
       const { ruleId, urls } = Fields.parse(fields);
       if (new Set(urls.map(url => url.toLowerCase())).size !== urls.length) throw new Error('Duplicate PR');
-      const dest = validate(ruleId, origin);
+      const dest = validate(ruleId);
+      const origin = { url: 'urn:skill-sync:' + requestId };
       // The selection ledger binds the original run to its receipts. An attempt that
       // failed before committing needs a fresh execution id, even for the same request.
       const read = () => watch.selectedReviews(origin.url, ruleId, urls);
@@ -113,7 +108,7 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
       if (!saved?.task) throw new Error('Selection was not recorded');
       const task = await Effect.runPromise(platform.storage.tasks.taskId({ workflow: PR_WATCH, item: saved.task }));
       if (task === null) throw new Error('Review task unavailable');
-      const slackUrl = origin.direct ? dest.kind === 'slack-channel' && saved.reviews.some(({ thread }) => thread) ? await scans.slackUrl() : undefined : origin.url;
+      const slackUrl = dest.kind === 'slack-channel' && saved.reviews.some(({ thread }) => thread) ? await scans.slackUrl() : undefined;
       return { taskId: String(task), destination: dest.channel, reviews: saved.reviews.map(row => {
         const link = slackUrl && row.thread && scans.threadLink(slackUrl, dest.channel, row.thread);
         return { ...row, ...(link && { link }) };

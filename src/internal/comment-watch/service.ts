@@ -42,7 +42,6 @@ import { harnessFolder, harnessLog, watchDatabase, watchEngineDatabase, watchFol
 import { handOver } from './replies';
 import { readWatchSettings, watchHarness, type CommentWatchSettings } from './settings';
 import { channelDispatch } from './dispatch/slack';
-import { authorizedOrigin } from './approval';
 import type { ICommentSource } from './source/interface';
 import { CommandSignIn } from './source/sign-in';
 import { sourcesOf } from './source/sources';
@@ -267,7 +266,6 @@ export type Replied = { readonly posted: string } | { readonly waiting: string }
 /** The running watch: what it watches now, as its own reads found it (`skill-sync watching`). */
 export interface CommentWatch {
   readonly workflows?: WorkflowHost;
-  readonly authorize?: (approval: string) => ReturnType<typeof authorizedOrigin>;
   /** Why it watches nothing, in a line; none where it watches something. */
   readonly notWatching: string | null;
   readonly receive?: (notice: CommentNotice) => Promise<void>;
@@ -400,7 +398,7 @@ export const startCommentWatch = async (input: {
   return {
     notWatching: null,
     workflows: { platform: watch.platform, events: [{
-      workflow: FIND_WORKFLOW, event: 'scan', directOnly: true,
+      workflow: FIND_WORKFLOW, event: 'scan',
       description: 'Start a scan of all configured comment sources. The normal reconciliation rules apply.',
       schema: async () => z.toJSONSchema(z.strictObject({})),
       validate: fields => z.strictObject({}).parse(fields),
@@ -409,7 +407,6 @@ export const startCommentWatch = async (input: {
         return { accepted: true, turn: arrived };
       },
     }] },
-    authorize: approval => authorizedOrigin(watch.store, sources, approval),
     stop: async () => {
       clearInterval(reading);
       stopSystemWorkflows();

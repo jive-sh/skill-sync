@@ -4,7 +4,6 @@ import { Effect } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Origin } from '../workflows';
 import { makePrWatch, type Job } from './engine';
 import { hostReviews } from './host';
 import { prWatchDatabase, prWatchFolder } from './paths';
@@ -21,7 +20,7 @@ const settings = prSettings({ pullRequestWatch: { rules: [
 ] } }, { channels: [destination, { ...destination, id: 'other', channel: 'COTHER' }], harnesses });
 const first = 'https://github.com/acme/repo/pull/1';
 const second = 'https://github.com/acme/repo/pull/2';
-const input = { assignment: 'slack:reviewer', channel: destination.channel, url: 'https://work.slack.com/archives/CDEST/p1000000' };
+const input = { url: 'https://work.slack.com/archives/CDEST/p1000000' };
 const dirs: string[] = [];
 function folder() {
   const home = mkdtempSync(join(tmpdir(), 'review-action-'));
@@ -41,26 +40,24 @@ async function fixture(home = folder()) {
     readIntake: async () => ({ texts: [], cursor: '0' }), publish: async () => { sent.resolve(); },
   }, github)));
   const event = reviews.events[0]!;
-  const submit = (fields: Record<string, unknown>, origin: Origin = input) => event.submit({ fields, requestId: 'user-request', arrived: Date.now(), origin });
+  const submit = (fields: Record<string, unknown>) => event.submit({ fields, requestId: 'user-request', arrived: Date.now() });
   return { submit, github, event, reviews, platform, open, sent, stop };
 }
 
-test('a selection requires validated fields, a matching destination and a current review request', async () => {
+test('a selection requires validated fields, a rule that watches review requests and a current one', async () => {
   const f = await fixture();
   const fields = { ruleId: 'direct', urls: [first] };
   try {
     await f.reviews.turn();
     expect(JSON.stringify(await f.event.schema())).toContain(first);
     expect(JSON.stringify(await f.event.schema())).not.toContain('Change');
-    for (const id of ['removed', 'other', 'router', 'intake']) {
+    for (const id of ['removed', 'intake']) {
       await expect(f.submit({ ...fields, ruleId: id })).rejects.toThrow();
     }
     for (const urls of [[], [first, first], [first, 'and others'], [first, second]]) {
       await expect(f.submit({ ...fields, urls })).rejects.toThrow();
     }
     await expect(f.submit({ ...fields, extra: true })).rejects.toThrow();
-    await expect(f.submit(fields, { ...input, assignment: 'slack:previous' })).rejects.toThrow();
-    await expect(f.submit(fields, { ...input, channel: 'COTHER' })).rejects.toThrow();
     expect(f.open).not.toHaveBeenCalled();
   } finally { await f.stop(); }
 });
@@ -91,7 +88,7 @@ test('a pre-platform receipt is adopted once without reopening the thread or req
     home, ...settings.watch, openThread: async () => '5.000006', draft: async () => 'Brief',
     readIntake: async () => ({ texts: [], cursor: '0' }), publish: async () => {},
   }, { viewer: async () => 'alice', reviews: async () => [pull], lookup: async () => pull });
-  await legacy.enqueueReviews(rule.id, [first], input.url);
+  await legacy.enqueueReviews(rule.id, [first], 'urn:skill-sync:user-request');
   await legacy.idle();
   await legacy.stop();
   const db = new Database(prWatchDatabase(prWatchFolder(home)));
@@ -106,19 +103,6 @@ test('a pre-platform receipt is adopted once without reopening the thread or req
     expect(await f.submit(fields)).toEqual(receipt);
     expect(f.open).not.toHaveBeenCalled();
     expect(f.github.reviews).not.toHaveBeenCalled();
-  } finally { await f.stop(); }
-});
-
-test('a directly authorized request uses the configured destination, and links each thread in the workspace of the Slack app', async () => {
-  const f = await fixture();
-  const origin = { direct: true, url: 'https://untrusted.slack.com', channel: '', assignment: '' };
-  try {
-    const fields = { ruleId: 'direct', urls: [first] };
-    await f.submit(fields, origin);
-    await f.sent.promise;
-    const receipt = await f.submit(fields, origin);
-    expect(receipt).toMatchObject({ destination: 'CDEST', reviews: [{ url: first, thread: '3.000004', link: 'https://work.slack.com/archives/CDEST/p3000004' }] });
-    expect(JSON.stringify(receipt)).not.toContain('untrusted');
   } finally { await f.stop(); }
 });
 

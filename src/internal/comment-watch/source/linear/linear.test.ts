@@ -125,6 +125,8 @@ test("each top-level comment and its replies is one thread, and a poll shows a p
     ]);
     expect(new Set(events.map(({ conversation }) => conversation))).toEqual(new Set(threads.map(({ conversation }) => conversation)));
     expect(settles).toEqual([]);
+    // Anything new has a new thread to start, so no request opens a settled one again.
+    expect(events.map(({ reopens }) => reopens)).toEqual([false, false]);
     const { issueReads } = linear;
     linear.notes.find(({ id }) => id === 'root')!.resolvedAt = date(0);
     const later = yield* source.newSince(Option.some(listing.cursor));

@@ -135,7 +135,7 @@ export async function makePrWatch(input: Options, gh: GitHub = github(input.home
     const selected = [...urls];
     if (!selected.length) throw new Error('Select at least one review request');
 
-    // The authorized origin identifies the selection. Neither a later plan for the same URLs nor
+    // The request identifies the selection. Neither a later request for the same URLs nor
     // a replacement PR at a reused URL can stand in for its original destination/PR keys.
     const approval = message && selectionKey(message, ruleId, selected);
     const saved = (): Effect.Effect<ReadonlyArray<Selection>, ReviewJobsError> => approval ? jobs.selected(approval) : Effect.succeed([]);

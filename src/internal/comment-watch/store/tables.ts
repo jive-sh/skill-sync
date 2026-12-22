@@ -208,6 +208,8 @@ export const signals = Table.make('comment_settle_signals', {
   outcome: Column.text().pipe(Column.nullable),
   settled: Column.boolean().pipe(Column.default(Query.literal(false))),
   resume_at: Column.real().pipe(Column.nullable),
+  /** The key of the request that opened its discussion again. */
+  reopened_by: Column.text().pipe(Column.nullable),
 });
 
 export const settlementNotices = pipe(Table.make('comment_settle_notices', {

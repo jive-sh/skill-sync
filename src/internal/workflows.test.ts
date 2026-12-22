@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, mock, test } from 'bun:test';
 import { Effect, Schema } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,9 +19,8 @@ const workflow = 'publish-change-2';
 const machineKey = 'A'.repeat(43);
 const describe: WorkflowRequest = { type: 'workflowRequest', id: 'call', operation: 'describe', workflow, clientId: 'client', args: {} };
 const fields = { title: 'title', records: [1, 2] };
-const args = { event: 'submit', fields, requestId: 'one', approval: 'approval' };
-const submit: WorkflowRequest = { ...describe, operation: 'submitEvent', args };
-const origin = { url: 'https://example.test/approval', channel: 'C1', assignment: 'slack:writer' };
+const args = { event: 'submit', fields, requestId: 'one' };
+const submit: WorkflowRequest = { ...describe, operation: 'submitEvent', direct: true, args };
 const input = z.strictObject({ title: z.string(), records: z.array(z.number()) });
 const event: WorkflowEvent = {
   workflow: name, event: 'submit', description: 'Submit a change.', schema: async () => z.toJSONSchema(input),
@@ -34,7 +33,7 @@ function fixture(folder = temporary(), names = [name], events = [event]) {
     at: import.meta.path, item: null, description: 'A declaration.', steps: () => [], graph: () => [],
   })(current, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
   const host = { platform, events };
-  return { platform, host, directory: workflowDirectory(machineKey, [host], async id => id === 'approval' ? origin : undefined) };
+  return { platform, host, directory: workflowDirectory(machineKey, [host]) };
 }
 
 test('the catalog names each workflow by its slug alone, and excludes collisions and private handlers', async () => {
@@ -60,32 +59,31 @@ test('listing and reading tasks never return the private queue item or cross wor
   await expect(directory.execute({ ...get, workflow: 'other' })).rejects.toThrow('No such task');
 });
 
-test('a validated request can recover after restart without spending an approval twice', async () => {
+test('a validated request recovers after a restart, and its request ID takes no other event', async () => {
   const folder = temporary();
   const { directory } = fixture(folder);
-  for (const changes of [{ approval: 'invalid' }, { event: 'internal' }, { fields: {} }]) {
+  for (const changes of [{ event: 'internal' }, { fields: {} }, { approval: 'approval' }]) {
     await expect(directory.execute({ ...submit, args: { ...args, ...changes } })).rejects.toThrow();
   }
   const result = await directory.execute(submit);
   const resumed = fixture(folder).directory;
   expect(await resumed.execute({ ...submit, args: { ...args, fields: { records: [1, 2], title: 'title' } } })).toEqual(result);
-  for (const changes of [{ requestId: 'two' }, { fields: { ...fields, records: [2, 1] } }]) {
-    await expect(resumed.execute({ ...submit, args: { ...args, ...changes } })).rejects.toThrow('already bound');
+  await expect(resumed.execute({ ...submit, args: { ...args, fields: { ...fields, records: [2, 1] } } })).rejects.toThrow('already bound');
+  // Another request ID, or another client's, is another request.
+  for (const other of [{ ...submit, args: { ...args, requestId: 'two' } }, { ...submit, clientId: 'other' }]) {
+    expect((await resumed.execute(other) as { requestId: string }).requestId).not.toBe((result as { requestId: string }).requestId);
   }
-  await expect(resumed.execute({ ...submit, clientId: 'other' })).rejects.toThrow('already bound');
-  const revoked = workflowDirectory(machineKey, [fixture(folder).host], async () => undefined);
-  await expect(revoked.execute(submit)).rejects.toThrow('current approval');
 });
 
-test('direct access requires the trusted envelope and never leaks diagnostics or oversized results', async () => {
-  const { directory } = fixture(temporary(), [name], [{ ...event, directOnly: true }]);
-  await expect(directory.execute(submit)).rejects.toThrow('direct access');
-  await expect(directory.execute({ ...submit, args: { ...args, direct: true } })).rejects.toThrow();
-  const direct = { ...submit, direct: true as const, args: { event: 'submit', requestId: 'one', fields } };
-  expect(await directory.execute(direct)).toEqual(await directory.execute(direct));
-  await expect(directory.execute({ ...direct, args: { ...direct.args, fields: { ...fields, title: 'changed' } } })).rejects.toThrow('already bound');
+test('only a client the hub marks as submitting starts anything, and diagnostics and oversized results never leak', async () => {
+  const submitted = mock(event.submit);
+  const { directory } = fixture(temporary(), [name], [{ ...event, submit: submitted }]);
+  const { direct: _, ...reading } = submit;
+  await expect(directory.execute(reading)).rejects.toThrow('can only read');
+  await expect(directory.execute({ ...reading, args: { ...args, direct: true } })).rejects.toThrow('can only read');
+  expect(submitted).not.toHaveBeenCalled();
   for (const handler of [async () => { throw new Error('secret'); }, async () => 'secret'.repeat(12000)]) {
-    const response = await workflowReply(fixture(temporary(), [name], [{ ...event, submit: handler }]).directory, direct);
+    const response = await workflowReply(fixture(temporary(), [name], [{ ...event, submit: handler }]).directory, submit);
     expect(response?.ok).toBeFalse();
     expect(JSON.stringify(response)).not.toContain('secret');
   }

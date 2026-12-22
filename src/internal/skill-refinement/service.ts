@@ -437,7 +437,7 @@ export const startSkillRefinement = async (input: {
   });
   input.onState({
     workflows: { platform, events: [{
-      workflow: WORKFLOW, event: 'feedback', directOnly: true,
+      workflow: WORKFLOW, event: 'feedback',
       description: 'Queue feedback for skill refinement. Existing pause settings and limits still apply.',
       schema: async () => z.toJSONSchema(feedback),
       validate: fields => feedback.parse(fields),

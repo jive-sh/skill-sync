@@ -330,6 +330,34 @@ test('a settled discussion its place shows open is settled again by the same sig
   expect(stillOpen('one', '{"now":4}')).toBe(true);
 });
 
+test('a request opens its own discussion again for good, whether the signal settled it or was not acted on yet, and only a new signal settles it, with its own notice', () => {
+  const { store: { settlements }, store } = setUp();
+  const signal = (key: string, discussion = 'one'): SettleSignal => ({ key, discussion, conversation: discussion, ref: '{}', target: A, url: 'https://example.invalid', said: 'clanker COMPLETE' });
+  const settled = (discussion: string) => run(() => settlements.isSettled({ source: 's', discussion }));
+  const resolving = (key: string) => run(() => settlements.noticeOf({ key, notice: 'resolving' })).maybePosted;
+  const post = { post: 'notice', url: 'https://example.invalid/notice' };
+  take(store, { ...listing('1'), settles: [signal('first'), signal('unfinished'), signal('elsewhere', 'two')] });
+  run(() => settlements.recordNoticeTried({ key: 'first', notice: 'resolving', thereBefore: [], at: 2 }));
+  run(() => settlements.recordNoticePosted({ key: 'first', notice: 'resolving', ...post }));
+  for (const key of ['first', 'elsewhere']) run(() => settlements.finish({ key, outcome: 'marked it settled', settled: true, at: 2 }));
+  expect(resolving('unfinished')).toEqual(Option.some(post));
+
+  run(() => settlements.reopen({ source: 's', discussion: 'one', request: 'later', at: 3 }));
+  expect([settled('one'), settled('two')]).toEqual([false, true]);
+  expect(run(() => settlements.pending())).toEqual([]);
+  // A settling that was under way ends late, and its place still lists both signals.
+  run(() => settlements.finish({ key: 'unfinished', outcome: 'marked it settled', settled: true, at: 4 }));
+  take(store, { ...listing('2'), settles: [signal('first'), signal('unfinished')] }, 4);
+  expect(run(() => settlements.settleStillOpen({ source: 's', discussion: 'one', ref: '{"now":1}' }))).toBe(false);
+  expect([settled('one'), run(() => settlements.pending())]).toEqual([false, []]);
+
+  take(store, { ...listing('3'), settles: [signal('again')] }, 5);
+  expect([settled('one'), run(() => settlements.pending()), resolving('again')]).toEqual([true, ['again'], Option.none()]);
+  expect(run(() => settlements.settledBy(Option.getOrThrow(run(() => settlements.get('again')))))).toEqual(Option.none());
+  run(() => settlements.finish({ key: 'again', outcome: 'marked it settled', settled: true, at: 6 }));
+  expect(settled('one')).toBe(true);
+});
+
 test('a database from 0.31.36 to 0.33.0 loses only the signals that settled a discussion again, with their notices', () => {
   const { db, held, store } = setUp();
   const signal = (key: string): SettleSignal => ({ key, discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'https://example.invalid/one', said: 'clanker COMPLETE' });

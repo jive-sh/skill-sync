@@ -138,7 +138,7 @@ export interface KeptNotice {
 interface NoticeOf { readonly key: string; readonly notice: SettlementNotice }
 
 export interface ISettlements {
-  /** What became so far of a notice about a signal. That its discussion is being resolved is said once, whatever signals it gets and however often it is settled. */
+  /** What became so far of a notice about a signal. That its discussion is being resolved is said once until a request opens it again (`reopen`), whatever signals it gets and however often it is settled. */
   noticeOf(input: NoticeOf): Effect.fn.Return<KeptNotice, WatchStoreError>;
   /** Kept before a notice is sent, so one whose answer is lost is found again instead of posted twice. */
   recordNoticeTried(input: NoticeOf & { readonly thereBefore: ReadonlyArray<string>; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
@@ -172,9 +172,14 @@ export interface ISettlements {
    * its place still has it open. Whether it was queued now: not where the discussion is not settled, or is being settled.
    */
   settleStillOpen(input: { readonly source: string; readonly discussion: string; readonly ref: string }): Effect.fn.Return<boolean, WatchStoreError>;
+  /**
+   * Opens a settled discussion again for the request found as `request`: every signal that settles it, one not acted on yet
+   * included, settles it no more, and only a new one does. Runs inside the transaction that takes a listing.
+   */
+  reopen(input: { readonly source: string; readonly discussion: string; readonly request: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   /** Keeps a confirmed change towards settling, which reserves the discussion for this signal even while its next write waits. */
   advance(input: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string; readonly resumeAt?: number }): Effect.fn.Return<boolean, WatchStoreError>;
-  /** Ends a signal with what became of it. One that settled its discussion is the one signal that ever does, and stays so whatever a later try of it does. */
+  /** Ends a signal with what became of it. One that settled its discussion is the one signal that does, and stays so whatever a later try of it does, until a request opens the discussion again. */
   finish(input: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 }
 

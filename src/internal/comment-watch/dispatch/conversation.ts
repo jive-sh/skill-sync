@@ -10,9 +10,6 @@ const Slack = Schema.fromJsonString(Schema.Struct({
   bot: Schema.String, watchId: Schema.optionalKey(Schema.String), generation: Schema.optionalKey(Schema.String),
 }));
 
-export const slackChannelOf = (ref: string): string | undefined =>
-  Option.getOrUndefined(Option.map(Schema.decodeUnknownOption(Slack)(ref), value => value.channel));
-
 /** Thread starters and replies have different message IDs. Never use a whole channel as a conversation. */
 export const conversationKey = (source: string, event: Pick<SourceEvent, 'target' | 'ref'>) => {
   const of = JSON.stringify([source, event.target.kind === 'project' ? event.target.id : event.target.url]);

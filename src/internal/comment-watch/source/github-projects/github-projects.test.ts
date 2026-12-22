@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
 import { FakeService, FakeSignIn } from '../../fakes/fake-fetch.test';
+import { requestReopensDiscussion } from '../../fakes/reopened-discussion.test';
 import { keyOf } from '../../key';
 import { afterRead } from '../../watching';
 import { watchedPlace, watchingLines } from '../../watched';
@@ -152,6 +153,39 @@ test("an issue's comments are one thread, closed from the start, which 🎉 on i
     expect({ written: fixture.written, resolves: fixture.resolves }).toEqual({ written: [], resolves: [] });
   }));
 });
+
+test("a request opens a pull request's own conversation again where it was written after the 🎉, and never a review thread", async () => {
+  const fixture = new FakeProject(true);
+  fixture.comments.push({ ...note(8, '@clanker after'), created_at: date(30) });
+  fixture.hoorays.push({ on: 'node-1', createdAt: date(20) }, { on: 'node-5', createdAt: date(2) });
+  await Effect.runPromise(Effect.gen(function* () {
+    const { source, listing } = yield* polled(fixture);
+    expect(listing.events.map(({ event, reopens }) => ({ text: event.text, reopens }))).toEqual([
+      { text: '@clanker answer this', reopens: false }, { text: '@Clanker review', reopens: false }, { text: '@clanker after', reopens: true },
+      { text: 'reply @clanker', reopens: false },
+    ]);
+    // A 🎉 taken back and given again settles the conversation anew. A review thread is settled for good.
+    fixture.hoorays.splice(0, 2, { on: 'node-1', createdAt: date(40) }, { on: 'node-5', createdAt: date(40) });
+    const later = yield* source.newSince(Option.some(listing.cursor));
+    expect(later.settles.map(({ key }, i) => key === listing.settles[i]!.key)).toEqual([false, true]);
+  }));
+});
+
+test('a new request on a settled GitHub issue opens it again and is answered, and a 🎉 given again settles it again', async () => {
+  const fixture = new FakeProject();
+  fixture.comments[1]!.body = 'for people';
+  let id = 20;
+  await requestReopensDiscussion({
+    source: () => fixture.source(),
+    ask: ({ text, at }) => {
+      id += 1;
+      fixture.comments.push({ ...note(id, `@clanker ${text}`), created_at: date(at) });
+      fixture.changed = date(at + id);
+    },
+    settle: (at) => { fixture.hoorays.splice(0, 1, { on: 'node-1', createdAt: date(at) }); },
+    holding: (text) => fixture.replies.map(({ body }) => body).filter((body) => body.includes(text)),
+  });
+}, 60_000);
 
 test("a pull request's line comments are a thread to each reply chain, and a poll shows a person's resolving one though the ticket did not change", async () => {
   const fixture = new FakeProject(true);

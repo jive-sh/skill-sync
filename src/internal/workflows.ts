@@ -4,13 +4,6 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { isWorkflowSlug, slugOf } from './wire';
 
-export interface Origin {
-  readonly url: string;
-  readonly channel: string;
-  readonly assignment: string;
-  readonly direct?: boolean;
-}
-
 /** An external event is part of its workflow's definition. Internal starts, timers and step payloads stay private. */
 export interface WorkflowEvent {
   readonly workflow: string;
@@ -18,9 +11,8 @@ export interface WorkflowEvent {
   readonly description: string;
   /** The fields it takes, described as they stand now. */
   readonly schema: () => Promise<Record<string, unknown>>;
-  readonly directOnly?: boolean;
-  readonly validate?: (fields: Record<string, unknown>, origin: Origin) => void;
-  readonly submit: (input: { fields: Record<string, unknown>; requestId: string; arrived: number; origin: Origin }) => Promise<unknown>;
+  readonly validate?: (fields: Record<string, unknown>) => void;
+  readonly submit: (input: { fields: Record<string, unknown>; requestId: string; arrived: number }) => Promise<unknown>;
 }
 
 export interface WorkflowHost {
@@ -31,11 +23,12 @@ const id = z.string().trim().min(1).max(256);
 const request = z.strictObject({
   type: z.literal('workflowRequest'), id, workflow: z.string().refine(isWorkflowSlug),
   operation: z.enum(['describe', 'getTask', 'listTasks', 'submitEvent']),
+  // `direct` marks a client that may submit events. The hub sends it for one with direct access, and leaves it out for one that only reads.
   clientId: id, direct: z.literal(true).optional(), args: z.record(z.string(), z.unknown()),
 });
 export type WorkflowRequest = z.infer<typeof request>;
 const submission = z.strictObject({
-  event: id, fields: z.record(z.string(), z.unknown()), requestId: id, approval: id.optional(),
+  event: id, fields: z.record(z.string(), z.unknown()), requestId: id,
 });
 class Unavailable extends Error {}
 const key = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -50,7 +43,7 @@ const canonical = (input: unknown): string => JSON.stringify(input, (_key, value
  * The workflows this daemon offers over the hub, each by its slug: the hub routes a request here by this machine's key,
  * and shows each workflow to people as `<machine ID>.<slug>`. `machineKey` scopes the submission keys to this machine.
  */
-export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHost[], authorize: (approval: string) => Promise<Origin | undefined>) {
+export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHost[]) {
   const entries = hosts.flatMap(({ platform, events }) => platform.steps.declaredWorkflows()
     .filter(d => !d.system && isWorkflowSlug(slugOf(d.name)))
     .map(d => ({
@@ -68,26 +61,22 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
     const { entry, platform, events } = host;
     if (operation === 'describe') {
       z.strictObject({}).parse(args);
-      return { name: entry.name, description: entry.description, events: await Promise.all(events.map(async ({ event, description, schema, directOnly }) =>
-        ({ event, description, schema: await schema(), ...(directOnly && { directOnly }) }))) };
+      return { name: entry.name, description: entry.description, events: await Promise.all(events.map(async ({ event, description, schema }) =>
+        ({ event, description, schema: await schema() }))) };
     }
     if (operation === 'submitEvent') {
-      const { event, fields, requestId, approval } = submission.parse(args);
+      if (!direct) throw new Unavailable('This client can only read workflows.');
+      const { event, fields, requestId } = submission.parse(args);
       const matches = events.filter(e => e.event === event);
       if (matches.length !== 1) throw new Unavailable('Unknown workflow event.');
       const definition = matches[0]!;
-      if (definition.directOnly && !direct) throw new Unavailable('This event requires direct access.');
       const stable = key(machineKey, clientId, requestId);
-      const origin = direct ? { url: 'urn:skill-sync:' + stable, channel: '', assignment: '', direct: true }
-        : approval ? await authorize(approval) : undefined;
-      if (!origin) throw new Unavailable('This request needs a current approval.');
-      definition.validate?.(fields, origin);
+      definition.validate?.(fields);
       const maybeArrived = await Effect.runPromise(platform.bindEvent({
-        request: stable, approval: direct ? null : key(machineKey, origin.url, approval!),
-        fingerprint: key(workflow, event, canonical(fields), canonical(origin)),
+        request: stable, fingerprint: key(workflow, event, canonical(fields)),
       }));
-      if (Option.isNone(maybeArrived)) throw new Unavailable('Request ID or approval already bound to a different submission.');
-      return definition.submit({ fields, requestId: stable, arrived: maybeArrived.value, origin });
+      if (Option.isNone(maybeArrived)) throw new Unavailable('Request ID already bound to a different submission.');
+      return definition.submit({ fields, requestId: stable, arrived: maybeArrived.value });
     }
     const filter = operation === 'getTask' ? z.strictObject({ task: id }).parse(args)
       : z.strictObject({ limit: z.int().min(1).max(100).default(25) }).parse(args);

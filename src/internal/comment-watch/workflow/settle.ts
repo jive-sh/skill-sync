@@ -7,7 +7,8 @@
  * workflow posts there which permission is missing and how to give it. A signal given after that tries again.
  *
  * A discussion its place still shows open after that is settled again on each poll (`reconcile.ts`), by the same signal: a
- * reply or a person reopened it. It is not announced again.
+ * reply or a person reopened it. It is not announced again. One a later request opened again (`find.ts`) is settled anew, by
+ * the next signal.
  */
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';

@@ -1,9 +1,12 @@
 import { Database } from 'bun:sqlite';
 import { expect, mock, spyOn, test } from 'bun:test';
+import { Effect } from 'effect';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SlackApi, type Message } from '../slack/api';
+import { slackTokenFile } from '../slack/app';
+import { saveSlackTokens } from '../slack/credentials';
 import { CHANNEL, FakeSlack, tokens } from '../slack/fake-slack.test';
 import type { GitHub, Pull } from './github';
 import { hostReviews } from './host';
@@ -29,8 +32,8 @@ const gh: GitHub = {
   viewer: async () => 'alice', reviews: async () => pulls,
   lookup: async ref => pulls.find(p => p.number === ref.number) ?? null,
 };
-const origin = { channel: CHANNEL, assignment: 'slack:reviewer', url: 'https://workspace.slack.com/archives/' + CHANNEL + '/p1000000' };
 async function start(home: string, slack: FakeSlack, crashAtRoot?: () => void, github = gh) {
+  Effect.runSync(saveSlackTokens({ file: slackTokenFile(home), tokens }));
   const invoke = spyOn(harness, 'runSlackHarness').mockImplementation(async ({ prompt }) => {
     const pr = selected.find(p => prompt.includes(p.url) && prompt.includes(p.head));
     if (!pr) throw new Error('Unexpected harness request');
@@ -52,7 +55,7 @@ async function start(home: string, slack: FakeSlack, crashAtRoot?: () => void, g
       },
     },
   }));
-  const submit = () => reviews.events[0]!.submit({ fields: { ruleId: 'direct', urls: selected.map(pr => pr.url) }, requestId: 'approved', arrived: Date.now(), origin });
+  const submit = () => reviews.events[0]!.submit({ fields: { ruleId: 'direct', urls: selected.map(pr => pr.url) }, requestId: 'approved', arrived: Date.now() });
   return { submit, invoke, transport, turn: reviews.turn,
     async stop() { await stop(); invoke.mockRestore(); },
   };

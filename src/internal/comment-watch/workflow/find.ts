@@ -26,12 +26,17 @@ export const answeredWhenSettled = (kind: EventKind): boolean => kind === 'plan 
 /**
  * Why something found is or is not queued. A post this machine made is an agent's even if a person has since edited its 🤖:
  * away. A comment or an approval in a discussion already settled is the watch's to answer, and no agent's: a discussion
- * settled whole is its conversation (`Listed.conversation`).
+ * settled whole is its conversation (`Listed.conversation`). Where its place has nowhere else to ask, it opens the
+ * discussion again and is an agent's (`Listed.reopens`).
  */
-export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore }) => function* ({ event, before, conversation }: Listed): Effect.fn.Return<Found, WatchStoreError> {
-  if (isOrderKind(event.kind) && (yield* input.store.postedHere({ source: input.source.id, post: event.post }))) return 'agent';
+export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore; readonly at: number }) => function* ({ event, before, conversation, reopens }: Listed): Effect.fn.Return<Found, WatchStoreError> {
+  const { source: { id: source }, store, at } = input;
+  if (isOrderKind(event.kind) && (yield* store.postedHere({ source, post: event.post }))) return 'agent';
   if (before) return 'before';
-  return answeredWhenSettled(event.kind) && (yield* input.store.settlements.isSettled({ source: input.source.id, discussion: conversation })) ? 'settled' : 'queued';
+  if (!answeredWhenSettled(event.kind) || !(yield* store.settlements.isSettled({ source, discussion: conversation }))) return 'queued';
+  if (reopens !== true) return 'settled';
+  yield* store.settlements.reopen({ source, discussion: conversation, request: event.key, at });
+  return 'queued';
 };
 
 export const defineFind = (deps: {
@@ -87,9 +92,10 @@ export const defineFind = (deps: {
       }));
     }
     const platform = source.id.split(':')[0]!;
+    const at = deps.now();
     const taken = yield* deps.store.take({ source: source.id, listing,
       pickup: { platform, fallback: notice?.fallback ?? true, ...(notice ? { id: notice.id } : {}), ...(matched ? { key: matched } : {}) },
-      classify: classify({ source, store: deps.store }), tag: deps.tag, at: deps.now() });
+      classify: classify({ source, store: deps.store, at }), tag: deps.tag, at });
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({
       shown: Effect.gen(() => source.showReceived({

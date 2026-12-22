@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
+import { requestReopensDiscussion } from '../../fakes/reopened-discussion.test';
 import { answersThroughSlackHarness } from '../../fakes/slack-harness-watch.test';
 import type { ISiteSession, SiteRequest } from '../confluence-page/session';
 import type { ThreadSnapshot } from '../interface';
@@ -187,6 +188,40 @@ test("a service desk ticket's internal notes and public replies are two threads,
     expect(site.writes).toEqual([{ path: '/rest/servicedeskapi/request/42/comment', body: { public: false, body: '🤖: notice' } }]);
   }));
 });
+
+test('a request on a Jira ticket opens its discussion again where it was written after every settle there, and no other audience counts', async () => {
+  const site = new JiraSite();
+  site.more.push({ ...row('20', 'clanker COMPLETE'), created: date(20) }, { ...row('21', '@clanker between'), created: date(30) },
+    { ...row('22', 'clanker COMPLETE'), created: date(40) }, { ...row('23', '@clanker after'), created: date(50) });
+  const source = watched(site);
+  await Effect.runPromise(Effect.gen(function* () {
+    const baseline = yield* source.newSince(Option.none());
+    site.fields.updated = date(-10);
+    const { events } = yield* source.newSince(Option.some(baseline.cursor));
+    expect(events.map(({ event, reopens }) => ({ text: event.text, reopens }))).toEqual([
+      { text: '@clanker question', reopens: false }, { text: '@clanker between', reopens: false }, { text: '@clanker after', reopens: true },
+      { text: '@clanker check', reopens: true },
+    ]);
+  }));
+});
+
+test('a new request on a settled Jira ticket opens it again and is answered, and the ticket can be settled again', async () => {
+  const site = new JiraSite();
+  for (const comment of [site.original, site.public]) comment.body = doc('For people');
+  site.more.push({ ...row('30', 'What the ticket is about'), created: date(-50) });
+  let id = 30;
+  const add = ({ text, at }: { readonly text: string; readonly at: number }) => {
+    id += 1;
+    site.more.push({ ...row(String(id), text), created: date(at) });
+    site.fields.updated = date(at + id);
+  };
+  await requestReopensDiscussion({
+    source: () => watched(site),
+    ask: ({ text, at }) => add({ text: `@clanker ${text}`, at }),
+    settle: (at) => add({ text: 'clanker COMPLETE', at }),
+    holding: (text) => site.writes.map((write) => JSON.stringify(write)).filter((write) => write.includes(text)),
+  });
+}, 60_000);
 
 test('Atlassian document paragraphs preserve multiline replies and ignore quoted and code mentions', () => {
   expect(jiraText({ type: 'doc', content: [

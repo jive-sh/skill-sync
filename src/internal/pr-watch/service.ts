@@ -93,7 +93,7 @@ function threadLink(message: string, channel: string, thread: string) {
   return undefined;
 }
 
-/** Only the configured destination gets its queue. The public status keeps counts only. `slackUrl` is the workspace's, for a request that came from no message there. */
+/** Only the configured destination gets its queue. The public status keeps counts only. `slackUrl` is the workspace's. */
 export function reviewScans(settings: PrSettings, slackUrl: () => Promise<string | undefined> = async () => undefined) {
   const scans = new Map<string, ReviewScan>();
   const states = new Map<string, WatchedRule>();

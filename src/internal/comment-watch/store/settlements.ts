@@ -33,7 +33,8 @@ const attempt = <A, E, R>(work: Effect.Effect<A, E, R>) =>
 /**
  * Each settle signal a source gave, once, with what became of it, and the conversation each event found is in. A discussion
  * is settled by one signal at most: the database holds that, whatever runs or retries. That signal is queued again, with what its
- * source needs now, for as long as its place shows the discussion open.
+ * source needs now, for as long as its place shows the discussion open. Once a request opens the discussion again, its
+ * signals so far settle nothing, and the next one settles it anew.
  */
 export class SqliteSettlements implements ISettlements {
   constructor(private readonly database: Database) {}
@@ -83,6 +84,15 @@ export class SqliteSettlements implements ISettlements {
     return queued.length === 1;
   }
 
+  *reopen({ source, discussion, request, at }: Parameters<ISettlements['reopen']>[0]): Effect.fn.Return<void, WatchStoreError> {
+    yield* attempt(this.database.execute(pipe(
+      Query.update(signals, { settled: false, finished_at: at, outcome: 'a later request opened the discussion again', resume_at: null, reopened_by: request }),
+      Query.where(Query.and(
+        Query.eq(signals.source, source), Query.eq(signals.discussion, discussion), Query.or(Query.eq(signals.settled, true), Query.isNull(signals.finished_at)),
+      )),
+    )));
+  }
+
   *pending(now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
     const rows = yield* attempt(this.database.execute(pipe(
       Query.select({ key: s.key }), Query.from(s), Query.where(Query.and(Query.isNull(s.finished_at), due(now))), Query.orderBy(s.found_at), Query.orderBy(s.rowid),
@@ -112,13 +122,13 @@ export class SqliteSettlements implements ISettlements {
   }
 
   *noticeOf({ key, notice }: Parameters<ISettlements['noticeOf']>[0]): Effect.fn.Return<KeptNotice, WatchStoreError> {
-    // That a discussion is being resolved is said once in it: a post made for another of its signals counts.
+    // That a discussion is being resolved is said once in it, until a request opens it again: a post made for another of its signals counts.
     const [row] = yield* attempt(this.database.execute(pipe(
       Query.select({ thereBefore: n.there_before, triedAt: n.tried_at, post: n.post, url: n.url, refused: n.refused }),
       Query.from(n), Query.innerJoin(s, Query.eq(s.key, n.signal)), Query.innerJoin(own, Query.eq(own.key, key)),
       Query.where(Query.and(Query.eq(n.notice, notice), Query.or(
         Query.eq(n.signal, own.key),
-        Query.and(Query.eq(n.notice, 'resolving'), Query.isNotNull(n.post), Query.eq(s.source, own.source), Query.eq(s.discussion, own.discussion)),
+        Query.and(Query.eq(n.notice, 'resolving'), Query.isNotNull(n.post), Query.isNull(s.reopened_by), Query.eq(s.source, own.source), Query.eq(s.discussion, own.discussion)),
       ))),
       Query.orderBy(Query.isNull(n.post)), Query.orderBy(Query.neq(n.signal, own.key)), Query.limit(1),
     )));

@@ -200,9 +200,8 @@ that daemon’s existing connection. You can leave inbound ports closed.
 1. Run `skill-sync login` on the computer that runs the workflow. Sign in to the dashboard and open
    [MCP clients](https://skill-sync.jive.sh/mcp-clients). Name the client and select the workflows
    it needs. Only online computers advertise workflows. Each ID is `<machine ID>.<workflow>`.
-2. Choose **Read only** to inspect tasks, or **Read and submit directly** for trusted automation that can act without
-   human approval. **Read and submit with approval** no longer starts anything new: it takes an approval reference, and
-   Comment watch stopped sending those in 0.38.0.
+2. Choose **Read only** to inspect tasks, or **Read and submit directly** for trusted automation. It submits events
+   without your approval.
 3. Select **Create token**. The dashboard shows the token once. Save it in the client’s credential
    manager. Keep it out of Slack, URLs, logs and the machine’s settings file.
 4. Use Streamable HTTP at `https://skill-sync.jive.sh/mcp`. Set the `Authorization` header to
@@ -211,10 +210,10 @@ that daemon’s existing connection. You can leave inbound ports closed.
    `workflows_describe` for the events and their input schemas. Use `workflows_list_tasks` to find a
    task and `workflows_get_task` with its `task` ID to check its status.
 
-Clients with submission access call `workflows_submit_event` with `workflow`, `event`, `fields` and a
+Clients that can submit call `workflows_submit_event` with `workflow`, `event`, `fields` and a
 stable `requestId`. The daemon binds each request ID to the first inputs it came with and refuses it with others.
 
-Two events require direct access, which a Slack harness's agent has too. Send `scan` to **Find comments** with empty
+Send `scan` to **Find comments** with empty
 fields (`{}`) to check all configured sources. Send `feedback` to **Skill refinement** with `slug` and `text` to queue
 feedback. The usual pause settings and limits still apply.
 
@@ -560,6 +559,12 @@ daemon never deletes it.
   approval there gets this reply too: it starts no work and reaches no agent. People talking among themselves,
   reactions and rejections get none. A `clanker FEEDBACK` comment there gets the reply and still reaches skill
   refinement.
+- **On a Jira ticket or in a GitHub Projects issue, a new request opens a settled discussion again.** The same holds in a
+  project pull request's own conversation. These have no second thread to start. A comment or a plan approval written
+  after the last settle signal goes to the agent as usual and gets no fixed reply. Everything asked there
+  before is open again too, so a request that was never answered can be answered now. The next `clanker COMPLETE` on Jira,
+  or 🎉 on GitHub, settles the discussion again and posts the notice again. On GitHub, take the earlier 🎉 back and
+  give it again. A request written before the last settle signal and read after it still gets the fixed reply.
 - **Nothing more of an agent's is posted in a settled discussion.** A reply, an update or a missing reply notice that
   was not yet posted when the discussion was settled is refused, and `skill-sync reply` says why. The watch asks the
   agent for no missing reply there.
@@ -1351,7 +1356,8 @@ separately.
   - work the thread says is underway, whose hourly progress updates have stopped: they start again;
   - an approved plan whose delivery was withdrawn before it was sent: **Deliver comments** sends it;
   - a request handed over that nothing answers: the agent that has it is asked once for its report. For a request T3
-    has, that comes from the reminder after ten minutes, and from this check only where its worker was stopped.
+    has, that comes from the reminder after ten minutes, and from this check only where its worker was stopped. That
+    request says the work was cancelled or interrupted and forbids restarting, resuming or repeating it.
 
   Each request gets one task of a kind, however often its thread is read. Asking for a report never repeats the approved
   action. A missing Slack request since the watch began goes through intake.
@@ -1381,7 +1387,8 @@ separately.
 - **Each discussion settled once, by a person.** **Find comments** takes each settle signal once, with its
   source's cursor, in `comment_settle_signals`; **Comment watch › Settle plan** acts on each once and records what became
   of it. The database holds a discussion to one settling signal, so a retry, a restart or a second signal changes
-  nothing more. A discussion is settled once a signal is taken, until its source refuses it. A comment found in a
+  nothing more. A discussion is settled once a signal is taken, until its source refuses it or a later request on a
+  ticket opens it again. The signals given before that request then settle nothing, and `reopened_by` keeps the request's key. A comment found in a
   settled discussion is kept as `settled` instead of being queued for an agent, and **Deliver comments** checks again
   just before it tells the agent. While a read shows a settled discussion's thread open, **Find comments** queues the
   same signal again, and the source reads the thread as it is now before it changes anything: one already resolved or

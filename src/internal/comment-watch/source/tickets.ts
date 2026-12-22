@@ -7,7 +7,7 @@
 import { Effect, Option, Schema } from 'effect';
 import { keyOf } from '../key';
 import { commandOf, isAgents, isOrder } from '../protocol';
-import { latestDone, settleSignals } from '../settlement';
+import { latestDone, readSettlement, settleSignals, type SettleFacts } from '../settlement';
 import { approvals, readConversation, VERDICT_KIND, type Said } from '../verdicts';
 import type { NamedPlace } from '../watching';
 import { Refused, ServiceUnavailable, type HistoryWindow, type Listed, type Listing, type ReminderEvent, type SettleSignal, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from './interface';
@@ -30,6 +30,7 @@ export interface Comment extends ThreadPost {
   readonly id: string;
   readonly created: string;
   readonly kind: 'comment' | 'line comment' | 'review';
+  /** Empty for a comment in the ticket's own conversation, the only one it has: a request after it was settled opens it again. */
   readonly thread: string;
   readonly audience: string;
   readonly location?: string;
@@ -135,7 +136,7 @@ export class TicketComments<T extends Ticket> {
     const before = Option.getOrUndefined(previous);
     if (before && (before.project !== project || before.viewer !== viewer)) return yield* Effect.fail(denied(platform.service));
     const since = before?.generation === watch.generation ? before.since : now;
-    const events: Listed[] = [];
+    const read: Discussion<T>[] = [];
     const members: Record<string, (typeof Cursor)['Type']['members'][string]> = {};
     for (const member of membership.members) {
       const id = memberKey(member);
@@ -158,19 +159,23 @@ export class TicketComments<T extends Ticket> {
       members[id] = { changed: member.changed, since: start, ...(discussions.length > 0 ? { discussed: true } : {}) };
       if (discussions.length > 0) this.discussed.set(id, discussions);
       else this.discussed.delete(id);
-      events.push(...discussions.flatMap((discussion) => this.eventsOf({ membership, discussion })));
+      read.push(...discussions);
     }
     for (const id of this.discussed.keys()) if (members[id] === undefined) this.discussed.delete(id);
     const discussions = [...this.discussed.values()].flat();
     const states = yield* platform.states(discussions);
     const settles: SettleSignal[] = [];
     const threads: ThreadSnapshot[] = [];
+    const settledAt = new Map<string, number>();
     for (const discussion of discussions) {
       const state = states.get(discussion.id);
       if (state === undefined) return yield* Effect.fail(incomplete(platform.service));
-      settles.push(...this.settlesOf({ discussion, state }));
+      const settling = this.settlingOf({ discussion, state });
+      settles.push(...settling.signals);
+      settledAt.set(discussion.id, settling.lastAt);
       threads.push(this.snapshotOf({ discussion, state }));
     }
+    const events = read.flatMap((discussion) => this.eventsOf({ membership, discussion, settledAt: settledAt.get(discussion.id)! }));
     return { events, settles, threads, notes: [], cursor: JSON.stringify({ project, viewer, since, at: now, generation: watch.generation, members } satisfies (typeof Cursor)['Type']),
       watched: this.settings.map((place) => ({ ...place, name })) };
   }
@@ -252,7 +257,7 @@ export class TicketComments<T extends Ticket> {
     return { kind: 'project' as const, partition: discussion.id };
   }
 
-  private eventsOf({ membership, discussion }: { readonly membership: Membership; readonly discussion: Discussion<T> }): ReadonlyArray<Listed> {
+  private eventsOf({ membership, discussion, settledAt }: { readonly membership: Membership; readonly discussion: Discussion<T>; readonly settledAt: number }): ReadonlyArray<Listed> {
     const { member, ticket, start } = discussion;
     const posts = discussion.posts.map(({ post }) => post);
     return readConversation({ posts: discussion.posts, tag: this.input.tag }).flatMap((reading): ReadonlyArray<Listed> => {
@@ -271,21 +276,33 @@ export class TicketComments<T extends Ticket> {
           ...history.map(({ author, text }) => ({ author, text }))],
         opening: post.thread ? null : post.url, acknowledgementLine: null,
       };
-      return [{ event, before: false, conversation: discussion.id }];
+      return [{ event, before: false, conversation: discussion.id, reopens: post.thread === '' && at(post) > settledAt }];
     });
   }
 
-  private settlesOf({ discussion, state }: { readonly discussion: Discussion<T>; readonly state: DiscussionState }): ReadonlyArray<SettleSignal> {
+  /** The signals that settle a discussion now, and when the last of them was given, in Unix milliseconds: -Infinity where none does. */
+  private settlingOf({ discussion, state }: { readonly discussion: Discussion<T>; readonly state: DiscussionState }): { readonly signals: ReadonlyArray<SettleSignal>; readonly lastAt: number } {
     const { id, member, original, start } = discussion;
     const { tag } = this.input;
-    const people = (checks: ReadonlyArray<Check>) => checks.filter((check) => Date.parse(check.created) >= start).map(({ person }) => person);
+    // Where a request can open the discussion again, a reaction taken back and given again is a new signal.
+    const giverOf = ({ person, created }: Check) => (original.thread === '' ? `${person} ${created}` : person);
+    const givers = (checks: ReadonlyArray<Check>) => checks.filter((check) => Date.parse(check.created) >= start).map(giverOf);
+    const checks = Option.match(state.checks, { onNone: () => [], onSome: ({ original, done }) => [...original, ...done] });
     // A command from before the ticket was watched settles nothing.
     const posts = discussion.posts.map((said) => (at(said.post) < start && commandOf({ text: said.text, tag }) === 'COMPLETE' ? { ...said, role: 'other' as const } : said));
-    return settleSignals({
-      facts: { posts, tag, original, checks: Option.map(state.checks, (checks) => ({ ...checks, original: people(checks.original), done: people(checks.done) })) },
-      source: this.id, discussion: id, conversation: id, ref: this.refOf({ member, comment: original }),
-      target: this.targetOf(discussion), url: original.url, idOf: (post) => post.id,
-    });
+    const facts: SettleFacts<Comment> = {
+      posts, tag, original, checks: Option.map(state.checks, ({ emoji, original, done }) => ({ emoji, original: givers(original), done: givers(done) })),
+    };
+    const givenAt = readSettlement(facts).flatMap(({ post, person }) => Option.match(person, {
+      onNone: () => [at(post)], onSome: (giver) => checks.filter((check) => giverOf(check) === giver).map(({ created }) => Date.parse(created)),
+    }));
+    return {
+      lastAt: Math.max(...givenAt),
+      signals: settleSignals({
+        facts, source: this.id, discussion: id, conversation: id, ref: this.refOf({ member, comment: original }),
+        target: this.targetOf(discussion), url: original.url, idOf: (post) => post.id,
+      }),
+    };
   }
 
   private snapshotOf({ discussion, state }: { readonly discussion: Discussion<T>; readonly state: DiscussionState }): ThreadSnapshot {

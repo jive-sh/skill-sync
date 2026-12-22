@@ -61,7 +61,7 @@ function fixture() {
       submissions.push(input.requestId);
       return event.submit(input);
     },
-  }] }], async () => undefined);
+  }] }]);
   const signedIn: MachineWorkflows = { machineId: 'test-mac', use: (work) => work(directory) };
   const session: { workflows: MachineWorkflows | undefined } = { workflows: signedIn };
 
@@ -259,7 +259,7 @@ test('a request ID takes one set of fields', async () => {
   ask(SUBMIT.replace('A change', 'Another change'), { thread_ts: root });
   await host.turn();
   expect(submissions).toHaveLength(1);
-  expect(slack.posts[1]!.text).toContain('workflows_submit_event failed. Request ID or approval already bound');
+  expect(slack.posts[1]!.text).toContain('workflows_submit_event failed. Request ID already bound to a different submission.');
 });
 
 test.each([

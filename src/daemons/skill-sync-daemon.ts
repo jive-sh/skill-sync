@@ -480,7 +480,7 @@ async function directoryFor(config: Config, watch: CommentWatch) {
     ...(watch.workflows ? [watch.workflows] : []),
     ...(prWatch.workflows ? [prWatch.workflows] : []),
     ...("notRunning" in refinement ? [] : [refinement.workflows]),
-  ], approval => watch.authorize?.(approval) ?? Promise.resolve(undefined));
+  ]);
 }
 
 function reportWorkflows(): void {

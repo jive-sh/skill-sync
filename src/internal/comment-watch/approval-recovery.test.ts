@@ -221,6 +221,20 @@ test('a Discord reminder steers the owner with the same assignment before and af
   }
 });
 
+const CONTINUES = 'If work remains, continue the approved work under the same assignment.';
+const FORBIDS = 'Never restart, resume, continue or repeat the work, in that child or anywhere else.';
+test.each([
+  { state: 'cancelled', says: FORBIDS, never: CONTINUES },
+  { state: 'interrupted', says: FORBIDS, never: CONTINUES },
+  { state: 'running', says: CONTINUES, never: FORBIDS },
+  { state: 'completed', says: CONTINUES, never: FORBIDS },
+] as const)('a report request for $state work: only work that was cut off may not go on', ({ state, says, never }) => {
+  const worker = { ...decode('discord', {}).worker, state };
+  const text = approvalReminderMessage({ key: KEY, source: 'discord', worker, url: 'https://example.invalid', original: 'original', delivery: 'reminder' });
+  expect(text).toContain(says);
+  expect(text).not.toContain(never);
+});
+
 test('a failed worker is reminded only after recovery delivery, reusing the recovery operation and same child', () => {
   const { store, send, pending } = approved('discord');
   const report = decode('discord', {});

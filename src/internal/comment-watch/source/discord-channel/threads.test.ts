@@ -234,12 +234,14 @@ test('hourly history recovers only explicitly addressed, unanswered messages wit
   expect(found()).toEqual(expected);
   await until('recovered delivery', () => told.woken.length > 0);
   await idle(watch, 'Deliver comments');
-  for (const id of expected) expect(discord.message(id)!.bot_reactions.has('👀')).toBeTrue();
+  for (const id of [root, last]) expect(discord.message(id)!.bot_reactions.has('👀')).toBeTrue();
+  // The thread's COMPLETE, read in the same pass, settled it: the watch answers the follow-up itself, and no agent is told.
+  expect(rows(folder, `SELECT found FROM comments WHERE post = '${follow}'`)).toEqual([{ found: 'settled' }]);
+  expect(discord.message(follow)!.bot_reactions.has('👀')).toBeFalse();
   now += 3600;
   await find();
   expect(found()).toEqual(expected);
-  expect([...told.keys()].sort()).toEqual([commentKey({ channel: asked, message: follow }),
-    ...[root, last].map((message) => commentKey({ channel: CHANNEL.id, message }))].sort());
+  expect([...told.keys()].sort()).toEqual([root, last].map((message) => commentKey({ channel: CHANNEL.id, message })).sort());
 }, 60_000);
 
 test('an active thread discovered late delivers a tag below the channel cursor on its first read, once', async () => {

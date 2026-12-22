@@ -1890,6 +1890,30 @@ for (const { name, make } of PLACES) {
   }, 60_000);
 }
 
+test('a Slack thread kept open once settled asks its agent for no missing reply, and posts none it gives', async () => {
+  const slack = new FakeSlack();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const watch = await watchOn({ folder, told, sources: [slack.source(path.join(folder, 'tokens'))] });
+  await find(folder, watch);
+  const root = slack.say({ text: MENTION + ' make a logo' });
+  await find(folder, watch);
+  expect(told.woken).toHaveLength(1);
+  slack.say({ thread_ts: root, text: 'clanker COMPLETE' });
+  await find(folder, watch);
+  await settleAll(folder, watch);
+  expect(rows(folder, 'SELECT said, outcome, settled FROM comment_settle_signals')).toEqual([{ said: 'clanker COMPLETE', outcome: KEPT_OPEN, settled: 1 }]);
+  ahead += 3600;
+  await find(folder, watch);
+  await watch.remind();
+  await idle(watch, 'Request missing replies');
+  await deliver(watch);
+  expect(told.woken).toHaveLength(1);
+  expect(rows(folder, 'SELECT COUNT(*) AS n FROM comment_reminders')).toEqual([{ n: 0 }]);
+  expect(await give(watch, keyOfComment(told), ANSWER)).toEqual({ refused: IN_SETTLED_DISCUSSION });
+  expect(slack.posts).toEqual([]);
+}, 60_000);
+
 test('a Doc comment the fixed reply reopened is resolved again', async () => {
   const place = docPlace();
   const folder = folderFor();

@@ -4,7 +4,7 @@
  * Declared in the library and imported by the service so there is one definition rather than two that
  * drift. The service depends on the library; nothing goes the other way.
  */
-import { BOT_PERMISSIONS } from './comment-watch/source/discord-channel/permissions';
+import { BOT_PERMISSIONS } from './discord/permissions';
 
 export interface RemoteFile {
   readonly path: string;

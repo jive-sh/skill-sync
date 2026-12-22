@@ -3,9 +3,10 @@ import { Effect, Schema, SchemaIssue } from 'effect';
 import { randomUUID } from 'node:crypto';
 import { entryState, readState } from '../../watching';
 import type { ISourceKind } from '../kind';
-import { DiscordApi } from './api';
+import { DiscordApi } from '../../../discord/api';
 import { DiscordChannelSource } from './impl';
-import { botTokenFile, DiscordChannelSettings, isDiscordChannel } from './settings';
+import { botTokenFile } from '../../../discord/token-file';
+import { DiscordChannelSettings, isDiscordChannel } from './settings';
 
 const decode = Schema.decodeUnknownEffect(DiscordChannelSettings, { onExcessProperty: 'error' });
 const formatIssue = SchemaIssue.makeFormatterDefault();

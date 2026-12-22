@@ -11,8 +11,8 @@ import { pullsPlace, docPlace } from '../fakes/places.test';
 import type { ICommentSource, Listing } from './interface';
 import { DRAFT, FakeSite, SITE } from './confluence-page/fake-site.test';
 import { ConfluencePageSource } from './confluence-page/impl';
-import { DiscordApi } from './discord-channel/api';
-import { ALEX, BOT, CHANNEL, FakeDiscord, OTHER_BOT } from './discord-channel/fake-discord.test';
+import { DiscordApi } from '../../discord/api';
+import { ALEX, BOT, CHANNEL, FakeDiscord, OTHER_BOT } from '../../discord/fake-discord.test';
 import { DiscordChannelSource } from './discord-channel/impl';
 
 const PLAN = '🤖: **Plan**\n- Do it.';

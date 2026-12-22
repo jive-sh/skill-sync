@@ -1,9 +1,10 @@
 import { Effect } from 'effect';
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { keyOf } from '../comment-watch/key';
-import type { ICommentRouterTransport } from '../comment-watch/t3';
+import { keyOf } from '../key';
+import type { ICommentRouterTransport } from '../comment-router';
 import type { Job } from './engine';
+import { prWatchBriefs, prWatchFolder } from './paths';
 import type { PrSettings } from './settings';
 import { runSlackHarness } from '../slack-harness';
 
@@ -41,7 +42,7 @@ export async function draftBrief(input: {
     markdown: settings.destinations.get(rule.destination)?.kind === 'slack-channel',
     home, slack: settings.slack, settings: settings.harnesses[rule.brief.harness]!, requestId: id, prompt, signal,
   });
-  const folder = join(home, '.jive', 'pr-watch', 'briefs');
+  const folder = prWatchBriefs(prWatchFolder(home));
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const output = join(folder, id + '.md');
   if (existsSync(output)) {
@@ -58,11 +59,10 @@ export async function draftBrief(input: {
   const last = statSync(receipt, { throwIfNoEntry: false });
   if (last && Date.now() - last.mtimeMs < 30 * 60_000) return null;
   const attempt = last ? Number(readFileSync(receipt, 'utf8')) + 1 : 1;
-  const target = { kind: 'pull request' as const, url: pr.url };
   await Effect.runPromise(Effect.gen(() => transport.send({
-    route: { project, thread: target },
+    route: { project, thread: { kind: 'pull request', url: pr.url } },
     delivery: {
-      id: keyOf({ of: id, id: String(attempt) }), target, beforeSend: Effect.void,
+      id: keyOf({ of: id, id: String(attempt) }), beforeSend: Effect.void,
       message: prompt + '\n\nReturn the brief by writing just its text to a temporary file under ' + folder +
         ' and atomically renaming it to ' + output + ' with permissions 0600. If the diff is unavailable, leave the file absent. Do not use skill-sync reply.',
     },

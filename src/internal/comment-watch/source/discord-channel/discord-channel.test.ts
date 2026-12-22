@@ -5,11 +5,11 @@ import path from 'node:path';
 import { keyOf } from '../../key';
 import { sameWords } from '../../protocol';
 import type { Listing } from '../interface';
-import { DiscordApi } from './api';
-import { discordBotOf, saveBotToken } from './bot';
-import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from './fake-discord.test';
+import { DiscordApi } from '../../../discord/api';
+import { discordBotOf, saveBotToken } from '../../../discord/bot';
+import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from '../../../discord/fake-discord.test';
 import { DiscordChannelSource } from './impl';
-import { MAX_MESSAGE_LENGTH, splitForDiscord } from './messages';
+import { MAX_MESSAGE_LENGTH, splitForDiscord } from '../../../discord/text';
 
 const PROJECT = 'a-project';
 const TOKEN = 'bot-token';

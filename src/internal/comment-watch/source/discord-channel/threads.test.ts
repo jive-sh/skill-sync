@@ -21,11 +21,11 @@ import { makeCommentWatch, type ExperimentVariant } from '../../service';
 import { watchedPlace } from '../../watched';
 import { afterRead, type WatchedDiscordChannel } from '../../watching';
 import type { ICommentSource, Listing } from '../interface';
-import { DiscordApi } from './api';
-import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from './fake-discord.test';
+import { DiscordApi } from '../../../discord/api';
+import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from '../../../discord/fake-discord.test';
 import { DiscordChannelSource } from './impl';
 import { THREAD_CREATED } from './messages';
-import { DISCORD_PERMISSION } from './permissions';
+import { DISCORD_PERMISSION } from '../../../discord/permissions';
 import { titleSuggestion } from '../../title';
 import { TITLE_WORKFLOW } from '../../workflow/thread-title';
 

@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
-import { FakeSignIn } from '../fakes/fake-fetch.test';
+import { FakeSignIn } from '../../fakes/fake-fetch.test';
 import { pullsPlace } from '../fakes/places.test';
 import { decodeSettings } from '../settings';
 import { sourcesOf } from './sources';

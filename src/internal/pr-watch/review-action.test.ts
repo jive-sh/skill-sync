@@ -1,26 +1,24 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, mock, test } from 'bun:test';
-import { Effect, Layer, ManagedRuntime } from 'effect';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { Effect } from 'effect';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startCommentWatch } from '../comment-watch/service';
-import { commentWatchPlatform } from '../comment-watch/platform';
-import { watchEngineDatabase } from '../comment-watch/paths';
-import { runner } from '../local-platform';
 import type { Origin } from '../workflows';
 import { makePrWatch, type Job } from './engine';
+import { hostReviews } from './host';
+import { prWatchDatabase, prWatchFolder } from './paths';
 import { defineReviews } from './workflow';
 import { reviewScans } from './service';
 import { prSettings } from './settings';
 const destination = { kind: 'slack-channel', channel: 'CDEST', id: 'reviews', project: 'project', harness: 'reviewer' } as const;
-const harnesses = { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } };
+const harnesses = { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } as const;
 const rule = { id: 'direct', organization: 'acme', needsMyReview: true, destination: destination.id, brief: { skill: 'pr-brief', harness: 'reviewer' } };
-const settings = prSettings({ harnesses, pullRequestWatch: { rules: [
+const settings = prSettings({ pullRequestWatch: { rules: [
   rule, { ...rule, id: 'other', destination: 'other' },
   { ...rule, id: 'intake', needsMyReview: false, intakeChannels: ['CIN'] },
   { ...rule, id: 'router', brief: { ...rule.brief, harness: 't3' } },
-] } }, { tag: 'clanker', sources: [destination, { ...destination, id: 'other', channel: 'COTHER' }] });
+] } }, { channels: [destination, { ...destination, id: 'other', channel: 'COTHER' }], harnesses });
 const first = 'https://github.com/acme/repo/pull/1';
 const second = 'https://github.com/acme/repo/pull/2';
 const input = { assignment: 'slack:reviewer', channel: destination.channel, url: 'https://work.slack.com/archives/CDEST/p1000000' };
@@ -33,24 +31,18 @@ function folder() {
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 function fixture(home = folder()) {
-  const platform = commentWatchPlatform(home);
   const scans = reviewScans(settings);
   const pull = { id: 'P1', number: 1, repository: 'acme/repo', url: first, title: 'Change', head: 'abc' };
   const github = { viewer: async () => 'alice', reviews: mock(async () => [pull]), lookup: async () => pull };
   const open = mock(async () => '3.000004');
   const sent = Promise.withResolvers<void>();
-  const reviews = defineReviews(platform, settings, scans, startBrief => makePrWatch({
+  const { platform, reviews, stop } = hostReviews(home, (own) => defineReviews(own, settings, scans, startBrief => makePrWatch({
     home, ...settings.watch, onScan: scans.onScan, startBrief, openThread: open, draft: async () => 'Brief',
     readIntake: async () => ({ texts: [], cursor: '0' }), publish: async () => { sent.resolve(); },
-  }, github));
-  const runtime = ManagedRuntime.make(reviews.layer.pipe(Layer.provideMerge(runner('test', watchEngineDatabase(home)))));
-  reviews.bind((name, payload, wait) => runtime.runPromise(platform.steps.declaredWorkflows().find(d => d.name === name)!.startOn(payload, { wait })));
+  }, github)));
   const event = reviews.events[0]!;
   const submit = (fields: Record<string, unknown>, origin: Origin = input) => event.submit({ fields, requestId: 'user-request', arrived: Date.now(), origin });
-  return { submit, github, event, reviews, platform, open, sent, async stop() {
-    reviews.stop();
-    await runtime.dispose();
-  } };
+  return { submit, github, event, reviews, platform, open, sent, stop };
 }
 
 test('a selection requires validated fields, a matching destination and a current review request', async () => {
@@ -102,7 +94,7 @@ test('a pre-platform receipt is adopted once without reopening the thread or req
   await legacy.enqueueReviews(rule.id, [first], input.url);
   await legacy.idle();
   legacy.stop();
-  const db = new Database(join(home, '.jive', 'pr-watch', 'watch.db'));
+  const db = new Database(prWatchDatabase(prWatchFolder(home)));
   db.run('ALTER TABLE review_selections DROP COLUMN task');
   db.close();
   const f = fixture(home);
@@ -127,6 +119,34 @@ test('a directly authorized request uses the configured destination and cannot s
     expect(receipt).toMatchObject({ destination: 'CDEST', reviews: [{ url: first, thread: '3.000004' }] });
     expect(JSON.stringify(receipt)).not.toContain('untrusted');
   } finally { await f.stop(); }
+});
+
+test('a task saved while comment watch kept the records is replaced once, and its thread is not opened again', async () => {
+  const home = folder();
+  const fields = { ruleId: 'direct', urls: [first] };
+  const before = fixture(home);
+  await before.submit(fields);
+  await before.sent.promise;
+  await before.stop();
+  const db = new Database(prWatchDatabase(prWatchFolder(home)));
+  db.run("UPDATE review_selections SET task='old-records-1'");
+  db.run('PRAGMA user_version = 0');
+  db.close();
+
+  const f = fixture(home);
+  let task: unknown;
+  try {
+    const receipt = await f.submit(fields);
+    expect(receipt).toMatchObject({ taskId: expect.any(String), reviews: [{ url: first, thread: '3.000004' }] });
+    task = (receipt as { taskId: string }).taskId;
+    expect(task).not.toBe('old-records-1');
+    expect(f.open).not.toHaveBeenCalled();
+  } finally { await f.stop(); }
+
+  const again = fixture(home);
+  try {
+    expect(await again.submit(fields)).toMatchObject({ taskId: task });
+  } finally { await again.stop(); }
 });
 
 test('only the original approval recovers its links when a PR URL now identifies a different pull request', async () => {
@@ -196,17 +216,4 @@ test('a withdrawal closes every approval waiting for the same missing thread and
     await watch.idle();
     expect(await select(other)).toEqual(reply);
   } finally { watch.stop(); }
-});
-
-test('a named Slack watch can start without router settings while a T3 route still requires them', async () => {
-  const home = folder();
-  const settingsFile = join(home, 'settings.json');
-  for (const harness of ['t3', 'reviewer']) {
-    writeFileSync(settingsFile, JSON.stringify({ harnesses, commentWatch: { sources: [{ ...destination, harness }] } }));
-    const watch = await startCommentWatch({ home, settingsFile, claudeCommand: undefined, handOverFeedback: async () => '' });
-    try {
-      if (harness === 't3') expect(watch.notWatching).toContain('Comment Router');
-      else expect(watch.notWatching).toBeNull();
-    } finally { await watch.stop?.(); }
-  }
 });

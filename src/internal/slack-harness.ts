@@ -1,11 +1,11 @@
-import { richText } from './comment-watch/source/slack-channel/format';
+import { richText } from './slack/format';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Option, Schema, Semaphore } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
-import { SlackApi, Timestamp, firstBlockId, postedText, type Message } from './comment-watch/source/slack-channel/api';
-import { ChannelId, slackTokenFile, type SlackApp } from './comment-watch/source/slack-channel/settings';
+import { SlackApi, Timestamp, firstBlockId, postedText, type Message } from './slack/api';
+import { ChannelId, slackTokenFile, type SlackApp } from './slack/app';
 
 export interface SlackHarnessSettings {
   readonly kind: 'slack';

@@ -11,7 +11,7 @@ import type { Assignment, Origin } from './experiment';
 
 const Channel = Schema.fromJsonString(Schema.Struct({ channel: Schema.String, parent: Schema.optionalKey(Schema.String) }));
 // Slack turns Markdown lists into native bullets and stores bold as metadata. Restore only
-// the watch's list syntax and leading plan heading, leaving PR briefs and other prose alone.
+// the watch's list syntax and leading plan heading, leaving other prose alone.
 export function slackCommentDraft(answer: string): string {
   const draft = answer.replace(/^([ \t]*)•[ \t]+/gm, '$1- ')
     .replace(/^(?:Plan|\*Plan\*)[ \t]*(?=\r?\n)/, PLAN);

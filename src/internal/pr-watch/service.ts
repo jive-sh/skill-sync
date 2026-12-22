@@ -1,17 +1,16 @@
 import { Effect } from 'effect';
 import type { HttpClient } from 'effect/http';
-import { SlackApi } from '../comment-watch/source/slack-channel/api';
-import { mine } from '../comment-watch/source/slack-channel/messages';
-import { slackTokenFile } from '../comment-watch/source/slack-channel/settings';
-import type { WatchedReviews } from '../comment-watch/watching';
-import type { ICommentRouterTransport } from '../comment-watch/t3';
+import { mine, SlackApi } from '../slack/api';
+import { slackTokenFile } from '../slack/app';
+import type { ICommentRouterTransport } from '../comment-router';
 import { draftBrief } from './brief';
-import { slackBrief } from '../comment-watch/source/slack-channel/format';
+import { slackBrief } from '../slack/format';
 import { openDiscord, publishDiscord } from './discord';
 import { makePrWatch, type Callbacks, type ReviewScan } from './engine';
 import type { PrSettings, Rule } from './settings';
 import type { WorkflowPlatform } from '@jive-sh/workflow-platform';
 import type { GitHub } from './github';
+import type { WatchedRule } from './watching';
 import { defineReviews } from './workflow';
 
 export function delivery(input: {
@@ -96,7 +95,7 @@ function threadLink(message: string, channel: string, thread: string) {
 /** Only the configured destination gets its queue. The public status keeps counts only. */
 export function reviewScans(settings: PrSettings) {
   const scans = new Map<string, ReviewScan>();
-  const states = new Map<string, WatchedReviews>();
+  const states = new Map<string, WatchedRule>();
   for (const rule of settings.watch.rules) {
     states.set(rule.id, {
       id: rule.id, organization: rule.organization, destination: settings.destinations.get(rule.destination)!.channel,

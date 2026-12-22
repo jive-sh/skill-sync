@@ -15,10 +15,5 @@ export const watchingLines = (watching: Watching, at: (time: string) => string):
   if (watching.state === 'not watching') return [`nothing is watched: ${plainText(watching.reason)}`];
   const line = ({ depth, name, state }: { readonly depth: number; readonly name: string; readonly state: Parameters<typeof stateWords>[0] & { readonly link: string } }) =>
     `${'  '.repeat(depth)}${plainText(name)}  ${plainText(stateWords(state, at))}  ${state.link}`;
-  const places = watching.places.flatMap((place) => KINDS.flatMap((kind) => kind.lines({ place, line })));
-  const reviews = (watching.reviews ?? []).map(r => plainText([
-    'PR Watch ' + r.id, r.organization, r.inputs.join(' + '), '→ ' + r.destination, 'via ' + r.harness,
-    ...(r.login ? [r.login, String(r.matches) + ' matched'] : []), stateWords(r, at),
-  ].join('  ')));
-  return [...places, ...reviews];
+  return watching.places.flatMap((place) => KINDS.flatMap((kind) => kind.lines({ place, line })));
 };

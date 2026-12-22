@@ -14,6 +14,7 @@ import { channelOfLink } from "./comment-watch/source/discord-channel/settings";
 import { projectLink } from "./comment-watch/source/project/settings";
 import { slackChannelOfLink } from "./comment-watch/source/slack-channel/settings";
 import { watchingLines } from "./comment-watch/watched";
+import { prWatchingLines } from "./pr-watch/watching";
 import { DISPATCH_FLAG, dispatchAlwaysOn } from "./comment-watch/dispatch/experiment";
 import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
@@ -267,12 +268,15 @@ export const skillSync = Cli.make("skill-sync", {
     flags: { json: Cli.flag.boolean({ description: "print the same as JSON" }) },
     *run({ flags }) {
       // Never starts a daemon: one just started would show what it is about to read, not what was being watched.
-      const watching = yield* pipe(
+      const { comments, prWatch } = yield* pipe(
         Effect.gen(function* () { return yield* (yield* DaemonControl).watching(); }),
         Effect.catchTag("DaemonNotRunning", () => Effect.fail(new DaemonFailed({ message: "the skill-sync daemon is not running" }))),
       );
-      if (flags.json) yield* Effect.log(JSON.stringify(watching, null, 2));
-      else for (const line of watchingLines(watching, (time) => new Date(time).toLocaleString())) yield* Effect.log(line);
+      if (flags.json) yield* Effect.log(JSON.stringify({ ...comments, prWatch }, null, 2));
+      else {
+        const at = (time: string) => new Date(time).toLocaleString();
+        for (const line of [...watchingLines(comments, at), ...prWatchingLines(prWatch, at)]) yield* Effect.log(line);
+      }
     },
   }),
 
@@ -401,7 +405,7 @@ const listForTab = daemonForTab((daemon) => daemon.listSyncedSkills());
 
 const placesForTab = pipe(
   daemonForTab((daemon) => daemon.watching()),
-  Effect.map((watching) => watching.state === "watching" ? watching.places : []),
+  Effect.map(({ comments }) => comments.state === "watching" ? comments.places : []),
 );
 
 const flagsForTab = daemonForTab((daemon) => daemon.flags());

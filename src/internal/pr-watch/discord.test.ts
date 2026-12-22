@@ -2,9 +2,9 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DiscordApi } from '../comment-watch/source/discord-channel/api';
-import { ALEX, CHANNEL, FakeDiscord, OTHER_BOT } from '../comment-watch/source/discord-channel/fake-discord.test';
-import { botTokenFile } from '../comment-watch/source/discord-channel/settings';
+import { DiscordApi } from '../discord/api';
+import { ALEX, CHANNEL, FakeDiscord, OTHER_BOT } from '../discord/fake-discord.test';
+import { botTokenFile } from '../discord/token-file';
 import { openDiscord, publishDiscord } from './discord';
 
 const homes: string[] = [];

@@ -4,6 +4,7 @@ import type { FlagChange, ShownFlag } from "../comment-watch/flags/interface";
 import type { WatchChange } from "../comment-watch/settings";
 import type { ChangedFlag, Replied } from "../comment-watch/service";
 import type { Watching } from "../comment-watch/watching";
+import type { PrWatching } from "../pr-watch/watching";
 import type { ListedSkill } from "../wire";
 
 export type DaemonError = DaemonNotRunning | DaemonFailed;
@@ -37,8 +38,8 @@ export interface IDaemonControl {
   addSkill(skill: string): Effect.fn.Return<AddedSkill, DaemonError>;
   /** Hands one feedback item to this machine's skill refinement workflow; returns its id in the intake. */
   addFeedback(item: { readonly slug: string; readonly text: string }): Effect.fn.Return<string, DaemonError>;
-  /** What the daemon is watching for comments now, as its own reads found it. */
-  watching(): Effect.fn.Return<Watching, DaemonError>;
+  /** What the daemon is watching for comments and pull requests now, as its own reads found it. */
+  watching(): Effect.fn.Return<{ readonly comments: Watching; readonly prWatch: PrWatching }, DaemonError>;
   changeWatch(change: WatchChange): Effect.fn.Return<{ readonly changed: boolean; readonly unavailable: string | null }, DaemonError>;
   /** Hands over an agent's words for a comment it was told of; says what became of them. */
   reply(words: { readonly key: string; readonly text: string }): Effect.fn.Return<Replied, DaemonError>;

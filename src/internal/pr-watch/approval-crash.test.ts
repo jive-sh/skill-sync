@@ -1,27 +1,25 @@
 import { Database } from 'bun:sqlite';
 import { expect, mock, spyOn, test } from 'bun:test';
-import { Layer, ManagedRuntime } from 'effect';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { commentWatchPlatform } from '../comment-watch/platform';
-import { watchEngineDatabase } from '../comment-watch/paths';
-import { runner } from '../local-platform';
-import { SlackApi, type Message } from '../comment-watch/source/slack-channel/api';
-import { CHANNEL, FakeSlack, tokens } from '../comment-watch/source/slack-channel/fake-slack.test';
+import { SlackApi, type Message } from '../slack/api';
+import { CHANNEL, FakeSlack, tokens } from '../slack/fake-slack.test';
 import type { GitHub, Pull } from './github';
+import { hostReviews } from './host';
+import { prWatchEngineDatabase, prWatchFolder } from './paths';
 import { defineReviewWatch, delivery } from './service';
 import { prSettings } from './settings';
 import * as harness from '../slack-harness';
 
-const sources = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
+const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
+const harnesses = { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } as const;
 const settings = prSettings({
-  harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } },
   pullRequestWatch: { rules: [{
     id: 'direct', organization: 'acme', needsMyReview: true, onFirstRun: 'recordExisting',
     destination: 'reviews', brief: { skill: 'pr-brief', harness: 'reviewer' },
   }] },
-}, { tag: 'clanker', sources });
+}, { channels, harnesses });
 const pulls: Pull[] = [41, 42, 43].map(number => ({
   id: 'P' + number, number, repository: 'acme/repo', title: 'Change ' + number,
   head: 'abc' + number, url: 'https://github.com/acme/repo/pull/' + number,
@@ -42,8 +40,7 @@ function start(home: string, slack: FakeSlack, crashAtRoot?: () => void, github 
   let clock = 0;
   const api = new SlackApi({ client: slack.client(), tokens, now: () => clock += 5000 });
   const io = delivery({ home, settings, transport: { send: transport }, slack: api });
-  const platform = commentWatchPlatform(home);
-  const reviews = defineReviewWatch({ home, settings, client: slack.client(), transport: { send: transport }, platform }, {
+  const { reviews, stop } = hostReviews(home, (platform) => defineReviewWatch({ home, settings, client: slack.client(), transport: { send: transport }, platform }, {
     gh: github, io: { ...io,
       openThread: async job => {
         if (!crashAtRoot) return io.openThread(job);
@@ -54,12 +51,10 @@ function start(home: string, slack: FakeSlack, crashAtRoot?: () => void, github 
         return new Promise<string>(() => {});
       },
     },
-  });
-  const runtime = ManagedRuntime.make(reviews.layer.pipe(Layer.provideMerge(runner('test', watchEngineDatabase(home)))));
-  reviews.bind((name, payload, wait) => runtime.runPromise(platform.steps.declaredWorkflows().find(d => d.name === name)!.startOn(payload, { wait })));
+  }));
   const submit = () => reviews.events[0]!.submit({ fields: { ruleId: 'direct', urls: selected.map(pr => pr.url) }, requestId: 'approved', arrived: Date.now(), origin });
   return { submit, invoke, transport, turn: reviews.turn,
-    async stop() { reviews.stop(); await runtime.dispose(); invoke.mockRestore(); },
+    async stop() { await stop(); invoke.mockRestore(); },
   };
 }
 
@@ -84,7 +79,7 @@ if (import.meta.main && process.argv[2] === '--crash-at-root') {
       expect(child.exitCode, child.stderr.toString()).toBe(crashExit);
       // Let this test take over immediately instead of sleeping for the cluster's
       // 35-second lease. No workflow, queue, or delivery receipt is changed.
-      const leases = new Database(watchEngineDatabase(home));
+      const leases = new Database(prWatchEngineDatabase(prWatchFolder(home)));
       leases.run("UPDATE cluster_locks SET acquired_at=datetime('now','-1 hour')");
       leases.run('DELETE FROM cluster_runners');
       leases.close();

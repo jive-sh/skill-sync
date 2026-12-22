@@ -86,6 +86,23 @@ export const localPlatform = (config: {
   return { ...platform, bindEvent };
 };
 
+/** Starts the platform's own workflows (Retention), each on its own schedule, until the returned call stops them. */
+export const runSystemWorkflows = ({ platform, run, said }: {
+  readonly platform: Pick<ReturnType<typeof localPlatform>, 'system'>;
+  readonly run: (start: ReturnType<ReturnType<typeof localPlatform>['system']['workflows'][number]['start']>) => Promise<unknown>;
+  readonly said: (what: string) => (cause: unknown) => void;
+}) => {
+  const timers = platform.system.workflows.map((w) => {
+    const start = () => { void run(w.start(Date.now())).catch(said(`${w.name} did not start`)); };
+    const timer = { next: setTimeout(() => {
+      start();
+      timer.next = setInterval(start, w.everySeconds * 1000);
+    }, w.firstAfterSeconds * 1000) };
+    return timer;
+  });
+  return () => { for (const timer of timers) clearTimeout(timer.next); };
+};
+
 /** Bun's WebCrypto, as the cluster's message storage needs it. */
 const CryptoLive = Layer.succeed(Crypto.Crypto, Crypto.make({
   randomBytes: (size) => globalThis.crypto.getRandomValues(new Uint8Array(size)),

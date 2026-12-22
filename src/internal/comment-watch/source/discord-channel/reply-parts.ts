@@ -1,4 +1,4 @@
-import { MAX_MESSAGE_LENGTH, splitForDiscord } from './messages';
+import { MAX_MESSAGE_LENGTH, splitForDiscord } from '../../../discord/text';
 
 /** Attach the footer's lines to the last part if they fit. The body keeps Discord's usual split points. */
 export const replyParts = ({ text, footer }: { readonly text: string; readonly footer: string }): ReadonlyArray<string> => {

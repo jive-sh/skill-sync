@@ -2,9 +2,10 @@ import { Effect, Schema, SchemaIssue } from 'effect';
 import { randomUUID } from 'node:crypto';
 import { readState } from '../../watching';
 import type { ISourceKind } from '../kind';
-import { SlackApi } from './api';
+import { SlackApi } from '../../../slack/api';
 import { SlackChannelSource } from './impl';
-import { isSlackChannel, SlackChannelSettings, slackTokenFile } from './settings';
+import { slackTokenFile } from '../../../slack/app';
+import { isSlackChannel, SlackChannelSettings } from './settings';
 
 const decode = Schema.decodeUnknownEffect(SlackChannelSettings, { onExcessProperty: 'error' });
 const formatIssue = SchemaIssue.makeFormatterDefault();

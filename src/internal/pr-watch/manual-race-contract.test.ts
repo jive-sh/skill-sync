@@ -69,9 +69,8 @@ function fixture(home: string) {
   };
   function start(rules: (typeof direct)[], url = request.url) {
     const settings = prSettings({
-      harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } },
       pullRequestWatch: { rules },
-    }, { tag: 'clanker', sources: [destination] });
+    }, { channels: [destination], harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } });
     const reviews = reviewScans(settings);
     const watch = makePrWatch({
       home, ...settings.watch, ...io,

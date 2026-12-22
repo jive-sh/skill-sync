@@ -1,6 +1,5 @@
 /** DISCORD CHANNELS IN THE SETTINGS: each watched channel, by its id, and the T3 project that answers what is left there. */
 import { Option, Schema } from 'effect';
-import path from 'node:path';
 import type { SourceSettings } from '../../settings';
 
 /** A Discord id: a snowflake, digits only. */
@@ -25,12 +24,6 @@ export const DiscordChannelWatchChange = Schema.Union([
 ]);
 
 export const isDiscordChannel = (s: SourceSettings): s is DiscordChannelSettings => s.kind === 'discord-channel';
-
-/**
- * Where this machine keeps its Discord bot's token, beside its other credentials and apart from the settings: the dashboard
- * sends it there, and whoever can read it can act as the bot.
- */
-export const botTokenFile = (home: string): string => path.join(home, '.jive', 'comment-watch-discord-token');
 
 /** The channel id in a channel's or a message's link as Discord shows it, or a bare channel id. None for anything else. Pure. */
 export const channelOfLink = (link: string): Option.Option<string> => {

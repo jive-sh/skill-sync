@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite';
 import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FakeService } from './fakes/fake-fetch.test';
+import { FakeService } from '../fakes/fake-fetch.test';
 import { pullsPlace, docPlace } from './fakes/places.test';
 import { heldIn } from './held';
 import { deliveryMessage } from './message';
@@ -13,7 +13,8 @@ import { STYLE_GUIDE } from './style';
 import type { SourceEvent } from './source/interface';
 import { t3Only } from './fakes/fake-t3.test';
 import { SqliteCommentStore } from './store/impl';
-import { CommentRouterWebhooks, readT3Settings, T3 } from './t3';
+import { CommentRouterWebhooks, readT3Settings } from '../comment-router';
+import { T3 } from './t3';
 
 const root = path.join(import.meta.dir, '../../../.synctest', `watch-replies-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });

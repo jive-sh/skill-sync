@@ -1,4 +1,4 @@
-import { AGENT_PREFIX } from '../../protocol';
+import { AGENT_PREFIX } from '../agent-prefix';
 
 type Inline = { type: 'text'; text: string; style?: { bold: true } | { code: true } }
   | { type: 'link'; text: string; url: string };

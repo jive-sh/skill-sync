@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import { SlackApi } from './api';
+import { SlackApi } from '../../../slack/api';
 import { CHANNEL, FakeSlack, tokens } from './fake-slack.test';
-import { slackBrief } from './format';
+import { slackBrief } from '../../../slack/format';
 
 const pr = { channel: CHANNEL, requestId: 'pr-root:42', text: 'PR',
   link: { url: 'https://github.com/org/repo/pull/42', label: 'org/repo#42' } };

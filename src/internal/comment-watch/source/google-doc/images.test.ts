@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect } from 'effect';
-import { FakeService, FakeSignIn } from '../../fakes/fake-fetch.test';
+import { FakeService, FakeSignIn } from '../../../fakes/fake-fetch.test';
 import type { ImageReceipt, ReplyImage } from '../../images';
 import { keyOf } from '../../key';
 import { HttpApi } from '../http-api';
@@ -46,7 +46,7 @@ function fixture() {
     throw new Error('unexpected request');
   });
   const drive = new DriveImages(new HttpApi({ client: service.client(), signIn: new FakeSignIn(), origin: DRIVE, headers: {}, scheme: 'Bearer', service: 'Drive' }), 'doc');
-  const receipt = (): ImageReceipt => ({ previous: state.remote, *save(remote) { state.remote = remote; } });
+  const receipt = (): ImageReceipt<never> => ({ previous: state.remote, *save(remote) { state.remote = remote; } });
   return { state, drive, service, upload: () => Effect.gen(() => drive.provider('thread').upload(image, receipt())) };
 }
 

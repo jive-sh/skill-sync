@@ -1,8 +1,8 @@
 import { Database } from 'bun:sqlite';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { keyOf } from '../comment-watch/key';
+import { keyOf } from '../key';
 import { github, links, type GitHub, type Pr, type Pull, type Ref } from './github';
+import { prWatchDatabase, prWatchFolder } from './paths';
 import type { Rule } from './settings';
 
 export type { Pr } from './github';
@@ -46,9 +46,9 @@ export class ReviewConflict extends Error {}
 
 /** Keep cursors and pending Slack links together. Losing a process after a scan must not lose an intake message. */
 export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
-  const folder = join(input.home, '.jive', 'pr-watch');
+  const folder = prWatchFolder(input.home);
   mkdirSync(folder, { recursive: true, mode: 0o700 });
-  const db = new Database(join(folder, 'watch.db'), { create: true });
+  const db = new Database(prWatchDatabase(folder), { create: true });
   db.run('PRAGMA busy_timeout = 3000');
   db.exec(`
     CREATE TABLE IF NOT EXISTS scans (scope TEXT PRIMARY KEY, login TEXT NOT NULL, cursors TEXT NOT NULL);
@@ -61,6 +61,14 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
   `);
   if (!db.query("SELECT 1 FROM pragma_table_info('review_selections') WHERE name = 'task'").get()) {
     db.run('ALTER TABLE review_selections ADD COLUMN task TEXT');
+  }
+  // A task saved before PR Watch kept its own records names a run in another workflow's. The next read of the selection
+  // records a new one, and its threads stay as they are.
+  if (db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version === 0) {
+    db.transaction(() => {
+      db.run('UPDATE review_selections SET task=NULL');
+      db.run('PRAGMA user_version = 1');
+    })();
   }
   // Pre-approval jobs keep their automatic input union and existing receipts.
   if (!db.query("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'review_owner'").get()) {
@@ -319,7 +327,7 @@ export function makePrWatch(input: Options, gh: GitHub = github(input.home)) {
       input.onScan(rule, {
         login, matches: candidates.size, incomplete,
         sample: () => sample.map(({ id, ...item }) => {
-          // A reload can stop the watch while Comment Watch is still draining.
+          // A reload can stop the watch while its event is still being described.
           // Unavailable receipts must never block a draft or imply a missing thread.
           try {
             const state = signal.aborted ? null : receipt.get(id);

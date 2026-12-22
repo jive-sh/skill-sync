@@ -2,11 +2,8 @@ import { Option, Schema } from 'effect';
 import { keyOf } from '../../key';
 import { isAgents, isForTheAgent, isPlan, isReceipt, ownWords } from '../../protocol';
 import { verdictOfEmoji, verdictOfText, type Said, type Verdict } from '../../verdicts';
-import { Timestamp, firstBlockId, postedText, type Bot, type Message } from './api';
+import { Timestamp, firstBlockId, mine, postedText, type Bot, type Message } from '../../../slack/api';
 import type { SlackChannelSettings } from './settings';
-
-export const mine = (input: { message: Message; bot: Bot }) =>
-  input.message.user === input.bot.id || input.message.bot_id === input.bot.botId;
 
 /** A join, edit, deletion, webhook or bot post never starts a conversation. */
 export const humanMessage = (m: Message) => !!m.user && m.user !== 'USLACKBOT' && !m.bot_id && !m.app_id &&

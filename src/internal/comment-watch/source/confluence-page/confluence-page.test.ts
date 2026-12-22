@@ -219,6 +219,26 @@ test.each(['inline', 'footer'] as const)("a COMPLETE settles a published page's 
   }
 });
 
+test('an inline comment this account may not resolve stays open, naming the permission it needs, and takes no notice once it is resolved', async () => {
+  const { site, source } = make();
+  site.pages.get(DRAFT)!.status = 'current';
+  const first = await list(source, null);
+  const root = site.post({ page: DRAFT, text: '@clanker rename it', selection: 'the text' });
+  site.post({ page: DRAFT, parent: root, text: 'clanker COMPLETE' });
+  const [signal] = (await list(source, first.cursor)).settles;
+  const place = () => run(() => source.noticePlace(signal!));
+  expect(await place()).toEqual(Option.some({ ref: signal!.ref, opening: null }));
+  site.refusesResolving = true;
+  expect(await run(() => source.settle(signal!))).toEqual({ missing: {
+    permission: 'permission to comment on content in this space for the account posting this',
+    grant: 'have a space admin open the space’s settings, select Users and give that account a role that can comment on content',
+  } });
+  expect(site.comment(root)!.resolution).toBe('open');
+  site.refusesResolving = false;
+  expect(await run(() => source.settle(signal!))).toEqual({ settled: 'resolved the inline comment' });
+  expect(await place()).toEqual(Option.none());
+});
+
 test("a draft's inline discussion is only marked settled, and a ✅ settles nothing until the reaction query is shown to give counts", async () => {
   const { site, source } = make();
   const first = await list(source, null);

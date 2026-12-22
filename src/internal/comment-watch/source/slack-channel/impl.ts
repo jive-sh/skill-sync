@@ -4,16 +4,18 @@ import type { ImageProvider, UploadedImage } from '../../images';
 import { keyOf } from '../../key';
 import { ordinaryRequest, type Pickup } from '../../notice';
 import { unansweredOrders } from '../../intake';
-import { isPlan } from '../../protocol';
+import { isPlan, isReceipt, type MissingPermission } from '../../protocol';
 import { newestPlan, readConversation, VERDICT_KIND, verdictOfEmoji, type Reaction, type Said } from '../../verdicts';
 import { latestDone, settleSignals } from '../../settlement';
 import type { NamedPlace } from '../../watching';
-import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type ObservedThread, type Removed, type SettleSignal, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type HistoryWindow, type ICommentSource, type Listed, type Listing, type ObservedThread, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { missingWhereForbidden } from '../forbidden';
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
-import { Timestamp, postedFiles, postedText, type Bot, type Message, type SlackApi } from './api';
-import { conversation, wordsOf, emojiOf, humanMessage, isForTheBot, mine, planBlockId, planRequest, requestPredatesPlan } from './messages';
-import { ChannelId, type SlackChannelSettings } from './settings';
+import { Timestamp, mine, postedFiles, postedText, type Bot, type Message, type SlackApi } from '../../../slack/api';
+import { conversation, wordsOf, emojiOf, humanMessage, isForTheBot, planBlockId, planRequest, requestPredatesPlan } from './messages';
+import { ChannelId } from '../../../slack/app';
+import type { SlackChannelSettings } from './settings';
 
 const WatchId = Schema.optionalKey(Schema.NonEmptyString);
 const Reference = Schema.Struct({
@@ -21,6 +23,10 @@ const Reference = Schema.Struct({
   watchId: WatchId, generation: Schema.optionalKey(Schema.NonEmptyString), approved: Schema.optionalKey(Schema.NonEmptyString),
   /** A typed rejection keeps the reply as its message and names the plan separately. */
   plan: Schema.optionalKey(Timestamp),
+  /** Only a settle signal has this: the thread as it was when the signal was read, and how far its deletion has come. */
+  settlement: Schema.optionalKey(Schema.Struct({
+    last: Timestamp, contents: Schema.String, stage: Schema.Literals(['new', 'announced', 'deleting']),
+  })),
 });
 const Ref = Schema.fromJsonString(Reference);
 type Ref = typeof Ref.Type;
@@ -40,10 +46,13 @@ const Channel = Schema.Struct({
 type Channel = typeof Channel.Type;
 const Cursor = Schema.fromJsonString(Schema.Struct({ team: Schema.String, bot: Schema.String, channels: Schema.Record(Schema.String, Channel) }));
 type Cursor = typeof Cursor.Type;
+const DELETED = 'deleted the thread';
 const postId = (ref: Pick<Ref, 'team' | 'channel' | 'message'>) => `${ref.team}/${ref.channel}/${ref.message}`;
 /** A thread's own id, as its events and settle signals name its conversation. */
 const conversationOf = (input: { team: string; channel: string; root: string }) => `${input.team}/${input.channel}/${input.root}`;
 const key = (ref: Pick<Ref, 'team' | 'channel' | 'message'>) => keyOf({ of: 'slack', id: postId(ref) });
+/** A thread's messages and their edits, as one fingerprint. */
+const contentsOf = (messages: ReadonlyArray<Message>) => keyOf({ of: 'slack-thread', id: JSON.stringify(messages.map(({ ts, text, edited }) => ({ ts, text, edited }))) });
 const link = (input: { bot: Bot; channel: string; message?: string }) =>
   `${input.bot.origin}/archives/${input.channel}${input.message ? '/p' + input.message.replace('.', '') : ''}`;
 const place = (input: { channel: string; bot?: Bot; name?: string; missing?: string }): NamedPlace => ({
@@ -71,8 +80,6 @@ export class SlackChannelSource implements ICommentSource {
   readonly maxPostBytes = Option.none<number>();
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;
-  /** Slack has no way to close a thread: a settled one is marked so and stays open for replies. */
-  readonly settle = keptOpen.settle;
   private last: ReadonlyArray<Ref> = [];
   private readonly settled = new Set<string>();
   private readonly api: SlackApi;
@@ -207,10 +214,7 @@ export class SlackChannelSource implements ICommentSource {
         continue;
       }
       // A Slack app can have a user ID. Verify authors before treating their words as orders or verdicts.
-      const messages: Message[] = [];
-      for (const message of result.success) {
-        if (mine({ message, bot }) || (humanMessage(message) && (yield* this.api.person(message.user!)) === true)) messages.push(message);
-      }
+      const messages = yield* this.authored({ messages: result.success, bot });
       const { start, posts, requesters, latestPlan } = conversation({
         messages, bot, watch: settings, tag: this.input.tag, start: Option.fromNullishOr(previous?.start),
         after: boundary, previous,
@@ -280,7 +284,7 @@ export class SlackChannelSource implements ICommentSource {
         found.push({ before: false, event, conversation: conversationOf({ team: bot.team, channel, root }) });
         if (reading.kind === 'comment') waiting.set(message.ts, ref);
       }
-      signals.push(...yield* this.threadSettleSignals({ settings, bot, root, start: start.value, posts }));
+      signals.push(...yield* this.threadSettleSignals({ settings, bot, root, start: start.value, posts, messages: result.success }));
       threads.set(root, {
         root, after: last > from ? last : from, start: start.value, ...(latestPlan ? { latestPlan } : {}),
         ...(decided ? { decided } : {}), ...(reactionVerdict ? { reaction: reactionVerdict } : {}),
@@ -292,14 +296,25 @@ export class SlackChannelSource implements ICommentSource {
     } };
   }
 
+  /** The messages the bot or a person wrote. A Slack app can have a user ID, so each author is looked up. */
+  private *authored({ messages, bot }: { messages: ReadonlyArray<Message>; bot: Bot }): Effect.fn.Return<Message[], SourceFailure> {
+    const authored: Message[] = [];
+    for (const message of messages) {
+      if (mine({ message, bot }) || (humanMessage(message) && (yield* this.api.person(message.user!)) === true)) authored.push(message);
+    }
+    return authored;
+  }
+
   /**
    * The facts a thread is settled by (`settlement.ts`): its posts, and who left ✅ on the request that started it and on the
    * agent's latest Done. A thread is one discussion, named by the thread.
    */
   private *threadSettleSignals(input: {
-    settings: SlackChannelSettings; bot: Bot; root: string; start: string; posts: ReadonlyArray<Said<Message>>;
+    settings: Pick<Ref, 'channel' | 'project' | 'watchId' | 'generation'>; bot: Bot; root: string; start: string; posts: ReadonlyArray<Said<Message>>;
+    /** Every message of the thread, whoever wrote it. */
+    messages: ReadonlyArray<Message>;
   }): Effect.fn.Return<ReadonlyArray<SettleSignal>, SourceFailure> {
-    const { settings, bot, root, start, posts } = input;
+    const { settings, bot, root, start, posts, messages } = input;
     const { channel, project } = settings;
     const original = posts.find((s) => s.post.ts === start)?.post ?? posts[0]!.post;
     const checks = (message: Message) => Effect.map(Effect.gen(() => this.api.reactions({ channel, message: message.ts })),
@@ -308,12 +323,87 @@ export class SlackChannelSource implements ICommentSource {
     const onOriginal = yield* checks(original);
     const onDone = Option.isSome(maybeDone) ? yield* checks(maybeDone.value) : [];
     const ref = { team: bot.team, bot: bot.id, project, channel, root, message: original.ts,
-      ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}) } satisfies Ref;
+      ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}),
+      settlement: { last: messages.at(-1)!.ts, contents: contentsOf(messages), stage: 'new' } } satisfies Ref;
     const conversation = conversationOf({ team: bot.team, channel, root });
     return settleSignals({
       facts: { posts, tag: this.input.tag, original, checks: Option.some({ emoji: '✅', original: onOriginal, done: onDone }) },
       source: this.id, discussion: conversation, conversation, ref: JSON.stringify(ref), target: { kind: 'project', id: project },
       url: link({ bot, channel, message: original.ts }), idOf: (message) => message.ts,
+    });
+  }
+
+  /**
+   * Deletes the thread: its replies, then the message that started it, which Slack would otherwise leave as a placeholder over
+   * them. Slack can't restore a message, so the signal is read again from the thread as it is now, and the watch's notice stays
+   * there five seconds before the first deletion. A thread the bot was called into midway is people's own, and stays open.
+   */
+  *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
+    const { bot, ref } = yield* this.where(signal);
+    const { settlement, channel, root } = ref;
+    if (settlement === undefined || ref.message !== root) return yield* keptOpen.settle(signal);
+    const { last, contents, stage } = settlement;
+    const read = yield* Effect.result(Effect.gen(() => this.api.thread(ref)));
+    if (Result.isFailure(read)) {
+      if (read.failure._tag === 'Refused' && read.failure.status === 404) return { settled: stage === 'deleting' ? DELETED : 'the thread is gone already' };
+      return yield* Effect.fail(read.failure);
+    }
+    const messages = read.success;
+    const isNotice = (message: Message) => mine({ message, bot }) && isReceipt(postedText(message));
+    if (messages.some((message) => message.ts > last && !isNotice(message))) return { open: 'someone posted in the thread after the signal' };
+    const resumeWith = (next: typeof stage) => JSON.stringify({ ...ref, settlement: { ...settlement, stage: next } } satisfies Ref);
+    if (stage !== 'deleting') {
+      const discussion = messages.filter((message) => message.ts <= last);
+      if (contentsOf(discussion) !== contents) return { open: 'the thread changed after the signal' };
+      const { posts } = conversation({
+        messages: yield* this.authored({ messages: discussion, bot }), bot, watch: ref, tag: this.input.tag, start: Option.some(ref.message), after: '0',
+      });
+      const given = yield* this.threadSettleSignals({ settings: ref, bot, root, start: ref.message, posts, messages: discussion });
+      if (!given.some(({ key }) => key === signal.key)) return { open: 'the settlement signal is no longer in the thread' };
+      const maybeMissing = yield* this.missingDeletionRight(messages.filter((message) => !mine({ message, bot })));
+      if (Option.isSome(maybeMissing)) return { missing: maybeMissing.value };
+      return stage === 'new' ? { settled: 'the thread can be deleted', resumeWith: resumeWith('announced'), resumeAfterSeconds: 5 }
+        : { settled: 'deleting the thread', resumeWith: resumeWith('deleting') };
+    }
+    const { account } = yield* this.api.deletionRights();
+    // Other people's first: where Slack refuses one of those, nothing else is gone yet.
+    const order = (message: Message) => mine({ message, bot }) ? 2 : message.user === account.id ? 1 : 0;
+    for (const message of messages.filter(({ ts }) => ts !== root).sort((a, b) => order(a) - order(b))) {
+      const maybeRefusal = yield* this.remove({ channel, message, bot, account });
+      if (Option.isSome(maybeRefusal)) return { missing: maybeRefusal.value };
+    }
+    const left = yield* Effect.result(Effect.gen(() => this.api.thread(ref)));
+    if (Result.isFailure(left)) {
+      if (left.failure._tag === 'Refused' && left.failure.status === 404) return { settled: DELETED };
+      return yield* Effect.fail(left.failure);
+    }
+    if (left.success.some(({ ts }) => ts !== root)) return { open: 'someone posted in the thread while it was being deleted' };
+    const maybeRefusal = yield* this.remove({ channel, message: left.success[0]!, bot, account });
+    return Option.isSome(maybeRefusal) ? { missing: maybeRefusal.value } : { settled: DELETED };
+  }
+
+  /** What the user's token lacks to delete these messages, none of them the bot's; none where it may. */
+  private *missingDeletionRight(messages: ReadonlyArray<Message>): Effect.fn.Return<Option.Option<MissingPermission>, SourceFailure> {
+    if (messages.length === 0) return Option.none();
+    const { account, hasScope, isAdmin } = yield* this.api.deletionRights();
+    if (!hasScope) return Option.some({
+      permission: 'the chat:write scope on the Slack app’s user token, to delete people’s messages in this thread',
+      grant: `add chat:write under User Token Scopes at ${this.api.scopesPage}, reinstall the app, and save the new user token on the skill-sync dashboard`,
+    });
+    if (!isAdmin && messages.some((message) => message.user !== account.id)) return Option.some({
+      permission: `the user token of a workspace owner or admin, to delete other people’s messages in this thread. The one I have is ${account.name}’s, who is neither`,
+      grant: `have a workspace owner make ${account.name} an admin, or save an admin’s user token on the skill-sync dashboard`,
+    });
+    return Option.none();
+  }
+
+  /** Deletes one message with the token that may, or says what Slack refused it for: the workspace can deny a deletion to any role. */
+  private *remove(input: { channel: string; message: Message; bot: Bot; account: { readonly name: string } }): Effect.fn.Return<Option.Option<MissingPermission>, SourceFailure> {
+    const { channel, message, bot, account } = input;
+    const byBot = mine({ message, bot });
+    return yield* missingWhereForbidden(() => this.api.remove({ channel, message: message.ts, as: byBot ? 'bot' : 'user' }), {
+      permission: `Slack’s permission for ${byBot ? bot.name : account.name} to delete the message ${link({ bot, channel, message: message.ts })}`,
+      grant: 'have a workspace owner open Roles & permissions in the workspace’s settings and allow it under “Delete own messages”',
     });
   }
 

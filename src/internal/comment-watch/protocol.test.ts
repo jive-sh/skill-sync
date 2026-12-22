@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isTagged, bulletsOf, partsOf, replyRefusal, sameWords, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, AGENT_PREFIX, asAgents, commandOf, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, partsOf, replyRefusal, RESOLVING, sameWords, withoutTag } from './protocol';
 
 const TAG = 'clanker';
+const MISSING = missingPermissionNotice({ permission: 'the Write role in o/r', grant: 'have an admin of the repository add it', tag: TAG });
 
 test.each([
   { name: 'at the start', text: '@clanker why is this here?' },
@@ -132,12 +133,23 @@ test.each([
   { text: ' ... \n', agents: true, eyes: false, receipt: true },
   { text: '🤖: 👀', agents: true, eyes: true, receipt: true },
   { text: '🤖: https://example.invalid/1 I’m still waiting for a reply after three reminders. I’ll keep asking until I get one.', agents: true, eyes: false, receipt: true },
+  { text: `🤖: ${RESOLVING}`, agents: true, eyes: false, receipt: true },
+  { text: `🤖: https://example.invalid/1 ${RESOLVING}`, agents: true, eyes: false, receipt: true },
+  { text: `🤖: ${MISSING}`, agents: true, eyes: false, receipt: true },
+  { text: RESOLVING, agents: false, eyes: false, receipt: false },
+  { text: `🤖: - I resolved it. ${RESOLVING}`, agents: true, eyes: false, receipt: false },
   { text: '🤖: ...', agents: true, eyes: false, receipt: false },
   { text: '....', agents: false, eyes: false, receipt: false },
   { text: '... and more', agents: false, eyes: false, receipt: false },
   { text: '👀', agents: false, eyes: false, receipt: false },
 ])('"$text": an agent\'s $agents, our 👀 $eyes, says only that it was seen $receipt', ({ text, agents, eyes, receipt }) => {
   expect([isAgents(text), isEyes(text), isReceipt(text)]).toEqual([agents, eyes, receipt]);
+});
+
+test('the notice of a missing permission names it, how to give it and how to try again, and is no order itself', () => {
+  expect(MISSING).toBe('I can’t resolve this conversation, so I left it open. I need the Write role in o/r. To grant it, have an admin of the repository add it. Then reply “clanker COMPLETE” here.');
+  expect([isSettlementNotice(`🤖: ${MISSING}`), isSettlementNotice(MISSING), isSettlementNotice('🤖: - I can resolve it.')]).toEqual([true, false, false]);
+  expect([commandOf({ text: `🤖: ${MISSING}`, tag: TAG }), commandOf({ text: 'clanker COMPLETE', tag: TAG })]).toEqual([null, 'COMPLETE']);
 });
 
 test('only an agent\'s "..." is never an order: more than that, tagged, is theirs', () => {

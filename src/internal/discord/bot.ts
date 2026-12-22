@@ -7,7 +7,7 @@ import type { HttpClient } from 'effect/http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { isDiscordBotToken, type DiscordBot } from '../../../wire';
+import { isDiscordBotToken, type DiscordBot } from '../wire';
 import { DiscordApi } from './api';
 
 /** Keeps a token in its file, replacing any before it whole, or says why not. */

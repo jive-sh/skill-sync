@@ -1,14 +1,14 @@
 import { afterEach, expect, test } from 'bun:test';
-import { Effect, Option } from 'effect';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SlackApi } from '../comment-watch/source/slack-channel/api';
-import { CHANNEL, FakeSlack, tokens } from '../comment-watch/source/slack-channel/fake-slack.test';
-import type { ICommentRouterTransport } from '../comment-watch/t3';
+import { SlackApi } from '../slack/api';
+import { CHANNEL, FakeSlack, tokens } from '../slack/fake-slack.test';
+import type { ICommentRouterTransport } from '../comment-router';
 import { makePrWatch } from './engine';
 import { delivery, reviewScans } from './service';
 import { prSettings, type Rule } from './settings';
+import { prWatchingLines } from './watching';
 
 const rule: Rule = {
   id: 'work', organization: 'acme', needsMyReview: true, needsTeamReview: false, intakeChannels: [],
@@ -16,7 +16,7 @@ const rule: Rule = {
   brief: { skill: 'pr-brief', harness: 't3' }, draftReview: false,
 };
 const settings = prSettings({ pullRequestWatch: { pollSeconds: 60, rules: [rule] } }, {
-  tag: 'clanker', sources: [{ id: 'reviews', kind: 'slack-channel', project: 'project', channel: CHANNEL }],
+  channels: [{ id: 'reviews', kind: 'slack-channel', project: 'project', channel: CHANNEL }], harnesses: {},
 });
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -32,10 +32,8 @@ function fixture() {
   return { home, requests, fake, io: delivery({ home, settings, transport, slack }) };
 }
 
-test('direct review → one Slack root → T3 receipt survives restart → one first reply → human follow-up', async () => {
+test('direct review → one Slack root → T3 receipt survives restart → one first reply → a follow-up opens nothing more', async () => {
   const { home, fake, io, requests } = fixture();
-  const source = fake.source(join(home, 'tokens'));
-  const baseline = await Effect.runPromise(Effect.gen(() => source.newSince(Option.none())));
   const pull = { id: 'PR1', head: 'feedface', number: 42, title: 'hello', repository: 'acme/repo', url: 'https://github.com/acme/repo/pull/42' };
   let eligible = false;
   const start = () => makePrWatch({ ...settings.watch, home, ...io }, {
@@ -65,8 +63,9 @@ test('direct review → one Slack root → T3 receipt survives restart → one f
     expect(fake.posts[1]!.thread_ts).toBe(root);
     expect(fake.posts[1]!.text).toStartWith('• The change');
     fake.say({ thread_ts: root, text: '<@UAGENT> What happens on a retry?' });
-    const next = await Effect.runPromise(Effect.gen(() => source.newSince(Option.some(baseline.cursor))));
-    expect(next.events).toHaveLength(1);
+    await poll();
+    expect(fake.posts).toHaveLength(2);
+    expect(requests).toHaveLength(1);
   } finally { watch.stop(); }
 });
 
@@ -82,18 +81,17 @@ test('Slack intake skips old roots, bot output and ordinary replies and reads pa
   expect(await read(first)).toEqual({ texts: ['two', 'one'], cursor: last });
 });
 
-test('watching distinguishes a successful GitHub scan from a Slack failure', async () => {
-  const { watchingLines } = await import('../comment-watch/watched');
-  const lines = watchingLines({
-    state: 'watching',
-    places: [{ kind: 'slack-channel', name: null, channel: CHANNEL, link: 'https://example.com', lastRead: null,
-      failing: { since: '1', reason: 'Slack denied access' } }],
-    reviews: [{ id: 'work', organization: 'acme', destination: CHANNEL, harness: 't3', inputs: ['direct'], login: 'me',
-      matches: 2, lastRead: '2', failing: null }],
-  }, time => time);
-  expect(lines[0]).toContain('Slack denied access');
-  expect(lines[1]).toContain('PR Watch work');
-  expect(lines[1]).toContain('2 matched  read 2');
+test('what PR Watch is watching is a line for each rule, or for why none runs', () => {
+  const at = (time: string) => time;
+  expect(prWatchingLines({ state: 'watching', rules: [
+    { id: 'work', organization: 'acme', destination: CHANNEL, harness: 't3', inputs: ['direct'], login: 'me', matches: 2, lastRead: '2', failing: null },
+    { id: 'team', organization: 'acme', destination: CHANNEL, harness: 't3', inputs: ['team'], login: null, matches: null, lastRead: null,
+      failing: { since: '1', reason: 'GitHub denied access' } },
+  ] }, at)).toEqual([
+    expect.stringMatching(/^PR Watch work .*2 matched  read 2$/), expect.stringMatching(/^PR Watch team .*GitHub denied access/),
+  ]);
+  expect(prWatchingLines({ state: 'not watching', reason: 'no such channel' }, at)).toEqual(['PR Watch is not running: no such channel']);
+  expect(prWatchingLines({ state: 'nothing set up' }, at)).toEqual([]);
 });
 
 test('Slack briefs keep headings, nested bullets and linked evidence after a lost post receipt', async () => {
@@ -205,10 +203,10 @@ test('review context labels partial results and caps large queues without leakin
   const intake = { ...rule, id: 'incoming', needsMyReview: false, intakeChannels: ['CIN'], onFirstRun: 'includeExisting' as const };
   const other = { ...rule, id: 'unrelated', destination: 'discord', mention: '123' };
   const config = prSettings({ pullRequestWatch: { rules: [intake, other] } }, {
-    tag: 'clanker', sources: [
+    channels: [
       { id: 'reviews', kind: 'slack-channel', project: 'project', channel: CHANNEL },
       { id: 'discord', kind: 'discord-channel', project: 'project', channel: '123' },
-    ],
+    ], harnesses: {},
   });
   const { context, onScan } = reviewScans(config);
   const url = 'https://github.com/acme/repo/pull/';

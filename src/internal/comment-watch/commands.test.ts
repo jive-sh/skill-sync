@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
 import { HttpClient } from 'effect/http';
-import { FakeService } from './fakes/fake-fetch.test';
+import { FakeService } from '../fakes/fake-fetch.test';
 import { GoogleDocs } from './google-docs';
 
 const project = import.meta.dir + '/../../..';

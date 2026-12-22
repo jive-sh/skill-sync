@@ -3,10 +3,11 @@
  * the JSON a reply suggests one in, and the fingerprint kept of a title once its event's words are gone. Pure.
  */
 import { Option, Schema } from 'effect';
+import { MAX_TITLE_WORDS, titleTokens } from '../title-words';
 import { keyOf } from './key';
 
-export const MAX_TITLE_WORDS = 3;
-export const titleTokens = (value: string) => value.trim().match(/\S+/gu) ?? [];
+export { MAX_TITLE_WORDS };
+
 export const overlongTitle = (value: string): Option.Option<number> => {
   const count = titleTokens(value).length;
   return count > MAX_TITLE_WORDS ? Option.some(count) : Option.none();

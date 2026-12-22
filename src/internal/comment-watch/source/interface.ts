@@ -2,13 +2,16 @@
  * A PLACE COMMENTS ARE LEFT, WHATEVER SYSTEM HOLDS IT: a Google Doc's tabs, a repository's pull requests. The workflow knows
  * only this; each kind of place is one implementation of it, in a folder of its own.
  */
-import { Data, Option, Schema, type Effect } from 'effect';
+import { Option, Schema, type Effect } from 'effect';
+import type { SourceFailure } from '../../service-failures';
 import type { ImageProvider, UploadedImage } from '../images';
 import type { TrackedImage } from '../store/images';
 import type { Pickup } from '../notice';
-import { explicitFeedbackOf } from '../protocol';
+import { explicitFeedbackOf, type MissingPermission } from '../protocol';
 import type { WatchStoreError } from '../store/interface';
 import type { NamedPlace } from '../watching';
+
+export { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../../service-failures';
 
 /** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
 export const Target = Schema.Union([
@@ -148,18 +151,32 @@ export interface SettleSignal {
   readonly said: string;
 }
 
-/** A final outcome, or a confirmed change whose source reference must be saved before continuing. */
-export type Settled = { readonly settled: string; readonly resumeWith?: string; readonly resumeAfterSeconds?: number } | { readonly open: string };
+/**
+ * A final outcome, or a confirmed change whose source reference must be saved before continuing; why the discussion stays
+ * open; or the permission the source lacks to settle it, which the workflow says in the discussion.
+ */
+export type Settled =
+  | { readonly settled: string; readonly resumeWith?: string; readonly resumeAfterSeconds?: number }
+  | { readonly open: string }
+  | { readonly missing: MissingPermission };
+
+/** Where a post about settling a discussion goes: what `reply` and `thread` read, and the link it opens with, if any. */
+export interface NoticePlace { readonly ref: string; readonly opening: string | null }
 
 /**
  * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reports the facts `settlement.ts` reads
  * signals from, and carries out a settle. What settling changes (a thread closed, a comment resolved, nothing but the watch's
  * record) is each source's own behaviour. The workflow calls it again after it answers a comment on a settled thread, so a
- * place where that answer reopens the thread ends settled.
+ * place where that answer reopens the thread ends settled. The workflow, not the source, posts what it says about settling.
  */
 export interface IConversationSettlement {
   /** Settles the discussion a signal is for, whether or not it is settled already; or says why it can't now. */
   settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure>;
+  /**
+   * Where the workflow posts in the discussion about settling it: none where it is closed already, since a post would reopen
+   * it. A source without this takes posts where the signal's own reference says.
+   */
+  noticePlace?(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure>;
 }
 
 /** What a source found. It may give an event again, and gives each until its place no longer holds it: the store takes each once. */
@@ -198,22 +215,6 @@ export interface ThreadPost extends ReplyPart {
   /** The account this machine is signed in as wrote it: a person's or their agent's. */
   readonly mine: boolean;
 }
-
-interface FailureFields {
-  readonly service: string;
-  /** What happened, for a record. */
-  readonly reason: string;
-  /** What happened, for the person who reads `skill-sync watching`. */
-  readonly plain: string;
-}
-
-/** The signed-in account's access ran out, so nothing can be read or posted until it is signed in again. */
-export class SignInExpired extends Data.TaggedError('SignInExpired')<FailureFields> {}
-/** The service could not do it now and may later: no answer, a limit reached, a fault of its own. Whether a post landed is not known. */
-export class ServiceUnavailable extends Data.TaggedError('ServiceUnavailable')<FailureFields> {}
-/** The service answered and will not do it: not there, not allowed, not valid. Nothing was posted. */
-export class Refused extends Data.TaggedError('Refused')<FailureFields & { readonly status: number | null }> {}
-export type SourceFailure = SignInExpired | ServiceUnavailable | Refused;
 
 type Where = Pick<SourceEvent, 'key' | 'ref'>;
 

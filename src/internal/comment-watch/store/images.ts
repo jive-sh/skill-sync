@@ -103,7 +103,7 @@ export class SqliteImages {
     return images;
   }
 
-  *receipt(id: string, slot: number, image: ReplyImage): Effect.fn.Return<ImageReceipt, WatchStoreError> {
+  *receipt(id: string, slot: number, image: ReplyImage): Effect.fn.Return<ImageReceipt<WatchStoreError>, WatchStoreError> {
     const sql = this.sql;
     const previous = yield* checked(() => sql.receipt.get(id, slot)?.remote ?? null);
     return { previous, *save(remote) { yield* checked(() => sql.save.run(id, slot, remote, image.name, image.digest)); } };

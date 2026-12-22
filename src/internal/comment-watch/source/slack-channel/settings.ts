@@ -1,9 +1,7 @@
 import { Option, Schema } from 'effect';
-import path from 'node:path';
+import { CHANNEL, ChannelId } from '../../../slack/app';
 import type { SourceSettings } from '../../settings';
 
-const CHANNEL = /^[CG][A-Z0-9]+$/;
-export const ChannelId = Schema.String.check(Schema.isPattern(CHANNEL));
 export const SlackChannelSettings = Schema.Struct({
   id: Schema.optionalKey(Schema.NonEmptyString),
   harness: Schema.optionalKey(Schema.NonEmptyString),
@@ -19,17 +17,6 @@ export const SlackChannelWatchChange = Schema.Union([
   Schema.Struct({ action: Schema.Literal('watch'), kind: Schema.Literal('slack'), channel: ChannelId, project: Schema.NonEmptyString }),
   Schema.Struct({ action: Schema.Literal('unwatch'), kind: Schema.Literal('slack'), channel: ChannelId }),
 ]);
-
-// Only the installation identity and the private file's basename belong in the machine settings.
-export const SlackApp = Schema.Struct({
-  appId: Schema.String.check(Schema.isPattern(/^A[A-Z0-9]+$/)),
-  teamId: Schema.String.check(Schema.isPattern(/^T[A-Z0-9]+$/)),
-  botUser: Schema.String.check(Schema.isPattern(/^[UW][A-Z0-9]+$/)),
-  tokenFile: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^comment-watch-slack-tokens(?:-[a-zA-Z0-9_-]+)?$/))),
-});
-export type SlackApp = typeof SlackApp.Type;
-export const slackTokenFile = (home: string, slack?: SlackApp) =>
-  path.join(home, '.jive', slack?.tokenFile ?? 'comment-watch-slack-tokens');
 
 /** A public or private channel ID, a copied channel/message link, or the channel open in Slack's web client. */
 export const slackChannelOfLink = (link: string): Option.Option<string> => {

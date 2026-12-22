@@ -11,7 +11,8 @@ import { repositoryImages } from './images';
 import { keyOf } from '../../key';
 import { created, ordinaryRequest, type Pickup } from '../../notice';
 import { isOrder } from '../../protocol';
-import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { Refused, ServiceUnavailable, type ICommentSource, type Listing, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { missingWhereForbidden } from '../forbidden';
 import { keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
@@ -231,20 +232,38 @@ export class GitHubPullRequestsSource implements ICommentSource {
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
     const ref = yield* this.refOf(signal);
     if (ref.thread === null) return yield* keptOpen.settle(signal);
+    const thread = yield* this.reviewThread({ ...ref, thread: ref.thread });
+    if (thread.isResolved) return { settled: 'the review thread was resolved already' };
+    const maybeMissing = yield* missingWhereForbidden(() => this.resolve(thread.id), {
+      permission: `the Write role in ${ref.repository} for the account posting this`,
+      grant: `have an admin of the repository open https://github.com/${ref.repository}/settings/access and give that account the Write role`,
+    });
+    return Option.isSome(maybeMissing) ? { missing: maybeMissing.value } : { settled: 'resolved the review thread' };
+  }
+
+  /** The discussion itself, but where its review thread is resolved: in the pull request's own conversation a post links the comment it is on. */
+  *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
+    const ref = yield* this.refOf(signal);
+    if (ref.thread === null) return Option.some({ ref: signal.ref, opening: signal.url });
+    const { isResolved } = yield* this.reviewThread({ ...ref, thread: ref.thread });
+    return isResolved ? Option.none() : Option.some({ ref: signal.ref, opening: null });
+  }
+
+  private *resolve(id: string): Effect.fn.Return<void, SourceFailure> {
+    const resolved = yield* this.part(q.Resolved, (yield* this.ask(q.RESOLVE_THREAD, { id }, { cost: 0, remaining: null })).data);
+    if (resolved.resolveReviewThread?.thread?.isResolved !== true) return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: 'the review thread was not confirmed resolved', plain: 'GitHub did not confirm the thread is resolved' }));
+  }
+
+  /** A review thread by its first comment, as GitHub has it now. */
+  private *reviewThread(ref: PullRef & { readonly thread: string }): Effect.fn.Return<{ readonly id: string; readonly isResolved: boolean }, SourceFailure> {
     const [owner, name] = ref.repository.split('/') as [string, string];
-    const spent: Spent = { cost: 0, remaining: null };
     for (let after: string | null = null; ;) {
-      const asked: Asked = yield* this.ask(q.REVIEW_THREADS, { owner, name, number: ref.pull, after }, spent);
+      const asked: Asked = yield* this.ask(q.REVIEW_THREADS, { owner, name, number: ref.pull, after }, { cost: 0, remaining: null });
       const found: typeof q.ReviewThreads.Type = yield* this.part(q.ReviewThreads, asked.data['found'] ?? null);
       const page = found?.pullRequest?.reviewThreads;
       if (page === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${ref.repository}#${ref.pull}: ${NOT_THERE}`, status: 404, plain: NOT_THERE }));
       const thread = page.nodes.find((t) => t.comments.nodes.some((c) => String(c.fullDatabaseId) === ref.thread));
-      if (thread !== undefined) {
-        if (thread.isResolved) return { settled: 'the review thread was resolved already' };
-        const resolved = yield* this.part(q.Resolved, (yield* this.ask(q.RESOLVE_THREAD, { id: thread.id }, spent)).data);
-        if (resolved.resolveReviewThread?.thread?.isResolved !== true) return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: 'the review thread was not confirmed resolved', plain: 'GitHub did not confirm the thread is resolved' }));
-        return { settled: 'resolved the review thread' };
-      }
+      if (thread !== undefined) return thread;
       if (!page.pageInfo.hasNextPage || page.pageInfo.endCursor === null) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `review thread ${ref.thread} is not on ${ref.repository}#${ref.pull}`, status: 404, plain: 'the review thread is no longer on the pull request' }));
       after = page.pageInfo.endCursor;
     }
@@ -326,7 +345,7 @@ export class GitHubPullRequestsSource implements ICommentSource {
     }
     const isMutation = query.startsWith('mutation');
     const named = errors.filter((e) => e.path !== undefined && e.path !== null && e.path.length > 0);
-    if (isMutation && errors.length > 0) return yield* Effect.fail(new Refused({ service: SERVICE, reason: why, status: null, plain: `${SERVICE} refused` }));
+    if (isMutation && errors.length > 0) return yield* Effect.fail(new Refused({ service: SERVICE, reason: why, status: errors.some((e) => e.type === 'FORBIDDEN') ? 403 : null, plain: `${SERVICE} refused` }));
     if (typeof body.data !== 'object' || body.data === null || named.length < errors.length) return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: why === '' ? 'no data' : why, plain: UNKNOWN_SHAPE }));
     const data = body.data as Readonly<Record<string, unknown>>;
     if (!isMutation) {

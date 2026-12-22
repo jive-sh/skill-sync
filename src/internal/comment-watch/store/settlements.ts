@@ -2,13 +2,15 @@ import type { Database } from 'bun:sqlite';
 import { Effect, Option, Schema } from 'effect';
 import { keyOf } from '../key';
 import { Target, type SettleSignal } from '../source/interface';
-import { WatchStoreError, type ISettlements, type KeptSignal } from './interface';
+import { WatchStoreError, type ISettlements, type KeptNotice, type KeptSignal } from './interface';
 
 interface SignalRow {
-  key: string; source: string; discussion: string; conversation: string; ref: string; target: string; url: string; said: string; again: number;
+  key: string; source: string; discussion: string; conversation: string; ref: string; target: string; url: string; said: string; again: number; begun: number;
 }
+interface NoticeRow { there_before: string | null; tried_at: number | null; post: string | null; url: string | null; refused: string | null }
 
 const targetOf = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
+const postsOf = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 /** What a signal to settle a discussion again says it was, for the step's record. */
 export const SETTLED_AGAIN = 'a comment after the discussion was settled';
@@ -47,6 +49,10 @@ export class SqliteSettlements implements ISettlements {
       db.run('ALTER TABLE comment_settle_signals ADD COLUMN again INTEGER NOT NULL DEFAULT 0 CHECK (again IN (0, 1))');
     }
     db.run('CREATE UNIQUE INDEX IF NOT EXISTS comment_discussions_settled ON comment_settle_signals (source, discussion) WHERE settled = 1');
+    db.run(`CREATE TABLE IF NOT EXISTS comment_settle_notices (
+      signal TEXT NOT NULL REFERENCES comment_settle_signals (key), notice TEXT NOT NULL CHECK (notice IN ('resolving', 'missing permission')),
+      there_before TEXT, tried_at REAL, post TEXT, url TEXT, refused TEXT, PRIMARY KEY (signal, notice)
+    )`);
     // Events found before 0.31.10 have no conversation here.
     db.run(`CREATE TABLE IF NOT EXISTS comment_event_conversations (
       key TEXT PRIMARY KEY REFERENCES comments (key), source TEXT NOT NULL, conversation TEXT NOT NULL
@@ -59,7 +65,8 @@ export class SqliteSettlements implements ISettlements {
       place: db.query<null, [string, string, string]>('INSERT INTO comment_event_conversations (key, source, conversation) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING'),
       pending: db.query<{ key: string }, [number]>('SELECT key FROM comment_settle_signals WHERE finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?) ORDER BY found_at, rowid'),
       next: db.query<{ at: number }, [number]>('SELECT resume_at AS at FROM comment_settle_signals WHERE finished_at IS NULL AND resume_at > ? ORDER BY resume_at LIMIT 1'),
-      get: db.query<SignalRow, [string, number]>(`SELECT ${columns}, again FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
+      // An unfinished signal has an outcome only once `advance` confirmed a change of its source's.
+      get: db.query<SignalRow, [string, number]>(`SELECT ${columns}, again, outcome IS NOT NULL AS begun FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
       settledBy: db.query<{ outcome: string }, [string, string, string]>(`SELECT outcome FROM comment_settle_signals
         WHERE source = ? AND discussion = ? AND (key <> ? OR finished_at IS NOT NULL) AND settled = 1`),
       isSettled: db.query<{ key: string }, [string, string]>(`SELECT key FROM comment_settle_signals s WHERE source = ? AND discussion = ? AND ${SETTLING}`),
@@ -75,6 +82,17 @@ export class SqliteSettlements implements ISettlements {
         'UPDATE comment_settle_signals SET ref = ?, outcome = ?, resume_at = ?, settled = 1 - again WHERE key = ? AND ref = ? AND finished_at IS NULL'),
       finish: db.query<null, [number, string, number, string]>(
         'UPDATE comment_settle_signals SET finished_at = ?, outcome = ?, settled = ? * (1 - again) WHERE key = ? AND finished_at IS NULL'),
+      notice: db.query<NoticeRow, [string, string]>('SELECT there_before, tried_at, post, url, refused FROM comment_settle_notices WHERE signal = ? AND notice = ?'),
+      noticeTried: db.query<null, [string, string, string, number]>(`INSERT INTO comment_settle_notices (signal, notice, there_before, tried_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT (signal, notice) DO UPDATE SET there_before = excluded.there_before, tried_at = excluded.tried_at`),
+      noticeNotPosted: db.query<null, [string, string]>('UPDATE comment_settle_notices SET there_before = NULL, tried_at = NULL WHERE signal = ? AND notice = ? AND post IS NULL'),
+      noticePosted: db.query<null, [string, string, string, string]>('UPDATE comment_settle_notices SET post = ?, url = ? WHERE signal = ? AND notice = ?'),
+      noticeRefused: db.query<null, [string, string, string]>(`INSERT INTO comment_settle_notices (signal, notice, refused) VALUES (?, ?, ?)
+        ON CONFLICT (signal, notice) DO UPDATE SET refused = excluded.refused`),
+      leftOpenWith: db.query<{ outcome: string }, [string, string, string]>(`SELECT s.outcome FROM comment_settle_signals s
+        JOIN comment_settle_notices n ON n.signal = s.key AND n.notice = 'missing permission'
+        WHERE s.source = ? AND s.discussion = ? AND s.settled = 0 AND s.finished_at >= (SELECT found_at FROM comment_settle_signals WHERE key = ?)
+        ORDER BY s.finished_at DESC LIMIT 1`),
     };
   }
 
@@ -113,7 +131,38 @@ export class SqliteSettlements implements ISettlements {
   }
 
   *get(key: string, now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError> {
-    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key, now)), (r) => ({ ...r, target: targetOf(r.target), again: r.again === 1 })));
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.get.get(key, now)), (r) => ({ ...r, target: targetOf(r.target), again: r.again === 1, begun: r.begun === 1 })));
+  }
+
+  *noticeOf({ key, notice }: Parameters<ISettlements['noticeOf']>[0]): Effect.fn.Return<KeptNotice, WatchStoreError> {
+    return yield* this.attempt(() => {
+      const row = this.sql.notice.get(key, notice);
+      return {
+        maybeTried: row === null || row.tried_at === null || row.there_before === null ? Option.none() : Option.some({ thereBefore: postsOf(row.there_before), at: row.tried_at }),
+        maybePosted: row === null || row.post === null || row.url === null ? Option.none() : Option.some({ post: row.post, url: row.url }),
+        maybeRefused: Option.fromNullishOr(row?.refused),
+      };
+    });
+  }
+
+  *recordNoticeTried({ key, notice, thereBefore, at }: Parameters<ISettlements['recordNoticeTried']>[0]): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt(() => this.sql.noticeTried.run(key, notice, JSON.stringify(thereBefore), at));
+  }
+
+  *recordNoticeNotPosted({ key, notice }: Parameters<ISettlements['recordNoticeNotPosted']>[0]): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt(() => this.sql.noticeNotPosted.run(key, notice));
+  }
+
+  *recordNoticePosted({ key, notice, post, url }: Parameters<ISettlements['recordNoticePosted']>[0]): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt(() => this.sql.noticePosted.run(post, url, key, notice));
+  }
+
+  *recordNoticeRefused({ key, notice, why }: Parameters<ISettlements['recordNoticeRefused']>[0]): Effect.fn.Return<void, WatchStoreError> {
+    yield* this.attempt(() => this.sql.noticeRefused.run(key, notice, why));
+  }
+
+  *leftOpenWith(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
+    return yield* this.attempt(() => Option.map(Option.fromNullishOr(this.sql.leftOpenWith.get(signal.source, signal.discussion, signal.key)), (r) => r.outcome));
   }
 
   *settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {

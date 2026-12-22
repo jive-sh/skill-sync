@@ -3,7 +3,7 @@ import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DELAY_NOTICE, EYES_REPLY } from '../../protocol';
-import { firstBlockId } from './api';
+import { firstBlockId } from '../../../slack/api';
 import { FakeSlack, MENTION } from './fake-slack.test';
 
 const folder = path.join(import.meta.dir, '../../../../../.synctest', 'slack-plans-' + crypto.randomUUID());

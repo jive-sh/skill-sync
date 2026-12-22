@@ -2,8 +2,8 @@ import { Effect, pipe } from 'effect';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { isSlackTokens, type SlackTokens } from '../../../wire';
-import { SignInExpired } from '../interface';
+import { isSlackTokens, type SlackTokens } from '../wire';
+import { SignInExpired } from '../service-failures';
 
 export const INVALID_TOKENS = 'Slack needs a bot token (xoxb-) and a user token (xoxp-) from the same workspace';
 

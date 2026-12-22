@@ -31,7 +31,7 @@ function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
     *listSyncedSkills() { return listed; },
     *addSkill() { return { added: true, folders: ["/home/.claude/skills"], syncingFolders: [] }; },
     *addFeedback() { return "2026-11-17T11-30-00-reply-first"; },
-    *watching() { return { state: "nothing set up" }; },
+    *watching() { return { comments: { state: "nothing set up" }, prWatch: { state: "nothing set up" } }; },
     *changeWatch() { return { changed: true, unavailable: null }; },
     *reply() { return { posted: "https://example.invalid/1" }; },
     *flags() { return [dispatchRule]; },
@@ -194,18 +194,18 @@ const doc: Watching = {
 };
 
 test("watching prints what the daemon says it watches, a line each", async () => {
-  const { stdout, stderr, exitCode } = await invoke(["watching"], fakeDaemon({ *watching() { return doc; } }));
+  const { stdout, stderr, exitCode } = await invoke(["watching"], fakeDaemon({ *watching() { return { comments: doc, prWatch: { state: "not watching", reason: "no such channel" } }; } }));
   const read = new Date("2026-01-05T09:00:00.000Z").toLocaleString();
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: `A Doc  read ${read}  https://example.invalid/d\n  Plans › Questions  read ${read}  https://example.invalid/d?tab=a\n`, stderr: "", exitCode: 0,
+    stdout: `A Doc  read ${read}  https://example.invalid/d\n  Plans › Questions  read ${read}  https://example.invalid/d?tab=a\nPR Watch is not running: no such channel\n`, stderr: "", exitCode: 0,
   });
 });
 
 test("watching --json prints the same as JSON", async () => {
-  const { stdout, exitCode } = await invoke(["watching", "--json"], fakeDaemon({ *watching() { return doc; } }));
-  expect(JSON.parse(stdout)).toEqual(doc);
+  const { stdout, exitCode } = await invoke(["watching", "--json"], fakeDaemon({ *watching() { return { comments: doc, prWatch: { state: "not watching", reason: "no such channel" } }; } }));
+  expect(JSON.parse(stdout)).toEqual({ ...doc, prWatch: { state: "not watching", reason: "no such channel" } });
   expect(exitCode).toBe(0);
-  expect(JSON.parse((await invoke(["watching", "--json"])).stdout)).toEqual({ state: "nothing set up" });
+  expect(JSON.parse((await invoke(["watching", "--json"])).stdout)).toEqual({ state: "nothing set up", prWatch: { state: "nothing set up" } });
 });
 
 test("watching says when nothing is set up", async () => {
@@ -271,13 +271,13 @@ test("Tab uses the running watch's repository and author pairs and Doc IDs", asy
   const read = { lastRead: null, failing: null };
   const daemon = fakeDaemon({
     *watching() {
-      return { state: "watching", places: [
+      return { prWatch: { state: "nothing set up" }, comments: { state: "watching", places: [
         { kind: "google-doc", title: "A Doc", link: "https://docs.google.com/document/d/doc-id/edit", subtabs: [], ...read },
         { kind: "github-pull-requests", repository: "owner/repo", link: "https://github.com/owner/repo", ...read, authors: [
           { author: "alice", link: "https://github.com/alice", openPullRequests: [], ...read },
           { author: "bob", link: "https://github.com/bob", openPullRequests: [], ...read },
         ] },
-      ] };
+      ] } };
     },
   });
   for (const action of ["watch", "unwatch"]) {

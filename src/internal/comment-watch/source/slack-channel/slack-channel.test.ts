@@ -5,12 +5,16 @@ import path from 'node:path';
 import { changeSettings, readSettings } from '../../settings';
 import { watchedPlace, watchingLines } from '../../watched';
 import { afterRead } from '../../watching';
-import { replaceSlackTokens, slackBotOf } from './bot';
-import { readSlackTokens, saveSlackTokens } from './credentials';
+import { replaceSlackTokens, slackBotOf } from '../../../slack/bot';
+import { readSlackTokens, saveSlackTokens } from '../../../slack/credentials';
 import { CHANNEL, FakeSlack, MENTION, tokens } from './fake-slack.test';
 import { slackChannelKind } from './kind';
-import { isSlackChannel, slackChannelOfLink, slackTokenFile } from './settings';
+import { slackTokenFile } from '../../../slack/app';
+import { isSlackChannel, slackChannelOfLink } from './settings';
 import { KEPT_OPEN } from '../kept-open';
+import type { SettleSignal } from '../interface';
+import { RESOLVING } from '../../protocol';
+import type { SlackChannelSource } from './impl';
 
 const root = path.join(import.meta.dir, '../../../../../.synctest', 'slack-' + crypto.randomUUID());
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -445,7 +449,7 @@ test('an older page is revisited even when no new top-level message appears', as
   expect((await read()).map((e) => e.text)).toEqual(['@clanker in an old thread']);
 });
 
-test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('anyone’s %s settles the thread whenever it was given, which stays open, and the watch adds no ✅', async (given) => {
+test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('anyone’s %s settles the thread whenever it was given, and the watch adds no ✅ and deletes nothing at once', async (given) => {
   const { slack, source, list, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
@@ -467,12 +471,162 @@ test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('an
   expect(settles.map(({ said, discussion, conversation }) => ({ said, discussion, conversation }))).toEqual([
     { said: given === 'COMPLETE' ? 'clanker COMPLETE' : given, discussion: `TONE/${CHANNEL}/${root}`, conversation: `TONE/${CHANNEL}/${root}` },
   ]);
-  expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: KEPT_OPEN });
-  expect(slack.requests.some((r) => r.url.endsWith('/reactions.add') || r.url.includes('archive'))).toBe(false);
+  expect(await run(() => source.settle(settles[0]!))).toEqual(CAN_BE_DELETED);
+  expect(slack.requests.some((r) => r.url.endsWith('/reactions.add') || r.url.endsWith('/chat.delete'))).toBe(false);
   // Given again on the next read, a signal is the same one. A follow-up still reaches the watch, which answers it itself.
   expect((await list()).settles.map((signal) => signal.key)).toEqual(settles.map((signal) => signal.key));
   slack.say({ text: MENTION + ' And the next tab?', thread_ts: root });
   expect((await read()).map((e) => e.text)).toEqual(['@clanker And the next tab?']);
+});
+
+const CAN_BE_DELETED = { settled: 'the thread can be deleted', resumeWith: expect.any(String), resumeAfterSeconds: 5 };
+const settle = (source: SlackChannelSource, signal: SettleSignal) => run(() => source.settle(signal));
+/** The signal as the workflow keeps it once its source has said how to go on. */
+const onward = async (source: SlackChannelSource, signal: SettleSignal): Promise<SettleSignal> => {
+  const settled = await settle(source, signal);
+  if (!('settled' in settled) || settled.resumeWith === undefined) throw new Error('it does not go on: ' + JSON.stringify(settled));
+  return { ...signal, ref: settled.resumeWith };
+};
+/** Each chat.delete so far: whose token made it, and of which message. */
+const deletions = (slack: FakeSlack) => Promise.all(slack.requests.filter((r) => r.url.endsWith('/chat.delete')).map(async (r) => ({
+  by: r.headers.get('authorization') === 'Bearer ' + tokens.botToken ? 'bot' : 'user', ts: (await r.clone().json() as { ts: string }).ts,
+})));
+/** A thread started by a request of `asker`'s, with a plan of the bot's in it, which `asker` can settle. */
+const planned = async (asker = 'UPERSON') => {
+  const { slack, source, list, read } = setup();
+  await read();
+  const root = slack.say({ text: MENTION + ' rename', user: asker });
+  const event = (await read())[0]!;
+  await run(() => source.reply(event, plan));
+  /** The words that settle it and the signal read from them, with the notice the workflow then posts. */
+  const complete = async () => {
+    const command = slack.say({ text: 'clanker COMPLETE', thread_ts: root, user: asker });
+    const signal = (await list()).settles[0]!;
+    await run(() => source.reply(signal, '🤖: ' + RESOLVING));
+    return { command, signal, notice: slack.messages.at(-1)!.ts };
+  };
+  return { slack, source, list, root, plan: slack.messages.at(-1)!.ts, complete };
+};
+
+test('a settled thread is deleted for good, five seconds after its notice: the bot’s messages with the bot token, everyone else’s with the user token, and the first message last', async () => {
+  const { slack, source, root, plan, complete } = await planned();
+  const neighbour = slack.say({ text: 'Another message in the channel' });
+  const readers = slack.say({ text: 'I agree', thread_ts: root, user: 'UREADER' });
+  const robots = slack.say({ text: 'Build passed', thread_ts: root, user: 'UROBOT', bot_id: 'BOTHER' });
+  const { command, signal, notice } = await complete();
+  expect(await settle(source, signal)).toEqual(CAN_BE_DELETED);
+  const announced = await onward(source, signal);
+  expect(await settle(source, announced)).toEqual({ settled: 'deleting the thread', resumeWith: expect.any(String) });
+  expect(await deletions(slack)).toEqual([]);
+  const deleting = await onward(source, announced);
+  expect(await settle(source, deleting)).toEqual({ settled: 'deleted the thread' });
+  expect(await deletions(slack)).toEqual([
+    { by: 'user', ts: robots }, { by: 'user', ts: command }, { by: 'user', ts: readers }, { by: 'bot', ts: plan }, { by: 'bot', ts: notice }, { by: 'user', ts: root },
+  ]);
+  expect(slack.messages.map((m) => m.ts)).toEqual([neighbour]);
+  // Tried again after a restart, it is done. A thread someone else deleted before that is settled too.
+  expect(await settle(source, deleting)).toEqual({ settled: 'deleted the thread' });
+  expect(await settle(source, signal)).toEqual({ settled: 'the thread is gone already' });
+});
+
+test('a deletion cut off part way goes on from what is left, and one whose answer was lost is not made twice', async () => {
+  const { slack, source, plan, complete } = await planned();
+  const { command, signal, notice } = await complete();
+  const deleting = await onward(source, await onward(source, signal));
+  slack.faults.push({ on: async (r) => r.url.endsWith('/chat.delete') && (await r.text()).includes(plan), does: 'lost' });
+  const cutOff = await Effect.runPromise(Effect.result(Effect.gen(() => source.settle(deleting))));
+  expect(Result.isFailure(cutOff) && cutOff.failure._tag).toBe('ServiceUnavailable');
+  expect((await deletions(slack)).map(({ ts }) => ts)).toEqual([command, plan]);
+  expect(await settle(source, deleting)).toEqual({ settled: 'deleted the thread' });
+  expect((await deletions(slack)).map(({ ts }) => ts)).toEqual([command, plan, notice, JSON.parse(signal.ref).root]);
+  expect(slack.messages).toEqual([]);
+});
+
+test.each([
+  { change: 'someone posts', open: 'someone posted in the thread after the signal' },
+  { change: 'a message is edited', open: 'the thread changed after the signal' },
+  { change: 'the signal is taken back', open: 'the settlement signal is no longer in the thread' },
+])('where $change before the deletion, the thread stays as it is', async ({ change, open }) => {
+  const { slack, source, list, root } = await planned();
+  const check = slack.reactors({ ts: root, name: 'white_check_mark' });
+  check.add('UOTHER');
+  const signal = (await list()).settles[0]!;
+  const announced = await onward(source, signal);
+  if (change === 'someone posts') slack.say({ text: 'Wait', thread_ts: root });
+  if (change === 'a message is edited') slack.messages[0] = { ...slack.messages[0]!, text: MENTION + ' rename it, but not yet' };
+  if (change === 'the signal is taken back') check.clear();
+  for (const stage of [signal, announced]) expect(await settle(source, stage)).toEqual({ open });
+  expect(await deletions(slack)).toEqual([]);
+});
+
+test('a message posted while the thread is being deleted is kept, with the message that started the thread', async () => {
+  const { slack, source, root, plan, complete } = await planned();
+  const { signal } = await complete();
+  const deleting = await onward(source, await onward(source, signal));
+  slack.faults.push({ on: async (r) => r.url.endsWith('/chat.delete') && (await r.text()).includes(plan) && !!slack.say({ text: 'Wait', thread_ts: root }), does: 'unreachable' });
+  await Effect.runPromise(Effect.result(Effect.gen(() => source.settle(deleting))));
+  expect(await settle(source, deleting)).toEqual({ open: 'someone posted in the thread after the signal' });
+  expect(slack.messages.filter((m) => m.user !== 'UAGENT').map((m) => m.text)).toEqual([MENTION + ' rename', 'Wait']);
+});
+
+test('a message posted between the last reply’s deletion and the first message’s keeps the first message', async () => {
+  const { slack, source, root, complete } = await planned();
+  const { signal, notice } = await complete();
+  const deleting = await onward(source, await onward(source, signal));
+  slack.faults.push({ on: async (r) => r.url.endsWith('/chat.delete') && (await r.text()).includes(notice), does: { answer: () => {
+    slack.messages.splice(slack.messages.findIndex((m) => m.ts === notice), 1);
+    slack.say({ text: 'Wait', thread_ts: root });
+    return Response.json({ ok: false, error: 'message_not_found' });
+  } } });
+  expect(await settle(source, deleting)).toEqual({ open: 'someone posted in the thread while it was being deleted' });
+  expect(slack.messages.map((m) => m.text)).toEqual([MENTION + ' rename', 'Wait']);
+});
+
+test.each([
+  { lacks: 'the scope', permission: 'the chat:write scope on the Slack app’s user token', grant: 'add chat:write under User Token Scopes at https://api.slack.com/apps' },
+  { lacks: 'an admin', permission: 'The one I have is reader’s, who is neither', grant: 'have a workspace owner make reader an admin' },
+])('without $lacks, the missing permission and how to give it are named before anything is deleted', async ({ lacks, permission, grant }) => {
+  const { slack, source, complete } = await planned();
+  const { signal } = await complete();
+  if (lacks === 'the scope') slack.readerScopes = ['channels:history'];
+  else slack.readerIsAdmin = false;
+  expect(await settle(source, signal)).toEqual({ missing: { permission: expect.stringContaining(permission), grant: expect.stringContaining(grant) } });
+  expect(await deletions(slack)).toEqual([]);
+});
+
+test('a user who is no admin can have a thread deleted that holds only that user’s messages and the bot’s', async () => {
+  const { slack, source, complete } = await planned('UREADER');
+  slack.readerIsAdmin = false;
+  const { signal } = await complete();
+  expect(await settle(source, await onward(source, await onward(source, signal)))).toEqual({ settled: 'deleted the thread' });
+  expect(slack.messages).toEqual([]);
+});
+
+test('a deletion the workspace’s own settings refuse names the message and the setting, and the rest of the thread is kept', async () => {
+  const { slack, source, root, complete } = await planned();
+  const { command, signal } = await complete();
+  const deleting = await onward(source, await onward(source, signal));
+  slack.faults.push({ on: (r) => r.url.endsWith('/chat.delete'), does: { answer: () => Response.json({ ok: false, error: 'cant_delete_message' }) } });
+  const link = `https://workspace.slack.com/archives/${CHANNEL}/p${command.replace('.', '')}`;
+  expect(await settle(source, deleting)).toEqual({ missing: {
+    permission: `Slack’s permission for reader to delete the message ${link}`, grant: expect.stringContaining('Delete own messages'),
+  } });
+  expect(slack.messages[0]!.ts).toBe(root);
+  expect(slack.messages).toHaveLength(4);
+});
+
+test('a thread people started and called the bot into later is theirs: it is marked settled and stays', async () => {
+  const { slack, source, list, read } = setup();
+  await read();
+  const root = slack.say({ text: 'A discussion between people' });
+  slack.say({ text: MENTION + ' what do you think?', thread_ts: root });
+  slack.say({ text: 'clanker COMPLETE', thread_ts: root });
+  const { settles } = await list();
+  expect(await settle(source, settles[0]!)).toEqual({ settled: KEPT_OPEN });
+  // So is one whose signal was read before the watch deleted threads.
+  const { settlement: _, ...before } = JSON.parse(settles[0]!.ref);
+  expect(await settle(source, { ...settles[0]!, ref: JSON.stringify({ ...before, message: root }) })).toEqual({ settled: KEPT_OPEN });
+  expect(await deletions(slack)).toEqual([]);
 });
 
 test("the bot's own mention or the tag in any case starts explicit feedback, an untagged FEEDBACK: in its thread is not for the agent at all, and a comment while its plan waits names the plan", async () => {

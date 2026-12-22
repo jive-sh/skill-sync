@@ -13,7 +13,8 @@ import { DriveImages, DRIVE } from './images';
 import type { TrackedImage } from '../../store/images';
 import { unavailableImages, type ImageProvider } from '../../images';
 import { HttpApi } from '../http-api';
-import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type ReminderEvent, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, ServiceUnavailable, type ICommentSource, type Listed, type Listing, type NoticePlace, type ReminderEvent, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { missingWhereForbidden } from '../forbidden';
 import { untitled } from '../untitled';
 import type { ISignIn } from '../sign-in';
 import { coveringTabs, Doc, postsOf, tabIds, tabPaths, threadTabs, topLevelTabOf, type CommentThread, type Post } from './doc';
@@ -292,20 +293,23 @@ export class GoogleDocSource implements ICommentSource {
    * after it answers one.
    */
   *settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure> {
-    const doc = yield* this.read();
     const { commentId } = yield* this.refOf(signal);
-    const thread = (doc.comments ?? []).find((t) => t.commentId === commentId);
-    if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
+    const thread = yield* this.commentThread(signal);
     if (thread.status === 'RESOLVED') return { settled: 'the comment was resolved already' };
-    yield* this.batch({ requests: [{ addCommentReply: { commentId, post: { commentAction: 'RESOLVE' } } }] });
-    return { settled: 'resolved the comment' };
+    const maybeMissing = yield* missingWhereForbidden(() => this.batch({ requests: [{ addCommentReply: { commentId, post: { commentAction: 'RESOLVE' } } }] }), {
+      permission: 'Editor access to this Doc for the account posting this', grant: 'have the Doc’s owner click Share and set that account to Editor',
+    });
+    return Option.isSome(maybeMissing) ? { missing: maybeMissing.value } : { settled: 'resolved the comment' };
+  }
+
+  /** The comment's own thread, but where it is resolved: a reply would reopen it. */
+  *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
+    const { status } = yield* this.commentThread(signal);
+    return status === 'RESOLVED' ? Option.none() : Option.some({ ref: signal.ref, opening: null });
   }
 
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
-    const doc = yield* this.read();
-    const { commentId } = yield* this.refOf(event);
-    const thread = (doc.comments ?? []).find((t) => t.commentId === commentId);
-    if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
+    const thread = yield* this.commentThread(event);
     return postsOf(thread).map((p) => this.threadPost({ thread, post: p }));
   }
 
@@ -333,6 +337,15 @@ export class GoogleDocSource implements ICommentSource {
     const post = replies?.[0]?.addCommentReply?.post.postId;
     if (post === undefined) return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason: 'the post was saved, and the answer does not name it', plain: 'Google saved the comment and did not name it' }));
     return { post: `${commentId}/${post}`, author: 'this account', text, url: this.url(undefined), mine: true };
+  }
+
+  /** The comment an event or signal is on, as the Doc has it now. */
+  private *commentThread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<CommentThread, SourceFailure> {
+    const doc = yield* this.read();
+    const { commentId } = yield* this.refOf(event);
+    const thread = (doc.comments ?? []).find((t) => t.commentId === commentId);
+    if (thread === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the Doc', status: null, plain: 'the comment is no longer in the Doc' }));
+    return thread;
   }
 
   private *read(): Effect.fn.Return<Doc, SourceFailure> {

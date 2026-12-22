@@ -19,9 +19,10 @@
  * it is pure.
  */
 import { Option } from 'effect';
+import { AGENT_PREFIX } from '../agent-prefix';
 
-/** What every agent's post starts with. */
-export const AGENT_PREFIX = '🤖:';
+export { AGENT_PREFIX };
+
 /** What a plan's text starts with, after its opening. */
 export const PLAN = '**Plan**';
 /** What the agent's **Done**, the report of work it finished, starts with after its opening. */
@@ -71,11 +72,34 @@ export const DELAY_NOTICE = 'I’m still waiting for a reply after three reminde
 /** What code replies, after the opening, to a person's comment in a discussion already settled; no agent sees the comment. */
 export const SETTLED_REPLY = 'This thread is already settled. Start a new comment thread for anything new.';
 
+/** What code posts, after the opening, in a discussion a person signalled is finished, before its source settles it. */
+export const RESOLVING = 'Marked as done. Resolving conversation…';
+
+/** What a source needs before it can settle a discussion, and how a person gives it: both in words that finish a sentence. */
+export interface MissingPermission {
+  /** After "I need": `the Manage Threads permission in this channel`. */
+  readonly permission: string;
+  /** After "To grant it,": `open the channel's settings, …`. */
+  readonly grant: string;
+}
+
+const LEFT_OPEN = 'I can’t resolve this conversation, so I left it open.';
+/** What code posts, after the opening, where a source lacks a permission to settle a discussion. Plain words: a Doc shows no Markdown. */
+export const missingPermissionNotice = ({ permission, grant, tag }: MissingPermission & { readonly tag: string }): string =>
+  `${LEFT_OPEN} I need ${permission}. To grant it, ${grant}. Then reply “${tag} COMPLETE” here.`;
+
+/** Whether a post is one of the watch's own about settling its discussion. */
+export const isSettlementNotice = (text: string): boolean => {
+  const words = afterOpening(text).trim();
+  return words === RESOLVING || words.startsWith(LEFT_OPEN);
+};
+
 /** A separated timing footer is metadata. An approval still addresses the plan directly above it. */
 export const TIMING_RECEIPT = `${AGENT_PREFIX} ⏱️\n`;
 
-/** Neither a receipt nor a delay notice answers a question or changes which plan a verdict addresses. */
-export const isReceipt = (text: string): boolean => isEyes(text) || text.startsWith(TIMING_RECEIPT) || text.trim() === SEEN_ELSEWHERE || afterOpening(text).trim() === DELAY_NOTICE;
+/** No receipt, delay notice or notice about settling answers a question or changes which plan a verdict addresses. */
+export const isReceipt = (text: string): boolean => isEyes(text) || text.startsWith(TIMING_RECEIPT) || text.trim() === SEEN_ELSEWHERE ||
+  afterOpening(text).trim() === DELAY_NOTICE || isSettlementNotice(text);
 
 /**
  * Whether a post is a plan. A plan is its own reply, starting **Plan**; a line starting so further down counts too, since an

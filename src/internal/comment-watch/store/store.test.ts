@@ -209,7 +209,7 @@ test('a settle signal is taken once with its listing, and its discussion is sett
   take(store, signalled('2', 'first', 'second'));
   expect(run(() => store.settlements.pending())).toEqual(['first', 'second']);
   const first = Option.getOrThrow(run(() => store.settlements.get('first')));
-  expect(first).toEqual({ ...signal('first'), source: 's', again: false });
+  expect(first).toEqual({ ...signal('first'), source: 's', again: false, begun: false });
   expect(run(() => store.settlements.settledBy(first))).toEqual(Option.none());
   const progress = { signal: first, ref: 'confirmed archive', outcome: 'archived' };
   expect(run(() => store.settlements.advance(progress))).toBe(true);
@@ -217,6 +217,8 @@ test('a settle signal is taken once with its listing, and its discussion is sett
   take(store, signalled('3', 'first', 'second'));
   const retry = Option.getOrThrow(run(() => store.settlements.get('first')));
   expect(retry.ref).toBe(progress.ref);
+  // Its source has begun settling it, so it is not announced again.
+  expect(retry.begun).toBe(true);
   expect(run(() => store.settlements.settledBy(retry))).toEqual(Option.none());
   const competing = Option.getOrThrow(run(() => store.settlements.get('second')));
   expect(run(() => store.settlements.settledBy(competing))).toEqual(Option.some('archived'));
@@ -230,6 +232,42 @@ test('a settle signal is taken once with its listing, and its discussion is sett
   expect(fails(() => store.settlements.finish({ key: 'second', outcome: 'closed it again', settled: true, at: 4 }))).toBe(true);
   run(() => store.settlements.finish({ key: 'second', outcome: 'already settled: closed it', settled: false, at: 4 }));
   expect(run(() => store.settlements.pending())).toEqual([]);
+});
+
+test('each notice of a signal is kept apart: its try, a try that was not made, its post and its refusal', () => {
+  const { store } = setUp();
+  const { settlements } = store;
+  const key = 'complete';
+  take(store, { ...listing('1'), settles: [{ key, discussion: 'one', conversation: 'one', ref: '{}', target: A, url: 'https://example.invalid/one', said: 'clanker COMPLETE' }] });
+  const none = { maybeTried: Option.none(), maybePosted: Option.none(), maybeRefused: Option.none() };
+  const resolving = () => run(() => settlements.noticeOf({ key, notice: 'resolving' }));
+  expect(resolving()).toEqual(none);
+  run(() => settlements.recordNoticeTried({ key, notice: 'resolving', thereBefore: ['earlier'], at: 2 }));
+  expect(resolving()).toEqual({ ...none, maybeTried: Option.some({ thereBefore: ['earlier'], at: 2 }) });
+  run(() => settlements.recordNoticeNotPosted({ key, notice: 'resolving' }));
+  expect(resolving()).toEqual(none);
+  run(() => settlements.recordNoticeTried({ key, notice: 'resolving', thereBefore: [], at: 3 }));
+  run(() => settlements.recordNoticePosted({ key, notice: 'resolving', post: 'notice', url: 'https://example.invalid/notice' }));
+  // A post is never forgotten, whatever a late failure says.
+  run(() => settlements.recordNoticeNotPosted({ key, notice: 'resolving' }));
+  expect(resolving()).toEqual({ ...none, maybeTried: Option.some({ thereBefore: [], at: 3 }), maybePosted: Option.some({ post: 'notice', url: 'https://example.invalid/notice' }) });
+  run(() => settlements.recordNoticeRefused({ key, notice: 'missing permission', why: 'the thread is locked' }));
+  expect(run(() => settlements.noticeOf({ key, notice: 'missing permission' }))).toEqual({ ...none, maybeRefused: Option.some('the thread is locked') });
+});
+
+test('a signal found before its discussion was left open for a missing permission says nothing new, and one given after that tries again', () => {
+  const { store } = setUp();
+  const { settlements } = store;
+  const signal = (key: string, discussion = 'one'): SettleSignal => ({ key, discussion, conversation: discussion, ref: '{}', target: A, url: 'https://example.invalid', said: 'clanker COMPLETE' });
+  const kept = (key: string) => Option.getOrThrow(run(() => settlements.get(key)));
+  take(store, { ...listing('1'), settles: [signal('first'), signal('second'), signal('elsewhere', 'two')] }, 1);
+  expect(run(() => settlements.leftOpenWith(kept('second')))).toEqual(Option.none());
+  run(() => settlements.recordNoticeRefused({ key: 'first', notice: 'missing permission', why: 'the thread is locked' }));
+  run(() => settlements.finish({ key: 'first', outcome: 'left open: I need a role', settled: false, at: 5 }));
+  expect(run(() => settlements.leftOpenWith(kept('second')))).toEqual(Option.some('left open: I need a role'));
+  expect(run(() => settlements.leftOpenWith(kept('elsewhere')))).toEqual(Option.none());
+  take(store, { ...listing('2'), settles: [signal('later')] }, 6);
+  expect(run(() => settlements.leftOpenWith(kept('later')))).toEqual(Option.none());
 });
 
 test('a comment in a settled discussion gets the watch’s fixed reply once, wakes no agent, and its posted reply settles the discussion again once', () => {
@@ -258,7 +296,7 @@ test('a comment in a settled discussion gets the watch’s fixed reply once, wak
   const [again] = run(() => store.settlements.pending());
   expect(run(() => store.settlements.pending())).toHaveLength(1);
   const signal = Option.getOrThrow(run(() => store.settlements.get(again!)));
-  expect(signal).toEqual({ ...settling, key: again!, source: 's', said: 'a comment after the discussion was settled', again: true });
+  expect(signal).toEqual({ ...settling, key: again!, source: 's', said: 'a comment after the discussion was settled', again: true, begun: false });
   // Settling it again never counts as the discussion's settlement, so it can run however often the discussion is settled.
   expect(run(() => store.settlements.settledBy(signal))).toEqual(Option.some('resolved the comment'));
   run(() => store.settlements.finish({ key: again!, outcome: 'resolved the comment', settled: true, at: 7 }));

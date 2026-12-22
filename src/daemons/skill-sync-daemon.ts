@@ -27,14 +27,16 @@ import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } fro
 import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { FlagChange } from "../internal/comment-watch/flags/interface";
-import { changeSettings, readWatches, type WatchChange } from "../internal/comment-watch/settings";
+import { readWatchSettings, type WatchChange } from "../internal/comment-watch/settings";
+import { changeWatchSettings, readPrSettings } from "../internal/watch-settings";
+import { startPrWatch, type PrWatch } from "../internal/pr-watch/host";
 import { CommentNotice } from "../internal/comment-watch/notice";
 import { Schema as WireSchema } from "effect";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
-import { replaceSlackTokens, slackBotOf } from "../internal/comment-watch/source/slack-channel/bot";
-import { slackTokenFile } from "../internal/comment-watch/source/slack-channel/settings";
-import { discordBotOf, saveBotToken } from "../internal/comment-watch/source/discord-channel/bot";
-import { botTokenFile } from "../internal/comment-watch/source/discord-channel/settings";
+import { replaceSlackTokens, slackBotOf } from "../internal/slack/bot";
+import { slackTokenFile } from "../internal/slack/app";
+import { discordBotOf, saveBotToken } from "../internal/discord/bot";
+import { botTokenFile } from "../internal/discord/token-file";
 import {
   DAEMON_VERSION_HEADER, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
   type ListSkillsResponse, type Refinement, type SlackTokens,
@@ -67,7 +69,8 @@ import {
  * the dashboard's Skill refinement tab, and takes that tab's limit changes.
  *
  * On a machine whose settings name somewhere to watch (`commentWatch` in `~/.jive/skill-sync.jsonc`), it also runs the comment
- * watch (`startCommentWatch`): each new comment left there is queued once, and each reply to one is posted once.
+ * watch (`startCommentWatch`): each new comment left there is queued once, and each reply to one is posted once. Where the
+ * settings hold a `pullRequestWatch` rule, it runs PR Watch beside it (`startPrWatch`), a workflow of its own.
  *
  * It keeps itself on the latest published version (`autoUpgrade`): every 5 minutes it asks the package
  * manager that installed it whether a newer one is out, installs it the same way, and is restarted on it.
@@ -249,7 +252,7 @@ function connect(): void {
     if (message.type === "workflowRequest" && socket === ws && session === config) {
       void useWatch(async watch => {
         if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
-        const result = await workflowReply(directoryFor(config, watch), message);
+        const result = await workflowReply(await directoryFor(config, watch), message);
         if (result && socket === ws && session === config && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify(result));
         }
@@ -410,7 +413,7 @@ function addFeedback(item: { readonly slug: string; readonly text: string }, rep
   );
 }
 
-// ── Comment watch ───────────────────────────────────────────────────────────────────────────────────
+// ── The watches ───────────────────────────────────────────────────────────────────────────────────
 
 const watchOptions = {
   home: homedir(), settingsFile: CONFIG_PATH,
@@ -431,10 +434,12 @@ function answerGoogleRequest(event: Effect.Effect<Parameters<Reply["send"]>[0], 
   );
 }
 
-let startWatch: () => void = () => undefined;
-let currentWatch = startedCommentWatch(new Promise<CommentWatch>((resolve) => {
-  startWatch = () => resolve(startCommentWatch(watchOptions));
-})).started;
+let startWatches: () => void = () => undefined;
+const mayStart = new Promise<void>((resolve) => { startWatches = resolve; });
+let currentWatch = startedCommentWatch(mayStart.then(() => startCommentWatch(watchOptions))).started;
+/** PR Watch runs beside comment watch: neither knows of the other, and one that cannot start leaves the other running. */
+const runPrWatch = (): Promise<PrWatch> => startPrWatch({ ...watchOptions, settings: readPrSettings(CONFIG_PATH) });
+let currentPrWatch = mayStart.then(runPrWatch);
 let edited: Promise<void> = Promise.resolve();
 const activeWatchRequests = new Set<Promise<unknown>>();
 
@@ -450,9 +455,11 @@ async function useWatch<A>(use: (watch: CommentWatch) => Promise<A>): Promise<A>
 }
 
 /** Collect declarations from the running platform instances, including after a settings reload. */
-function directoryFor(config: Config, watch: CommentWatch) {
+async function directoryFor(config: Config, watch: CommentWatch) {
+  const prWatch = await currentPrWatch;
   return workflowDirectory(config.machineKey, [
     ...(watch.workflows ? [watch.workflows] : []),
+    ...(prWatch.workflows ? [prWatch.workflows] : []),
     ...("notRunning" in refinement ? [] : [refinement.workflows]),
   ], approval => watch.authorize?.(approval) ?? Promise.resolve(undefined));
 }
@@ -462,28 +469,30 @@ function reportWorkflows(): void {
   const ws = socket;
   if (!config || ws?.readyState !== WebSocket.OPEN) return;
   void useWatch(async watch => {
+    const directory = await directoryFor(config, watch);
     if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({
-      type: "workflowCatalog", workflows: directoryFor(config, watch).catalog,
+      type: "workflowCatalog", workflows: directory.catalog,
     } satisfies DaemonMessage));
   }).catch(() => console.error("Could not announce the workflows on this machine."));
 }
 
-/** Stops the running watch once what it is doing is done, and starts it again on what the settings and credentials say now. */
-async function restartWatch(previous: CommentWatch): Promise<void> {
-  await Effect.runPromise(readWatches(CONFIG_PATH));
+/** Stops both watches once what they are doing is done, and starts them again on what the settings and credentials say now. */
+async function restartWatches(previous: CommentWatch): Promise<void> {
+  await Effect.runPromise(readWatchSettings(CONFIG_PATH));
   await Promise.allSettled(activeWatchRequests);
-  await previous.stop?.();
+  await Promise.all([previous.stop?.(), (await currentPrWatch).stop?.()]);
   currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
+  currentPrWatch = runPrWatch();
   reportWorkflows();
 }
 
 function changeWatch(change: WatchChange, reply: Reply): void {
   const edit = edited.then(async () => {
     const previous = await currentWatch;
-    const changed = await Effect.runPromise(changeSettings(CONFIG_PATH, change));
+    const changed = await Effect.runPromise(changeWatchSettings(CONFIG_PATH, change));
     // A repeat also retries a reload that previously failed.
-    if (changed || previous.notWatching !== null) await restartWatch(previous);
+    if (changed || previous.notWatching !== null) await restartWatches(previous);
     const state = await currentWatch;
     const unavailable = state.notWatching !== null && (await state.watching()).state === "not watching" ? state.notWatching : null;
     reply.send({ type: "watchChanged", changed, unavailable });
@@ -499,7 +508,7 @@ function reportSlackBot(): void {
   const report = ++slackReport;
   void Effect.runPromise(Effect.provide(
     Effect.gen(function* () {
-      const { comments: { slack } } = yield* readWatches(CONFIG_PATH);
+      const { comments: { slack } } = yield* readWatchSettings(CONFIG_PATH);
       return yield* slackBotOf({ client: yield* HttpClient.HttpClient, slack, tokenFile: slackTokenFile(watchOptions.home, slack) });
     }),
     FetchHttpClient.layer,
@@ -512,10 +521,10 @@ function setSlackTokens(tokens: SlackTokens): void {
   edited = edited.then(async () => {
     const bot = await Effect.runPromise(Effect.provide(
       Effect.gen(function* () {
-        const { comments: { slack } } = yield* readWatches(CONFIG_PATH);
+        const { comments: { slack } } = yield* readWatchSettings(CONFIG_PATH);
         return yield* replaceSlackTokens({
           client: yield* HttpClient.HttpClient, slack, file: slackTokenFile(watchOptions.home, slack),
-          tokens, restart: async () => restartWatch(await currentWatch),
+          tokens, restart: async () => restartWatches(await currentWatch),
         });
       }),
       FetchHttpClient.layer,
@@ -548,13 +557,13 @@ function setDiscordBotToken(token: string): void {
   console.log(`discord: kept the bot token from the dashboard in ${discordTokenFile}`);
   void reportDiscordBot().catch((cause) => console.error(`discord: the bot could not be checked: ${describeError(cause)}`));
   // The watch reads which bot it is as it starts.
-  edited = edited.then(async () => restartWatch(await currentWatch)).catch((cause) => console.error(`discord: the comment watch did not restart: ${describeError(cause)}`));
+  edited = edited.then(async () => restartWatches(await currentWatch)).catch((cause) => console.error(`discord: the comment watch did not restart: ${describeError(cause)}`));
 }
 
 /** What it is watching, for the CLI and its completion. */
 function watching(reply: Reply): void {
-  useWatch((watch) => watch.watching()).then(
-    (found) => reply.send({ type: "watching", watching: found }),
+  useWatch(async (watch) => ({ comments: await watch.watching(), prWatch: (await currentPrWatch).watching() })).then(
+    (found) => reply.send({ type: "watching", ...found }),
     (cause) => reply.send({ type: "error", message: "what is watched could not be read: " + describeError(cause) }),
   );
 }
@@ -962,14 +971,19 @@ startSkillRefinement({
   console.error(`skill refinement: ${refinement.notRunning}`);
   void reportRefinement();
 });
-startWatch();
-// startCommentWatch validates both watches before polling. A bad watch must leave sync and upgrades running.
+startWatches();
+// Each watch validates its settings before polling. A bad one must leave the other, sync and upgrades running.
 void currentWatch.then(async (watch) => {
   if (watch.notWatching !== null && (await watch.watching()).state === "not watching") {
     console.error(`comment watch: ${CONFIG_PATH}: ${watch.notWatching}`);
   } else {
     console.log("comment watch: " + (watch.notWatching ?? "watching"));
   }
+});
+void currentPrWatch.then((prWatch) => {
+  const found = prWatch.watching();
+  if (found.state === "not watching") console.error(`PR Watch: ${CONFIG_PATH}: ${found.reason}`);
+  else console.log(`PR Watch: ${found.state}`);
 });
 const savedToken = loadToken();
 if (savedToken !== undefined) resume(savedToken);

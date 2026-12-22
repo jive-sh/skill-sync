@@ -1,10 +1,10 @@
 import { Effect, Result } from 'effect';
 import type { HttpClient } from 'effect/http';
 import fs from 'node:fs';
-import type { SlackBot, SlackTokens } from '../../../wire';
+import type { SlackBot, SlackTokens } from '../wire';
 import { SlackApi } from './api';
 import { saveSlackTokens } from './credentials';
-import type { SlackApp } from './settings';
+import type { SlackApp } from './app';
 
 /** Only identity or a safe failure description can leave the machine. */
 export function* slackBotOf(input: { client: HttpClient.HttpClient; slack?: SlackApp | undefined } & ({ tokenFile: string } | { tokens: SlackTokens })): Effect.fn.Return<SlackBot> {

@@ -3,32 +3,32 @@ import { Effect } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { workflowDirectory } from '../workflows';
-import type { GitHub, Pull } from '../pr-watch/github';
-import { delivery, defineReviewWatch } from '../pr-watch/service';
-import { prSettings } from '../pr-watch/settings';
-import * as harness from '../slack-harness';
-import { authorizedOrigin } from './approval';
-import { ACKNOWLEDGEMENT } from './protocol';
-import { FakeJev } from './fakes/fake-jev.test';
-import { FakeT3 } from './fakes/fake-t3.test';
-import { FakeWriter, refinementIntake } from './fakes/fake-writer.test';
-import { FIND_EVERY_SECONDS, makeCommentWatch } from './service';
-import { SlackApi } from './source/slack-channel/api';
-import { CHANNEL, FakeSlack, MENTION, tokens } from './source/slack-channel/fake-slack.test';
-import { DELIVER_WORKFLOW } from './workflow/deliver';
-import { FIND_WORKFLOW } from './workflow/find';
-import { POST_WORKFLOW } from './workflow/post';
+import { workflowDirectory } from './workflows';
+import type { GitHub, Pull } from './pr-watch/github';
+import { hostReviews } from './pr-watch/host';
+import { delivery, defineReviewWatch } from './pr-watch/service';
+import { prSettings } from './pr-watch/settings';
+import * as harness from './slack-harness';
+import { authorizedOrigin } from './comment-watch/approval';
+import { ACKNOWLEDGEMENT } from './comment-watch/protocol';
+import { FakeJev } from './comment-watch/fakes/fake-jev.test';
+import { FakeT3 } from './comment-watch/fakes/fake-t3.test';
+import { FakeWriter, refinementIntake } from './comment-watch/fakes/fake-writer.test';
+import { FIND_EVERY_SECONDS, makeCommentWatch } from './comment-watch/service';
+import { SlackApi } from './slack/api';
+import { CHANNEL, FakeSlack, MENTION, tokens } from './comment-watch/source/slack-channel/fake-slack.test';
+import { DELIVER_WORKFLOW } from './comment-watch/workflow/deliver';
+import { FIND_WORKFLOW } from './comment-watch/workflow/find';
+import { POST_WORKFLOW } from './comment-watch/workflow/post';
 
 const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
 const settings = prSettings({
-  harnesses: { reviewer },
   pullRequestWatch: { rules: [{
     id: 'direct', organization: 'acme', needsMyReview: true, onFirstRun: 'recordExisting',
     destination: 'reviews', brief: { skill: 'pr-brief', harness: 'reviewer' },
   }] },
-}, { tag: 'clanker', sources: channels });
+}, { channels, harnesses: { reviewer } });
 
 function pull(number: number): Pull {
   return {
@@ -84,22 +84,23 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const api = new SlackApi({ client: slack.client(), tokens, now: () => clock += 5000 });
     const io = delivery({ home, settings, transport: { send }, slack: api });
     const sources = [slack.source(join(home, 'tokens'), 'project', channels)];
+    // As the daemon runs them: each on its own engine and records, joined only by the workflow directory.
+    const host = hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport: { send }, client: slack.client(), platform }, {
+      gh,
+      io: { ...io, openThread: async job => {
+        if (delayed && job.pr.url === first.url) await delayed.promise;
+        return io.openThread(job);
+      } },
+    }));
+    const prs = host.reviews;
     const watch = makeCommentWatch({
       folder: home, sources, told,
       channelHarnesses: { home, sources: channels, harnesses: settings.harnesses },
-      makeReviews: platform => defineReviewWatch({ home, settings, transport: { send }, client: slack.client(), platform }, {
-        gh,
-        io: { ...io, openThread: async job => {
-          if (delayed && job.pr.url === first.url) await delayed.promise;
-          return io.openThread(job);
-        } },
-      }),
       tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
       handOverFeedback: refinementIntake(join(home, 'refinement')).handOver,
     });
-    const prs = watch.reviews!;
     const authorize = (approval: string) => authorizedOrigin(watch.store, sources, approval);
-    const directory = workflowDirectory('K'.repeat(43), [{ platform: watch.platform, events: prs.events }], authorize);
+    const directory = workflowDirectory('K'.repeat(43), [{ platform: watch.platform, events: [] }, { platform: host.platform, events: prs.events }], authorize);
     const idle = async (workflow: string) => {
       const deadline = Date.now() + 10_000;
       while (await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow))) {
@@ -120,7 +121,10 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       await watch.post();
       await idle(POST_WORKFLOW);
     };
-    return { prs, watch, directory, authorize, turn, post, stop: watch.stop };
+    return { prs, watch, directory, authorize, turn, post, async stop() {
+      await watch.stop();
+      await host.stop();
+    } };
   };
 
   let active!: ReturnType<typeof start>;

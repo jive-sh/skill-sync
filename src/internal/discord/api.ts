@@ -5,13 +5,12 @@
  */
 import { Effect, Option, pipe, Schema } from 'effect';
 import type { HttpClient } from 'effect/http';
-import type { UploadedImage } from '../../images';
-import { keyOf } from '../../key';
-import { ACKNOWLEDGEMENT, AGENT_PREFIX } from '../../protocol';
+import type { UploadedImage } from '../reply-images';
+import { keyOf } from '../key';
 import { HttpApi } from '../http-api';
-import { SignInExpired, type SourceFailure } from '../interface';
+import { SignInExpired, type SourceFailure } from '../service-failures';
 import { FileSignIn } from '../sign-in';
-import { version } from '../../../../../package.json';
+import { version } from '../../../package.json';
 
 export const SERVICE = 'Discord';
 const ORIGIN = 'https://discord.com';
@@ -171,7 +170,7 @@ export class DiscordApi {
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
       body: { content: input.content, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [], ...(input.mention ? { users: [input.mention] } : {}) },
         ...(input.nonce === undefined ? {} : { nonce: input.nonce, enforce_nonce: true }) },
-      // A retry of a settlement notice needs to check that the thread is still active.
+      // Who gives a nonce tries again itself, after checking what landed.
       retry: input.nonce === undefined,
     }, Message));
     return body;
@@ -228,10 +227,9 @@ export class DiscordApi {
     return yield* this.mapped(this.api.upload(BASE + '/channels/' + input.channel + '/messages', form, Message));
   }
 
-  *reply(input: { readonly channel: string; readonly to: string; readonly content: string }): Effect.fn.Return<Message, SourceFailure> {
-    // Discord deduplicates a nonce for a few minutes. Post reply also reconciles by target and text after longer outages.
-    const lifecycle = input.content === `${AGENT_PREFIX} ${ACKNOWLEDGEMENT}` || input.content.startsWith(`${AGENT_PREFIX} - Done in `);
-    const nonce = lifecycle ? { nonce: keyOf({ of: input.to, id: input.content }), enforce_nonce: true } : {};
+  /** Discord deduplicates a nonce for a few minutes. */
+  *reply(input: { readonly channel: string; readonly to: string; readonly content: string; readonly nonce?: string }): Effect.fn.Return<Message, SourceFailure> {
+    const nonce = input.nonce === undefined ? {} : { nonce: input.nonce, enforce_nonce: true };
     const { body } = yield* this.mapped(this.api.send({
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
       body: { ...nonce, content: input.content, flags: SUPPRESS_EMBEDS, message_reference: { message_id: input.to, fail_if_not_exists: true }, allowed_mentions: { parse: [], replied_user: true } },

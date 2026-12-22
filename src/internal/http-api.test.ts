@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect, Result, Schema } from 'effect';
-import { FakeService, FakeSignIn } from '../fakes/fake-fetch.test';
+import { FakeService, FakeSignIn } from './fakes/fake-fetch.test';
 import { failureOf, HttpApi, limitWaitSeconds } from './http-api';
 
 const ORIGIN = 'https://api.example.invalid';

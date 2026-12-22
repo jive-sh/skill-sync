@@ -2,8 +2,8 @@ import { afterEach, expect, mock, spyOn, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SlackApi } from '../comment-watch/source/slack-channel/api';
-import { CHANNEL, FakeSlack, tokens } from '../comment-watch/source/slack-channel/fake-slack.test';
+import { SlackApi } from '../slack/api';
+import { CHANNEL, FakeSlack, tokens } from '../slack/fake-slack.test';
 import { makePrWatch } from './engine';
 import type { GitHub, Pull } from './github';
 import { delivery, reviewScans } from './service';
@@ -12,13 +12,12 @@ import * as harness from '../slack-harness';
 
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
 const settings = prSettings({
-  harnesses: { reviewer },
   pullRequestWatch: { rules: [{
     id: 'direct', organization: 'acme', needsMyReview: true, onFirstRun: 'recordExisting',
     destination: 'reviews', brief: { skill: 'pr-brief', harness: 'reviewer' },
   }] },
 }, {
-  tag: 'clanker', sources: [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project' }],
+  channels: [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project' }], harnesses: { reviewer },
 });
 
 function pull(number: number): Pull {

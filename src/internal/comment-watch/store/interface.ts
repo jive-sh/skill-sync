@@ -125,9 +125,37 @@ type Taken = Pick<ICommentSource, 'id' | 'settings'>;
 export interface KeptSignal extends SettleSignal {
   readonly source: string;
   readonly again: boolean;
+  /** Its source has confirmed a change towards settling the discussion already (`ISettlements.advance`). */
+  readonly begun: boolean;
 }
 
+/** What the watch says in a discussion about settling it: that it is being resolved, or which permission is missing. */
+export type SettlementNotice = 'resolving' | 'missing permission';
+
+/** A notice about settling a discussion: its last try, with the posts of the same words there before it, and what became of it. */
+export interface KeptNotice {
+  readonly maybeTried: Option.Option<{ readonly thereBefore: ReadonlyArray<string>; readonly at: number }>;
+  readonly maybePosted: Option.Option<{ readonly post: string; readonly url: string }>;
+  readonly maybeRefused: Option.Option<string>;
+}
+
+interface NoticeOf { readonly key: string; readonly notice: SettlementNotice }
+
 export interface ISettlements {
+  /** What became so far of a notice about a signal, which is posted once per signal. */
+  noticeOf(input: NoticeOf): Effect.fn.Return<KeptNotice, WatchStoreError>;
+  /** Kept before a notice is sent, so one whose answer is lost is found again instead of posted twice. */
+  recordNoticeTried(input: NoticeOf & { readonly thereBefore: ReadonlyArray<string>; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
+  /** The last try of a notice certainly posted nothing. */
+  recordNoticeNotPosted(input: NoticeOf): Effect.fn.Return<void, WatchStoreError>;
+  recordNoticePosted(input: NoticeOf & { readonly post: string; readonly url: string }): Effect.fn.Return<void, WatchStoreError>;
+  /** The service will not take a notice: it is never tried again. */
+  recordNoticeRefused(input: NoticeOf & { readonly why: string }): Effect.fn.Return<void, WatchStoreError>;
+  /**
+   * What became of an earlier signal of the discussion that was left open for a missing permission after this one was found:
+   * its notice answers both. None for a signal found since, which tries again.
+   */
+  leftOpenWith(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /** Unfinished signals, oldest first. Providing the watch clock excludes signals still waiting. */
   pending(now?: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** Recheck the due time on replay, even when a previous run picked this key before the wait began. */

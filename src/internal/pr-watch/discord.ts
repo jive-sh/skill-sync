@@ -1,9 +1,9 @@
 import { Effect, Option } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
-import { keyOf } from '../comment-watch/key';
-import { DiscordApi, PAGE, type Channel, type Message } from '../comment-watch/source/discord-channel/api';
-import { splitForDiscord, threadNameOf } from '../comment-watch/source/discord-channel/messages';
-import { botTokenFile } from '../comment-watch/source/discord-channel/settings';
+import { keyOf } from '../key';
+import { DiscordApi, PAGE, type Channel, type Message } from '../discord/api';
+import { splitForDiscord, threadNameOf } from '../discord/text';
+import { botTokenFile } from '../discord/token-file';
 import type { Pr } from './github';
 
 interface Destination {

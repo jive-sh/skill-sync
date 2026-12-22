@@ -7,6 +7,7 @@ import type { FlagChange, ShownFlag } from "../comment-watch/flags/interface";
 import type { WatchChange } from "../comment-watch/settings";
 import type { ChangedFlag, Replied } from "../comment-watch/service";
 import type { Watching } from "../comment-watch/watching";
+import type { PrWatching } from "../pr-watch/watching";
 import type { ListedSkill } from "../wire";
 import { DaemonControl, type AddedSkill, type DaemonError, type IDaemonControl } from "./interface";
 
@@ -41,10 +42,10 @@ class DaemonControlImpl implements IDaemonControl {
     return event.id;
   }
 
-  *watching(): Effect.fn.Return<Watching, DaemonError> {
+  *watching(): Effect.fn.Return<{ readonly comments: Watching; readonly prWatch: PrWatching }, DaemonError> {
     const event = yield* finalEvent({ type: "watching" });
     if (event.type !== "watching") return yield* unexpected(event);
-    return event.watching;
+    return { comments: event.comments, prWatch: event.prWatch };
   }
 
   *changeWatch(change: WatchChange) {

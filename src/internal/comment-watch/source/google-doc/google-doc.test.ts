@@ -4,7 +4,7 @@
  */
 import { expect, test } from 'bun:test';
 import { Effect, Option, Result } from 'effect';
-import { FakeSignIn } from '../../fakes/fake-fetch.test';
+import { FakeSignIn } from '../../../fakes/fake-fetch.test';
 import type { FakeGoogleDoc } from '../../fakes/fake-docs.test';
 import { docPlace, TAG } from '../../fakes/places.test';
 import { keyOf } from '../../key';
@@ -557,6 +557,25 @@ test('a COMPLETE, whoever gives it, resolves the comment once with no Done, the 
   expect(thread.replies.filter((p) => p.commentAction === 'RESOLVE')).toHaveLength(1);
   // A resolved comment still gives its signal, the same one: the watch knows it settled after a restart too.
   expect((await read()).settles.map((signal) => signal.key)).toEqual(settles.map((signal) => signal.key));
+});
+
+test('a comment this account may not resolve stays open, naming the access it needs, and takes no notice once it is resolved', async () => {
+  const { doc } = docPlace();
+  const source = on(doc, 't.1');
+  const read = reader(source);
+  await read();
+  const thread = doc.comment({ tab: 't.1', text: '@clanker rename it' });
+  doc.replyTo(thread, { text: 'clanker COMPLETE' });
+  const [signal] = (await read()).settles;
+  const place = () => Effect.runPromise(Effect.gen(() => source.noticePlace!(signal!)));
+  expect(await place()).toEqual(Option.some({ ref: signal!.ref, opening: null }));
+  doc.faults.push({ on: (r) => r.method === 'POST', does: { answer: () => Response.json({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'The caller does not have permission' } }, { status: 403 }) } });
+  expect(await settle(source, signal!)).toEqual({ missing: {
+    permission: 'Editor access to this Doc for the account posting this', grant: 'have the Doc’s owner click Share and set that account to Editor',
+  } });
+  expect(thread.status).not.toBe('RESOLVED');
+  expect(await settle(source, signal!)).toEqual({ settled: 'resolved the comment' });
+  expect(await place()).toEqual(Option.none());
 });
 
 test('a question after the Done holds no COMPLETE back: the comment is resolved', async () => {

@@ -7,6 +7,7 @@ import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
 import type { WatchChange } from "./comment-watch/settings";
 import type { ChangedFlag, Replied } from "./comment-watch/service";
 import type { Watching } from "./comment-watch/watching";
+import type { PrWatching } from "./pr-watch/watching";
 import type { ListedSkill } from "./wire";
 
 /**
@@ -28,7 +29,7 @@ export type ControlRequest =
   | { readonly type: "add"; readonly skill: string }
   /** Hands one feedback item to this machine's skill refinement workflow: a few words naming it, and its text. */
   | { readonly type: "feedback"; readonly slug: string; readonly text: string }
-  /** What the daemon is watching for comments, as its own reads found it. */
+  /** What the daemon is watching for comments and pull requests, as its own reads found it. */
   | { readonly type: "watching" }
   | { readonly type: "listWatchDocs" }
   | { readonly type: "readWatchDoc"; readonly document: string }
@@ -60,7 +61,7 @@ export type ControlEvent =
   }
   /** The item is in the workflow's intake, under this id. */
   | { readonly type: "feedbackAdded"; readonly id: string }
-  | { readonly type: "watching"; readonly watching: Watching }
+  | { readonly type: "watching"; readonly comments: Watching; readonly prWatch: PrWatching }
   | { readonly type: "watchDocs"; readonly docs: ReadonlyArray<DriveDoc> }
   | { readonly type: "watchDocRead"; readonly doc: ReadableDoc }
   | { readonly type: "watchChanged"; readonly changed: boolean; readonly unavailable: string | null }

@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Option, Schema } from 'effect';
-import { FakeService } from '../../fakes/fake-fetch.test';
+import { FakeService } from '../fakes/fake-fetch.test';
 import { BOT_PERMISSIONS, DISCORD_PERMISSION } from './permissions';
 
 const documented = (file: string): { readonly path: string; readonly json: any; readonly status?: number; readonly headers?: Record<string, string> } =>

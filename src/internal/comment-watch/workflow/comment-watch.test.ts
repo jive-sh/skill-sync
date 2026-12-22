@@ -25,7 +25,7 @@ import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
 import type { ICommentSource } from '../source/interface';
 import { KEPT_OPEN } from '../source/kept-open';
-import { postedFiles, postedText } from '../source/slack-channel/api';
+import { postedFiles, postedText } from '../../slack/api';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
 import type { HandOverFeedback } from './feedback';

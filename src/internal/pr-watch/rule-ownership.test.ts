@@ -3,7 +3,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { keyOf } from '../comment-watch/key';
+import { keyOf } from '../key';
 import { makePrWatch, type Callbacks } from './engine';
 import type { GitHub, Pull } from './github';
 import type { Rule } from './settings';

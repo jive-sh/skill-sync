@@ -1,5 +1,5 @@
 /** Google's Docs API over one Doc, as its published schema (v1, revision 20261118) describes it. Every name here is made up. */
-import { FakeService } from './fake-fetch.test';
+import { FakeService } from '../../fakes/fake-fetch.test';
 
 interface FakePost { postId: string; content?: string; deleted?: boolean; author?: { displayName: string; me: boolean }; commentAction?: string }
 export interface FakeThread { commentId: string; anchorId?: string; headPost: FakePost; replies: FakePost[]; plainTextQuote?: string; status?: 'OPEN' | 'RESOLVED' }

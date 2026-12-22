@@ -4,16 +4,16 @@ import { Effect, Option } from 'effect';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { FakeService, FakeSignIn } from './fakes/fake-fetch.test';
+import { FakeService, FakeSignIn } from '../fakes/fake-fetch.test';
 import { HttpApi } from './source/http-api';
 import { repositoryImages } from './source/github-pull-requests/images';
 import { t3Only } from './fakes/fake-t3.test';
 import { heldIn } from './held';
-import { markdownImage, parseImageDraft, unavailableImages, type ImageProvider } from './images';
+import { markdownImage, parseImageDraft, unavailableImages, type ImageProvider, type ImageReceipt } from './images';
 import { handOver } from './replies';
 import { ServiceUnavailable, type ICommentSource, type SourceEvent, type ThreadPost } from './source/interface';
 import { attachmentImage, storageImages, textToStorage } from './source/confluence-page/storage-text';
-import { postedFiles, postedText } from './source/slack-channel/api';
+import { postedFiles, postedText } from '../slack/api';
 import { keptOpen } from './source/kept-open';
 import { untitled } from './source/untitled';
 import { SqliteCommentStore } from './store/impl';
@@ -165,7 +165,7 @@ test('GitHub links only matching bytes on the same repository and never uploads 
   const provider = repositoryImages(new HttpApi({ client: service.client(), origin, service: 'GitHub', headers: {},
     signIn: new FakeSignIn(), scheme: 'Bearer' }), 'team/private');
   const image = { bytes: png, after: 1, path: 'local/gate.png', name: 'gate.png', digest: 'digest', mime: 'image/png', alt: 'Gate' };
-  const receipt = { previous: null, *save() {} };
+  const receipt: ImageReceipt<never> = { previous: null, *save() {} };
   const remote = await Effect.runPromise(Effect.gen(() => provider.upload(image, receipt)));
   expect(remote).toBe('https://github.com/team/private/blob/' + head + '/a%20%28b%29.png?raw=true');
   await Effect.runPromise(Effect.gen(() => provider.verify({ ...image, remote })));

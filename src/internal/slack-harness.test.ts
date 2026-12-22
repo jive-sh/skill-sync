@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
-import { SlackApi } from './comment-watch/source/slack-channel/api';
-import { saveSlackTokens } from './comment-watch/source/slack-channel/credentials';
-import { slackTokenFile } from './comment-watch/source/slack-channel/settings';
-import { CHANNEL, FakeSlack, tokens } from './comment-watch/source/slack-channel/fake-slack.test';
+import { SlackApi } from './slack/api';
+import { saveSlackTokens } from './slack/credentials';
+import { slackTokenFile } from './slack/app';
+import { CHANNEL, FakeSlack, tokens } from './slack/fake-slack.test';
 import { runSlackHarness, type SlackHarnessSettings } from './slack-harness';
 
 const run = <A, E>(fn: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(fn));

@@ -14,7 +14,8 @@ import { isAgents, isForTheAgent } from '../../protocol';
 import { settleSignals } from '../../settlement';
 import { newestPlan, readConversation, VERDICT_KIND, type Reaction, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
-import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost } from '../interface';
+import { missingWhereForbidden } from '../forbidden';
 import { KEPT_OPEN, keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
 import { ConfluenceApi, SERVICE } from './api';
@@ -213,11 +214,20 @@ export class ConfluencePageSource implements ICommentSource {
     if (thread.resolved) return { settled: 'the inline comment was resolved already' };
     if (ref.location === 'footer') return yield* keptOpen.settle(signal);
     if (isDraft(meta)) return { settled: `${KEPT_OPEN}: the page is an unpublished draft, whose inline comments this watch does not resolve` };
-    yield* this.api.send({
+    const maybeMissing = yield* missingWhereForbidden(() => this.api.send({
       method: 'PUT', path: `/wiki/api/v2/inline-comments/${encodeURIComponent(ref.root)}`,
       maybeBody: Option.some({ version: { number: thread.rootVersion + 1 }, resolved: true }),
-    }, Created);
-    return { settled: 'resolved the inline comment' };
+    }, Created), {
+      permission: 'permission to comment on content in this space for the account posting this',
+      grant: 'have a space admin open the space’s settings, select Users and give that account a role that can comment on content',
+    });
+    return Option.isSome(maybeMissing) ? { missing: maybeMissing.value } : { settled: 'resolved the inline comment' };
+  }
+
+  /** The comment's own thread, but where it is resolved: a reply would add to a closed one. */
+  *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
+    const { thread } = yield* this.threadOf(signal);
+    return thread.resolved ? Option.none() : Option.some({ ref: signal.ref, opening: null });
   }
 
   *images(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {

@@ -2,7 +2,7 @@
 import { Schema, type Effect } from 'effect';
 import { verdictOfEmoji } from '../../verdicts';
 import type { SourceFailure } from '../interface';
-import { compareSnowflakes, PAGE, type DiscordApi, type Message, type User } from './api';
+import { compareSnowflakes, PAGE, type DiscordApi, type Message, type User } from '../../../discord/api';
 import { isWritten } from './messages';
 
 const History = Schema.Struct({

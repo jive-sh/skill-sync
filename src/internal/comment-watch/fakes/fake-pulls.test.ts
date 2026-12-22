@@ -1,5 +1,5 @@
 /** GitHub's GraphQL and REST APIs over some repositories, as its documentation (version 2026-03-10) describes them. Every name here is made up. */
-import { FakeService } from './fake-fetch.test';
+import { FakeService } from '../../fakes/fake-fetch.test';
 
 interface Reaction { readonly id: string; readonly content: string; readonly user: string; readonly at: number }
 interface Note { id: number; kind: 'conversation' | 'line' | 'review'; pull: number; user: string; body: string; at: number; thread: number | undefined; review: number | undefined; pending: boolean; reactions: Reaction[] }

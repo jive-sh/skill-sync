@@ -1,14 +1,17 @@
-/** Slack Web API. Channel discovery and all writes use the bot. Only conversations.replies uses the user's history access. */
+/**
+ * Slack Web API. The bot discovers channels and makes every write but one: chat.delete takes the token of whoever may delete the message,
+ * the bot for its own and the user for anyone else's. The user's token also reads thread history.
+ */
 import { createHash } from 'node:crypto';
 import { Effect, Option, Schema, pipe } from 'effect';
 import type { HttpClient } from 'effect/http';
-import { isSlackTokens, type SlackTokens } from '../../../wire';
-import { positioned, type ImageProvider, type UploadedImage } from '../../images';
-import { HttpApi } from '../http-api';
-import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../interface';
+import { isSlackTokens, type SlackTokens } from '../wire';
+import { positioned, type ImageProvider, type UploadedImage } from '../reply-images';
+import { HttpApi, type Answer } from '../http-api';
+import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../service-failures';
 import { INVALID_TOKENS, readSlackTokens } from './credentials';
 import { commentBlock, commentText } from './format';
-import { ChannelId, type SlackApp } from './settings';
+import { ChannelId, type SlackApp } from './app';
 
 const ORIGIN = 'https://slack.com';
 const Failure = Schema.Struct({ ok: Schema.Literal(false), error: Schema.String });
@@ -53,6 +56,7 @@ const Page = Schema.Struct({
 });
 const ReactionList = Schema.Struct({ ...Success, message: Schema.Struct({ reactions: Schema.optionalKey(Reactions) }) });
 const User = Schema.Struct({ ...Success, user: Schema.Struct({ is_bot: Schema.Boolean, is_app_user: Schema.optionalKey(Schema.Boolean) }) });
+const Role = Schema.Struct({ ...Success, user: Schema.Struct({ is_admin: Schema.optionalKey(Schema.Boolean), is_owner: Schema.optionalKey(Schema.Boolean) }) });
 const Posted = Schema.Struct({ ...Success, channel: ChannelId, ts: Timestamp });
 const RequestPosted = Schema.Struct({ ...Posted.fields, message: Schema.optionalKey(Message) });
 
@@ -80,7 +84,18 @@ const decodeBrief = Schema.decodeUnknownOption(Schema.NonEmptyArray(Schema.Struc
 })));
 
 export interface Bot { readonly id: string; readonly botId: string; readonly team: string; readonly name: string; readonly origin: string }
+/** Whether the bot posted a message. */
+export const mine = (input: { message: Message; bot: Bot }) =>
+  input.message.user === input.bot.id || input.message.bot_id === input.bot.botId;
+
 export interface Location { readonly channel: string; readonly message: string }
+
+/** What the user's token may delete: its own messages where it has the scope, and anyone's where its account runs the workspace. */
+export interface DeletionRights {
+  readonly account: { readonly id: string; readonly name: string };
+  readonly hasScope: boolean;
+  readonly isAdmin: boolean;
+}
 const refused = (reason: string, status: number | null = null) => new Refused({ service: 'Slack', reason, plain: reason, status });
 const unavailable = (reason: string) => new ServiceUnavailable({ service: 'Slack', reason, plain: reason });
 const expired = (reason: string) => new SignInExpired({ service: 'Slack', reason, plain: reason });
@@ -92,6 +107,9 @@ const failure = (method: string, code: string): SourceFailure => {
   }
   if (method.startsWith('files.') && ['missing_scope', 'no_permission', 'access_denied'].includes(code)) {
     return refused('Slack image replies need files:write and files:read on the bot.');
+  }
+  if (method === 'chat.delete' && ['missing_scope', 'not_allowed_token_type', 'no_permission', 'access_denied', 'cant_delete_message'].includes(code)) {
+    return refused(`Slack doesn't let this account delete the message (${code})`, 403);
   }
   if (method === 'files.info' && code === 'file_not_found') return refused('Slack has not confirmed the file.', 404);
   if (['missing_scope', 'not_allowed_token_type', 'no_permission', 'access_denied'].includes(code)) {
@@ -142,6 +160,8 @@ interface Call<A> {
   readonly body?: object;
   readonly userHistory?: string;
   readonly writeTo?: string;
+  /** Whose token the call is made with; the bot's unless it says so. */
+  readonly as?: 'bot' | 'user';
 }
 
 export class SlackApi {
@@ -221,7 +241,7 @@ export class SlackApi {
     let cursor = '';
     do {
       const page = yield* this.call({ method: 'conversations.replies', userHistory: input.channel, schema: Page,
-        query: { channel: input.channel, ts: input.root, limit: '100', ...(cursor ? { cursor } : {}) } });
+        as: 'user', query: { channel: input.channel, ts: input.root, limit: '100', ...(cursor ? { cursor } : {}) } });
       for (const message of page.messages) messages.set(message.ts, message);
       cursor = page.response_metadata?.next_cursor ?? '';
       if (seen.has(cursor) || (!cursor && page.has_more)) return yield* Effect.fail(unavailable('Slack returned an incomplete thread'));
@@ -274,6 +294,32 @@ export class SlackApi {
   *eyes(input: Location & { show: boolean }): Effect.fn.Return<void, SourceFailure> {
     yield* this.call({ method: input.show ? 'reactions.add' : 'reactions.remove', writeTo: input.channel, schema: Schema.Struct(Success),
       body: { channel: input.channel, timestamp: input.message, name: 'eyes' } });
+  }
+
+  /** Where the app's scopes are set. */
+  get scopesPage(): string {
+    return this.input.slack ? `https://api.slack.com/apps/${this.input.slack.appId}/oauth` : 'https://api.slack.com/apps';
+  }
+
+  /** Slack names a token's scopes in the headers of every answer to it. Where it names none, the deletion itself says. */
+  *deletionRights(): Effect.fn.Return<DeletionRights, SourceFailure> {
+    yield* this.identity();
+    const { data: me, headers } = yield* this.answered({ method: 'auth.test', body: {}, schema: Identity, api: this.signedIn!.user });
+    const { user } = yield* this.call({ method: 'users.info', query: { user: me.user_id }, schema: Role });
+    const scopes = headers['x-oauth-scopes']?.split(',').map((scope) => scope.trim());
+    return {
+      account: { id: me.user_id, name: me.user },
+      hasScope: scopes === undefined || scopes.includes('chat:write'),
+      isAdmin: user.is_admin === true || user.is_owner === true,
+    };
+  }
+
+  /** Deletes a message for good; one already gone is no failure. The bot may delete only its own, and the user what it could in Slack. */
+  *remove(input: Location & { readonly as: 'bot' | 'user' }): Effect.fn.Return<void, SourceFailure> {
+    yield* pipe(
+      Effect.gen(() => this.call({ method: 'chat.delete', writeTo: input.channel, as: input.as, schema: Schema.Struct(Success), body: { channel: input.channel, ts: input.message } })),
+      Effect.catchTag('Refused', (e) => e.status === 404 ? Effect.void : Effect.fail(e)),
+    );
   }
 
   images(channel: string): ImageProvider {
@@ -439,10 +485,14 @@ export class SlackApi {
 
   private *call<A>(input: Call<A>): Effect.fn.Return<A, SourceFailure> {
     yield* this.identity();
-    return yield* this.request({ ...input, api: input.userHistory ? this.signedIn!.user : this.signedIn!.bot });
+    return yield* this.request({ ...input, api: input.as === 'user' ? this.signedIn!.user : this.signedIn!.bot });
   }
 
-  private *request<A>({ api, method, body, query, schema, userHistory, writeTo }: Call<A> & { api: HttpApi }): Effect.fn.Return<A, SourceFailure> {
+  private *request<A>(input: Call<A> & { api: HttpApi }): Effect.fn.Return<A, SourceFailure> {
+    return (yield* this.answered(input)).data;
+  }
+
+  private *answered<A>({ api, method, body, query, schema, userHistory, writeTo }: Call<A> & { api: HttpApi }): Effect.fn.Return<{ readonly data: A; readonly headers: Answer<A>['headers'] }, SourceFailure> {
     const path = '/api/' + method;
     const url = ORIGIN + path;
     // One installation per daemon. Pace Tier 3 reads and channel posts, even when Find and Post overlap.
@@ -467,10 +517,10 @@ export class SlackApi {
     const data = answer.body;
     if (Schema.is(Failure)(data)) {
       if ((method === 'reactions.add' && data.error === 'already_reacted') || (method === 'reactions.remove' && data.error === 'no_reaction')) {
-        return yield* Effect.orDie(Schema.decodeUnknownEffect(schema)({ ok: true }));
+        return { data: yield* Effect.orDie(Schema.decodeUnknownEffect(schema)({ ok: true })), headers: answer.headers };
       }
       return yield* Effect.fail(failure(method, data.error));
     }
-    return data;
+    return { data, headers: answer.headers };
   }
 }

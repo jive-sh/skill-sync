@@ -2,6 +2,8 @@ import {
   applyEdits, createScanner, findNodeAtLocation, getNodeValue, modify, parseTree,
   printParseErrorCode, type JSONPath, type Node, type ParseError,
 } from 'jsonc-parser';
+import { Effect, Schema } from 'effect';
+import fs from 'node:fs';
 
 /** jsonc-parser recovers partial data on syntax errors. Never use that data to configure or update a machine. */
 function tree(text: string): Node {
@@ -17,6 +19,13 @@ function tree(text: string): Node {
 }
 
 export const parseSettings = (text: string): unknown => getNodeValue(tree(text));
+
+const SettingsFile = Schema.Record(Schema.String, Schema.Unknown);
+/** The machine settings file as it is now; nothing where there is none. */
+export const readMachineSettings = (file: string): Effect.Effect<Record<string, unknown>, string> => Effect.try({
+  try: () => Schema.decodeUnknownSync(SettingsFile)(fs.existsSync(file) ? parseSettings(fs.readFileSync(file, 'utf8')) : {}),
+  catch: (cause) => String(cause),
+});
 
 const object = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);

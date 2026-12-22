@@ -3,16 +3,8 @@
  * Router" thread of its T3 project. A pull request's comments are for that pull request's own thread, which its project's
  * Comment Router passes them to. Pure.
  */
+import type { Route } from '../comment-router';
 import type { Target } from './source/interface';
-
-/** The thread a delivery is for, in its project. */
-export type RouteThread = { readonly kind: 'comment router' } | { readonly kind: 'pull request'; readonly url: string };
-
-/** A delivery's project, and the thread there it is for. */
-export interface Route {
-  readonly project: string;
-  readonly thread: RouteThread;
-}
 
 /** `owner/name` of a pull request's link, as GitHub compares names: whatever their case. */
 const repositoryOf = (url: string): string | undefined => /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/\d+/.exec(url)?.[1]?.toLowerCase();

@@ -3,9 +3,10 @@ import { Effect, Result } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { changeSettings, readWatches } from '../comment-watch/settings';
+import { readWatchSettings } from './comment-watch/settings';
+import { changeWatchSettings, readPrSettings } from './watch-settings';
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-watch-settings-'));
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'watch-settings-'));
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 let sequence = 0;
 function save(text: string) {
@@ -13,6 +14,8 @@ function save(text: string) {
   fs.writeFileSync(file, text);
   return file;
 }
+/** Both watches' settings from one file, each read as the daemon reads it. */
+const readBoth = (file: string) => Effect.all({ watch: readWatchSettings(file), prs: readPrSettings(file) });
 function failure<A>(effect: Effect.Effect<A, string>) {
   const result = Effect.runSync(Effect.result(effect));
   if (Result.isSuccess(result)) throw new Error('Expected invalid settings');
@@ -52,7 +55,7 @@ const config = `{
 }`;
 
 test('startup resolves both destinations and a named Slack thread in JSONC', () => {
-  const { comments, prs } = Effect.runSync(readWatches(save(config)));
+  const { watch: { comments }, prs } = Effect.runSync(readBoth(save(config)));
   expect(comments.sources).toEqual([slack, discord]);
   expect(prs.destinations.get('reviews')).toEqual(slack);
   expect(prs.destinations.get('team')).toEqual(discord);
@@ -65,7 +68,7 @@ test('commenting out PR Watch disables it without disabling Comment Watch', () =
     "commentWatch": { "sources": [${JSON.stringify(discord)},] },
     // "pullRequestWatch": { "rules": [] },
   }`);
-  const { comments, prs } = Effect.runSync(readWatches(file));
+  const { watch: { comments }, prs } = Effect.runSync(readBoth(file));
   expect(comments.sources).toEqual([discord]);
   expect(prs.watch.rules).toEqual([]);
 });
@@ -81,9 +84,10 @@ test.each([
   { rule: { intakeChannels: ['C100'] }, error: 'destination cannot also be an intake channel' },
   { rule: { draftReview: true }, error: 'draftReview' },
   { rule: { needsTeamReviews: true }, error: 'needsTeamReviews' },
-])('startup rejects an invalid PR rule with $error', ({ rule, error }) => {
+])('startup rejects an invalid PR rule with $error, and comment watch still has its settings', ({ rule, error }) => {
   const file = save(config.replace(JSON.stringify(mine), JSON.stringify({ ...mine, ...rule })));
-  expect(failure(readWatches(file))).toContain(error);
+  expect(failure(readPrSettings(file))).toContain(error);
+  expect(Effect.runSync(readWatchSettings(file)).comments.sources).toEqual([slack, discord]);
 });
 
 test.each([
@@ -97,7 +101,7 @@ test.each([
   { change: { pullRequestWatch: { pollSeconds: 60, rules: [team, team] } }, error: 'duplicate id' },
 ])('startup rejects invalid references and definitions with $error', ({ change, error }) => {
   const file = save(JSON.stringify({ commentWatch: { sources: [discord] }, ...change }));
-  expect(failure(readWatches(file))).toContain(error);
+  expect(failure(readPrSettings(file))).toContain(error);
 });
 
 test.each([
@@ -105,7 +109,7 @@ test.each([
   { kind: 'discord-channel', channel: '123' },
 ])('validates $kind routing even without a destination id or PR rules', ({ kind, channel }) => {
   const source = { kind, channel, project: 'work' };
-  const read = (...sources: object[]) => readWatches(save(JSON.stringify({ commentWatch: { sources }, harnesses: { tag } })));
+  const read = (...sources: object[]) => readWatchSettings(save(JSON.stringify({ commentWatch: { sources }, harnesses: { tag } })));
   expect(failure(read({ ...source, harnses: 'tag' }))).toContain('harnses');
   expect(failure(read({ ...source, harness: 'constructor' }))).toContain('Unknown Comment watch harness constructor');
   expect(failure(read({ ...source, harness: 'tag' }, { ...source, harness: 't3' }))).toContain('named twice');
@@ -117,18 +121,18 @@ test.each([
   { kind: 'channel', channel: discord.channel, id: discord.id },
 ])('unwatch cannot remove a referenced $kind destination', ({ kind, channel, id }) => {
   const file = save(config);
-  expect(failure(changeSettings(file, { action: 'unwatch', kind, channel }))).toContain('destination ' + id);
+  expect(failure(changeWatchSettings(file, { action: 'unwatch', kind, channel }))).toContain('destination ' + id);
   expect(fs.readFileSync(file, 'utf8')).toBe(config);
 });
 
 test('editing an unrelated source preserves disabled lines, destinations, rules and harnesses', () => {
   const file = save(config);
-  const before = Effect.runSync(readWatches(file));
+  const before = Effect.runSync(readBoth(file));
   const channel = { kind: 'slack', channel: 'C500' };
-  expect(Effect.runSync(changeSettings(file, { ...channel, action: 'watch', project: 'work' }))).toBe(true);
-  expect(Effect.runSync(readWatches(file)).comments.sources).toHaveLength(3);
-  expect(Effect.runSync(changeSettings(file, { ...channel, action: 'unwatch' }))).toBe(true);
-  expect(Effect.runSync(readWatches(file))).toEqual(before);
+  expect(Effect.runSync(changeWatchSettings(file, { ...channel, action: 'watch', project: 'work' }))).toBe(true);
+  expect(Effect.runSync(readWatchSettings(file)).comments.sources).toHaveLength(3);
+  expect(Effect.runSync(changeWatchSettings(file, { ...channel, action: 'unwatch' }))).toBe(true);
+  expect(Effect.runSync(readBoth(file))).toEqual(before);
   const text = fs.readFileSync(file, 'utf8');
   expect(text).toContain('// { "kind": "slack-channel", "channel": "C400"');
   expect(text).toContain('/* disabled rule */');
@@ -146,7 +150,7 @@ test('commenting out optional inputs disables them and keeps the first scan quie
       "brief": { "skill": "pr-brief", "harness": "t3" },
     }] }
   }`);
-  const { prs } = Effect.runSync(readWatches(file));
+  const prs = Effect.runSync(readPrSettings(file));
   expect(prs.watch.rules[0]).toMatchObject({ needsMyReview: true, needsTeamReview: false, intakeChannels: [], onFirstRun: 'recordExisting', draftReview: false });
   expect(prs.watch.pollSeconds).toBe(60);
 });
@@ -157,14 +161,14 @@ test('a named Slack harness cannot ask the configured Comment Watch bot to answe
     commentWatch: { slack: installation, sources: [slack] },
     harnesses: { tag: { ...tag, botUser: installation.botUser } },
   }));
-  expect(failure(readWatches(file))).toContain('harnesses.tag.botUser must differ from commentWatch.slack.botUser');
+  expect(failure(readWatchSettings(file))).toContain('harnesses.tag.botUser must differ from commentWatch.slack.botUser');
 });
 
 test('Comment Watch and PR Watch share the Slack installation through a JSONC edit', () => {
   for (const slack of [installation, { ...installation, tokenFile: 'comment-watch-slack-tokens-work_1' }]) {
     const file = save(config.replace('"commentWatch": {', `"commentWatch": { "slack": ${JSON.stringify(slack)},`));
-    Effect.runSync(changeSettings(file, { action: 'watch', kind: 'slack', channel: 'C500', project: 'work' }));
-    const { comments, prs } = Effect.runSync(readWatches(file));
+    Effect.runSync(changeWatchSettings(file, { action: 'watch', kind: 'slack', channel: 'C500', project: 'work' }));
+    const { watch: { comments }, prs } = Effect.runSync(readBoth(file));
     expect(comments.slack).toEqual(slack);
     expect(prs.slack).toEqual(slack);
   }
@@ -179,6 +183,6 @@ test('Slack app identity is complete and its tokens are kept separate from other
       'comment-watch-slack-tokens-../../other'].map(tokenFile => ({ ...installation, tokenFile })),
   ]) {
     const file = save(JSON.stringify({ commentWatch: { sources: [], slack } }));
-    expect(failure(readWatches(file))).toContain('slack');
+    expect(failure(readWatchSettings(file))).toContain('slack');
   }
 });

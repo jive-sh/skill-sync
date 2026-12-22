@@ -37,6 +37,8 @@ export class FakeSite implements ISiteSession {
   readonly requests: SiteRequest[] = [];
   /** A status every request answers with until it is cleared, for a site that fails. */
   failWith: number | null = null;
+  /** The signed-in account may not comment in the space, which resolving a comment needs. */
+  refusesResolving = false;
   private clock = Date.parse('2026-12-01T00:00:00Z');
 
   /** The test draft as it was recorded: two inline threads, no footer comments. */
@@ -117,6 +119,7 @@ export class FakeSite implements ISiteSession {
       const found = this.comment(m[2]!);
       const page = [...this.pages.values()].find((p) => [...p.inline, ...p.footer].some((c) => c.id === m![2]));
       if (found === undefined || page?.status === 'draft') return notFound;
+      if (body.resolved !== undefined && this.refusesResolving) return ok({ errors: [{ status: 403, code: 'FORBIDDEN', title: 'Forbidden' }] }, 403);
       if (body.version.number !== found.version + 1) return ok({ errors: [{ status: 409, title: 'Version must be incremented' }] }, 409);
       if (body.resolved !== undefined && m[1] !== 'inline') return ok({ errors: [{ status: 400, title: 'Only an inline comment is resolved' }] }, 400);
       found.version = body.version.number;

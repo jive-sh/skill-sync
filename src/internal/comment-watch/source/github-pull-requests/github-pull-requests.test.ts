@@ -1,7 +1,7 @@
 /** What only pull requests have: three kinds of comment, reactions, the cheap poll, repositories and authors. */
 import { expect, test } from 'bun:test';
 import { Effect, Option, Result } from 'effect';
-import { FakeSignIn } from '../../fakes/fake-fetch.test';
+import { FakeSignIn } from '../../../fakes/fake-fetch.test';
 import { ACCOUNT, REPO, type FakeGitHub } from '../../fakes/fake-pulls.test';
 import { pullsPlace, TAG } from '../../fakes/places.test';
 import { acknowledgementLine } from '../../protocol';
@@ -591,6 +591,26 @@ test('a COMPLETE resolves a review thread with an unanswered question in it, who
   expect([...github.resolved]).toEqual([top.id]);
 });
 
+test('a review thread this account may not resolve stays open, naming the role it needs', async () => {
+  const { github, pull, read, source } = await setUp();
+  const top = github.note({ on: pull, text: '@clanker rename this', kind: 'line' });
+  github.note({ on: pull, text: 'clanker COMPLETE', kind: 'line', thread: top.id, by: 'a-reader' });
+  const [signal] = (await read()).settles;
+  const place = () => Effect.runPromise(Effect.gen(() => source.noticePlace!(signal!)));
+  expect(await place()).toEqual(Option.some({ ref: signal!.ref, opening: null }));
+  github.faults.push({ on: async (r) => (await r.text()).includes('resolveReviewThread'), does: { answer: () => Response.json({
+    data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', path: ['resolveReviewThread'], message: 'Resource not accessible by personal access token' }],
+  }) } });
+  expect(await settle(source, signal!)).toEqual({ missing: {
+    permission: `the Write role in ${REPO} for the account posting this`,
+    grant: `have an admin of the repository open https://github.com/${REPO}/settings/access and give that account the Write role`,
+  } });
+  expect([...github.resolved]).toEqual([]);
+  expect(await settle(source, signal!)).toEqual({ settled: 'resolved the review thread' });
+  // Resolved, it takes no notice.
+  expect(await place()).toEqual(Option.none());
+});
+
 test("in a pull request's own conversation, a COMPLETE marks the comment the Done answers settled, and GitHub is left as it is", async () => {
   const { github, pull, read, source } = await setUp();
   const asked = github.note({ on: pull, text: '@clanker rename this' });
@@ -608,6 +628,8 @@ test("in a pull request's own conversation, a COMPLETE marks the comment the Don
   const asking = github.asked.length;
   expect(await settle(source, listing.settles[0]!)).toEqual({ settled: KEPT_OPEN });
   expect(github.asked.length).toBe(asking);
+  // One conversation holds every discussion, so a notice there links the one it is about.
+  expect(await Effect.runPromise(Effect.gen(() => source.noticePlace!(listing.settles[0]!)))).toEqual(Option.some({ ref: listing.settles[0]!.ref, opening: listing.settles[0]!.url }));
 });
 
 test('a comment opening with the tag in any case and FEEDBACK: gives explicit feedback, and one under a plan nothing decided names that plan', async () => {

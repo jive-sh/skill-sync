@@ -4,6 +4,7 @@
  * settings name is listed, one that matches nothing included, and so is every entry the last read found one of them covers.
  */
 import { Schema } from 'effect';
+import type { ReadState } from '../read-state';
 import type { SourceSettings } from './settings';
 
 /** An entry as a read found it. `id` is the settings' own name for it, which nothing shows. */
@@ -73,11 +74,7 @@ export const asSet = ({ kept, settings }: { readonly kept: KeptPlace | null; rea
 
 // ------------------------------------------------------------------------------------------- as the command gives it
 
-/** Times are ISO 8601. */
-export interface ReadState {
-  readonly lastRead: string | null;
-  readonly failing: { readonly since: string; readonly reason: string } | null;
-}
+export { plainText, stateWords, type ReadState } from '../read-state';
 export interface WatchedPull extends ReadState { readonly title: string; readonly number: number; readonly link: string }
 export interface WatchedGoogleDoc extends ReadState {
   readonly kind: 'google-doc';
@@ -120,19 +117,10 @@ export interface WatchedSlackChannel extends ReadState {
   readonly link: string;
 }
 export type WatchedPlace = (ReadState & { readonly kind: 'project'; readonly link: string; readonly name: string | null; readonly project: string }) | WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
-export interface WatchedReviews extends ReadState {
-  readonly id: string;
-  readonly organization: string;
-  readonly inputs: readonly string[];
-  readonly destination: string;
-  readonly harness: string;
-  readonly login: string | null;
-  readonly matches: number | null;
-}
 
 /** What the running daemon watches, or why it watches nothing. */
 export type Watching =
-  | { readonly state: 'watching'; readonly places: ReadonlyArray<WatchedPlace>; readonly reviews?: readonly WatchedReviews[] }
+  | { readonly state: 'watching'; readonly places: ReadonlyArray<WatchedPlace> }
   | { readonly state: 'nothing set up' }
   | { readonly state: 'not watching'; readonly reason: string };
 
@@ -141,11 +129,3 @@ export const readState = (r: Pick<KeptPlace, 'readAt' | 'failing'>): ReadState =
 
 /** An entry's: the place's failure while it has one, else its own. */
 export const entryState = (p: KeptPlace, e: KeptPlace['entries'][number]) => readState({ readAt: e.readAt, failing: p.failing ?? e.missing });
-
-/** Control characters as spaces: a title is whatever its author typed, and a terminal obeys some of them. */
-export const plainText = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
-
-export const stateWords = (r: ReadState, at: (time: string) => string): string => {
-  if (r.failing !== null) return `failing since ${at(r.failing.since)}: ${r.failing.reason}; ${r.lastRead === null ? 'never read' : `last read ${at(r.lastRead)}`}`;
-  return r.lastRead === null ? 'not read yet' : `read ${at(r.lastRead)}`;
-};

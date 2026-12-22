@@ -1,8 +1,8 @@
-/** WHO IS TOLD OF A COMMENT: its T3 project's "Comment Router" thread (`../comment-router.ts`). Where a delivery goes is decided in code (`routing.ts`). */
+/** WHO IS TOLD OF A COMMENT IN T3: the "Comment Router" thread of the workflow's T3 project (`../comment-router.ts`). Where a delivery goes is decided in code (`routing.ts`). */
 import { Effect } from 'effect';
-import { t3Unavailable, type ICommentRouterTransport, type RoutedMessage } from '../comment-router';
-import { routeOf } from './routing';
-import type { ServiceUnavailable, Target } from './source/interface';
+import type { ICommentRouterTransport, RoutedMessage } from '../comment-router';
+import { projectOf, routeOf } from './routing';
+import { ServiceUnavailable, type Target } from './source/interface';
 import type { WatchStoreError } from './store/interface';
 
 export interface Delivery {
@@ -19,15 +19,15 @@ export interface ITold {
 
 /** T3 as the watch tells it: each delivery routed (`routing.ts`), then handed to its transport. */
 export class T3 implements ITold {
-  constructor(private readonly input: {
-    readonly transport: ICommentRouterTransport;
-    /** The T3 project the settings name for a watched repository, `owner/name` in lower case. */
-    readonly projectOfRepository: (repository: string) => string | undefined;
-  }) {}
+  constructor(private readonly input: { readonly transport: ICommentRouterTransport; readonly project: string | undefined }) {}
 
   *tell(delivery: Dispatch): Effect.fn.Return<void, ServiceUnavailable | WatchStoreError> {
-    const route = routeOf({ target: delivery.target, projectOfRepository: this.input.projectOfRepository });
-    if ('unroutable' in route) return yield* Effect.fail(t3Unavailable(route.unroutable));
-    yield* this.input.transport.send({ delivery, route });
+    const { target } = delivery;
+    const project = projectOf({ target, project: this.input.project });
+    if (project === undefined) {
+      const reason = 'the settings define no harness of kind "t3" for a conversation T3 already has';
+      return yield* Effect.fail(new ServiceUnavailable({ service: 'T3', reason, plain: reason }));
+    }
+    yield* this.input.transport.send({ delivery, route: routeOf({ target, project }) });
   }
 }

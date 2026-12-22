@@ -7,7 +7,7 @@ import type { GitHub, Pull } from './github';
 import { reviewScans } from './service';
 import { prSettings } from './settings';
 
-const destination = { id: 'reviews', kind: 'slack-channel', channel: 'CREVIEWS', project: 'project', harness: 'reviewer' } as const;
+const destination = { id: 'reviews', kind: 'slack-channel', channel: 'CREVIEWS' } as const;
 const direct = {
   id: 'direct', organization: 'acme', needsMyReview: true, destination: destination.id,
   brief: { skill: 'pr-brief', harness: 'reviewer' },
@@ -71,7 +71,7 @@ function fixture(home: string) {
   async function start(rules: (typeof direct)[], url = request.url) {
     const settings = prSettings({
       pullRequestWatch: { rules },
-    }, { channels: [destination], harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } });
+    }, { channels: [destination], harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' }, t3: { kind: 't3', project: 'project' } } });
     const reviews = reviewScans(settings);
     const watch = await makePrWatch({
       home, ...settings.watch, ...io,

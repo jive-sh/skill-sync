@@ -17,11 +17,11 @@ const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
 
 /** Prepare the original delivery and let each test decide when to claim or withdraw it. */
-async function fixture(harness = 'reviewer', vote = '+1') {
+async function fixture(harness = 'reviewer', vote = '+1', t3Project?: string) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-result-'));
   const slack = new FakeSlack();
-  const channels = [{ kind: 'slack-channel', channel: CHANNEL, project: 'project', harness }] as const;
-  const source = slack.source(path.join(folder, 'tokens'), 'project', channels);
+  const channels = [{ kind: 'slack-channel', channel: CHANNEL }] as const;
+  const source = slack.source(path.join(folder, 'tokens'), channels);
   const sources = [source];
   const told = new FakeT3();
   const jev = new FakeJev();
@@ -29,7 +29,7 @@ async function fixture(harness = 'reviewer', vote = '+1') {
   const watch = await makeCommentWatch({
     folder, sources, told, tag: 'clanker', now, jev, writer: new FakeWriter(), writerModel: 'fake',
     handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver,
-    channelHarnesses: { home: folder, sources: channels, harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } },
+    harness: { name: harness, home: folder, harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } }, t3Project,
   });
   cleanup.push(async () => { await watch.stop(); fs.rmSync(folder, { recursive: true, force: true }); });
   const { store } = watch;
@@ -80,15 +80,15 @@ test('only a claimed, matching, still authorized delivery can submit a named app
   expect(await run(() => store.toPost(now()))).toEqual([]);
 });
 
-test('only Discord can confirm a named result through its current channel listing', async () => {
+test('a source whose listing confirms what it covers accepts a named result only while it does', async () => {
   const { store, key } = await fixture();
   const slack = Option.getOrThrow(await run(() => store.event(key)));
   const discord = { ...slack, source: 'discord' };
-  const source = { id: 'discord', acceptsReminder: () => true };
+  const source = { id: 'discord', awaitsListing: () => false };
   await expect(Effect.runPromise(authorizeHarnessResult(source, discord))).resolves.toBeUndefined();
-  await expect(Effect.runPromise(authorizeHarnessResult({ ...source, acceptsReminder: () => false }, discord)))
+  await expect(Effect.runPromise(authorizeHarnessResult({ ...source, awaitsListing: () => true }, discord)))
     .rejects.toMatchObject({ _tag: 'ServiceUnavailable' });
-  await expect(Effect.runPromise(authorizeHarnessResult({ ...source, id: 'slack' }, slack)))
+  await expect(Effect.runPromise(authorizeHarnessResult({ ...source, id: 'slack' }, discord)))
     .rejects.toMatchObject({ _tag: 'Refused' });
 });
 
@@ -161,8 +161,14 @@ test('a named rejection never accepts a reply, even with a dispatch claim', asyn
 });
 
 test('a delivery ID cannot turn a T3 approval into a Markdown reply', async () => {
-  const { claim, give, watch, key } = await fixture('t3');
+  const { claim, give, watch, key } = await fixture('t3', '+1', 'project');
   await claim();
   expect(await give()).toHaveProperty('refused');
   expect(await watch.reply({ key, text: result })).toEqual({ refused: expect.stringContaining('structured task') });
+});
+
+test('a worker report is refused where the settings define no T3 harness to hold the worker', async () => {
+  const { claim, watch, key } = await fixture('t3');
+  await claim();
+  expect(await watch.reply({ key, text: '{"attempt":1,"task":{},"thread":{}}' })).toEqual({ refused: expect.stringContaining('no harness of kind "t3"') });
 });

@@ -17,7 +17,7 @@ const settings = prSettings({
     destination: 'reviews', brief: { skill: 'pr-brief', harness: 'reviewer' },
   }] },
 }, {
-  channels: [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project' }], harnesses: { reviewer },
+  channels: [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL }], harnesses: { reviewer },
 });
 
 function pull(number: number): Pull {

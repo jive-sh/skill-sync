@@ -1,6 +1,6 @@
 /**
- * A WATCHED PROJECT OF TICKETS, as the settings, the watch commands and `skill-sync watching` know it: a link to it and the T3
- * project its comments go to, the same for Jira, Linear and GitHub Projects. Each says which links are its own.
+ * A WATCHED PROJECT OF TICKETS, as the settings, the watch commands and `skill-sync watching` know it: a link to it, the same
+ * for Jira, Linear and GitHub Projects. Each says which links are its own.
  */
 import { Effect, Option, Schema, SchemaIssue } from 'effect';
 import { randomUUID } from 'node:crypto';
@@ -18,9 +18,9 @@ export const ticketWatch = <Kind extends TicketKind>(input: { readonly kind: Kin
   const Link = Schema.String.check(Schema.makeFilter((link) => Option.getOrNull(linkOf(link)) === link || `expected ${expected}`));
   return {
     linkOf, expected,
-    Settings: Schema.Struct({ kind, link: Link, project: Schema.NonEmptyString, watchId: Schema.NonEmptyString, generation: Schema.NonEmptyString }),
+    Settings: Schema.Struct({ kind, link: Link, watchId: Schema.NonEmptyString, generation: Schema.NonEmptyString }),
     Change: Schema.Union([
-      Schema.Struct({ action: Schema.Literal('watch'), kind, link: Link, project: Schema.NonEmptyString }),
+      Schema.Struct({ action: Schema.Literal('watch'), kind, link: Link }),
       Schema.Struct({ action: Schema.Literal('unwatch'), kind, link: Link }),
     ]),
   };
@@ -47,12 +47,10 @@ export const ticketKind = (input: {
       const { sources } = settings;
       const current = sources.filter(isKind).find((s) => s.link === change.link);
       if (change.action === 'unwatch') return current ? { ...settings, sources: sources.filter((s) => s !== current) } : settings;
-      if (current?.project === change.project) return settings;
-      const next: TicketSettings = { kind, link: change.link, project: change.project, watchId: current?.watchId ?? randomUUID(), generation: randomUUID() };
-      return { ...settings, sources: current ? sources.map((s) => s === current ? next : s) : [...sources, next] };
+      return current ? settings : { ...settings, sources: [...sources, { kind, link: change.link, watchId: randomUUID(), generation: randomUUID() }] };
     },
-    watched: (p) => ({ kind, name: p.name, link: p.link, project: p.entries[0]!.id, ...readState(p) }),
+    watched: (p) => ({ kind, name: p.name, link: p.link, ...readState(p) }),
     lines: ({ place, line }) => place.kind === kind
-      ? [line({ depth: 0, name: `${place.name ?? 'Project'} → T3 ${place.project}`, state: place })] : [],
+      ? [line({ depth: 0, name: place.name ?? 'Project', state: place })] : [],
   };
 };

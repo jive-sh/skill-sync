@@ -11,7 +11,6 @@ import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from '../../..
 import { DiscordChannelSource } from './impl';
 import { MAX_MESSAGE_LENGTH, splitForDiscord } from '../../../discord/text';
 
-const PROJECT = 'a-project';
 const TOKEN = 'bot-token';
 // View Channel, Send Messages, Add Reactions and Read Message History: what 0.25.0 asked for.
 const PERMISSIONS_WITHOUT_THREADS = '68672';
@@ -29,7 +28,7 @@ const make = (input: { readonly discord?: FakeDiscord; readonly token?: string |
   const discord = input.discord ?? new FakeDiscord();
   const file = tokenFile(input.token === undefined ? TOKEN : input.token);
   const api = new DiscordApi({ client: discord.client(), tokenFile: file });
-  const source = new DiscordChannelSource({ channels: (input.channels ?? [CHANNEL.id]).map((channel) => ({ kind: 'discord-channel', channel, project: PROJECT })), tag: 'clanker' }, api);
+  const source = new DiscordChannelSource({ channels: (input.channels ?? [CHANNEL.id]).map((channel) => ({ kind: 'discord-channel', channel })), tag: 'clanker' }, api);
   return { discord, source, file };
 };
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
@@ -73,7 +72,7 @@ test("the documented page: only someone's message that mentions the bot is a com
     key: keyOf({ of: 'discord', id: `${CHANNEL.id}/1582300000000000002` }), post: '1582300000000000002', kind: 'comment', title: '#agents', where: null,
     text: '@clanker what does @Sam need for the release?', ref: JSON.stringify({ channel: CHANNEL.id, message: '1582300000000000002', thread: '1582300000000000002' }), url: link('1582300000000000002'),
     conversationTitle: { conversation: '1582300000000000002', title: 'what does @Sam', givenByWatch: true },
-    target: { kind: 'project', id: PROJECT }, opening: null, acknowledgementLine: null,
+    target: { kind: 'project' }, opening: null, acknowledgementLine: null,
     conversation: [{ author: 'Alex', text: '@clanker what does @Sam need for the release?' }],
   }]);
   expect(listing.events.every((e) => !e.before)).toBe(true);
@@ -208,7 +207,7 @@ test('👀 shows on each queued comment until its reply is recorded, through a r
   expect([...discord.message(asked)!.bot_reactions]).toEqual(['👀']);
   expect([...discord.message(before)!.bot_reactions]).toEqual([]);
   // A restarted daemon: a new source, from the cursor the store kept.
-  const restarted = new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id, project: PROJECT }], tag: 'clanker' }, new DiscordApi({ client: discord.client(), tokenFile: file }));
+  const restarted = new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id }], tag: 'clanker' }, new DiscordApi({ client: discord.client(), tokenFile: file }));
   const third = await list(restarted, second.cursor);
   expect(await show(restarted)).toEqual({ changed: 0, failed: [] });
   answered.add(key);
@@ -320,7 +319,7 @@ test('every name used is one the documented page holds', () => {
   expect([ALEX.id, SAM.id]).toEqual(['100000000000000001', '200000000000000002']);
 });
 
-test('reminders stay in the same project and currently watched channel or active bot-owned thread', async () => {
+test('reminders stay in a currently watched channel or active bot-owned thread', async () => {
   const { source, discord } = make();
   discord.readsEveryMessage = true;
   const first = await list(source, null);
@@ -328,7 +327,6 @@ test('reminders stay in the same project and currently watched channel or active
   const second = await list(source, first.cursor);
   const channelEvent = second.events[0]!.event;
   expect(source.acceptsReminder(channelEvent)).toBe(true);
-  expect(source.acceptsReminder({ ...channelEvent, target: { kind: 'project', id: 'another' } })).toBe(false);
   expect(source.acceptsReminder({ ...channelEvent, ref: '{' })).toBe(false);
   await run(() => source.reply(channelEvent, '🤖: - I checked it.'));
   discord.say({ channel: starter, text: `<@${BOT.id}> and the other one?` });

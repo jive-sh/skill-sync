@@ -33,10 +33,10 @@ export const wordsOf = (input: { message: Message; bot: Bot; tag: string }) =>
     .replace(/:(\+1|-1|thumbsup|thumbsdown):(?::skin-tone-[2-6]:)?/g, (_, name: string) => emojiOf(name))
     .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 
-// Slack threads identify only the root. Bind the plan to the exact request it answers without exposing the project ID.
-type Watch = Pick<SlackChannelSettings, 'project' | 'watchId' | 'generation'>;
-export const planBlockId = ({ project, watchId, generation, request, text }: Watch & { request: string; text: string }) =>
-  `${request}/${keyOf({ of: JSON.stringify({ project, watchId, generation, request }), id: text })}`;
+// Slack threads identify only the root. Bind the plan to the exact request it answers.
+type Watch = Pick<SlackChannelSettings, 'watchId' | 'generation'>;
+export const planBlockId = ({ watchId, generation, request, text }: Watch & { request: string; text: string }) =>
+  `${request}/${keyOf({ of: JSON.stringify({ watchId, generation, request }), id: text })}`;
 
 /** An edit can retain the old block ID and fallback text. Only the original post can carry the binding. */
 export const planRequest = (message: Message, watch: Watch): string | undefined => {

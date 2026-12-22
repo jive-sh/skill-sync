@@ -1,10 +1,10 @@
-import { richText } from './slack/format';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Effect, Option, Schema, Semaphore } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
-import { SlackApi, Timestamp, firstBlockId, postedText, type Message } from './slack/api';
+import { COMMAND_GUIDE } from './harness-commands/syntax';
+import { SlackApi, Timestamp, answerText, authoredBy, firstBlockId, type Message } from './slack/api';
 import { ChannelId, slackTokenFile, type SlackApp } from './slack/app';
 
 export interface SlackHarnessSettings {
@@ -30,12 +30,6 @@ interface Request {
 // new thread, without making unrelated requests wait for one another.
 const locks = new Map<string, { lock: Semaphore.Semaphore; users: number }>();
 
-function authoredBy(message: Message, bot: { id: string; botId?: string }) {
-  if (message.user !== undefined && message.user !== bot.id) return false;
-  if (message.bot_id !== undefined && bot.botId && message.bot_id !== bot.botId) return false;
-  return message.user === bot.id || (!!bot.botId && message.bot_id === bot.botId);
-}
-
 const digest = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 // A retry after an ambiguous write is read-only. Slack may still omit the post from
@@ -60,11 +54,6 @@ function* recover(api: SlackApi, settings: SlackHarnessSettings, requestId: stri
     page = yield* api.history({ channel, latest });
     if (page.messages.length && page.messages[0]!.ts >= latest) throw new Error('Slack history did not advance');
   }
-}
-
-export function answerText(reply: Message, markdown = false) {
-  const blocks = reply.blocks?.filter(b => b && typeof b === 'object' && 'type' in b && b.type === 'rich_text');
-  return blocks?.length ? blocks.map(block => richText(block, markdown)).join('\n') : postedText(reply);
 }
 
 /** A harness answer is draft text only. It never enters the human command or approval path. */
@@ -120,7 +109,8 @@ export async function runSlackHarness(
         requestId,
         text: [
           input.prompt,
-          'Return your complete answer in one reply to this thread. Put this exact line alone at the top of your final answer. Omit it from progress updates.',
+          COMMAND_GUIDE,
+          'Return your complete answer in one reply to this thread. Put this exact line alone at the top of your final answer. Omit it from progress updates and commands.',
           marker,
         ].join('\n\n'),
       })).pipe(Effect.tapErrorTag(['Refused', 'SignInExpired'], () => Effect.sync(() => {
@@ -137,7 +127,7 @@ export async function runSlackHarness(
         if (reply.thread_ts !== root || reply.ts <= request) continue;
         // A bot_message may have no user. Never trust an app's editable display name.
         if (!authoredBy(reply, target)) continue;
-        const [first, ...rest] = answerText(reply, input.markdown).split(/\r?\n/);
+        const [first, ...rest] = answerText(reply, { markdown: input.markdown }).split(/\r?\n/);
         if (first !== marker) continue;
         const body = rest.join('\n').trim();
         if (body) return body;

@@ -8,10 +8,6 @@ export const T3_VARIANT = 't3';
 export const DISPATCH_VARIANTS = [T3_VARIANT, 'native', 'custom'] as const;
 export const Assignment = Schema.Union([Schema.Literals(DISPATCH_VARIANTS), Schema.TemplateLiteral(['slack:', Schema.String])]);
 export type Assignment = typeof Assignment.Type;
-export interface Origin {
-  readonly source: string;
-  readonly ref: string;
-}
 
 export const startingRule = {
   flag: DISPATCH_FLAG,
@@ -20,19 +16,20 @@ export const startingRule = {
 } satisfies Omit<FlagRule, 'changedAt'>;
 
 export interface IDispatchExperiment {
-  assignmentOf(conversation: string, origin?: Origin): Effect.fn.Return<Assignment>;
+  assignmentOf(conversation: string): Effect.fn.Return<Assignment>;
 }
 
 export class DispatchExperiment implements IDispatchExperiment {
   constructor(private readonly input: {
     readonly flags: IFeatureFlags;
     readonly variants: ReadonlySet<string>;
-    readonly channelRoutes?: ((origin: Origin) => Assignment | undefined) | undefined;
+    /** What every new conversation is assigned where the workflow's harness is not T3; none leaves it to the flag split. */
+    readonly named?: Assignment | undefined;
   }) {}
 
-  *assignmentOf(conversation: string, origin?: Origin): Effect.fn.Return<Assignment> {
-    const override = origin && this.input.channelRoutes?.(origin);
-    if (override !== undefined) return override;
+  *assignmentOf(conversation: string): Effect.fn.Return<Assignment> {
+    const { named } = this.input;
+    if (named !== undefined) return named;
     const choice = yield* this.input.flags.variant({ flag: DISPATCH_FLAG, subject: conversation, fallback: T3_VARIANT });
     return DISPATCH_VARIANTS.find((variant) => variant === choice && this.input.variants.has(variant)) ?? T3_VARIANT;
   }

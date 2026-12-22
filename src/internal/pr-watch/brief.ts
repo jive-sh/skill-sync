@@ -3,6 +3,7 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readF
 import { join } from 'node:path';
 import { keyOf } from '../key';
 import type { ICommentRouterTransport } from '../comment-router';
+import { harnessNamed } from '../harnesses';
 import type { Job } from './engine';
 import { prWatchBriefs, prWatchFolder } from './paths';
 import type { PrSettings } from './settings';
@@ -31,16 +32,17 @@ export function briefPrompt(home: string, { rule, pr }: Job): string {
 // A T3 webhook acknowledges dispatch before the agent finishes. Bind its local result to the
 // destination, full revision and prompt. Only PR Watch may publish, after rechecking GitHub.
 export async function draftBrief(input: {
-  home: string; job: Job; project: string; settings: PrSettings; transport: ICommentRouterTransport;
+  home: string; job: Job; settings: PrSettings; transport: ICommentRouterTransport;
 }): Promise<string | null> {
-  const { home, job, project, settings, transport } = input;
+  const { home, job, settings, transport } = input;
   const { rule, signal, pr } = job;
   signal.throwIfAborted();
   const prompt = briefPrompt(home, job);
-  const id = keyOf({ of: job.key, id: JSON.stringify([project, rule.brief, prompt]) });
-  if (rule.brief.harness !== 't3') return runSlackHarness({
+  const harness = harnessNamed({ harnesses: settings.harnesses, name: rule.brief.harness })!;
+  const id = keyOf({ of: job.key, id: JSON.stringify([...(harness.kind === 't3' ? [harness.project] : []), rule.brief, prompt]) });
+  if (harness.kind === 'slack') return runSlackHarness({
     markdown: settings.destinations.get(rule.destination)?.kind === 'slack-channel',
-    home, slack: settings.slack, settings: settings.harnesses[rule.brief.harness]!, requestId: id, prompt, signal,
+    home, slack: settings.slack, settings: harness, requestId: id, prompt, signal,
   });
   const folder = prWatchBriefs(prWatchFolder(home));
   mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -60,7 +62,7 @@ export async function draftBrief(input: {
   if (last && Date.now() - last.mtimeMs < 30 * 60_000) return null;
   const attempt = last ? Number(readFileSync(receipt, 'utf8')) + 1 : 1;
   await Effect.runPromise(Effect.gen(() => transport.send({
-    route: { project, thread: { kind: 'pull request', url: pr.url } },
+    route: { project: harness.project, thread: { kind: 'pull request', url: pr.url } },
     delivery: {
       id: keyOf({ of: id, id: String(attempt) }), beforeSend: Effect.void,
       message: prompt + '\n\nReturn the brief by writing just its text to a temporary file under ' + folder +

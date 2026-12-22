@@ -1,12 +1,13 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
+import { answersThroughSlackHarness } from '../../fakes/slack-harness-watch.test';
 import { FakeService, FakeSignIn } from '../../fakes/fake-fetch.test';
 import { HttpApi } from '../http-api';
 import { LinearSource } from './impl';
 
 const date = (offset: number) => new Date(Date.now() + offset * 1000).toISOString();
 const link = 'https://linear.app/workspace/project/abcdef123456';
-const settings = { kind: 'linear', link, project: 'routing', watchId: 'watch', generation: 'first' } as const;
+const settings = { kind: 'linear', link, watchId: 'watch', generation: 'first' } as const;
 const end = { hasNextPage: false, endCursor: null };
 const identity = { viewer: { id: 'agent' }, organization: { id: 'org', urlKey: 'workspace' } };
 const user = { id: 'visitor', displayName: 'Someone' };
@@ -53,7 +54,7 @@ class LinearIssue {
     }
     this.writes.push(variables.input);
     return Response.json({ data: { commentCreate: { success: true, comment: {
-      ...note('made', '🤖: reply', 'root', 40), user: { id: 'agent', displayName: 'Agent' },
+      ...note('made-' + this.writes.length, '🤖: reply', 'root', 40), user: { id: 'agent', displayName: 'Agent' },
     } } } });
   });
   constructor(readonly notes: Note[]) {}
@@ -64,7 +65,7 @@ class LinearIssue {
   }
 }
 
-test('Linear sends only tagged requests to the chosen T3 project and replies under the original root', async () => {
+test('Linear sends only tagged requests to the watch and replies under the original root', async () => {
   const tagged = note('request', '@CLANKER please', 'root', 10);
   const shared = { ...note('external', '@clanker private', null, 30), externalThread: { isConnected: true } };
   const linear = new LinearIssue([shared, note('external-reply', '@clanker second', 'external', 29), note('plain', 'no request', 'root', 20),
@@ -77,7 +78,7 @@ test('Linear sends only tagged requests to the chosen T3 project and replies und
     const next = yield* source.newSince(Option.some(first.cursor));
     expect(next.events).toHaveLength(1);
     const event = next.events[0]!.event;
-    expect(event.target).toMatchObject({ kind: 'project', id: 'routing' });
+    expect(event.target).toMatchObject({ kind: 'project' });
     expect(event.conversation?.map((c) => c.text)).toEqual(['OPS-3 A bug\nRead this', 'context', '> @clanker', '@CLANKER please']);
     yield* source.reply(event, '🤖: reply');
     expect(writes).toEqual([{ issueId: 'issue', parentId: 'root', body: '🤖: reply' }]);
@@ -191,3 +192,18 @@ test('a token Linear forbids to resolve names the scope it needs, and the thread
     expect((yield* source.newSince(Option.some(listing.cursor))).threads.map(({ closed }) => closed)).toEqual([false, false]);
   }));
 });
+
+test('a request on a Linear issue is answered through a Slack harness, and so is the approval of its plan', async () => {
+  const linear = new LinearIssue([note('root', 'context', null, -60)]);
+  await answersThroughSlackHarness({
+    source: () => linear.source(),
+    comment: (text) => { linear.notes.unshift(note('request', `@clanker ${text}`, 'root', 10)); linear.changed = date(10); },
+    approve: (plan) => {
+      linear.notes.unshift(note('approval', 'clanker APPROVED', 'root', 50),
+        { ...note('made-1', `🤖: **Plan**\n- ${plan}`, 'root', 40), user: { id: 'agent', displayName: 'Agent' } });
+      linear.changed = date(50);
+    },
+    holding: (text) => linear.writes.map((write) => JSON.stringify(write)).filter((write) => write.includes(text)),
+    later: () => undefined,
+  });
+}, 60_000);

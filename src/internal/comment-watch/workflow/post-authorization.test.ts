@@ -23,8 +23,8 @@ const result = '- I renamed the tab.';
 async function approvedReply(harness = 'reviewer') {
   const folder = mkdtempSync(join(tmpdir(), 'post-authorization-'));
   const slack = new FakeSlack();
-  const channels = [{ kind: 'slack-channel', channel: CHANNEL, project: 'project', harness }] as const;
-  const source: ICommentSource = slack.source(join(folder, 'tokens'), 'project', channels);
+  const channels = [{ kind: 'slack-channel', channel: CHANNEL }] as const;
+  const source: ICommentSource = slack.source(join(folder, 'tokens'), channels);
   const sources = [source];
   const jev = new FakeJev();
   let time = Date.now() / 1000;
@@ -32,7 +32,7 @@ async function approvedReply(harness = 'reviewer') {
   const watch = await makeCommentWatch({
     folder, sources, told: new FakeT3(), tag: 'clanker', now, jev, writer: new FakeWriter(), writerModel: 'fake',
     handOverFeedback: refinementIntake(join(folder, 'refinement')).handOver,
-    channelHarnesses: { home: folder, sources: channels, harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } },
+    harness: { name: harness, home: folder, harnesses: { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } },
   });
   cleanup.push(async () => { await watch.stop(); rmSync(folder, { recursive: true, force: true }); });
   const { store } = watch;

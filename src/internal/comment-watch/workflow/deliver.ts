@@ -95,15 +95,12 @@ export const defineDeliver = (deps: DispatchServices & {
         yield* store.answerSettled({ event, delivery: id, tag, at: now() });
         continue;
       }
-      if (event.source === 'discord' && event.kind === 'plan approved' && (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:')) {
-        // A restart can precede Discord's first successful listing. Wait for the original watch to confirm the channel.
-        const source = deps.sources.find(s => s.id === event.source);
-        if (!source?.acceptsReminder?.(event)) {
-          return yield* Effect.fail(new OutsideServiceUnavailable({ service: 'Discord', reason: 'the original channel watch is unconfirmed' }));
-        }
+      const source = deps.sources.find((s) => s.id === event.source);
+      // A restart can precede the first listing that shows the approval's place is still watched.
+      if (event.kind === 'plan approved' && source?.awaitsListing?.(event) && (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:')) {
+        return yield* Effect.fail(new OutsideServiceUnavailable({ service: event.source, reason: 'no read since the watch started shows that it still covers this approval' }));
       }
       if (event.source !== 'slack' && !event.source.startsWith('project:')) continue;
-      const source = deps.sources.find((s) => s.id === event.source);
       if (event.withdrawn || !source?.authorize) { stale.add(event.key); continue; }
       const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));
       if (Result.isFailure(allowed)) {

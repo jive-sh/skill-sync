@@ -22,14 +22,15 @@ skill-sync list      list the skills that sync, as the server holds them (needs 
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
 skill-sync show <skill> print a synced skill's description and where its copies are on this machine
 skill-sync feedback <slug> <file>  hand one feedback item to this machine's skill refinement workflow
-skill-sync watch pr <owner/repo> <author> <project>  watch new and open pull requests by that author
+skill-sync watch harness <name>        choose the harness that answers new conversations everywhere this machine watches
+skill-sync watch pr <owner/repo> <author>  watch new and open pull requests by that author
 skill-sync unwatch pr <owner/repo> <author>  stop watching that repository and author pair
 skill-sync unwatch doc <document-id>        stop watching the entire Google Doc
-skill-sync watch page <page-link> <project>  watch a Confluence page's comments, a draft included, answered by that T3 project
+skill-sync watch page <page-link>            watch a Confluence page's comments, a draft included
 skill-sync unwatch page <page-link>          stop watching that Confluence page (or give its ID to stop on every site)
-skill-sync watch channel <channel-link> <project>  watch a Discord channel for messages that mention this machine's bot, answered by that T3 project
+skill-sync watch channel <channel-link>      watch a Discord channel for messages that mention this machine's bot
 skill-sync unwatch channel <channel-link>    stop watching that Discord channel (its link or its ID)
-skill-sync watch slack <channel-link> <project>  watch a Slack channel for messages that mention the bot, in its threads too
+skill-sync watch slack <channel-link>        watch a Slack channel for messages that mention the bot, in its threads too
 skill-sync unwatch slack <channel-link>      stop watching that Slack channel (its link or its ID)
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post a text or illustrated reply once in the original conversation
@@ -80,8 +81,8 @@ on every other request. A new session ends the device token's earlier one, and a
 another. A copied token file is therefore useless without the computer's key.
 
 A workflow's ID is `<machine ID>.<workflow>`, such as `panda.pr-watch`: the machine's ID, a dot, then the
-workflow's name in lowercase words joined by hyphens. That is the ID the dashboard, the MCP tools and the MCP client
-permissions show and take. The service turns the machine ID into the machine's key, stores `(key, workflow)`, and
+workflow's name in lowercase words joined by hyphens. That is the ID the dashboard, the commands of a Slack harness, the
+MCP tools and the MCP client permissions show and take. The service turns the machine ID into the machine's key, stores `(key, workflow)`, and
 sends each request over that key's connection, so a rename never moves access to another machine.
 
 **Upgrading from 0.32 or 0.33.** Those versions made their own Ed25519 key in `~/.jive/skill-sync-machine-key.pem`.
@@ -153,39 +154,71 @@ and survive a reinstall.
 A folder that lacks a listed skill gets a copy. Deleting a listed skill in any folder deletes it in every
 folder and takes it off the list; unticking it instead stops syncing and leaves every copy where it is.
 
+## Let a Slack agent use the workflows
+
+An agent in Slack, such as Claude Tag, can read the workflows on this computer and start them by posting commands. Its
+channel must be one of the [Slack harnesses](#comment-watch) in `~/.jive/skill-sync.jsonc`. It needs no MCP connector.
+
+Each message holds one command, with the command alone on its first line. A code block works too.
+
+```
+workflows_list
+workflows_describe <workflow ID>
+workflows_list_tasks <workflow ID> [how many, from 1 to 100]
+workflows_get_task <workflow ID> <task ID>
+workflows_submit_event <workflow ID> <event> <request ID>
+{"field": "value"}
+```
+
+`workflows_list` gives the workflow IDs, and `workflows_describe` gives a workflow's events and the fields each takes. The
+JSON under `workflows_submit_event` holds those fields and can span several lines. The agent chooses a request ID for each
+submission. Posting the command again with the same request ID and fields, in the same thread, starts nothing twice.
+
+The daemon reads the channel every 5 seconds. It runs one command at a time, for at most 5 minutes each, and posts the
+result in the same thread with a mention of the agent. The result starts with the command's name and `succeeded`, `failed`
+or `was not run`. Every request the daemon posts to the agent lists the commands, so the agent needs no other setup.
+
+- **Who can post a command:** only the harness's `botUser`, and only in the harness's `channel`. Anything else posted
+  there is ignored. No approval is asked, so everyone who can direct that agent in that channel can start this computer's
+  workflows. Choose the channel's members with that in mind.
+- **Give each computer a channel of its own.** Every computer whose settings name a channel answers each command posted
+  there. A computer refuses a workflow ID that starts with another computer's ID.
+- **What is not read:** messages from before the daemon first read the channel, threads that start before the channel's
+  100 newest messages (the harness's `threadTs` is always read), and a message edited into a command more than a
+  minute after it was posted.
+- **Long results:** where a result is longer than a Slack message can hold, the answer says so instead.
+
+The bot and user need the access that [Connecting Slack](#comment-watch) lists. The daemon keeps its records of the
+commands in `~/.jive/harness-commands/`.
+
 ## Connect a workflow client over MCP
 
-A remote agent such as Claude Tag can use the Model Context Protocol (MCP) to inspect tasks and
+An agent outside a Slack harness's channel can use the Model Context Protocol (MCP) to inspect tasks and
 send events to workflows on a computer running skill-sync. The service forwards each request over
 that daemon’s existing connection. You can leave inbound ports closed.
 
 1. Run `skill-sync login` on the computer that runs the workflow. Sign in to the dashboard and open
    [MCP clients](https://skill-sync.jive.sh/mcp-clients). Name the client and select the workflows
    it needs. Only online computers advertise workflows. Each ID is `<machine ID>.<workflow>`.
-2. Choose **Read only** to inspect tasks or **Read and submit with approval** for a shared Slack agent.
-   Reserve **Read and submit directly** for trusted automation that can act without human approval.
+2. Choose **Read only** to inspect tasks, or **Read and submit directly** for trusted automation that can act without
+   human approval. **Read and submit with approval** no longer starts anything new: it takes an approval reference, and
+   Comment watch stopped sending those in 0.38.0.
 3. Select **Create token**. The dashboard shows the token once. Save it in the client’s credential
    manager. Keep it out of Slack, URLs, logs and the machine’s settings file.
 4. Use Streamable HTTP at `https://skill-sync.jive.sh/mcp`. Set the `Authorization` header to
-   `Bearer <token>`, replacing `<token>` with the saved value. For
-   [Claude Tag](https://claude.com/docs/claude-tag/admins/connections/custom#add-a-custom-mcp-server),
-   open the settings for the **harness channel**, choose **MCP Connector** and use **Fixed headers**.
-   Adding the connector at the organization level can give other channels access.
+   `Bearer <token>`, replacing `<token>` with the saved value.
 5. Call `workflows_list`. Pass the exact ID it returns, such as `panda.pr-watch`, as `workflow` to
    `workflows_describe` for the events and their input schemas. Use `workflows_list_tasks` to find a
    task and `workflows_get_task` with its `task` ID to check its status.
 
 Clients with submission access call `workflows_submit_event` with `workflow`, `event`, `fields` and a
-stable `requestId`. A shared agent also supplies the `approval` reference from the current approved
-turn. Each approval covers one event. The daemon checks that the approval is still active and binds
-it to the first submission. The agent must match the inputs to the plan. The daemon does not interpret
-the plan’s wording. See [an approved PR Watch request](docs/pr-watch.md#open-threads-for-existing-review-requests).
+stable `requestId`. The daemon binds each request ID to the first inputs it came with and refuses it with others.
 
-Two events require direct access. Send `scan` to **Find comments** with empty fields (`{}`) to check
-all configured sources. Send `feedback` to **Skill refinement** with `slug` and `text` to queue feedback.
-The usual pause settings and limits still apply.
+Two events require direct access, which a Slack harness's agent has too. Send `scan` to **Find comments** with empty
+fields (`{}`) to check all configured sources. Send `feedback` to **Skill refinement** with `slug` and `text` to queue
+feedback. The usual pause settings and limits still apply.
 
-If a call times out, the event may have arrived. Retry with the same client, request ID, approval and
+If a call times out, the event may have arrived. Retry with the same client, request ID and
 inputs. A missing or ambiguous connection prevents routing. The service never selects a different
 computer. Use **Revoke** on the dashboard to disable a token. After signing a computer out and back
 in, issue a new token for that computer.
@@ -409,11 +442,11 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
 
 ## Comment watch
 
-[PR Watch](docs/pr-watch.md) is a separate workflow for review requests, intake channels and [opening threads for existing requests](docs/pr-watch.md#open-threads-for-existing-review-requests). The daemon starts each one on its own, and an agent reaches PR Watch only [over MCP](#connect-a-workflow-client-over-mcp).
+[PR Watch](docs/pr-watch.md) is a separate workflow for review requests, intake channels and [opening threads for existing requests](docs/pr-watch.md#open-threads-for-existing-review-requests). The daemon starts each one on its own, and an agent reaches PR Watch as it reaches any workflow, [from Slack](#let-a-slack-agent-use-the-workflows) or [over MCP](#connect-a-workflow-client-over-mcp).
 
 Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
-somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it to the assigned agent
-(T3 by default), and posts the answer once. A machine whose settings name nothing runs none of this and makes no files for it.
+somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it to the harness
+the settings name, and posts the answer once. A machine whose settings name nothing runs none of this and makes no files for it.
 
 **Talking to it.** You and the agents post from one account, so what a post says is how they are told apart: every agent's
 post starts with `🤖:`, and a post that does is never for the agent, whoever wrote it. A Doc reply that is exactly "..." is
@@ -543,39 +576,39 @@ daemon never deletes it.
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
 
-**Changing what is watched.** Run `skill-sync watch pr <owner/repo> <author> <project>` to follow current and future pull requests
-by that author in that repository. The T3 project ID selects the repository’s Comment Router. Watching the same repository
-with a different project moves all its watched authors to that project. Run `skill-sync unwatch pr <owner/repo> <author>` to remove just that pair, or
+**Changing what is watched.** Every watch command adds a source, and the one harness in the settings answers them all
+([Choosing who answers](#comment-watch)). Run `skill-sync watch pr <owner/repo> <author>` to follow current and future pull requests
+by that author in that repository. Run `skill-sync unwatch pr <owner/repo> <author>` to remove just that pair, or
 `skill-sync unwatch doc <document-id>` to remove all watched subtabs of a Doc. Use Tab after either PR subcommand for
 watched repositories, and after the repository for its watched authors. Tab after `unwatch doc` offers the IDs of
-watched Docs. Run `skill-sync watch page <page-link> <project>` to watch a Confluence page, with its link copied from the
-address bar of the page or of its editor, and the T3 project whose Comment Router answers it. The link names the site,
-so pages on another Confluence site are watched the same way. Watching a page again with another project hands it to that
-project. `skill-sync unwatch page <page-link>` stops watching it, and Tab after `unwatch page` offers the watched pages'
-links. Run `skill-sync watch channel <channel-link> <project>` to watch a Discord channel, with the link Copy Link gives
+watched Docs. Run `skill-sync watch page <page-link>` to watch a Confluence page, with its link copied from the
+address bar of the page or of its editor. The link names the site,
+so pages on another Confluence site are watched the same way.
+`skill-sync unwatch page <page-link>` stops watching it, and Tab after `unwatch page` offers the watched pages'
+links. Run `skill-sync watch channel <channel-link>` to watch a Discord channel, with the link Copy Link gives
 on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-link>` to stop; Tab after `unwatch channel`
 offers the watched channels. These commands save the change in `~/.jive/skill-sync.jsonc` and reload the comment watch in the running daemon.
 
 **Watching project tickets.** Anyone who can comment on a watched ticket can ask Clanker for a reply.
 Jira, Linear and GitHub Projects are three kinds of source, each with its own command.
-Choose a T3 project whose Comment Router and agents may read the ticket, including restricted comments.
-Use the provider’s project link and the T3 project ID from this machine’s Comment Router settings.
+Whoever can read the harness that answers can read the ticket there, restricted comments included.
+Use the provider’s project link.
 
 ```sh
-skill-sync watch jira 'https://example.atlassian.net/jira/software/projects/APP/boards/2' "$T3_PROJECT_ID"
-skill-sync watch linear 'https://linear.app/example/project/release-abc123def456/overview' "$T3_PROJECT_ID"
-skill-sync watch github-projects 'https://github.com/orgs/example/projects/7' "$T3_PROJECT_ID"
+skill-sync watch jira 'https://example.atlassian.net/jira/software/projects/APP/boards/2'
+skill-sync watch linear 'https://linear.app/example/project/release-abc123def456/overview'
+skill-sync watch github-projects 'https://github.com/orgs/example/projects/7'
 skill-sync watching
 skill-sync unwatch jira 'https://example.atlassian.net/projects/APP'
 ```
 
-A view or board link selects its whole project. The listing shows the destination and last read or failure.
-Watch the same link again to redirect it. Tab after `unwatch jira`, `unwatch linear` or `unwatch github-projects` offers
+A view or board link selects its whole project. The listing shows the last read or failure.
+Tab after `unwatch jira`, `unwatch linear` or `unwatch github-projects` offers
 that kind's watched links.
 
 Before 0.35.0 the three shared the kind `project`. An entry that still has it stops the comment watch from loading, and
 the error names the entry. In `~/.jive/skill-sync.jsonc`, change its `"kind": "project"` to `"jira"`, `"linear"` or
-`"github-projects"`, whichever its link is on, and keep the rest of the entry.
+`"github-projects"`, whichever its link is on, and keep its `link`, `watchId` and `generation`.
 
 - **GitHub Projects** (`github-projects`) takes an issue's comments as one thread. On a pull request, each inline review
   thread is a thread, and the pull request's other comments are one. It uses the existing `gh` login. It needs [project read access](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects)
@@ -600,7 +633,7 @@ Keep each token file private to the daemon user (mode `0600`). The local OAuth c
 in place before expiry. Keep credentials out of links, settings and synced folders.
 
 Wait for the first successful read, then use `@clanker` in each comment or follow-up. The watch polls membership
-and sends the ticket title, description and earlier comments from the same discussion and audience to T3.
+and sends the ticket title, description and earlier comments from the same discussion and audience to the harness.
 The first read skips earlier requests. For tickets that enter the project, the watch checks the GitHub item’s
 creation time or the project change in Jira or Linear issue history. When the service has no record of the move,
 the watch starts at the first poll that sees the ticket.
@@ -609,8 +642,8 @@ The daemon rechecks membership, access and the original discussion before delive
 Project watches post answers without adding a separate receipt or forwarding comments to skill refinement.
 
 **Connecting Slack.** Each machine watches one Slack workspace. Use an internal app in that workspace.
-Anyone who can write in a watched channel can ask the project’s agents to do work and approve their own requests.
-Choose channels and a T3 project with that access in mind.
+Anyone who can write in a watched channel can ask the harness’s agents to do work and approve their own requests.
+Choose channels and a harness with that access in mind.
 
 1. Open [Slack apps](https://api.slack.com/apps). In **OAuth & Permissions**, grant the bot
    [`chat:write`](https://docs.slack.dev/reference/methods/chat.postMessage/),
@@ -644,13 +677,12 @@ Choose channels and a T3 project with that access in mind.
    The dashboard shows the bot and workspace ID or a reason the check failed. For local setup, a private JSON
    file at the same path takes the fields `botToken` and `userToken`. Restart the daemon after replacing it
    manually. Keep both tokens out of watch settings, shell arguments and synced folders.
-4. Run `skill-sync watch slack C123ABC <project>`, then `skill-sync watching`. A copied Slack channel or
-   message link also works. Watching the channel again with another T3 project redirects new messages.
-   The first Slack section block identifies the request and binds the plan to its text and project. If the
-   request is missing, the binding is missing or the project changes, the bot requires a new plan for approval.
-   Redirecting keeps the reading position but invalidates old plans, even if you switch back to the same project.
+4. Run `skill-sync watch slack C123ABC`, then `skill-sync watching`. A copied Slack channel or
+   message link also works.
+   The first Slack section block identifies the request and binds the plan to its text. If the
+   request or the binding is missing, the bot requires a new plan for approval.
    Before dispatching work, retrying a delivery or accepting a worker report, the daemon checks the original
-   workspace, bot, channel, project and watch. It drops stale items and keeps valid items in the same delivery.
+   workspace, bot, channel and watch. It drops stale items and keeps valid items in the same delivery.
    Use `skill-sync unwatch slack C123ABC` to stop. Tab after `unwatch slack` lists watched channel IDs.
    Each new watch has its own ID. Rewatching starts at the first successful read, even if you removed the last
    channel. The daemon skips messages from the gap and requires a new mention to resume an old thread.
@@ -671,40 +703,44 @@ and the watch commands reload it. Check what is active with `skill-sync watching
 
 ```json
 {
+  "harnesses": {
+    "t3": { "kind": "t3", "project": "<a T3 project's id>" }
+  },
   "commentWatch": {
     "tag": "clanker",
+    "harness": "t3",
     "sources": [
       {
         "kind": "google-doc",
         "document": "<the Doc's id>",
-        "tabs": [{ "tab": "<a tab's id>", "project": "<a T3 project's id>" }],
+        "tabs": ["<a tab's id>"],
         "tokenCommand": ["<a program>", "<its arguments>"]
       },
       {
         "kind": "github-pull-requests",
         "repositories": ["<owner>/<name>"],
-        "authors": ["<a login>"],
-        "project": "<a T3 project's id>"
+        "authors": ["<a login>"]
       },
       {
         "kind": "confluence",
         "site": "https://transcore.jira.com",
-        "pages": [{ "page": "<a page's id>", "project": "<a T3 project's id>" }]
+        "pages": ["<a page's id>"]
       },
       {
         "kind": "slack-channel",
-        "channel": "C123ABC",
-        "project": "<a T3 project's id>"
+        "channel": "C123ABC"
       },
       {
         "kind": "discord-channel",
-        "channel": "<a channel's id>",
-        "project": "<a T3 project's id>"
+        "channel": "<a channel's id>"
       }
     ]
   }
 }
 ```
+
+- **`harnesses`** defines each harness once, by a name of your choice, and **`harness`** names the one that answers every
+  source (Choosing who answers, below).
 
 - **`tag`** (optional, `clanker`) is the name that tags the agent wherever comments are watched, without its @. In Discord
   and Slack, a mention of the machine's bot tags it too.
@@ -712,27 +748,23 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   `https://docs.google.com/document/d/<document>/edit?tab=<tab>`. Each entry names a top-level tab, and every tab underneath
   it, at any depth, is watched, tabs made after the daemon started included: each read works out what is underneath from the
   Doc itself, so a new subtab is watched from the next read, with nothing to add here and no restart. An entry naming a tab
-  that is not top-level watches nothing, and `skill-sync watching` says which top-level tab to list instead. `project` is
-  the T3 project whose Comment Router answers what is left on the tab and on every tab underneath it. Renaming or moving a
-  tab changes nothing here.
+  that is not top-level watches nothing, and `skill-sync watching` says which top-level tab to list instead. Renaming or
+  moving a tab changes nothing here.
 - **`tokenCommand`** prints a Google access token for the account the machine reads and posts as. It is run without a shell,
   when a token is needed and again when Google refuses the one it gave. `quotaProject` (optional) is the Google Cloud project
   the Docs API counts the reads against. Removing the last watched Doc keeps its Google sign-in as the machine default
   under `commentWatch.google` unless a default is already configured.
-- **`repositories`**, **`authors`** and **`project`**: the open pull requests these people wrote there, and the T3 project
-  that routes their comments to their PR threads. All watch entries for the same repository must name the same project.
+- **`repositories`** and **`authors`**: the open pull requests these people wrote there.
   GitHub is read and answered as `gh` is signed in (`gh auth token`).
 - **`site`** and **`pages`**: a Confluence site's address, with no path (`https://transcore.jira.com` is DAT's), and each
-  watched page's id, the number in its link, which stays the same when a draft is published. `project` is the T3 project
-  whose Comment Router answers what is left there. Each site is read and answered as you are signed in to it in Google
+  watched page's id, the number in its link, which stays the same when a draft is published. Each site is read and answered as you are signed in to it in Google
   Chrome on this Mac, with no API token: every request is a same-origin `fetch` run in a Chrome tab you already have open
   on the site. The daemon uses any tab on the site's address that is not the one shown in its window, so it never changes
   what you are looking at. It never opens a tab or a window and never brings Chrome to the front. This needs macOS, Chrome
   running, and one such tab; without them the site fails to read and `skill-sync watching` says why. On Linux and Windows a
   Confluence site always fails to read, and nothing else stops.
 
-- **`channel`** and **`project`**: a Discord channel's ID, the last number in its link, and the T3 project whose Comment
-  Router answers what is left there. Every channel is read and answered as the machine's Discord bot. Its token is never in
+- **`channel`**: a Slack channel's ID, or a Discord channel's ID, the last number in its link. Every Discord channel is read and answered as the machine's Discord bot. Its token is never in
   the settings: set it on the [skill-sync dashboard](https://skill-sync.jive.sh/) in the machine's **Discord bot** field,
   which hands it to the machine's daemon over its connection and keeps it nowhere. The daemon keeps it in
   `~/.jive/comment-watch-discord-token`, readable by you alone, checks it with Discord, and the dashboard then shows the
@@ -746,19 +778,47 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   people’s messages there. Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each
   channel and nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
 
-**Named Slack harnesses.** Set `"harness": "review-agent"` on a Slack or Discord channel in `commentWatch.sources`
-and define `review-agent` in [`harnesses`](docs/pr-watch.md#draft-through-slack). Keep the channel’s `project`.
-New conversations there bypass the dispatch split. Comment watch saves `slack:review-agent` as the owner for
-follow-ups, approvals, rejections, retries and draft corrections. A rejection authorizes no work. If the agent
-is unavailable, the watch keeps the assignment. It never falls back to T3. Keep the harness defined until
-existing conversations finish. Changing the channel setting does not move them.
+**Choosing who answers.** A harness is what answers comments. `commentWatch.harness` names one entry of `harnesses`, and that
+one answers every source, whatever its kind. A source has no harness or project of its own. There are two kinds:
 
-[Connect the agent over MCP](#connect-a-workflow-client-over-mcp) to let it inspect workflows while
-planning. After the requester approves a plan in Slack, Comment watch sends the agent the plan and
-an approval reference. The agent can submit one event to the selected workflow. The workflow checks
-the inputs and runs the work. Corrections and reminders grant no permission to repeat it.
-Check the reply’s **Harness** line for the conversation owner. A workflow can choose a separate
-agent for its own work, such as [drafting a PR brief](docs/pr-watch.md#draft-through-slack).
+- **`t3`**: a T3 project, reached through its Comment Router thread (T3 deliveries, below).
+- **`slack`**: an agent another Slack app runs, such as Claude Tag. `channel` is the channel the daemon posts its requests
+  in, and `botUser` is the agent's Slack member ID. `threadTs` (optional) keeps every request in one thread.
+
+```json
+{
+  "harnesses": {
+    "t3": { "kind": "t3", "project": "<a T3 project's id>" },
+    "review-agent": { "kind": "slack", "channel": "C0987654321", "botUser": "U0987654321" }
+  }
+}
+```
+
+`skill-sync watch harness <name>` changes which one answers. New conversations go to it. A conversation that has started
+keeps its harness for follow-ups, approvals, rejections, retries and draft corrections, even while that harness is
+unavailable, so keep a harness defined until its conversations finish.
+After a change from T3 to a Slack harness, keep exactly one `t3` harness defined for the conversations T3 already has. With
+several, the watch can't tell which T3 project they are in.
+
+Comment watch saves a Slack harness as `slack:<name>`, which the reply’s **Harness** line shows. Its agent
+[reads the workflows by posting commands](#let-a-slack-agent-use-the-workflows) while it plans. After the requester
+approves a plan, Comment watch sends the agent the plan and the request ID to submit its one event with. That limit is in
+the request’s wording, and the daemon does not enforce it. Corrections and reminders grant no permission to repeat the
+work, and a rejection authorizes none. A workflow can choose a separate
+harness for its own work, such as [drafting a PR brief](docs/pr-watch.md#draft-through-slack).
+
+**Upgrading to 0.38.0.** Settings written for an older version stop the comment watch from loading, and
+`skill-sync watching` gives the field and what to write instead. Nothing converts them. In `~/.jive/skill-sync.jsonc`:
+
+1. Define the harness that answers in `harnesses`. For T3, take the project ID from any source's old `project`.
+2. Set `commentWatch.harness` to its name.
+3. Remove `project` and `harness` from every source.
+4. Write a Doc's `tabs` and a Confluence site's `pages` as plain IDs: `"tabs": ["t.1"]` instead of
+   `"tabs": [{ "tab": "t.1", "project": "…" }]`.
+5. Give a PR Watch rule whose `brief.harness` is `"t3"` a harness of that name. T3 is no longer built in.
+
+Then restart the daemon. Comments found before the upgrade stay with the T3 project they were found for. The next comment in one
+of those conversations goes to the harness the settings name. A Slack plan that was waiting for approval must be requested again.
 
 **T3 deliveries.** Bind a T3 webhook task to the **Comment Router** thread of each project that uses T3. Add the task URLs to
 `~/.jive/comment-watch-t3.json`. Each URL can wake its thread, so make the file readable by you alone.
@@ -767,8 +827,7 @@ agent for its own work, such as [drafting a PR brief](docs/pr-watch.md#draft-thr
 { "commentRouters": { "<a T3 project's id>": "<webhook bound to its Comment Router>" } }
 ```
 
-When upgrading from 0.16.x, replace the old `router` and `projects` keys with `commentRouters`. Add a `project` to
-each GitHub watch entry in `~/.jive/skill-sync.jsonc`, then restart the daemon to load the two files.
+When upgrading from 0.16.x, replace the old `router` and `projects` keys with `commentRouters`, then restart the daemon.
 
 For T3 deliveries, the daemon selects both the project and the destination. A Doc or Confluence comment is answered in Comment Router.
 A PR comment is passed to the thread for the PR URL, starting that thread on the first delivery. Set the task's filter
@@ -785,8 +844,8 @@ The task prompt uses the following fields to carry out the delivery.
 | `prUrl` | the pull request's link, or empty |
 | `agent` | for starting a PR thread, the provider (`claude` or `codex`) of the first inference subscription in the configured order that may be tried now, read as the delivery is sent; empty where none may |
 
-Comment watch can start without `~/.jive/comment-watch-t3.json` when every source is a Slack or Discord channel
-assigned to a named Slack harness. PR Watch can start without it when every rule uses a named Slack brief writer.
+Comment watch can start without `~/.jive/comment-watch-t3.json` when `commentWatch.harness` names a Slack harness.
+PR Watch can start without it when every rule’s `brief.harness` does.
 Other configurations require a readable, valid T3 settings file. If only one of the two needs the file, only that one
 stops without it. Keep webhooks for any older T3 conversations still in use.
 If a project has no configured webhook or T3 is unavailable, its T3 deliveries stay queued.
@@ -809,8 +868,8 @@ The dispatch experiment compares three ways a draft reply to a comment gets writ
 The unit of assignment is a conversation on one watch database. The unit of measurement is one request for a draft,
 including a separate request when the style check sends a draft back.
 
-**The rule.** A channel with an explicit `harness` uses that route, including `"t3"` to select T3 directly.
-For other eligible conversations the flag rule is `skill-sync-dispatch-v1`, kept in the watch's own
+**The rule.** The split applies where `commentWatch.harness` names a `t3` harness. A Slack harness gets every new
+conversation itself. The flag rule is `skill-sync-dispatch-v1`, kept in the watch's own
 database, `~/.jive/comment-watch/comment-watch.db` (tables `flag_rules` and `flag_shares`). [OpenFeature](https://openfeature.dev)
 reads those tables for each new conversation in the split. Dispatch is always on. By default, `t3` gets 100% of
 that split. Set the split in whole percentages that add up to 100. Omitted variants get 0%.
@@ -1367,7 +1426,9 @@ commands and `skill-sync watching` know of it is one implementation of `ISourceK
 How a delivery reaches an agent is one implementation of `IDispatcher` (`dispatch/interface.ts`) for each route, supplied
 where the watch starts (`service.ts`): `dispatch/t3.ts` for T3, and `dispatch/drafting.ts` over a drafting session for
 `native` (`dispatch/native.ts`), `custom` (`harness/`) and named Slack agents (`dispatch/slack.ts`).
-The dispatch experiment (`dispatch/experiment.ts`) checks channel overrides before consulting the feature flags service (`flags/`).
+The dispatch experiment (`dispatch/experiment.ts`) consults the feature flags service (`flags/`) only where the settings name a `t3` harness.
+
+The commands of a Slack harness are a workflow of their own, **Answer harness command**, in `src/internal/harness-commands/`.
 
 ## Configuration
 

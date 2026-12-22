@@ -1,12 +1,13 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
+import { answersThroughSlackHarness } from '../../fakes/slack-harness-watch.test';
 import type { ISiteSession, SiteRequest } from '../confluence-page/session';
 import type { ThreadSnapshot } from '../interface';
 import { KEPT_OPEN } from '../kept-open';
 import { JiraSource, jiraText } from './impl';
 
 const link = 'https://company.atlassian.net/projects/PRJ';
-const settings = { kind: 'jira', link, project: 'team', watchId: 'watch', generation: 'generation' } as const;
+const settings = { kind: 'jira', link, watchId: 'watch', generation: 'generation' } as const;
 const date = (offset: number) => new Date(Date.now() + offset * 1000).toISOString();
 const text = (value: string) => ({ type: 'text', text: value });
 const doc = (value: string) => ({ type: 'doc', content: [{ type: 'paragraph', content: [text(value)] }] });
@@ -66,7 +67,7 @@ class JiraSite implements ISiteSession {
     if (path.endsWith('/comment')) {
       const body = Option.getOrThrow(maybeBody);
       this.writes.push({ path, body });
-      return ok({ ...row('5', 'answer'), ...(typeof body === 'object' ? body : {}), author: { ...author, accountId: 'me' } });
+      return ok({ ...row(String(4 + this.writes.length), 'answer'), ...(typeof body === 'object' ? body : {}), author: { ...author, accountId: 'me' } });
     }
     throw new Error(path);
   }
@@ -194,3 +195,19 @@ test('Atlassian document paragraphs preserve multiline replies and ignore quoted
   ] }).trim()).toBe('');
   expect(jiraText({ type: 'paragraph', content: [{ type: 'mention', attrs: { text: '@Clanker' } }, text(' hello')] })).toBe('@Clanker hello');
 });
+
+test('a request on a Jira ticket is answered through a Slack harness, and so is the approval of its plan', async () => {
+  const site = new JiraSite();
+  for (const comment of [site.original, site.public]) comment.body = doc('For people');
+  await answersThroughSlackHarness({
+    source: () => new JiraSource({ watch: settings, tag: 'clanker', session: site }),
+    comment: (text) => { site.more.push(row('20', `@clanker ${text}`)); site.fields.updated = date(10); },
+    approve: (plan) => {
+      site.more.push({ ...row('5', `🤖: **Plan**\n- ${plan}`), created: date(40), author: { ...author, accountId: 'me' } },
+        { ...row('21', 'clanker APPROVED'), created: date(50) });
+      site.fields.updated = date(50);
+    },
+    holding: (text) => site.writes.map((write) => JSON.stringify(write)).filter((write) => write.includes(text)),
+    later: () => undefined,
+  });
+}, 60_000);

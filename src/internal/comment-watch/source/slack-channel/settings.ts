@@ -4,17 +4,15 @@ import type { SourceSettings } from '../../settings';
 
 export const SlackChannelSettings = Schema.Struct({
   id: Schema.optionalKey(Schema.NonEmptyString),
-  harness: Schema.optionalKey(Schema.NonEmptyString),
   kind: Schema.Literal('slack-channel'),
   channel: ChannelId,
-  project: Schema.NonEmptyString,
   watchId: Schema.optionalKey(Schema.NonEmptyString),
   generation: Schema.optionalKey(Schema.NonEmptyString),
 });
 export type SlackChannelSettings = typeof SlackChannelSettings.Type;
 export const isSlackChannel = (s: SourceSettings): s is SlackChannelSettings => s.kind === 'slack-channel';
 export const SlackChannelWatchChange = Schema.Union([
-  Schema.Struct({ action: Schema.Literal('watch'), kind: Schema.Literal('slack'), channel: ChannelId, project: Schema.NonEmptyString }),
+  Schema.Struct({ action: Schema.Literal('watch'), kind: Schema.Literal('slack'), channel: ChannelId }),
   Schema.Struct({ action: Schema.Literal('unwatch'), kind: Schema.Literal('slack'), channel: ChannelId }),
 ]);
 

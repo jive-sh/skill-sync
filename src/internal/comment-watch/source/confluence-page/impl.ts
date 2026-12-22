@@ -81,7 +81,7 @@ export class ConfluencePageSource implements ICommentSource {
   constructor(private readonly set: ConfluencePageSettings & { readonly tag: string }, deps: { readonly session: ISiteSession }) {
     this.id = `confluence:${set.site}`;
     this.api = new ConfluenceApi({ session: deps.session, site: set.site });
-    this.settings = [this.place(set.pages.map((p) => ({ id: p.page, name: null, link: pageLink({ site: set.site, page: p.page }), missing: null, pulls: null, coveredBy: null })))];
+    this.settings = [this.place(set.pages.map((page) => ({ id: page, name: null, link: pageLink({ site: set.site, page }), missing: null, pulls: null, coveredBy: null })))];
   }
 
   *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
@@ -89,7 +89,7 @@ export class ConfluencePageSource implements ICommentSource {
     const me = yield* this.me();
     const read: ReadPage[] = [];
     const entries: Array<NamedPlace['entries'][number]> = [];
-    for (const { page } of this.set.pages) {
+    for (const page of this.set.pages) {
       if (pickup && (pickup.notice.tenant !== this.set.site || pickup.notice.resource !== page || !was.pages.includes(page))) continue;
       const meta = yield* this.pageMeta(page);
       if (Option.isNone(meta)) {
@@ -104,7 +104,6 @@ export class ConfluencePageSource implements ICommentSource {
     const settles: SettleSignal[] = [];
     const snapshots: ThreadSnapshot[] = [];
     for (const { page, meta, threads } of read) {
-      const project = this.set.pages.find((p) => p.page === page)!.project;
       // Only the newest plan's reactions can decide anything (`verdicts.ts`).
       const plans = threads.filter((t) => !t.resolved).flatMap((thread) => {
         const plan = newestPlan(this.said({ posts: thread.posts, me }));
@@ -115,7 +114,7 @@ export class ConfluencePageSource implements ICommentSource {
         const conversation = conversationOf({ page, thread });
         const common = {
           title: meta.title, where: thread.where, ref: JSON.stringify({ page, root: thread.root, location: thread.location } satisfies (typeof Ref)['Type']),
-          target: { kind: 'project' as const, id: project }, opening: null, acknowledgementLine: null,
+          target: { kind: 'project' as const }, opening: null, acknowledgementLine: null,
         };
         const said = this.said({ posts: thread.posts, me }).map((s) => ({ ...s, reactions: reactions.get(s.post.id) ?? [] }));
         const readings = readConversation({ posts: said, tag: this.set.tag });
@@ -167,7 +166,7 @@ export class ConfluencePageSource implements ICommentSource {
       settles,
       threads: snapshots,
       // A page that could not be read was not read: what is on it when it can be is from before.
-      cursor: pickup ? Option.getOrThrow(cursor) : JSON.stringify({ pages: this.set.pages.map((p) => p.page).filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
+      cursor: pickup ? Option.getOrThrow(cursor) : JSON.stringify({ pages: this.set.pages.filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
       watched: [this.place(entries)],
       notes: [
         `${read.length} page${read.length === 1 ? '' : 's'} read, ${threads} thread${threads === 1 ? '' : 's'}`,

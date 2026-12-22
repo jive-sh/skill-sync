@@ -11,7 +11,7 @@ const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' };
-const channel = { id: 'reviews', kind: 'slack-channel', channel: 'CDEST', project: 'project', harness: 'reviewer' };
+const channel = { id: 'reviews', kind: 'slack-channel', channel: 'CDEST' };
 const rule = { id: 'direct', organization: 'acme', needsMyReview: true, destination: 'reviews', brief: { skill: 'pr-brief', harness: 'reviewer' } };
 
 /** A machine whose settings file holds these rules, and what the daemon starts each watch with. */
@@ -20,7 +20,7 @@ function machine(rules?: ReadonlyArray<object>) {
   dirs.push(home);
   const settingsFile = join(home, 'settings.json');
   writeFileSync(settingsFile, JSON.stringify({
-    harnesses: { reviewer }, commentWatch: { sources: [channel] }, ...(rules && { pullRequestWatch: { rules } }),
+    harnesses: { reviewer, t3: { kind: 't3', project: 'project' } }, commentWatch: { harness: 'reviewer', sources: [channel] }, ...(rules && { pullRequestWatch: { rules } }),
   }));
   const input = { home, settingsFile, claudeCommand: undefined };
   return {
@@ -83,6 +83,6 @@ test('a comment watch on a named harness needs no Comment Router, and one on T3 
   const { home, comments } = machine();
   const named = await comments();
   try { expect(named.notWatching).toBeNull(); } finally { await named.stop?.(); }
-  writeFileSync(join(home, 'settings.json'), JSON.stringify({ harnesses: { reviewer }, commentWatch: { sources: [{ ...channel, harness: 't3' }] } }));
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ harnesses: { reviewer, t3: { kind: 't3', project: 'project' } }, commentWatch: { harness: 't3', sources: [channel] } }));
   expect((await comments()).notWatching).toContain('Comment Router');
 });

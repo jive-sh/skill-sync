@@ -12,13 +12,12 @@ import { T3_VARIANT, type Assignment } from './experiment';
 import { Dispatched, type DispatchRoutes, type ApprovedTurn } from './interface';
 
 export interface DispatchServices {
-  /** The delivery reference for an approved execution. The server verifies each submission independently. */
-  readonly approvalFor?: ((event: KnownEvent, deliveryId: string) => string | undefined) | undefined;
   readonly store: ICommentStore;
   readonly sources: ReadonlyArray<ICommentSource>;
   readonly routes: DispatchRoutes;
   readonly tag: string;
   readonly now: () => number;
+  readonly t3Project?: string | undefined;
 }
 
 /** Lets every route go of what it kept for a delivery, once Tell has recorded it as told; a route that kept nothing ignores it. */
@@ -39,7 +38,7 @@ function* slackApproval(deps: DispatchServices, delivery: Delivery, event: Known
     held.event.kind === 'plan approved' && held.event.ref === event.ref && held.event.text.trim()) {
     return {
       binding: keyOf({ of: run.session, id: JSON.stringify([run.assignment, event.key, event.ref, held.event.text]) }),
-      prompt: run.dispatched === null ? approvedPrompt(held.event, deps.approvalFor?.(event, delivery.id)) : '',
+      prompt: run.dispatched === null ? approvedPrompt(held.event, delivery.id) : '',
     };
   }
   if (!held && corrections.length === 1 && correction?.event.key === event.key && !correction.update) {

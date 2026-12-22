@@ -22,9 +22,10 @@ function failure<A>(effect: Effect.Effect<A, string>) {
   return result.failure;
 }
 
-const slack = { kind: 'slack-channel', channel: 'C100', project: 'work', id: 'reviews', harness: 'tag' } as const;
-const discord = { kind: 'discord-channel', channel: '123', project: 'work', id: 'team' } as const;
+const slack = { kind: 'slack-channel', channel: 'C100', id: 'reviews' } as const;
+const discord = { kind: 'discord-channel', channel: '123', id: 'team' } as const;
 const tag = { kind: 'slack', channel: 'C200', botUser: 'U123', threadTs: '123.456' } as const;
+const t3 = { kind: 't3', project: 'work' } as const;
 const mine = {
   id: 'mine', organization: 'example', needsMyReview: true, needsTeamReview: false, intakeChannels: [],
   destination: 'reviews', mention: 'U567', onFirstRun: 'recordExisting',
@@ -36,13 +37,14 @@ const team = {
 } as const;
 const config = `{
   "commentWatch": {
+    "harness": "tag",
     "sources": [
       ${JSON.stringify(slack)},
-      // { "kind": "slack-channel", "channel": "C400", "project": "work" },
+      // { "kind": "slack-channel", "channel": "C400" },
       ${JSON.stringify(discord)},
     ],
   },
-  "harnesses": { "tag": ${JSON.stringify(tag)}, },
+  "harnesses": { "tag": ${JSON.stringify(tag)}, "t3": ${JSON.stringify(t3)}, },
   "pullRequestWatch": {
     "pollSeconds": 60,
     "rules": [
@@ -65,7 +67,8 @@ test('startup resolves both destinations and a named Slack thread in JSONC', () 
 
 test('commenting out PR Watch disables it without disabling Comment Watch', () => {
   const file = save(`{
-    "commentWatch": { "sources": [${JSON.stringify(discord)},] },
+    "commentWatch": { "harness": "t3", "sources": [${JSON.stringify(discord)},] },
+    "harnesses": { "t3": ${JSON.stringify(t3)} },
     // "pullRequestWatch": { "rules": [] },
   }`);
   const { watch: { comments }, prs } = Effect.runSync(readBoth(file));
@@ -78,7 +81,7 @@ test.each([
   { rule: { destination: 'C100' }, error: 'destination C100' },
   { rule: { mention: '456' }, error: 'invalid destination mention' },
   { rule: { destination: 'team' }, error: 'invalid destination mention' },
-  { rule: { brief: { ...mine.brief, harness: 'unknown' } }, error: 'unknown brief harness unknown' },
+  { rule: { brief: { ...mine.brief, harness: 'unknown' } }, error: 'brief.harness is "unknown", and "harnesses" defines no "unknown"' },
   { rule: { needsMyReview: false }, error: 'enable at least one input' },
   { rule: { intakeChannels: ['C300', 'C300'] }, error: 'duplicate intake channel' },
   { rule: { intakeChannels: ['C100'] }, error: 'destination cannot also be an intake channel' },
@@ -91,29 +94,28 @@ test.each([
 });
 
 test.each([
-  { change: { harnesses: { t3: tag } }, error: 'reserved' },
-  { change: { harnesses: { 'bad name': tag } }, error: 'bad name' },
-  { change: { harnesses: { tag: { ...tag, threadTS: '123.456' } } }, error: 'threadTS' },
-  { change: { harnesses: { tag: { ...tag, threadTs: 'bad' } } }, error: 'threadTs' },
-  { change: { harnesses: { tag: { ...tag, botUser: 'C200' } } }, error: 'botUser' },
-  { change: { commentWatch: { sources: [slack] } }, error: 'Unknown Comment watch harness tag' },
-  { change: { commentWatch: { sources: [discord, { ...discord, channel: '789' }] } }, error: 'Duplicate commentWatch channel id team' },
+  { change: { harnesses: { t3, 'bad name': tag } }, error: 'bad name' },
+  { change: { harnesses: { t3, tag: { ...tag, threadTS: '123.456' } } }, error: 'threadTS' },
+  { change: { harnesses: { t3, tag: { ...tag, threadTs: 'bad' } } }, error: 'threadTs' },
+  { change: { harnesses: { t3, tag: { ...tag, botUser: 'C200' } } }, error: 'botUser' },
+  { change: { commentWatch: { harness: 'tag', sources: [slack] } }, error: 'commentWatch.harness is "tag", and "harnesses" defines no "tag"' },
+  { change: { commentWatch: { sources: [slack] } }, error: 'commentWatch needs "harness"' },
+  { change: { commentWatch: { harness: 't3', sources: [discord, { ...discord, channel: '789' }] } }, error: 'Duplicate commentWatch channel id team' },
   { change: { pullRequestWatch: { pollSeconds: 60, rules: [team, team] } }, error: 'duplicate id' },
 ])('startup rejects invalid references and definitions with $error', ({ change, error }) => {
-  const file = save(JSON.stringify({ commentWatch: { sources: [discord] }, ...change }));
+  const file = save(JSON.stringify({ harnesses: { t3 }, commentWatch: { harness: 't3', sources: [discord] }, ...change }));
   expect(failure(readPrSettings(file))).toContain(error);
 });
 
 test.each([
   { kind: 'slack-channel', channel: 'C100' },
   { kind: 'discord-channel', channel: '123' },
-])('validates $kind routing even without a destination id or PR rules', ({ kind, channel }) => {
-  const source = { kind, channel, project: 'work' };
-  const read = (...sources: object[]) => readWatchSettings(save(JSON.stringify({ commentWatch: { sources }, harnesses: { tag } })));
+])('reads a $kind source without a destination id or PR rules, and refuses a mistyped or repeated one', ({ kind, channel }) => {
+  const source = { kind, channel };
+  const read = (...sources: object[]) => readWatchSettings(save(JSON.stringify({ commentWatch: { harness: 'tag', sources }, harnesses: { tag } })));
   expect(failure(read({ ...source, harnses: 'tag' }))).toContain('harnses');
-  expect(failure(read({ ...source, harness: 'constructor' }))).toContain('Unknown Comment watch harness constructor');
-  expect(failure(read({ ...source, harness: 'tag' }, { ...source, harness: 't3' }))).toContain('named twice');
-  expect(Effect.runSync(read({ ...source, harness: 'tag' })).comments.sources).toEqual([{ ...source, harness: 'tag' }]);
+  expect(failure(read(source, source))).toContain('named twice');
+  expect(Effect.runSync(read(source)).comments.sources as ReadonlyArray<object>).toEqual([source]);
 });
 
 test.each([
@@ -129,7 +131,7 @@ test('editing an unrelated source preserves disabled lines, destinations, rules 
   const file = save(config);
   const before = Effect.runSync(readBoth(file));
   const channel = { kind: 'slack', channel: 'C500' };
-  expect(Effect.runSync(changeWatchSettings(file, { ...channel, action: 'watch', project: 'work' }))).toBe(true);
+  expect(Effect.runSync(changeWatchSettings(file, { ...channel, action: 'watch' }))).toBe(true);
   expect(Effect.runSync(readWatchSettings(file)).comments.sources).toHaveLength(3);
   expect(Effect.runSync(changeWatchSettings(file, { ...channel, action: 'unwatch' }))).toBe(true);
   expect(Effect.runSync(readBoth(file))).toEqual(before);
@@ -141,7 +143,8 @@ test('editing an unrelated source preserves disabled lines, destinations, rules 
 
 test('commenting out optional inputs disables them and keeps the first scan quiet', () => {
   const file = save(`{
-    "commentWatch": { "sources": [${JSON.stringify(discord)}] },
+    "commentWatch": { "harness": "t3", "sources": [${JSON.stringify(discord)}] },
+    "harnesses": { "t3": ${JSON.stringify(t3)} },
     "pullRequestWatch": { "rules": [{
       "id": "mine", "organization": "acme", "destination": "team",
       "needsMyReview": true,
@@ -158,7 +161,7 @@ test('commenting out optional inputs disables them and keeps the first scan quie
 const installation = { appId: 'AAPP', teamId: 'TONE', botUser: 'UAGENT' };
 test('a named Slack harness cannot ask the configured Comment Watch bot to answer itself', () => {
   const file = save(JSON.stringify({
-    commentWatch: { slack: installation, sources: [slack] },
+    commentWatch: { harness: 'tag', slack: installation, sources: [slack] },
     harnesses: { tag: { ...tag, botUser: installation.botUser } },
   }));
   expect(failure(readWatchSettings(file))).toContain('harnesses.tag.botUser must differ from commentWatch.slack.botUser');
@@ -167,7 +170,7 @@ test('a named Slack harness cannot ask the configured Comment Watch bot to answe
 test('Comment Watch and PR Watch share the Slack installation through a JSONC edit', () => {
   for (const slack of [installation, { ...installation, tokenFile: 'comment-watch-slack-tokens-work_1' }]) {
     const file = save(config.replace('"commentWatch": {', `"commentWatch": { "slack": ${JSON.stringify(slack)},`));
-    Effect.runSync(changeWatchSettings(file, { action: 'watch', kind: 'slack', channel: 'C500', project: 'work' }));
+    Effect.runSync(changeWatchSettings(file, { action: 'watch', kind: 'slack', channel: 'C500' }));
     const { watch: { comments }, prs } = Effect.runSync(readBoth(file));
     expect(comments.slack).toEqual(slack);
     expect(prs.slack).toEqual(slack);
@@ -182,7 +185,7 @@ test('Slack app identity is complete and its tokens are kept separate from other
     ...['', '..', '../tokens', '/tmp/tokens', 'skill-sync.jsonc', 'slack-api-relay.json',
       'comment-watch-slack-tokens-../../other'].map(tokenFile => ({ ...installation, tokenFile })),
   ]) {
-    const file = save(JSON.stringify({ commentWatch: { sources: [], slack } }));
+    const file = save(JSON.stringify({ harnesses: { t3 }, commentWatch: { harness: 't3', sources: [], slack } }));
     expect(failure(readWatchSettings(file))).toContain('slack');
   }
 });

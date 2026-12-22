@@ -30,7 +30,7 @@ const setup = () => {
     return listing;
   };
   const read = async () => (await list()).events.map((l) => l.event);
-  return { slack, source, list, read, restart: (project = 'project') => { source = slack.source(file, project); return source; } };
+  return { slack, source, list, read, restart: () => { source = slack.source(file); return source; } };
 };
 
 test('Slack checks the workspace and acknowledges the tagged reply before reading just its thread', async () => {
@@ -127,10 +127,10 @@ test('unwatching even the last Slack channel invalidates its cursor, pending rep
   const file = path.join(root, crypto.randomUUID());
   const settings = file + '.json';
   Effect.runSync(saveSlackTokens({ file, tokens }));
-  fs.writeFileSync(settings, '{}');
-  const watch = { action: 'watch', kind: 'slack', channel: CHANNEL, project: 'project' };
+  fs.writeFileSync(settings, JSON.stringify({ harnesses: { t3: { kind: 't3', project: 'project' } }, commentWatch: { harness: 't3', sources: [] } }));
+  const watch = { action: 'watch', kind: 'slack', channel: CHANNEL };
   const channels = () => Effect.runSync(readSettings(settings)).sources.filter(isSlackChannel);
-  const start = () => slack.source(file, 'project', channels());
+  const start = () => slack.source(file, channels());
   Effect.runSync(changeSettings(settings, watch));
   const first = start();
   const baseline = await run(() => first.newSince(Option.none()));
@@ -164,7 +164,7 @@ test('Slack watches a channel from its first read, paginates, answers the root, 
   const events = await read();
   expect(events).toHaveLength(1);
   const event = events[0]!;
-  expect(event).toMatchObject({ kind: 'comment', text: '@clanker build?', target: { kind: 'project', id: 'project' } });
+  expect(event).toMatchObject({ kind: 'comment', text: '@clanker build?', target: { kind: 'project' } });
   const text = '🤖: - It passed. https://example.com/?a=1&b=2';
   const posted = await run(() => source.reply(event, text));
   expect(slack.posts[0]).toMatchObject({ channel: CHANNEL, thread_ts: root, reply_broadcast: false, text });
@@ -311,50 +311,34 @@ test('a missing Slack account cannot be mistaken for a bot veto or cached as one
   expect((await read()).map((e) => e.kind)).toEqual(['plan rejected']);
 });
 
-test.each(['reaction', 'clanker APPROVED'])('returning to the original Slack project never revives an old %s vote', async (vote) => {
+test.each(['reaction', 'clanker APPROVED'])('watching a Slack channel again never revives an old %s vote', async (vote) => {
   const slack = new FakeSlack();
   const file = path.join(root, crypto.randomUUID());
   Effect.runSync(saveSlackTokens({ file, tokens }));
   const settings = file + '.json';
-  fs.writeFileSync(settings, '{}');
-  const redirect = (project: string) => {
-    Effect.runSync(changeSettings(settings, { action: 'watch', kind: 'slack', channel: CHANNEL, project }));
-    return slack.source(file, project, Effect.runSync(readSettings(settings)).sources.filter(isSlackChannel));
+  fs.writeFileSync(settings, JSON.stringify({ harnesses: { t3: { kind: 't3', project: 'project' } }, commentWatch: { harness: 't3', sources: [] } }));
+  const watch = () => {
+    Effect.runSync(changeSettings(settings, { action: 'watch', kind: 'slack', channel: CHANNEL }));
+    return slack.source(file, Effect.runSync(readSettings(settings)).sources.filter(isSlackChannel));
   };
-  const first = redirect('A');
+  const first = watch();
   const baseline = await run(() => first.newSince(Option.none()));
   const rootTs = slack.say({ text: MENTION + ' rename' });
   const old = await run(() => first.newSince(Option.some(baseline.cursor)));
   await run(() => first.reply(old.events[0]!.event, plan));
-  redirect('B');
+  Effect.runSync(changeSettings(settings, { action: 'unwatch', kind: 'slack', channel: CHANNEL }));
   if (vote === 'reaction') slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
   else slack.say({ thread_ts: rootTs, text: 'clanker APPROVED' });
-  const again = redirect('A');
+  const again = watch();
+  const restarted = await run(() => again.newSince(Option.some(old.cursor)));
+  expect(restarted.events).toEqual([]);
   slack.say({ thread_ts: rootTs, text: MENTION + ' Propose it again' });
-  const next = await run(() => again.newSince(Option.some(old.cursor)));
+  const next = await run(() => again.newSince(Option.some(restarted.cursor)));
   expect(next.events.map((e) => e.event.text)).toEqual(['@clanker Propose it again']);
   await run(() => again.reply(next.events[0]!.event, plan));
   slack.say({ thread_ts: rootTs, text: 'clanker APPROVED' });
   const current = await run(() => again.newSince(Option.some(next.cursor)));
   expect(current.events.map((e) => e.event.kind)).toEqual(['plan approved']);
-});
-
-test.each(['reaction', 'clanker APPROVED'])('redirecting Slack before the first plan read blocks an old %s approval but keeps new requests', async (vote) => {
-  const { slack, source, read, restart } = setup();
-  await read();
-  const root = slack.say({ text: MENTION + ' rename' });
-  const request = (await read())[0]!;
-  await run(() => source.reply(request, plan));
-  const redirected = restart('new-project');
-  if (vote === 'clanker APPROVED') slack.say({ thread_ts: root, text: 'clanker APPROVED' });
-  else slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
-  expect(await read()).toEqual([]);
-  slack.say({ thread_ts: root, text: MENTION + ' Please propose a new plan.' });
-  const next = (await read())[0]!;
-  expect(next.target).toEqual({ kind: 'project', id: 'new-project' });
-  await run(() => redirected.reply(next, plan));
-  slack.say({ thread_ts: root, text: 'clanker APPROVED' });
-  expect((await read()).map((e) => e.kind)).toEqual(['plan approved']);
 });
 
 test('a Slack plan without a verifiable request cannot authorize work', async () => {
@@ -707,7 +691,7 @@ test('Comment Watch and dashboard verify the same Slack installation, with no ex
     deps: { client, home, signIn() { throw new Error('unexpected sign-in'); } },
     settings: {
       tag: 'clanker', slack: { ...installation, appId },
-      sources: [{ kind: 'slack-channel', channel: CHANNEL, project: 'work' }],
+      sources: [{ kind: 'slack-channel', channel: CHANNEL }],
     },
   })[0]!;
   slack.requests.length = 0;

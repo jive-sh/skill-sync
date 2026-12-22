@@ -96,8 +96,6 @@ const Ref = Schema.fromJsonString(Schema.Struct({
   channel: Schema.String,
   message: Schema.String,
   watchId: Schema.optionalKey(Schema.String),
-  /** The watched channel for a new conversation first seen in a child thread. */
-  parent: Schema.optionalKey(Schema.String),
   /** Absent on older comments and where the bot could not start threads. */
   thread: Schema.optionalKey(Schema.String),
   reactor: Schema.optionalKey(Schema.String),
@@ -132,8 +130,8 @@ export class DiscordChannelSource implements ICommentSource {
   private maybeBot: string | null = null;
   /** The channels and threads as the last read found them. */
   private readonly channels = new Map<string, Channel>();
-  /** The watched project of each readable channel and active bot-owned thread in the last successful listing. */
-  private reminderProjects: ReadonlyMap<string, DiscordChannelSettings> = new Map();
+  /** The settings of each readable channel and active bot-owned thread in the last successful listing. */
+  private reminderChannels: ReadonlyMap<string, DiscordChannelSettings> = new Map();
   /** The comments the last listing looked at, with their reactions as it read them. */
   private last: ReadonlyArray<Looked> = [];
   /** Comments whose 👀 was right when last shown, so the next listing looks at them no more. */
@@ -150,10 +148,15 @@ export class DiscordChannelSource implements ICommentSource {
     const ref = Schema.decodeUnknownOption(Ref)(event.ref);
     if (Option.isNone(ref) || event.target.kind !== 'project') return false;
     const { channel, message, thread } = ref.value;
-    const settings = this.reminderProjects.get(channel);
-    if (settings?.project !== event.target.id || settings.watchId !== ref.value.watchId) return false;
+    const settings = this.reminderChannels.get(channel);
+    if (settings === undefined || settings.watchId !== ref.value.watchId) return false;
     // A channel comment may name the thread it will start. A reply in a thread names that thread as its channel.
     return thread === undefined || thread === channel || thread === message;
+  }
+
+  /** A listing is what names the channel each thread is in. */
+  awaitsListing(event: Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'>): boolean {
+    return !this.acceptsReminder(event);
   }
 
   *newSince(cursor: Option.Option<string>, unanswered?: () => Effect.fn.Return<ReadonlyArray<Pick<SourceEvent, 'ref'>>, WatchStoreError>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
@@ -242,7 +245,7 @@ export class DiscordChannelSource implements ICommentSource {
     const replies = new Map<string, Taken[]>();
     const decided = new Map<string, SourceEvent | null>();
     const servers = new Map<string, Server>();
-    const reminderProjects = new Map<string, DiscordChannelSettings>();
+    const reminderChannels = new Map<string, DiscordChannelSettings>();
     const watched: NamedPlace[] = [];
     const events: Array<Omit<Listed, 'conversation'>> = [];
     const settles: SettleSignal[] = [];
@@ -312,7 +315,7 @@ export class DiscordChannelSource implements ICommentSource {
     });
 
     for (const settings of this.set.channels) {
-      const { channel, project, watchId } = settings;
+      const { channel, watchId } = settings;
       if (focus && channel !== focus.resource) continue;
       if (watchId) watchIds[channel] = watchId;
       const previous = continuing.has(channel) ? was.after[channel] : undefined;
@@ -343,8 +346,8 @@ export class DiscordChannelSource implements ICommentSource {
       // Threads the bot started on messages in this channel: the conversations it answers there.
       const own = (server?.threads ?? []).filter((t) => t.parent_id === channel && t.owner_id === bot);
       if (focus && focus.conversation !== channel && !own.some(t => t.id === focus.conversation)) return yield* Effect.fail(unavailable());
-      reminderProjects.set(channel, settings);
-      for (const thread of own) reminderProjects.set(thread.id, settings);
+      reminderChannels.set(channel, settings);
+      for (const thread of own) reminderChannels.set(thread.id, settings);
       if (previous === undefined) {
         // Everything there now was there before the channel was first watched.
         const [newest] = yield* this.api.messages({ channel, after: Option.none() });
@@ -368,11 +371,11 @@ export class DiscordChannelSource implements ICommentSource {
       // A reply among the same messages can decide a plan before reactions are considered.
       this.notePlans({ channel: found.channel, plans, messages, bot, parent: channel, conversationOf: (m) => m.message_reference?.message_id ?? null });
       for (const message of messages.filter((m) => isComment({ message: m, bot, tag: this.set.tag }) && !this.completes({ message: m, bot }))) {
-        const taken = yield* this.channelComment({ message, channel: found.channel, project, bot, startsThreads: can.startsThreads });
+        const taken = yield* this.channelComment({ message, channel: found.channel, bot, startsThreads: can.startsThreads });
         yield* take(taken, found.channel);
       }
 
-      yield* revisit({ channel: found.channel, project, through: previous, startsThreads: can.startsThreads, own });
+      yield* revisit({ channel: found.channel, through: previous, startsThreads: can.startsThreads, own });
 
       for (const thread of own) {
         if (focus && thread.id !== focus.conversation) continue;
@@ -390,9 +393,9 @@ export class DiscordChannelSource implements ICommentSource {
               continue;
             }
             if (this.completes({ message, bot }) || !isComment({ message, bot, tag: this.set.tag })) continue;
-            readings.push(yield* this.threadComment({ message, thread, channel: found.channel, project, bot }));
+            readings.push(yield* this.threadComment({ message, thread, channel: found.channel, bot }));
           }
-          const read = yield* this.readThread({ thread, channel: found.channel, project, bot });
+          const read = yield* this.readThread({ thread, channel: found.channel, bot });
           yield* reactions.read({ channel: thread.id, parent: channel, through: from, newer: inThread });
           return { inThread, readings, ...read };
         }));
@@ -407,7 +410,7 @@ export class DiscordChannelSource implements ICommentSource {
         read += inThread.length;
         threads[thread.id] = { parent: channel, after: inThread.at(-1)?.id ?? from };
         this.notePlans({ channel: found.channel, plans, messages: inThread, bot, parent: channel, conversationOf: () => thread.id });
-        yield* revisit({ channel: found.channel, project, through: from, thread });
+        yield* revisit({ channel: found.channel, through: from, thread });
         for (const reading of readings) yield* take(reading, found.channel);
         settles.push(...signals);
         snapshots.push(snapshot);
@@ -416,7 +419,7 @@ export class DiscordChannelSource implements ICommentSource {
 
     const missing = watched.filter((p) => p.missing !== null).map((p) => p.id);
     const stillWatched = new Set(this.set.channels.map((c) => c.channel));
-    if (focus?.kind === 'reaction' && !missing.includes(focus.resource) && reminderProjects.has(focus.conversation)) {
+    if (focus?.kind === 'reaction' && !missing.includes(focus.resource) && reminderChannels.has(focus.conversation)) {
       yield* reactions.changed({ channel: focus.conversation, parent: focus.resource, message: focus.post });
     }
     const likes: HumanReaction[] = [];
@@ -445,10 +448,9 @@ export class DiscordChannelSource implements ICommentSource {
       const signal = rejection ?? answers[0] ?? signals[0];
       if (signal === undefined) continue;
       const channel = yield* this.channelOrFail(plan.parent);
-      const project = this.set.channels.find((c) => c.channel === plan.parent)!.project;
       const thread = servers.get(channel.guild_id ?? '')?.threads.find((t) => t.id === plan.channel && t.owner_id === bot && t.parent_id === plan.parent);
       if (plan.channel !== plan.parent && thread === undefined) continue;
-      const event = yield* this.decision({ plan, message, bot, project, channel, rejected: rejection !== undefined, signal, thread });
+      const event = yield* this.decision({ plan, message, bot, channel, rejected: rejection !== undefined, signal, thread });
       plans.delete(plan.conversation);
       if (Option.isNone(event)) continue;
       // Keep a reply verdict at its original position. Other signals on this plan make no additional item.
@@ -459,15 +461,14 @@ export class DiscordChannelSource implements ICommentSource {
     }
     for (const like of likes) {
       if (consumed.has(like) || verdictOfEmoji(like.emoji) !== 'approved') continue;
-      const project = this.set.channels.find((c) => c.channel === like.parent)!.project;
-      events.push({ before: false, event: yield* this.feedback({ like, bot, project, plans }) });
+      events.push({ before: false, event: yield* this.feedback({ like, bot, plans }) });
     }
 
     // 0.27.0 dropped unanswered comments after a style refusal. Restore their references without replaying deliveries.
     const pending = new Map(was.looking.filter((w) => continuing.has(w.parent ?? w.channel)).map((w) => [w.message, w]));
     if (!focus && !this.restored && unanswered) for (const event of yield* unanswered()) {
       const ref = yield* this.refOf(event);
-      if (ref.watchId !== reminderProjects.get(ref.channel)?.watchId) continue;
+      if (ref.watchId !== reminderChannels.get(ref.channel)?.watchId) continue;
       if (pending.has(ref.message)) continue;
       if (ref.thread !== ref.channel) pending.set(ref.message, { channel: ref.channel, message: ref.message });
       else {
@@ -493,10 +494,10 @@ export class DiscordChannelSource implements ICommentSource {
     }
     const looking = [...earlier, ...comments.filter((c) => !decided.has(c.key))];
     this.last = marked ? looking.filter(row => row.key !== marked) : looking;
-    if (!focus) this.reminderProjects = reminderProjects;
+    if (!focus) this.reminderChannels = reminderChannels;
     else {
-      const kept = [...this.reminderProjects].filter(([id]) => id !== focus.resource && was.threads?.[id]?.parent !== focus.resource);
-      this.reminderProjects = new Map([...kept, ...reminderProjects]);
+      const kept = [...this.reminderChannels].filter(([id]) => id !== focus.resource && was.threads?.[id]?.parent !== focus.resource);
+      this.reminderChannels = new Map([...kept, ...reminderChannels]);
     }
     this.settled.clear();
     const readChannels = this.set.channels.length - missing.length;
@@ -506,10 +507,8 @@ export class DiscordChannelSource implements ICommentSource {
         return verdict === undefined ? [listed] : verdict === null ? [] : [{ before: false, event: verdict }];
       }).map((listed) => {
         const ref = Schema.decodeUnknownSync(Ref)(listed.event.ref);
-        const settings = reminderProjects.get(ref.channel);
-        const parent = settings?.harness && settings.channel !== ref.channel ? settings.channel : undefined;
-        const watchId = settings?.watchId;
-        const event = watchId || parent ? { ...listed.event, ref: JSON.stringify({ ...ref, watchId, parent }) } : listed.event;
+        const watchId = reminderChannels.get(ref.channel)?.watchId;
+        const event = watchId ? { ...listed.event, ref: JSON.stringify({ ...ref, watchId }) } : listed.event;
         return { ...listed, event, conversation: conversationOf(ref) };
       }),
       settles,
@@ -679,7 +678,7 @@ export class DiscordChannelSource implements ICommentSource {
   }
 
   /** What a message in the channel that mentions the bot asks, with the chain of replies it ends, read up as far as `CONVERSATION_DEPTH`. */
-  private *channelComment(input: { readonly message: Message; readonly channel: Channel; readonly project: string; readonly bot: string; readonly startsThreads: boolean }): Effect.fn.Return<Taken, SourceFailure> {
+  private *channelComment(input: { readonly message: Message; readonly channel: Channel; readonly bot: string; readonly startsThreads: boolean }): Effect.fn.Return<Taken, SourceFailure> {
     const { message, channel, bot } = input;
     const above = yield* this.ancestors(message);
     // A chain of Discord replies is read as it is, one message a post.
@@ -688,17 +687,17 @@ export class DiscordChannelSource implements ICommentSource {
     const inReplies = message.referenced_message?.author.id === bot || !input.startsThreads;
     const ref: Ref = inReplies ? { channel: channel.id, message: message.id, ...(above[0] ? { root: above[0].id } : {}) } : { channel: channel.id, message: message.id, thread: message.id };
     const name = threadNameOf({ text: textOf({ message, bot, tag: this.set.tag }), tag: this.set.tag });
-    return this.taken({ posts, message, bot, ref, channel, at: channel.id, project: input.project, name });
+    return this.taken({ posts, message, bot, ref, channel, at: channel.id, name });
   }
 
   /** What a person's message in a thread the bot started asks, with the message the thread is on and the thread before it. */
-  private *threadComment(input: { readonly message: Message; readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string }): Effect.fn.Return<Taken, SourceFailure> {
+  private *threadComment(input: { readonly message: Message; readonly thread: Channel; readonly channel: Channel; readonly bot: string }): Effect.fn.Return<Taken, SourceFailure> {
     const { message, thread, channel, bot } = input;
     const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
     const before = yield* this.api.messagesBefore({ channel: thread.id, before: message.id, limit: PAGE });
     const posts = postsOf({ messages: [...Option.toArray(starter), ...before, message], bot });
     return this.taken({
-      posts, message, bot, ref: { channel: thread.id, message: message.id, thread: thread.id }, channel, at: thread.id, project: input.project,
+      posts, message, bot, ref: { channel: thread.id, message: message.id, thread: thread.id }, channel, at: thread.id,
       title: `${this.titleOf(channel)} › ${thread.name ?? 'a thread'}`,
       name: thread.name,
     });
@@ -707,7 +706,7 @@ export class DiscordChannelSource implements ICommentSource {
   /** An explicit Discord reply addresses its target, even when a different plan is closer. */
   private taken(input: {
     readonly posts: ReadonlyArray<ConversationPost>; readonly message: BaseMessage; readonly bot: string; readonly ref: Ref; readonly channel: Channel;
-    readonly at: string; readonly project: string; readonly title?: string; readonly name: Channel['name'];
+    readonly at: string; readonly title?: string; readonly name: Channel['name'];
   }): Taken {
     const { posts, message, bot } = input;
     const words = (p: ConversationPost) => (p.byBot ? wordsOf(p) : p.first.content === '' ? UNREADABLE : textOf({ message: p.first, bot, tag: this.set.tag }));
@@ -724,7 +723,7 @@ export class DiscordChannelSource implements ICommentSource {
         // The bot names the thread it starts on a channel comment.
         ...conversationTitleOf({ ref: input.ref, name: input.name, givenByWatch: input.ref.thread === message.id }),
         text, ref: JSON.stringify(input.ref satisfies Ref),
-        url: this.link({ channel: input.channel, at: input.at, message: message.id }), target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
+        url: this.link({ channel: input.channel, at: input.at, message: message.id }), target: { kind: 'project' }, opening: null, acknowledgementLine: null,
         conversation: posts.slice(-CONVERSATION_DEPTH).map((p) => ({ author: p.byBot ? 'agent' : nameOf(p.first.author), text: words(p) })),
         // The pending plan is the open one `newSince` finds for the conversation; `text` shows the bot's mention as the tag.
         ...feedbackFields({ words: text, tag: this.set.tag, pendingPlan: Option.none() }),
@@ -757,9 +756,9 @@ export class DiscordChannelSource implements ICommentSource {
 
   /** Keep the exact target even if the conversation has moved on. Only its own thread or reply chain supplies context. */
   private *feedback(input: {
-    readonly like: HumanReaction; readonly bot: string; readonly project: string; readonly plans: ReadonlyMap<string, OpenPlan>;
+    readonly like: HumanReaction; readonly bot: string; readonly plans: ReadonlyMap<string, OpenPlan>;
   }): Effect.fn.Return<SourceEvent, SourceFailure> {
-    const { like: { message, parent, user, emoji }, bot, project, plans } = input;
+    const { like: { message, parent, user, emoji }, bot, plans } = input;
     const channel = yield* this.channelOrFail(parent);
     const at = message.channel_id;
     const inThread = parent !== at;
@@ -799,7 +798,7 @@ export class DiscordChannelSource implements ICommentSource {
     return {
       key: this.keyOf({ channel: at, message: post }), post, kind: 'reaction', title, where: null, text,
       ...(thread === undefined ? {} : conversationTitleOf({ ref, name: thread.name, givenByWatch: false })),
-      ref: JSON.stringify(inThread ? ref : { ...ref, root: context.keys().next().value ?? message.id }), url: this.link({ channel, at, message: message.id }), target: { kind: 'project', id: project },
+      ref: JSON.stringify(inThread ? ref : { ...ref, root: context.keys().next().value ?? message.id }), url: this.link({ channel, at, message: message.id }), target: { kind: 'project' },
       ...(pending === undefined ? {} : { discordPlan: this.link({ channel, at, message: pending }) }),
       opening: null, acknowledgementLine: null, conversation: [...conversation, { author: nameOf(user), text: emoji }],
     };
@@ -807,7 +806,7 @@ export class DiscordChannelSource implements ICommentSource {
 
   /** Every decision on a proposal has the original plan's identity, including a typed approval or a like on an update. */
   private *decision(input: {
-    readonly plan: OpenPlan; readonly message: Message; readonly bot: string; readonly project: string;
+    readonly plan: OpenPlan; readonly message: Message; readonly bot: string;
     readonly channel: Channel; readonly rejected: boolean; readonly signal: HumanReaction | Taken;
     readonly thread: Channel | undefined;
   }): Effect.fn.Return<Option.Option<SourceEvent>, SourceFailure> {
@@ -830,7 +829,7 @@ export class DiscordChannelSource implements ICommentSource {
       key: this.keyOf({ channel: plan.channel, message: id }), post: 'event' in signal ? signal.event.post : id,
       kind: VERDICT_KIND[verdict], title: this.titleOf(channel), where: null, text: text.join('\n\n'),
       ...(rejected ? {} : conversationTitleOf({ ref, name: input.thread?.name, givenByWatch: false })),
-      ref: JSON.stringify(ref), url, discordPlan: url, target: { kind: 'project', id: input.project }, opening: null, acknowledgementLine: null,
+      ref: JSON.stringify(ref), url, discordPlan: url, target: { kind: 'project' }, opening: null, acknowledgementLine: null,
       conversation: 'event' in signal ? signal.event.conversation : [
         { author: nameOf(signal.user), text: `${signal.emoji} on ${this.link({ channel, at: plan.channel, message: signal.message.id })}` },
         { author: 'agent', text: original },
@@ -840,7 +839,7 @@ export class DiscordChannelSource implements ICommentSource {
 
   /**
    * The thread a suggestion would rename, read again now: still this bot's own, active and unlocked, under a channel this
-   * watch keeps for the item's project and in that channel's server, and still titled as it was when the item was found.
+   * watch keeps and in that channel's server, and still titled as it was when the item was found.
    */
   private *titleTarget(suggested: SuggestedTitle): Effect.fn.Return<Option.Option<{ ref: Ref; thread: string; parent: string; bot: string; name: string }>, SourceFailure> {
     const { target, suggestion, maybeFound } = suggested;
@@ -859,7 +858,7 @@ export class DiscordChannelSource implements ICommentSource {
     const latest = yield* this.api.channel(thread);
     const parent = latest.parent_id;
     if (latest.id !== thread || latest.type !== 11 || latest.owner_id !== bot || !parent || parent === thread || (starter && ref.channel !== parent) ||
-        !this.set.channels.some((c) => c.channel === parent && c.project === target.id) ||
+        !this.set.channels.some((c) => c.channel === parent) ||
         !latest.thread_metadata || latest.thread_metadata.archived || latest.thread_metadata.locked || !latest.name ||
         titleKey({ conversation: thread, title: latest.name }) !== found || titleWords(latest.name) === titleWords(suggestion)) return Option.none();
     const watched = yield* this.api.channel(parent);
@@ -937,9 +936,9 @@ export class DiscordChannelSource implements ICommentSource {
    * thread as they are now. Without that first message it is never deleted.
    */
   private *readThread(input: {
-    readonly thread: Channel; readonly channel: Channel; readonly project: string; readonly bot: string;
+    readonly thread: Channel; readonly channel: Channel; readonly bot: string;
   }): Effect.fn.Return<{ readonly signals: ReadonlyArray<SettleSignal>; readonly snapshot: ThreadSnapshot }, SourceFailure> {
-    const { thread, channel, project, bot } = input;
+    const { thread, channel, bot } = input;
     const watchId = this.set.channels.find((c) => c.channel === channel.id)?.watchId;
     const starter = yield* this.api.message({ channel: channel.id, message: thread.id });
     const messages = yield* this.everyAfter({ channel: thread.id, after: thread.id });
@@ -966,7 +965,7 @@ export class DiscordChannelSource implements ICommentSource {
     const maybeFacts = yield* this.settleFacts({ starter, messages, bot });
     const signals = Option.isNone(maybeFacts) ? [] : settleSignals({
       facts: maybeFacts.value, source: this.id, discussion: thread.id, conversation: thread.id, ref,
-      target: { kind: 'project', id: project }, url: this.link({ channel, at: thread.id }), idOf: (post) => post.first.id,
+      target: { kind: 'project' }, url: this.link({ channel, at: thread.id }), idOf: (post) => post.first.id,
     });
     return { signals, snapshot };
   }
@@ -1017,8 +1016,7 @@ export class DiscordChannelSource implements ICommentSource {
     const parent = Option.isSome(found) ? found.value.parent_id : snapshot?.parent;
     const owned = (candidate: Channel) => candidate.id === thread && candidate.type === 11 && candidate.owner_id === bot &&
       candidate.parent_id === parent && candidate.guild_id === snapshot?.cleanup?.guild;
-    if (!parent || parent === thread || !this.set.channels.some((c) => c.channel === parent && c.watchId === ref.watchId &&
-        signal.target.kind === 'project' && c.project === signal.target.id)) return yield* Effect.fail(outside);
+    if (!parent || parent === thread || !this.set.channels.some((c) => c.channel === parent && c.watchId === ref.watchId)) return yield* Effect.fail(outside);
     if (Option.isSome(found)) {
       const channel = found.value;
       if (channel.id !== thread || channel.type !== 11 || channel.owner_id !== bot || !channel.thread_metadata) return yield* Effect.fail(outside);
@@ -1177,9 +1175,9 @@ export class DiscordChannelSource implements ICommentSource {
 
   /** A channel answer can be a standalone post in the thread on the question. Never reopen an archive. */
   private *missed({ place, message, bot }: { place: HistoryPlace; message: Message; bot: string }): Effect.fn.Return<Option.Option<Taken>, SourceFailure> {
-    const { channel, project } = place;
+    const { channel } = place;
     if (place.thread !== undefined) {
-      return Option.some(yield* this.threadComment({ message, thread: place.thread, channel, project, bot }));
+      return Option.some(yield* this.threadComment({ message, thread: place.thread, channel, bot }));
     }
     const existing = yield* this.api.findChannel(message.id);
     if (Option.isSome(existing)) {
@@ -1189,7 +1187,7 @@ export class DiscordChannelSource implements ICommentSource {
       const replies = yield* this.everyAfter({ channel: thread.id, after: message.id });
       if (replies.some((m) => m.author.id === bot && isWritten(m) && !m.message_reference?.message_id && !isReceipt(m.content) && !isEarlierNotice(m.content))) return Option.none();
     }
-    return Option.some(yield* this.channelComment({ message, channel, project, bot, startsThreads: place.startsThreads }));
+    return Option.some(yield* this.channelComment({ message, channel, bot, startsThreads: place.startsThreads }));
   }
 
   /** Every message after one, oldest first, a page at a time. */
@@ -1276,7 +1274,7 @@ const conversationTitleOf = ({ ref, name, givenByWatch }: { ref: Ref; name: Chan
   ref.thread && name ? { conversationTitle: { conversation: ref.thread, title: name, givenByWatch } } : {};
 
 /** A readable channel or one of its active bot-owned threads, through its previous listing. */
-type HistoryPlace = { readonly channel: Channel; readonly project: string; readonly through: string } & (
+type HistoryPlace = { readonly channel: Channel; readonly through: string } & (
   | { readonly thread: Channel }
   | { readonly thread?: never; readonly startsThreads: boolean; readonly own: ReadonlyArray<Channel> }
 );

@@ -15,6 +15,8 @@ export class FakeSlack extends FakeService {
   /** What the user token was granted, as Slack names it in the headers of each answer. */
   readerScopes = ['channels:history', 'groups:history', 'chat:write'];
   readerIsAdmin = true;
+  /** Each other app's bot, by its user ID, with its bot ID. */
+  readonly agents = new Map<string, string>();
   channel = { id: CHANNEL, name: 'agents', is_member: true, is_archived: false, is_im: false, is_mpim: false };
   private time = 2_000_000_000;
   constructor() {
@@ -70,8 +72,10 @@ export class FakeSlack extends FakeService {
     }
     if (method === 'conversations.replies') {
       const root = query.get('ts');
-      const thread = this.messages.filter((m) => m.ts === root || m.thread_ts === root);
-      if (!thread.length) return error('thread_not_found');
+      const whole = this.messages.filter((m) => m.ts === root || m.thread_ts === root);
+      if (!whole.length) return error('thread_not_found');
+      const oldest = query.get('oldest');
+      const thread = whole.filter((m) => !oldest || m.ts > oldest);
       const start = Number(query.get('cursor'));
       return Response.json({ ok: true, messages: thread.slice(start, start + 2),
         response_metadata: { next_cursor: start + 2 < thread.length ? String(start + 2) : '' } });
@@ -82,9 +86,13 @@ export class FakeSlack extends FakeService {
       const ts = this.say({ user: 'UAGENT', bot_id: 'BAGENT', text: sent.text.replace('🤖', ':robot_face:'), thread_ts: sent.thread_ts, blocks: sent.blocks });
       return Response.json({ ok: true, ts, channel: CHANNEL });
     }
-    if (method === 'users.info') return Response.json({ ok: true, user: {
-      is_bot: query.get('user') === 'UROBOT', is_admin: query.get('user') === 'UREADER' && this.readerIsAdmin,
-    } });
+    if (method === 'users.info') {
+      const id = query.get('user')!;
+      const bot = this.agents.get(id);
+      return Response.json({ ok: true, user: { id, team_id: 'TONE',
+        is_bot: id === 'UROBOT' || bot !== undefined, is_admin: id === 'UREADER' && this.readerIsAdmin, ...(bot === undefined ? {} : { profile: { bot_id: bot } }),
+      } });
+    }
     if (method === 'reactions.get') {
       const reactions = [...(this.reactions.get(query.get('timestamp')!) ?? [])].map(([name, users]) => ({ name, users: [...users], count: users.size }));
       const message = this.messages.find(m => m.ts === query.get('timestamp'));

@@ -1,4 +1,4 @@
-import { expect, mock, spyOn, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { Effect } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -23,9 +23,8 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
   const slack = new FakeSlack();
   const told = new FakeT3();
   const tell = spyOn(told, 'tell');
-  const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
+  const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL }] as const;
   const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
-  const approvalFor = mock(() => { throw new Error('The original selection must not execute again'); });
   const plan = '**Plan**\n- Open review threads for rule direct: https://github.com/acme/repo/pull/42';
   const report = '- I could not verify that the review thread was created.';
   const redraft = state === 'redraft after withdrawal';
@@ -38,10 +37,10 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
   invoke.mockResolvedValue(report);
   let now = Date.now() / 1000;
   const start = async () => {
-    const source = slack.source(join(home, 'tokens'), 'project', channels);
+    const source = slack.source(join(home, 'tokens'), channels);
     const watch = await makeCommentWatch({
-      folder: home, sources: [source], told, approvalFor,
-      channelHarnesses: { home, sources: channels, harnesses: { reviewer } },
+      folder: home, sources: [source], told,
+      harness: { name: 'reviewer', home, harnesses: { reviewer } },
       tag: 'clanker', now: () => now, jev, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
       handOverFeedback: refinementIntake(join(home, 'refinement')).handOver,
     });
@@ -141,7 +140,6 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     await active.turn();
     expect(slack.posts).toHaveLength(recover ? 2 : 1);
     expect(invoke).toHaveBeenCalledTimes(redraft ? 3 : recover ? 2 : 1);
-    expect(approvalFor).not.toHaveBeenCalled();
     expect(tell).not.toHaveBeenCalled();
   } finally {
     await active.watch.stop();

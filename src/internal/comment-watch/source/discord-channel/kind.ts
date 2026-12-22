@@ -25,12 +25,8 @@ export const discordChannelKind: ISourceKind = {
     const { sources } = settings;
     const current = sources.filter(isDiscordChannel).find((s) => s.channel === change.channel);
     if (change.action === 'unwatch') return current === undefined ? settings : { ...settings, sources: sources.filter((s) => s !== current) };
-    if (current?.project === change.project) return settings;
     // Unwatching the last channel stops the source before it can forget its cursor.
-    if (!current) return { ...settings, sources: [...sources, {
-      kind: 'discord-channel', channel: change.channel, project: change.project, watchId: randomUUID(),
-    }] };
-    return { ...settings, sources: sources.map((s) => s === current ? { ...current, project: change.project } : s) };
+    return current === undefined ? { ...settings, sources: [...sources, { kind: 'discord-channel', channel: change.channel, watchId: randomUUID() }] } : settings;
   },
   watched: (p) => {
     const threads = p.entries.find((e) => e.id === 'threads');

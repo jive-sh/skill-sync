@@ -25,13 +25,8 @@ export const slackChannelKind: ISourceKind = {
     const { sources } = settings;
     const current = sources.filter(isSlackChannel).find((s) => s.channel === change.channel);
     if (change.action === 'unwatch') return current === undefined ? settings : { ...settings, sources: sources.filter((s) => s !== current) };
-    if (current?.project === change.project) return settings;
     // No source runs to clear the last channel's cursor after unwatch. A new watch must never inherit it.
-    if (!current) return { ...settings, sources: [...sources, {
-      kind: 'slack-channel', channel: change.channel, project: change.project, watchId: randomUUID(),
-    }] };
-    // Keep the reading position, but never restore the authority of a previous project on a round trip.
-    return { ...settings, sources: sources.map((s) => s === current ? { ...current, project: change.project, generation: randomUUID() } : s) };
+    return current === undefined ? { ...settings, sources: [...sources, { kind: 'slack-channel', channel: change.channel, watchId: randomUUID() }] } : settings;
   },
   watched: (p) => ({ kind: 'slack-channel', channel: p.id, name: p.name, link: p.link, ...readState(p) }),
   lines: ({ place, line }) => place.kind === 'slack-channel'

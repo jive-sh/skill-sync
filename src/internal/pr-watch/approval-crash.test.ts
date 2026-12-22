@@ -12,7 +12,7 @@ import { defineReviewWatch, delivery } from './service';
 import { prSettings } from './settings';
 import * as harness from '../slack-harness';
 
-const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
+const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL }] as const;
 const harnesses = { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } as const;
 const settings = prSettings({
   pullRequestWatch: { rules: [{

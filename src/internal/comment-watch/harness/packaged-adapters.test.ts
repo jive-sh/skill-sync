@@ -44,8 +44,8 @@ const customLine = async (input: { readonly bin: string; readonly provider: stri
   fs.writeFileSync(path.join(settings, 'skill-sync.json'), JSON.stringify({
     endpoint: 'https://example.invalid',
     inferenceSubscriptions: [{ provider, account: '.' + provider, model: 'test' }],
-    commentWatch: { tag: 'agent', sources: [{
-      kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'project-1' }], tokenCommand: ['/bin/false'],
+    harnesses: { t3: { kind: 't3', project: 'project-1' } }, commentWatch: { tag: 'agent', harness: 't3', sources: [{
+      kind: 'google-doc', document: 'doc-1', tabs: ['t.1'], tokenCommand: ['/bin/false'],
     }] },
   }));
   fs.writeFileSync(path.join(settings, 'comment-watch-t3.json'), JSON.stringify({ commentRouters: { 'project-1': 'https://example.invalid/t3' } }));

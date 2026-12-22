@@ -13,10 +13,9 @@ const Slack = Schema.fromJsonString(Schema.Struct({
 export const slackChannelOf = (ref: string): string | undefined =>
   Option.getOrUndefined(Option.map(Schema.decodeUnknownOption(Slack)(ref), value => value.channel));
 
-/** Thread starters and replies have different message IDs. Never use a whole channel or project as a conversation. */
+/** Thread starters and replies have different message IDs. Never use a whole channel as a conversation. */
 export const conversationKey = (source: string, event: Pick<SourceEvent, 'target' | 'ref'>) => {
-  const project = event.target.kind === 'project' ? event.target.id : event.target.url;
-  const of = JSON.stringify([source, project]);
+  const of = JSON.stringify([source, event.target.kind === 'project' ? event.target.id : event.target.url]);
   if (source === 'discord') {
     const ref = Schema.decodeUnknownOption(Discord)(event.ref);
     if (Option.isSome(ref)) return keyOf({ of, id: ref.value.thread ?? ref.value.root ?? ref.value.message });

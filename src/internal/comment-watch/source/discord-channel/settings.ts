@@ -1,25 +1,22 @@
-/** DISCORD CHANNELS IN THE SETTINGS: each watched channel, by its id, and the T3 project that answers what is left there. */
+/** DISCORD CHANNELS IN THE SETTINGS: each watched channel, by its id. */
 import { Option, Schema } from 'effect';
 import type { SourceSettings } from '../../settings';
 
 /** A Discord id: a snowflake, digits only. */
 export const Snowflake = Schema.String.check(Schema.isPattern(/^\d{1,20}$/));
-const Project = Schema.NonEmptyString;
 
-/** A channel the machine's Discord bot reads, and the T3 project whose Comment Router answers what is left for it there. */
+/** A channel the machine's Discord bot reads. */
 export const DiscordChannelSettings = Schema.Struct({
   id: Schema.optionalKey(Schema.NonEmptyString),
-  harness: Schema.optionalKey(Schema.NonEmptyString),
   kind: Schema.Literal('discord-channel'),
   channel: Snowflake,
-  project: Project,
   watchId: Schema.optionalKey(Schema.NonEmptyString),
 });
 export type DiscordChannelSettings = typeof DiscordChannelSettings.Type;
 
-/** Watches a channel, answered by a project, or stops watching it. */
+/** Watches a channel, or stops watching it. */
 export const DiscordChannelWatchChange = Schema.Union([
-  Schema.Struct({ action: Schema.Literal('watch'), kind: Schema.Literal('channel'), channel: Snowflake, project: Project }),
+  Schema.Struct({ action: Schema.Literal('watch'), kind: Schema.Literal('channel'), channel: Snowflake }),
   Schema.Struct({ action: Schema.Literal('unwatch'), kind: Schema.Literal('channel'), channel: Snowflake }),
 ]);
 

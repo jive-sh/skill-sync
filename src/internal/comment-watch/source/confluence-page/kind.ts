@@ -15,7 +15,7 @@ const formatIssue = SchemaIssue.makeFormatterDefault();
 export const confluencePageKind: ISourceKind = {
   kind: 'confluence',
   decode: (raw) => Effect.mapError(decode(raw), (e) => formatIssue(e.issue)),
-  places: (sources) => sources.filter(isConfluencePages).flatMap((s) => [s.site, ...s.pages.map((p) => `${s.site} ${p.page}`)]),
+  places: (sources) => sources.filter(isConfluencePages).flatMap((s) => [s.site, ...s.pages.map((p) => `${s.site} ${p}`)]),
   // One source a site: one Chrome tab on it serves every page there.
   sources: ({ settings, deps }) => settings.sources.filter(isConfluencePages).map((s) => new ConfluencePageSource({ ...s, tag: settings.tag }, {
     session: new ChromeSiteSession({ tab: new ChromeTab({ origin: s.site, service: SERVICE, home: deps.home }), service: SERVICE }),
@@ -24,22 +24,17 @@ export const confluencePageKind: ISourceKind = {
     if (change.kind !== 'page') return settings;
     const { sources } = settings;
     if (change.action === 'watch') {
-      const { site, page, project } = change;
+      const { site, page } = change;
       const onSite = sources.filter(isConfluencePages).find((s) => s.site === site);
-      if (onSite === undefined) return { ...settings, sources: [...sources, { kind: 'confluence', site, pages: [{ page, project }] }] };
-      const current = onSite.pages.find((p) => p.page === page);
-      if (current?.project === project) return settings;
-      // Watched already: from now on it is answered by the project named now.
-      const answeredBy = (p: (typeof onSite.pages)[number]) => (p.page === page ? { page, project } : p);
-      const [first, ...rest] = onSite.pages;
-      const pages: typeof onSite.pages = current === undefined ? [first, ...rest, { page, project }] : [answeredBy(first), ...rest.map(answeredBy)];
-      return { ...settings, sources: sources.map((s) => (s === onSite ? { ...onSite, pages } : s)) };
+      if (onSite === undefined) return { ...settings, sources: [...sources, { kind: 'confluence', site, pages: [page] }] };
+      if (onSite.pages.includes(page)) return settings;
+      return { ...settings, sources: sources.map((s) => (s === onSite ? { ...onSite, pages: [...onSite.pages, page] } : s)) };
     }
-    const named = (s: SourceSettings) => isConfluencePages(s) && (change.site === undefined || s.site === change.site) && s.pages.some((p) => p.page === change.page);
+    const named = (s: SourceSettings) => isConfluencePages(s) && (change.site === undefined || s.site === change.site) && s.pages.includes(change.page);
     if (!sources.some(named)) return settings;
     return { ...settings, sources: sources.flatMap((s): ReadonlyArray<SourceSettings> => {
       if (!named(s) || !isConfluencePages(s)) return [s];
-      const [first, ...rest] = s.pages.filter((p) => p.page !== change.page);
+      const [first, ...rest] = s.pages.filter((p) => p !== change.page);
       return first === undefined ? [] : [{ ...s, pages: [first, ...rest] }];
     }) };
   },

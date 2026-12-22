@@ -33,6 +33,7 @@ import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { FlagChange } from "../internal/comment-watch/flags/interface";
 import { readWatchSettings, type WatchChange } from "../internal/comment-watch/settings";
 import { changeWatchSettings, readPrSettings } from "../internal/watch-settings";
+import { startHarnessCommands, type HarnessCommands } from "../internal/harness-commands/host";
 import { startPrWatch, type PrWatch } from "../internal/pr-watch/host";
 import { CommentNotice } from "../internal/comment-watch/notice";
 import { Schema as WireSchema } from "effect";
@@ -74,7 +75,8 @@ import {
  *
  * On a machine whose settings name somewhere to watch (`commentWatch` in `~/.jive/skill-sync.jsonc`), it also runs the comment
  * watch (`startCommentWatch`): each new comment left there is queued once, and each reply to one is posted once. Where the
- * settings hold a `pullRequestWatch` rule, it runs PR Watch beside it (`startPrWatch`), a workflow of its own.
+ * settings hold a `pullRequestWatch` rule, it runs PR Watch beside it (`startPrWatch`), a workflow of its own. Where
+ * they define a Slack harness, it answers the commands that harness's agent posts in its channel (`startHarnessCommands`).
  *
  * It keeps itself on the latest published version (`autoUpgrade`): every 5 minutes it asks the package
  * manager that installed it whether a newer one is out, installs it the same way, and is restarted on it.
@@ -447,6 +449,16 @@ let currentWatch = startedCommentWatch(mayStart.then(() => startCommentWatch(wat
 /** PR Watch runs beside comment watch: neither knows of the other, and one that cannot start leaves the other running. */
 const runPrWatch = (): Promise<PrWatch> => startPrWatch({ ...watchOptions, settings: readPrSettings(CONFIG_PATH) });
 let currentPrWatch = mayStart.then(runPrWatch);
+/** What an agent in Slack posts to its harness's channel reaches the workflows as an MCP client's requests do. */
+const runHarnessCommands = (): Promise<HarnessCommands> => startHarnessCommands({
+  home: watchOptions.home, settingsFile: CONFIG_PATH,
+  workflows: () => {
+    const config = session;
+    return config === undefined || machineId === undefined ? undefined
+      : { machineId, use: (work) => useWatch(async (watch) => work(await directoryFor(config, watch))) };
+  },
+});
+let currentHarnessCommands = mayStart.then(runHarnessCommands);
 let edited: Promise<void> = Promise.resolve();
 const activeWatchRequests = new Set<Promise<unknown>>();
 
@@ -484,13 +496,18 @@ function reportWorkflows(): void {
   }).catch(() => console.error("Could not announce the workflows on this machine."));
 }
 
-/** Stops both watches once what they are doing is done, and starts them again on what the settings and credentials say now. */
+/**
+ * Stops both watches once what they are doing is done, and starts them again on what the settings and credentials say now. The
+ * harness commands stop first: one in progress may wait for this very restart, and is run again after it.
+ */
 async function restartWatches(previous: CommentWatch): Promise<void> {
   await Effect.runPromise(readWatchSettings(CONFIG_PATH));
+  await (await currentHarnessCommands).stop();
   await Promise.allSettled(activeWatchRequests);
   await Promise.all([previous.stop?.(), (await currentPrWatch).stop?.()]);
   currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
   currentPrWatch = runPrWatch();
+  currentHarnessCommands = runHarnessCommands();
   reportWorkflows();
 }
 

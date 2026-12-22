@@ -1,5 +1,5 @@
 import { Effect, Schema, SchemaIssue } from 'effect';
-import { SettingsName as Name, type Harnesses } from '../harnesses';
+import { harnessNamed, SettingsName as Name, undefinedHarness, type Harnesses } from '../harnesses';
 import { ChannelId, SLACK_USER, type SlackApp } from '../slack/app';
 
 const Flag = Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false)));
@@ -20,13 +20,11 @@ const Watch = Schema.Struct({
   pollSeconds: Schema.Int.check(Schema.isBetween({ minimum: 10, maximum: 86400 })).pipe(Schema.withDecodingDefaultKey(Effect.succeed(60))),
   rules: Schema.Array(RuleSchema),
 });
-/** A Slack or Discord channel a rule can name as its destination. `harness` answers what people write there. */
+/** A Slack or Discord channel a rule can name as its destination. */
 export interface Channel {
   readonly id: string;
   readonly kind: 'slack-channel' | 'discord-channel';
   readonly channel: string;
-  readonly project: string;
-  readonly harness?: string;
 }
 /** What the rules refer to elsewhere in the machine settings. */
 export interface MachineSettings {
@@ -57,7 +55,7 @@ export function prSettings(raw: Record<string, unknown>, { slack, channels, harn
     if (new Set(rule.intakeChannels).size !== rule.intakeChannels.length) throw problem('duplicate intake channel');
     if (dest.kind === 'slack-channel' && rule.intakeChannels.includes(dest.channel)) throw problem('destination cannot also be an intake channel');
     const name = rule.brief.harness;
-    if (name !== 't3' && !Object.hasOwn(harnesses, name)) throw problem('unknown brief harness ' + name);
+    if (harnessNamed({ harnesses, name }) === undefined) throw problem(undefinedHarness({ setting: 'brief.harness', name }));
   }
   return { destinations, harnesses, watch, ...(slack && { slack }) };
 }

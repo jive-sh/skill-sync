@@ -13,10 +13,14 @@ import type { NamedPlace } from '../watching';
 
 export { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../../service-failures';
 
-/** Who answers: the one T3 thread of a pull request, or the command thread of a T3 project. */
+/**
+ * What a delivery is for: one pull request, or anything else the workflow watches, in a `partition` of its own where its
+ * comments are never batched with others. `id` is the T3 project of a comment found while each source named its own: no source
+ * gives one any more.
+ */
 export const Target = Schema.Union([
   Schema.Struct({ kind: Schema.Literal('pull request'), url: Schema.String }),
-  Schema.Struct({ kind: Schema.Literal('project'), id: Schema.String, partition: Schema.optionalKey(Schema.String) }),
+  Schema.Struct({ kind: Schema.Literal('project'), id: Schema.optionalKey(Schema.String), partition: Schema.optionalKey(Schema.String) }),
 ]);
 export type Target = typeof Target.Type;
 
@@ -268,6 +272,8 @@ export type ReminderEvent = Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' 
 export interface ICommentSource extends IConversationTitles, IConversationSettlement {
   /** Check an old delivery against the current watch before asking about it again. */
   acceptsReminder?(event: ReminderEvent): boolean;
+  /** Whether no listing has shown yet that the watch still covers an approval's place. Only a source that learns it from its listings has this. */
+  awaitsListing?(event: ReminderEvent): boolean;
   /** Revalidate a stored event against the current watch before handing off work. */
   authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
   /** Names it in the store and in records: the same for as long as the settings name any of its places. */

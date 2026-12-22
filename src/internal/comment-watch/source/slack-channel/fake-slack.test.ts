@@ -9,7 +9,7 @@ import type { SlackChannelSettings } from './settings';
 export { CHANNEL, MENTION, tokens } from '../../../slack/fake-slack.test';
 
 export class FakeSlack extends SlackFixture {
-  source(tokenFile: string, project = 'project', channels: ReadonlyArray<SlackChannelSettings> = [{ kind: 'slack-channel', channel: CHANNEL, project }]) {
+  source(tokenFile: string, channels: ReadonlyArray<SlackChannelSettings> = [{ kind: 'slack-channel', channel: CHANNEL }]) {
     Effect.runSync(saveSlackTokens({ file: tokenFile, tokens }));
     return new SlackChannelSource({
       channels, tag: 'clanker',

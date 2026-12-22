@@ -7,6 +7,7 @@
 import { runner, runSystemWorkflows } from '../local-platform';
 import { z } from 'zod';
 import type { WorkflowHost } from '../workflows';
+import type { Harnesses } from '../harnesses';
 import { startLimits } from '../workflow-limits';
 import {
   describeFailure, newRunId, oneTurnAtATime, queueOrder, START_LIMIT_SECONDS, TURN_LIMIT_MS,
@@ -22,7 +23,6 @@ import { liveWriters } from '../writer/live';
 import { unavailable, type WriterSelection } from '../writer/selection';
 import { describeSubscriptions, readInferenceSubscriptions } from '../writer/subscriptions';
 import { locateSkillCopy } from '../skill-refinement/paths';
-import type { DispatchServices } from './dispatch/send';
 import { DraftingDispatcher } from './dispatch/drafting';
 import { DispatchExperiment, startingRule, T3_VARIANT, type Assignment } from './dispatch/experiment';
 import type { DispatchRoutes, IDispatcher } from './dispatch/interface';
@@ -40,7 +40,7 @@ import { Recent } from './recent';
 import { commentWatchPlatform } from './platform';
 import { harnessFolder, harnessLog, watchDatabase, watchEngineDatabase, watchFolder, watchHeld } from './paths';
 import { handOver } from './replies';
-import { readWatchSettings, type CommentWatchSettings } from './settings';
+import { readWatchSettings, watchHarness, type CommentWatchSettings } from './settings';
 import { channelDispatch } from './dispatch/slack';
 import { authorizedOrigin } from './approval';
 import type { ICommentSource } from './source/interface';
@@ -58,7 +58,6 @@ import { SETTLE_WORKFLOW } from './workflow/settle';
 import { TITLE_WORKFLOW } from './workflow/thread-title';
 import { CommentRouterWebhooks, readT3Settings, t3File } from '../comment-router';
 import { T3, type ITold } from './t3';
-import { repositoryProjects } from './source/github-pull-requests/settings';
 import { openWatchDatabase } from './watch-database';
 import { watchedPlace } from './watched';
 import type { Watching } from './watching';
@@ -95,10 +94,12 @@ export const makeCommentWatch = async (input: {
   readonly sources: ReadonlyArray<ICommentSource>;
   /** T3 handles its assigned conversations and all workflow control messages. */
   readonly told: ITold;
-  readonly approvalFor?: DispatchServices['approvalFor'];
   /** Additional drafting routes and their availability. */
   readonly variants?: ReadonlyArray<ExperimentVariant>;
-  readonly channelHarnesses?: { home: string; slack?: CommentWatchSettings['slack']; sources: CommentWatchSettings['sources']; harnesses: Parameters<typeof channelDispatch>[0]['harnesses'] };
+  /** The harnesses the settings define, and the name of the one every new conversation is given; T3, by the flag split, where a test gives none. */
+  readonly harness?: { readonly name: string; readonly harnesses: Harnesses; readonly home: string; readonly slack?: CommentWatchSettings['slack'] };
+  /** The T3 project a worker of a comment that names none of its own must be in. */
+  readonly t3Project?: string | undefined;
   /** What gives each new conversation its variant; OpenFeature on the watch's own flag rules where a test gives none. */
   readonly flags?: IFeatureFlags;
   /** What judges each reply against the style guide. */
@@ -115,7 +116,7 @@ export const makeCommentWatch = async (input: {
   const { folder, sources, told, jev, tag, writer, writerModel } = input;
   const now = input.now ?? (() => Date.now() / 1000);
   const platform = commentWatchPlatform(folder);
-  const channel = input.channelHarnesses && channelDispatch({ ...input.channelHarnesses, activeSources: sources, folder });
+  const channel = input.harness && channelDispatch({ ...input.harness, activeSources: sources, folder });
   const variants = [...(input.variants ?? []), ...(channel?.variants ?? [])];
   const routes: DispatchRoutes = {
     variants: new Map<string, IDispatcher>([[T3_VARIANT, new T3Dispatcher(told)], ...variants.flatMap((v) => ('route' in v ? [[v.name, v.route] as const] : []))]),
@@ -128,7 +129,7 @@ export const makeCommentWatch = async (input: {
     yield* rules.define(startingRule);
     // One OpenFeature domain for each watch database, so two watches in one process never read each other's rules.
     const flags = input.flags ?? (yield* pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))));
-    const experiment = new DispatchExperiment({ flags, channelRoutes: channel?.channelRoutes, variants: new Set(routes.variants.keys()) });
+    const experiment = new DispatchExperiment({ flags, named: channel?.variants.find((v) => v.name === `slack:${input.harness!.name}`)?.name, variants: new Set(routes.variants.keys()) });
     return { rules, store: yield* openCommentStore({ database, held: heldIn(watchHeld(folder)), experiment, now: now() }) };
   });
   const { rules, store } = await Effect.runPromise(pipe(opening, Scope.provide(databaseScope), Effect.onError((cause) => Scope.close(databaseScope, Exit.failCause(cause)))));
@@ -145,8 +146,7 @@ export const makeCommentWatch = async (input: {
   const resting = new Recent(REST_SECONDS);
   const onQueued = () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); };
   const watch = defineCommentWatch({
-    platform, sources, store, jev, routes, tag, now, onQueued, writer, writerModel, handOver: input.handOverFeedback,
-    approvalFor: input.approvalFor ?? ((_event, delivery) => delivery),
+    platform, sources, store, jev, routes, tag, now, t3Project: input.t3Project, onQueued, writer, writerModel, handOver: input.handOverFeedback,
     rests: (item) => { resting.mark({ item, now: now() }); },
     wake: (target) => { resting.forget(target); onQueued(); },
   });
@@ -196,7 +196,7 @@ export const makeCommentWatch = async (input: {
 
   /** Takes an agent's words for a comment, and posts them now. Gives the link, or why not; run again, it posts nothing more. */
   const reply = async (words: { readonly key: string; readonly text: string }): Promise<Replied> => {
-    const handed = await Effect.runPromise(handOver({ store, sources, tag, now })(words));
+    const handed = await Effect.runPromise(handOver({ store, sources, tag, now, t3Project: input.t3Project })(words));
     if (!('id' in handed)) return handed;
     const until = Date.now() + REPLY_WAIT_MS;
     for (;;) {
@@ -344,10 +344,12 @@ export const startCommentWatch = async (input: {
   const { comments, harnesses } = settings.success;
   if (comments.sources.length === 0) return watchingNothing({ why: 'this machine\'s settings name nothing to watch', watching: { state: 'nothing set up' } });
   const t3 = await Effect.runPromise(Effect.result(readT3Settings(t3File(home))));
+  const harness = watchHarness({ comments, harnesses })!;
   // 👀 on a comment nobody can be told of would say an agent has it.
-  const namedOnly = comments.sources.every(s => (s.kind === 'slack-channel' || s.kind === 'discord-channel')
-    && s.harness && s.harness !== 't3');
-  if (t3._tag === 'Failure' && !namedOnly) return cannot(t3.failure);
+  if (t3._tag === 'Failure' && harness.kind === 't3') return cannot(t3.failure);
+  // A conversation T3 already has stays with T3 when another harness answers the new ones.
+  const t3Projects = Object.values(harnesses).flatMap((defined) => (defined.kind === 't3' ? [defined.project] : []));
+  const t3Project = harness.kind === 't3' ? harness.project : t3Projects.length === 1 ? t3Projects[0] : undefined;
   const subscriptions = await Effect.runPromise(Effect.result(readInferenceSubscriptions(input.settingsFile)));
   if (subscriptions._tag === 'Failure') return cannot(subscriptions.failure);
   const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
@@ -357,13 +359,8 @@ export const startCommentWatch = async (input: {
   const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   const account = copy?.accountFolder ?? path.join(home, '.claude');
   const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, subscriptions: subscriptions.success });
-  const repositories = repositoryProjects(comments.sources);
   const transport = new CommentRouterWebhooks({ settings: t3._tag === 'Success' ? t3.success : { commentRouters: {} }, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) });
-  const told = new T3({
-    transport,
-    // A repository named for two projects never gets this far: the settings are refused (`decodeSettings`).
-    projectOfRepository: (repository) => ('twice' in repositories ? undefined : repositories.get(repository)),
-  });
+  const told = new T3({ transport, project: t3Project });
   // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
   const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
   const watch = await makeCommentWatch({
@@ -371,7 +368,7 @@ export const startCommentWatch = async (input: {
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
     writerModel: describeSubscriptions(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
-    channelHarnesses: { home, slack: comments.slack, sources: comments.sources, harnesses },
+    harness: { name: comments.harness!, harnesses, home, ...(comments.slack && { slack: comments.slack }) }, t3Project,
     variants: experimentVariants({ folder, sources, claudeCommand: input.claudeCommand, account, agents }),
   });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.

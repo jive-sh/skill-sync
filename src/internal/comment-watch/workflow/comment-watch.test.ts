@@ -48,7 +48,7 @@ const watchOn = async (input: {
   readonly writer?: FakeWriter; readonly handOverFeedback?: HandOverFeedback; readonly variants?: ReadonlyArray<ExperimentVariant>;
 }): Promise<Watch> => {
   const watch = await makeCommentWatch({
-    ...input, jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead,
+    ...input, t3Project: 'project', jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead,
     writer: input.writer ?? new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
     handOverFeedback: input.handOverFeedback ?? refinementIntake(path.join(input.folder, 'refinement')).handOver,
   });
@@ -843,7 +843,7 @@ test('a source that cannot be read never holds up another, nor its 👀', async 
   expect(lastFind(folder).reason).toContain('google-doc:doc-1');
 }, 60_000);
 
-test('each pull request is told apart, and a Doc goes to its project', async () => {
+test('each pull request is told apart, and from what comes from a Doc', async () => {
   const [doc, pulls] = [docPlace(), pullsPlace()];
   const folder = folderFor();
   const t3 = new FakeT3();
@@ -856,7 +856,7 @@ test('each pull request is told apart, and a Doc goes to its project', async () 
   doc.comment('on the Doc');
   await find(folder, watch);
   for (let i = 0; i < 3; i++) await deliver(watch);
-  expect(t3.woken.map((d) => d.target).map((t) => (t.kind === 'project' ? t.id : t.url)).sort()).toEqual(['a-project', 'https://github.com/some-owner/some-repo/pull/1', 'https://github.com/some-owner/some-repo/pull/3']);
+  expect(t3.woken.map((d) => d.target).map((t) => (t.kind === 'project' ? 'the project' : t.url)).sort()).toEqual(['https://github.com/some-owner/some-repo/pull/1', 'https://github.com/some-owner/some-repo/pull/3', 'the project']);
 }, 60_000);
 
 test('a Doc comment no agent has replied to is queued once, however long it was there before the watch; one an agent replied to is not', async () => {
@@ -891,7 +891,7 @@ test('a clanker APPROVED in a Doc thread whose comment was answered before the w
   expect(t3.woken).toEqual([]);
   place.approve('**Plan**');
   await find(folder, watch);
-  expect(t3.woken.map((d) => d.target)).toEqual([{ kind: 'project', id: 'a-project' }]);
+  expect(t3.woken.map((d) => d.target)).toEqual([{ kind: 'project' }]);
   expect(place.holding('🤖: Plan is approved, working on it...').length).toBe(1);
   // What it was told of, it can answer.
   expect(await give(watch, keyOfComment(t3), '- Done in https://example.invalid/logo. I added the logo.')).toMatchObject({ posted: expect.any(String) });
@@ -1234,9 +1234,9 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   const before = told.woken.length;
   const prepared = rows<{ id: string }>(folder, 'SELECT id FROM comment_deliveries WHERE told_at IS NULL')[0];
   await stop(first);
-  const channels = stage === 'queued' ? [{ channel: 'COTHER', project: 'project' }]
-    : stage === 'prepared' ? [{ channel: CHANNEL, project: 'new-project' }] : [{ channel: CHANNEL, project: 'project', watchId: 'new' }];
-  const changed = slack.source(file, 'project', channels.map((c) => ({ ...c, kind: 'slack-channel' })));
+  const channels = stage === 'queued' ? [{ channel: 'COTHER' }]
+    : [{ channel: CHANNEL, watchId: 'new' }];
+  const changed = slack.source(file, channels.map((c) => ({ ...c, kind: 'slack-channel' })));
   const next = await watchOn({ folder, told, sources: [changed] });
   expect(await next.reply({ key, text: JSON.stringify({ attempt: 1, task, thread }) })).toEqual({ refused: 'this bot no longer watches this channel' });
   await deliver(next);
@@ -1330,7 +1330,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
 
   const handed = await Effect.runPromise(handOver({
-    store: first.watch.store, sources: [first.source], tag: TAG, now: () => Date.now() / 1000,
+    store: first.watch.store, sources: [first.source], tag: TAG, now: () => Date.now() / 1000, t3Project: 'project',
   })({ key, text: done }));
   expect(handed).toHaveProperty('id');
   slack.faults.push({ on: (r) => r.url.endsWith('/chat.postMessage'), does: 'lost' });
@@ -1513,7 +1513,7 @@ test('a title suggested with a Confluence reply is taken, posted without it, and
   const site = FakeSite.recorded();
   const folder = folderFor();
   const told = new FakeT3();
-  const source = new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [{ page: DRAFT, project: 'a-project' }], tag: TAG }, { session: site });
+  const source = new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [DRAFT], tag: TAG }, { session: site });
   const watch = await watchOn({ folder, told, sources: [source] });
   await find(folder, watch);
   site.post({ page: DRAFT, parent: CONFLUENCE_THREAD, author: SOMEONE, text: `Can @${TAG} say why the fox is red?` });
@@ -1666,7 +1666,7 @@ test('overlapping project watches deliver once and a lost ticket reply is recogn
   fixture.changed = new Date(Date.now() + 1000).toISOString();
   await find(folder, watch);
   expect(told.keys()).toHaveLength(1);
-  expect(told.woken[0]!.target).toMatchObject({ kind: 'project', id: 'selected' });
+  expect(told.woken[0]!.target).toMatchObject({ kind: 'project' });
   expect(told.woken[0]!.message).toContain('ticket context');
   const key = keyOfComment(told);
   fixture.service.faults.push({ on: (r) => r.method === 'POST' && r.url.endsWith('/comments'), does: 'lost' });

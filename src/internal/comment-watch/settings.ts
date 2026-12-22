@@ -1,8 +1,9 @@
-import { decodeHarnesses, type Harnesses } from '../harnesses';
+import { decodeHarnesses, harnessNamed, SettingsName, undefinedHarness, type Harness, type Harnesses } from '../harnesses';
 import { readMachineSettings, updateSettings } from '../machine-jsonc';
 /**
- * WHAT THIS MACHINE WATCHES, from `commentWatch` in `~/.jive/skill-sync.jsonc`. The code knows kinds of sources and nothing
- * about any one of them: every Doc, repository, page, person and T3 project is named here, on the machine that watches them.
+ * WHAT THIS MACHINE WATCHES, from `commentWatch` in `~/.jive/skill-sync.jsonc`: a list of sources, and the one harness that
+ * answers every one of them. The code knows kinds of sources and nothing about any one of them: every Doc, repository, page and
+ * person is named here, on the machine that watches them.
  * What each kind's entries hold, and how a watch change alters them, is that kind's (`source/kinds.ts`).
  */
 import { Effect, Schema, SchemaIssue } from 'effect';
@@ -11,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { DEFAULT_TAG } from './protocol';
 import { ConfluencePageWatchChange, type ConfluencePageSettings } from './source/confluence-page/settings';
 import { DiscordChannelWatchChange, type DiscordChannelSettings } from './source/discord-channel/settings';
-import { GitHubPullRequestsWatchChange, repositoryProjects, type GitHubPullRequestsSettings } from './source/github-pull-requests/settings';
+import { GitHubPullRequestsWatchChange, type GitHubPullRequestsSettings } from './source/github-pull-requests/settings';
 import { GoogleDocWatchChange, GoogleSignIn, type GoogleDocSettings } from './source/google-doc/settings';
 import { SlackApp } from '../slack/app';
 import { SlackChannelWatchChange, type SlackChannelSettings } from './source/slack-channel/settings';
@@ -25,6 +26,8 @@ export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | Co
 export interface CommentWatchSettings {
   /** The name that tags the agent wherever comments are watched, without its @. In Discord and Slack a mention of the bot tags it too. */
   readonly tag: string;
+  /** The harness that answers every source, by its name in `harnesses`. Only a file with no `commentWatch` has none. */
+  readonly harness?: string;
   readonly google?: GoogleSignIn;
   readonly slack?: SlackApp;
   readonly sources: ReadonlyArray<SourceSettings>;
@@ -32,59 +35,74 @@ export interface CommentWatchSettings {
 
 const Listed = Schema.decodeUnknownEffect(Schema.Struct({
   tag: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/))),
+  harness: SettingsName.annotateKey({ messageMissingKey: 'commentWatch needs "harness", the name in "harnesses" of the one harness that answers every source' }),
   sources: Schema.Array(Schema.Unknown),
   google: Schema.optionalKey(GoogleSignIn),
   slack: Schema.optionalKey(SlackApp),
 }), { onExcessProperty: 'error' });
 const formatIssue = SchemaIssue.makeFormatterDefault();
 
+/** Why a source is refused that says who answers it, by the field that does. */
+const NOT_A_SOURCE_SETTING = {
+  harness: 'remove "harness" from it: commentWatch.harness names the one harness that answers every source',
+  project: 'remove "project" from it: put that T3 project in "harnesses", as "t3": {"kind": "t3", "project": "<T3 project id>"}, and set commentWatch.harness to "t3"',
+};
+
 /** The settings' `commentWatch`, or why it names nothing this machine can watch. A typo'd key fails rather than being ignored. */
 export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings, string> => Effect.gen(function* () {
   const listed = yield* Effect.mapError(Listed(raw), (e) => formatIssue(e.issue));
   // Each by its own kind, so what is wrong with one is said of it and not of every kind it might have been.
   const sources = yield* Effect.forEach(listed.sources, (source, i): Effect.Effect<SourceSettings, string> => {
-    const kind = typeof source === 'object' && source !== null && 'kind' in source ? source.kind : undefined;
+    const entry = typeof source === 'object' && source !== null ? source : {};
+    const kind = 'kind' in entry ? entry.kind : undefined;
     const known = KINDS.find((k) => k.kind === kind);
-    if (kind === 'project') return Effect.fail(`source ${i + 1}'s kind "project" is now a kind for each platform: write "jira", "linear" or "github-projects", whichever its link is on, and keep the rest of the entry`);
+    if (kind === 'project') return Effect.fail(`source ${i + 1}'s kind "project" is now a kind for each platform: write "jira", "linear" or "github-projects", whichever its link is on, and keep its link, watchId and generation`);
     if (known === undefined) return Effect.fail(`source ${i + 1}'s kind is none of ${KINDS.map((k) => k.kind).join(', ')}`);
-    return Effect.mapError(known.decode(source), (why) => `source ${i + 1} (${known.kind}): ${why}`);
+    const refused = (why: string) => `source ${i + 1} (${known.kind}): ${why}`;
+    if ('harness' in entry) return Effect.fail(refused(NOT_A_SOURCE_SETTING.harness));
+    if ('project' in entry) return Effect.fail(refused(NOT_A_SOURCE_SETTING.project));
+    return Effect.mapError(known.decode(source), refused);
   });
   const named = KINDS.flatMap((k) => k.places(sources));
   const twice = named.find((p, i) => named.indexOf(p) !== i);
   if (twice !== undefined) return yield* Effect.fail(`${twice} is named twice`);
-  const projects = repositoryProjects(sources);
-  if ('twice' in projects) return yield* Effect.fail(`${projects.twice} is named for two T3 projects: a repository's pull requests go to one project's Comment Router`);
   return { ...listed, tag: listed.tag ?? DEFAULT_TAG, sources };
 });
 
-/** A change to what is watched, from a watch command: each kind's own. */
-export const WatchChange = Schema.Union([...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members, ...jiraWatch.Change.members, ...linearWatch.Change.members, ...gitHubProjectsWatch.Change.members]);
+/** Names the harness that answers every source. */
+const HarnessChange = Schema.Struct({ action: Schema.Literal('watch'), kind: Schema.Literal('harness'), harness: SettingsName });
+
+/** A change from a watch command: which harness answers, or what is watched, each kind's own. */
+export const WatchChange = Schema.Union([HarnessChange, ...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members, ...jiraWatch.Change.members, ...linearWatch.Change.members, ...gitHubProjectsWatch.Change.members]);
 export type WatchChange = typeof WatchChange.Type;
 
 const watchSettings = (raw: unknown): Effect.Effect<CommentWatchSettings, string> => raw === undefined
   ? Effect.succeed({ tag: DEFAULT_TAG, sources: [] } satisfies CommentWatchSettings)
   : decodeSettings(raw);
 
-/** The whole settings file, what its `commentWatch` watches, and the harnesses that watch can name. */
+/** The whole settings file, what its `commentWatch` watches, and the harnesses it defines. */
 export interface WatchSettings {
   readonly raw: Record<string, unknown>;
   readonly comments: CommentWatchSettings;
   readonly harnesses: Harnesses;
 }
 
+/** The harness that answers every source; none where the file has no `commentWatch`. */
+export const watchHarness = ({ comments, harnesses }: Pick<WatchSettings, 'comments' | 'harnesses'>): Harness | undefined =>
+  comments.harness === undefined ? undefined : harnessNamed({ harnesses, name: comments.harness });
+
 /** The Slack and Discord channels that have an `id`, which other settings name them by. */
 export const namedChannels = (settings: CommentWatchSettings) => settings.sources.flatMap((source) =>
   (source.kind === 'slack-channel' || source.kind === 'discord-channel') && source.id !== undefined ? [{ ...source, id: source.id }] : []);
 
-/** The harnesses the file names, once every reference between them and the watched channels holds. */
+/** The harnesses the file defines, once `commentWatch` names one of them and its named channels have an `id` each. */
 const harnessesFor = (input: { readonly raw: Record<string, unknown>; readonly comments: CommentWatchSettings }): Effect.Effect<Harnesses, string> => Effect.gen(function* () {
   const { raw, comments } = input;
   const harnesses = yield* decodeHarnesses(raw['harnesses']);
-  const itself = Object.keys(harnesses).find((name) => harnesses[name]!.botUser === comments.slack?.botUser);
-  if (itself !== undefined) return yield* Effect.fail(`harnesses.${itself}.botUser must differ from commentWatch.slack.botUser`);
-  for (const source of comments.sources) {
-    if ((source.kind !== 'slack-channel' && source.kind !== 'discord-channel') || source.harness === undefined || source.harness === 't3') continue;
-    if (!Object.hasOwn(harnesses, source.harness)) return yield* Effect.fail(`Unknown Comment watch harness ${source.harness}`);
+  const itself = Object.entries(harnesses).find(([, harness]) => harness.kind === 'slack' && harness.botUser === comments.slack?.botUser);
+  if (itself !== undefined) return yield* Effect.fail(`harnesses.${itself[0]}.botUser must differ from commentWatch.slack.botUser`);
+  if (comments.harness !== undefined && watchHarness({ comments, harnesses }) === undefined) {
+    return yield* Effect.fail(undefinedHarness({ setting: 'commentWatch.harness', name: comments.harness }));
   }
   const ids = namedChannels(comments).map(({ id }) => id);
   const twice = ids.find((id, i) => ids.indexOf(id) !== i);
@@ -103,9 +121,11 @@ export const readSettings = (file: string): Effect.Effect<CommentWatchSettings, 
   Effect.flatMap(Effect.mapError(readMachineSettings(file), (why) => file + ' could not be read: ' + why),
     (raw) => Effect.mapError(watchSettings(raw['commentWatch']), (why) => 'commentWatch in ' + file + ': ' + why));
 
-/** The settings after a change: each kind takes the change that is its own. */
-export const changedSettings = (settings: CommentWatchSettings, change: WatchChange): CommentWatchSettings =>
-  KINDS.reduce((current, kind) => kind.change({ settings: current, change }), settings);
+/** The settings after a change, the same object where it changes nothing: each kind takes the change that is its own. */
+export const changedSettings = (settings: CommentWatchSettings, change: WatchChange): CommentWatchSettings => {
+  if (change.kind === 'harness') return settings.harness === change.harness ? settings : { ...settings, harness: change.harness };
+  return KINDS.reduce((current, kind) => kind.change({ settings: current, change }), settings);
+};
 
 /**
  * Edits only commentWatch, replacing the file atomically. The daemon serializes edits and their reloads. `allowed` fails where
@@ -118,9 +138,12 @@ export const changeSettings = (file: string, input: unknown, allowed: (next: Wat
   const changed = changedSettings(current, change);
   yield* allowed({ raw, comments: changed, harnesses: yield* harnessesFor({ raw, comments: changed }) });
   if (changed === current) return false;
+  if (changed.harness === undefined) {
+    return yield* Effect.fail('no harness answers comments on this machine yet: define one in "harnesses" in ' + file + ', then run skill-sync watch harness <its name>');
+  }
   const original = raw['commentWatch'];
   const commentWatch = {
-    ...(typeof original === 'object' && original !== null ? original : {}), sources: changed.sources,
+    ...(typeof original === 'object' && original !== null ? original : {}), harness: changed.harness, sources: changed.sources,
     ...(changed.google === undefined ? {} : { google: changed.google }),
   };
   yield* Effect.try({

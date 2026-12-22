@@ -3,18 +3,26 @@ import { Effect } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DiscordApi } from '../discord/api';
+import { ALEX, BOT, CHANNEL as DISCORD_CHANNEL, FakeDiscord } from '../discord/fake-discord.test';
 import * as harness from '../slack-harness';
 import { FakeJev } from './fakes/fake-jev.test';
 import { FakeT3 } from './fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from './fakes/fake-writer.test';
+import { PLACES, TAG } from './fakes/places.test';
+import { answersThroughSlackHarness, type AnsweredPlace } from './fakes/slack-harness-watch.test';
 import { ACKNOWLEDGEMENT } from './protocol';
 import { FIND_EVERY_SECONDS, makeCommentWatch } from './service';
+import { ConfluencePageSource } from './source/confluence-page/impl';
+import { DRAFT, FakeSite, SITE } from './source/confluence-page/fake-site.test';
+import { DiscordChannelSource } from './source/discord-channel/impl';
+import { FakeProject } from './source/github-projects/github-projects.test';
 import { CHANNEL, FakeSlack, MENTION } from './source/slack-channel/fake-slack.test';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
 
-const channels = [{ kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
+const channels = [{ kind: 'slack-channel', channel: CHANNEL }] as const;
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER', threadTs: '17.000000' } as const;
 const plan = '**Plan**\n- I will review the open pull requests.';
 
@@ -31,8 +39,8 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
 
   let now = Date.now() / 1000;
   const start = () => makeCommentWatch({
-    folder, sources: [slack.source(path.join(folder, 'tokens'), 'project', channels)], told,
-    channelHarnesses: { home: folder, sources: channels, harnesses: { reviewer } },
+    folder, sources: [slack.source(path.join(folder, 'tokens'), channels)], told,
+    harness: { name: 'reviewer', home: folder, harnesses: { reviewer } },
     tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
     handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver,
   });
@@ -106,3 +114,56 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
     fs.rmSync(folder, { recursive: true, force: true });
   }
 }, 30_000);
+
+const confluencePlace = (): AnsweredPlace => {
+  const site = FakeSite.recorded();
+  let thread = '';
+  return {
+    source: () => new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [DRAFT], tag: TAG }, { session: site }),
+    comment: (text) => { thread = site.post({ page: DRAFT, text: `@clanker ${text}`, selection: 'lazy dog' }); },
+    approve: () => { site.post({ page: DRAFT, parent: thread, text: 'clanker APPROVED' }); },
+    holding: (text) => site.pages.get(DRAFT)!.inline.map((c) => c.storage).filter((storage) => storage.includes(text)),
+    later: () => undefined,
+  };
+};
+
+const discordPlace = (): AnsweredPlace => {
+  const discord = new FakeDiscord();
+  const holding = (text: string) => discord.botMessages().filter((m) => m.content.includes(text));
+  return {
+    source: () => {
+      const tokenFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'discord-token-')), 'token');
+      fs.writeFileSync(tokenFile, 'bot-token\n', { mode: 0o600 });
+      return new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: DISCORD_CHANNEL.id }], tag: TAG }, new DiscordApi({ client: discord.client(), tokenFile }));
+    },
+    comment: (text) => { discord.say({ text: `<@${BOT.id}> ${text}` }); },
+    approve: (text) => { discord.react({ message: holding(text)[0]!.id, by: ALEX, emoji: '👍' }); },
+    holding: (text) => holding(text).map((m) => m.content),
+    later: () => undefined,
+  };
+};
+
+const githubProjectPlace = (): AnsweredPlace => {
+  const project = new FakeProject();
+  const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString();
+  return {
+    source: () => project.source(),
+    comment: () => { project.changed = at(10); },
+    approve: () => {
+      project.replies.push({ ...project.comments[0]!, id: 50, node_id: 'node-50', body: 'clanker APPROVED', created_at: at(10) });
+      project.changed = at(10);
+    },
+    holding: (text) => project.replies.map((c) => c.body).filter((body) => body.includes(text)),
+    later: () => undefined,
+  };
+};
+
+const answered: ReadonlyArray<{ readonly name: string; readonly make: () => AnsweredPlace }> = [
+  ...PLACES,
+  { name: 'a Confluence page', make: confluencePlace },
+  { name: 'a Discord channel', make: discordPlace },
+  { name: 'a GitHub project', make: githubProjectPlace },
+];
+test.each(answered)('a request on $name is answered through a Slack harness, and so is the approval of its plan', async ({ make }) => {
+  await answersThroughSlackHarness(make());
+}, 60_000);

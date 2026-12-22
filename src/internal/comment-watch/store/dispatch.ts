@@ -173,26 +173,22 @@ export class SqliteDispatch {
     const choices = new Map<string, Assignment>();
     const { experiment } = this;
     const pending = yield* checked('could not read conversation assignments', Effect.gen(() => this.unassigned(source, listing)));
-    if (source.startsWith('project:')) {
-      for (const conversation of pending.keys()) choices.set(conversation, T3_VARIANT);
-      return choices;
-    }
-    yield* Effect.forEach(pending, ([conversation, ref]) => Effect.gen(function* () {
-      const choice = yield* experiment.assignmentOf(conversation, { source, ref });
+    yield* Effect.forEach(pending, (conversation) => Effect.gen(function* () {
+      const choice = yield* experiment.assignmentOf(conversation);
       choices.set(conversation, choice);
     }), { concurrency: 8 });
     return choices;
   }
 
-  /** The conversations of a listing's new events that nothing answers yet, each with the ref of its last such event. */
+  /** The conversations of a listing's new events that nothing answers yet. */
   private *unassigned(source: string, listing: Listing) {
-    const missing = new Map<string, string>();
+    const missing = new Set<string>();
     for (const { event, before } of listing.events) {
-      if (before || (!isOrderKind(event.kind) && source !== 'slack' && source !== 'discord')) continue;
+      if (before) continue;
       const known = yield* this.database.execute(pipe(Query.select({ key: c.key }), Query.from(c), Query.where(Query.eq(c.key, event.key))));
       if (known.length > 0) continue;
       const conversation = conversationKey(source, event);
-      if (!(yield* this.routeOf(conversation))) missing.set(conversation, event.ref);
+      if (!(yield* this.routeOf(conversation))) missing.add(conversation);
     }
     return missing;
   }

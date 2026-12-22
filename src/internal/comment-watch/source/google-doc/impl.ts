@@ -82,7 +82,7 @@ export class GoogleDocSource implements ICommentSource {
   constructor(private readonly set: GoogleDocSettings & { readonly tag: string }, deps: { readonly client: HttpClient.HttpClient; readonly signIn: ISignIn; readonly now?: () => number }) {
     this.now = deps.now ?? (() => Date.now());
     this.id = `google-doc:${set.document}`;
-    this.tabs = set.tabs.map((t) => t.tab);
+    this.tabs = set.tabs;
     this.settings = [{ id: set.document, kind: 'google-doc', name: null, link: this.url(undefined), missing: null, entries: this.tabs.map((id) => ({ id, name: null, link: this.url(id), missing: null, pulls: null, coveredBy: null })) }];
     this.api = googleDocsApi({ ...deps, ...set });
     this.drive = new DriveImages(new HttpApi({ client: deps.client, signIn: deps.signIn, privateContent: true, service: 'Drive',
@@ -120,16 +120,14 @@ export class GoogleDocSource implements ICommentSource {
     for (const thread of doc.comments ?? []) {
       if (pickup && (pickup.notice.conversation !== thread.commentId || thread.status === 'RESOLVED')) continue;
       const tab = tabOf.get(thread.commentId);
-      const listed = tab === undefined ? undefined : covering.get(tab);
-      if (tab === undefined || listed === undefined) continue;
+      if (tab === undefined || !covering.has(tab)) continue;
       const posts = postsOf(thread);
-      const project = this.set.tabs.find((t) => t.tab === listed)!.project;
       const ref = JSON.stringify({ commentId: thread.commentId } satisfies (typeof Ref)['Type']);
       // A comment and its replies are one discussion. Google's APIs show programs no reactions on comments, so there are none to count.
       const said = this.said(posts);
       if (said.length > 0) settles.push(...settleSignals({
         facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none() },
-        source: this.id, discussion: thread.commentId, conversation: thread.commentId, ref, target: { kind: 'project', id: project },
+        source: this.id, discussion: thread.commentId, conversation: thread.commentId, ref, target: { kind: 'project' },
         url: this.url(tab), idOf: ({ post }) => post.postId,
       }));
       const readings = this.readingsOf(posts);
@@ -167,7 +165,7 @@ export class GoogleDocSource implements ICommentSource {
         events.push({ before: false, conversation: thread.commentId, event: {
           key, post: id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment', title: title(tab), where: thread.plainTextQuote ?? null,
           text: (plan ?? post).content ?? '', ref, url: this.url(tab),
-          target: { kind: 'project', id: project }, opening: null, acknowledgementLine: null,
+          target: { kind: 'project' }, opening: null, acknowledgementLine: null,
           conversation: posts.slice(0, i + 1).filter((p) => !isReceipt(p.content ?? '')).map((p) => ({ author: isAgents(p.content ?? '') ? 'agent' : p.author?.displayName ?? 'someone anonymous', text: p.content ?? '' })),
           ...(reading.kind === 'comment' ? feedbackFields({ words: post.content ?? '', tag: this.set.tag, pendingPlan: Option.map(reading.pendingPlan, (pending) => pending.post.content ?? '') }) : {}),
         } });
@@ -205,16 +203,14 @@ export class GoogleDocSource implements ICommentSource {
   }
 
   /** Only an open discussion in the last successful read can need a reminder. Recheck the exact addressed post, since a
-   * person can edit out the tag or move the discussion to a different project's tab after the original delivery. */
+   * person can edit out the tag or move the discussion to a tab that isn't watched after the original delivery. */
   acceptsReminder(event: ReminderEvent): boolean {
     const ref = Schema.decodeUnknownOption(Ref)(event.ref);
     if (this.last === null || Option.isNone(ref) || event.target.kind !== 'project') return false;
     const { doc, tabOf, covering } = this.last;
     const { commentId } = ref.value;
     const tab = tabOf.get(commentId);
-    if (tab === undefined || !tabIds(doc).includes(tab)) return false;
-    const listed = covering.get(tab);
-    if (this.set.tabs.find((t) => t.tab === listed)?.project !== event.target.id) return false;
+    if (tab === undefined || !tabIds(doc).includes(tab) || !covering.has(tab)) return false;
     const thread = doc.comments?.find((t) => t.commentId === commentId);
     if (!thread || thread.status === 'RESOLVED' || event.key !== keyOf({ of: this.id, id: event.post })) return false;
     const posts = postsOf(thread);

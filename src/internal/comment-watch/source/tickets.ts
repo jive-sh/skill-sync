@@ -122,10 +122,7 @@ export class TicketComments<T extends Ticket> {
   constructor(private readonly input: { readonly watch: TicketSettings; readonly tag: string; readonly platform: ITicketPlatform<T> }) {
     const { watch } = input;
     this.id = 'project:' + keyOf({ of: watch.link, id: watch.watchId });
-    this.settings = [{
-      id: watch.link, link: watch.link, kind: watch.kind, name: null, missing: null,
-      entries: [{ id: watch.project, name: watch.project, link: watch.link, missing: null, pulls: null, coveredBy: null }],
-    }];
+    this.settings = [{ id: watch.link, link: watch.link, kind: watch.kind, name: null, missing: null, entries: [] }];
   }
 
   *listing(cursor: Option.Option<string>, history?: HistoryWindow): Effect.fn.Return<Listing, SourceFailure> {
@@ -181,8 +178,7 @@ export class TicketComments<T extends Ticket> {
   acceptsReminder(event: Pick<ReminderEvent, 'ref' | 'target'>) {
     const { watch } = this.input;
     const ref = Schema.decodeUnknownOption(Ref)(event.ref);
-    return Option.isSome(ref) && ref.value.generation === watch.generation &&
-      event.target.kind === 'project' && event.target.id === watch.project;
+    return Option.isSome(ref) && ref.value.generation === watch.generation && event.target.kind === 'project';
   }
 
   *authorize(event: Pick<SourceEvent, 'ref' | 'target'>): Effect.fn.Return<void, SourceFailure> {
@@ -253,7 +249,7 @@ export class TicketComments<T extends Ticket> {
   }
 
   private targetOf(discussion: Discussion<T>) {
-    return { kind: 'project' as const, id: this.input.watch.project, partition: discussion.id };
+    return { kind: 'project' as const, partition: discussion.id };
   }
 
   private eventsOf({ membership, discussion }: { readonly membership: Membership; readonly discussion: Discussion<T> }): ReadonlyArray<Listed> {

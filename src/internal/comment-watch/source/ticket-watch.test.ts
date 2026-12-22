@@ -16,13 +16,12 @@ test.each([
   { kind: 'github-projects', link: 'https://github.com/users/Acme/projects/7/', expected: 'https://github.com/users/acme/projects/7' },
 ] as const)('$kind normalizes $link for list, redirect and unwatch', async ({ kind, link, expected }) => {
   expect(LINKS[kind](link)).toEqual(Option.some(expected));
-  const watch = { action: 'watch', kind, link: expected, project: 'p' } as const;
-  const settings = changedSettings({ tag: 'clanker', sources: [] }, watch);
+  const watch = { action: 'watch', kind, link: expected } as const;
+  const settings = changedSettings({ tag: 'clanker', harness: 't3', sources: [] }, watch);
   expect(await Effect.runPromise(decodeSettings(settings))).toEqual(settings);
   expect(changedSettings(settings, watch)).toBe(settings);
-  const moved = changedSettings(settings, { ...watch, project: 'other' });
-  expect(moved.sources).toMatchObject([{ kind, link: expected, project: 'other' }]);
-  expect(changedSettings(moved, { action: 'unwatch', kind, link: expected }).sources).toEqual([]);
+  expect(settings.sources).toMatchObject([{ kind, link: expected }]);
+  expect(changedSettings(settings, { action: 'unwatch', kind, link: expected }).sources).toEqual([]);
 });
 
 test.each(['http://github.com/orgs/a/projects/42', 'https://github.com/a/b/issues/1',
@@ -39,13 +38,13 @@ test.each([
   { kind: 'github-projects', link: 'https://org.atlassian.net/projects/APP', expected: 'expected a GitHub project link' },
 ] as const)("$kind refuses another platform's link", async ({ kind, link, expected }) => {
   expect(LINKS[kind](link)).toEqual(Option.none());
-  const why = await Effect.runPromise(Effect.flip(decodeSettings({ tag: 'clanker', sources: [{ kind, link, project: 'p', watchId: 'w', generation: 'g' }] })));
+  const why = await Effect.runPromise(Effect.flip(decodeSettings({ tag: 'clanker', harness: 't3', sources: [{ kind, link, watchId: 'w', generation: 'g' }] })));
   expect(why).toContain(`source 1 (${kind}): `);
   expect(why).toContain(expected);
 });
 
 test('the "project" kind is refused, and the error names the kinds that replaced it', async () => {
   const sources = [{ kind: 'project', link: 'https://org.atlassian.net/projects/APP', project: 'p', watchId: 'w', generation: 'g' }];
-  expect(await Effect.runPromise(Effect.flip(decodeSettings({ tag: 'clanker', sources })))).toBe(
-    'source 1\'s kind "project" is now a kind for each platform: write "jira", "linear" or "github-projects", whichever its link is on, and keep the rest of the entry');
+  expect(await Effect.runPromise(Effect.flip(decodeSettings({ tag: 'clanker', harness: 't3', sources })))).toBe(
+    'source 1\'s kind "project" is now a kind for each platform: write "jira", "linear" or "github-projects", whichever its link is on, and keep its link, watchId and generation');
 });

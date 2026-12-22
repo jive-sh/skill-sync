@@ -11,8 +11,8 @@ import { prWatchDatabase, prWatchFolder } from './paths';
 import { defineReviews } from './workflow';
 import { reviewScans } from './service';
 import { prSettings } from './settings';
-const destination = { kind: 'slack-channel', channel: 'CDEST', id: 'reviews', project: 'project', harness: 'reviewer' } as const;
-const harnesses = { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } } as const;
+const destination = { kind: 'slack-channel', channel: 'CDEST', id: 'reviews' } as const;
+const harnesses = { reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' }, t3: { kind: 't3', project: 'project' } } as const;
 const rule = { id: 'direct', organization: 'acme', needsMyReview: true, destination: destination.id, brief: { skill: 'pr-brief', harness: 'reviewer' } };
 const settings = prSettings({ pullRequestWatch: { rules: [
   rule, { ...rule, id: 'other', destination: 'other' },
@@ -31,7 +31,7 @@ function folder() {
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 async function fixture(home = folder()) {
-  const scans = reviewScans(settings);
+  const scans = reviewScans(settings, async () => 'https://work.slack.com');
   const pull = { id: 'P1', number: 1, repository: 'acme/repo', url: first, title: 'Change', head: 'abc' };
   const github = { viewer: async () => 'alice', reviews: mock(async () => [pull]), lookup: async () => pull };
   const open = mock(async () => '3.000004');
@@ -109,7 +109,7 @@ test('a pre-platform receipt is adopted once without reopening the thread or req
   } finally { await f.stop(); }
 });
 
-test('a directly authorized request uses the configured destination and cannot supply a link origin', async () => {
+test('a directly authorized request uses the configured destination, and links each thread in the workspace of the Slack app', async () => {
   const f = await fixture();
   const origin = { direct: true, url: 'https://untrusted.slack.com', channel: '', assignment: '' };
   try {
@@ -117,7 +117,7 @@ test('a directly authorized request uses the configured destination and cannot s
     await f.submit(fields, origin);
     await f.sent.promise;
     const receipt = await f.submit(fields, origin);
-    expect(receipt).toMatchObject({ destination: 'CDEST', reviews: [{ url: first, thread: '3.000004' }] });
+    expect(receipt).toMatchObject({ destination: 'CDEST', reviews: [{ url: first, thread: '3.000004', link: 'https://work.slack.com/archives/CDEST/p3000004' }] });
     expect(JSON.stringify(receipt)).not.toContain('untrusted');
   } finally { await f.stop(); }
 });

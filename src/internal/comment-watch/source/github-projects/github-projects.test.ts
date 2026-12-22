@@ -83,7 +83,7 @@ export class FakeProject {
   constructor(private readonly pull = false) {}
 
   source(number = 1, generation = 'first') {
-    const settings: TicketSettings = { kind: 'github-projects', link: `https://github.com/orgs/org/projects/${number}`, project: 'selected', watchId: 'watch', generation };
+    const settings: TicketSettings = { kind: 'github-projects', link: `https://github.com/orgs/org/projects/${number}`, watchId: 'watch', generation };
     return sourcesOf({ settings: { tag: 'clanker', sources: [settings] }, client: this.service.client(), home: '/unused', signIn: () => new FakeSignIn() })[0]!;
   }
 }
@@ -96,13 +96,13 @@ test('GitHub maps issue, review and inline IDs to the existing PR keys and repli
     expect(first.events).toEqual([]);
     const place = watchedPlace(afterRead({ kept: null, read: first.watched[0]!, at: 100 }));
     expect(watchingLines({ state: 'watching', places: [place] }, () => 'now')).toEqual([
-      'Roadmap → T3 selected  read now  https://github.com/orgs/org/projects/1',
+      'Roadmap  read now  https://github.com/orgs/org/projects/1',
     ]);
     fixture.changed = date(10);
     const next = yield* source.newSince(Option.some(first.cursor));
     expect(next.events.map((e) => e.event.key)).toEqual([2, 3, 6].map((id) => keyOf({ of: 'github', id: 'node-' + id })));
     const line = next.events[2]!.event;
-    expect(line.target).toMatchObject({ kind: 'project', id: 'selected' });
+    expect(line.target).toMatchObject({ kind: 'project' });
     expect(line.conversation?.map((p) => p.text)).toEqual(['o/r#1 A ticket\nticket context', 'line context', 'reply @clanker']);
     expect(line.where).toBe('file.ts line 8');
     yield* source.reply(line, '🤖: answer');

@@ -160,15 +160,23 @@ export const skillSync = Cli.make("skill-sync", {
   }),
 
   watch: {
+    harness: Cli.command({
+      description: "name the harness that answers new conversations everywhere this machine watches: `skill-sync watch harness <name>`, one of the names defined in \"harnesses\" in this machine's settings",
+      *run({ args }) {
+        const [harness] = args;
+        if (harness === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch harness <name>", exitCode: 2 });
+        yield* runWatchChange({ action: "watch", kind: "harness", harness });
+      },
+    }),
     pr: pullWatch("watch"),
     page: Cli.command({
-      description: "watch the comments on a Confluence page, a draft included: `skill-sync watch page <page link> <T3 project id>`, the link as the browser shows it. The project's command thread answers them. Watched again with another project, that project answers from then on",
+      description: "watch the comments on a Confluence page, a draft included: `skill-sync watch page <page link>`, the link as the browser shows it",
       *run({ args }) {
-        const [link, project] = args;
-        if (link === undefined || project === undefined || args.length > 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch page <page link> <T3 project id>", exitCode: 2 });
+        const [link] = args;
+        if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch page <page link>", exitCode: 2 });
         const found = pageOfLink(link);
         if (found._tag === "None") return yield* new Cli.CliError({ message: `${link} is not a Confluence page link: copy it from the address bar of the page or its editor`, exitCode: 2 });
-        yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page, project });
+        yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page });
       },
     }),
     jira: watchTickets("jira"),
@@ -177,21 +185,21 @@ export const skillSync = Cli.make("skill-sync", {
     slack: Cli.command({
       description: "watch a Slack channel for messages that mention this machine's bot, in its threads too",
       *run({ args }) {
-        const [link, project] = args;
-        if (!link || !project || args.length > 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch slack <channel link or id> <T3 project id>", exitCode: 2 });
+        const [link] = args;
+        if (!link || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch slack <channel link or id>", exitCode: 2 });
         const channel = slackChannelOfLink(link);
         if (channel._tag === "None") return yield* new Cli.CliError({ message: "expected a Slack channel link or ID", exitCode: 2 });
-        yield* runWatchChange({ action: "watch", kind: "slack", channel: channel.value, project });
+        yield* runWatchChange({ action: "watch", kind: "slack", channel: channel.value });
       },
     }),
     channel: Cli.command({
-      description: "watch a Discord channel for messages that mention this machine's bot: `skill-sync watch channel <channel link or id> <T3 project id>`. The project's command thread answers them. Watched again with another project, that project answers from then on",
+      description: "watch a Discord channel for messages that mention this machine's bot: `skill-sync watch channel <channel link or id>`",
       *run({ args }) {
-        const [link, project] = args;
-        if (link === undefined || project === undefined || args.length > 2) return yield* new Cli.CliError({ message: "usage: skill-sync watch channel <channel link or id> <T3 project id>", exitCode: 2 });
+        const [link] = args;
+        if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch channel <channel link or id>", exitCode: 2 });
         const channel = channelOfLink(link);
         if (channel._tag === "None") return yield* new Cli.CliError({ message: `${link} is not a Discord channel link or id: copy it with Copy Link on the channel`, exitCode: 2 });
-        yield* runWatchChange({ action: "watch", kind: "channel", channel: channel.value, project });
+        yield* runWatchChange({ action: "watch", kind: "channel", channel: channel.value });
       },
     }),
   },
@@ -463,14 +471,7 @@ function pullWatch(action: "watch" | "unwatch") {
           ? place.authors.flatMap(({ author }) => author === null ? [] : [author])
           : []);
       },
-      next: (author) => (action === "unwatch" ? watchCommand({ action, kind: "pr", repository, author }) : Cli.command({
-        description: "the T3 project whose Comment Router passes the repository's pull request comments on: `skill-sync watch pr <owner/name> <author> <T3 project id>`. Watched again with another project, the repository moves to that one",
-        *run({ args }) {
-          const [project] = args;
-          if (project === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch pr <owner/name> <author> <T3 project id>", exitCode: 2 });
-          yield* runWatchChange({ action, kind: "pr", repository, author, project });
-        },
-      })),
+      next: (author) => watchCommand({ action, kind: "pr", repository, author }),
     }),
   });
 }
@@ -478,13 +479,13 @@ function pullWatch(action: "watch" | "unwatch") {
 function watchTickets(kind: TicketKind) {
   const { linkOf, expected, platform } = TICKETS[kind];
   return Cli.command({
-    description: `watch a ${platform} project and send tagged comments to a T3 project: \`skill-sync watch ${kind} <project link> <T3 project id>\`. Watched again with another T3 project, that one answers from then on`,
+    description: `watch the tagged comments on a ${platform} project: \`skill-sync watch ${kind} <project link>\``,
     *run({ args }) {
-      const [link, project] = args;
-      if (link === undefined || !project || args.length > 2) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <project link> <T3 project id>`, exitCode: 2 });
+      const [link] = args;
+      if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <project link>`, exitCode: 2 });
       const found = linkOf(link);
       if (found._tag === "None") return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 });
-      yield* runWatchChange({ action: "watch", kind, link: found.value, project });
+      yield* runWatchChange({ action: "watch", kind, link: found.value });
     },
   });
 }
@@ -516,20 +517,21 @@ function watchCommand(change: WatchChange) {
 }
 
 /** What a watch change names, in the words the command prints. */
-const changeTarget = (change: WatchChange): string => {
-  if (change.kind === "jira" || change.kind === "linear" || change.kind === "github-projects") return change.link + (change.action === "watch" ? ", answered by project " + change.project : "");
+const changeTarget = (change: Exclude<WatchChange, { kind: "harness" }>): string => {
+  if (change.kind === "jira" || change.kind === "linear" || change.kind === "github-projects") return change.link;
   if (change.kind === "doc") return change.document;
-  if (change.kind === "channel" || change.kind === "slack") return (change.kind === "slack" ? "Slack" : "Discord") + " channel " + change.channel + (change.action === "watch" ? ", answered by project " + change.project : "");
-  if (change.kind === "pr") return change.repository + " by " + change.author + (change.action === "watch" ? ", passed on by project " + change.project : "");
-  return "Confluence page " + change.page + (change.site === undefined ? "" : " on " + change.site) + (change.action === "watch" ? ", answered by project " + change.project : "");
+  if (change.kind === "channel" || change.kind === "slack") return (change.kind === "slack" ? "Slack" : "Discord") + " channel " + change.channel;
+  if (change.kind === "pr") return change.repository + " by " + change.author;
+  return "Confluence page " + change.page + (change.site === undefined ? "" : " on " + change.site);
 };
 
 function* runWatchChange(change: WatchChange) {
   const result = yield* withDaemon((daemon) => daemon.changeWatch(change));
-  const target = changeTarget(change);
-  yield* Effect.log(change.action === "watch"
-    ? (result.changed ? "Added watch for " : "Already configured to watch ") + target
-    : (result.changed ? "Removed watch for " : "No watch configured for ") + target);
+  yield* Effect.log(change.kind === "harness"
+    ? (result.changed ? "New conversations now go to harness " : "New conversations already go to harness ") + change.harness
+    : change.action === "watch"
+      ? (result.changed ? "Added watch for " : "Already configured to watch ") + changeTarget(change)
+      : (result.changed ? "Removed watch for " : "No watch configured for ") + changeTarget(change));
   if (result.unavailable !== null) return yield* new DaemonFailed({ message: "The comment watch is inactive: " + result.unavailable });
 }
 

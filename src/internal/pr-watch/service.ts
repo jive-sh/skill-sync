@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Effect, pipe } from 'effect';
 import type { HttpClient } from 'effect/http';
 import { mine, SlackApi } from '../slack/api';
 import { slackTokenFile } from '../slack/app';
@@ -59,7 +59,7 @@ export function delivery(input: {
       })), { signal });
     },
     draft(job) {
-      return draftBrief({ home, job, project: destination(job.rule).project, settings, transport: input.transport });
+      return draftBrief({ home, job, settings, transport: input.transport });
     },
     async publish({ rule, signal, thread, key, brief }) {
       const { kind, channel } = destination(rule);
@@ -76,10 +76,11 @@ export function defineReviewWatch(input: {
   platform: WorkflowPlatform<never>;
 }, dependencies?: { io: Callbacks & { destinationKey: (rule: Rule) => string }; gh: GitHub }) {
   const { home, settings, client, platform } = input;
-  const io = dependencies?.io ?? delivery({
-    ...input, slack: new SlackApi({ client, tokenFile: slackTokenFile(home, settings.slack), slack: settings.slack }),
-  });
-  const reviews = reviewScans(settings);
+  const slack = new SlackApi({ client, tokenFile: slackTokenFile(home, settings.slack), slack: settings.slack });
+  const io = dependencies?.io ?? delivery({ ...input, slack });
+  const reviews = reviewScans(settings, () => Effect.runPromise(pipe(
+    Effect.gen(() => slack.identity()), Effect.map(({ origin }) => origin), Effect.orElseSucceed(() => undefined),
+  )));
   return defineReviews(platform, settings, reviews, startBrief =>
     makePrWatch({ home, ...settings.watch, ...io, startBrief, onScan: reviews.onScan }, dependencies?.gh));
 }
@@ -92,8 +93,8 @@ function threadLink(message: string, channel: string, thread: string) {
   return undefined;
 }
 
-/** Only the configured destination gets its queue. The public status keeps counts only. */
-export function reviewScans(settings: PrSettings) {
+/** Only the configured destination gets its queue. The public status keeps counts only. `slackUrl` is the workspace's, for a request that came from no message there. */
+export function reviewScans(settings: PrSettings, slackUrl: () => Promise<string | undefined> = async () => undefined) {
   const scans = new Map<string, ReviewScan>();
   const states = new Map<string, WatchedRule>();
   for (const rule of settings.watch.rules) {
@@ -152,5 +153,5 @@ export function reviewScans(settings: PrSettings) {
     }
     return lines.length > 1 ? lines.join('\n') : undefined;
   };
-  return { onScan, status: () => [...states.values()], context, threadLink };
+  return { onScan, status: () => [...states.values()], context, threadLink, slackUrl };
 }

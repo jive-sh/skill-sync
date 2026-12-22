@@ -255,13 +255,14 @@ test.each([
 test("watch and unwatch send the selected repository-author pair or Doc to the daemon", async () => {
   const changes: unknown[] = [];
   const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
-  expect((await invoke(["watch", "pr", "owner/repo", "alice", "project-1"], daemon)).stdout).toBe("Added watch for owner/repo by alice, passed on by project project-1\n");
+  expect((await invoke(["watch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Added watch for owner/repo by alice\n");
   expect((await invoke(["unwatch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Removed watch for owner/repo by alice\n");
   expect((await invoke(["unwatch", "doc", "doc-id"], daemon)).stdout).toBe("Removed watch for doc-id\n");
-  expect((await invoke(["watch", "pr", "owner/repo", "alice"], daemon)).exitCode).toBe(2);
-  expect((await invoke(["watch", "pr", "owner/repo", "alice", "project-1", "extra"], daemon)).exitCode).toBe(2);
+  // With no author named it lists what Tab would offer, and changes nothing.
+  await invoke(["watch", "pr", "owner/repo"], daemon);
+  expect((await invoke(["watch", "pr", "owner/repo", "alice", "extra"], daemon)).exitCode).toBe(2);
   expect(changes).toEqual([
-    { kind: "pr", action: "watch", repository: "owner/repo", author: "alice", project: "project-1" },
+    { kind: "pr", action: "watch", repository: "owner/repo", author: "alice" },
     { kind: "pr", action: "unwatch", repository: "owner/repo", author: "alice" },
     { kind: "doc", action: "unwatch", document: "doc-id" },
   ]);
@@ -288,17 +289,27 @@ test("Tab uses the running watch's repository and author pairs and Doc IDs", asy
   expect((await invoke(["--compgen", "unwatch", "doc", "doc"], daemon)).stdout).toBe("doc-id\n");
 });
 
-test("watch and unwatch slack send the channel ID and project to the daemon", async () => {
+test("watch and unwatch slack send the channel ID to the daemon", async () => {
   const changes: unknown[] = [];
   const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
-  expect((await invoke(["watch", "slack", "https://workspace.slack.com/archives/C123", "project"], daemon)).stdout)
-    .toBe("Added watch for Slack channel C123, answered by project project\n");
+  expect((await invoke(["watch", "slack", "https://workspace.slack.com/archives/C123"], daemon)).stdout)
+    .toBe("Added watch for Slack channel C123\n");
   expect((await invoke(["unwatch", "slack", "C123"], daemon)).stdout).toBe("Removed watch for Slack channel C123\n");
-  expect((await invoke(["watch", "slack", "D123", "project"], daemon)).exitCode).toBe(2);
+  expect((await invoke(["watch", "slack", "D123"], daemon)).exitCode).toBe(2);
+  expect((await invoke(["watch", "slack", "C123", "project"], daemon)).exitCode).toBe(2);
   expect(changes).toEqual([
-    { action: "watch", kind: "slack", channel: "C123", project: "project" },
+    { action: "watch", kind: "slack", channel: "C123" },
     { action: "unwatch", kind: "slack", channel: "C123" },
   ]);
+});
+
+test("watch harness sends the name of the harness that answers from then on", async () => {
+  const changes: unknown[] = [];
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: changes.length === 1, unavailable: null }; } });
+  expect((await invoke(["watch", "harness", "reviewer"], daemon)).stdout).toBe("New conversations now go to harness reviewer\n");
+  expect((await invoke(["watch", "harness", "reviewer"], daemon)).stdout).toBe("New conversations already go to harness reviewer\n");
+  for (const args of [["watch", "harness"], ["watch", "harness", "a", "b"]]) expect((await invoke(args, daemon)).exitCode).toBe(2);
+  expect(changes).toEqual(Array.from({ length: 2 }, () => ({ action: "watch", kind: "harness", harness: "reviewer" })));
 });
 
 const since = new Date(dispatchRule.changedAt * 1000).toLocaleString();
@@ -371,8 +382,8 @@ test.each([
 ])("watch $kind and unwatch $kind send a normalized link to the daemon, and refuse any other", async ({ kind, given, link, other }) => {
   const changes: unknown[] = [];
   const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
-  expect((await invoke(["watch", kind, given, "p"], daemon)).exitCode).toBe(0);
+  expect((await invoke(["watch", kind, given], daemon)).exitCode).toBe(0);
   expect((await invoke(["unwatch", kind, given], daemon)).exitCode).toBe(0);
-  for (const args of [["watch", kind, other, "p"], ["watch", kind, given], ["unwatch", kind, other]]) expect((await invoke(args, daemon)).exitCode).toBe(2);
-  expect(changes).toEqual([{ action: "watch", kind, link, project: "p" }, { action: "unwatch", kind, link }]);
+  for (const args of [["watch", kind, other], ["watch", kind, given, "p"], ["unwatch", kind, other]]) expect((await invoke(args, daemon)).exitCode).toBe(2);
+  expect(changes).toEqual([{ action: "watch", kind, link }, { action: "unwatch", kind, link }]);
 });

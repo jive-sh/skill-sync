@@ -86,8 +86,9 @@ export const slackBrief = (brief: string) => render(brief, 'brief');
 
 // Claude Tag's notification text collapses line breaks. Use its rich text so the marker
 // must still occupy a line of its own, and exclude the session footer and buttons.
-export function richText(value: unknown, markdown: boolean, bullet = '• '): string {
-  const render = (item: unknown) => richText(item, markdown, bullet);
+export function richText(value: unknown, options: { readonly markdown?: boolean; readonly bullet?: string; readonly linksAsUrls?: boolean } = {}): string {
+  const { markdown = false, bullet = '• ', linksAsUrls = false } = options;
+  const render = (item: unknown) => richText(item, options);
   if (!value || typeof value !== 'object' || !('type' in value)) return '';
   const children: unknown[] = 'elements' in value && Array.isArray(value.elements) ? value.elements : [];
   const text = 'text' in value && typeof value.text === 'string' ? value.text : '';
@@ -109,6 +110,7 @@ export function richText(value: unknown, markdown: boolean, bullet = '• '): st
     }
     case 'link': {
       if (!('url' in value) || typeof value.url !== 'string') return text;
+      if (linksAsUrls) return value.url;
       if (markdown && text && text !== value.url) return '[' + text + '](' + value.url + ')';
       return text && text !== value.url ? text + ' (' + value.url + ')' : value.url;
     }
@@ -123,7 +125,7 @@ export function richText(value: unknown, markdown: boolean, bullet = '• '): st
 // actual wording from its native lists for approval binding and lost-send checks.
 export function commentText(block: unknown): string | undefined {
   if (!block || typeof block !== 'object' || !('type' in block) || block.type !== 'rich_text') return;
-  const text = richText(block, true, '- ').replace(/^:robot(?:_face)?:/, '🤖');
+  const text = richText(block, { markdown: true, bullet: '- ' }).replace(/^:robot(?:_face)?:/, '🤖');
   if (!text.startsWith(AGENT_PREFIX)) return;
   return text.replace(/^🤖:\n/, AGENT_PREFIX + ' ');
 }

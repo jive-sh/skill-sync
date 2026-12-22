@@ -8,6 +8,7 @@ import { Effect, Layer, ManagedRuntime, pipe } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
 import { CommentRouterWebhooks, readT3Settings, t3File, type ICommentRouterTransport } from '../comment-router';
+import { harnessNamed } from '../harnesses';
 import { runner, runSystemWorkflows } from '../local-platform';
 import type { WorkflowHost } from '../workflows';
 import { liveWriters } from '../writer/live';
@@ -56,7 +57,8 @@ const commentRouter = (input: {
   readonly settings: PrSettings; readonly client: HttpClient.HttpClient;
 }): Effect.Effect<ICommentRouterTransport, string> => Effect.gen(function* () {
   const { home, client } = input;
-  if (!input.settings.watch.rules.some((rule) => rule.brief.harness === 't3')) {
+  const { watch, harnesses } = input.settings;
+  if (!watch.rules.some((rule) => harnessNamed({ harnesses, name: rule.brief.harness })?.kind === 't3')) {
     return new CommentRouterWebhooks({ settings: { commentRouters: {} }, client, availableAgents: async () => [] });
   }
   const settings = yield* readT3Settings(t3File(home));

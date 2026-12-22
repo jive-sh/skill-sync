@@ -16,7 +16,7 @@ const rule: Rule = {
   brief: { skill: 'pr-brief', harness: 't3' }, draftReview: false,
 };
 const settings = prSettings({ pullRequestWatch: { pollSeconds: 60, rules: [rule] } }, {
-  channels: [{ id: 'reviews', kind: 'slack-channel', project: 'project', channel: CHANNEL }], harnesses: {},
+  channels: [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL }], harnesses: { t3: { kind: 't3', project: 'project' } },
 });
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -204,9 +204,9 @@ test('review context labels partial results and caps large queues without leakin
   const other = { ...rule, id: 'unrelated', destination: 'discord', mention: '123' };
   const config = prSettings({ pullRequestWatch: { rules: [intake, other] } }, {
     channels: [
-      { id: 'reviews', kind: 'slack-channel', project: 'project', channel: CHANNEL },
-      { id: 'discord', kind: 'discord-channel', project: 'project', channel: '123' },
-    ], harnesses: {},
+      { id: 'reviews', kind: 'slack-channel', channel: CHANNEL },
+      { id: 'discord', kind: 'discord-channel', channel: '123' },
+    ], harnesses: { t3: { kind: 't3', project: 'project' } },
   });
   const { context, onScan } = reviewScans(config);
   const url = 'https://github.com/acme/repo/pull/';

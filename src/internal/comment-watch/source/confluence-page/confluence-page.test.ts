@@ -8,13 +8,12 @@ import { ConfluencePageSource } from './impl';
 import { KEPT_OPEN } from '../kept-open';
 import { storageToText, textToAdf, textToStorage } from './storage-text';
 
-const PROJECT = 'a-project';
 /** The recorded thread whose first post asks @clanker for a change. */
 const FOX = '5748031525';
 /** The recorded thread whose first post asks a question with no tag. */
 const MINUTES = '5747638275';
 
-const make = (site = FakeSite.recorded()) => ({ site, source: new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [{ page: DRAFT, project: PROJECT }], tag: 'clanker' }, { session: site }) });
+const make = (site = FakeSite.recorded()) => ({ site, source: new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [DRAFT], tag: 'clanker' }, { session: site }) });
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
 const list = (source: ConfluencePageSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
 test('Confluence validates the parent page and acknowledges only the changed thread before reading its children', async () => {
@@ -61,7 +60,7 @@ test('a new comment that tags the agent is one event, with its thread so far; on
   expect(rest).toEqual([]);
   expect(event).toMatchObject({
     key: keyOf({ of: `confluence:${SITE}`, id: `${DRAFT}/${asked}` }), post: asked, kind: 'comment', title: 'Comment loop test (delete me)', where: 'quick brown fox',
-    text: 'Can @clanker say why the fox is red?', target: { kind: 'project', id: PROJECT }, opening: null, acknowledgementLine: null,
+    text: 'Can @clanker say why the fox is red?', target: { kind: 'project' }, opening: null, acknowledgementLine: null,
     url: `${SITE}/wiki/pages/resumedraft.action?draftId=${DRAFT}&focusedCommentId=${asked}`,
   });
   expect(event!.conversation!.map((p) => p.author)).toEqual(['Alex Leung', 'agent', 'Alex Leung', 'agent', 'agent', 'Someone Else']);

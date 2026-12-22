@@ -1,4 +1,4 @@
-/** A GOOGLE DOC IN THE SETTINGS: which of its tabs are watched, who answers each, and the Google sign-in it is read as. */
+/** A GOOGLE DOC IN THE SETTINGS: which of its tabs are watched, and the Google sign-in it is read as. */
 import { Schema } from 'effect';
 import type { CommentWatchSettings, SourceSettings } from '../../settings';
 
@@ -11,10 +11,10 @@ export const GoogleDocSettings = Schema.Struct({
   kind: Schema.Literal('google-doc'),
   document: Name,
   /**
-   * Each watched top-level tab, and the T3 project whose command thread answers what is left on it and on every tab underneath
-   * it, at any depth, as the Doc nests them when it is read. A tab that is not top-level is refused when the Doc is read.
+   * Each watched top-level tab, which covers every tab underneath it, at any depth, as the Doc nests them when it is read. A
+   * tab that is not top-level is refused when the Doc is read.
    */
-  tabs: Schema.NonEmptyArray(Schema.Struct({ tab: Name, project: Name })),
+  tabs: Schema.NonEmptyArray(Schema.String.annotate({ message: 'expected a tab id alone, such as "t.0": commentWatch.harness names who answers' }).check(Schema.isNonEmpty())),
   tokenCommand: TokenCommand,
   /** The Google Cloud project the Docs API counts the reads against, for a sign-in that names none. */
   quotaProject: Schema.optionalKey(Name),

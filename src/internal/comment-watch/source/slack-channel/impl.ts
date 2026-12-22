@@ -20,7 +20,7 @@ import type { SlackChannelSettings } from './settings';
 
 const WatchId = Schema.optionalKey(Schema.NonEmptyString);
 const Reference = Schema.Struct({
-  team: Schema.String, bot: Schema.String, project: Schema.NonEmptyString, channel: ChannelId, root: Timestamp, message: Timestamp,
+  team: Schema.String, bot: Schema.String, channel: ChannelId, root: Timestamp, message: Timestamp,
   watchId: WatchId, generation: Schema.optionalKey(Schema.NonEmptyString), approved: Schema.optionalKey(Schema.NonEmptyString),
   /** A typed rejection keeps the reply as its message and names the plan separately. */
   plan: Schema.optionalKey(Timestamp),
@@ -138,7 +138,7 @@ export class SlackChannelSource implements ICommentSource {
     settings: SlackChannelSettings; bot: Bot; before: Channel | undefined; pending: ReadonlyArray<Ref>; pickup: Pickup | undefined; history: HistoryWindow | undefined;
   }): Effect.fn.Return<{ state: Channel; name: string; found: Listed[]; signals: SettleSignal[]; snapshots: ThreadSnapshot[] }, SourceFailure | WatchStoreError> {
     const { settings, bot } = input;
-    const { channel, project } = settings;
+    const { channel } = settings;
     const name = yield* this.api.channel(channel);
     const since = (this.api.now() / 1000).toFixed(6);
     const pickup = input.pickup;
@@ -173,7 +173,7 @@ export class SlackChannelSource implements ICommentSource {
     const threads = new Map(before.threads.map((t) => [t.root, t]));
     const inspected = { ...before.inspected };
     const waiting = new Map([...before.looking, ...input.pending].filter((r) => r.channel === channel &&
-      r.watchId === settings.watchId && r.generation === settings.generation && r.project === project && !this.settled.has(key(r))).map((r) => [r.message, r]));
+      r.watchId === settings.watchId && r.generation === settings.generation && !this.settled.has(key(r))).map((r) => [r.message, r]));
     const read = new Map<string, string>();
     for (const m of history.reverse()) {
       const root = m.thread_ts ?? m.ts;
@@ -196,7 +196,7 @@ export class SlackChannelSource implements ICommentSource {
         if (notice.kind === 'comment' && message.ts > from && isForTheBot(candidate) &&
             ordinaryRequest({ text: wordsOf(candidate), tag: this.input.tag }) &&
             (yield* this.api.person(message.user!)) === true) {
-          const ref = { channel, project, team: bot.team, bot: bot.id, root, message: message.ts };
+          const ref = { channel, team: bot.team, bot: bot.id, root, message: message.ts };
           const id = key(ref);
           if ((yield* pickup.eligible(id, postId(ref))) && !message.reactions?.some(r => r.name === 'eyes' && r.users.includes(bot.id))) {
             const confirmed = pickup.requested(id, Number(message.ts));
@@ -259,7 +259,7 @@ export class SlackChannelSource implements ICommentSource {
           // Surface a visible receipt again even if a prior scan cleared it. Find
           // chooses whether it should still be there from the current request state.
           if (known && reading.kind === 'comment' && message.reactions?.some(r => r.name === 'eyes' && r.users.includes(bot.id))) {
-            waiting.set(message.ts, { team: bot.team, bot: bot.id, project, channel, root, message: message.ts,
+            waiting.set(message.ts, { team: bot.team, bot: bot.id, channel, root, message: message.ts,
               ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}) });
           }
           if (!known || !unanswered?.has(message) || message.ts <= before.since || message.edited ||
@@ -274,7 +274,7 @@ export class SlackChannelSource implements ICommentSource {
         }
         // A typed approval and a reaction on the same plan must produce one worker assignment.
         const approved = reading.kind !== 'comment' && reading.verdict === 'approved';
-        const ref = { team: bot.team, bot: bot.id, project, channel, root, message: approved ? reading.plan.ts : message.ts,
+        const ref = { team: bot.team, bot: bot.id, channel, root, message: approved ? reading.plan.ts : message.ts,
           ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}),
           ...(reading.kind === 'reply verdict' && !approved ? { plan: reading.plan.ts } : {}),
           ...(approved ? { approved: keyOf({ of: 'slack-plan', id: postedText(reading.plan) }) } : {}) };
@@ -282,7 +282,7 @@ export class SlackChannelSource implements ICommentSource {
         const until = reaction ? posts.length : posts.findIndex((s) => s.post === message) + 1;
         const event: SourceEvent = {
           key: keyOf({ of: this.id, id: post }), post, ref: JSON.stringify(ref), title: name,
-          target: { kind: 'project', id: project }, url: link({ bot, channel, message: ref.message }),
+          target: { kind: 'project' }, url: link({ bot, channel, message: ref.message }),
           kind: reading.kind === 'comment' ? 'comment' : VERDICT_KIND[reading.verdict],
           text: reading.kind === 'comment' ? posts[until - 1]!.text : postedText(reading.plan),
           where: null, opening: null, acknowledgementLine: null,
@@ -317,9 +317,9 @@ export class SlackChannelSource implements ICommentSource {
   }
 
   /** What `settle` is given of a thread, as it is now: `message` is the post its discussion starts with. */
-  private settleRef(input: { settings: Pick<Ref, 'channel' | 'project' | 'watchId' | 'generation'>; bot: Bot; root: string; message: string; messages: ReadonlyArray<Message> }): Ref {
+  private settleRef(input: { settings: Pick<Ref, 'channel' | 'watchId' | 'generation'>; bot: Bot; root: string; message: string; messages: ReadonlyArray<Message> }): Ref {
     const { settings, bot, root, message, messages } = input;
-    return { team: bot.team, bot: bot.id, project: settings.project, channel: settings.channel, root, message,
+    return { team: bot.team, bot: bot.id, channel: settings.channel, root, message,
       ...(settings.watchId ? { watchId: settings.watchId } : {}), ...(settings.generation ? { generation: settings.generation } : {}), settlement: settlementOf(messages) };
   }
 
@@ -328,12 +328,12 @@ export class SlackChannelSource implements ICommentSource {
    * agent's latest Done. A thread is one discussion, named by the thread.
    */
   private *threadSettleSignals(input: {
-    settings: Pick<Ref, 'channel' | 'project' | 'watchId' | 'generation'>; bot: Bot; root: string; start: string; posts: ReadonlyArray<Said<Message>>;
+    settings: Pick<Ref, 'channel' | 'watchId' | 'generation'>; bot: Bot; root: string; start: string; posts: ReadonlyArray<Said<Message>>;
     /** Every message of the thread, whoever wrote it. */
     messages: ReadonlyArray<Message>;
   }): Effect.fn.Return<ReadonlyArray<SettleSignal>, SourceFailure> {
     const { settings, bot, root, start, posts, messages } = input;
-    const { channel, project } = settings;
+    const { channel } = settings;
     const original = posts.find((s) => s.post.ts === start)?.post ?? posts[0]!.post;
     const checks = (message: Message) => Effect.map(Effect.gen(() => this.api.reactions({ channel, message: message.ts })),
       (reactions) => reactions.filter((r) => r.name === 'white_check_mark').flatMap((r) => r.users.filter((u) => u !== bot.id)));
@@ -344,7 +344,7 @@ export class SlackChannelSource implements ICommentSource {
     const conversation = conversationOf({ team: bot.team, channel, root });
     return settleSignals({
       facts: { posts, tag: this.input.tag, original, checks: Option.some({ emoji: '✅', original: onOriginal, done: onDone }) },
-      source: this.id, discussion: conversation, conversation, ref: JSON.stringify(ref), target: { kind: 'project', id: project },
+      source: this.id, discussion: conversation, conversation, ref: JSON.stringify(ref), target: { kind: 'project' },
       url: link({ bot, channel, message: original.ts }), idOf: (message) => message.ts,
     });
   }
@@ -490,7 +490,7 @@ export class SlackChannelSource implements ICommentSource {
   private *where(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<{ bot: Bot; ref: Ref }, SourceFailure> {
     const changed = new Refused({ service: 'Slack', status: null, reason: 'Slack watch changed', plain: 'this bot no longer watches this channel' });
     const ref = yield* Effect.mapError(Schema.decodeUnknownEffect(Ref)(event.ref), () => changed);
-    if (!this.input.channels.some((c) => c.channel === ref.channel && c.project === ref.project &&
+    if (!this.input.channels.some((c) => c.channel === ref.channel &&
         c.watchId === ref.watchId && c.generation === ref.generation)) return yield* Effect.fail(changed);
     const bot = yield* this.api.identity();
     if (ref.team !== bot.team || ref.bot !== bot.id) return yield* Effect.fail(changed);
@@ -500,7 +500,7 @@ export class SlackChannelSource implements ICommentSource {
   *authorize(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure> {
     const { bot, ref } = yield* this.where(event);
     const changed = new Refused({ service: 'Slack', status: null, reason: 'Slack approval changed', plain: 'this Slack approval is no longer valid' });
-    if (event.target.kind !== 'project' || event.target.id !== ref.project || (event.kind === 'plan approved' && !ref.approved)) {
+    if (event.target.kind !== 'project' || (event.kind === 'plan approved' && !ref.approved)) {
       return yield* Effect.fail(changed);
     }
     yield* this.api.channel(ref.channel);

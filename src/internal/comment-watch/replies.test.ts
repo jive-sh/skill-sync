@@ -90,18 +90,17 @@ test.each(['title', 'text', 'where', 'conversation'] as const)('no delivery hold
 const CHAINE_ROUTER = 'https://t3.example.invalid/hooks/chaine-router-secret';
 const OTHER_ROUTER = 'https://t3.example.invalid/hooks/other-router-secret';
 const ROUTERS = { chaine: CHAINE_ROUTER, other: OTHER_ROUTER };
-const t3 = (agents: () => Promise<ReadonlyArray<string>> = async () => ['codex', 'claude']) => {
+const t3 = ({ agents = async () => ['codex', 'claude'], project = Option.some('chaine') }: { readonly agents?: () => Promise<ReadonlyArray<string>>; readonly project?: Option.Option<string> } = {}) => {
   const service = new FakeService('https://t3.example.invalid', async () => new Response('ok'));
   // A webhook takes no sign-in of ours.
   service.tokens.add('');
-  const projects = new Map([['some-owner/some-repo', 'chaine'], ['o/elsewhere', 'other']]);
-  return { service, t3: new T3({ transport: new CommentRouterWebhooks({ settings: { commentRouters: ROUTERS }, client: service.client(), availableAgents: agents }), projectOfRepository: (r) => projects.get(r) }) };
+  return { service, t3: new T3({ transport: new CommentRouterWebhooks({ settings: { commentRouters: ROUTERS }, client: service.client(), availableAgents: agents }), project: Option.getOrUndefined(project) }) };
 };
 const tell = (to: T3, target: SourceEvent['target'], beforeSend = Effect.void) => Effect.runPromise(Effect.result(Effect.gen(() => to.tell({ id: 'delivery-1', target, message: 'words', beforeSend }))));
 
 test('dispatch is recorded between agent selection and the webhook request', async () => {
   let selected = false;
-  const { service, t3: to } = t3(async () => { selected = true; return ['codex']; });
+  const { service, t3: to } = t3({ agents: async () => { selected = true; return ['codex']; } });
   const recorded: boolean[] = [];
   const beforeSend = Effect.sync(() => { recorded.push(selected && service.requests.length === 0); });
   expect(Result.isSuccess(await tell(to, { kind: 'project', id: 'chaine' }, beforeSend))).toBe(true);
@@ -111,22 +110,23 @@ test('dispatch is recorded between agent selection and the webhook request', asy
 const told = async (service: FakeService) => ({ url: service.requests[0]!.url, body: await service.requests[0]!.json(), authorization: service.requests[0]!.headers.get('authorization') });
 
 test.each([
-  { name: 'a Google Doc tab', target: { kind: 'project' as const, id: 'chaine' }, url: CHAINE_ROUTER, deliverTo: 'comment router', prUrl: '' },
-  { name: 'a Confluence page', target: { kind: 'project' as const, id: 'other' }, url: OTHER_ROUTER, deliverTo: 'comment router', prUrl: '' },
+  { name: 'a source of any kind but pull requests', target: { kind: 'project' as const }, url: CHAINE_ROUTER, deliverTo: 'comment router', prUrl: '' },
+  { name: 'a place found before the upgrade, which kept its own T3 project', target: { kind: 'project' as const, id: 'other' }, url: OTHER_ROUTER, deliverTo: 'comment router', prUrl: '' },
   { name: 'a pull request', target: { kind: 'pull request' as const, url: 'https://github.com/Some-Owner/some-repo/pull/7' }, url: CHAINE_ROUTER, deliverTo: 'pull request', prUrl: 'https://github.com/Some-Owner/some-repo/pull/7' },
-  { name: 'a pull request in another project\'s repository', target: { kind: 'pull request' as const, url: 'https://github.com/o/elsewhere/pull/2' }, url: OTHER_ROUTER, deliverTo: 'pull request', prUrl: 'https://github.com/o/elsewhere/pull/2' },
-])('a comment on $name goes to its project\'s Comment Router, which is told where it is for', async ({ target, url, deliverTo, prUrl }) => {
+])('a comment on $name goes to the Comment Router of its T3 project, which is told where it is for', async ({ target, url, deliverTo, prUrl }) => {
   const { service, t3: to } = t3();
   expect(Result.isSuccess(await tell(to, target))).toBe(true);
   const projectId = url === CHAINE_ROUTER ? 'chaine' : 'other';
   expect(await told(service)).toEqual({ url, authorization: null, body: { kind: 'thread-prompt', deliveryId: 'delivery-1', message: 'words', projectId, deliverTo, prUrl, agent: 'codex' } });
 });
 
+const NO_T3 = 'the settings define no harness of kind "t3" for a conversation T3 already has';
 test.each([
-  { name: 'a project with no Comment Router', target: { kind: 'project' as const, id: 'nowhere' }, why: 'T3 project nowhere has no Comment Router in the settings' },
-  { name: 'a pull request in a repository no watch names', target: { kind: 'pull request' as const, url: 'https://github.com/o/unwatched/pull/1' }, why: 'no watched repository of https://github.com/o/unwatched/pull/1 names a T3 project' },
-])('a comment on $name goes nowhere, is kept, and says why', async ({ target, why }) => {
-  const { service, t3: to } = t3();
+  { name: 'a project with no Comment Router', target: { kind: 'project' as const, id: 'nowhere' }, project: Option.some('chaine'), why: 'T3 project nowhere has no Comment Router in the settings' },
+  { name: 'a new place, with no T3 project in the settings', target: { kind: 'project' as const }, project: Option.none(), why: NO_T3 },
+  { name: 'a pull request, with no T3 project in the settings', target: { kind: 'pull request' as const, url: 'https://github.com/o/r/pull/1' }, project: Option.none(), why: NO_T3 },
+])('a comment on $name goes nowhere, is kept, and says why', async ({ target, project, why }) => {
+  const { service, t3: to } = t3({ project });
   const got = await tell(to, target);
   expect(Result.isFailure(got) && got.failure.reason).toBe(why);
   expect(service.requests).toEqual([]);
@@ -136,7 +136,7 @@ test.each([
   { name: 'none can work', agents: async () => [] },
   { name: 'which can is not known', agents: async () => { throw new Error('no'); } },
 ])('a delivery goes on where $name', async ({ agents }) => {
-  const { service, t3: to } = t3(agents);
+  const { service, t3: to } = t3({ agents });
   expect(Result.isSuccess(await tell(to, { kind: 'project', id: 'chaine' }))).toBe(true);
   expect((await told(service)).body).toMatchObject({ agent: '' });
 });

@@ -27,9 +27,9 @@ const show = (source: ICommentSource, isQueued: (key: string) => boolean = () =>
   return Effect.runPromise(Effect.gen(() => source.showReceived({ *desired(key) { return !isQueued(key) ? 'ignore' : keys.has(key) ? 'clear' : 'show'; }, requested: () => function* () {} })));
 };
 const texts = (l: Listing) => l.events.filter((e) => !e.before).map((e) => e.event.text);
-const given = (l: Listing) => l.events.map((e) => ({ text: e.event.text, project: e.event.target.kind === 'project' ? e.event.target.id : null }));
-const on = (doc: FakeGoogleDoc, ...tabs: ReadonlyArray<string>) => {
-  const source = new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: tabs.map((tab) => ({ tab, project: `project of ${tab}` })) as never, tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn: new FakeSignIn(), now: () => doc.now });
+const given = (l: Listing) => l.events.map((e) => e.event.text);
+const on = (doc: FakeGoogleDoc, ...tabs: readonly [string, ...string[]]) => {
+  const source = new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs, tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn: new FakeSignIn(), now: () => doc.now });
   sourceDoc.set(source, doc);
   return source;
 };
@@ -101,7 +101,7 @@ test('an event holds what its answer needs: the Doc and tab, the text it is on, 
   // "a question" has an answer: only "another" waits.
   expect((await read()).events.map((e) => e.event.text)).toEqual(['@clanker another']);
   expect((await read()).events[0]!.event).toMatchObject({
-    kind: 'comment', title: 'A plan › This week', where: 'some words', target: { kind: 'project', id: 'project of t.1' }, url: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1', opening: null,
+    kind: 'comment', title: 'A plan › This week', where: 'some words', target: { kind: 'project' }, url: 'https://docs.google.com/document/d/doc-1/edit?tab=t.1', opening: null,
     conversation: [{ author: 'The owner', text: '@clanker a question' }, { author: 'agent', text: '🤖: - I received your message.' }, { author: 'A reader', text: 'from a reader' }, { author: 'The owner', text: '@clanker another' }],
   });
 });
@@ -204,8 +204,8 @@ test('a comment no agent has replied to is given, however long it was there befo
   doc.replyTo(shown, { text: '🤖: 👀' });
   // The first read of all: nothing there is from before.
   expect(given(await list(on(doc, 't.1'), null))).toEqual([
-    { text: '@clanker waiting since before the watch', project: 'project of t.1' },
-    { text: '@clanker only a 👀 so far', project: 'project of t.1' },
+    '@clanker waiting since before the watch',
+    '@clanker only a 👀 so far',
   ]);
 });
 
@@ -217,7 +217,7 @@ test('a reply in a thread whose first comment was answered is given, and a clank
   expect(given(await read())).toEqual([]);
   doc.replyTo(t, { text: 'clanker APPROVED' });
   const { events } = await read();
-  expect(events.map((e) => ({ kind: e.event.kind, text: e.event.text, project: e.event.target }))).toEqual([{ kind: 'plan approved', text: '🤖: **Plan**\n- Draw it.', project: { kind: 'project', id: 'project of t.1' } }]);
+  expect(events.map((e) => ({ kind: e.event.kind, text: e.event.text }))).toEqual([{ kind: 'plan approved', text: '🤖: **Plan**\n- Draw it.' }]);
 });
 test('a deleted post and a bare resolve hold no words and are not given', async () => {
   const { doc, source } = docPlace();
@@ -284,14 +284,14 @@ test('each subtab is named by the titles of the tabs it is under and its own, as
 
 // ------------------------------------------------------------------------------------------- a top-level tab and everything underneath
 
-test('every tab under a listed top-level tab, at any depth, is watched, and its comments go to that tab\'s project', async () => {
+test('every tab under a listed top-level tab, at any depth, is watched', async () => {
   const { doc } = docPlace();
   doc.tab('t.1a', { under: 't.1' });
   doc.tab('t.1aa', { under: 't.1a' });
   const read = reader(on(doc, 't.1'));
   await read();
   for (const tab of ['t.1', 't.1a', 't.1aa']) doc.comment({ tab, text: `@clanker on ${tab}` });
-  expect(given(await read())).toEqual(['t.1', 't.1a', 't.1aa'].map((tab) => ({ text: `@clanker on ${tab}`, project: 'project of t.1' })));
+  expect(given(await read())).toEqual(['t.1', 't.1a', 't.1aa'].map((tab) => `@clanker on ${tab}`));
 });
 
 test('a listed tab that is not top-level is refused, says which to list, and watches nothing', async () => {
@@ -314,7 +314,7 @@ test('a tab made under a listed tab after the watch started is watched from the 
   doc.tab('t.1ab', { under: 't.1a' });
   doc.comment({ tab: 't.1ab', text: '@clanker on a new tab' });
   const next = await read();
-  expect(given(next)).toEqual([{ text: '@clanker on a new tab', project: 'project of t.1' }]);
+  expect(given(next)).toEqual(['@clanker on a new tab']);
   expect(next.watched[0]!.entries.map((e) => ({ id: e.id, coveredBy: e.coveredBy }))).toEqual([
     { id: 't.1', coveredBy: null }, { id: 't.1a', coveredBy: 't.1' }, { id: 't.1ab', coveredBy: 't.1' },
   ]);
@@ -356,7 +356,7 @@ test('a reply Google did not say it saved is not known to be posted', async () =
 
 test('the project the Docs API counts reads against is named where the settings name one', async () => {
   const { doc, signIn } = docPlace();
-  await list(new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'p' }], tokenCommand: ['unused'], quotaProject: 'a-project', tag: TAG }, { client: doc.client(), signIn }), null);
+  await list(new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: ['t.1'], tokenCommand: ['unused'], quotaProject: 'a-project', tag: TAG }, { client: doc.client(), signIn }), null);
   expect(doc.requests[0]!.headers.get('x-goog-user-project')).toBe('a-project');
 });
 
@@ -653,7 +653,7 @@ test('words after the Done that do not tag the agent are people talking: nothing
   expect(await settle(source, settles[0]!)).toEqual({ settled: 'resolved the comment' });
 });
 
-test('a reminder follows the exact tagged post only while its discussion is open under the same watched project', async () => {
+test('a reminder follows the exact tagged post only while its discussion is open under a watched tab', async () => {
   const { doc } = docPlace();
   const source = on(doc, 't.1', 't.2');
   const read = reader(source);
@@ -663,7 +663,6 @@ test('a reminder follows the exact tagged post only while its discussion is open
   expect(source.acceptsReminder(event)).toBe(true);
   expect(on(doc, 't.1').acceptsReminder(event)).toBe(false);
   expect(source.acceptsReminder({ ...event, ref: '{' })).toBe(false);
-  expect(source.acceptsReminder({ ...event, target: { kind: 'project', id: 'another' } })).toBe(false);
   post.content = 'A question for someone else.';
   await read();
   expect(source.acceptsReminder(event)).toBe(false);
@@ -674,6 +673,10 @@ test('a reminder follows the exact tagged post only while its discussion is open
   thread.status = 'OPEN';
   doc.find('t.1')!.anchors.delete(thread.anchorId!);
   doc.find('t.2')!.anchors.add(thread.anchorId!);
+  await read();
+  expect(source.acceptsReminder(event)).toBe(true);
+  doc.find('t.2')!.anchors.delete(thread.anchorId!);
+  doc.tab('t.3').anchors.add(thread.anchorId!);
   await read();
   expect(source.acceptsReminder(event)).toBe(false);
 });

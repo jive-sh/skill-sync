@@ -1,5 +1,5 @@
 import { expect, mock, spyOn, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,20 +8,23 @@ import type { GitHub, Pull } from './pr-watch/github';
 import { hostReviews } from './pr-watch/host';
 import { delivery, defineReviewWatch } from './pr-watch/service';
 import { prSettings } from './pr-watch/settings';
+import { runCommand } from './harness-commands/run';
+import { commandIn } from './harness-commands/syntax';
 import * as harness from './slack-harness';
-import { authorizedOrigin } from './comment-watch/approval';
 import { ACKNOWLEDGEMENT } from './comment-watch/protocol';
 import { FakeJev } from './comment-watch/fakes/fake-jev.test';
 import { FakeT3 } from './comment-watch/fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from './comment-watch/fakes/fake-writer.test';
 import { FIND_EVERY_SECONDS, makeCommentWatch } from './comment-watch/service';
-import { SlackApi } from './slack/api';
+import { answerText, SlackApi } from './slack/api';
+import { slackTokenFile } from './slack/app';
+import { saveSlackTokens } from './slack/credentials';
 import { CHANNEL, FakeSlack, MENTION, tokens } from './comment-watch/source/slack-channel/fake-slack.test';
 import { DELIVER_WORKFLOW } from './comment-watch/workflow/deliver';
 import { FIND_WORKFLOW } from './comment-watch/workflow/find';
 import { POST_WORKFLOW } from './comment-watch/workflow/post';
 
-const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL, project: 'project', harness: 'reviewer' }] as const;
+const channels = [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL }] as const;
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
 const settings = prSettings({
   pullRequestWatch: { rules: [{
@@ -41,6 +44,8 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
   const delayed = scenario === 'delayed' ? Promise.withResolvers<void>() : undefined;
   const home = mkdtempSync(join(tmpdir(), 'slack-review-integration-'));
   const slack = new FakeSlack();
+  // PR Watch asks Slack where a thread it opened is.
+  Effect.runSync(saveSlackTokens({ file: slackTokenFile(home), tokens }));
   const told = new FakeT3();
   const tell = spyOn(told, 'tell');
   const send = mock(() => { throw new Error('Unexpected PR Watch call to Comment Router'); });
@@ -60,7 +65,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     ? 'github.com/acme/repo/pull/42 (' + second.url + ') github.com/acme/repo/pull/41 (' + first.url + ')'
     : second.url + ' ' + first.url;
   const plan = '**Plan**\n- ' + action + links;
-  const answer = scenario === 'native links' ? harness.answerText({
+  const answer = scenario === 'native links' ? answerText({
     ts: '2000000000.000001',
     blocks: [{ type: 'rich_text', elements: [
       { type: 'rich_text_section', elements: [{ type: 'text', text: 'Plan', style: { bold: true } }] },
@@ -83,7 +88,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     let clock = 0;
     const api = new SlackApi({ client: slack.client(), tokens, now: () => clock += 5000 });
     const io = delivery({ home, settings, transport: { send }, slack: api });
-    const sources = [slack.source(join(home, 'tokens'), 'project', channels)];
+    const sources = [slack.source(join(home, 'tokens'), channels)];
     // As the daemon runs them: each on its own engine and records, joined only by the workflow directory.
     const host = await hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport: { send }, client: slack.client(), platform }, {
       gh,
@@ -95,12 +100,11 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const prs = host.reviews;
     const watch = await makeCommentWatch({
       folder: home, sources, told,
-      channelHarnesses: { home, sources: channels, harnesses: settings.harnesses },
+      harness: { name: 'reviewer', home, harnesses: settings.harnesses },
       tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
       handOverFeedback: refinementIntake(join(home, 'refinement')).handOver,
     });
-    const authorize = (approval: string) => authorizedOrigin(watch.store, sources, approval);
-    const directory = workflowDirectory('K'.repeat(43), [{ platform: watch.platform, events: [] }, { platform: host.platform, events: prs.events }], authorize);
+    const directory = workflowDirectory('K'.repeat(43), [{ platform: watch.platform, events: [] }, { platform: host.platform, events: prs.events }], async () => undefined);
     const idle = async (workflow: string) => {
       const deadline = Date.now() + 10_000;
       while (await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow))) {
@@ -123,7 +127,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       await watch.post();
       await idle(POST_WORKFLOW);
     };
-    return { prs, watch, directory, authorize, turn, post, async stop() {
+    return { prs, watch, directory, turn, post, async stop() {
       await watch.stop();
       await host.stop();
     } };
@@ -143,31 +147,31 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const [draft] = invoke.mock.calls[0]!;
     expect(draft.prompt).toContain('workflows_list');
     expect(draft.prompt).not.toContain('workflows_submit_event');
-    const base = { type: 'workflowRequest', clientId: 'test', workflow: 'pr-watch' } as const;
-    const description = await active.directory.execute({ ...base, id: 'read', operation: 'describe', args: {} });
-    expect(description).toMatchObject({ events: expect.arrayContaining([expect.objectContaining({ event: 'requestReviews' })]) });
-    const submit = (approval: string) => active.directory.execute({
-      ...base, id: crypto.randomUUID(), operation: 'submitEvent',
-      args: { approval, event: 'requestReviews', requestId: approval + '-1', fields: { ruleId: 'direct', urls: selected.map(p => p.url) } },
+    // What the agent posts in the harness channel, and what it is answered there.
+    const post = (text: string) => runCommand({
+      command: Option.getOrThrow(commandIn(text)), request: { id: crypto.randomUUID(), clientId: 'slack:CWORK:1.000001' }, signal: new AbortController().signal,
+      workflows: { machineId: 'test-mac', use: (work) => work(active.directory) },
     });
-    await expect(submit(draft.requestId.slice('comment:'.length))).rejects.toThrow('approval');
+    expect(await post('workflows_describe test-mac.pr-watch')).toContain('"event": "requestReviews"');
+    const submit = (delivery: string) => post([
+      `workflows_submit_event test-mac.pr-watch requestReviews ${delivery}-1`,
+      JSON.stringify({ ruleId: 'direct', urls: selected.map((p) => p.url) }),
+    ].join('\n'));
 
     const planTs = slack.messages.at(-1)!.ts;
-    const approvalUrl = 'https://workspace.slack.com/archives/' + CHANNEL + '/p' + planTs.replace('.', '');
     slack.reactors({ ts: planTs, name: '+1' }).add('UPERSON');
     await active.turn();
     expect(slack.posts).toHaveLength(2);
     expect(slack.posts[1]).toMatchObject({ thread_ts: request, text: expect.stringContaining(ACKNOWLEDGEMENT) });
     const [execution] = invoke.mock.calls[1]!;
-    const approval = execution.requestId.slice('comment:'.length);
+    const approved = execution.requestId.slice('comment:'.length);
     expect(execution.prompt).toContain('workflows_submit_event');
-    expect(execution.prompt).toContain(JSON.stringify(approval));
+    expect(execution.prompt).toContain(approved + '-1');
     expect(execution.prompt).toContain(links);
-    expect(await active.authorize(approval)).toMatchObject({ url: approvalUrl, channel: CHANNEL, assignment: 'slack:reviewer' });
 
-    // Simulate Claude calling the real daemon API from the approved turn. No human-facing wording triggers work.
-    const submission = await submit(approval);
-    expect(submission).toMatchObject({ taskId: expect.any(String) });
+    // Simulate Claude posting the command from the approved turn. No human-facing wording triggers work.
+    const submission = await submit(approved);
+    expect(submission).toContain('"taskId"');
     if (delayed) {
       expect(await Effect.runPromise(Effect.gen(() => active.watch.store.toPost(now)))).toEqual([]);
       expect(await Effect.runPromise(Effect.gen(() => active.watch.store.toDeliver()))).toHaveLength(1);
@@ -176,7 +180,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const deadline = Date.now() + 10_000;
     while (slack.posts.length < 6 && Date.now() < deadline) await Bun.sleep(20);
     // A retry for the same event recovers its receipts and never duplicates requests.
-    const confirmed = await submit(approval);
+    const confirmed = await submit(approved);
     const roots = slack.messages.filter(m => !m.thread_ts && m.ts !== request);
     expect(roots).toHaveLength(2);
     expect(new Set(roots.map(m => m.ts)).size).toBe(2);
@@ -185,12 +189,11 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const lines = selected.map(({ url, number }) => {
       const root = roots.find(m => m.text?.includes(url))!;
       const link = 'https://workspace.slack.com/archives/' + CHANNEL + '/p' + root.ts.replace('.', '');
-      expect(JSON.stringify(confirmed)).toContain(link);
+      expect(confirmed).toContain(link);
       return '- [acme/repo#' + number + '](' + url + ') has a [review thread](' + link + ').';
     });
     resultDraft.resolve(lines.join('\n'));
     await active.turn();
-    await expect(submit(approval)).rejects.toThrow('approval');
 
     // Restart after the jobs finish but before Comment Watch posts the approval result.
     const pending = await Effect.runPromise(Effect.gen(() => active.watch.store.toPost(now)));
@@ -206,7 +209,6 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     await active.turn();
     await active.post();
 
-    await expect(submit(approval)).rejects.toThrow('approval');
     expect(await Effect.runPromise(Effect.gen(() => active.watch.store.isAnswered(result.event.key)))).toBe(true);
     expect(slack.posts).toHaveLength(7);
     expect(slack.posts.every(p => p.channel === CHANNEL)).toBe(true);

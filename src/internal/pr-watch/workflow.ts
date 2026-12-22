@@ -1,6 +1,7 @@
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Layer, Schema } from 'effect';
 import { z } from 'zod';
+import { harnessNamed } from '../harnesses';
 import type { WorkflowEvent, Origin } from '../workflows';
 import type { makePrWatch } from './engine';
 import type { reviewScans } from './service';
@@ -27,13 +28,13 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
   const watch = await make((key, run) => start(BRIEF, { key, run }, true));
   const rules = settings.watch.rules.filter(r => r.needsMyReview || r.needsTeamReview);
   const destination = (rule: Rule) => settings.destinations.get(rule.destination)!;
+  const isSlackHarness = (name: string) => harnessNamed({ harnesses: settings.harnesses, name })?.kind === 'slack';
   function validate(ruleId: string, origin: Origin) {
     const rule = rules.find(r => r.id === ruleId);
     if (!rule) throw new Error('Unknown or disabled review rule');
     const dest = destination(rule);
     if (!origin.direct && (dest.kind !== 'slack-channel' || dest.channel !== origin.channel ||
-      !dest.harness || dest.harness === 't3' || origin.assignment !== 'slack:' + dest.harness ||
-      rule.brief.harness === 't3' || !Object.hasOwn(settings.harnesses, rule.brief.harness))) {
+      !origin.assignment.startsWith('slack:') || !isSlackHarness(origin.assignment.slice('slack:'.length)) || !isSlackHarness(rule.brief.harness))) {
       throw new Error('Review rule is unavailable in this channel');
     }
     return dest;
@@ -112,9 +113,11 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
       if (!saved?.task) throw new Error('Selection was not recorded');
       const task = await Effect.runPromise(platform.storage.tasks.taskId({ workflow: PR_WATCH, item: saved.task }));
       if (task === null) throw new Error('Review task unavailable');
-      return { taskId: String(task), destination: dest.channel, reviews: saved.reviews.map(row => ({
-        ...row, ...(!origin.direct && row.thread && { link: scans.threadLink(origin.url, dest.channel, row.thread) }),
-      })) };
+      const slackUrl = origin.direct ? dest.kind === 'slack-channel' && saved.reviews.some(({ thread }) => thread) ? await scans.slackUrl() : undefined : origin.url;
+      return { taskId: String(task), destination: dest.channel, reviews: saved.reviews.map(row => {
+        const link = slackUrl && row.thread && scans.threadLink(slackUrl, dest.channel, row.thread);
+        return { ...row, ...(link && { link }) };
+      }) };
     },
   };
   let due = 0;

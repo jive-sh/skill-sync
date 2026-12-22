@@ -8,7 +8,7 @@ import { FakeService } from '../fakes/fake-fetch.test';
 import { GoogleDocs } from './google-docs';
 
 const project = import.meta.dir + '/../../..';
-const docSource = { kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'project-1' }], tokenCommand: ['/bin/false'] };
+const docSource = { kind: 'google-doc', document: 'doc-1', tabs: ['t.1'], tokenCommand: ['/bin/false'] };
 
 function startDaemon(home: string) {
   const env = { ...process.env, HOME: home, PATH: join(home, 'bin') + ':' + process.env['PATH'] };
@@ -36,14 +36,15 @@ function startDaemon(home: string) {
   return { daemon, cli, watching, stop };
 }
 
+const harnesses = { t3: { kind: 't3', project: 'project-1' }, reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } };
 const notWatching = (reason: string) => ({ state: 'not watching', reason: expect.stringContaining(reason) });
 
 for (const { file, watch, reason, stopped, status: expected } of [
-  { file: 'skill-sync.json', watch: { commentWatch: { sources: 'invalid' } }, reason: 'sources', stopped: 'comment watch', status: notWatching('sources') },
+  { file: 'skill-sync.json', watch: { harnesses, commentWatch: { harness: 't3', sources: 'invalid' } }, reason: 'sources', stopped: 'comment watch', status: notWatching('sources') },
   {
     file: 'skill-sync.jsonc',
     watch: {
-      commentWatch: { sources: [docSource] },
+      harnesses, commentWatch: { harness: 't3', sources: [docSource] },
       pullRequestWatch: { rules: [{
         id: 'mine', organization: 'example', needsMyReview: true, destination: 'missing',
         brief: { skill: 'pr-brief', harness: 't3' },
@@ -86,9 +87,9 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
   mkdirSync(dir);
   mkdirSync(join(home, 'bin'));
   const settings = join(dir, 'skill-sync.json');
-  const original = { endpoint: 'https://example.invalid', exclude: ['keep'] };
-  const oldPairs = { kind: 'github-pull-requests', repositories: ['Owner/One', 'Owner/Two'], authors: ['Alice', 'Bob'], project: 'project-1' };
-  writeFileSync(settings, JSON.stringify({ ...original, commentWatch: { tag: 'agent', sources: [docSource, oldPairs] } }), { mode: 0o600 });
+  const original = { endpoint: 'https://example.invalid', exclude: ['keep'], harnesses };
+  const pairs = { kind: 'github-pull-requests', repositories: ['Owner/One', 'Owner/Two'], authors: ['Alice', 'Bob'] };
+  writeFileSync(settings, JSON.stringify({ ...original, commentWatch: { tag: 'agent', harness: 't3', sources: [docSource, pairs] } }), { mode: 0o600 });
   writeFileSync(join(dir, 'comment-watch-t3.json'), JSON.stringify({ commentRouters: { 'project-1': 'https://example.invalid/t3' } }));
   writeFileSync(join(home, 'bin', 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   const { daemon, cli, watching, stop } = startDaemon(home);
@@ -96,7 +97,7 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
     const status = await watching();
     expect(status).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
     const edits = await Promise.all([
-      cli('watch', 'pr', 'owner/three', 'carol', 'project-1'),
+      cli('watch', 'pr', 'owner/three', 'carol'),
       cli('unwatch', 'pr', 'owner/one', 'alice'),
       cli('unwatch', 'doc', 'doc-1'),
     ]);
@@ -105,18 +106,19 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
     expect(await cli('--compgen', 'watch', 'pr', 'Owner/Two', '')).toMatchObject({ code: 0, out: 'Alice\nBob\n' });
     expect(await cli('--compgen', 'unwatch', 'doc', '')).toMatchObject({ code: 0, out: '' });
     expect(await cli('watching', '--json')).toMatchObject({ code: 0, out: expect.stringContaining('owner/three') });
-    expect(await cli('watch', 'pr', 'OWNER/THREE', 'CAROL', 'project-1')).toMatchObject({ code: 0, out: expect.stringContaining('Already configured') });
-    expect(await cli('watch', 'pr', 'bad/repository/name', 'carol', 'project-1')).toMatchObject({ code: 1 });
+    expect(await cli('watch', 'pr', 'OWNER/THREE', 'CAROL')).toMatchObject({ code: 0, out: expect.stringContaining('Already configured') });
+    expect(await cli('watch', 'pr', 'bad/repository/name', 'carol')).toMatchObject({ code: 1 });
     const raw = JSON.parse(readFileSync(settings, 'utf8'));
     expect(raw).toMatchObject({ ...original, commentWatch: { tag: 'agent', google: { tokenCommand: ['/bin/false'] } } });
     expect(raw.commentWatch.sources).toHaveLength(3);
-    expect(await cli('watch', 'pr', 'OWNER/TWO', 'ALICE', 'project-2')).toMatchObject({ code: 0 });
-    const moved = JSON.parse(readFileSync(settings, 'utf8'));
-    expect(moved.commentWatch.sources).toEqual(expect.arrayContaining([
-      { ...oldPairs, repositories: ['Owner/Two'], project: 'project-2' },
-      { ...oldPairs, repositories: ['Owner/One'], authors: ['Bob'] },
-      { ...oldPairs, repositories: ['owner/three'], authors: ['carol'] },
+    expect(raw.commentWatch.sources).toEqual(expect.arrayContaining([
+      { ...pairs, repositories: ['Owner/Two'] },
+      { ...pairs, repositories: ['Owner/One'], authors: ['Bob'] },
+      { ...pairs, repositories: ['owner/three'], authors: ['carol'] },
     ]));
+    expect(await cli('watch', 'harness', 'nobody')).toMatchObject({ code: 1, err: expect.stringContaining('commentWatch.harness is "nobody"') });
+    expect(await cli('watch', 'harness', 'reviewer')).toMatchObject({ code: 0, out: 'New conversations now go to harness reviewer\n' });
+    expect(JSON.parse(readFileSync(settings, 'utf8')).commentWatch).toEqual({ ...raw.commentWatch, harness: 'reviewer' });
     expect(daemon.exitCode).toBeNull();
   } finally {
     await stop();
@@ -126,7 +128,7 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
 test('the configured sign-in lists all Drive pages and checks a Doc with one comment-capable read', async () => {
   const home = mkdtempSync(join(tmpdir(), 'ss-google-'));
   const settingsFile = join(home, 'skill-sync.json');
-  writeFileSync(settingsFile, JSON.stringify({ commentWatch: { sources: [], google: { tokenCommand: [process.execPath, '-e', "console.log('token-1')"], quotaProject: 'test-project' } } }));
+  writeFileSync(settingsFile, JSON.stringify({ harnesses, commentWatch: { harness: 't3', sources: [], google: { tokenCommand: [process.execPath, '-e', "console.log('token-1')"], quotaProject: 'test-project' } } }));
   const google = new GoogleDocs({ home, settingsFile });
   const drive = new FakeService('https://www.googleapis.com', async (request) => {
     const url = new URL(request.url);

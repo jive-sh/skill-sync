@@ -122,8 +122,6 @@ export interface WatchedTickets extends ReadState {
   readonly kind: TicketKind;
   readonly link: string;
   readonly name: string | null;
-  /** The T3 project its comments go to. */
-  readonly project: string;
 }
 export type WatchedPlace = WatchedTickets | WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
 

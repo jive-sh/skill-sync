@@ -42,7 +42,7 @@ const scratch = (name: string) => { made += 1; fs.mkdirSync(root, { recursive: t
 const sourceOn = (discord: FakeDiscord, watchId?: string) => {
   const tokenFile = scratch('token');
   fs.writeFileSync(tokenFile, 'bot-token\n', { mode: 0o600 });
-  return new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id, project: PROJECT, ...(watchId ? { watchId } : {}) }], tag: TAG }, new DiscordApi({ client: discord.client(), tokenFile }));
+  return new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id, ...(watchId ? { watchId } : {}) }], tag: TAG }, new DiscordApi({ client: discord.client(), tokenFile }));
 };
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
 const list = (source: DiscordChannelSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
@@ -89,7 +89,7 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
   const advance = (seconds: number) => { elapsed += seconds; };
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = await makeCommentWatch({ folder, sources: [source], told, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch(source) });
+  const watch = await makeCommentWatch({ folder, sources: [source], told, t3Project: PROJECT, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch(source) });
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -970,7 +970,7 @@ test('an unlinked answer stays feedback even beside a pending plan', async () =>
   const liked = await list(restarted, read.cursor);
   expect(liked.events).toHaveLength(1);
   const event = liked.events[0]!.event;
-  expect(event).toMatchObject({ kind: 'reaction', url: `https://discord.com/channels/${GUILD}/${asked}/${target}`, target: { kind: 'project', id: PROJECT } });
+  expect(event).toMatchObject({ kind: 'reaction', url: `https://discord.com/channels/${GUILD}/${asked}/${target}`, target: { kind: 'project' } });
   expect(event.text).toContain(revision);
   expect(event.text).toContain('Alex');
   const delivery = deliveryMessage({ events: [event], tag: TAG, sentBack: [] });
@@ -1244,7 +1244,7 @@ const completion = (summary: string, attempt = 1) => workerStatus({ status: 'com
 test("settle closes only the bot's own thread under a watched channel, and one closed already is settled", async () => {
   const discord = new FakeDiscord();
   const source = sourceOn(discord);
-  const signal = (ref: object) => ({ key: 'signal', discussion: 'discussion', conversation: 'discussion', ref: JSON.stringify(ref), target: { kind: 'project' as const, id: PROJECT }, url: 'https://discord.com', said: '✅ on the Done', open: null });
+  const signal = (ref: object) => ({ key: 'signal', discussion: 'discussion', conversation: 'discussion', ref: JSON.stringify(ref), target: { kind: 'project' as const }, url: 'https://discord.com', said: '✅ on the Done', open: null });
   const refused = async (ref: object) => (await Effect.runPromise(Effect.result(Effect.gen(() => source.settle(signal(ref))))))._tag;
   const question = discord.say({ text: 'What is next?' });
   expect(await refused({ channel: CHANNEL.id, message: question })).toBe('Failure');
@@ -1261,7 +1261,6 @@ test("settle closes only the bot's own thread under a watched channel, and one c
   channel.type = 0;
   expect(await refused(inThread)).toBe('Failure');
   channel.type = 11;
-  expect(await Effect.runPromise(Effect.result(Effect.gen(() => source.settle({ ...signal(inThread), target: { kind: 'project', id: 'another-project' } }))))).toMatchObject({ _tag: 'Failure' });
   channel.thread_metadata.archived = true;
   expect(await run(() => source.settle(signal(inThread)))).toEqual({ settled: 'the thread was closed already' });
   expect(discord.requests.filter((r) => r.method !== 'GET')).toEqual([]);
@@ -1562,7 +1561,6 @@ test.each(REPLIES)('only the original watched, bot-owned, active and unlocked th
   }
   for (const change of [
     { ref: JSON.stringify({ channel: CHANNEL.id, message: thread }) },
-    { target: { kind: 'project' as const, id: 'another-project' } },
     { suggestion: 'CAN WE SHOW!' },
     { suggestion: 'Show elapsed reply time' },
   ]) {
@@ -2643,7 +2641,7 @@ test.each(['lost', 'unreachable'] as const)('a %s Discord response cannot duplic
   expect(discord.posted).toHaveLength(1);
 
   const text = completion('I renamed it.');
-  const handed = await Effect.runPromise(handOver({ store: live.watch.store, sources: [live.source], tag: TAG, now })({ key, text }));
+  const handed = await Effect.runPromise(handOver({ store: live.watch.store, sources: [live.source], tag: TAG, now, t3Project: PROJECT })({ key, text }));
   expect(handed).toHaveProperty('id');
   failPost();
   await live.watch.post();

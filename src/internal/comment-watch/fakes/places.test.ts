@@ -52,7 +52,7 @@ export const docPlace = (): Place & { readonly doc: FakeGoogleDoc } => {
   const threadOf = (text: string) => doc.threads.find((t) => doc.posts(t).some((p) => p.includes(text)))!;
   return {
     service: doc, signIn, doc,
-    source: () => new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn, now: () => doc.now }),
+    source: () => new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: ['t.1'], tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn, now: () => doc.now }),
     later: () => undefined,
     comment: (text) => { doc.comment({ tab: 't.1', text: `@clanker ${text}` }); },
     commentUntagged: (text) => { doc.comment({ tab: 't.1', text }); },

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
+import { COMMAND_GUIDE } from './harness-commands/syntax';
 import { SlackApi } from './slack/api';
 import { saveSlackTokens } from './slack/credentials';
 import { slackTokenFile } from './slack/app';
@@ -69,6 +70,8 @@ test('a new work thread accepts only its designated bot and marked final reply, 
   const answer = runSlackHarness(args('first'), options);
   const { marker, ts } = await posted(0);
   expect(slack.posts[0]!.text).toStartWith('<@UCLAUDE> Explain &lt;@UOTHER&gt; and &lt;!channel&gt;.');
+  // The commands are the harness's own words, so Slack shows their syntax escaped.
+  expect(slack.posts[0]!.text).toContain(COMMAND_GUIDE.replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
   const reply = { user: 'UCLAUDE', bot_id: 'BCLAUDE', thread_ts: ts, text: marker + '\nwrong' };
   slack.say({ ...reply, user: 'UOTHER' });
   slack.say({ ...reply, bot_id: 'BANOTHER' });

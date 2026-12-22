@@ -106,8 +106,8 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
   try {
     const store = openStore(db, heldIn(home));
     const verdict = (key: string, kind: SourceEvent['kind'], watch: Record<string, string> = {}): SourceEvent => ({
-      key, kind, post: key, target: { kind: 'project', id: 'project' },
-      ref: JSON.stringify({ team: 'TONE', bot: 'UAGENT', channel: CHANNEL, project: 'project', root: '1', message: '2', ...watch }),
+      key, kind, post: key, target: { kind: 'project' },
+      ref: JSON.stringify({ team: 'TONE', bot: 'UAGENT', channel: CHANNEL, root: '1', message: '2', ...watch }),
       url: 'https://example.invalid', title: '', text: plan, where: null, conversation: null, opening: null, acknowledgementLine: null,
     });
     const listing = (events: SourceEvent[]): Listing => ({
@@ -121,7 +121,7 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
       verdict('another veto', 'plan rejected', { plan: '2', message: '4' }),
       verdict('watch', 'plan approved', { watchId: 'new' }), verdict('generation', 'plan approved', { generation: 'new' }),
       verdict('team', 'plan approved', { team: 'TTWO' }), verdict('channel', 'plan approved', { channel: 'COTHER' }),
-      verdict('bot', 'plan approved', { bot: 'UBOT' }), verdict('project', 'plan approved', { project: 'other' }),
+      verdict('bot', 'plan approved', { bot: 'UBOT' }),
     ]);
     const take = () => run(() => store.take({
       source: 'slack', at: 1, pickup: { platform: 'slack', id: 'notice', fallback: false }, *classify() { return 'queued'; },
@@ -132,7 +132,7 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
     expect(await run(() => store.known('veto'))).toBe(false);
     expect(await run(() => store.processed('notice'))).toBe(false);
     db.run('DROP TRIGGER interrupt');
-    expect(await take()).toEqual(['veto', 'watch', 'generation', 'team', 'channel', 'bot', 'project']);
+    expect(await take()).toEqual(['veto', 'watch', 'generation', 'team', 'channel', 'bot']);
     expect(await run(() => store.processed('notice'))).toBe(true);
   } finally {
     db.close();

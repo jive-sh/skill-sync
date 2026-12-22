@@ -11,7 +11,7 @@ const formatIssue = SchemaIssue.makeFormatterDefault();
 export const googleDocKind: ISourceKind = {
   kind: 'google-doc',
   decode: (raw) => Effect.mapError(decode(raw), (e) => formatIssue(e.issue)),
-  places: (sources) => sources.filter(isGoogleDoc).flatMap((s) => [s.document, ...s.tabs.map((t) => `${s.document} ${t.tab}`)]),
+  places: (sources) => sources.filter(isGoogleDoc).flatMap((s) => [s.document, ...s.tabs.map((t) => `${s.document} ${t}`)]),
   sources: ({ settings, deps }) => settings.sources.filter(isGoogleDoc).map((s) =>
     new GoogleDocSource({ ...s, tag: settings.tag }, { client: deps.client, signIn: deps.signIn({ service: 'Google Docs', command: s.tokenCommand }) })),
   change: ({ settings, change }) => {

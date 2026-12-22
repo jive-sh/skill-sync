@@ -44,7 +44,7 @@ test("a Google Doc: the owner's 👍 or 👎 in a reply that tags the agent deci
 
 test("a Confluence page: the account's 👎 in a reply that tags the agent rejects the plan above it, and its 👍 on the newest plan approves it", async () => {
   const site = FakeSite.recorded();
-  const source = new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [{ page: DRAFT, project: 'a-project' }], tag: 'clanker' }, { session: site });
+  const source = new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [DRAFT], tag: 'clanker' }, { session: site });
   const read = reader(source);
   await read();
   // The recorded threads whose first posts ask for a change, and ask a question.
@@ -87,7 +87,7 @@ const discordWithPlans = async (plans: ReadonlyArray<string>) => {
   fs.mkdirSync(root, { recursive: true });
   const tokenFile = path.join(root, `token-${Math.random().toString(36).slice(2)}`);
   fs.writeFileSync(tokenFile, 'bot-token\n', { mode: 0o600 });
-  const source = new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id, project: 'a-project' }], tag: 'clanker' }, new DiscordApi({ client: discord.client(), tokenFile }));
+  const source = new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: CHANNEL.id }], tag: 'clanker' }, new DiscordApi({ client: discord.client(), tokenFile }));
   const read = reader(source);
   await read();
   plans.forEach((_, i) => discord.say({ text: `<@${BOT.id}> change number ${i + 1}` }));

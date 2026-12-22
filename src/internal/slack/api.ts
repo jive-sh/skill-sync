@@ -10,7 +10,7 @@ import { positioned, type ImageProvider, type UploadedImage } from '../reply-ima
 import { HttpApi, type Answer } from '../http-api';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../service-failures';
 import { INVALID_TOKENS, readSlackTokens } from './credentials';
-import { commentBlock, commentText } from './format';
+import { commentBlock, commentText, richText } from './format';
 import { ChannelId, type SlackApp } from './app';
 
 const ORIGIN = 'https://slack.com';
@@ -150,6 +150,21 @@ export const postedText = (message: Message): string => {
     .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 };
 
+/** What an agent in Slack wrote: its rich text where it has any, since the notification text may be collapsed into one line. */
+export const answerText = (reply: Message, options: { readonly markdown?: boolean | undefined; readonly linksAsUrls?: boolean } = {}): string => {
+  const { markdown = false, linksAsUrls = false } = options;
+  const blocks = reply.blocks?.filter((b) => b && typeof b === 'object' && 'type' in b && b.type === 'rich_text');
+  if (blocks?.length) return blocks.map((block) => richText(block, { markdown, linksAsUrls })).join('\n');
+  return linksAsUrls ? postedText(reply).replace(/<(https?:\/\/[^>|]+)\|[^>]*>/g, '$1') : postedText(reply);
+};
+
+/** Whether a bot wrote a message. A message can omit either ID, but every ID present must agree. Never trust an app's editable display name. */
+export const authoredBy = (message: Message, bot: { readonly id: string; readonly botId?: string }): boolean => {
+  if (message.user !== undefined && message.user !== bot.id) return false;
+  if (message.bot_id !== undefined && bot.botId && message.bot_id !== bot.botId) return false;
+  return message.user === bot.id || (!!bot.botId && message.bot_id === bot.botId);
+};
+
 interface PostKey { channel: string; root?: string; requestId: string }
 const isRoot = (m: Message) => !m.thread_ts || m.thread_ts === m.ts;
 
@@ -235,19 +250,20 @@ export class SlackApi {
     return page;
   }
 
-  *thread(input: { channel: string; root: string }): Effect.fn.Return<ReadonlyArray<Message>, SourceFailure> {
+  /** A thread oldest first, or only what was said in it after a time. */
+  *thread(input: { channel: string; root: string; after?: string }): Effect.fn.Return<ReadonlyArray<Message>, SourceFailure> {
     const messages = new Map<string, Message>();
     const seen = new Set<string>();
     let cursor = '';
     do {
       const page = yield* this.call({ method: 'conversations.replies', userHistory: input.channel, schema: Page,
-        as: 'user', query: { channel: input.channel, ts: input.root, limit: '100', ...(cursor ? { cursor } : {}) } });
+        as: 'user', query: { channel: input.channel, ts: input.root, limit: '100', ...(input.after === undefined ? {} : { oldest: input.after }), ...(cursor ? { cursor } : {}) } });
       for (const message of page.messages) messages.set(message.ts, message);
       cursor = page.response_metadata?.next_cursor ?? '';
       if (seen.has(cursor) || (!cursor && page.has_more)) return yield* Effect.fail(unavailable('Slack returned an incomplete thread'));
       seen.add(cursor);
     } while (cursor);
-    if (!messages.has(input.root)) return yield* Effect.fail(unavailable('Slack did not return the parent message'));
+    if (input.after === undefined && !messages.has(input.root)) return yield* Effect.fail(unavailable('Slack did not return the parent message'));
     return [...messages.values()].sort((a, b) => a.ts.localeCompare(b.ts));
   }
 
@@ -393,12 +409,9 @@ export class SlackApi {
     return (yield* this.lookupPost(input)).ts;
   }
 
-  private *lookupPost({ channel, root, requestId }: PostKey) {
-    if (!Schema.is(ChannelId)(channel) || (root !== undefined && !Schema.is(Timestamp)(root)) || !requestId.trim()) {
-      return yield* Effect.fail(refused('Invalid Slack destination or request ID'));
-    }
+  /** How the post of a request is known again: a stable first block ID, on a message of this bot. */
+  private *postOf({ channel, root, requestId }: PostKey) {
     const me = yield* this.identity();
-    yield* this.channel(channel);
     const marker = 'skill-sync-' + createHash('sha256').update(JSON.stringify([me.team, channel, root, requestId])).digest('hex');
     // A bot message can omit either ID, but every ID present must agree.
     const matches = (m: Message) => (m.user !== undefined || m.bot_id !== undefined)
@@ -406,6 +419,21 @@ export class SlackApi {
       && (!this.input.slack || m.app_id === undefined || m.app_id === this.input.slack.appId)
       && (root ? m.thread_ts === root && m.ts !== root : isRoot(m))
       && Option.contains(firstBlockId(m), marker);
+    return { marker, matches };
+  }
+
+  /** Whether messages already read hold the post of a request. */
+  *hasPost({ messages, ...key }: PostKey & { messages: ReadonlyArray<Message> }): Effect.fn.Return<boolean, SourceFailure> {
+    const { matches } = yield* this.postOf(key);
+    return messages.some(matches);
+  }
+
+  private *lookupPost({ channel, root, requestId }: PostKey) {
+    if (!Schema.is(ChannelId)(channel) || (root !== undefined && !Schema.is(Timestamp)(root)) || !requestId.trim()) {
+      return yield* Effect.fail(refused('Invalid Slack destination or request ID'));
+    }
+    const { marker, matches } = yield* this.postOf({ channel, ...(root === undefined ? {} : { root }), requestId });
+    yield* this.channel(channel);
     if (root) {
       const messages = yield* this.thread({ channel, root });
       if (!messages.some(m => m.ts === root && isRoot(m))) return yield* Effect.fail(unavailable('Slack did not confirm the thread parent'));

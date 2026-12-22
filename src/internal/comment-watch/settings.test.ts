@@ -2,42 +2,40 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { changeSettings, changedSettings, decodeSettings, readSettings, type CommentWatchSettings } from './settings';
+import { changeSettings, changedSettings, decodeSettings, readSettings, readWatchSettings, type CommentWatchSettings } from './settings';
 import { pageOfLink } from './source/confluence-page/settings';
 import { channelOfLink, isDiscordChannel } from './source/discord-channel/settings';
 import { isSlackChannel } from './source/slack-channel/settings';
 
-const doc = { kind: 'google-doc', document: 'doc-1', tabs: [{ tab: 't.1', project: 'a-project' }], tokenCommand: ['print-token', '--for', 'it'] };
-const pulls = { kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: ['an-author'], project: 'a-project' };
+const doc = { kind: 'google-doc', document: 'doc-1', tabs: ['t.1'], tokenCommand: ['print-token', '--for', 'it'] };
+const pulls = { kind: 'github-pull-requests', repositories: ['some-owner/some-repo'], authors: ['an-author'] };
+const harnesses = { t3: { kind: 't3', project: 'a-project' } };
 
 test('a Doc and pull requests, read as written', () => {
-  expect(Effect.runSync(decodeSettings({ sources: [{ ...doc, quotaProject: 'a-project' }, pulls] }))).toEqual({ tag: 'clanker', sources: [{ ...doc, quotaProject: 'a-project' }, pulls] } as never);
-  expect(Effect.runSync(decodeSettings({ tag: 'robin', sources: [] })).tag).toBe('robin');
+  expect(Effect.runSync(decodeSettings({ harness: 't3', sources: [{ ...doc, quotaProject: 'a-project' }, pulls] }))).toEqual({ tag: 'clanker', harness: 't3', sources: [{ ...doc, quotaProject: 'a-project' }, pulls] } as never);
+  expect(Effect.runSync(decodeSettings({ tag: 'robin', harness: 't3', sources: [] })).tag).toBe('robin');
 });
 
 test('what is wrong is said of the source it is wrong with', () => {
   const why = (raw: unknown) => { const r = Effect.runSync(Effect.result(decodeSettings(raw))); return Result.isFailure(r) ? r.failure : ''; };
-  expect(why({ sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence, discord-channel, slack-channel, jira, linear, github-projects");
-  expect(why({ sources: [doc, { ...pulls, author: 'x' }] })).toStartWith('source 2 (github-pull-requests): ');
+  expect(why({ harness: 't3', sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence, discord-channel, slack-channel, jira, linear, github-projects");
+  expect(why({ harness: 't3', sources: [doc, { ...pulls, author: 'x' }] })).toStartWith('source 2 (github-pull-requests): ');
 });
 
 test.each([
-  { name: 'a kind it does not know', raw: { sources: [{ ...doc, kind: 'wiki' }] } },
-  { name: 'a mistyped key', raw: { sources: [{ ...doc, tab: ['t.2'] }] } },
-  { name: 'a tab with no project to answer it', raw: { sources: [{ ...doc, tabs: [{ tab: 't.1' }] }] } },
-  { name: 'a tab named twice', raw: { sources: [{ ...doc, tabs: [doc.tabs[0], doc.tabs[0]] }] } },
-  { name: 'a tag with its @', raw: { tag: '@clanker', sources: [] } },
-  { name: 'a tag that is no login', raw: { tag: 'two words', sources: [] } },
-  { name: 'an author that is a search', raw: { sources: [{ ...pulls, authors: ['an-author repo:x/y'] }] } },
-  { name: 'a Doc with no tab', raw: { sources: [{ ...doc, tabs: [] }] } },
-  { name: 'a PR watch with no project', raw: { sources: [{ kind: pulls.kind, repositories: pulls.repositories, authors: pulls.authors }] } },
-  { name: 'a repository in two projects', raw: { sources: [pulls, { ...pulls, repositories: ['Some-Owner/Some-Repo'], authors: ['another-author'], project: 'other' }] } },
-  { name: 'no author', raw: { sources: [{ ...pulls, authors: [] }] } },
-  { name: 'a repository with no owner', raw: { sources: [{ ...pulls, repositories: ['some-repo'] }] } },
-  { name: 'a repository that is a path', raw: { sources: [{ ...pulls, repositories: ['some-owner/some-repo/../other'] }] } },
-  { name: 'no token command', raw: { sources: [{ ...doc, tokenCommand: [] }] } },
-  { name: 'a Doc named twice', raw: { sources: [doc, { ...doc, tabs: [{ tab: 't.2', project: 'a-project' }] }] } },
-  { name: 'a repository named twice in two cases', raw: { sources: [pulls, { ...pulls, repositories: ['Some-Owner/Some-Repo'] }] } },
+  { name: 'a kind it does not know', raw: { harness: 't3', sources: [{ ...doc, kind: 'wiki' }] } },
+  { name: 'a mistyped key', raw: { harness: 't3', sources: [{ ...doc, tab: ['t.2'] }] } },
+  { name: 'a tab named twice', raw: { harness: 't3', sources: [{ ...doc, tabs: [doc.tabs[0], doc.tabs[0]] }] } },
+  { name: 'a tag with its @', raw: { tag: '@clanker', harness: 't3', sources: [] } },
+  { name: 'a tag that is no login', raw: { tag: 'two words', harness: 't3', sources: [] } },
+  { name: 'an author that is a search', raw: { harness: 't3', sources: [{ ...pulls, authors: ['an-author repo:x/y'] }] } },
+  { name: 'a Doc with no tab', raw: { harness: 't3', sources: [{ ...doc, tabs: [] }] } },
+  { name: 'no author', raw: { harness: 't3', sources: [{ ...pulls, authors: [] }] } },
+  { name: 'a repository with no owner', raw: { harness: 't3', sources: [{ ...pulls, repositories: ['some-repo'] }] } },
+  { name: 'a repository that is a path', raw: { harness: 't3', sources: [{ ...pulls, repositories: ['some-owner/some-repo/../other'] }] } },
+  { name: 'no token command', raw: { harness: 't3', sources: [{ ...doc, tokenCommand: [] }] } },
+  { name: 'a Doc named twice', raw: { harness: 't3', sources: [doc, { ...doc, tabs: ['t.1', 't.2'] }] } },
+  { name: 'a repository named twice in two cases', raw: { harness: 't3', sources: [pulls, { ...pulls, repositories: ['Some-Owner/Some-Repo'] }] } },
 ])('refused: $name', ({ raw }) => {
   expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings(raw))))).toBe(true);
 });
@@ -55,7 +53,7 @@ test('a settings file that names nothing to watch, or is not there, watches noth
 
 test.each([
   { name: 'one that is not JSON', text: '{' },
-  { name: 'one whose commentWatch is wrong', text: JSON.stringify({ commentWatch: { sources: [{ kind: 'wiki' }] } }) },
+  { name: 'one whose commentWatch is wrong', text: JSON.stringify({ commentWatch: { harness: 't3', sources: [{ kind: 'wiki' }] } }) },
 ])('a settings file says why it watches nothing: $name', ({ text }) => {
   fs.mkdirSync(root, { recursive: true });
   const file = path.join(root, 'broken.json');
@@ -65,19 +63,18 @@ test.each([
 });
 
 const SITE = 'https://transcore.jira.com';
-const pages = { kind: 'confluence', site: SITE, pages: [{ page: '5747802131', project: 'a-project' }] };
+const pages = { kind: 'confluence', site: SITE, pages: ['5747802131'] };
 
 test('Confluence pages, read as written, beside the other kinds', () => {
-  expect(Effect.runSync(decodeSettings({ sources: [doc, pulls, pages] })).sources).toEqual([doc, pulls, pages] as never);
+  expect(Effect.runSync(decodeSettings({ harness: 't3', sources: [doc, pulls, pages] })).sources).toEqual([doc, pulls, pages] as never);
 });
 
 test.each([
-  { name: 'a site with a path', raw: { sources: [{ ...pages, site: SITE + '/wiki' }] } },
-  { name: 'a site over http', raw: { sources: [{ ...pages, site: 'http://transcore.jira.com' }] } },
-  { name: 'a page that is no id', raw: { sources: [{ ...pages, pages: [{ page: 'edit-v2', project: 'p' }] }] } },
-  { name: 'a page with no project', raw: { sources: [{ ...pages, pages: [{ page: '1' }] }] } },
-  { name: 'no pages', raw: { sources: [{ ...pages, pages: [] }] } },
-  { name: 'a page named twice', raw: { sources: [pages, { ...pages, pages: [{ page: '5747802131', project: 'another' }] }] } },
+  { name: 'a site with a path', raw: { harness: 't3', sources: [{ ...pages, site: SITE + '/wiki' }] } },
+  { name: 'a site over http', raw: { harness: 't3', sources: [{ ...pages, site: 'http://transcore.jira.com' }] } },
+  { name: 'a page that is no id', raw: { harness: 't3', sources: [{ ...pages, pages: ['edit-v2'] }] } },
+  { name: 'no pages', raw: { harness: 't3', sources: [{ ...pages, pages: [] }] } },
+  { name: 'a page named twice', raw: { harness: 't3', sources: [pages, { ...pages, pages: ['1', '5747802131'] }] } },
 ])('Confluence settings refuse $name', ({ raw }) => {
   expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings(raw))))).toBe(true);
 });
@@ -101,47 +98,44 @@ test.each([
 });
 
 describe('watching and unwatching a Confluence page', () => {
-  const none: CommentWatchSettings = { tag: 'clanker', sources: [doc] as never };
+  const none: CommentWatchSettings = { tag: 'clanker', harness: 't3', sources: [doc] as never };
   const change = (settings: CommentWatchSettings, c: Parameters<typeof changedSettings>[1]) => changedSettings(settings, c);
   test('the first page on a site starts its entry, the next joins it, and the same again changes nothing', () => {
-    const one = change(none, { action: 'watch', kind: 'page', site: SITE, page: '1', project: 'p' });
-    expect(one.sources).toEqual([doc, { kind: 'confluence', site: SITE, pages: [{ page: '1', project: 'p' }] }] as never);
-    const two = change(one, { action: 'watch', kind: 'page', site: SITE, page: '2', project: 'p' });
-    expect(two.sources[1]).toEqual({ kind: 'confluence', site: SITE, pages: [{ page: '1', project: 'p' }, { page: '2', project: 'p' }] });
-    expect(change(two, { action: 'watch', kind: 'page', site: SITE, page: '2', project: 'p' })).toBe(two);
-    // Watched again with another project, that project answers it.
-    expect(change(two, { action: 'watch', kind: 'page', site: SITE, page: '1', project: 'q' }).sources[1]).toEqual({ kind: 'confluence', site: SITE, pages: [{ page: '1', project: 'q' }, { page: '2', project: 'p' }] });
+    const one = change(none, { action: 'watch', kind: 'page', site: SITE, page: '1' });
+    expect(one.sources).toEqual([doc, { kind: 'confluence', site: SITE, pages: ['1'] }] as never);
+    const two = change(one, { action: 'watch', kind: 'page', site: SITE, page: '2' });
+    expect(two.sources[1]).toEqual({ kind: 'confluence', site: SITE, pages: ['1', '2'] });
+    expect(change(two, { action: 'watch', kind: 'page', site: SITE, page: '2' })).toBe(two);
   });
   test('unwatching takes the page off its site, the site with its last page, and on every site when none is named', () => {
     const other = 'https://other.atlassian.net';
-    const both: CommentWatchSettings = { tag: 'clanker', sources: [{ kind: 'confluence', site: SITE, pages: [{ page: '1', project: 'p' }, { page: '2', project: 'p' }] }, { kind: 'confluence', site: other, pages: [{ page: '1', project: 'p' }] }] };
+    const both: CommentWatchSettings = { tag: 'clanker', harness: 't3', sources: [{ kind: 'confluence', site: SITE, pages: ['1', '2'] }, { kind: 'confluence', site: other, pages: ['1'] }] };
     expect(change(both, { action: 'unwatch', kind: 'page', page: '1', site: other }).sources).toEqual([both.sources[0]!]);
-    expect(change(both, { action: 'unwatch', kind: 'page', page: '1' }).sources).toEqual([{ kind: 'confluence', site: SITE, pages: [{ page: '2', project: 'p' }] }]);
+    expect(change(both, { action: 'unwatch', kind: 'page', page: '1' }).sources).toEqual([{ kind: 'confluence', site: SITE, pages: ['2'] }]);
     expect(change(both, { action: 'unwatch', kind: 'page', page: '3' })).toBe(both);
   });
   test('a watch change is saved in the file, beside what is there', () => {
     fs.mkdirSync(root, { recursive: true });
     const file = path.join(root, 'pages.json');
-    fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', commentWatch: { tag: 'robin', sources: [doc] } }), { mode: 0o600 });
-    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'page', site: SITE, page: '1', project: 'p' }))).toBe(true);
-    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'page', site: SITE, page: '1', project: 'p' }))).toBe(false);
-    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ endpoint: 'https://example.invalid', commentWatch: { tag: 'robin', sources: [doc, { kind: 'confluence', site: SITE, pages: [{ page: '1', project: 'p' }] }] } });
-    expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'page', site: SITE + '/wiki', page: '1', project: 'p' }))))).toBe(true);
+    fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', harnesses, commentWatch: { tag: 'robin', harness: 't3', sources: [doc] } }), { mode: 0o600 });
+    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'page', site: SITE, page: '1' }))).toBe(true);
+    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'page', site: SITE, page: '1' }))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ endpoint: 'https://example.invalid', harnesses, commentWatch: { tag: 'robin', harness: 't3', sources: [doc, { kind: 'confluence', site: SITE, pages: ['1'] }] } });
+    expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'page', site: SITE + '/wiki', page: '1' }))))).toBe(true);
   });
 });
 
-const channel = { kind: 'discord-channel', channel: '1582289554248048710', project: 'a-project' };
+const channel = { kind: 'discord-channel', channel: '1582289554248048710' };
 
 test('a Discord channel, read as written, beside the other kinds', () => {
-  expect(Effect.runSync(decodeSettings({ sources: [doc, pulls, pages, channel] })).sources).toEqual([doc, pulls, pages, channel] as never);
+  expect(Effect.runSync(decodeSettings({ harness: 't3', sources: [doc, pulls, pages, channel] })).sources).toEqual([doc, pulls, pages, channel] as never);
 });
 
 test.each([
-  { name: 'a channel that is no id', raw: { sources: [{ ...channel, channel: '#agents' }] } },
-  { name: 'a channel with no project', raw: { sources: [{ kind: channel.kind, channel: channel.channel }] } },
-  { name: 'a mistyped key', raw: { sources: [{ ...channel, guild: '849540881090347008' }] } },
-  { name: 'a token in the settings', raw: { sources: [{ ...channel, token: 'a-token' }] } },
-  { name: 'a channel named twice', raw: { sources: [channel, { ...channel, project: 'another' }] } },
+  { name: 'a channel that is no id', raw: { harness: 't3', sources: [{ ...channel, channel: '#agents' }] } },
+  { name: 'a mistyped key', raw: { harness: 't3', sources: [{ ...channel, guild: '849540881090347008' }] } },
+  { name: 'a token in the settings', raw: { harness: 't3', sources: [{ ...channel, token: 'a-token' }] } },
+  { name: 'a channel named twice', raw: { harness: 't3', sources: [channel, channel] } },
 ])('Discord settings refuse $name', ({ raw }) => {
   expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings(raw))))).toBe(true);
 });
@@ -166,47 +160,90 @@ test.each([
 });
 
 describe('watching and unwatching a Discord channel', () => {
-  const none: CommentWatchSettings = { tag: 'clanker', sources: [doc] as never };
-  test('watching adds it, the same again changes nothing, and another project takes it over', () => {
-    const one = changedSettings(none, { action: 'watch', kind: 'channel', channel: '1', project: 'p' });
+  const none: CommentWatchSettings = { tag: 'clanker', harness: 't3', sources: [doc] as never };
+  test('watching adds it, and the same again changes nothing', () => {
+    const one = changedSettings(none, { action: 'watch', kind: 'channel', channel: '1' });
     const watched = one.sources.find(isDiscordChannel)!;
-    expect(watched).toEqual({ kind: 'discord-channel', channel: '1', project: 'p', watchId: expect.any(String) });
-    expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1', project: 'p' })).toBe(one);
-    expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1', project: 'q' }).sources).toEqual([doc, { ...watched, project: 'q' }] as never);
+    expect(watched).toEqual({ kind: 'discord-channel', channel: '1', watchId: expect.any(String) });
+    expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1' })).toBe(one);
     const off = changedSettings(one, { action: 'unwatch', kind: 'channel', channel: '1' });
-    expect(changedSettings(off, { action: 'watch', kind: 'channel', channel: '1', project: 'p' }).sources.find(isDiscordChannel)!.watchId).not.toBe(watched.watchId);
+    expect(changedSettings(off, { action: 'watch', kind: 'channel', channel: '1' }).sources.find(isDiscordChannel)!.watchId).not.toBe(watched.watchId);
   });
   test('unwatching takes it out, and one not watched changes nothing', () => {
-    const two = changedSettings(changedSettings(none, { action: 'watch', kind: 'channel', channel: '1', project: 'p' }), { action: 'watch', kind: 'channel', channel: '2', project: 'p' });
+    const two = changedSettings(changedSettings(none, { action: 'watch', kind: 'channel', channel: '1' }), { action: 'watch', kind: 'channel', channel: '2' });
     expect(changedSettings(two, { action: 'unwatch', kind: 'channel', channel: '1' }).sources).toEqual([doc, two.sources[2]] as never);
     expect(changedSettings(two, { action: 'unwatch', kind: 'channel', channel: '3' })).toBe(two);
   });
   test('a watch change is saved in the file, beside what is there', () => {
     fs.mkdirSync(root, { recursive: true });
     const file = path.join(root, 'channels.json');
-    fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', commentWatch: { sources: [doc] } }), { mode: 0o600 });
-    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'channel', channel: '1582289554248048710', project: 'p' }))).toBe(true);
-    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch.sources).toEqual([doc, { kind: 'discord-channel', channel: '1582289554248048710', project: 'p', watchId: expect.any(String) }]);
-    expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'channel', channel: 'general', project: 'p' }))))).toBe(true);
+    fs.writeFileSync(file, JSON.stringify({ endpoint: 'https://example.invalid', harnesses, commentWatch: { harness: 't3', sources: [doc] } }), { mode: 0o600 });
+    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'channel', channel: '1582289554248048710' }))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch.sources).toEqual([doc, { kind: 'discord-channel', channel: '1582289554248048710', watchId: expect.any(String) }]);
+    expect(Result.isFailure(Effect.runSync(Effect.result(changeSettings(file, { action: 'watch', kind: 'channel', channel: 'general' }))))).toBe(true);
   });
 });
 
-test('Slack watches are unique, move between projects, reject inline tokens and unwatch independently of Discord', () => {
-  const slack = { kind: 'slack-channel', channel: 'C123', project: 'p' } as const;
-  const original = Effect.runSync(decodeSettings({ sources: [channel] }));
-  const added = changedSettings(original, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' });
+test('Slack watches are unique, reject inline tokens and unwatch independently of Discord', () => {
+  const slack = { kind: 'slack-channel', channel: 'C123' } as const;
+  const original = Effect.runSync(decodeSettings({ harness: 't3', sources: [channel] }));
+  const added = changedSettings(original, { action: 'watch', kind: 'slack', channel: 'C123' });
   const watched = added.sources.find(isSlackChannel)!;
   expect(watched).toMatchObject(slack);
   expect(watched).toHaveProperty('watchId');
-  expect(changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' })).toBe(added);
-  const moved = changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123', project: 'q' });
-  const redirected = moved.sources.find(isSlackChannel)!;
-  expect(redirected).toMatchObject({ ...watched, project: 'q' });
-  expect(redirected.generation).toBeDefined();
-  const returned = changedSettings(moved, { action: 'watch', kind: 'slack', channel: 'C123', project: 'p' });
-  expect(returned.sources.find(isSlackChannel)!.generation).not.toBe(redirected.generation);
-  expect(changedSettings(moved, { action: 'unwatch', kind: 'slack', channel: 'C123' })).toEqual(original);
+  expect(changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123' })).toBe(added);
+  expect(changedSettings(added, { action: 'unwatch', kind: 'slack', channel: 'C123' })).toEqual(original);
   for (const sources of [[slack, slack], [{ ...slack, token: 'secret' }], [{ ...slack, channel: 'D123' }]]) {
-    expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings({ sources }))))).toBe(true);
+    expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings({ harness: 't3', sources }))))).toBe(true);
   }
+});
+
+describe('one harness answers every source', () => {
+  const discord = { kind: 'discord-channel', channel: '1' } as const;
+  const TO_HARNESSES = 'remove "project" from it: put that T3 project in "harnesses", as "t3": {"kind": "t3", "project": "<T3 project id>"}, and set commentWatch.harness to "t3"';
+  const saved = (name: string, content: object) => {
+    fs.mkdirSync(root, { recursive: true });
+    const file = path.join(root, name);
+    fs.writeFileSync(file, JSON.stringify(content));
+    return file;
+  };
+  const why = <A,>(effect: Effect.Effect<A, string>) => Effect.runSync(Effect.flip(effect));
+
+  test.each([
+    { name: 'no harness', raw: { sources: [doc] }, says: 'commentWatch needs "harness", the name in "harnesses" of the one harness that answers every source' },
+    { name: 'a harness on a channel', raw: { harness: 't3', sources: [discord, { ...channel, harness: 't3' }] }, says: 'source 2 (discord-channel): remove "harness" from it: commentWatch.harness names the one harness that answers every source' },
+    { name: 'a harness on a Doc', raw: { harness: 't3', sources: [{ ...doc, harness: 't3' }] }, says: 'source 1 (google-doc): remove "harness" from it' },
+    { name: 'a T3 project on pull requests', raw: { harness: 't3', sources: [{ ...pulls, project: 'p' }] }, says: `source 1 (github-pull-requests): ${TO_HARNESSES}` },
+    { name: 'a T3 project on a ticket watch', raw: { harness: 't3', sources: [{ kind: 'jira', link: 'https://org.atlassian.net/projects/APP', project: 'p', watchId: 'w', generation: 'g' }] }, says: `source 1 (jira): ${TO_HARNESSES}` },
+    { name: 'a T3 project on a Doc tab', raw: { harness: 't3', sources: [{ ...doc, tabs: [{ tab: 't.1', project: 'p' }] }] }, says: 'expected a tab id alone, such as "t.0": commentWatch.harness names who answers' },
+    { name: 'a T3 project on a Confluence page', raw: { harness: 't3', sources: [{ ...pages, pages: [{ page: '1', project: 'p' }] }] }, says: 'expected a page id alone, such as "123456": commentWatch.harness names who answers' },
+  ])('$name does not load, and the error says what to write', ({ raw, says }) => {
+    expect(why(decodeSettings(raw))).toContain(says);
+  });
+
+  test('a harness the file does not define does not load, and the error shows both kinds', () => {
+    const file = saved('undefined-harness.json', { harnesses, commentWatch: { harness: 'reviewer', sources: [] } });
+    expect(why(readWatchSettings(file))).toBe('commentWatch.harness is "reviewer", and "harnesses" defines no "reviewer". Add it there: "reviewer": {"kind": "t3", "project": "<T3 project id>"} for a T3 project, '
+      + 'or "reviewer": {"kind": "slack", "channel": "<channel ID>", "botUser": "<user ID>"} for an agent in a Slack channel');
+  });
+
+  test('the watch command names another harness for every source, once, and refuses one the file does not define', () => {
+    const tag = { kind: 'slack', channel: 'C200', botUser: 'U123' };
+    const file = saved('change-harness.json', { harnesses: { ...harnesses, tag }, commentWatch: { harness: 't3', sources: [doc, discord] } });
+    const change = (harness: string) => changeSettings(file, { action: 'watch', kind: 'harness', harness });
+    expect(Effect.runSync(change('tag'))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch).toEqual({ harness: 'tag', sources: [doc, discord] });
+    expect(Effect.runSync(change('tag'))).toBe(false);
+    expect(why(change('reviewer'))).toContain('commentWatch.harness is "reviewer"');
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch.harness).toBe('tag');
+  });
+
+  test('on a new machine a source cannot be watched before a harness is named, and naming one first is enough', () => {
+    const file = saved('first-watch.json', { harnesses });
+    const watch = { action: 'watch', kind: 'channel', channel: '1' };
+    expect(why(changeSettings(file, watch))).toBe(`no harness answers comments on this machine yet: define one in "harnesses" in ${file}, then run skill-sync watch harness <its name>`);
+    expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'harness', harness: 't3' }))).toBe(true);
+    expect(Effect.runSync(changeSettings(file, watch))).toBe(true);
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch).toEqual({ harness: 't3', sources: [{ ...discord, watchId: expect.any(String) }] });
+  });
 });

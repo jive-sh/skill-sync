@@ -1,6 +1,7 @@
 /** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
 import { Effect, Option, pipe, Result } from 'effect';
 import { asAgents, isPlan, replyRefusal } from './protocol';
+import { projectOf } from './routing';
 import { isWorkerSource, workerReport } from './worker';
 import { Refused, ServiceUnavailable, type ICommentSource, type SourceFailure } from './source/interface';
 import type { ICommentStore, KnownEvent, WatchStoreError } from './store/interface';
@@ -13,23 +14,20 @@ export type Handed = { readonly waiting: string } | { readonly refused: string }
 export const IN_SETTLED_DISCUSSION = 'its thread is already settled, so nothing more is posted there';
 
 /** Validate a named result against the watch that supplied the approval, including on a later posting attempt. */
-export const authorizeHarnessResult = (source: Pick<ICommentSource, 'id' | 'authorize' | 'acceptsReminder'> | undefined, event: KnownEvent) =>
+export const authorizeHarnessResult = (source: Pick<ICommentSource, 'id' | 'authorize' | 'awaitsListing'> | undefined, event: KnownEvent) =>
   Effect.gen(function* (): Effect.fn.Return<void, SourceFailure> {
-    if (event.kind === 'plan approved' && source?.id === event.source && event.target.kind === 'project' && isWorkerSource(event.source)) {
+    if (event.kind === 'plan approved' && source?.id === event.source) {
       if (source.authorize) return yield* source.authorize(event);
-      // Discord cannot confirm the original channel, project and watch ID until its first listing after restart.
-      if (event.source === 'discord' && source.acceptsReminder) {
-        if (source.acceptsReminder(event)) return;
-        const reason = 'the original Discord channel watch is unconfirmed';
-        return yield* Effect.fail(new ServiceUnavailable({ service: 'Discord', reason, plain: reason }));
-      }
+      if (source.awaitsListing?.(event) !== true) return;
+      const reason = 'no read since the watch started shows that it still covers this approval';
+      return yield* Effect.fail(new ServiceUnavailable({ service: event.source, reason, plain: reason }));
     }
     const reason = 'the original watch no longer authorizes this approval';
     return yield* Effect.fail(new Refused({ service: event.source, status: null, reason, plain: reason }));
   });
 
 /** Keeps an agent's words for an event as a post to be made, or says why they are not one. */
-export const handOver = (deps: { readonly store: ICommentStore; readonly sources: ReadonlyArray<ICommentSource>; readonly tag: string; readonly now: () => number }) =>
+export const handOver = (deps: { readonly store: ICommentStore; readonly sources: ReadonlyArray<ICommentSource>; readonly tag: string; readonly now: () => number; readonly t3Project?: string | undefined }) =>
   (input: { readonly key: string; readonly text: string; readonly harnessDelivery?: string }): Effect.Effect<Handed, WatchStoreError> => pipe(Effect.gen(function* (): Effect.fn.Return<Handed, WatchStoreError> {
     const { store, tag, now } = deps;
     const found = yield* store.event(input.key);
@@ -59,7 +57,9 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
         const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));
         if (Result.isFailure(allowed)) return { refused: allowed.failure.plain };
       }
-      const report = workerReport({ key: event.key, text: input.text, project: event.target.id, source: event.source });
+      const project = projectOf({ target: event.target, project: deps.t3Project });
+      if (project === undefined) return { refused: 'the settings define no harness of kind "t3", so no T3 project can hold this worker' };
+      const report = workerReport({ key: event.key, text: input.text, project, source: event.source });
       if ('refused' in report) return report;
       return yield* store.reportWorker({ key: event.key, report, tag, at: now() });
     }

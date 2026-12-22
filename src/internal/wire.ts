@@ -91,7 +91,7 @@ export function parseWorkflowId(id: string): WorkflowAddress | undefined {
  * `POST /cli/sign-in-requests`: a request to sign this machine in, approved with the passkey on the page at `url`,
  * from this computer or any other. `key` is the machine's key. `id` is the ID the person chose with
  * `skill-sync login --id`: required when the service does not know the key yet, or knows it without an ID, and
- * refused when invalid or another machine's. A machine the service knows by an ID keeps it, so `id` may be left out.
+ * refused when invalid or another machine's. A machine the service knows by an ID keeps it and must leave `id` out: sending one is refused.
  * The daemon keeps `claimSecret` in memory and claims the request with it (`SignInClaimRequest`); `url` carries only
  * the request's id, so whoever sees the page cannot claim it.
  */
@@ -469,7 +469,9 @@ export type HubToDaemon =
   | ({ readonly type: "setLimit" } & LimitChange)
   /** A Discord bot token from the dashboard: the daemon keeps it with its other credentials, checks it, and reports `discordBot`. */
   | { readonly type: "setDiscordBotToken"; readonly token: string }
-  | ({ readonly type: "setSlackTokens" } & SlackTokens);
+  | ({ readonly type: "setSlackTokens" } & SlackTokens)
+  /** The machine's new ID (`isMachineId`) after a rename on the dashboard: the daemon names itself by it from now on. */
+  | { readonly type: "renamed"; readonly id: string };
 
 /** Which of a workflow's two limits a dashboard control sets: how many runs it keeps going, or how many may be on an agent at once. */
 export type LimitName = "runs" | "agents";

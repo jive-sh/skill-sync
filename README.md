@@ -63,14 +63,15 @@ Each machine has a key and an ID:
   at most 63 characters. The service maps each key to one ID, and no two machines share an ID. You change it on the
   dashboard; a taken or invalid ID is refused there with the reason. Because nothing is stored under the ID, a rename
   changes nothing else. The dashboard, the refinement tab and the workflow platform's "run by" label all show the ID.
+  A connected daemon hears of a rename at once, and skill refinement's next turn runs under the new ID.
 
 The skill-sync daemon needs jive-daemon 0.30.0 or later. When jive-daemon is not running, or is too old to answer, the
 daemon does not sign in and logs that you should run `jive upgrade`, which installs and starts the current jive-daemon.
 
 **Signing in.** The first `skill-sync login` on a computer needs `--id <id>`. Without one, or with an invalid ID or one
-another machine has, the sign-in is refused with the reason. A machine the service already knows keeps its ID, and
-`--id` is ignored. The sign-in gives the daemon a device token, kept in `~/.jive/skill-sync-token.json`, which can do
-one thing: start a session.
+another machine has, the sign-in is refused with the reason. A machine the service already knows keeps its ID, and a
+sign-in that sends `--id` is refused with a message to rename the computer on the dashboard instead. The sign-in
+gives the daemon a device token, kept in `~/.jive/skill-sync-token.json`, which can do one thing: start a session.
 
 **Sessions.** Each time the daemon starts, it asks the service for a one-time challenge with its device token, has
 jive-daemon sign it with the machine key, and sends back the signature. The service checks the signature against the

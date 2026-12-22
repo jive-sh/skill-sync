@@ -63,7 +63,7 @@ const TICKETS = { jira: { ...jiraWatch, platform: "Jira Cloud" }, linear: { ...l
 export const skillSync = Cli.make("skill-sync", {
   login: Cli.command({
     description: "sign this machine in with your passkey, approved in a browser on this computer or any other; it stays signed in until you log out",
-    flags: { id: Cli.flag.string({ description: "this computer's ID, required at its first sign-in: lowercase letters and digits in hyphen-joined words, not used by another computer; a computer that already has one keeps it" }) },
+    flags: { id: Cli.flag.string({ description: "this computer's ID, required at its first sign-in: lowercase letters and digits in hyphen-joined words, not used by another computer. Refused for a computer that already has an ID: rename it on the dashboard instead" }) },
     *run({ flags }) {
       const machine = yield* withDaemon((daemon) => daemon.login({ id: flags.id, openSignInPage: (url) => pipe(
         Effect.log(`Approve this sign-in with your passkey at ${url} (in a browser on this computer or any other, such as your phone). Waiting…`),

@@ -41,7 +41,7 @@ import { slackTokenFile } from "../internal/slack/app";
 import { discordBotOf, saveBotToken } from "../internal/discord/bot";
 import { botTokenFile } from "../internal/discord/token-file";
 import {
-  DAEMON_VERSION_HEADER, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
+  DAEMON_VERSION_HEADER, isMachineId, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
   type ListSkillsResponse, type Refinement, type SlackTokens,
 } from "../internal/wire";
 
@@ -144,10 +144,20 @@ async function machineKey(): Promise<JiveMachine> {
   return machine;
 }
 /**
- * The machine's ID as the service said it when the session started: for log lines and the skill refinement worker's
- * label, so people never see the key in its place. A rename on the dashboard reaches it when the next session starts.
+ * The machine's ID as the service said it when the session started, or as the hub said after a rename on the dashboard:
+ * for log lines and the skill refinement worker's label, so people never see the key in its place.
  */
 let machineId: string | undefined;
+
+/**
+ * A rename on the dashboard. The skill refinement worker reads the ID at every turn, so its next turn already runs as
+ * the new ID; a turn in progress finishes under the old one.
+ */
+function renamed(id: string): void {
+  if (id === machineId) return;
+  console.log(`renamed on the dashboard from ${machineId ?? "no ID"} to ${id}: skill refinement's next turn runs as ${id}`);
+  machineId = id;
+}
 
 /** The device token a sign-in gave, while signed in: it only starts sessions (`MachineSessionRequest`). */
 let deviceToken: string | undefined;
@@ -284,6 +294,7 @@ function connect(): void {
     if (message.type === "setLimit") setRefinementLimit(message);
     if (message.type === "setSlackTokens") setSlackTokens(message);
     if (message.type === "setDiscordBotToken") setDiscordBotToken(message.token);
+    if (message.type === "renamed" && socket === ws && session === config && isMachineId(message.id)) renamed(message.id);
   };
   ws.onclose = () => {
     if (socket === ws) socket = undefined;

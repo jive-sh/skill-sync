@@ -4,7 +4,14 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { programSignedMessage } from '@jive-sh/jive';
 import { jiveMachine } from './jive-daemon';
+import { jiveSignedMessage } from './wire';
+
+test("the text skill-sync expects a machine signature over is the one jive-daemon signs for skill-sync", () => {
+  const message = 'skill-sync-session\nchallenge';
+  expect(jiveSignedMessage(message)).toBe(programSignedMessage({ program: 'skill-sync', message }));
+});
 
 const PUBLIC_KEY = 'B' + 'a'.repeat(86);
 

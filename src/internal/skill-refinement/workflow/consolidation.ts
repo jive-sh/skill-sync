@@ -37,7 +37,7 @@ import {
   Candidate, CANDIDATE_JSON, CHANGE_POWERS, checkCandidate, installCandidate, InstalledChange, installedWords, plainTexts, PREFER_SHORTER, readSkillsNow,
   shasOf, skillsContext,
 } from './change';
-import { Calibration, Chosen, chooseExamples, Drafted, OWNING_SKILL, Ranked, Replies, writeWithSpend, type defineSkillRefinement } from './skill-refinement';
+import { type AbInput, Calibration, Chosen, chooseExamples, Drafted, OWNING_SKILL, Ranked, Replies, writeWithSpend, type defineSkillRefinement } from './skill-refinement';
 
 export const CONSOLIDATION = 'Skill consolidation';
 export const CONSOLIDATION_DESCRIPTION = 'Reviews every synced skill together, and installs tested changes that make them clearer and shorter.';
@@ -265,9 +265,10 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     const chosen: Chosen = yield* CHOOSE.run(chooseExamples({ sections: [...new Set(applying.flatMap((a) => a.check.sections ?? []))], casesFolder: evalCasesFolder(deps.folders) }), call);
     const wordsAfter = new Map(applying.map((a) => [a.version, a.check.words?.after ?? Number.POSITIVE_INFINITY] as const));
     // No case is owned by a section it rewrites: nothing can fail, and its gates (`checkCandidate`) are the test. The shortest installs.
+    const abInput: AbInput = { run: input.run, drafted, cases: chosen.cases, ownCase: null, round: input.n, previous: null };
     const winner = chosen.cases.length === 0
       ? [...applying].sort((a, b) => wordsAfter.get(a.version)! - wordsAfter.get(b.version)!)[0]!.version
-      : (yield* JUDGE.run(parts.judge({ run: input.run, replies: yield* AB.run(parts.ab({ run: input.run, drafted, cases: chosen.cases, ownCase: null, round: input.n, previous: null }), call), round: input.n, currentTextVerdicts: null, wordsAfter }), call)).winner;
+      : (yield* JUDGE.run(parts.judge({ run: input.run, replies: yield* AB.run(parts.ab(abInput), call), round: input.n, currentTextVerdicts: null, wordsAfter, abInput }), call)).winner;
     if (winner === null) return { status: 'not installed' as const, why: 'no candidate passes every case the current text passes' };
     const installed = yield* INSTALL.run(install({ item: input.item, drafted, winner }), call);
     return { status: 'installed' as const, why: `${drafted.candidates[winner - 1]!.summary}: ${installedWords(installed)}${chosen.cases.length === 0 ? '; no A/B case covers the sections it changes' : ''}` };

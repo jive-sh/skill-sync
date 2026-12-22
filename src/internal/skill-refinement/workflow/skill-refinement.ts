@@ -22,7 +22,8 @@
  *   A/B               for each chosen case, the generative model writes the reply under the current text and under
  *                     each candidate, two samples each.
  *   Judge             each reply goes to its case kind's judge: an action case to the Opus judge, a reply case to Jev;
- *                     candidates are ranked by their passes.
+ *                     candidates are ranked by their passes. A candidate that passes one reply fewer of a case than the
+ *                     current text gets more replies of that case, and the current text as many, before it counts as worse.
  *   Install           the best candidate that fails no case the current text passes, the shortest of equals, is written
  *                     to the synced skills, rebased on any edit made to them since Draft, then skill-sync's synced list
  *                     must show each skill it wrote edited after the install.
@@ -62,6 +63,18 @@ export const WORKFLOW_DESCRIPTION = 'Turns each feedback item into a tested chan
 export const OWNING_SKILL = 'autonomous-skill-refinement';
 /** Replies written per case and version: one varies too much to decide on (`evals/README.md`). */
 export const SAMPLES = 2;
+/**
+ * Replies written of a case beyond its first `SAMPLES`, under the current text and under a candidate that passes one fewer
+ * of them, before Judge decides whether the candidate is worse on that case (`rank`). Two replies decide too little: over
+ * the 83 rounds judged on 2026-12-14, the judge split the current text's own two replies 1-1 on 186 of 1,316 cases, and
+ * 197 of the 225 cases a candidate lost, it lost by one reply.
+ */
+export const MORE_SAMPLES = 4;
+/**
+ * A candidate is worse on a case it was given more replies of when chance alone gives the current text a lead that size
+ * less often than this, with both texts passing equally often: Fisher's exact test, one-sided, as a win's outcome states.
+ */
+export const REGRESSION_CHANCE = 0.1;
 /** Candidate edits drafted per item. */
 export const CANDIDATES = 2;
 /** Draft's tries per run: the first, and one more that reads why the first one's replies failed. */
@@ -113,9 +126,20 @@ export const Calibration = Schema.Struct({
 /** A round's A/B replies: `currentKey` names what the current text's writer read, so a later round reuses them only for the same. */
 export const Replies = Schema.Struct({ file: Schema.String, replies: Schema.Finite, costUsd: Schema.Finite, writer: Schema.optionalKey(Schema.String), reused: Schema.optionalKey(Schema.Boolean), currentKey: Schema.optionalKey(Schema.String) });
 export type Replies = typeof Replies.Type;
+/** What A/B writes replies for: the round's candidates, its chosen cases and the item's own, and an earlier round's replies to reuse. */
+export interface AbInput {
+  readonly run: string; readonly drafted: Drafted; readonly cases: ReadonlyArray<string>; readonly ownCase: EvalCase | null; readonly round: number;
+  readonly previous: { readonly replies: string; readonly currentKey: string; readonly writer?: string | undefined } | null;
+}
+/** Replies still to write of one case under one version (0 for the current text): samples `from` up to, not including, `to`. */
+export interface MoreReplies { readonly caseId: string; readonly version: number; readonly from: number; readonly to: number }
 export const Ranked = Schema.Struct({
   file: Schema.String,
-  versions: Schema.Array(Schema.Struct({ version: Schema.String, passes: Schema.Finite, of: Schema.Finite, score: Schema.Finite, losesTo: Schema.Array(Schema.String) })),
+  versions: Schema.Array(Schema.Struct({
+    version: Schema.String, passes: Schema.Finite, of: Schema.Finite, score: Schema.Finite, losesTo: Schema.Array(Schema.String),
+    /** The cases it passes one reply fewer of than the current text, with no more replies of them written yet (none before 0.24.0). */
+    undecided: Schema.optionalKey(Schema.Array(Schema.String)),
+  })),
   winner: Schema.NullOr(Schema.Finite),
   why: Schema.String,
 });
@@ -578,12 +602,9 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * A/B for one round: each chosen case, and `ownCase` when there is one, written under the current text and each candidate
    * Draft found may be tested, `SAMPLES` times each. A version's writer reads every skill any tested candidate touches, as
    * that version has them (`versionSkills`). Given an earlier round's replies whose current text read the same, the
-   * current text's are taken from them, not written again.
+   * current text's are taken from them, not written again. Given `only`, it writes just those replies (`moreRepliesNeeded`).
    */
-  const ab = (input: {
-    readonly run: string; readonly drafted: Drafted; readonly cases: ReadonlyArray<string>; readonly ownCase: EvalCase | null; readonly round: number;
-    readonly previous: { readonly replies: string; readonly currentKey: string; readonly writer?: string | undefined } | null;
-  }) => Effect.gen(function* () {
+  const ab = (input: AbInput & { readonly only?: ReadonlyArray<MoreReplies> }) => Effect.gen(function* () {
     const writer = yield* Writer;
     const reply = yield* readJson<{ readonly candidates: ReadonlyArray<Candidate> }>(input.drafted.file);
     const now = yield* readSkillsNow();
@@ -593,7 +614,14 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const versions = [{ version: 0, skills: shown.current }, ...tested.map((t, i) => ({ version: t.version, skills: shown.candidates[i]! }))];
     const all = yield* readCases(evalCasesFolder(deps.folders));
     const cases = [...all.filter((c) => input.cases.includes(c.id)), ...(input.ownCase === null ? [] : [input.ownCase])];
-    const jobs = cases.flatMap((c) => versions.flatMap(({ version, skills }) => Array.from({ length: SAMPLES }, (_, sample) => ({ c, version, skills, sample }))));
+    const jobs = input.only === undefined
+      ? cases.flatMap((c) => versions.flatMap(({ version, skills }) => Array.from({ length: SAMPLES }, (_, sample) => ({ c, version, skills, sample }))))
+      : input.only.flatMap((more) => {
+        const c = cases.find((x) => x.id === more.caseId);
+        const v = versions.find((x) => x.version === more.version);
+        // A candidate that no longer applies to the text now gets none, so its case stays undecided and still blocks it.
+        return c === undefined || v === undefined ? [] : Array.from({ length: more.to - more.from }, (_, i) => ({ c, version: v.version, skills: v.skills, sample: more.from + i }));
+      });
     const compared = (selected: IWriter, tool?: string) => Effect.gen(function* () {
       const reuse = input.previous !== null && input.previous.currentKey === currentKey && tool === input.previous.writer;
       const reused = reuse ? (yield* readJson<ReadonlyArray<WrittenReply>>(input.previous!.replies)).filter(w => w.version === 0) : [];
@@ -607,7 +635,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       ? yield* compared(writer)
       : yield* deps.writers.run(backend => compared(backend, backend.tool));
 
-    const file = path.join(runFolder(deps.folders, input.run), roundFile('replies', input.round));
+    const file = path.join(runFolder(deps.folders, input.run), roundFile(input.only === undefined ? 'replies' : 'replies-more', input.round));
     yield* writeJson(file, [...reused, ...written]);
     return { file, replies: written.length, ...(comparedOn === undefined ? {} : { writer: comparedOn }), reused: reused.length > 0, currentKey, costUsd: written.reduce((s, w) => s + w.costUsd, 0) } satisfies Replies;
   });
@@ -615,16 +643,46 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   /**
    * Ranks the versions by passes. A candidate wins only if it fails no case the current text passes (a case passes for a
    * version when most of its samples pass) and passes the item's own case where there is one; of those, the most passes
-   * wins, and of equals the one that leaves the synced skills shortest (`wordsAfter`, by version).
+   * wins, and of equals the one that leaves the synced skills shortest (`wordsAfter`, by version). A candidate that passes
+   * one reply fewer of a case than the current text is given `MORE_SAMPLES` more replies of that case, and the current text
+   * as many, through A/B's writing (`abInput`), before it counts as worse on it (`rank`).
    */
-  const judge = (input: { readonly run: string; readonly replies: Replies; readonly round: number; readonly currentTextVerdicts: string | null; readonly wordsAfter: ReadonlyMap<number, number> }) => Effect.gen(function* () {
-    const jev = yield* Jev;
+  const judge = (input: { readonly run: string; readonly replies: Replies; readonly round: number; readonly currentTextVerdicts: string | null; readonly wordsAfter: ReadonlyMap<number, number>; readonly abInput: AbInput }) => Effect.gen(function* () {
     const written = yield* readJson<ReadonlyArray<WrittenReply>>(input.replies.file);
     // An earlier round's verdicts on the current text's replies stand: those replies are the same ones.
     const reused = input.currentTextVerdicts === null ? [] : (yield* readJson<{ readonly judged: ReadonlyArray<Judged> }>(input.currentTextVerdicts)).judged.filter((j) => j.version === 0);
-    const active = written.filter(w => reused.length === 0 || w.version !== 0);
-    const actionCases = active.filter(w => judgeOf(w.case) === 'opus');
-    const replyCases = active.filter(w => judgeOf(w.case) === 'jev');
+    const first = yield* verdictsOf({ replies: written.filter(w => reused.length === 0 || w.version !== 0), round: input.round });
+    let judged: ReadonlyArray<Judged> = [...reused, ...first.verdicts];
+    let ranked = rank({ judged, wordsAfter: input.wordsAfter });
+    let moreLine = '';
+    const more = moreRepliesNeeded(judged);
+    if (more.length > 0) {
+      const extra = yield* ab({ ...input.abInput, previous: null, only: more });
+      const undecided = new Set(more.map((m) => m.caseId)).size;
+      const cases = undecided === 1 ? '1 case' : `${undecided} cases`;
+      if (extra.currentKey !== input.replies.currentKey) {
+        moreLine = `the current text changed since A/B, so ${cases} a candidate passes one reply fewer of than the current text stay undecided`;
+      } else {
+        const second = yield* verdictsOf({ replies: yield* readJson<ReadonlyArray<WrittenReply>>(extra.file), round: input.round });
+        judged = [...judged, ...second.verdicts];
+        ranked = rank({ judged, wordsAfter: input.wordsAfter });
+        moreLine = `${extra.replies} more replies of ${cases} a candidate passed one reply fewer of than the current text`;
+      }
+    }
+    const file = path.join(runFolder(deps.folders, input.run), roundFile('judged', input.round));
+    yield* writeJson(file, { judged, ranked });
+    // The outcome note the next Draft of this item reads: with no winner, why each failing reply failed, so it can aim there.
+    const failures = failureReasons(judged);
+    const result = ranked.winner === null && failures.length > 0 ? `${ranked.why}. Why replies failed: ${failures.join(' | ')}` : ranked.why;
+    const why = [first.calibration, moreLine, result].filter((line) => line !== '').join('. ');
+    return { file, ...ranked, why };
+  });
+
+  /** Each reply's verdict by its case kind's judge, and, when the Opus judge graded any, the line its calibration gave. */
+  const verdictsOf = (input: { readonly replies: ReadonlyArray<WrittenReply>; readonly round: number }) => Effect.gen(function* () {
+    const jev = yield* Jev;
+    const actionCases = input.replies.filter(w => judgeOf(w.case) === 'opus');
+    const replyCases = input.replies.filter(w => judgeOf(w.case) === 'jev');
     const replies = yield* Effect.forEach(replyCases, w => Effect.gen(function* () {
       const id = `judge ${input.round === 1 ? '' : `round ${input.round} `}${w.case.id} v${w.version} s${w.sample}`;
       const a = yield* jev.ask({ state: judgeState(w.case, w.reply), questions: judgeQuestions() });
@@ -642,16 +700,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         const verdicts = yield* judgeActions(backend);
         return { verdicts, calibration };
       }));
-    const fresh = [...replies, ...actions.verdicts];
-    const judged = [...reused, ...fresh];
-    const ranked = rank({ judged, wordsAfter: input.wordsAfter });
-    const file = path.join(runFolder(deps.folders, input.run), roundFile('judged', input.round));
-    yield* writeJson(file, { judged, ranked });
-    // The outcome note the next Draft of this item reads: with no winner, why each failing reply failed, so it can aim there.
-    const failures = failureReasons(judged);
-    const result = ranked.winner === null && failures.length > 0 ? `${ranked.why}. Why replies failed: ${failures.join(' | ')}` : ranked.why;
-    const why = actions.calibration === '' ? result : actions.calibration + '. ' + result;
-    return { file, ...ranked, why };
+    return { verdicts: [...replies, ...actions.verdicts] satisfies ReadonlyArray<Judged>, calibration: actions.calibration };
   });
 
   /**
@@ -828,9 +877,10 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
         return { ...examples, cases: [...(covered?.cases ?? []), ...kept.kept] };
       });
       chosen = tested;
-      const replies: Replies = yield* AB.run(ab({ run, drafted, cases: tested.cases, ownCase: itemCase(yield* readJson<DraftReply>(drafted.file), `this item (${item})`), round, previous: currentText }), call);
+      const abInput: AbInput = { run, drafted, cases: tested.cases, ownCase: itemCase(yield* readJson<DraftReply>(drafted.file), `this item (${item})`), round, previous: currentText };
+      const replies: Replies = yield* AB.run(ab(abInput), call);
       const wordsAfter = new Map(drafted.candidates.flatMap((c, i) => (c.words === undefined ? [] : [[i + 1, c.words.after] as const])));
-      const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: currentText === null || replies.reused !== true ? null : currentText.verdicts, wordsAfter }), call);
+      const ranked: typeof Ranked.Type = yield* JUDGE.run(judge({ run, replies, round, currentTextVerdicts: currentText === null || replies.reused !== true ? null : currentText.verdicts, wordsAfter, abInput }), call);
       if (ranked.winner !== null) {
         const installed = yield* INSTALL.run(install({ item, run, classified, drafted, winner: ranked.winner }));
         return { item, outcome: `installed in ${installedWords(installed)}${round === 1 ? '' : `, from draft ${round}`}`, finished: true };
@@ -881,14 +931,48 @@ export const chanceOfGain = (input: { readonly candidate: number; readonly curre
   return Math.min(1, p);
 };
 
+type JudgedReply = { readonly caseId: string; readonly version: number; readonly pass: boolean; readonly score: number };
+
+/**
+ * How a candidate compares with the current text on one case, over the replies both have, each version's in the order
+ * written (sample order). Passing two or more fewer of the first `SAMPLES` loses the case. Passing one fewer is undecided
+ * until both have more replies; with more, it loses only when chance alone gives the current text's lead less often than
+ * `REGRESSION_CHANCE`. Pure.
+ */
+const compareOnCase = (input: { readonly current: ReadonlyArray<JudgedReply>; readonly candidate: ReadonlyArray<JudgedReply> }): 'loses' | 'undecided' | 'holds' => {
+  const both = Math.min(input.current.length, input.candidate.length);
+  const passed = (replies: ReadonlyArray<JudgedReply>) => replies.slice(0, both).filter((r) => r.pass).length;
+  const current = passed(input.current);
+  const candidate = passed(input.candidate);
+  if (candidate >= current) return 'holds';
+  if (both > SAMPLES) return chanceOfGain({ candidate: current, current: candidate, samples: both }) < REGRESSION_CHANCE ? 'loses' : 'holds';
+  return current - candidate >= 2 ? 'loses' : 'undecided';
+};
+
+/**
+ * The replies to write so every undecided case (`compareOnCase`) can be decided: each such case up to `SAMPLES` +
+ * `MORE_SAMPLES` replies, under the current text and under each candidate undecided on it. Pure.
+ */
+export const moreRepliesNeeded = (judged: ReadonlyArray<JudgedReply>): ReadonlyArray<MoreReplies> => {
+  const to = SAMPLES + MORE_SAMPLES;
+  const countOf = (version: number, caseId: string) => judged.filter((j) => j.version === version && j.caseId === caseId).length;
+  const ranked = rank({ judged });
+  const versions = [...new Set(judged.map((j) => j.version))].filter((v) => v !== 0).sort((a, b) => a - b);
+  const pairs = versions.flatMap((version) => (ranked.versions.find((r) => r.version === `candidate ${version}`)?.undecided ?? []).map((caseId) => ({ caseId, version })));
+  const wanted = [...new Set(pairs.map((p) => p.caseId))].map((caseId) => ({ caseId, version: 0 })).concat(pairs);
+  return wanted.flatMap((w) => (countOf(w.version, w.caseId) < to ? [{ caseId: w.caseId, version: w.version, from: countOf(w.version, w.caseId), to }] : []));
+};
+
 /**
  * Each version's passes, the cases it loses to the current text, and the winner. A version loses a case when it passes
- * fewer of that case's replies than the current text: counting a case passed only when most of its replies pass let
- * a candidate passing none of a case's two replies install over a current text passing one (senior-swe, 2026-12-08,
- * 6 of 12 replies against 7). Pure.
+ * fewer of that case's replies than the current text (`compareOnCase`): counting a case passed only when most of its
+ * replies pass let a candidate passing none of a case's two replies install over a current text passing one (senior-swe,
+ * 2026-12-08, 6 of 12 replies against 7). A one-reply gap in two replies is undecided, never a win, until more replies
+ * decide it: the judge splits the current text's own two replies on 14% of cases. Passes, score and the gain line count
+ * each case's first `SAMPLES` replies only, so the replies written to decide a case change nothing else. Pure.
  */
 export const rank = (input: {
-  readonly judged: ReadonlyArray<{ readonly caseId: string; readonly version: number; readonly pass: boolean; readonly score: number }>;
+  readonly judged: ReadonlyArray<JudgedReply>;
   /** Each candidate's synced words after it, by version: of candidates equal on passes and score, the shortest wins. */
   readonly wordsAfter?: ReadonlyMap<number, number>;
 }) => {
@@ -896,20 +980,27 @@ export const rank = (input: {
   const wordsOf = (version: number) => input.wordsAfter?.get(version) ?? Number.POSITIVE_INFINITY;
   const versions = [...new Set(judged.map((j) => j.version))].sort((a, b) => a - b);
   const caseIds = [...new Set(judged.map((j) => j.caseId))];
-  const samplesOf = (version: number, caseId: string) => judged.filter((j) => j.version === version && j.caseId === caseId);
+  const allOf = (version: number, caseId: string) => judged.filter((j) => j.version === version && j.caseId === caseId);
+  const samplesOf = (version: number, caseId: string) => allOf(version, caseId).slice(0, SAMPLES);
   const passedReplies = (version: number, caseId: string) => samplesOf(version, caseId).filter((s) => s.pass).length;
   const passesCase = (version: number, caseId: string) => passedReplies(version, caseId) * 2 > samplesOf(version, caseId).length;
   const allPassed = (version: number) => caseIds.reduce((n, c) => n + passedReplies(version, c), 0);
   const allSamples = (version: number) => caseIds.reduce((n, c) => n + samplesOf(version, c).length, 0);
+  const casesWhere = (version: number, outcome: 'loses' | 'undecided') =>
+    version === 0 ? [] : caseIds.filter((c) => compareOnCase({ current: allOf(0, c), candidate: allOf(version, c) }) === outcome);
   const rows = versions.map((v) => ({
     version: v === 0 ? 'current' : `candidate ${v}`,
     passes: caseIds.filter((c) => passesCase(v, c)).length,
     of: caseIds.length,
-    score: judged.filter((j) => j.version === v).reduce((s, j) => s + j.score, 0),
-    losesTo: v === 0 ? [] : caseIds.filter((c) => passedReplies(v, c) < passedReplies(0, c)),
+    score: caseIds.reduce((s, c) => s + samplesOf(v, c).reduce((t, j) => t + j.score, 0), 0),
+    losesTo: casesWhere(v, 'loses'),
+    undecided: casesWhere(v, 'undecided'),
   }));
   const ownCase = caseIds.find((c) => c.startsWith('this item'));
-  const eligible = versions.filter((v) => v !== 0 && rows[versions.indexOf(v)]!.losesTo.length === 0 && (ownCase === undefined || passesCase(v, ownCase)));
+  const eligible = versions.filter((v) => {
+    const row = rows[versions.indexOf(v)]!;
+    return v !== 0 && row.losesTo.length === 0 && row.undecided.length === 0 && (ownCase === undefined || passesCase(v, ownCase));
+  });
   const best = eligible.sort((a, b) => rows[versions.indexOf(b)]!.passes - rows[versions.indexOf(a)]!.passes || rows[versions.indexOf(b)]!.score - rows[versions.indexOf(a)]!.score || wordsOf(a) - wordsOf(b))[0];
   const why = best === undefined
     ? `no candidate passes the item's own case without failing a case the current text passes (${rows.map((r) => `${r.version}: ${r.passes}/${r.of}`).join(', ')})`

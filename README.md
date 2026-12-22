@@ -232,8 +232,12 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   deleted. A candidate that deletes a skill or example file another skill still names never applies. The code is in
   `src/internal/skill-refinement/workflow/change.ts`.
 - **Which changes install:** Judge ranks each candidate against the current text, case by case. A candidate that passes
-  fewer of a case's replies than the current text loses that case, and a candidate that loses any case, or fails the
-  item's own case, never installs. Of the rest, the most passes win, and of candidates equal on passes, the one that
+  two or more fewer of a case's two replies than the current text loses that case. One that passes one fewer gets 4 more
+  replies of that case, and the current text as many, all judged; it loses the case when chance alone gives the current
+  text's lead in those 6 replies less than 10% of the time, with both texts passing equally often (Fisher's exact test,
+  one-sided). The judge splits the current text's own two replies of a case on about 1 in 7 cases, so a one-reply gap is
+  mostly noise. A candidate that loses any case, or fails the item's own case, never installs. Of the rest, the most
+  passes in each case's first two replies win, and of candidates equal on passes, the one that
   leaves the synced skills shortest. Each winner's outcome says how often chance alone gives a gain that size between
   two texts that pass equally often (Fisher's exact test, one-sided), so a win within noise reads as one. Its outcome
   names every skill it changed, created or deleted, with their words before and after.

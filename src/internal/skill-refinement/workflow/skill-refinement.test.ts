@@ -13,9 +13,10 @@ import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { makeService } from '../service';
-import { AgentStep } from '@jive-sh/workflow-platform';
-import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
+import { AgentStep, SET_WORKFLOW_RUNS_SQL } from '@jive-sh/workflow-platform';
+import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, MORE_SAMPLES, moreRepliesNeeded, placeBySkill, rank, REGRESSION_CHANCE, reviseDraftPrompt, SAMPLES, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
+import { CONSOLIDATION } from './consolidation';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -46,6 +47,12 @@ const setUp = (name: string): WorkflowFolders => {
   fs.writeFileSync(path.join(skill, 'evals', 'cases', 'good-01.json'), JSON.stringify({ id: 'good-01', kind: 'good', his_question: 'is the build green?', original_reply: 'GOOD: yes, green', his_reaction: 'good', intended }));
   fs.mkdirSync(path.join(folders.local, 'intake'), { recursive: true });
   fs.writeFileSync(path.join(folders.local, 'intake', '2026-11-17T00-00-00-reply-first.md'), 'His words: "reply first". What drew it: I ran a tool before replying.');
+  // Skill consolidation is due on skills with no consolidation recorded; these tests are of Skill refinement alone, so it starts no run.
+  const limits = new Database(platformDatabase(folders), { create: true });
+  try {
+    limits.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
+    limits.query(SET_WORKFLOW_RUNS_SQL).run(CONSOLIDATION, 0, Date.now() / 1000);
+  } finally { limits.close(); }
   return folders;
 };
 
@@ -182,7 +189,7 @@ test('a case his newer words contradict is retired with his quote, never tested 
   void service.runtime.dispose();
 }, 90_000);
 
-test('a candidate that passes fewer of a case\'s replies than the current text never wins, though neither passes most of them', () => {
+test('a candidate that passes fewer of a case\'s replies than the current text never wins on two replies, though neither passes most of them', () => {
   // The install of 2026-12-08 this stops: the current text passed one of case-35's two replies, the winner none.
   const judged = [
     { caseId: 'case-35', version: 0, score: 0.9, pass: true }, { caseId: 'case-35', version: 0, score: 0.1, pass: false },
@@ -191,7 +198,61 @@ test('a candidate that passes fewer of a case\'s replies than the current text n
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
   expect(rank({ judged }).winner).toBeNull();
-  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: ['case-35'] });
+  // One reply apart: undecided until more replies are written, under both texts and of that case only.
+  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: [], undecided: ['case-35'] });
+  expect(moreRepliesNeeded(judged)).toEqual([
+    { caseId: 'case-35', version: 0, from: SAMPLES, to: SAMPLES + MORE_SAMPLES },
+    { caseId: 'case-35', version: 1, from: SAMPLES, to: SAMPLES + MORE_SAMPLES },
+  ]);
+});
+
+/** A version's replies of a case, passing as `passes` says, in the order written. */
+const repliesOf = (input: { readonly caseId: string; readonly version: number; readonly passes: ReadonlyArray<boolean> }) =>
+  input.passes.map((pass) => ({ caseId: input.caseId, version: input.version, pass, score: pass ? 0.9 : 0.1 }));
+const ownCasePassed = [...repliesOf({ caseId: 'this item (x)', version: 0, passes: [false, false] }), ...repliesOf({ caseId: 'this item (x)', version: 1, passes: [true, true] })];
+
+test('a candidate one reply behind the current text on a case still wins when more replies show the gap is chance', () => {
+  // Two replies each: the current text passes 2, the candidate 1. Four more each: the current text passes 3, the candidate 4, so 5 of 6 each.
+  const judged = [
+    ...repliesOf({ caseId: 'case-07', version: 0, passes: [true, true, true, true, true, false] }),
+    ...repliesOf({ caseId: 'case-07', version: 1, passes: [true, false, true, true, true, true] }),
+    ...ownCasePassed,
+  ];
+  expect(moreRepliesNeeded(judged)).toEqual([]);
+  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: [], undecided: [] });
+  expect(rank({ judged }).winner).toBe(1);
+  // Passes and the gain line count each case's first two replies only, as before more were written.
+  expect(rank({ judged }).why).toContain('replies 3 of 4 against 2 of 4');
+});
+
+test('a candidate one reply behind the current text on a case loses it when more replies show the current text passes it more often', () => {
+  // Two replies each: the current text passes 2, the candidate 1. Four more each: the current text passes all, the candidate
+  // none, so 6 of 6 against 1 of 6, a lead chance gives under 1% of the time.
+  const judged = [
+    ...repliesOf({ caseId: 'case-07', version: 0, passes: [true, true, true, true, true, true] }),
+    ...repliesOf({ caseId: 'case-07', version: 1, passes: [true, false, false, false, false, false] }),
+    ...ownCasePassed,
+  ];
+  expect(chanceOfGain({ candidate: 6, current: 1, samples: 6 })).toBeLessThan(REGRESSION_CHANCE);
+  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: ['case-07'], undecided: [] });
+  expect(rank({ judged }).winner).toBeNull();
+});
+
+test('a candidate two replies behind the current text on a case loses it at once, with no more replies written', () => {
+  const judged = [...repliesOf({ caseId: 'case-07', version: 0, passes: [true, true] }), ...repliesOf({ caseId: 'case-07', version: 1, passes: [false, false] }), ...ownCasePassed];
+  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: ['case-07'], undecided: [] });
+  expect(moreRepliesNeeded(judged)).toEqual([]);
+});
+
+test("a later round's candidate is compared on as many of the current text's replies as it has, and only it gets more", () => {
+  // The current text already has six replies of case-07 from round 1; round 2's candidate has two, one behind its first two.
+  const judged = [
+    ...repliesOf({ caseId: 'case-07', version: 0, passes: [true, true, false, true, true, true] }),
+    ...repliesOf({ caseId: 'case-07', version: 2, passes: [true, false] }),
+    ...repliesOf({ caseId: 'this item (x)', version: 0, passes: [false, false] }), ...repliesOf({ caseId: 'this item (x)', version: 2, passes: [true, true] }),
+  ];
+  expect(rank({ judged }).versions[1]).toMatchObject({ undecided: ['case-07'] });
+  expect(moreRepliesNeeded(judged)).toEqual([{ caseId: 'case-07', version: 2, from: SAMPLES, to: SAMPLES + MORE_SAMPLES }]);
 });
 
 test('a win says how often chance alone gives a gain that size', () => {
@@ -296,6 +357,77 @@ test('an item whose current skill fails its own case installs the candidate that
     expect(outcomesOf(folders).some((o) => o.includes('A/B held'))).toBe(false);
   } finally { void service.runtime.dispose(); }
 }, 40_000);
+
+/**
+ * A service whose current text passes every reply of case-02, asked here as "is the deploy done?", and whose candidate
+ * passes its replies of it except those `candidateFails` names by the order they are written in (0 for the first).
+ */
+const oneReplyBehindService = (input: { readonly folders: WorkflowFolders; readonly candidateFails: (written: number) => boolean }) => {
+  const cases = path.join(input.folders.skills, 'agentic-collaboration', 'evals', 'cases');
+  const old = JSON.parse(fs.readFileSync(path.join(cases, 'case-02.json'), 'utf8')) as Record<string, unknown>;
+  fs.writeFileSync(path.join(cases, 'case-02.json'), JSON.stringify({ ...old, his_question: 'is the deploy done?' }));
+  let candidateReplies = 0;
+  const writer: IWriter = { *write(written) {
+    if (!written.system.startsWith('You are an agent working for Alex') || !written.prompt.includes('is the deploy done?')) return yield* fakeWriter.write(written);
+    if (!written.system.includes('BETTER-RULE')) return { spend, text: 'GOOD: deployed' };
+    candidateReplies += 1;
+    return { spend, text: input.candidateFails(candidateReplies - 1) ? 'bad: a wall of logs' : 'GOOD: deployed' };
+  } };
+  return makeService(
+    { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', claudeConfigDir: 'unused', writerModel: 'claude-opus-5-5', opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
+    Layer.mergeAll(Layer.succeed(Jev, fakeJev), Layer.succeed(Writer, writer), SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] })),
+  );
+};
+
+/** The first run's verdicts of case-02, by version, in the order written. */
+const case02Verdicts = (folders: WorkflowFolders) => {
+  const run = fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r)).find((r) => fs.existsSync(path.join(r, 'judged.json')))!;
+  const { judged } = JSON.parse(fs.readFileSync(path.join(run, 'judged.json'), 'utf8')) as { judged: Array<{ caseId: string; version: number; pass: boolean }> };
+  const of = (version: number) => judged.filter((j) => j.caseId === 'case-02' && j.version === version).map((j) => j.pass);
+  return { run, current: of(0), candidate: of(1) };
+};
+
+test('a candidate one reply behind the current text on a case gets more replies of it, and installs when they show the gap is chance', async () => {
+  const folders = setUp('one-reply-behind-by-chance');
+  // Its second reply of case-02 fails; the four more it gets all pass.
+  const service = oneReplyBehindService({ folders, candidateFails: (written) => written === 1 });
+  const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; !fs.existsSync(record) && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(fs.existsSync(record)).toBe(true);
+    const verdicts = case02Verdicts(folders);
+    expect(verdicts.current).toEqual([true, true, true, true, true, true]);
+    expect(verdicts.candidate.filter((pass) => !pass)).toHaveLength(1);
+    expect(verdicts.candidate).toHaveLength(SAMPLES + MORE_SAMPLES);
+    // Only case-02's more replies were written: four under each text.
+    expect(JSON.parse(fs.readFileSync(path.join(verdicts.run, 'replies-more.json'), 'utf8'))).toHaveLength(2 * MORE_SAMPLES);
+    const db = new Database(platformDatabase(folders), { readonly: true });
+    const judge = db.query("SELECT reason FROM step_runs WHERE step = 'Judge' ORDER BY id LIMIT 1").get() as { reason: string };
+    db.close();
+    expect(judge.reason).toContain('8 more replies of 1 case a candidate passed one reply fewer of than the current text');
+  } finally { void service.runtime.dispose(); }
+}, 90_000);
+
+test('a candidate one reply behind the current text on a case never installs when more replies show it passes the case less often', async () => {
+  const folders = setUp('one-reply-behind-regression');
+  // Its first reply of case-02 passes; every one after fails.
+  const service = oneReplyBehindService({ folders, candidateFails: (written) => written >= 1 });
+  try {
+    await service.runtime.runPromise(Effect.void);
+    await service.turn();
+    for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
+    expect(outcomesOf(folders)[0]).toMatch(/^after 2 drafts, no candidate wins/);
+    expect(fs.existsSync(path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json'))).toBe(false);
+    const verdicts = case02Verdicts(folders);
+    expect(verdicts.current).toEqual([true, true, true, true, true, true]);
+    expect(verdicts.candidate).toHaveLength(SAMPLES + MORE_SAMPLES);
+    expect(verdicts.candidate.filter((pass) => pass)).toHaveLength(1);
+    const ranked = (JSON.parse(fs.readFileSync(path.join(verdicts.run, 'judged.json'), 'utf8')) as { ranked: { versions: Array<{ losesTo: Array<string> }> } }).ranked;
+    expect(ranked.versions[1]!.losesTo).toEqual(['case-02']);
+  } finally { void service.runtime.dispose(); }
+}, 90_000);
 
 test('an item 0.10.4 to 0.14.0 held because its current skill failed its own case runs again at once, and installs', async () => {
   const folders = setUp('held-by-0.10.4');

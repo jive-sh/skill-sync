@@ -4,8 +4,8 @@
  * verdict, and each correction gets its own check. Only a passing reply is posted in the conversation (`post-once.ts`).
  * After a confirmed reply the watch clears its receipt and any platform notices. Find reconciles failed cleanup.
  * The same checks apply to check-ins and Blocked posts written by the owning parent. The watch posts its own fixed
- * acknowledgements, fallback check-ins and replies to comments in settled discussions without Jev. No reply, update or
- * missing reply notice is posted in a discussion settled before it was first tried: the agent's command is told why.
+ * acknowledgements, fallback check-ins and replies to comments in settled discussions without Jev. No start message,
+ * reply, update or missing reply notice is posted in a discussion settled before it was first tried: the agent's command is told why.
  */
 import { OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';
@@ -19,8 +19,8 @@ import { Made, postOnce } from './post-once';
 
 export const POST_WORKFLOW = 'Post reply';
 
-/** The posts for an agent's work: none of them is made in a settled discussion. */
-const AGENTS_WORK: ReadonlySet<string> = new Set(['reply', 'progress', 'delay']);
+/** The posts for an agent's work, an approval's start message included: none of them is made in a settled discussion. */
+const AGENTS_WORK: ReadonlySet<string> = new Set(['acknowledgement', 'reply', 'progress', 'delay']);
 /** Why such a post is not made. */
 export const IN_SETTLED_DISCUSSION = 'its thread is already settled, so nothing more is posted there';
 

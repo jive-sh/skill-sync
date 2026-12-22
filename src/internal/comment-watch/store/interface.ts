@@ -253,10 +253,10 @@ export interface ICommentStore {
   /** A target's queued events in no delivery yet, oldest first, with the source each is from. An approval whose acknowledgement was refused is in none. */
   undelivered(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError>;
   /**
-   * A queued comment whose discussion was settled after it was found, in `delivery`, which is not told yet: the watch answers
-   * it with its fixed reply instead of an agent, as if it had been found then. Once: whether it was answered so now.
+   * A queued comment or approval whose discussion was settled after it was found, in `delivery` (none, or one not told yet):
+   * the watch answers it with its fixed reply instead of an agent, as if it had been found then. Once: whether it was answered so now.
    */
-  answerSettled(input: { readonly event: Pick<SourceEvent, 'key' | 'opening'>; readonly delivery: string; readonly tag: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
+  answerSettled(input: { readonly event: Pick<SourceEvent, 'key' | 'opening'>; readonly delivery: string | null; readonly tag: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
   /** A target's drafts sent back and in no delivery yet, oldest first. */
   sentBack(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError>;
   /** Original events behind a prepared delivery, including redrafts and worker recovery. */

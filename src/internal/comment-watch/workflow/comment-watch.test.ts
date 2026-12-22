@@ -1867,6 +1867,25 @@ for (const { name, make } of PLACES) {
     expect(place.holding(ANSWER.slice(2))).toEqual([]);
   }, 60_000);
 
+  test(`${name}: a plan approval in a settled discussion reaches no agent and starts no work, and gets the fixed reply`, async () => {
+    const { place, folder, t3, watch } = await watched();
+    place.comment('rename the tab');
+    await find(folder, watch);
+    expect(await give(watch, keyOfComment(t3), RENAME_PLAN)).toMatchObject({ posted: expect.any(String) });
+    place.later();
+    place.post('rename the tab', 'clanker COMPLETE');
+    await find(folder, watch);
+    await settleAll(folder, watch);
+    place.later();
+    place.approve('**Plan**');
+    await find(folder, watch);
+    await post(watch);
+    expect(t3.woken).toHaveLength(1);
+    expect(place.holding('Plan is approved')).toEqual([]);
+    expect(rows(folder, "SELECT kind, found FROM comments WHERE kind = 'plan approved'")).toEqual([{ kind: 'plan approved', found: 'settled' }]);
+    expect(settledReplies(place)).toEqual([`🤖: ${SETTLED_REPLY}`]);
+  }, 60_000);
+
   test(`${name}: FEEDBACK in a settled discussion still reaches skill refinement, and gets the fixed reply`, async () => {
     const writer = new FakeWriter();
     const { place, folder, t3, refinement, watch } = await watched({ writer });

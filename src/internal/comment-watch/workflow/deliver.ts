@@ -15,7 +15,7 @@ import { ACKNOWLEDGEMENT, asAgents } from '../protocol';
 import { isOrderKind, type SourceEvent } from '../source/interface';
 import { release, send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
-import { FIND_WORKFLOW } from './find';
+import { answeredWhenSettled, FIND_WORKFLOW } from './find';
 import { postOnce } from './post-once';
 import { REMIND_WORKFLOW } from './remind';
 import { PROGRESS_WORKFLOW } from './progress';
@@ -57,6 +57,9 @@ export const defineDeliver = (deps: DispatchServices & {
     const ready: DeliveryEvent[] = [];
     const waiting: string[] = [];
     for (const { event, source } of yield* store.undelivered(target)) {
+      // Settled since it was found: the watch answers it itself, before an approval's start message could be posted.
+      if (answeredWhenSettled(event.kind) && store.settlements.isInSettledDiscussion(event.key) &&
+          (yield* store.answerSettled({ event, delivery: null, tag, at: now() }))) { waiting.push('answered by the watch: its discussion is settled'); continue; }
       if (event.kind !== 'plan approved') { ready.push(event); continue; }
       const result = yield* Effect.result(acknowledged(event));
       if (Result.isSuccess(result) && (result.success.outcome === 'posted' || result.success.outcome === 'already there')) { ready.push(isWorkerSource(source) ? { ...event, workerSource: source } : event); continue; }
@@ -91,7 +94,7 @@ export const defineDeliver = (deps: DispatchServices & {
     const stale = new Set<string>();
     for (const event of items) {
       // Its discussion was settled since it was found: no agent is told, and the watch answers it itself.
-      if (isOrderKind(event.kind) && event.kind !== 'reaction' && store.settlements.isInSettledDiscussion(event.key)) {
+      if (answeredWhenSettled(event.kind) && store.settlements.isInSettledDiscussion(event.key)) {
         stale.add(event.key);
         yield* store.answerSettled({ event, delivery: id, tag, at: now() });
         continue;

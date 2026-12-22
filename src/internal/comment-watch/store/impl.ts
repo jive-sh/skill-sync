@@ -480,7 +480,7 @@ export class SqliteCommentStore implements ICommentStore {
         JOIN comment_posts d ON d.id = ?1 WHERE s.verdict = 'sent back' AND p.key = d.key AND p.purpose = d.purpose
           AND (SELECT u.covers FROM comment_updates u WHERE u.id = p.id) IS (SELECT u.covers FROM comment_updates u WHERE u.id = d.id)`),
       undelivered: db.query<{ key: string; source: string }, [string, string | null]>(`SELECT key, source FROM comments c WHERE target_key = ? AND found = 'queued' AND delivery IS ? AND ${DELIVERABLE} ORDER BY found_at, rowid`),
-      toSettled: db.query<null, [string, string]>(`UPDATE comments SET found = 'settled' WHERE key = ? AND found = 'queued' AND delivery = ?`),
+      toSettled: db.query<null, [string, string | null]>(`UPDATE comments SET found = 'settled' WHERE key = ? AND found = 'queued' AND delivery IS ?`),
       inDelivery: db.query<{ key: string }, [string, string]>(`UPDATE comments SET delivery = ? WHERE key = ? AND found = 'queued' AND delivery IS NULL RETURNING key`),
       prepare: db.query<null, [string, string, string, number]>('INSERT INTO comment_deliveries (id, target_key, target, prepared_at) VALUES (?, ?, ?, ?)'),
       untoldOne: db.query<{ id: string }, [string]>('SELECT id FROM comment_deliveries WHERE id = ? AND told_at IS NULL'),

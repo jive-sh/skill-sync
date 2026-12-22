@@ -9,7 +9,7 @@
 import { describeFailure, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { watches, type CommentNotice, type Pickup } from '../notice';
 import { Cause, Effect, Exit, Option, Schema, Semaphore } from 'effect';
-import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type ICommentSource, type Listed } from '../source/interface';
+import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type EventKind, type ICommentSource, type Listed } from '../source/interface';
 import type { Found, ICommentStore } from '../store/interface';
 import { reconcile } from './reconcile';
 
@@ -18,15 +18,20 @@ export const FIND_WORKFLOW = 'Find comments';
 const Read = Schema.Struct({ queued: Schema.Finite, notes: Schema.Array(Schema.String) });
 
 /**
+ * What the watch answers itself in a settled discussion, with its fixed reply, instead of an agent: a person's comment, and
+ * a plan approval, which would start work. Reactions and rejections ask nothing of an agent there.
+ */
+export const answeredWhenSettled = (kind: EventKind): boolean => kind === 'plan approved' || (isOrderKind(kind) && kind !== 'reaction');
+
+/**
  * Why something found is or is not queued. A post this machine made is an agent's even if a person has since edited its 🤖:
- * away. A person's comment in a discussion already settled is the watch's to answer, and no agent's: a discussion settled
- * whole is its conversation (`Listed.conversation`).
+ * away. A comment or an approval in a discussion already settled is the watch's to answer, and no agent's: a discussion
+ * settled whole is its conversation (`Listed.conversation`).
  */
 export const classify = (input: { readonly source: ICommentSource; readonly store: ICommentStore }) => ({ event, before, conversation }: Listed): Found => {
   if (isOrderKind(event.kind) && input.store.postedHere({ source: input.source.id, post: event.post })) return 'agent';
   if (before) return 'before';
-  const comment = isOrderKind(event.kind) && event.kind !== 'reaction';
-  return comment && input.store.settlements.isSettled({ source: input.source.id, discussion: conversation }) ? 'settled' : 'queued';
+  return answeredWhenSettled(event.kind) && input.store.settlements.isSettled({ source: input.source.id, discussion: conversation }) ? 'settled' : 'queued';
 };
 
 export const defineFind = (deps: {

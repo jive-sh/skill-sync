@@ -1886,6 +1886,31 @@ for (const { name, make } of PLACES) {
     expect(settledReplies(place)).toEqual([`🤖: ${SETTLED_REPLY}`]);
   }, 60_000);
 
+  test(`${name}: an approval waiting for its start message when its discussion is settled reaches no agent, and gets the fixed reply instead`, async () => {
+    const { place, folder, t3, watch } = await watched();
+    place.comment('rename the tab');
+    await find(folder, watch);
+    expect(await give(watch, keyOfComment(t3), RENAME_PLAN)).toMatchObject({ posted: expect.any(String) });
+    place.later();
+    place.service.faults.push({ on: place.isReply, does: { answer: () => new Response('', { status: 502 }) } });
+    place.approve('**Plan**');
+    await find(folder, watch);
+    expect(rows(folder, "SELECT found, delivery IS NULL AS undelivered FROM comments WHERE kind = 'plan approved'")).toEqual([{ found: 'queued', undelivered: 1 }]);
+    place.later();
+    place.post('rename the tab', 'clanker COMPLETE');
+    await find(folder, watch);
+    ahead += FIND_EVERY_SECONDS + 1;
+    await deliver(watch);
+    expect(rows(folder, "SELECT found FROM comments WHERE kind = 'plan approved'")).toEqual([{ found: 'settled' }]);
+    await settleAll(folder, watch);
+    ahead += FIND_EVERY_SECONDS + 1;
+    await post(watch);
+    await post(watch);
+    expect(t3.woken).toHaveLength(1);
+    expect(place.holding('Plan is approved')).toEqual([]);
+    expect(settledReplies(place)).toEqual([`🤖: ${SETTLED_REPLY}`]);
+  }, 60_000);
+
   test(`${name}: FEEDBACK in a settled discussion still reaches skill refinement, and gets the fixed reply`, async () => {
     const writer = new FakeWriter();
     const { place, folder, t3, refinement, watch } = await watched({ writer });

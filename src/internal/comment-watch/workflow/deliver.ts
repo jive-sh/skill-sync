@@ -41,7 +41,7 @@ export const defineDeliver = (deps: DispatchServices & {
 
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of targets with something to deliver.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
   const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges each approval before delivery, and puts what the target has not been told, drafts sent back included, in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...(p.sentBack === 0 ? [] : [`${p.sentBack} sent back`]), ...p.waiting].join('; ') });
-  const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Dispatches once to the assigned agent or checks the original run.', success: Schema.String, reason: (id) => id === 'waiting' ? 'waiting for the original run' : `delivered ${id}` });
+  const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Answers each comment whose discussion was settled since it was found with the fixed reply instead of telling it, then dispatches once to the assigned agent or checks the original run.', success: Schema.String, reason: (id) => id === 'waiting' ? 'waiting for the original run' : `delivered ${id}` });
 
   const pick = (run: string) => Effect.map(queueNow({ workflow: DELIVER_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
 
@@ -90,6 +90,12 @@ export const defineDeliver = (deps: DispatchServices & {
     const items = yield* store.deliveryEvents(id);
     const stale = new Set<string>();
     for (const event of items) {
+      // Its discussion was settled since it was found: no agent is told, and the watch answers it itself.
+      if (isOrderKind(event.kind) && event.kind !== 'reaction' && store.settlements.isInSettledDiscussion(event.key)) {
+        stale.add(event.key);
+        yield* store.answerSettled({ event, delivery: id, tag, at: now() });
+        continue;
+      }
       if (event.source === 'discord' && event.kind === 'plan approved' && store.dispatch.assignmentFor(event.key)?.startsWith('slack:')) {
         // A restart can precede Discord's first successful listing. Wait for the original watch to confirm the channel.
         const source = deps.sources.find(s => s.id === event.source);

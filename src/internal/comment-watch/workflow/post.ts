@@ -4,7 +4,8 @@
  * verdict, and each correction gets its own check. Only a passing reply is posted in the conversation (`post-once.ts`).
  * After a confirmed reply the watch clears its receipt and any platform notices. Find reconciles failed cleanup.
  * The same checks apply to check-ins and Blocked posts written by the owning parent. The watch posts its own fixed
- * acknowledgements, fallback check-ins and replies to comments in settled discussions without Jev.
+ * acknowledgements, fallback check-ins and replies to comments in settled discussions without Jev. No reply, update or
+ * missing reply notice is posted in a discussion settled before it was first tried: the agent's command is told why.
  */
 import { OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';
@@ -17,6 +18,11 @@ import { judgeStyle, titleLengthFailure } from '../style';
 import { Made, postOnce } from './post-once';
 
 export const POST_WORKFLOW = 'Post reply';
+
+/** The posts for an agent's work: none of them is made in a settled discussion. */
+const AGENTS_WORK: ReadonlySet<string> = new Set(['reply', 'progress', 'delay']);
+/** Why such a post is not made. */
+export const IN_SETTLED_DISCUSSION = 'its thread is already settled, so nothing more is posted there';
 
 const NoticesRemoved = Schema.Struct({ removed: Schema.Finite, failed: Schema.Array(Schema.String) });
 const PostOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean, blocked: Schema.NullOr(Schema.String) });
@@ -44,7 +50,7 @@ export const definePost = (deps: {
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of posts to make.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
   const CHECK = defineStep({
     name: 'Check style', runs: 'classification', at,
-    description: 'Checks the length of any suggested title before Jev judges the reply. Sends every failing draft back with reasons.',
+    description: "Refuses a post for an agent's work in a settled discussion. Checks the length of any suggested title before Jev judges the reply. Sends every failing draft back with reasons.",
     success: Checked, reason: (c) => [c.verdict, ...c.reasons].join('; '),
   });
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
@@ -59,6 +65,12 @@ export const definePost = (deps: {
   /** Judges a reply once: a verdict recorded before stands, and one posted or refused already is not judged. */
   const check = (id: string) => Effect.gen(function* () {
     const post = yield* store.post({ id, now: now() });
+    // Nothing for an agent's work is posted in a settled discussion; one tried already is left to Post to find.
+    if (AGENTS_WORK.has(post.purpose) && post.thereBefore === null && Option.isNone(post.posted) && post.refused === null &&
+        store.settlements.isInSettledDiscussion(post.event.key) && !(yield* store.images.hasDeliveredPart(id))) {
+      yield* store.recordRefused({ id, why: IN_SETTLED_DISCUSSION });
+      return { verdict: 'not posted' as const, reasons: [IN_SETTLED_DISCUSSION], by: 'its discussion is settled' };
+    }
     if (post.fixed !== null) return { verdict: 'passes' as const, reasons: [], by: post.fixed };
     // Check before judging a new draft. After a send attempt, Post must look for a lost receipt before refusing a retry.
     const { event } = post;
@@ -98,7 +110,7 @@ export const definePost = (deps: {
     // An acknowledgement, progress update or delay notice leaves the request open.
     // Cleanup failures never retry a confirmed post. Find also checks after restarts.
     const failed: string[] = [];
-    if (post.purpose === 'reply' && post.event.kind === 'comment' && source.clearReceived) {
+    if ((post.purpose === 'reply' || post.purpose === 'settled') && post.event.kind === 'comment' && source.clearReceived) {
       const cleared = yield* Effect.result(Effect.gen(() => source.clearReceived!(post.event)));
       if (cleared._tag === 'Failure') failed.push('👀: ' + cleared.failure.plain);
     }
@@ -119,7 +131,7 @@ export const definePost = (deps: {
       { from: PICK.name, to: CHECK.name, when: 'a post picked' },
       { from: PICK.name, to: RUN_ENDS, when: 'none left to make' },
       { from: CHECK.name, to: POST.name, when: 'it passes the style guide' },
-      { from: CHECK.name, to: RUN_ENDS, when: 'its approval is no longer authorized or Deliver comments returns a failed draft to its assigned agent' },
+      { from: CHECK.name, to: RUN_ENDS, when: 'its approval is no longer authorized, its discussion is settled, or Deliver comments returns a failed draft to its assigned agent' },
       { from: POST.name, to: NOTICES.name, when: 'it is posted, or was already' },
       { from: POST.name, to: RUN_ENDS, when: 'it was refused' },
       { from: NOTICES.name, to: RUN_ENDS, when: 'always' },

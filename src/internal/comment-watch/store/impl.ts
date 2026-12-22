@@ -480,6 +480,7 @@ export class SqliteCommentStore implements ICommentStore {
         JOIN comment_posts d ON d.id = ?1 WHERE s.verdict = 'sent back' AND p.key = d.key AND p.purpose = d.purpose
           AND (SELECT u.covers FROM comment_updates u WHERE u.id = p.id) IS (SELECT u.covers FROM comment_updates u WHERE u.id = d.id)`),
       undelivered: db.query<{ key: string; source: string }, [string, string | null]>(`SELECT key, source FROM comments c WHERE target_key = ? AND found = 'queued' AND delivery IS ? AND ${DELIVERABLE} ORDER BY found_at, rowid`),
+      toSettled: db.query<null, [string, string]>(`UPDATE comments SET found = 'settled' WHERE key = ? AND found = 'queued' AND delivery = ?`),
       inDelivery: db.query<{ key: string }, [string, string]>(`UPDATE comments SET delivery = ? WHERE key = ? AND found = 'queued' AND delivery IS NULL RETURNING key`),
       prepare: db.query<null, [string, string, string, number]>('INSERT INTO comment_deliveries (id, target_key, target, prepared_at) VALUES (?, ?, ?, ?)'),
       untoldOne: db.query<{ id: string }, [string]>('SELECT id FROM comment_deliveries WHERE id = ? AND told_at IS NULL'),
@@ -598,6 +599,8 @@ export class SqliteCommentStore implements ICommentStore {
     const receipts = new Map<string, CommentRead>();
     const result = yield* this.attempt('take a listing', () => this.db.transaction(() => {
       const taken: string[] = [];
+      // Taken first: a comment read in the same listing as a COMPLETE is in a settled discussion.
+      for (const signal of listing.settles) this.settlements.capture({ source, signal, at });
       for (const { event, ...listed } of listing.events) {
         if (this.sql.known.get(event.key) !== null) continue;
         // Approval and rejection have distinct event keys. Under this IMMEDIATE transaction the first
@@ -632,11 +635,12 @@ export class SqliteCommentStore implements ICommentStore {
         }
         if (row !== null && found === 'settled') {
           // The watch answers it itself, then has its discussion settled again once that reply is posted (`recordPosted`).
+          // Explicit feedback still reaches skill refinement; there is no plan left to refine.
           this.settlements.place({ key: row.key, source, conversation: listed.conversation });
-          this.keepPost({ key: row.key, purpose: 'settled', text: asAgents({ text: SETTLED_REPLY, opening: event.opening, tag: tag ?? '' }), at });
+          this.keepSettledReply({ event, tag: tag ?? '', at });
+          this.feedback.capture({ event, at, explicitOnly: true });
         }
       }
-      for (const signal of listing.settles) this.settlements.capture({ source, signal, at });
       const kept = this.kept(source);
       if (pickup?.id) {
         // A focused read can observe a later post while its neighbours are still hidden. Only a
@@ -762,6 +766,14 @@ export class SqliteCommentStore implements ICommentStore {
 
   *undelivered(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError> {
     return yield* this.attempt('read what to deliver', () => this.sql.undelivered.all(target, delivery ?? null).map((r) => ({ source: r.source, event: decodeEvent(this.held.read(heldEvent(r.key))) })));
+  }
+
+  *answerSettled({ event, delivery, tag, at }: Parameters<ICommentStore['answerSettled']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
+    return yield* this.attempt('answer a comment in a settled discussion', () => this.db.transaction(() => {
+      if (this.sql.toSettled.run(event.key, delivery).changes !== 1) return false;
+      this.keepSettledReply({ event, tag, at });
+      return true;
+    }).immediate());
   }
 
   *sentBack(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError> {
@@ -1168,6 +1180,11 @@ export class SqliteCommentStore implements ICommentStore {
     return { id: keyOf({ of: post, id: `title\n${threadTitle}` }), maybeCount };
   }
 
+  /** Keeps the watch's fixed reply to a comment in a settled discussion. */
+  private keepSettledReply({ event, tag, at }: { readonly event: Pick<SourceEvent, 'key' | 'opening'>; readonly tag: string; readonly at: number }) {
+    this.keepPost({ key: event.key, purpose: 'settled', text: asAgents({ text: SETTLED_REPLY, opening: event.opening, tag }), at });
+  }
+
   private keepPost(input: KeptPost): string {
     const { key, purpose, text, at, threadTitle } = input;
     const { id, maybeCount } = this.postFor(input);
@@ -1219,7 +1236,8 @@ export class SqliteCommentStore implements ICommentStore {
         this.sql.posted.run(input.at, input.post, input.url, input.id);
         if (row?.purpose === 'settled') this.settlements.settleAgain({ key: row.key, source: row.source, at: input.at });
       }).immediate();
-      if (row?.purpose === 'reply' || row?.purpose === 'edit') {
+      // A comment answered as settled only after it was found queued (`answerSettled`) has its words held too.
+      if (row?.purpose === 'reply' || row?.purpose === 'edit' || row?.purpose === 'settled') {
         this.held.remove(heldEvent(row.key));
         for (const notice of this.sql.closeNotice.all(row.key)) this.held.remove(heldPost(notice.id));
       }

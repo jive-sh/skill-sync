@@ -14,9 +14,10 @@ import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
 import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
 import { keyOf } from '../key';
 import { acknowledgementLine, SETTLED_REPLY } from '../protocol';
+import { IN_SETTLED_DISCUSSION } from './post';
 import { handOver } from '../replies';
 import { watchDatabase, watchHeld } from '../paths';
-import { experimentVariants, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
+import { experimentVariants, FIND_EVERY_SECONDS, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
 import { WriterError, type InferenceSubscription } from '../../writer/interface';
 import { liveWriters } from '../../writer/live';
 import { selectWriter, type WriterSelection } from '../../writer/selection';
@@ -1786,6 +1787,105 @@ for (const { name, make } of PLACES) {
     expect(rows(folder, 'SELECT COUNT(*) AS n FROM comment_settle_signals')).toEqual([{ n: 2 }]);
     // The watch's own words: no agent, no style check, no footer.
     expect(t3.woken).toHaveLength(1);
+    expect(writer.requests).toEqual([]);
+  }, 60_000);
+
+  /** A watch on a fresh place, read once, so what is written next is new. */
+  const watched = async (input: { readonly writer?: FakeWriter } = {}) => {
+    const place = make();
+    const folder = folderFor();
+    const t3 = new FakeT3();
+    const refinement = refinementIntake(path.join(folder, 'refinement'));
+    const watch = await watchOn({ folder, sources: [place.source()], told: t3, handOverFeedback: refinement.handOver, ...input });
+    await find(folder, watch);
+    place.later();
+    return { place, folder, t3, refinement, watch };
+  };
+  const settledReplies = (place: Place) => place.holding(SETTLED_REPLY);
+
+  test(`${name}: a comment read in the same pass as the COMPLETE reaches no agent, and gets the fixed reply once the discussion is settled`, async () => {
+    const { place, folder, t3, watch } = await watched();
+    place.comment('make a logo');
+    place.post('make a logo', 'clanker COMPLETE');
+    await find(folder, watch);
+    expect(t3.woken).toEqual([]);
+    expect(rows(folder, 'SELECT found FROM comments')).toEqual([{ found: 'settled' }]);
+    // The reply waits for the discussion to be settled, so it cannot hold that up.
+    await post(watch);
+    expect(settledReplies(place)).toEqual([]);
+    await settleAll(folder, watch);
+    ahead += FIND_EVERY_SECONDS + 1;
+    await post(watch);
+    expect(settledReplies(place)).toEqual([`🤖: ${SETTLED_REPLY}`]);
+    await settleAll(folder, watch);
+    expect(rows(folder, 'SELECT said, settled FROM comment_settle_signals ORDER BY rowid')).toEqual([
+      { said: 'clanker COMPLETE', settled: 1 }, { said: 'a comment after the discussion was settled', settled: 0 },
+    ]);
+    expect(t3.woken).toEqual([]);
+  }, 60_000);
+
+  test(`${name}: a comment whose discussion is settled before its delivery is told reaches no agent, and gets the fixed reply`, async () => {
+    const { place, folder, t3, watch } = await watched();
+    t3.faults.push('down');
+    place.comment('make a logo');
+    await find(folder, watch);
+    expect(t3.woken).toEqual([]);
+    expect(rows(folder, "SELECT COUNT(*) AS n FROM comment_deliveries WHERE told_at IS NULL")).toEqual([{ n: 1 }]);
+    place.later();
+    place.post('make a logo', 'clanker COMPLETE');
+    await find(folder, watch);
+    // A turn later, as the delivery T3 did not take is told again.
+    ahead += FIND_EVERY_SECONDS + 1;
+    await deliver(watch);
+    expect(t3.woken).toEqual([]);
+    expect(rows(folder, 'SELECT found FROM comments')).toEqual([{ found: 'settled' }]);
+    await settleAll(folder, watch);
+    ahead += FIND_EVERY_SECONDS + 1;
+    await post(watch);
+    await deliver(watch);
+    expect(t3.woken).toEqual([]);
+    expect(settledReplies(place)).toEqual([`🤖: ${SETTLED_REPLY}`]);
+  }, 60_000);
+
+  test(`${name}: an agent's reply handed over after its discussion was settled is not posted, and the agent is told why`, async () => {
+    const { place, folder, t3, watch } = await watched();
+    place.comment('make a logo');
+    await find(folder, watch);
+    expect(t3.woken).toHaveLength(1);
+    place.later();
+    place.post('make a logo', 'clanker COMPLETE');
+    await find(folder, watch);
+    await settleAll(folder, watch);
+    // The agent has not answered, yet it is not asked again: nothing it says would be posted.
+    ahead += 3600;
+    await find(folder, watch);
+    await watch.remind();
+    await idle(watch, 'Request missing replies');
+    await deliver(watch);
+    expect(t3.woken).toHaveLength(1);
+    expect(await give(watch, keyOfComment(t3), ANSWER)).toEqual({ refused: IN_SETTLED_DISCUSSION });
+    expect(place.holding(ANSWER.slice(2))).toEqual([]);
+  }, 60_000);
+
+  test(`${name}: FEEDBACK in a settled discussion still reaches skill refinement, and gets the fixed reply`, async () => {
+    const writer = new FakeWriter();
+    const { place, folder, t3, refinement, watch } = await watched({ writer });
+    place.comment('make a logo');
+    place.post('make a logo', 'clanker COMPLETE');
+    await find(folder, watch);
+    await settleAll(folder, watch);
+    place.later();
+    place.reply('make a logo', 'FEEDBACK: always link the failing run');
+    await find(folder, watch);
+    await watch.handOverFeedback();
+    await idle(watch, 'Hand over feedback');
+    expect(await refinement.items()).toEqual([{ id: expect.stringMatching(/-explicit-feedback-[0-9a-f]{24}$/), text: 'always link the failing run' }]);
+    // The fixed reply held while its discussion was being settled is tried again a turn later.
+    ahead += FIND_EVERY_SECONDS + 1;
+    await post(watch);
+    await post(watch);
+    expect(settledReplies(place)).toHaveLength(2);
+    expect(t3.woken).toEqual([]);
     expect(writer.requests).toEqual([]);
   }, 60_000);
 }

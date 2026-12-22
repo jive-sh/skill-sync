@@ -42,6 +42,9 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return yield* refused(`it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be`);
 
     if (post.mayHaveJustLanded) return held('it was tried a moment ago, and its conversation may not show it yet');
+    // The discussion is settled first, so a reply made meanwhile can't hold that up (a Discord thread is deleted only as a
+    // person left it); a reply that reopens it then has it settled again.
+    if (post.purpose === 'settled' && store.settlements.isSettling(post.event.key)) return held('its discussion is being settled first');
     const line = post.event.acknowledgementLine;
     const hidden = post.purpose === 'acknowledgement' ? line : null;
     const images = yield* store.images.load(id, post.event.key);

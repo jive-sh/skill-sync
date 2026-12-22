@@ -134,8 +134,15 @@ export interface ISettlements {
   get(key: string, now?: number): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError>;
   /** The outcome of the signal that settled the discussion, excluding this signal's own pending work; none where none did. */
   settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
-  /** Whether a source's discussion is settled, its source's change begun at least. Runs inside the transaction that takes a listing. */
+  /**
+   * Whether a source's discussion is settled: a person's signal settled it, or was taken and is not acted on yet, since a
+   * signal always wins. Runs inside the transaction that takes a listing, after its signals are taken.
+   */
   isSettled(input: { readonly source: string; readonly discussion: string }): boolean;
+  /** Whether the discussion of the event found as `key` is settled, as `isSettled` says. */
+  isInSettledDiscussion(key: string): boolean;
+  /** Whether the discussion of the event found as `key` has a signal to settle it that is not acted on yet. */
+  isSettling(key: string): boolean;
   /**
    * After the watch's fixed reply to a comment in a settled discussion was posted, keeps a signal to settle that discussion
    * again, once per comment, from what its settlement was given. Runs inside the transaction that records the post.
@@ -245,6 +252,11 @@ export interface ICommentStore {
   toDeliver(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** A target's queued events in no delivery yet, oldest first, with the source each is from. An approval whose acknowledgement was refused is in none. */
   undelivered(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError>;
+  /**
+   * A queued comment whose discussion was settled after it was found, in `delivery`, which is not told yet: the watch answers
+   * it with its fixed reply instead of an agent, as if it had been found then. Once: whether it was answered so now.
+   */
+  answerSettled(input: { readonly event: Pick<SourceEvent, 'key' | 'opening'>; readonly delivery: string; readonly tag: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
   /** A target's drafts sent back and in no delivery yet, oldest first. */
   sentBack(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError>;
   /** Original events behind a prepared delivery, including redrafts and worker recovery. */

@@ -14,6 +14,17 @@ const targetOf = Schema.decodeUnknownSync(Schema.fromJsonString(Target));
 export const SETTLED_AGAIN = 'a comment after the discussion was settled';
 
 /**
+ * Whether signal `s` makes its discussion settled: it settled it, or it was taken and is not acted on yet. A person's signal
+ * always wins, so from the moment it is taken nothing more in the discussion goes to an agent; only a source's refusal, which
+ * finishes it unsettled, leaves the discussion open.
+ */
+const SETTLING = 's.again = 0 AND (s.settled = 1 OR s.finished_at IS NULL)';
+
+/** Whether the discussion of the comment whose key is `key` (an SQL expression) is settled, as `SETTLING` says. */
+export const inSettledDiscussion = (key: string) => `EXISTS (SELECT 1 FROM comment_event_conversations e
+  JOIN comment_settle_signals s ON s.source = e.source AND s.discussion = e.conversation WHERE e.key = ${key} AND ${SETTLING})`;
+
+/**
  * Each settle signal a source gave, once, with what became of it, and the conversation each event found is in. A discussion
  * is settled by one signal at most: the database holds that, whatever runs or retries. A signal to settle it again, after the
  * watch answered a comment there, has its source settle it once more and never counts as its settlement.
@@ -51,7 +62,10 @@ export class SqliteSettlements implements ISettlements {
       get: db.query<SignalRow, [string, number]>(`SELECT ${columns}, again FROM comment_settle_signals WHERE key = ? AND finished_at IS NULL AND (resume_at IS NULL OR resume_at <= ?)`),
       settledBy: db.query<{ outcome: string }, [string, string, string]>(`SELECT outcome FROM comment_settle_signals
         WHERE source = ? AND discussion = ? AND (key <> ? OR finished_at IS NOT NULL) AND settled = 1`),
-      isSettled: db.query<{ key: string }, [string, string]>('SELECT key FROM comment_settle_signals WHERE source = ? AND discussion = ? AND settled = 1'),
+      isSettled: db.query<{ key: string }, [string, string]>(`SELECT key FROM comment_settle_signals s WHERE source = ? AND discussion = ? AND ${SETTLING}`),
+      inSettled: db.query<{ key: string }, [string]>(`SELECT 1 AS key WHERE ${inSettledDiscussion('?1')}`),
+      settling: db.query<{ key: string }, [string]>(`SELECT s.key FROM comment_event_conversations e JOIN comment_settle_signals s
+        ON s.source = e.source AND s.discussion = e.conversation WHERE e.key = ? AND s.again = 0 AND s.finished_at IS NULL`),
       // The discussion a comment is in is its conversation where it is settled whole: a thread, or a comment and its replies.
       again: db.query<null, [string, number, string, string]>(`INSERT INTO comment_settle_signals (${columns}, found_at, again)
         SELECT ?1, s.source, s.discussion, s.conversation, s.ref, s.target, s.url, '${SETTLED_AGAIN}', ?2, 1
@@ -76,6 +90,14 @@ export class SqliteSettlements implements ISettlements {
 
   isSettled({ source, discussion }: Parameters<ISettlements['isSettled']>[0]): boolean {
     return this.sql.isSettled.get(source, discussion) !== null;
+  }
+
+  isInSettledDiscussion(key: string): boolean {
+    return this.sql.inSettled.get(key) !== null;
+  }
+
+  isSettling(key: string): boolean {
+    return this.sql.settling.get(key) !== null;
   }
 
   settleAgain({ key, source, at }: Parameters<ISettlements['settleAgain']>[0]) {

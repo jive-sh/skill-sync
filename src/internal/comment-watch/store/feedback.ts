@@ -41,12 +41,13 @@ export class SqliteFeedback implements IFeedback {
 
   /**
    * In the transaction that takes the event: a comment that gives feedback explicitly is kept as that, whatever else it says;
-   * one that answers a pending plan is kept as a plan refinement, for Find lesson. Nothing else is kept.
+   * one that answers a pending plan is kept as a plan refinement, for Find lesson, unless only explicit feedback is kept (a
+   * comment in a settled discussion). Nothing else is kept.
    */
-  capture({ event, at }: { readonly event: SourceEvent; readonly at: number }) {
+  capture({ event, at, explicitOnly = false }: { readonly event: SourceEvent; readonly at: number; readonly explicitOnly?: boolean }) {
     if (!isOrderKind(event.kind)) return;
     const given = event.explicitFeedback !== undefined ? { kind: 'explicit' as const, feedback: event.explicitFeedback }
-      : event.pendingPlan !== undefined ? { kind: 'plan refinement' as const, comment: event.text, plan: event.pendingPlan }
+      : event.pendingPlan !== undefined && !explicitOnly ? { kind: 'plan refinement' as const, comment: event.text, plan: event.pendingPlan }
       : null;
     if (given === null) return;
     // Written before its row is committed: a row without its words could not be handed over.

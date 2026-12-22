@@ -1,6 +1,7 @@
 import { APPROVAL_REMINDERS, NAMED_SLACK } from '../approval-reminders';
 import { ACTIVE_POST } from './posts';
 import { CURRENT_REDRAFT, REPORT_ALLOWED } from './redrafts';
+import { inSettledDiscussion } from './settlements';
 
 /** A receipt starts a wait. Only a new report, a delivered correction or another delivered reminder resets it. */
 export const REMINDER_INTERVAL_SECONDS = 10 * 60;
@@ -40,7 +41,8 @@ const UNANSWERED = `SELECT c.key, COALESCE(d.told_at, h.dispatched_at) AS since
 /**
  * The same query drives discovery, the transactional enqueue and the check immediately before Tell. An active draft
  * belongs to Post reply. A rejected one belongs to Deliver until it tells the agent. After that, silence is retryable
- * even on older databases where no draft file or experiment run survives.
+ * even on older databases where no draft file or experiment run survives. Nothing in a settled discussion waits: no reply
+ * of an agent's is posted there.
  */
 const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDERS})
   SELECT c.key, c.source, c.target_key, c.delivery AS original, request.since AS reported,
@@ -51,7 +53,7 @@ const WAITING = `WITH candidates AS (${UNANSWERED} UNION ALL ${APPROVAL_REMINDER
       COALESCE((SELECT MAX(d.told_at) FROM comment_reminders r JOIN comment_deliveries d ON d.id = r.delivery
         WHERE r.key = c.key AND r.cancelled_at IS NULL),0)) AS since
   FROM candidates request JOIN comments c ON c.key = request.key
-  WHERE ${REPORT_ALLOWED}
+  WHERE ${REPORT_ALLOWED} AND NOT ${inSettledDiscussion('c.key')}
     AND (SELECT n.kind FROM comments n WHERE n.source = c.source AND n.ref = c.ref AND n.found = 'queued'
       ORDER BY n.rowid DESC LIMIT 1) <> 'plan rejected'
     AND NOT EXISTS (SELECT 1 FROM comment_posts p JOIN comment_post_styles s ON s.id = p.id

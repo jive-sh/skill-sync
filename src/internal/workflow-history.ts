@@ -68,7 +68,7 @@ const recordsOf = (input: Pick<Source, 'file' | 'declaration' | 'asOf'>) => Effe
   // A task made for a run has no earlier run to requeue it. A queue head can have thousands of admissions.
   if (!input.declaration.picksQueueHead || !rows.length) return rows;
   const admissions = yield* execute(pipe(
-    Query.select({ id: notes.id, task: notes.task, at: notes.at }), Query.from(tasks),
+    Query.select({ id: notes.id, task: tasks.id, at: notes.at }), Query.from(tasks),
     Query.innerJoin(notes, Query.eq(notes.task, tasks.id)),
     Query.where(Query.and(Query.eq(tasks.workflow, input.declaration.name), admissionNote)),
     Query.orderBy(notes.at),

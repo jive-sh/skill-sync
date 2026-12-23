@@ -151,6 +151,34 @@ test('the activity view reads independent queues and runs without exporting the 
   }
 }, 30000);
 
+test('a week of scans and repeated deliveries fit the hub deadline, including the combined view', async () => {
+  const folder = folderFor();
+  const { platform } = await watchOn({ folder, told: new FakeT3(), sources: [docPlace().source()] });
+  await Effect.runPromise(platform.tasks.taskSummaries({ workflow: 'Find comments' }));
+  const db = new Database(watchDatabase(folder));
+  try {
+    // One scan every 30 seconds. One busy target keeps its task ID across thousands of deliveries.
+    db.exec(`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<16800)
+      INSERT INTO step_runs (workflow, run, step, agent, started, ended, beat, outcome)
+        SELECT 'Find comments', 'scan-'||i, 'Find', 0, unixepoch()-30*i, unixepoch()-30*i+1, unixepoch()-30*i+1, 'success' FROM n;
+      INSERT INTO tasks (workflow,item,item_key,created_at) VALUES ('Deliver comments','repeat','repeat',unixepoch()-500000);
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<3000)
+      INSERT INTO task_notes (task, at, kind, why)
+        SELECT id, unixepoch()-300100+100*i, 'queued', 'delivery' FROM n, tasks WHERE item='repeat';
+      INSERT INTO step_runs (workflow, run, step, subject, agent, started, ended, beat, outcome)
+        SELECT 'Deliver comments', 'delivery-'||id, 'Pick', 'repeat', 0, at+2, at+3, at+3, 'success' FROM task_notes WHERE why='delivery';
+    `);
+  } finally { db.close(); }
+  const directory = workflowDirectory('test', [{ platform, events: [] }]);
+  const start = performance.now();
+  const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'week', workflow: 'Comment watch' }))!;
+  expect(performance.now() - start).toBeLessThan(25_000);
+  const steps = JSON.parse(frame).runtime.steps;
+  expect(steps['Find comments'].windows[168].completed).toBe(16800);
+  expect(steps['Deliver comments'].windows[168]).toMatchObject({ completed: 3000, wait: { p50: 2000, p99: 2000 } });
+}, 45_000);
+
 test('an empty pick adds no task and a lapsed block or a run standing down keeps the original queue time', async () => {
   const folder = folderFor();
   const watch = await watchOn({ folder, told: new FakeT3(), sources: [docPlace().source()] });

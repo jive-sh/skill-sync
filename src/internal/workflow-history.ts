@@ -1,6 +1,6 @@
 import { isMadeOfWorkflows, queueOrder, RUN_ENDS, type WorkflowDeclaration, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, pipe } from 'effect';
-import { Column, Function, Query, Table } from 'effect-qb';
+import { Column, Query, Table } from 'effect-qb';
 import {
   activityRuntime, type ActivityAttempt, type ActivityCompletion, type ActivityHistory, type ActivityRuntime,
   type ActivityWorkflow,
@@ -22,17 +22,12 @@ const notes = Table.make('task_notes', {
   why: Column.text(),
 });
 
-/** Queue admissions, including tasks that returned after a failed try. An earlier run never uses today's queue timestamp. */
-const entry = Query.scalar(pipe(
-  Query.select({ value: notes.at }), Query.from(notes),
-  Query.where(Query.and(Query.eq(notes.task, tasks.id), Query.lte(notes.at, steps.started), Query.or(
-    // Match the local platform's ENTERS_THE_QUEUE, including pre-upgrade notes. A lapsed block keeps its place.
-    Query.in(notes.kind, 'queued', 'listed again', 'needs an agent', 'reopened', 'new input', 'resumed', 'released', 'removed'),
-    Query.and(Query.eq(notes.kind, 'unblocked'), Query.neq(notes.why, 'something new since its last failed try')),
-    Query.and(Query.eq(notes.kind, 'outcome'), Query.neq(notes.why, 'stood down')),
-  ))),
-  Query.orderBy(notes.id, 'desc'), Query.limit(1),
-));
+// Match the local platform's ENTERS_THE_QUEUE, including pre-upgrade notes. A lapsed block keeps its place.
+const admissionNote = Query.or(
+  Query.in(notes.kind, 'queued', 'listed again', 'needs an agent', 'reopened', 'new input', 'resumed', 'released', 'removed'),
+  Query.and(Query.eq(notes.kind, 'unblocked'), Query.neq(notes.why, 'something new since its last failed try')),
+  Query.and(Query.eq(notes.kind, 'outcome'), Query.neq(notes.why, 'stood down')),
+);
 
 interface RecordedStep {
   readonly id: number;
@@ -53,7 +48,7 @@ const recordsOf = (input: Pick<Source, 'file' | 'declaration' | 'asOf'>) => Effe
   const rows: readonly RecordedStep[] = yield* execute(pipe(
     Query.select({
       id: steps.id, run: steps.run, step: steps.step, started: steps.started, ended: steps.ended, cpu: steps.cpu_seconds,
-      task: tasks.id, entered: Function.coalesce(entry, tasks.created_at), outcome: steps.outcome,
+      task: tasks.id, entered: tasks.created_at, outcome: steps.outcome,
     }),
     Query.from(steps),
     Query.leftJoin(tasks, Query.and(Query.eq(tasks.workflow, steps.workflow),
@@ -62,14 +57,33 @@ const recordsOf = (input: Pick<Source, 'file' | 'declaration' | 'asOf'>) => Effe
       Query.eq(steps.workflow, input.declaration.name),
       Query.or(Query.isNull(steps.scope), Query.notIn(steps.scope, 'nothing', 'none due')),
       Query.or(Query.isNull(steps.waiting), Query.isNotNull(steps.subject)),
-      Query.exists(pipe(Query.select({ id: recent.id }), Query.from(recent), Query.where(Query.and(
-        Query.eq(recent.run, steps.run), Query.eq(recent.workflow, steps.workflow),
+      // Materialize the recent run IDs once. A correlated lookup scans the workflow for every step in SQLite.
+      Query.inSubquery(steps.run, pipe(Query.select({ value: recent.run }), Query.from(recent), Query.where(Query.and(
+        Query.eq(recent.workflow, input.declaration.name),
         Query.or(Query.isNull(recent.ended), Query.gte(recent.ended, input.asOf / 1000 - 7 * 86400)),
       )))),
     )),
-    Query.orderBy(steps.id),
+    Query.orderBy(steps.started), Query.orderBy(steps.id),
   ));
-  return rows;
+  // A task made for a run has no earlier run to requeue it. A queue head can have thousands of admissions.
+  if (!input.declaration.picksQueueHead || !rows.length) return rows;
+  const admissions = yield* execute(pipe(
+    Query.select({ id: notes.id, task: notes.task, at: notes.at }), Query.from(tasks),
+    Query.innerJoin(notes, Query.eq(notes.task, tasks.id)),
+    Query.where(Query.and(Query.eq(tasks.workflow, input.declaration.name), admissionNote)),
+    Query.orderBy(notes.at),
+  ));
+  // Walk both series once. At each start use the newest note ID already written for that task, even after a clock change.
+  const latest = new Map<number, { readonly id: number; readonly at: number }>();
+  let next = 0;
+  return rows.map(row => {
+    while (next < admissions.length && admissions[next]!.at <= row.started) {
+      const note = admissions[next++]!;
+      if ((latest.get(note.task)?.id ?? -1) < note.id) latest.set(note.task, note);
+    }
+    const entry = row.task === null ? undefined : latest.get(row.task);
+    return entry === undefined ? row : { ...row, entered: entry.at };
+  });
 }));
 
 const millis = (seconds: number) => Math.round(seconds * 1000);

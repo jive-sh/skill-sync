@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { Data, Effect, Schedule, Stdio, Stream, pipe } from "effect";
+import { homedir } from "node:os";
+import { Data, Effect, Option, Schedule, Stdio, Stream, pipe } from "effect";
 import { Cli, upgrade } from "jive-abstract-library";
 import { name, version } from "../../package.json";
 import { detectFolders } from "./agents";
@@ -12,6 +13,7 @@ import type { ListedSkill } from "./wire";
 import { pageOfLink } from "./comment-watch/source/confluence-page/settings";
 import { channelOfLink } from "./comment-watch/source/discord-channel/settings";
 import { gitHubProjectsWatch } from "./comment-watch/source/github-projects/settings";
+import { googleLogin } from "./comment-watch/source/google-doc/oauth";
 import { jiraWatch } from "./comment-watch/source/jira/settings";
 import { linearWatch } from "./comment-watch/source/linear/settings";
 import type { TicketKind } from "./comment-watch/source/ticket-watch";
@@ -70,6 +72,25 @@ export const skillSync = Cli.make("skill-sync", {
         Effect.andThen(Effect.sync(() => openBrowser(url))),
       ) }));
       yield* Effect.log(`Signed in. ${machine} is syncing; choose what syncs at ${DASHBOARD}`);
+    },
+  }),
+
+  "google-login": Cli.command({
+    description: "sign the Google Docs watch in on this machine using a Google desktop OAuth client",
+    flags: {
+      account: Cli.flag.string({ description: "the Google account's primary email address" }),
+      "client-file": Cli.flag.string({ description: "path to the downloaded desktop OAuth client JSON" }),
+    },
+    *run({ flags, args }) {
+      const clientFile = flags["client-file"];
+      if (Option.isNone(flags.account) || Option.isNone(clientFile) || args.length !== 0) {
+        return yield* new Cli.CliError({ message: "usage: skill-sync google-login --account <email> --client-file <path>", exitCode: 2 });
+      }
+      yield* googleLogin({
+        home: homedir(), account: flags.account.value, clientFile: clientFile.value,
+        show: (url) => Effect.log(`Open this private link in a browser on this computer within five minutes.\n${url}`),
+      });
+      yield* Effect.log(`Signed in to Google Docs as ${flags.account.value}. Watch settings are unchanged.`);
     },
   }),
 
@@ -351,6 +372,7 @@ export function runSkillSync() {
       DaemonFailed: report,
       SkillNotOnThisMachine: report,
       FeedbackNotRead: report,
+      GoogleLoginFailed: report,
       ReplyNotPosted: report,
       FlagNotChanged: report,
       UpgradeFailed: report,

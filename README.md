@@ -18,6 +18,7 @@ token.
 ```
 skill-sync login     sign this machine in with your passkey; the daemon starts syncing (--id <id>, required the first time, names it)
 skill-sync logout    revoke this machine's token and stop syncing
+skill-sync google-login --account <email> --client-file <path>  sign the Docs watch in separately on this computer
 skill-sync list      list the skills that sync, as the server holds them (needs a sign-in)
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
 skill-sync show <skill> print a synced skill's description and where its copies are on this machine
@@ -750,7 +751,7 @@ and the watch commands reload it. Check what is active with `skill-sync watching
         "kind": "google-doc",
         "document": "<the Doc's id>",
         "tabs": ["<a tab's id>"],
-        "tokenCommand": ["<a program>", "<its arguments>"]
+        "googleAccount": "reader@example.com"
       },
       {
         "kind": "github-pull-requests",
@@ -786,8 +787,10 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   Doc itself, so a new subtab is watched from the next read, with nothing to add here and no restart. An entry naming a tab
   that is not top-level watches nothing, and `skill-sync watching` says which top-level tab to list instead. Renaming or
   moving a tab changes nothing here.
-- **`tokenCommand`** prints a Google access token for the account the machine reads and posts as. It is run without a shell,
-  when a token is needed and again when Google refuses the one it gave. `quotaProject` (optional) is the Google Cloud project
+- **`googleAccount`** names the primary email address used to read and reply to comments. Sign in as described below.
+  Each Doc takes exactly one of `googleAccount` and `tokenCommand`. Existing commands such as
+  `"tokenCommand": ["gcloud", "auth", "print-access-token"]` still work. The daemon runs the command without a shell
+  when it needs an access token and again when Google refuses one. `quotaProject` (optional) is the Google Cloud project
   the Docs API counts the reads against. Removing the last watched Doc keeps its Google sign-in as the machine default
   under `commentWatch.google` unless a default is already configured.
 - **`repositories`** and **`authors`**: the open pull requests these people wrote there.
@@ -813,6 +816,31 @@ and the watch commands reload it. Check what is active with `skill-sync watching
   [Manage Messages](https://docs.discord.com/developers/resources/message#delete-message) allows it to delete other
   people’s messages there. Until a token is set, or while Discord refuses it, `skill-sync watching` says so on each
   channel and nothing else stops. Discord's limits are kept: an answer saying to wait is waited out before the next request.
+
+**Signing in to Google Docs.** The watch can refresh its own Google access while you are away, independently of
+your Google Cloud CLI session. One sign-in covers every Doc configured for that account on this computer.
+
+1. Use a [desktop OAuth client](https://developers.google.com/identity/protocols/oauth2/native-app) in a project with
+   the Google Docs and Drive APIs enabled. Download the client JSON and keep it private. For a long-running watch,
+   use an internal or production app. Google [expires these grants after seven days](https://developers.google.com/identity/protocols/oauth2#expiration)
+   for external apps in Testing.
+2. On the computer running the watch, run
+   `skill-sync google-login --account reader@example.com --client-file /path/to/client.json` with your primary Google
+   email and client file. Open the private link on that computer within five minutes. After consent, check the result
+   in the terminal. The command leaves the watch settings unchanged.
+3. Set `"googleAccount": "reader@example.com"` on each Doc that should use this account, replacing its `tokenCommand`.
+   Keep its document and tab IDs. Restart the daemon and check `skill-sync watching`.
+
+Google's permissions are broader than the watch list. The watch uses `openid` and `email` to verify your account,
+`documents` to read and reply in existing Docs, `drive.readonly` to list Docs, check permissions and verify deleted
+comments, and `drive.file` to upload, share and remove its own reply images. It requests no `cloud-platform` scope.
+When you switch OAuth clients, Google may hide the old client's private image metadata. The watch leaves images
+it cannot verify in place.
+
+The daemon keeps access tokens in memory. The sign-in command saves the client credentials and refresh token in an owner-only file
+under `~/.jive/` (`comment-watch-google-reader%40example.com.json` for this example). Keep that file private.
+If Google revokes the grant, run `skill-sync google-login` again for the same account. To revoke access yourself,
+remove the app in [Google Account connections](https://myaccount.google.com/connections).
 
 **Choosing who answers.** A harness is what answers comments. `commentWatch.harness` names one entry of `harnesses`, and that
 one answers every source, whatever its kind. A source has no harness or project of its own. There are two kinds:

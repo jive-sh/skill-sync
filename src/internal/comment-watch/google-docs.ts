@@ -6,6 +6,7 @@ import { googleDocsApi, readDoc } from './source/google-doc/impl';
 import { tabPaths } from './source/google-doc/doc';
 import { HttpApi } from './source/http-api';
 import { CommandSignIn } from './source/sign-in';
+import { GoogleOAuth } from './source/google-doc/oauth';
 
 const DRIVE = 'https://www.googleapis.com';
 const DrivePage = Schema.Struct({
@@ -55,8 +56,12 @@ export class GoogleDocs {
   private *connection(document?: string) {
     const settings = yield* readSettings(this.options.settingsFile);
     const account = googleSignIn(settings, document);
-    if (account === undefined) return yield* Effect.fail('set commentWatch.google.tokenCommand to select a Google sign-in');
+    if (account === undefined) return yield* Effect.fail('set commentWatch.google.googleAccount or commentWatch.google.tokenCommand to select a Google sign-in');
     const client = yield* HttpClient.HttpClient;
-    return { client, signIn: new CommandSignIn({ service: 'Google', command: account.tokenCommand, home: this.options.home }), ...account };
+    const home = this.options.home;
+    const signIn = 'googleAccount' in account
+      ? new GoogleOAuth({ account: account.googleAccount, home })
+      : new CommandSignIn({ service: 'Google', command: account.tokenCommand, home });
+    return { client, signIn, ...account };
   }
 }

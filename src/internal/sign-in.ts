@@ -2,7 +2,7 @@
 import { Effect, Result } from 'effect';
 import fs from 'node:fs';
 import { findCommand, runCommand } from './agents/command';
-import { SignInExpired } from './service-failures';
+import { type ServiceUnavailable, SignInExpired } from './service-failures';
 
 /** Shorter than any token's life, so a token is asked for again before it runs out. */
 const KEPT_MS = 10 * 60_000;
@@ -17,7 +17,7 @@ export const firstLineRedacted = (stderr: string): string =>
 
 export interface ISignIn {
   /** The access token: the kept one, or a new one when `fresh` or it is old. */
-  token(input: { readonly fresh: boolean }): Effect.fn.Return<string, SignInExpired>;
+  token(input: { readonly fresh: boolean }): Effect.fn.Return<string, SignInExpired | ServiceUnavailable>;
 }
 
 export class CommandSignIn implements ISignIn {

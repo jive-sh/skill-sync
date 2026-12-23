@@ -3,6 +3,7 @@ import { Effect, Schema, SchemaIssue } from 'effect';
 import { entryState, readState } from '../../watching';
 import type { ISourceKind } from '../kind';
 import { GoogleDocSource } from './impl';
+import { GoogleOAuth } from './oauth';
 import { GoogleDocSettings, googleSignIn, isGoogleDoc } from './settings';
 
 const decode = Schema.decodeUnknownEffect(GoogleDocSettings, { onExcessProperty: 'error' });
@@ -13,7 +14,11 @@ export const googleDocKind: ISourceKind = {
   decode: (raw) => Effect.mapError(decode(raw), (e) => formatIssue(e.issue)),
   places: (sources) => sources.filter(isGoogleDoc).flatMap((s) => [s.document, ...s.tabs.map((t) => `${s.document} ${t}`)]),
   sources: ({ settings, deps }) => settings.sources.filter(isGoogleDoc).map((s) =>
-    new GoogleDocSource({ ...s, tag: settings.tag }, { client: deps.client, signIn: deps.signIn({ service: 'Google Docs', command: s.tokenCommand }) })),
+    new GoogleDocSource({ ...s, tag: settings.tag }, {
+      client: deps.client, signIn: 'googleAccount' in s
+        ? new GoogleOAuth({ home: deps.home, account: s.googleAccount })
+        : deps.signIn({ service: 'Google Docs', command: s.tokenCommand }),
+    })),
   change: ({ settings, change }) => {
     if (change.kind !== 'doc' || !settings.sources.some((s) => isGoogleDoc(s) && s.document === change.document)) return settings;
     const sources = settings.sources.filter((s) => !isGoogleDoc(s) || s.document !== change.document);

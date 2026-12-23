@@ -1,10 +1,13 @@
 /** Each run checks one missing response. Deliver comments owns retries of the resulting request. */
+import { DELIVER_WORKFLOW, REMIND_WORKFLOW } from './names';
+import { activity, enqueue, onEvent, timer } from '../../workflow-activity';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Schema } from 'effect';
+import { REMINDER_INTERVAL_SECONDS } from '../store/reminders';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
 
-export const REMIND_WORKFLOW = 'Request missing replies';
+export { REMIND_WORKFLOW };
 const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String });
 
 export const defineRemind = (deps: {
@@ -41,7 +44,10 @@ export const defineRemind = (deps: {
   const workflow = defineWorkflow<typeof Outcome.Type>({
     at, item: 'comment', finishedWord: 'requested',
     description: 'Requests an immediate correction for a rejected draft or a missing report found in a thread. Follows up every ten minutes during silence.',
-    steps: () => [PICK, ASK],
+    steps: () => [
+      activity({ step: PICK, inputs: [timer(`After ${REMINDER_INTERVAL_SECONDS / 60} minutes of silence`), onEvent('discussion', 'draft rejected', 'missing report')], question: 'Is a reply overdue?' }),
+      activity({ step: ASK, effects: [enqueue(DELIVER_WORKFLOW)] }),
+    ],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'missing replies', items: yield* store.remindersDue(now(), sources) }], waits: [] };

@@ -4,10 +4,11 @@
   "type": "module",
   "dependencies": {
     "effect": "4.1.7",
-    "@jive-sh/workflow-platform": "2.5.0",
+    "@jive-sh/workflow-platform": "2.7.0",
     "jive-agentic-workflow-skill-refinement": "0.6.1"
   },
   "exports": {
+    "./activity": "./activity.ts",
     ".": {
       "types": "./index.d.ts",
       "import": "./index.js"

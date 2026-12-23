@@ -49,7 +49,9 @@ import { openCommentStore } from './store/impl';
 import { defineCommentWatch } from './workflow/comment-watch';
 import { DELIVER_WORKFLOW } from './workflow/deliver';
 import { FEEDBACK_WORKFLOW, handOverWith, type HandOverFeedback } from './workflow/feedback';
-import { FIND_WORKFLOW } from './workflow/find';
+import type { ActivityModel } from 'skill-sync-managed-runtime/activity';
+import { writerModels } from '../workflow-activity';
+import { FIND_EVERY_SECONDS, FIND_WORKFLOW } from './workflow/find';
 import { POST_WORKFLOW } from './workflow/post';
 import { REMIND_WORKFLOW } from './workflow/remind';
 import { PROGRESS_WORKFLOW } from './workflow/progress';
@@ -61,8 +63,7 @@ import { openWatchDatabase } from './watch-database';
 import { watchedPlace } from './watched';
 import type { Watching } from './watching';
 
-/** How often every source is read. */
-export const FIND_EVERY_SECONDS = 30;
+export { FIND_EVERY_SECONDS };
 /** Less than a turn, so each turn tries again. */
 const REST_SECONDS = FIND_EVERY_SECONDS - 5;
 /** How long `skill-sync reply` waits for its post to be made before it says it is still waiting. */
@@ -106,6 +107,7 @@ export const makeCommentWatch = async (input: {
   /** The inference subscriptions in their configured order, and what a step's record names as their model. */
   readonly writer: IWriter;
   readonly writerModel: string;
+  readonly preferences?: readonly ActivityModel[];
   /** Skill refinement's intake, which Hand over feedback gives each comment's feedback to. */
   readonly handOverFeedback: HandOverFeedback;
   readonly tag: string;
@@ -145,7 +147,7 @@ export const makeCommentWatch = async (input: {
   const resting = new Recent(REST_SECONDS);
   const onQueued = () => { void whileRunning(deliver).catch(said('what was found could not be delivered')); };
   const watch = defineCommentWatch({
-    platform, sources, store, jev, routes, tag, now, t3Project: input.t3Project, onQueued, writer, writerModel, handOver: input.handOverFeedback,
+    platform, sources, store, jev, routes, tag, now, t3Project: input.t3Project, onQueued, writer, writerModel, preferences: input.preferences, handOver: input.handOverFeedback,
     rests: (item) => { resting.mark({ item, now: now() }); },
     wake: (target) => { resting.forget(target); onQueued(); },
   });
@@ -365,7 +367,7 @@ export const startCommentWatch = async (input: {
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
     writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
-    writerModel: describeSubscriptions(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
+    writerModel: describeSubscriptions(subscriptions.success), preferences: writerModels(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
     harness: { name: comments.harness!, harnesses, home, ...(comments.slack && { slack: comments.slack }) }, t3Project,
     variants: experimentVariants({ folder, sources, claudeCommand: input.claudeCommand, account, agents }),
   });

@@ -2,14 +2,16 @@
  * REVIEW THREAD TITLE: one run a title suggested with a posted reply, on any source. The conversation's own source reads what
  * the suggestion is judged against and applies it or declines; which medium that is, this workflow never asks.
  */
+import { jev } from 'skill-sync-managed-runtime/activity';
+import { POST_WORKFLOW, TITLE_WORKFLOW } from './names';
+import { action, activity, enqueued } from '../../workflow-activity';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type OutsideServiceUnavailable, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import type { IJev, JevError } from '../../jev/interface';
 import type { ICommentSource, SourceFailure } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
-import { POST_WORKFLOW } from './post';
 
-export const TITLE_WORKFLOW = 'Review thread title';
+export { TITLE_WORKFLOW };
 const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String });
 /** What Check title decides when the suggestion is relevant and noticeably clearer. */
 const RENAME = 'rename';
@@ -103,7 +105,11 @@ export const defineThreadTitle = (deps: {
 
   const workflow = defineWorkflow<typeof Outcome.Type>({
     at, item: 'suggestion', finishedWord: 'reviewed', description: 'Checks optional thread titles independently of posting and settlement.',
-    steps: () => [pick, check, rename], fedBy: [POST_WORKFLOW], picksQueueHead: true,
+    steps: () => [
+      activity({ step: pick, inputs: [enqueued], question: 'Is a title waiting?' }),
+      activity({ step: check, classifiers: [jev], question: 'Is the suggestion clearer?' }),
+      activity({ step: rename, effects: [action('discussion', 'rename thread')] }),
+    ], fedBy: [POST_WORKFLOW], picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'suggested titles', items: yield* titles.pending() }], waits: [] };
     }), () => ({ lines: [], waits: [] })),

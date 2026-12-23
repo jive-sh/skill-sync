@@ -1,3 +1,4 @@
+import { action, activity, enqueue, enqueued, onEvent, timer } from '../workflow-activity';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Layer, Schema } from 'effect';
 import { z } from 'zod';
@@ -40,7 +41,10 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
     description: 'Verify the entire selection against the current review requests before scheduling any threads.', success: Schema.Void });
   const intake = defineWorkflow({
     at, item: null, description: 'Watch for pull requests from other authors awaiting review. Open one thread and prepare a brief per match.',
-    steps: () => [scan, select],
+    steps: () => [
+      activity({ step: scan, inputs: [timer(`On startup and every ${settings.watch.pollSeconds} seconds`)], effects: [enqueue(BRIEF)] }),
+      activity({ step: select, inputs: [onEvent('workflow', 'requestReviews')], effects: [enqueue(BRIEF)] }),
+    ],
     graph: () => [
       { from: RUN_STARTS, to: scan.name, when: 'poll due' },
       { from: RUN_STARTS, to: select.name, when: 'review selection submitted' },
@@ -63,7 +67,9 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
     description: 'Reuse or open the review thread, draft with the configured harness and verify eligibility and revision before posting.',
     success: Schema.String, reason: result => result });
   const brief = defineWorkflow({
-    at, item: null, description: 'Publish a review brief in its own thread.', fedBy: [PR_WATCH], steps: () => [publish],
+    at, item: null, description: 'Publish a review brief in its own thread.', fedBy: [PR_WATCH], steps: () => [
+      activity({ step: publish, inputs: [enqueued], effects: [action('discussion', 'create review thread'), action('discussion', 'publish brief')] }),
+    ],
     graph: () => [
       { from: RUN_STARTS, to: publish.name, when: 'eligible review' },
       { from: publish.name, to: RUN_ENDS, when: 'published or requires another scan' },

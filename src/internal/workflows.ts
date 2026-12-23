@@ -1,5 +1,6 @@
 import { inOrder, stepUsesAnAgent, type WorkflowDeclaration } from '@jive-sh/workflow-platform';
-import { Effect, Option, Result } from 'effect';
+import type { ActivityMeasurements, ActivityRuntime, ActivityWorkflow } from 'skill-sync-managed-runtime/activity';
+import { Effect, Option, Result, Schema } from 'effect';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { localPlatform } from './local-platform';
@@ -76,7 +77,7 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
     const encoded = Result.try(() => {
       const declarations = [...hosts.flatMap(({ platform }) => platform.steps.declaredWorkflows()), ...graphOnly()];
       const graphs = declarations.filter(d => !d.system).map(workflowGraph);
-      return JSON.stringify({ ...message, graphs } satisfies DaemonMessage);
+      return JSON.stringify({ ...message, graphs, workflowActivity: true } satisfies DaemonMessage);
     });
     return Result.isSuccess(encoded) && Buffer.byteLength(encoded.success) <= MAX_WORKFLOW_MESSAGE_BYTES
       ? encoded.success : JSON.stringify(message);
@@ -120,7 +121,49 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
     }
     return tasks.slice().sort((a, b) => b.since - a.since || b.id - a.id).slice(0, filter.limit).map(summary);
   };
-  return { catalog, catalogMessage, execute };
+  const activityMessage = async (input: unknown, graphOnly?: WorkflowHost['platform']) => {
+    if (!Schema.is(ActivityRequest)(input)) return;
+    const { id, workflow } = input;
+    const unavailable = JSON.stringify({ type: 'workflowActivityUnavailable', id } satisfies DaemonMessage);
+    const platforms = hosts.map(host => host.platform);
+    if (graphOnly) platforms.push(graphOnly);
+    const matches = platforms.flatMap(platform => platform.steps.declaredWorkflows()
+      .filter(d => !d.system && d.name === workflow).map(declaration => ({ platform, declaration })));
+    if (matches.length !== 1) return unavailable;
+    const { platform, declaration } = matches[0]!;
+    const result = await Effect.runPromiseExit(platform.activity(declaration));
+    if (result._tag === 'Failure') return unavailable;
+    return activityFrame({ id, ...result.value }) ?? unavailable;
+  };
+  return { catalog, catalogMessage, activityMessage, execute };
+}
+
+const ActivityRequest = Schema.Struct({
+  type: Schema.Literal('workflowActivityRequest'),
+  id: Schema.NonEmptyString.check(Schema.isMaxLength(256)),
+  workflow: Schema.NonEmptyString.check(Schema.isMaxLength(256)),
+});
+
+/** Cap only task details. Counts and historical distributions always describe all records. */
+export function activityFrame({ id, workflow, runtime }: { id: string; workflow: ActivityWorkflow; runtime: ActivityRuntime }) {
+  const encode = (runtime: ActivityRuntime) => JSON.stringify({ type: 'workflowActivity', id, workflow, runtime } satisfies DaemonMessage);
+  const full = encode(runtime);
+  if (Buffer.byteLength(full) <= MAX_WORKFLOW_MESSAGE_BYTES) return full;
+  for (const limit of [100, 25, 5, 1, 0]) {
+    const shorten = (value: ActivityMeasurements): ActivityMeasurements => ({
+      ...value,
+      ...(value.running && value.running.length > limit && { running: value.running.slice(0, limit), runningCount: value.runningCount ?? value.running.length }),
+      ...(value.queued && value.queued.length > limit && { queued: value.queued.slice(0, limit), queuedCount: value.queuedCount ?? value.queued.length }),
+    });
+    const group = (items: ActivityRuntime['steps']) =>
+      Object.fromEntries(Object.entries(items).map(([key, value]) => [key, shorten(value)]));
+    const frame = encode({
+      ...runtime, workflow: shorten(runtime.workflow), steps: group(runtime.steps), edges: group(runtime.edges),
+      ...(runtime.ends && { ends: group(runtime.ends) }),
+    });
+    if (Buffer.byteLength(frame) <= MAX_WORKFLOW_MESSAGE_BYTES) return frame;
+  }
+  return undefined;
 }
 
 /** Confine failures and local diagnostics to the daemon. Correlate replies on the same authenticated socket. */

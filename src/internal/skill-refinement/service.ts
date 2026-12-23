@@ -43,6 +43,7 @@ import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './wo
 import { CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
 import { Writer } from '../writer/interface';
 import { liveWriters } from '../writer/live';
+import { writerModels } from '../workflow-activity';
 import { describeSubscriptions, readInferenceSubscriptions, type InferenceSubscriptionSetting } from '../writer/subscriptions';
 import type { WriterSelection } from '../writer/selection';
 import { openToRead } from '../database';
@@ -86,7 +87,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
     jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, subscriptions: describeSubscriptions(config.subscriptions),
   });
-  const models = { jev: config.jevModel, writer: describeSubscriptions(config.subscriptions) };
+  const models = { jev: config.jevModel, writer: describeSubscriptions(config.subscriptions), preferences: writerModels(config.subscriptions) };
   const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models });
   const consolidation = defineSkillConsolidation({ platform, folders, configFingerprint, models, parts: maintenance.parts, system: draftSystem });
   const layer = pipe(

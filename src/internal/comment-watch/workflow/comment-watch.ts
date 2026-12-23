@@ -3,6 +3,8 @@
  * posting replies, settling verified plans, handing the feedback comments give to skill refinement, and asking for an hourly
  * check-in on each approved plan whose worker turn runs.
  */
+import type { ActivityModel } from 'skill-sync-managed-runtime/activity';
+import { activity, workflowActivity } from '../../workflow-activity';
 import type { WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Layer, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
@@ -25,6 +27,7 @@ export const defineCommentWatch = (deps: DispatchServices & {
   /** The inference subscriptions in their configured order, which every agent step of the watch runs on. */
   readonly writer: IWriter;
   readonly writerModel: string;
+  readonly preferences?: readonly ActivityModel[] | undefined;
   readonly handOver: HandOverFeedback;
   readonly wake: (target: string) => void;
   readonly rests: (item: string) => void;
@@ -39,7 +42,10 @@ export const defineCommentWatch = (deps: DispatchServices & {
   const progress = defineProgress(deps);
   const remind = defineRemind(deps);
   const { defineWorkflow, defineWorkflowStep, graphOfFeeds } = deps.platform.steps;
-  const parts = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW].map((name) => defineWorkflowStep(name));
+  const parts = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW].map((name) => {
+    const child = deps.platform.steps.declaredWorkflows().find(d => d.name === name)!;
+    return activity({ step: defineWorkflowStep(name), inputs: workflowActivity(child).inputs.filter(input => input.name !== 'event' || input.resource !== 'workflow.step') });
+  });
   defineWorkflow({
     at: import.meta.path, item: null, description: 'Finds the comments left for an agent in the places this machine watches, routes them to the assigned agent, requests missing replies until answered, posts the answers, hands the feedback they give to skill refinement, and posts an hourly check-in on each approved plan while its worker turn runs.',
     steps: () => parts,

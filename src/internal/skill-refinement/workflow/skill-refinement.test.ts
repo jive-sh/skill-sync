@@ -12,6 +12,7 @@ import { Writer, WriterError, type IWriter, type InferenceSubscription } from '.
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
+import { workflowDirectory } from '../../workflows';
 import { makeService } from '../service';
 import { AgentStep, SET_WORKFLOW_RUNS_SQL } from '@jive-sh/workflow-platform';
 import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
@@ -129,6 +130,32 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   expect(fs.existsSync(record)).toBe(true);
   // A moment for the run's end to be recorded after its last step.
   await Bun.sleep(1500);
+
+  const directory = workflowDirectory('test', [{ platform: service.platform, events: [] }]);
+  for (const workflow of [WORKFLOW, CONSOLIDATION]) {
+    const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'selected', workflow }))!;
+    expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(65_536);
+    expect(frame).not.toContain('reply-first');
+    expect(frame).not.toContain('.claude');
+    const snapshot = JSON.parse(frame);
+    expect(snapshot.type).toBe('workflowActivity');
+    expect(snapshot.workflow.id).toBe(workflow);
+    expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
+      kind: 'agent', models: [{ icon: 'anthropic', name: 'claude-opus-5-5' }],
+    }));
+    expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
+      kind: 'decision', models: [{ icon: 'typesafe', name: 'Jev', kind: 'classification' }],
+    }));
+    if (workflow === WORKFLOW) {
+      expect(snapshot.runtime.workflow.windows[1].completed).toBe(1);
+      expect(snapshot.runtime.steps.Draft.windows[1].time.total).toBeGreaterThanOrEqual(0);
+      expect(snapshot.runtime.steps.Draft.windows[1].usage).toBeNull();
+      expect(snapshot.runtime.workflow.windows[24].wait.total).toBeGreaterThanOrEqual(0);
+      expect(snapshot.runtime.workflow.windows[168].cpu.total).toBeGreaterThanOrEqual(0);
+      expect(snapshot.runtime.workflow.running).toEqual([]);
+      expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ from: 'Judge', to: 'Draft' }));
+    }
+  }
 
   const skill = fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), 'utf8');
   expect(skill).toContain(BETTER);

@@ -1,4 +1,5 @@
 /** ANSWER A SLACK HARNESS COMMAND: one run a command, which runs it on this machine's workflows and posts the result in its thread. */
+import { action, activity, emit, onEvent } from '../workflow-activity';
 import { A_STEP_FAILS, describeFailure, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Deferred, Effect, Option, pipe, Schema } from 'effect';
 import type { SlackApi } from '../slack/api';
@@ -45,7 +46,10 @@ export const defineCommandWorkflow = (deps: {
 
   const workflow = defineWorkflow({
     at, item: null, description: 'Runs a command the agent of a Slack harness posted in the harness’s channel, and answers it in the same thread.',
-    steps: () => [run, post],
+    steps: () => [
+      activity({ step: run, inputs: [onEvent('Slack channel', 'harness command posted')], effects: [emit('workflow', 'submitted event')] }),
+      activity({ step: post, effects: [action('Slack thread', 'post result')] }),
+    ],
     graph: () => [
       { from: RUN_STARTS, to: run.name, when: 'a command was posted' },
       { from: run.name, to: post.name, when: 'run' },

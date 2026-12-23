@@ -38,6 +38,8 @@
  * reads them from it each run. Jev classifies and judges; only Draft and A/B, which must write text, call a generative model,
  * except where TypeSafe cannot answer Jev's questions and a writer answers them instead (`jev/writer.ts`).
  */
+import { jev, type ActivityModel } from 'skill-sync-managed-runtime/activity';
+import { action, activity, enqueued, onEvent } from '../../workflow-activity';
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
@@ -56,6 +58,10 @@ import type { Intake } from '../feedback/intake';
 import { evalCasesFolder, retiredCasesFolder, runFolder, type WorkflowFolders } from '../paths';
 import { canRetryWithAlternate, retryAt, retryInput, writerHeldUntil, type Outcome as NotedOutcome } from './retry';
 
+export const installationEffects = [
+  action('synced skill', 'create'), action('synced skill', 'update'), action('synced skill', 'delete'),
+  action('synced example', 'write'), action('synced example', 'delete'), action('skill history', 'append'),
+];
 export const WORKFLOW = 'Skill refinement';
 /** What the workflow does, in a line: its definition's description and the dashboard's top level. */
 export const WORKFLOW_DESCRIPTION = 'Turns each feedback item into a tested change to the synced skills.';
@@ -84,7 +90,7 @@ export interface SkillRefinementDeps {
   readonly now: () => number;
   readonly writers?: WriterSelection | undefined;
   /** The models the agent steps run on, as the platform records them: Jev for the steps only Jev answers, the writer for the rest. */
-  readonly models: { readonly jev: string; readonly writer: string };
+  readonly models: { readonly jev: string; readonly writer: string; readonly preferences?: readonly ActivityModel[] };
 }
 
 const Classified = Schema.Struct({ skill: Schema.String, section: Schema.String, sectionConfidence: Schema.Finite, kind: Schema.String, kindConfidence: Schema.Finite, jevModel: Schema.String });
@@ -716,7 +722,17 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     // Draft, A/B and the Opus judge in Calibrate and Judge run on the writer; Classify, Choose examples and Install set Jev.
     model: deps.models.writer,
     description: WORKFLOW_DESCRIPTION,
-    steps: () => [PICK, CALIBRATE, CLASSIFY, DRAFT, CHOOSE, RETIRE, AB, JUDGE, INSTALL],
+    steps: () => [
+      activity({ step: PICK, inputs: [enqueued, onEvent('workflow', 'feedback')], question: 'Is feedback available?' }),
+      activity({ step: CALIBRATE, classifiers: [jev], question: 'Is the judge calibrated?' }),
+      activity({ step: CLASSIFY, classifiers: [jev] }),
+      activity({ step: DRAFT, models: deps.models.preferences ?? [], question: 'Which candidates apply?' }),
+      activity({ step: CHOOSE, classifiers: [jev], effects: [action('evaluation case', 'assign section')] }),
+      activity({ step: RETIRE, classifiers: [jev], effects: [action('evaluation case', 'retire')] }),
+      activity({ step: AB, models: deps.models.preferences ?? [] }),
+      activity({ step: JUDGE, models: deps.models.preferences ?? [], question: 'Did a candidate win?' }),
+      activity({ step: INSTALL, classifiers: [jev], effects: installationEffects }),
+    ],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), (open) => ({ lines: [{ label: 'feedback items to install', items: open }], waits: [] })), () => ({ lines: [], waits: [] })),
     // An item that failed on Jev or the generative model also runs on the retry time that failure gives it (`retry.ts`).
@@ -760,8 +776,8 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       { from: CALIBRATE.name, to: RUN_ENDS, when: 'the judge agrees with him less often: no model call is spent on the item' },
       { from: PICK.name, to: RUN_ENDS, when: 'the run is past its run limit' },
       { from: CLASSIFY.name, to: DRAFT.name, when: 'always' },
-      { from: DRAFT.name, to: CHOOSE.name, when: 'a candidate applies, in the first round that has one' },
-      { from: DRAFT.name, to: AB.name, when: 'a candidate applies, once the examples are chosen and retired' },
+      { from: DRAFT.name, to: CHOOSE.name, when: 'a candidate applies and a section needs examples' },
+      { from: DRAFT.name, to: AB.name, when: 'a candidate applies and all its sections have examples' },
       { from: DRAFT.name, to: DRAFT.name, when: 'no candidate applies, and a round is left: the next reads why' },
       { from: DRAFT.name, to: RUN_ENDS, when: 'no candidate applies in the last round' },
       { from: CHOOSE.name, to: RETIRE.name, when: 'always' },

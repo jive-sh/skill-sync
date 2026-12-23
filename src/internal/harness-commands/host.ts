@@ -25,6 +25,7 @@ const REST_MS = 30_000;
 
 export interface HarnessCommands {
   readonly declaredWorkflows: () => ReadonlyArray<WorkflowDeclaration>;
+  readonly platform?: ReturnType<typeof commandsPlatform>;
   readonly stop: () => Promise<void>;
 }
 const NOTHING_TO_READ: HarnessCommands = { declaredWorkflows: () => [], stop: async () => undefined };
@@ -129,7 +130,7 @@ export const startHarnessCommands = async (input: {
     poll();
     const stopSystemWorkflows = runSystemWorkflows({ platform, run: (start) => runtime.runPromise(start), said });
     return {
-      declaredWorkflows: platform.steps.declaredWorkflows,
+      platform, declaredWorkflows: platform.steps.declaredWorkflows,
       async stop() {
         stopped = true;
         clearInterval(polling);

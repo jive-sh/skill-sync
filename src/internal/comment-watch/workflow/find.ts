@@ -6,6 +6,8 @@
  * cursor. A listing that fails moves neither, so the next turn reads the same stretch again; a listing that gives an event
  * twice adds nothing. What an agent wrote is never queued.
  */
+import { DELIVER_WORKFLOW, FEEDBACK_WORKFLOW, FIND_WORKFLOW, SETTLE_WORKFLOW } from './names';
+import { action, activity, enqueue, onEvent, timer } from '../../workflow-activity';
 import { describeFailure, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { watches, type CommentNotice, type Pickup } from '../notice';
 import { Cause, Effect, Exit, Option, Schema, Semaphore } from 'effect';
@@ -13,7 +15,8 @@ import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type EventKind
 import type { Found, ICommentStore, WatchStoreError } from '../store/interface';
 import { reconcile } from './reconcile';
 
-export const FIND_WORKFLOW = 'Find comments';
+export const FIND_EVERY_SECONDS = 30;
+export { FIND_WORKFLOW };
 
 const Read = Schema.Struct({ queued: Schema.Finite, notes: Schema.Array(Schema.String) });
 
@@ -154,7 +157,10 @@ export const defineFind = (deps: {
 
   const FIND = defineStep({ name: 'Find', runs: 'deterministic', shared: true, at, description: 'Reads each source, queues new requests and whatever its threads still need, and keeps 👀 on unanswered comments.', success: Read, reason: (r) => [`${r.queued} queued`, ...r.notes].join('; ') });
   const workflow = defineWorkflow({
-    at, item: null, description: 'Reads every place this machine watches and queues each new comment for an agent.', steps: () => [FIND],
+    at, item: null, description: 'Reads every place this machine watches and queues each new comment for an agent.', steps: () => [
+      activity({ step: FIND, inputs: [timer(`On startup and every ${FIND_EVERY_SECONDS} seconds`), onEvent('workflow', 'scan')],
+        effects: [action('discussion', 'update reaction'), action('attachment', 'delete expired image'), enqueue(DELIVER_WORKFLOW), enqueue(SETTLE_WORKFLOW), enqueue(FEEDBACK_WORKFLOW)] }),
+    ],
     graph: () => [
       { from: RUN_STARTS, to: FIND.name, when: 'each turn' },
       { from: FIND.name, to: RUN_ENDS, when: 'every source was read' },

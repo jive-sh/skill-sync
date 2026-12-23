@@ -11,14 +11,17 @@
  * Each comment is handed over at most once. Its intake item is named by the comment (`feedbackItem`), so a hand-over retried
  * after a lost answer or a restart lands on the item the first try made, and a lesson once looked for is never looked for again.
  */
+import { FEEDBACK_WORKFLOW, FIND_WORKFLOW } from './names';
+import { activity, enqueue, enqueued } from '../../workflow-activity';
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Schema } from 'effect';
 import { jsonIn, type IWriter } from '../../writer/interface';
 import { writeWithSpend } from '../../writer/step-spend';
 import type { FeedbackToHandOver, ICommentStore } from '../store/interface';
-import { FIND_WORKFLOW } from './find';
+import type { ActivityModel } from 'skill-sync-managed-runtime/activity';
+import { WORKFLOW } from '../../skill-refinement/workflow/skill-refinement';
 
-export const FEEDBACK_WORKFLOW = 'Hand over feedback';
+export { FEEDBACK_WORKFLOW };
 
 const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
 /** The comment picked, and whether Find lesson looks at it first. */
@@ -57,6 +60,7 @@ export const defineFeedback = (deps: {
   readonly writer: IWriter;
   /** What Find lesson's record names as its model: the configured order of subscriptions. */
   readonly writerModel: string;
+  readonly preferences?: readonly ActivityModel[] | undefined;
   readonly handOver: HandOverFeedback;
   /** A comment that could not be handed over now rests until the next turn. */
   readonly rests: (key: string) => void;
@@ -122,7 +126,11 @@ export const defineFeedback = (deps: {
 
   const workflow = defineWorkflow<typeof Outcome.Type>({
     at, item: 'comment', finishedWord: 'handed over', description: 'Hands the feedback a comment gives to skill refinement: explicit feedback as written, or the lesson an agent finds in a comment on a pending plan.',
-    steps: () => [PICK, LESSON, HAND_OVER],
+    steps: () => [
+      activity({ step: PICK, inputs: [enqueued], question: 'Does this need a lesson?' }),
+      activity({ step: LESSON, models: deps.preferences ?? [] }),
+      activity({ step: HAND_OVER, effects: [enqueue(WORKFLOW)] }),
+    ],
     fedBy: [FIND_WORKFLOW],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'comments with feedback', items: yield* feedback.pending() }], waits: [] }; }), () => ({ lines: [], waits: [] })),

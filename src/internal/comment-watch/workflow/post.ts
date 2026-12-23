@@ -7,6 +7,9 @@
  * acknowledgements, fallback check-ins and replies to comments in settled discussions without Jev. No reply, update or
  * missing reply notice is posted in a discussion settled before it was first tried: the agent's command is told why.
  */
+import { jev } from 'skill-sync-managed-runtime/activity';
+import { DELIVER_WORKFLOW, POST_WORKFLOW, TITLE_WORKFLOW } from './names';
+import { action, activity, enqueue, enqueued } from '../../workflow-activity';
 import { OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
@@ -17,7 +20,7 @@ import type { ICommentStore, Style } from '../store/interface';
 import { judgeStyle, titleLengthFailure } from '../style';
 import { Made, postOnce } from './post-once';
 
-export const POST_WORKFLOW = 'Post reply';
+export { POST_WORKFLOW };
 
 /** The posts for an agent's work: none of them is made in a settled discussion. */
 const AGENTS_WORK: ReadonlySet<string> = new Set(['reply', 'progress', 'delay']);
@@ -118,7 +121,12 @@ export const definePost = (deps: {
 
   const workflow = defineWorkflow<typeof PostOutcome.Type>({
     at, item: 'post', finishedWord: 'posted', description: "Checks each reply an agent hands over against the style guide, sends one that fails back to drafting, and makes each that passes, once, in its comment's conversation.",
-    steps: () => [PICK, CHECK, POST, NOTICES],
+    steps: () => [
+      activity({ step: PICK, inputs: [enqueued], question: 'Is a post waiting?' }),
+      activity({ step: CHECK, classifiers: [jev], question: 'Can this draft be posted?', effects: [enqueue(DELIVER_WORKFLOW)] }),
+      activity({ step: POST, question: 'Was the reply posted?', effects: [action('discussion', 'create reply'), action('attachment', 'upload image'), enqueue(TITLE_WORKFLOW)] }),
+      activity({ step: NOTICES, effects: [action('discussion', 'delete notices'), action('discussion', 'remove reaction')] }),
+    ],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'posts to make', items: yield* deps.store.toPost(deps.now()) }], waits: [] };

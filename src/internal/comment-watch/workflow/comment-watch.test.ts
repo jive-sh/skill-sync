@@ -16,6 +16,7 @@ import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.t
 import { keyOf } from '../key';
 import { acknowledgementLine, RESOLVING, SETTLED_REPLY } from '../protocol';
 import { handOver, IN_SETTLED_DISCUSSION } from '../replies';
+import { workflowDirectory } from '../../workflows';
 import { watchDatabase, watchHeld } from '../paths';
 import { experimentVariants, FIND_EVERY_SECONDS, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
 import { WriterError, type InferenceSubscription } from '../../writer/interface';
@@ -110,6 +111,70 @@ const reviewTitles = async (folder: string, watch: Watch) => {
 const give = async (watch: Watch, key: string, text: string): Promise<Replied> => {
   try { return await watch.reply({ key, text }); } finally { await idle(watch, 'Post reply'); }
 };
+
+test('the activity view reads independent queues and runs without exporting the conversation', async () => {
+  const folder = folderFor();
+  const watch = await watchOn({ folder, told: new FakeT3(), sources: [docPlace().source()] });
+  await find(folder, watch);
+  const { platform } = watch;
+  const directory = workflowDirectory('test', [{ platform, events: [] }]);
+  const request = { type: 'workflowActivityRequest', id: 'active', workflow: 'Post reply' };
+  const items = Array.from({ length: 600 }, (_, i) => 'private content ' + i);
+  await Effect.runPromise(platform.tasks.recordListing({
+    workflow: request.workflow, work: { lines: [{ label: 'private queue', items }], waits: [] }, everyItem: false,
+  }));
+  const workflows = platform.steps.declaredWorkflows().filter(d => !d.system);
+  expect(workflows).toHaveLength(9);
+  for (const declaration of workflows) {
+    const frame = (await directory.activityMessage({ ...request, workflow: declaration.name }))!;
+    expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(65_536);
+    expect(frame).not.toContain('private content');
+    expect(frame).not.toContain('private queue');
+    expect(frame).not.toContain('fake:');
+    const result = JSON.parse(frame);
+    expect(result.type).toBe('workflowActivity');
+    expect(result.workflow.inputs.length).toBeGreaterThan(0);
+    if (declaration.name === 'Comment watch') {
+      expect(result.runtime.workflow.windows[1].completed).toBeNull();
+      expect(result.runtime.steps['Find comments'].windows[1].completed).toBe(1);
+      expect(result.runtime.steps['Post reply'].queued.length).toBeGreaterThan(0);
+      expect(result.workflow.steps).not.toContainEqual(expect.objectContaining({ kind: 'subworkflow' }));
+    }
+    if (declaration.name === request.workflow) {
+      expect(result.runtime.workflow.queuedCount).toBe(items.length);
+      expect(result.runtime.steps.Pick.queuedCount).toBe(items.length);
+      expect(result.runtime.workflow.queued.length).toBeLessThan(items.length);
+      expect(result.runtime.workflow.queued[0].since).toBeGreaterThan(0);
+      expect(result.runtime.workflow.windows[1].completed).toBe(0);
+      expect(result.workflow.steps).toContainEqual(expect.objectContaining({ title: 'Check style', kind: 'decision' }));
+    }
+  }
+}, 30000);
+
+test('an empty pick adds no task and a lapsed block or a run standing down keeps the original queue time', async () => {
+  const folder = folderFor();
+  const watch = await watchOn({ folder, told: new FakeT3(), sources: [docPlace().source()] });
+  const { platform } = watch;
+  const declaration = platform.steps.declaredWorkflows().find(d => d.name === 'Post reply')!;
+  await Effect.runPromise(platform.tasks.taskSummaries({ workflow: declaration.name }));
+  const now = Math.floor(Date.now() / 1000);
+  const db = new Database(watchDatabase(folder));
+  try {
+    db.run("INSERT INTO tasks (workflow, item, item_key, created_at) VALUES ('Post reply', 'test', 'test', ?)", [now - 8000]);
+    const note = db.query("INSERT INTO task_notes (task, at, kind, why, finished, by_run) SELECT id, ?, ?, ?, ?, ? FROM tasks WHERE item='test'");
+    note.run(now - 4500, 'queued', 'first', null, null);
+    note.run(now - 1000, 'unblocked', 'something new since its last failed try', null, null);
+    note.run(now - 900, 'outcome', 'stood down', 0, 'prior');
+    note.run(now - 1, 'outcome', 'posted', 1, 'taken');
+    const pick = db.query("INSERT INTO step_runs (workflow, step, run, subject, scope, agent, started, ended, beat, outcome) VALUES ('Post reply', 'Pick', ?, ?, ?, 0, ?, ?, ?, 'success')");
+    pick.run('taken', 'test', 'undeclared', now - 500, now - 498, now - 498);
+    pick.run('empty', null, 'nothing', now - 400, now - 398, now - 398);
+    db.run("INSERT INTO step_runs (workflow, step, run, waiting, agent, started, ended, beat, outcome) VALUES ('Post reply', 'Pick', 'abandoned', 'no task', 0, ?, ?, ?, 'interrupted')", [now - 200, now - 199, now - 199]);
+  } finally { db.close(); }
+  const { runtime } = await Effect.runPromise(platform.activity(declaration));
+  expect(runtime.workflow.windows[1]).toMatchObject({ count: 0, completed: 1, wait: { total: 4000000 } });
+  expect(runtime.steps['Pick']!.windows[24]).toMatchObject({ count: 1, completed: 1 });
+}, 30000);
 
 test('a notification cannot acknowledge a source before its first successful scan', async () => {
   const place = docPlace();

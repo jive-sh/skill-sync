@@ -25,6 +25,7 @@
  *   Record findings   every finding with what became of it, in the run's folder and, so every machine reads when the
  *                     last consolidation was, in the synced `autonomous-skill-refinement/consolidations/`.
  */
+import { jev } from 'skill-sync-managed-runtime/activity';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
@@ -37,7 +38,8 @@ import {
   Candidate, CANDIDATE_JSON, CHANGE_POWERS, checkCandidate, installCandidate, InstalledChange, installedWords, plainTexts, PREFER_SHORTER, readSkillsNow,
   shasOf, skillsContext,
 } from './change';
-import { Calibration, Chosen, chooseExamples, Drafted, OWNING_SKILL, Ranked, Replies, type defineSkillRefinement } from './skill-refinement';
+import { action, activity, onEvent } from '../../workflow-activity';
+import { installationEffects, type SkillRefinementDeps, Calibration, Chosen, chooseExamples, Drafted, OWNING_SKILL, Ranked, Replies, type defineSkillRefinement } from './skill-refinement';
 import { writeWithSpend } from '../../writer/step-spend';
 
 export const CONSOLIDATION = 'Skill consolidation';
@@ -149,7 +151,7 @@ export interface ConsolidationDeps {
   readonly platform: WorkflowPlatform<never>;
   readonly folders: WorkflowFolders;
   readonly configFingerprint: () => string;
-  readonly models: { readonly jev: string; readonly writer: string };
+  readonly models: SkillRefinementDeps['models'];
   readonly parts: ReturnType<typeof defineSkillRefinement>['parts'];
   /** Draft's system prompt, with the rules for changing skills (`draftSystem`). */
   readonly system: (howToChange: string) => string;
@@ -278,7 +280,17 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     at, item: 'consolidation', finishedWord: 'recorded',
     model: deps.models.writer,
     description: CONSOLIDATION_DESCRIPTION,
-    steps: () => [PICK, CALIBRATE, REVIEW, DRAFT, CHOOSE, AB, JUDGE, INSTALL, RECORD],
+    steps: () => [
+      activity({ step: PICK, inputs: [onEvent('synced skills', 'initial review', 'text changed', 'previous review installed changes')], question: 'Is a review due?' }),
+      activity({ step: CALIBRATE, classifiers: [jev], question: 'Are the judges calibrated?' }),
+      activity({ step: REVIEW, models: deps.models.preferences ?? [], question: 'Is there a finding to resolve?' }),
+      activity({ step: DRAFT, models: deps.models.preferences ?? [], question: 'Can a change be tested?' }),
+      activity({ step: CHOOSE, classifiers: [jev], question: 'Are there cases to compare?', effects: [action('evaluation case', 'assign section')] }),
+      activity({ step: AB, models: deps.models.preferences ?? [] }),
+      activity({ step: JUDGE, models: deps.models.preferences ?? [], question: 'Did a change win?' }),
+      activity({ step: INSTALL, classifiers: [jev], question: 'Are there more findings?', effects: installationEffects }),
+      activity({ step: RECORD, effects: [action('synced consolidation', 'record findings')] }),
+    ],
     picksQueueHead: true,
     pending: () => Effect.sync(() => {
       const item = due();

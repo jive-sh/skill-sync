@@ -4,6 +4,7 @@ import { Effect } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { workflowDirectory } from '../workflows';
 import { makePrWatch, type Job } from './engine';
 import { hostReviews } from './host';
 import { prWatchDatabase, prWatchFolder } from './paths';
@@ -78,6 +79,23 @@ test('a retry after failed verification yields a real platform task and one publ
     const tasks = await Effect.runPromise(f.platform.tasks.taskSummaries({ workflow: 'PR Watch' }));
     expect(tasks.some(t => String(t.id) === (response as { taskId: string }).taskId)).toBe(true);
     expect(f.open).toHaveBeenCalledTimes(1);
+    const directory = workflowDirectory('test', [{ platform: f.platform, events: f.reviews.events }]);
+    for (const workflow of ['PR Watch', 'Publish PR brief']) {
+      const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'read', workflow }))!;
+      expect(frame).not.toContain('CDEST');
+      expect(frame).not.toContain(first);
+      expect(frame).not.toContain('private diagnostic');
+      const snapshot = JSON.parse(frame);
+      expect(snapshot.workflow.id).toBe(workflow);
+      if (workflow === 'PR Watch') {
+        expect(snapshot.workflow.inputs).toContainEqual(expect.objectContaining({ name: 'event', eventTypes: ['requestReviews'] }));
+        expect(snapshot.workflow.steps[0].effects).toEqual([{ op: 'enqueue', target: 'Publish PR brief' }]);
+        expect(snapshot.runtime.steps['Queue selected reviews'].windows[1].completed).toBeGreaterThanOrEqual(1);
+      } else {
+        expect(snapshot.workflow.steps[0]).toMatchObject({ kind: 'agent', effects: [{ op: 'action' }, { op: 'action' }] });
+        expect(snapshot.workflow.steps[0].models).toBeUndefined();
+      }
+    }
   } finally { await f.stop(); }
 });
 

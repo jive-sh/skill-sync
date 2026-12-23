@@ -11,13 +11,15 @@
  * plan is on: each source posts the check-in with its own `reply`, as it posts any reply, and a place no longer watched, or a
  * source that no longer allows the plan, gets no more requests.
  */
+import { DELIVER_WORKFLOW, POST_WORKFLOW, PROGRESS_WORKFLOW } from './names';
+import { activity, enqueue, timer } from '../../workflow-activity';
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
 
-export const PROGRESS_WORKFLOW = 'Ask for progress';
+export { PROGRESS_WORKFLOW };
 
 const Due = Schema.Struct({ key: Schema.String, due: Schema.Literals(['ask', 'fall back']) });
 const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String });
@@ -99,7 +101,11 @@ export const defineProgress = (deps: {
   const workflow = defineWorkflow<typeof Outcome.Type>({
     at, item: 'approved plan', finishedWord: 'updated',
     description: `Asks the owning parent of each approved plan whose worker runs for a check-in ${PROGRESS_EVERY_SECONDS / 60} minutes after its worker turn starts or its last one, and says so where the parent gives no update, until the turn ends.`,
-    steps: () => [PICK, ASK, FALL_BACK],
+    steps: () => [
+      activity({ step: PICK, inputs: [timer(`Every ${PROGRESS_EVERY_SECONDS / 60} minutes while work runs, then after ${window} without an update`)], question: 'Which check-in is due?' }),
+      activity({ step: ASK, effects: [enqueue(DELIVER_WORKFLOW)] }),
+      activity({ step: FALL_BACK, effects: [enqueue(POST_WORKFLOW)] }),
+    ],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'plans due a check-in', items: yield* store.progress.pending(now()) }], waits: [] };

@@ -113,6 +113,17 @@ test('each command of the configured agent in the configured channel is answered
   expect(submissions).toHaveLength(1);
   await host.turn();
   expect(slack.posts).toHaveLength(5);
+  const directory = workflowDirectory('test', []);
+  const request = { type: 'workflowActivityRequest', workflow: 'Answer harness command', id: 'read' };
+  const frame = (await directory.activityMessage(request, host.platform))!;
+  expect(frame).not.toContain('UCLAUDE');
+  expect(frame).not.toContain('A change');
+  const snapshot = JSON.parse(frame);
+  expect(snapshot.runtime.workflow.windows[1].completed).toBe(5);
+  expect(snapshot.workflow.steps).toMatchObject([
+    { kind: 'code', effects: [{ op: 'event', resource: 'workflow', name: 'submitted event' }] },
+    { kind: 'code', effects: [{ op: 'action', resource: 'Slack thread', name: 'post result' }] },
+  ]);
 });
 
 test('a command that starts a thread is answered under it, and two in one turn in the order they were posted', async () => {

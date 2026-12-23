@@ -7,6 +7,7 @@ import { createWorkflowPlatform, sqliteStorage, type ProcessIdentity, type RunLi
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { readActivity } from './workflow-history';
 import { bindEvent, type EventBinding } from './workflow-event-bindings';
 
 const runLightNow: RunLightNow = (command, options) => {
@@ -67,7 +68,12 @@ export const localPlatform = (config: {
       budgetsFile: () => config.records, processes: { thisProcess, isAlive },
     }),
   });
-  return { ...platform, bindEvent: (binding: EventBinding) => bindEvent(config.records, binding) };
+  return {
+    ...platform,
+    bindEvent: (binding: EventBinding) => bindEvent(config.records, binding),
+    activity: (declaration: Parameters<typeof readActivity>[0]['declaration']) =>
+      readActivity({ platform, file: config.records, declaration, asOf: Date.now() }),
+  };
 };
 
 /** Starts the platform's own workflows (Retention), each on its own schedule, until the returned call stops them. */

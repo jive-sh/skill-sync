@@ -141,8 +141,24 @@ with `#accounts`, `#computers`, `#refinement` or `#workflows`.
   where each run is and every step's tokens, spend and time over the last day, with − / + for its run and agent limits,
   which go to that machine's daemon. An offline machine shows what it last reported; one that runs no workflow says why;
   one whose last report came from skill-sync before 0.8.0, on the platform's older report shape, says to upgrade it.
-- **Workflows** shows the workflows each daemon reports, their steps and when one step leads to another.
-  A step that runs another workflow links to that workflow. Viewing a workflow here grants no access through MCP.
+- **Workflows** shows what starts each workflow, where its branches lead and which actions its steps can take.
+  Open a workflow to request its activity from that computer. The daemon reads its local SQLite records and sends
+  the diagram, counts, timing and opaque task numbers. Task text, account paths and model prompts stay on the
+  computer. Viewing a workflow here grants no access through MCP.
+
+### Reading workflow activity
+
+Running and queued tasks describe the moment the daemon read them. A long queue can show fewer rows than its
+total so the response fits in 64 KiB. The 1-hour, 24-hour and 7-day counts use the time a task entered the
+queue or, where the engine records no queue, the time it started. The duration and CPU totals and percentiles
+use tasks that finished in that window, including work that started earlier. Workflow duration starts at
+queue entry when recorded. A step's duration starts at its first attempt.
+
+The daemon reports queue wait only where it knows when a task entered the queue. When several triggers lead
+to the same step, the local records can show how many tasks reached the step without identifying the trigger.
+Comment watch groups independently scheduled workflows, so it has no run duration of its own. Model names show
+configured preferences in order. Token counts and list prices do not establish a billed amount or a share of a
+particular subscription period, so the daemon leaves those costs unavailable.
 
 Every file shows the first 8 characters of its SHA-256, amber when a folder's copy differs from the synced
 one. The page reloads itself when a new version of the service is deployed.

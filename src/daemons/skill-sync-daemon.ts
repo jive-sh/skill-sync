@@ -257,6 +257,15 @@ function connect(): void {
       return;
     }
     const message = JSON.parse(data) as HubToDaemon;
+    if (message.type === "workflowActivityRequest" && socket === ws && session === config) {
+      void useWatch(async watch => {
+        if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
+        const directory = await directoryFor(config, watch);
+        const frame = await directory.activityMessage(message, (await currentHarnessCommands).platform);
+        if (frame && socket === ws && session === config && ws.readyState === WebSocket.OPEN) ws.send(frame);
+      }).catch(() => console.error("Workflow activity could not be read."));
+      return;
+    }
     if (message.type === "workflowRequest" && socket === ws && session === config) {
       void useWatch(async watch => {
         if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;

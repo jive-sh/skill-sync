@@ -11,16 +11,17 @@
  * reply or a person reopened it. It is not announced again. One a later request opened again (`find.ts`) is settled anew, by
  * the next signal.
  */
+import { FIND_WORKFLOW, SETTLE_WORKFLOW } from './names';
+import { action, activity, enqueued } from '../../workflow-activity';
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import { missingPermissionNotice, RESOLVING } from '../protocol';
 import { resolveSignalKey } from '../settlement';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore, KeptSignal } from '../store/interface';
-import { FIND_WORKFLOW } from './find';
 import { postSettlementNotice } from './settlement-notice';
 
-export const SETTLE_WORKFLOW = 'Settle plan';
+export { SETTLE_WORKFLOW };
 
 const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String });
 const Checked = Schema.Struct({ ready: Schema.Boolean, why: Schema.String });
@@ -143,7 +144,13 @@ export const defineSettle = (deps: {
 
   const workflow = defineWorkflow<typeof Outcome.Type>({
     at, item: 'discussion', finishedWord: 'settled', description: 'Settles each discussion a person signals is finished, and again while its place still shows it open. It says in the discussion that it is being resolved, or which permission is missing.',
-    steps: () => [pick, check, announce, settle, explain], fedBy: [FIND_WORKFLOW], picksQueueHead: true,
+    steps: () => [
+      activity({ step: pick, inputs: [enqueued], question: 'Is a signal waiting?' }),
+      activity({ step: check, question: 'Is the discussion still open?' }),
+      activity({ step: announce, effects: [action('discussion', 'create resolving notice')] }),
+      activity({ step: settle, question: 'Is a permission missing?', effects: [action('discussion', 'resolve')] }),
+      activity({ step: explain, effects: [action('discussion', 'create permission notice')] }),
+    ], fedBy: [FIND_WORKFLOW], picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'settle signals', items: yield* settlements.pending(deps.now()) }], waits: [] };
     }), () => ({ lines: [], waits: [] })),

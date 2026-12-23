@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { writerModels } from './workflow-activity';
 import { commentWatchPlatform } from './comment-watch/platform';
 import { workflowDirectory, workflowReply, type WorkflowEvent, type WorkflowRequest } from './workflows';
 
@@ -57,7 +58,8 @@ test('the announcement draws every non-system declaration without granting acces
   const write = defineStep({ name: 'Écrire', at, description: 'Draft a change.', runs: 'agentic', success: Schema.String,
     model: 'private model', writes: ['private file'] });
   defineWorkflow({ at, item: null, description: 'Draft.', steps: () => [write] })('Draft change', options);
-  const draft = { ...defineWorkflowStep('Draft change'), name: 'Write' };
+  const { runsOnItsOwnTrigger: _, ...waiting } = defineWorkflowStep('Draft change');
+  const draft = { ...waiting, name: 'Write' };
   const check = defineStep({ name: 'Review', at, description: 'Check it.', runs: 'classification', success: Schema.Void });
   const edges = [
     { from: 'run starts', to: draft.name, when: 'ready' },
@@ -72,7 +74,7 @@ test('the announcement draws every non-system declaration without granting acces
   const harness = fixture(temporary(), ['Answer harness command']);
   const announcement = JSON.parse(directory.catalogMessage(harness.platform.steps.declaredWorkflows));
   expect(announcement).toEqual({
-    type: 'workflowCatalog',
+    type: 'workflowCatalog', workflowActivity: true,
     workflows: [
       { workflow: 'draft-change', name: 'Draft change', description: 'Draft.' },
       { workflow: 'prepare', name: 'Prepare', description: 'Prepare.' },
@@ -90,6 +92,30 @@ test('the announcement draws every non-system declaration without granting acces
     ],
   });
   await expect(directory.execute({ ...describe, workflow: 'answer-harness-command' })).rejects.toThrow('Unknown');
+  const request = { type: 'workflowActivityRequest', id: 'call', workflow: 'Prepare' };
+  const snapshot = JSON.parse((await directory.activityMessage(request))!);
+  expect(snapshot.workflow.inputs).toMatchObject([
+    { name: 'event', resource: 'workflow.run', eventTypes: ['started'] },
+    { name: 'event', resource: 'workflow.step', eventTypes: ['failed'] },
+  ]);
+  expect(snapshot.workflow.steps).toMatchObject([
+    { kind: 'subworkflow', workflow: 'Draft change' }, { kind: 'decision', models: [] },
+  ]);
+  expect(JSON.stringify(snapshot)).not.toContain('private');
+  const graphOnly = { ...request, workflow: 'Answer harness command' };
+  expect(JSON.parse((await directory.activityMessage(graphOnly, harness.platform))!).workflow.id).toBe(graphOnly.workflow);
+  expect(JSON.parse((await directory.activityMessage(graphOnly))!)).toEqual({ type: 'workflowActivityUnavailable', id: 'call' });
+  expect(await directory.activityMessage({ ...request, id: '' })).toBeUndefined();
+  expect(await directory.activityMessage({ ...request, workflow: 'a'.repeat(257) })).toBeUndefined();
+});
+
+test('model preferences keep their order without copying private paths or unknown labels', () => {
+  expect(writerModels([
+    { provider: 'codex', account: '/secret/path', model: 'gpt-6.2-sol' },
+    { provider: 'claude', account: '.claude-alex', model: 'private identifier' },
+    { provider: 'claude', account: '/secret/path', model: 'claude-opus-5-5' },
+    { provider: 'codex', account: '.codex', model: 'gpt-6.2-someone@example.org' },
+  ])).toEqual([{ icon: 'openai', name: 'gpt-6.2-sol' }, { icon: 'anthropic', name: 'claude-opus-5-5' }]);
 });
 
 test('a failing graph or a message over 64 KiB in UTF-8 leaves the original catalog available', () => {

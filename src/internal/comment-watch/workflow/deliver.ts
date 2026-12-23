@@ -7,6 +7,8 @@
  * T3 batches replay a delivery ID. Dedicated conversation queues have a durable claim
  * for each turn. A retry checks for the original result before the next turn can proceed.
  */
+import { DELIVER_WORKFLOW, FIND_WORKFLOW, POST_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW } from './names';
+import { action, activity, enqueue, enqueued } from '../../workflow-activity';
 import { describeFailure, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';
 import { deliveryMessage, type DeliveryEvent } from '../message';
@@ -15,12 +17,10 @@ import { ACKNOWLEDGEMENT, acknowledgementText } from '../protocol';
 import { isOrderKind, type SourceEvent } from '../source/interface';
 import { release, send, type DispatchServices } from '../dispatch/send';
 import { targetKey } from '../key';
-import { answeredWhenSettled, FIND_WORKFLOW } from './find';
+import { answeredWhenSettled } from './find';
 import { postOnce } from './post-once';
-import { REMIND_WORKFLOW } from './remind';
-import { PROGRESS_WORKFLOW } from './progress';
 
-export const DELIVER_WORKFLOW = 'Deliver comments';
+export { DELIVER_WORKFLOW };
 
 const Prepared = Schema.Struct({ delivery: Schema.NullOr(Schema.String), events: Schema.Finite, sentBack: Schema.Finite, waiting: Schema.Array(Schema.String) });
 const DeliverOutcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
@@ -133,7 +133,11 @@ export const defineDeliver = (deps: DispatchServices & {
 
   const workflow = defineWorkflow<typeof DeliverOutcome.Type>({
     at, item: 'target', finishedWord: 'told', description: 'Hands each conversation to its assigned agent and preserves the separate approval path.',
-    steps: () => [PICK, PREPARE, TELL],
+    steps: () => [
+      activity({ step: PICK, inputs: [enqueued], question: 'Is a delivery waiting?' }),
+      activity({ step: PREPARE, question: 'Can the agent be told?', effects: [action('discussion', 'post acknowledgement'), enqueue(POST_WORKFLOW)] }),
+      activity({ step: TELL, effects: [action('agent', 'dispatch delivery'), enqueue(POST_WORKFLOW)] }),
+    ],
     fedBy: [FIND_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'targets to tell', items: yield* store.toDeliver() }], waits: [] }; }), () => ({ lines: [], waits: [] })),

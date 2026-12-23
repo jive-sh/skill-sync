@@ -422,7 +422,11 @@ export type DaemonMessage =
     /** Only these workflows are addressable by clients. The hub prefixes each slug with the machine ID. */
     readonly workflows: ReadonlyArray<{ workflow: string; name: string; description: string }>;
     readonly graphs?: ReadonlyArray<WorkflowGraph>;
+    readonly workflowActivity?: true;
   }
+  /** The platform owns the portable definition and measurements. The hub forwards them to the requesting owner. */
+  | { readonly type: "workflowActivity"; readonly id: string; readonly workflow: object; readonly runtime: object }
+  | { readonly type: "workflowActivityUnavailable"; readonly id: string }
   | { readonly type: "workflowResult"; readonly id: string; readonly ok: true; readonly value: unknown }
   | { readonly type: "workflowResult"; readonly id: string; readonly ok: false; readonly error: string }
   | { readonly type: "commentAck"; readonly id: string }
@@ -478,6 +482,7 @@ export const discordInviteLink = (applicationId: string): string =>
 
 /** Hub → daemon. `prefs` replaces what syncs; `changed` means another write landed on the server; `setLimit` comes from the dashboard. */
 export type HubToDaemon =
+  | { readonly type: "workflowActivityRequest"; readonly id: string; readonly workflow: string }
   | { readonly type: "workflowRequest"; readonly id: string; readonly clientId: string; /** The workflow's slug: the hub has already chosen this daemon by its key. */ readonly workflow: string;
       readonly operation: "describe" | "listTasks" | "getTask" | "submitEvent"; readonly args: Record<string, unknown>; readonly direct?: true }
   | import("./comment-watch/notice-schema").CommentNotice

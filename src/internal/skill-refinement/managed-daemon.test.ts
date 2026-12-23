@@ -4,6 +4,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { refinementVersion, runManagedTurn } from 'skill-sync-managed-runtime';
 import { managedDaemon } from './managed-daemon';
 import { describeManagedFailure } from './managed-worker-loop';
 
@@ -48,6 +49,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
   const { grants, server } = await startGrantingDaemon(jive);
   const requests: unknown[] = [];
   const offered: string[] = [];
+  const versions: unknown[] = [];
   const labels: string[] = [];
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[url, init]: Parameters<typeof fetch>) => {
     const body = JSON.parse(String(init?.body));
@@ -56,6 +58,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     });
     if (body.path === 'workers:take') {
       offered.push(...body.args[0].steps.map((step: { workflow: string }) => step.workflow));
+      versions.push(body.args[0].packageVersions);
       labels.push(body.args[0].worker);
     }
     return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
@@ -78,6 +81,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     // The jive-sh organization installs only skillRefinement since its 0.12.0; a step of any other workflow, as the
     // bundled worker's skillRefinementRetries was, made every take fail.
     expect(offered.length).toBeGreaterThan(0);
+    expect(versions).toEqual([{ skillRefinement: refinementVersion }]);
     expect(new Set(offered)).toEqual(new Set(['skillRefinement']));
     expect(grants).toEqual(Array.from({ length: 3 }, () => ({
       _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
@@ -323,6 +327,32 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;
+    rmSync(home, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test('a 0.7.0 server rejecting versioned claims never receives an unversioned retry', async () => {
+  const offers: unknown[] = [];
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-old-deployment-'));
+  try {
+    const refusal = await runManagedTurn({
+      deployment: new URL('https://fixture.convex.cloud'), worker: 'new-worker', token: async () => 'fixture',
+      cacheRoot: home, skillSync: noSkillSyncService, writer: unusedWriter,
+      jev: { apiKey: () => '', model: 'fixture-jev' },
+      filesForRun: () => { throw new Error('an incompatible worker must never claim a run'); },
+      request: (async (...[, init]: Parameters<typeof fetch>) => {
+        const body = JSON.parse(String(init?.body));
+        if (body.path === 'workers:budgets') return Response.json({ status: 'success', value: [], logLines: [] });
+        offers.push(body.args[0].packageVersions);
+        return Response.json({
+          status: 'error', errorMessage: 'ArgumentValidationError: Object contains extra field packageVersions', logLines: [],
+        }, { status: 560 });
+      }) as typeof fetch,
+    }).then(() => 'unexpected success', describeManagedFailure);
+    expect(refusal).toContain('ArgumentValidationError');
+    expect(offers.length).toBeGreaterThan(0);
+    for (const versions of offers) expect(versions).toEqual({ skillRefinement: refinementVersion });
+  } finally {
     rmSync(home, { recursive: true, force: true });
   }
 }, 20_000);

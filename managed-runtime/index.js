@@ -1,1 +1,4 @@
-export { runManagedTurn } from "jive-agentic-workflow-skill-refinement";
+import { dependencies } from "./package.json";
+export const refinementVersion = dependencies["jive-agentic-workflow-skill-refinement"];
+export { refinement, runManagedTurn } from "jive-agentic-workflow-skill-refinement";
+export { OutsideServiceUnavailable as ManagedUnavailable } from "@jive-sh/workflow-platform";

@@ -4,7 +4,7 @@
  */
 import { afterAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Layer, Option, pipe } from 'effect';
+import { Effect, Layer, Option, pipe, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type IJev } from '../../jev/interface';
@@ -14,7 +14,8 @@ import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { workflowDirectory } from '../../workflows';
 import { makeService } from '../service';
-import { AgentStep, SET_WORKFLOW_RUNS_SQL } from '@jive-sh/workflow-platform';
+import { AgentStep, SET_WORKFLOW_RUNS_SQL, RUN_STARTS, RUN_ENDS, A_STEP_FAILS } from '@jive-sh/workflow-platform';
+import { refinement } from 'skill-sync-managed-runtime';
 import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
 import { CONSOLIDATION } from './consolidation';
@@ -123,6 +124,11 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
       SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
   );
+  const declared = service.platform.steps.declaredWorkflows().find((workflow) => workflow.name === refinement.WORKFLOW)!;
+  expect(declared.steps().map(({ name, description }) => ({ name, description }))).toEqual(
+    Object.values(refinement.steps).map(({ name, description }) => ({ name, description })),
+  );
+  expect(declared.graph?.()).toEqual(refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS }));
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
@@ -147,6 +153,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
       kind: 'decision', models: [{ icon: 'typesafe', name: 'Jev', kind: 'classification' }],
     }));
     if (workflow === WORKFLOW) {
+      expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({ id: refinement.steps.DRAFT.name, title: refinement.titles.DRAFT }));
       expect(snapshot.runtime.workflow.windows[1].completed).toBe(1);
       expect(snapshot.runtime.steps.Draft.windows[1].time.total).toBeGreaterThanOrEqual(0);
       expect(snapshot.runtime.steps.Draft.windows[1].usage).toBeNull();
@@ -477,10 +484,12 @@ test('with no winner, Draft writes again from why each reply failed, on the same
   expect(outcomesOf(folders)[0]).toBe('installed in agentic-collaboration (23 to 24 words), from draft 2');
 
   const db = new Database(platformDatabase(folders), { readonly: true });
-  const steps = db.query('SELECT step, outcome, requests FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number }>;
+  const steps = db.query('SELECT step, call, outcome, requests FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; call: number | null; outcome: string; requests: number }>;
   db.close();
   expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'Retire cases', 'A/B', 'Judge', 'Draft', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
+  // Existing SQLite runs replay by the unnumbered first call and the numbered second call.
+  expect(steps.filter((s) => s.call !== null).map((s) => [s.step, s.call])).toEqual([['Draft', 2], ['A/B', 2], ['Judge', 2]]);
   // Four cases, two samples: the current text and the first candidate in round 1, the new candidate alone in round 2.
   expect(steps.filter((s) => s.step === 'A/B').map((s) => s.requests)).toEqual([4 * 2 * 2, 4 * 1 * 2]);
   expect(steps.filter((s) => s.step === 'Judge').map((s) => s.requests)).toEqual([16, 8]);
@@ -1252,4 +1261,14 @@ test('of candidates that pass the same cases, the one leaving the skills shortes
   ];
   expect(rank({ judged, wordsAfter: new Map([[1, 500], [2, 480]]) }).winner).toBe(2);
   expect(rank({ judged, wordsAfter: new Map([[1, 470], [2, 480]]) }).winner).toBe(1);
+});
+
+test('a local run can replay records from before per-skill hashes, section tracking and reply reuse', () => {
+  const draft = { skill: 'jive', draftedOn: 'original', file: 'draft.json', costUsd: 0,
+    candidates: [{ summary: 'Edit one rule', applies: true, why: 'applies' }] };
+  const chosen = { cases: ['case-01'], considered: 1 };
+  const replies = { file: 'ab.json', replies: 4, costUsd: 0 };
+  expect(Schema.decodeUnknownSync(refinement.steps.DRAFT.success)(draft)).toEqual(draft);
+  expect(Schema.decodeUnknownSync(refinement.steps.CHOOSE.success)(chosen)).toEqual(chosen);
+  expect(Schema.decodeUnknownSync(refinement.steps.AB.success)(replies)).toEqual(replies);
 });

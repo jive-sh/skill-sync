@@ -320,9 +320,11 @@ so their accounts are not shown until they upgrade themselves.
 
 ## Skill refinement
 
-The daemon runs the `autonomous-skill-refinement` skill's workflow: each feedback item an agent hands over becomes a
-tested change to the synced skills, installed into this machine's skills folder, which then syncs everywhere. The
-skill's `SKILL.md` holds the rules each step follows; the workflow itself is in `src/internal/skill-refinement/`.
+The daemon runs Skill refinement to turn each feedback item into a tested change to the synced skills. The
+`autonomous-skill-refinement` skill supplies the rules for changing a skill. Both the local runner and the Jive worker
+use the steps, prompts and installation checks from `jive-agentic-workflow-skill-refinement`. The local adapter in
+`src/internal/skill-refinement/workflow/skill-refinement.ts` connects those steps to the existing SQLite queue,
+run history and files on this machine.
 
 - **Handing feedback over:** `skill-sync feedback <slug> <file>`, a few words naming the item and a file holding his
   exact words and what drew them. The daemon adds it to the workflow's intake and the next run takes it.
@@ -346,18 +348,16 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
 - **Managed worker:** the daemon asks the sibling Jive daemon for short-lived grants for the configured `jive-sh`
-  deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The worker bundles the
-  managed workflow with its own runtime, so the local picker uses workflow-platform 0.7 and its existing SQLite files.
-  The bundled `jive-agentic-workflow-skill-refinement` is the version the jive-sh organization's server installs
-  (0.6.1), on `@jive-sh/workflow-platform` 2.5.0 (the server runs 2.5.1). The server matches the steps a worker offers
-  by workflow and step name, so a worker offering a step the server doesn't have has every take fail. The steps'
-  generative calls go to the machine's inference subscriptions in the configured order, through the same selection as
-  the local workflow (`src/internal/skill-refinement/managed-writer.ts`): a subscription either one finds limited, both
-  skip until its reset. Its steps read and install the synced skills through skill-sync's service, signed in as this
-  machine, never through a local skills folder. A confirmed
-  managed installation of feedback acknowledged to this machine allows it to drain active local runs and copy the
-  pending intake into the managed outbox in one transaction. The original intake files and SQLite history stay on
-  the machine. Grants need jive-daemon 0.23.0 or later, the first with the worker grant request.
+  deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The daemon bundles the
+  workflow version pinned in `managed-runtime/package.json`. Each claim includes that package version. The server
+  assigns work only to a matching worker. If an older server rejects the version field, the worker keeps sending it
+  on every retry. Both runners use the configured subscription order through `src/internal/writer/selection.ts`.
+  If a subscription refuses partway through an A/B comparison, the next one repeats the whole comparison. Both
+  runners skip a subscription at its usage limit until it resets. The managed worker reads and installs skills through
+  the service using this machine’s sign-in. Once the worker confirms installation of an item this machine submitted,
+  the daemon can drain active local runs and copy the pending intake into the managed outbox in one transaction.
+  The original intake files and SQLite history stay on the machine. Grants need jive-daemon 0.23.0 or later,
+  the first with the worker grant request.
 - **Managed worker failures in the log:** connecting (getting a grant), delivering feedback and taking a turn of managed
   work each log their failure with its cause: on the first failure, when the reason changes, and once when that
   operation succeeds again, never on every retry. A Convex request ID is no change of reason. A failed connect is retried in 5 seconds; undelivered feedback stays
@@ -384,8 +384,8 @@ skill's `SKILL.md` holds the rules each step follows; the workflow itself is in 
   skill-sync deletes on every machine, and its `history.md` is kept under the changed skill's), write, merge or delete
   example files, and merge an A/B case into another that tests the same behavior (Jev must find them the same, 0.8 or
   more; the merged case is retired, never deleted). `autonomous-skill-refinement` and `agentic-collaboration` are never
-  deleted. A candidate that deletes a skill or example file another skill still names never applies. The code is in
-  `src/internal/skill-refinement/workflow/change.ts`.
+  deleted. A candidate that deletes a skill or example file another skill still names never applies. Both workflows use
+  the candidate checks in `jive-agentic-workflow-skill-refinement` through `src/internal/skill-refinement/workflow/change.ts`.
 - **Which changes install:** Judge ranks each candidate against the current text, case by case. A candidate that passes
   fewer of a case's replies than the current text loses that case, and a candidate that loses any case, or fails the
   item's own case, never installs. Of the rest, the most passes win, and of candidates equal on passes, the one that

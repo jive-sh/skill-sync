@@ -3,9 +3,9 @@
   "private": true,
   "type": "module",
   "dependencies": {
-    "effect": "4.1.7",
+    "effect": "4.2.1",
     "@jive-sh/workflow-platform": "2.7.0",
-    "jive-agentic-workflow-skill-refinement": "0.6.1"
+    "jive-agentic-workflow-skill-refinement": "0.8.0"
   },
   "exports": {
     "./activity": "./activity.ts",

@@ -7,6 +7,7 @@ import {
 import type { InferenceSubscriptionSetting } from './writer/subscriptions';
 
 interface StepActivity {
+  readonly title?: string;
   readonly inputs?: readonly ActivityInput[];
   readonly effects?: readonly ActivityEffect[];
   readonly question?: string;
@@ -41,7 +42,7 @@ type LocalStep = StepDeclaration & { readonly display?: StepActivity };
 function publicStep(step: LocalStep): ActivityStep {
   const { effects, models, question, classifiers } = step.display ?? {};
   const base = {
-    id: step.name, title: step.name, description: step.description,
+    id: step.name, title: step.display?.title ?? step.name, description: step.description,
     ...(effects && { effects }), ...(question && { question }),
   };
   if (step.workflow !== undefined) {

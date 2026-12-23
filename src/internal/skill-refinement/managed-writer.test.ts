@@ -86,3 +86,40 @@ test("a failure of the call's own is the step's, and the next subscription is no
   expect(await managed([first.backend, second.backend]).writer.write(request)).toEqual({ failed: 'claude:.claude-alex failed: the request was malformed' });
   expect(second.calls()).toBe(0);
 });
+
+test('the managed comparison retries the whole pair on the next subscription after a refusal', async () => {
+  let calls = 0;
+  const first = subscription({ tool: 'primary', fails: () => ++calls === 2 ? 'limit' : null });
+  const second = subscription({ tool: 'alternate' });
+  const { writer } = managed([first.backend, second.backend]);
+  const comparison = writer.selection!.run((backend) => Effect.gen(function* () {
+    const current = yield* backend.write(request);
+    const candidate = yield* backend.write(request);
+    return [current.spend.model, candidate.spend.model];
+  }));
+  expect(await Effect.runPromise(comparison)).toEqual(['alternate (fixture-model)', 'alternate (fixture-model)']);
+  expect(first.calls()).toBe(2);
+  expect(second.calls()).toBe(2);
+  expect(await writer.write(request)).toMatchObject({ written: { text: 'alternate' } });
+  expect(first.calls()).toBe(2);
+});
+
+test('the managed comparison reports the earliest reset when every subscription refuses', async () => {
+  const first = subscription({ tool: 'primary', fails: () => 'limit' });
+  const { writer } = managed([first.backend]);
+  const compare = writer.selection!.run((backend) => Effect.gen(() => backend.write(request)));
+  const failure = await Effect.runPromise(Effect.flip(compare));
+  expect(failure).toMatchObject({
+    _tag: 'OutsideServiceUnavailable', service: 'writer', retryAt: Option.some(utc('2026-12-01T21:00:00Z') * 1000),
+  });
+});
+
+test('a managed judge below the calibration bar tries another subscription', async () => {
+  const first = subscription({ tool: 'primary' });
+  const second = subscription({ tool: 'alternate' });
+  const { writer } = managed([first.backend, second.backend]);
+  const judged = writer.selection!.run((backend) => backend.tool === 'primary'
+    ? Effect.fail({ _tag: 'OutsideServiceUnavailable', service: backend.tool, reason: 'below the action judge baseline', retryAt: Option.none() })
+    : Effect.succeed(backend.tool));
+  expect(await Effect.runPromise(judged)).toBe('alternate');
+});

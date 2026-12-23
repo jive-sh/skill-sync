@@ -1,8 +1,24 @@
-import type { localPlatform } from './local-platform';
-import { Effect, Option } from 'effect';
+import { inOrder, stepUsesAnAgent, type WorkflowDeclaration } from '@jive-sh/workflow-platform';
+import { Effect, Option, Result } from 'effect';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { isWorkflowSlug, slugOf } from './wire';
+import type { localPlatform } from './local-platform';
+import { isWorkflowSlug, slugOf, type DaemonMessage, type WorkflowGraph } from './wire';
+
+const MAX_WORKFLOW_MESSAGE_BYTES = 64 * 1024;
+
+function workflowGraph(declaration: WorkflowDeclaration): WorkflowGraph {
+  const steps = declaration.steps();
+  const edges = declaration.graph === undefined ? inOrder(steps) : declaration.graph();
+  return {
+    name: declaration.name, description: declaration.description,
+    steps: steps.map(step => ({
+      name: step.name, description: step.description, kind: stepUsesAnAgent(step) ? 'agentic' : 'code',
+      workflow: step.workflow === undefined ? null : step.workflow,
+    })),
+    edges: edges.map(({ from, to, when }) => ({ from, to, when })),
+  };
+}
 
 /** An external event is part of its workflow's definition. Internal starts, timers and step payloads stay private. */
 export interface WorkflowEvent {
@@ -54,6 +70,18 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
   const unique = entries.filter(a => entries.filter(b => b.entry.workflow === a.entry.workflow).length === 1);
   const catalog = unique.map(w => w.entry);
 
+  // Graphs are for the dashboard only. A bad declaration or an oversized graph must not hide the MCP catalog.
+  const catalogMessage = (graphOnly: () => ReadonlyArray<WorkflowDeclaration> = () => []): string => {
+    const message = { type: 'workflowCatalog', workflows: catalog } as const;
+    const encoded = Result.try(() => {
+      const declarations = [...hosts.flatMap(({ platform }) => platform.steps.declaredWorkflows()), ...graphOnly()];
+      const graphs = declarations.filter(d => !d.system).map(workflowGraph);
+      return JSON.stringify({ ...message, graphs } satisfies DaemonMessage);
+    });
+    return Result.isSuccess(encoded) && Buffer.byteLength(encoded.success) <= MAX_WORKFLOW_MESSAGE_BYTES
+      ? encoded.success : JSON.stringify(message);
+  };
+
   const execute = async (input: WorkflowRequest) => {
     const { workflow, args, operation, clientId, direct } = request.parse(input);
     const host = unique.find(w => w.entry.workflow === workflow);
@@ -92,7 +120,7 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
     }
     return tasks.slice().sort((a, b) => b.since - a.since || b.id - a.id).slice(0, filter.limit).map(summary);
   };
-  return { catalog, execute };
+  return { catalog, catalogMessage, execute };
 }
 
 /** Confine failures and local diagnostics to the daemon. Correlate replies on the same authenticated socket. */
@@ -103,7 +131,7 @@ export async function workflowReply(directory: ReturnType<typeof workflowDirecto
   try {
     const value = await directory.execute(decoded.data);
     const result = { ...header, ok: true, value } as const;
-    if (value !== undefined && Buffer.byteLength(JSON.stringify(result)) <= 65536) return result;
+    if (value !== undefined && Buffer.byteLength(JSON.stringify(result)) <= MAX_WORKFLOW_MESSAGE_BYTES) return result;
     return { ...header, ok: false, error: 'Workflow result too large or unavailable.' } as const;
   } catch (error) {
     const reason = error instanceof Unavailable ? error.message : error instanceof z.ZodError ? 'Invalid request arguments.'

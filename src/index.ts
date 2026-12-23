@@ -17,6 +17,6 @@ export {
 export type {
   AccountIdentity, AccountKey, AccountLimits, AccountUsage, AccountView, MachineAccountReading, MachineAccountView, AddSkillResponse, DaemonMessage, DiscordBot, DiscordBotTokenNotDelivered, SlackBot, SlackTokens, SlackTokensNotDelivered, LocalUse, LocalUseTotal, Money, SessionUse, UsageWindow, DashboardMessage, FileHash, FolderPrefs, FolderState, FolderView, FoldersRequest, FoldersResponse,
   HubToDaemon, ListedSkill, ListFilesResponse, ListSkillsResponse, LocalSkill, MachineMismatch, MachineRenameRefused, MachineView,
-  MachineSession, MachineSessionRequest, PutFileRequest, RemoteFile, SessionChallenge, SignInClaim, SignInClaimRequest, SignInRequest, SignInRequestCreated, WorkflowAddress,
+  MachineSession, MachineSessionRequest, PutFileRequest, RemoteFile, SessionChallenge, SignInClaim, SignInClaimRequest, SignInRequest, SignInRequestCreated, WorkflowAddress, WorkflowGraph,
   LimitChange, LimitName, MachineRefinement, Refinement, RefinementPageData, SkillView, Snapshot, SyncedSkill,
 } from "./internal/wire";

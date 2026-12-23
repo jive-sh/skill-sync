@@ -489,10 +489,9 @@ function reportWorkflows(): void {
   if (!config || ws?.readyState !== WebSocket.OPEN) return;
   void useWatch(async watch => {
     const directory = await directoryFor(config, watch);
+    const harness = await currentHarnessCommands;
     if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
-    ws.send(JSON.stringify({
-      type: "workflowCatalog", workflows: directory.catalog,
-    } satisfies DaemonMessage));
+    ws.send(directory.catalogMessage(harness.declaredWorkflows));
   }).catch(() => console.error("Could not announce the workflows on this machine."));
 }
 

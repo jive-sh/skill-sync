@@ -3,7 +3,7 @@
  * its agent posts there. It asks no approval: the settings name the channel and the agent, and that is who may start this
  * machine's workflows.
  */
-import { describeFailure } from '@jive-sh/workflow-platform';
+import { describeFailure, type WorkflowDeclaration } from '@jive-sh/workflow-platform';
 import { Deferred, Effect, Exit, Layer, ManagedRuntime, pipe, Scope } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import fs from 'node:fs';
@@ -24,9 +24,10 @@ const POLL_EVERY_MS = 5_000;
 const REST_MS = 30_000;
 
 export interface HarnessCommands {
+  readonly declaredWorkflows: () => ReadonlyArray<WorkflowDeclaration>;
   readonly stop: () => Promise<void>;
 }
-const NOTHING_TO_READ: HarnessCommands = { stop: async () => undefined };
+const NOTHING_TO_READ: HarnessCommands = { declaredWorkflows: () => [], stop: async () => undefined };
 
 /** The workflow on an engine of its own, and one turn over the channels; a test runs it over a fake Slack. */
 export const hostCommands = async ({ home, channels, api, workflows }: {
@@ -128,6 +129,7 @@ export const startHarnessCommands = async (input: {
     poll();
     const stopSystemWorkflows = runSystemWorkflows({ platform, run: (start) => runtime.runPromise(start), said });
     return {
+      declaredWorkflows: platform.steps.declaredWorkflows,
       async stop() {
         stopped = true;
         clearInterval(polling);

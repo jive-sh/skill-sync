@@ -402,10 +402,27 @@ export interface AccountUsage {
   readonly local: LocalUse;
 }
 
+/** Workflow declarations for the dashboard. A step that runs another workflow names it exactly as declared. */
+export interface WorkflowGraph {
+  readonly name: string;
+  readonly description: string;
+  readonly steps: ReadonlyArray<{
+    readonly name: string;
+    readonly description: string;
+    readonly kind: "agentic" | "code";
+    readonly workflow: string | null;
+  }>;
+  readonly edges: ReadonlyArray<{ readonly from: string; readonly to: string; readonly when: string }>;
+}
+
 /** Daemon → hub, over the daemon's WebSocket. */
 export type DaemonMessage =
-  /** The workflows this daemon runs: each by its slug (`slugOf` its name), which the hub prefixes with the machine ID. */
-  | { readonly type: "workflowCatalog"; readonly workflows: ReadonlyArray<{ workflow: string; name: string; description: string }> }
+  | {
+    readonly type: "workflowCatalog";
+    /** Only these workflows are addressable by clients. The hub prefixes each slug with the machine ID. */
+    readonly workflows: ReadonlyArray<{ workflow: string; name: string; description: string }>;
+    readonly graphs?: ReadonlyArray<WorkflowGraph>;
+  }
   | { readonly type: "workflowResult"; readonly id: string; readonly ok: true; readonly value: unknown }
   | { readonly type: "workflowResult"; readonly id: string; readonly ok: false; readonly error: string }
   | { readonly type: "commentAck"; readonly id: string }

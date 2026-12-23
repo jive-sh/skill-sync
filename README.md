@@ -124,8 +124,8 @@ restarts on it, still signed in. `skill-sync upgrade` does the same at once.
 
 ## The dashboard
 
-`https://skill-sync.jive.sh/` shows, live, the latest version published on npm, and three tabs (the address keeps the
-one open, `#accounts`, `#computers` or `#refinement`):
+`https://skill-sync.jive.sh/` shows the latest version published on npm. The address keeps the current tab open
+with `#accounts`, `#computers`, `#refinement` or `#workflows`.
 
 - **Accounts**: a table with one row per Claude, Codex and Grok account on the running computers.
   An account its tool can name (Claude's organization, Codex's email) is one row however many computers use
@@ -141,6 +141,8 @@ one open, `#accounts`, `#computers` or `#refinement`):
   where each run is and every step's tokens, spend and time over the last day, with − / + for its run and agent limits,
   which go to that machine's daemon. An offline machine shows what it last reported; one that runs no workflow says why;
   one whose last report came from skill-sync before 0.8.0, on the platform's older report shape, says to upgrade it.
+- **Workflows** shows the workflows each daemon reports, their steps and when one step leads to another.
+  A step that runs another workflow links to that workflow. Viewing a workflow here grants no access through MCP.
 
 Every file shows the first 8 characters of its SHA-256, amber when a folder's copy differs from the synced
 one. The page reloads itself when a new version of the service is deployed.

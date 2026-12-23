@@ -48,6 +48,67 @@ test('the catalog names each workflow by its slug alone, and excludes collisions
   expect(await workflowReply(directory, { ...describe, workflow: 'my-mac-2/publish' })).toBeUndefined();
 });
 
+test('the announcement draws every non-system declaration without granting access to graph-only workflows', async () => {
+  const { host } = fixture(temporary(), [name, 'Publish-change 2']);
+  const { platform } = fixture(temporary(), []);
+  const { defineStep, defineWorkflow, defineWorkflowStep } = platform.steps;
+  const at = import.meta.path;
+  const options = { payload: { run: Schema.String }, idempotencyKey: ({ run }: { run: string }) => run, success: Schema.Void, error: Schema.String };
+  const write = defineStep({ name: 'Écrire', at, description: 'Draft a change.', runs: 'agentic', success: Schema.String,
+    model: 'private model', writes: ['private file'] });
+  defineWorkflow({ at, item: null, description: 'Draft.', steps: () => [write] })('Draft change', options);
+  const draft = { ...defineWorkflowStep('Draft change'), name: 'Write' };
+  const check = defineStep({ name: 'Review', at, description: 'Check it.', runs: 'classification', success: Schema.Void });
+  const edges = [
+    { from: 'run starts', to: draft.name, when: 'ready' },
+    { from: draft.name, to: check.name, when: 'written' },
+    { from: check.name, to: draft.name, when: 'needs work' },
+    { from: check.name, to: 'run ends', when: 'approved' },
+    { from: 'a step fails', to: 'run ends', when: 'retry' },
+  ];
+  defineWorkflow({ at, item: null, description: 'Prepare.', steps: () => [draft, check],
+    graph: () => edges.map(edge => ({ ...edge, private: 'local metadata' })) })('Prepare', options);
+  const directory = workflowDirectory(machineKey, [host, { platform, events: [] }]);
+  const harness = fixture(temporary(), ['Answer harness command']);
+  const announcement = JSON.parse(directory.catalogMessage(harness.platform.steps.declaredWorkflows));
+  expect(announcement).toEqual({
+    type: 'workflowCatalog',
+    workflows: [
+      { workflow: 'draft-change', name: 'Draft change', description: 'Draft.' },
+      { workflow: 'prepare', name: 'Prepare', description: 'Prepare.' },
+    ],
+    graphs: [
+      { name, description: 'A declaration.', steps: [], edges: [] },
+      { name: 'Publish-change 2', description: 'A declaration.', steps: [], edges: [] },
+      { name: 'Draft change', description: 'Draft.', steps: [{ name: 'Écrire', description: 'Draft a change.', kind: 'agentic', workflow: null }],
+        edges: [{ from: 'run starts', to: 'Écrire', when: '' }, { from: 'Écrire', to: 'run ends', when: '' }] },
+      { name: 'Prepare', description: 'Prepare.', steps: [
+        { name: 'Write', description: 'Draft.', kind: 'agentic', workflow: 'Draft change' },
+        { name: 'Review', description: 'Check it.', kind: 'code', workflow: null },
+      ], edges },
+      { name: 'Answer harness command', description: 'A declaration.', steps: [], edges: [] },
+    ],
+  });
+  await expect(directory.execute({ ...describe, workflow: 'answer-harness-command' })).rejects.toThrow('Unknown');
+});
+
+test('a failing graph or a message over 64 KiB in UTF-8 leaves the original catalog available', () => {
+  const { platform } = fixture();
+  let failing = true;
+  platform.steps.defineWorkflow({
+    at: import.meta.path, item: null, description: 'A second declaration.', steps: () => [],
+    graph: () => {
+      if (failing) throw new Error('private diagnostic');
+      return [{ from: 'run starts', to: 'run ends', when: 'é'.repeat(32_768) }];
+    },
+  })('Other', { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
+  const directory = workflowDirectory(machineKey, [{ platform, events: [] }]);
+  const original = { type: 'workflowCatalog', workflows: directory.catalog };
+  expect(JSON.parse(directory.catalogMessage())).toEqual(original);
+  failing = false;
+  expect(JSON.parse(directory.catalogMessage())).toEqual(original);
+});
+
 test('listing and reading tasks never return the private queue item or cross workflows', async () => {
   const { platform, directory } = fixture(temporary(), [name, 'Other']);
   await Effect.runPromise(platform.tasks.recordListing({ workflow: name, work: { lines: [{ label: 'queue', items: ['private input'] }], waits: [] }, everyItem: false }));

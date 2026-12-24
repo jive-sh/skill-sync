@@ -151,11 +151,11 @@ test('window readings preserve zero and unknown, omit private labels, and distin
 
 test('the local classifier never sends an unbound request or passes a refusal to a writer', async () => {
   const { writers, calls } = fixture([claude]);
-  let requests = 0;
-  const fetch = async () => {
-    requests++;
+  const requests: Request[] = [];
+  const fetch = Object.assign(async (...[input, init]: Parameters<typeof globalThis.fetch>) => {
+    requests.push(input instanceof Request ? input : new Request(String(input), init));
     return new Response('no credit', { status: 402 });
-  };
+  }, { preconnect: () => { throw new Error('no connection in a fixture'); } });
   for (const settings of [{ ...config, typesafeApiKey: () => '' }, { ...config, jevModel: 'other' }, config]) {
     const modules = liveModules({
       ...settings, folders: { local: '/private/local', skills: '/private/skills' },
@@ -164,11 +164,13 @@ test('the local classifier never sends an unbound request or passes a refusal to
     const ask = Effect.gen(function* () {
       return yield* (yield* Jev).ask({ state: {}, questions: { kept: { type: 'noul', instructions: 'Is it kept?' } } });
     });
-    const layer = Layer.provide(modules, Layer.succeed(FetchHttpClient.Fetch, fetch as typeof globalThis.fetch));
+    const layer = Layer.provide(modules, Layer.succeed(FetchHttpClient.Fetch, fetch));
     const failure = await Effect.runPromise(Effect.flip(Effect.provide(ask, layer)));
     expect(failure).toMatchObject({ _tag: 'OutsideServiceUnavailable', service: 'jev' });
   }
-  expect(requests).toBe(1);
+  expect(requests).toHaveLength(1);
+  expect(requests[0]?.url).toBe('https://api.typesafe.ai/v1/systemone');
+  expect(requests[0]?.headers.get('authorization')).toBe('Bearer private-token');
   expect(calls).toEqual([]);
 });
 

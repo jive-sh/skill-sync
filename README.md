@@ -360,7 +360,7 @@ run history and files on this machine.
   the daemon can drain active local runs and copy the pending intake into the managed outbox in one transaction.
   The original intake files and SQLite history stay on the machine. Grants need jive-daemon 0.23.0 or later,
   the first with the worker grant request.
-- **Moving from Skill refinement 0.8.0 to 0.9.0.** Upgrade the service to read both report formats before
+- **Moving from Skill refinement 0.8.0 to 0.9.1.** Upgrade the service to read both report formats before
   starting a 0.45.0 daemon. Keep a 0.44.0 worker available for 0.8.0 work until the organization has verified
   the pending tasks and their checkpoints. Before changing registration, check that the issuer accepts grouped
   offers and that the new worker has a current grant, at least one eligible writer and access to Jev. A successful

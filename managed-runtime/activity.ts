@@ -1,6 +1,8 @@
-// Only diagram definitions and calculations use the alias. SQLite and the refinement worker keep their own platforms.
+// The managed worker and activity reports share a platform. The local engine keeps its SQLite version.
 export {
-  activityRuntime, jev, type ActivityAttempt, type ActivityClassifier, type ActivityCompletion, type ActivityEffect,
+  activityInputTitle, activityModelGroups, activityOfGraph, activityRuntime, firstAvailableModel, jev,
+  type ActivityModelBinding, type ActivityModelWindow, type ModelChoice, type SelectedModel,
+  type ActivityAttempt, type ActivityClassifier, type ActivityCompletion, type ActivityEffect,
   type ActivityHistory, type ActivityInput, type ActivityMeasurements, type ActivityModel, type ActivityRuntime,
   type ActivityStep, type ActivityWorkflow,
-} from 'workflow-activity';
+} from '@jive-sh/workflow-platform';

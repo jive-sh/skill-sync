@@ -26,6 +26,11 @@ test('the order is read as the settings give it, first choice first', async () =
   expect(describeSubscriptions([])).toBe('no inference subscription');
 });
 
+test('a machine can bind a single account to a specific writer resource', async () => {
+  const listed = [{ ...CODEX_FIRST[0], resource: 'writer4', connector: 'Team West' }];
+  expect(await Effect.runPromise(readInferenceSubscriptions(settingsFile({ [SUBSCRIPTIONS_KEY]: listed })))).toEqual(listed);
+});
+
 test.each([
   { name: 'no order at all', settings: {} },
   { name: 'an empty order', settings: { [SUBSCRIPTIONS_KEY]: [] } },
@@ -37,6 +42,7 @@ test.each([
   { name: 'a provider skill-sync has no CLI for', listed: [{ provider: 'gemini', account: '.gemini', model: 'm' }], why: 'inferenceSubscriptions in' },
   { name: 'an account that is a path into the home folder', listed: [{ provider: 'claude', account: 'work/.claude', model: 'm' }], why: 'a folder name in the home folder' },
   { name: 'a misspelled key', listed: [{ provider: 'claude', acount: '.claude', model: 'm' }], why: 'inferenceSubscriptions in' },
+  { name: 'a classifier in a writer slot', listed: [{ ...CODEX_FIRST[0], resource: 'jev' }], why: 'inferenceSubscriptions in' },
   { name: 'no model', listed: [{ provider: 'claude', account: '.claude' }], why: 'inferenceSubscriptions in' },
 ])('$name is refused, with why', async ({ listed, why }) => {
   const file = settingsFile({ [SUBSCRIPTIONS_KEY]: listed });
@@ -96,3 +102,10 @@ test('an intake item handed over again with the same arrival, slug and words is 
   expect(refused.reason).toContain('the item could not be added');
   expect(await Effect.runPromise(intake.text(id))).toBe('always link the failing run');
 });
+
+test.each(['/private/token', '.claude-private', 'someone@example.org', 'a\\b', 'team\nsecret', ' ', 'writer2', 'TypeSafe'])(
+  'a private or reserved connector label %j cannot become a public name', async connector => {
+    const file = settingsFile({ [SUBSCRIPTIONS_KEY]: [{ ...CODEX_FIRST[0], connector }] });
+    expect(await Effect.runPromise(Effect.flip(readInferenceSubscriptions(file)))).toContain('a public connector name');
+  },
+);

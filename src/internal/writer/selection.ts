@@ -1,5 +1,5 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Result } from 'effect';
+import { Context, Effect, Result } from 'effect';
 import { type InferenceSubscription, type IWriter, type WriterAvailability, type WriterSpend } from './interface';
 import { resetAfter } from './limit';
 import type { AccountReading } from '../agents/agent-tool';
@@ -33,16 +33,30 @@ export const windowAppliesTo = (input: { readonly window: Pick<UsageWindow, 'nam
 export function accountAvailability(input: { readonly account: AccountReading; readonly model: string; readonly now: number }): WriterAvailability {
   const { account, model, now } = input;
   if (account.identity === null && !(account.limits.state === 'none' && account.limits.reason.startsWith('signed in with '))) {
-    return { available: false, reason: 'signed out or sign-in could not be verified' };
+    return { available: false, unauthorized: true, reason: 'signed out or sign-in could not be verified' };
   }
-  if (account.limits.state !== 'reading') return { available: true };
+  if (account.limits.state !== 'reading') return { available: true, windows: account.limits.state === 'none' ? [] : null };
+  // CLI output can include arbitrary text in the scope. Only publish recognized quota labels.
+  const readings = account.limits.windows.filter(({ name }) =>
+    /^(?:limit|monthly|weekly|daily|\d+-(?:day|hour|minute))(?: (?:Opus|Sonnet|Haiku|Fable))?$/i.test(name));
+  const windows = readings.length === 0 ? null : readings.map(({ name, usedPercent, resetsAt }) => ({
+    window: name,
+    remainingPercent: Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100
+      && (resetsAt === null || resetsAt > now) ? 100 - usedPercent : null,
+  }));
+  const validUntil = Math.min(...account.limits.windows.flatMap(w => w.resetsAt !== null && w.resetsAt > now ? [w.resetsAt / 1000] : []));
+  const validity = Number.isFinite(validUntil) ? { validUntil } : {};
   const usedUp = account.limits.windows
-    .filter((window) => window.usedPercent >= 100 && window.resetsAt !== null && window.resetsAt > now && windowAppliesTo({ window, model }))
-    .sort((a, b) => b.resetsAt! - a.resetsAt!);
+    .filter((window) => window.usedPercent === 100 && (window.resetsAt === null || window.resetsAt > now) && windowAppliesTo({ window, model }))
+    .sort((a, b) => (b.resetsAt ?? Infinity) - (a.resetsAt ?? Infinity));
   const latest = usedUp[0];
-  return latest === undefined ? { available: true }
-    : { available: false, reason: `its ${latest.name} limit is used up`, retryAt: latest.resetsAt! / 1000 };
+  return latest === undefined ? { available: true, windows, ...validity }
+    : { available: false, windows, reason: `its ${latest.name} limit is used up`, ...validity,
+      ...(latest.resetsAt === null ? {} : { retryAt: latest.resetsAt / 1000 }) };
 }
+
+/** SQLite steps select a declared order for the duration of the step. Managed claims use only(). */
+export const WriterGroup = Context.Reference<string | undefined>('skill-sync/WriterGroup', { defaultValue: () => undefined });
 
 /**
  * THE CONFIGURED ORDER, KEPT: each call goes to the first subscription that may be tried. One whose limit reading shows it
@@ -51,27 +65,33 @@ export function accountAvailability(input: { readonly account: AccountReading; r
  * overload, a sign-in, a CLI that cannot start) passes the call to the next, and is tried again on the next call. Any other
  * failure fails the call: the next subscription is not tried for the step's own fault.
  */
-export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now = () => Date.now() / 1000) {
+export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now = () => Date.now() / 1000,
+  routing?: { readonly groups: ReadonlyMap<string, readonly InferenceSubscription[]>; readonly defaultGroup: string }) {
   const blocked = new Map<string, { readonly until: number; readonly reason: string }>();
-  const readings = new Map<string, { readonly expires: number; readonly status: Promise<WriterAvailability> }>();
+  const readings = new Map<InferenceSubscription, { expires: number; readonly status: Promise<WriterAvailability> }>();
   const block = (tool: string, until: number, reason: string) => {
     if (until > now()) blocked.set(tool, { until, reason });
   };
   const status = async (backend: InferenceSubscription): Promise<WriterAvailability> => {
+    let cached = readings.get(backend);
+    if (cached === undefined || cached.expires <= now()) {
+      const reading = backend.available().catch((): WriterAvailability =>
+        ({ available: false, unauthorized: true, reason: 'availability check failed' }));
+      cached = { expires: now() + 15, status: reading };
+      readings.set(backend, cached);
+    }
+    const reading = await cached.status;
+    cached.expires = Math.min(cached.expires, reading.validUntil ?? Infinity, reading.available ? Infinity : reading.retryAt ?? Infinity);
     const held = blocked.get(backend.tool);
-    if (held !== undefined && held.until > now()) return { available: false, retryAt: held.until, reason: held.reason };
-    const previous = readings.get(backend.tool);
-    if (previous !== undefined && previous.expires > now()) return previous.status;
-    const reading = backend.available().catch((): WriterAvailability => ({ available: false, reason: 'availability check failed' }));
-    readings.set(backend.tool, { expires: now() + 15, status: reading });
-    return reading;
+    if (held === undefined || held.until <= now() || (!reading.available && reading.unauthorized)) return reading;
+    return { ...reading, available: false, retryAt: held.until, reason: held.reason };
   };
   const available = async () => (await Promise.all(backends.map(async backend => ({ backend, status: await status(backend) }))))
     .filter(entry => entry.status.available).map(entry => entry.backend);
-  const run = <A, E, R>(use: (backend: InferenceSubscription) => Effect.Effect<A, E, R>) => Effect.gen(function* () {
+  const runWith = (choices: readonly InferenceSubscription[]) => <A, E, R>(use: (backend: InferenceSubscription) => Effect.Effect<A, E, R>) => Effect.gen(function* () {
     const reasons: string[] = [];
     const resets: number[] = [];
-    for (const backend of backends) {
+    for (const backend of choices) {
       const reading = yield* Effect.promise(() => status(backend));
       if (!reading.available) {
         reasons.push(backend.tool + ' ' + reading.reason);
@@ -92,6 +112,10 @@ export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now
     return yield* unavailable('writer', 'writers unavailable: ' + reasons.join(' / ') + retry);
   });
 
+  const run = <A, E, R>(use: (backend: InferenceSubscription) => Effect.Effect<A, E, R>) =>
+    Effect.flatMap(WriterGroup, group => runWith(routing ? routing.groups.get(group ?? routing.defaultGroup) ?? [] : backends)(use));
+  // A managed claim can use just its selected account. Keep the same limit and sign-in state as local calls.
+  const only = (backend: InferenceSubscription) => runWith(backends.includes(backend) ? [backend] : []);
   const writer: IWriter = {
     *write(input) {
       const earlierAttempts: WriterSpend[] = [];
@@ -106,7 +130,7 @@ export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now
       return { ...written, earlierAttempts };
     },
   };
-  return { writer, run, available, tools: backends.map(backend => backend.tool), backends };
+  return { writer, run, only, status, available, tools: backends.map(backend => backend.tool), backends };
 }
 
 export type WriterSelection = ReturnType<typeof selectWriter>;

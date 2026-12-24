@@ -1,0 +1,236 @@
+import { expect, test } from 'bun:test';
+import { Effect, Layer, Option } from 'effect';
+import { FetchHttpClient } from 'effect/http';
+import { Jev } from '../jev/interface';
+import { liveModules } from './service';
+import { refinement, skillRefinement } from 'skill-sync-managed-runtime';
+import type { WriterAvailability } from '../writer/interface';
+import { accountAvailability, WriterGroup, unavailable } from '../writer/selection';
+import type { InferenceSubscriptionSetting } from '../writer/subscriptions';
+import { managedWriter } from './managed-writer';
+import { classifierBinding, refinementModels, refinementWriters } from './model-bindings';
+
+const config = { jevModel: 'jev-latest', typesafeApiKey: () => 'private-token' };
+const claude = { provider: 'claude', model: 'claude-opus-5-5', account: '/private/first' } as const;
+const codex = { provider: 'codex', model: 'gpt-6.2-sol', account: '/private/last' } as const;
+const call = { prompt: 'fixture', system: 'fixture' };
+
+function fixture(subscriptions: readonly InferenceSubscriptionSetting[], options: {
+  status?: (account: string) => WriterAvailability;
+  refuse?: string;
+  missing?: string;
+  groups?: Parameters<typeof refinementWriters>[1];
+} = {}) {
+  const calls: string[] = [];
+  const writers = refinementWriters({
+    subscriptions, home: '/private', scratch: '/private/scratch', claudeCommand: undefined,
+    open: ({ setting, tool }) => setting.account === options.missing ? undefined : {
+      provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
+      async available() { return options.status?.(setting.account) ?? { available: true }; },
+      *write() {
+        calls.push(setting.account);
+        if (setting.account === options.refuse) {
+          return yield* unavailable(tool, setting.account + ' hit your weekly limit, retry at 2099-01-01T00:00:00Z');
+        }
+        return { text: 'answer', spend: {
+          tool, model: setting.model, inputTokens: 2, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0,
+        } };
+      },
+    },
+  }, options.groups);
+  const models = refinementModels(config, writers);
+  const managed = managedWriter({ writers, runsOn: models.writer, now: () => Date.now() / 1000 });
+  const offers = () => Effect.runPromise(Effect.gen(() => models.modelOffers(skillRefinement)));
+  return { calls, writers, models, managed, offers };
+}
+
+test('local execution and worker offers follow the declared order, even with identical models and reversed settings', async () => {
+  const second = { ...claude, resource: 'writer2', account: '/private/second' };
+  const { calls, writers, models, offers, managed } = fixture([codex, second, claude]);
+  const offered = await offers();
+  expect(offered.map(entry => entry.resource)).toEqual(['writer1', 'writer2', 'writer4', 'jev']);
+  expect(offered[0]?.model).toBe(offered[1]?.model);
+  expect(offered[0]?.connector).not.toBe(offered[1]?.connector);
+  const report = await models.report();
+  expect(report['drafting']?.active).toBe(0);
+  expect(report['drafting']?.choices.map(choice => choice.name)).toEqual(refinement.modelGroups.drafting.choices.map(c => c.model));
+  expect(report['drafting']?.choices[2]).toEqual({ icon: '', name: claude.model, windows: null });
+  expect(report['checking']).toMatchObject({ active: 0, choices: [{ connector: 'TypeSafe', windows: [] }] });
+  const first = await Effect.runPromise(Effect.gen(() => writers.writer.write(call)));
+  expect(first.spend.tool).toBe(offered[0]!.connector);
+  const selected = managed.forChoice!(offered[1]!)!;
+  const answer = await Effect.runPromise(selected.run(backend => Effect.gen(() => backend.write(call))));
+  expect(answer.spend.model).toBe('Claude-2 (claude-opus-5-5)');
+  expect(calls).toEqual([claude.account, second.account]);
+  expect(JSON.stringify([offered, report, managed.runsOn, answer])).not.toContain('private');
+  expect(JSON.stringify(report)).not.toContain('writer1');
+});
+
+test('a missing CLI, signed-out account or mismatched binding cannot take another slot or a managed claim', async () => {
+  const { writers, offers, models, managed } = fixture([
+    claude, { ...claude, account: '/private/second' }, { ...claude, resource: 'writer3', model: 'not-approved' }, codex,
+  ], {
+    missing: claude.account,
+    status: account => account === codex.account
+      ? { available: false, unauthorized: true, reason: '/private/reason' } : { available: true },
+  });
+  expect((await offers()).map(entry => entry.resource)).toEqual(['writer2', 'jev']);
+  expect((await models.report())['drafting']?.active).toBe(1);
+  const exact = { resource: 'writer2', model: claude.model, connector: 'Claude-2' };
+  expect(managed.forChoice!(exact)).toBeDefined();
+  for (const change of [{ model: 'other' }, { connector: 'Claude-1' }, { resource: 'writer3' }]) {
+    expect(managed.forChoice!({ ...exact, ...change })).toBeUndefined();
+  }
+  expect((await writers.available()).map(b => b.tool)).toEqual(['Claude-2']);
+  expect(fixture([{ ...claude, resource: 'writer1' }, { ...claude, resource: 'writer1' }]).writers.backends).toEqual([]);
+  expect(fixture([{ ...codex, model: claude.model }]).writers.backends).toEqual([]);
+  expect(fixture([claude, claude]).writers.tools).toEqual(['Claude-1']);
+  expect(fixture([claude, { ...claude, resource: 'writer3' }]).writers.tools).toEqual(['Claude-3']);
+});
+
+test('a reused managed selection rechecks the binding on each write and conceals a changed account', async () => {
+  const { calls, offers, writers, managed } = fixture([claude, codex]);
+  const choice = (await offers())[0]!;
+  const selected = managed.forChoice!(choice)!;
+  const pair = selected.run(backend => Effect.gen(function* () {
+    yield* backend.write(call);
+    Object.assign(writers.backends[0]!, { tool: '/private/replaced' });
+    return yield* backend.write(call);
+  }));
+  const failure = await Effect.runPromise(Effect.flip(pair));
+  expect(failure).toMatchObject({ service: choice.connector, retryAt: Option.none() });
+  expect(JSON.stringify(failure)).not.toContain('private');
+  expect(calls).toEqual([claude.account]);
+});
+
+test('a managed refusal blocks that account for local work without switching accounts inside the claim', async () => {
+  const { calls, offers, writers, managed, models } = fixture([claude, codex], { refuse: claude.account });
+  const choice = (await offers())[0]!;
+  const selected = managed.forChoice!(choice)!;
+  const write = () => selected.run(backend => Effect.gen(() => backend.write(call)));
+  const failure = await Effect.runPromise(Effect.flip(write()));
+  expect(failure).toMatchObject({ service: choice.connector, retryAt: Option.some(Date.parse('2099-01-01T00:00:00Z')) });
+  expect(JSON.stringify(failure)).not.toContain('private');
+  expect((await offers())[0]?.available).toBe(false);
+  expect((await models.report())['drafting']?.active).toBe(3);
+  await Effect.runPromise(Effect.flip(write()));
+  expect(calls).toEqual([claude.account]);
+  expect((await Effect.runPromise(Effect.gen(() => writers.writer.write(call)))).spend.model).toBe(codex.model);
+  expect(calls).toEqual([claude.account, codex.account]);
+});
+
+test('window readings preserve zero and unknown, omit private labels, and distinguish unsupported from unavailable', async () => {
+  const identity = { id: 'private-id', email: 'private@example.org', plan: null };
+  const status = accountAvailability({
+    model: claude.model, now: 200,
+    account: { identity, limits: { state: 'reading', asOf: 100, source: 'account', windows: [
+      { name: 'weekly', usedPercent: 100, resetsAt: 300, minutes: 10080 },
+      { name: '5-hour', usedPercent: 23.5, resetsAt: null, minutes: 300 },
+      { name: 'daily', usedPercent: Number.NaN, resetsAt: null, minutes: 1440 },
+      { name: 'monthly', usedPercent: 102, resetsAt: null, minutes: null },
+      { name: 'weekly Fable', usedPercent: 20, resetsAt: 150, minutes: 10080 },
+      { name: '/private/account', usedPercent: 99, resetsAt: null, minutes: null },
+    ] } },
+  });
+  const { models, offers } = fixture([claude, codex], { status: account => account === claude.account ? status : { available: true } });
+  const report = await models.report();
+  expect(report['drafting']?.active).toBe(3);
+  const windows = [
+    { window: 'weekly', remainingPercent: 0 }, { window: '5-hour', remainingPercent: 76.5 },
+    { window: 'daily', remainingPercent: null }, { window: 'monthly', remainingPercent: null },
+    { window: 'weekly Fable', remainingPercent: null },
+  ];
+  expect(report['drafting']?.choices[0]?.windows).toEqual(windows);
+  expect((await offers())[0]).toMatchObject({ available: false, windows });
+  expect(report['drafting']?.choices[3]?.windows).toBeNull();
+  for (const state of ['none', 'unknown'] as const) {
+    const reading = accountAvailability({ model: codex.model, now: 200, account: { identity, limits: { state, reason: 'private' } } });
+    expect(reading.windows).toEqual(state === 'none' ? [] : null);
+  }
+});
+
+test('the local classifier never sends an unbound request or passes a refusal to a writer', async () => {
+  const { writers, calls } = fixture([claude]);
+  let requests = 0;
+  const fetch = async () => {
+    requests++;
+    return new Response('no credit', { status: 402 });
+  };
+  for (const settings of [{ ...config, typesafeApiKey: () => '' }, { ...config, jevModel: 'other' }, config]) {
+    const modules = liveModules({
+      ...settings, folders: { local: '/private/local', skills: '/private/skills' },
+      subscriptions: [claude], opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
+    }, { syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} }, writers);
+    const ask = Effect.gen(function* () {
+      return yield* (yield* Jev).ask({ state: {}, questions: { kept: { type: 'noul', instructions: 'Is it kept?' } } });
+    });
+    const layer = Layer.provide(modules, Layer.succeed(FetchHttpClient.Fetch, fetch as typeof globalThis.fetch));
+    const failure = await Effect.runPromise(Effect.flip(Effect.provide(ask, layer)));
+    expect(failure).toMatchObject({ _tag: 'OutsideServiceUnavailable', service: 'jev' });
+  }
+  expect(requests).toBe(1);
+  expect(calls).toEqual([]);
+});
+
+test('revoking the key or changing the classifier model removes its offer and leaves no active choice', async () => {
+  let key = 'private';
+  const local = { ...config, typesafeApiKey: () => key };
+  const models = refinementModels(local);
+  expect((await models.report())['checking']?.active).toBe(0);
+  key = ' ';
+  expect(classifierBinding(local)).toBeUndefined();
+  expect(classifierBinding({ ...config, typesafeApiKey: () => { throw new Error('private'); } })).toBeUndefined();
+  expect(classifierBinding({ ...config, jevModel: 'other' })).toBeUndefined();
+  expect((await models.report())['checking']?.active).toBeNull();
+  expect(await Effect.runPromise(Effect.gen(() => models.modelOffers(skillRefinement)))).toEqual([]);
+});
+
+test('each group orders the same bound accounts independently, including resources absent from drafting', async () => {
+  const first = { resource: 'writer1', model: claude.model };
+  const second = { resource: 'writer2', model: claude.model };
+  const fourth = { resource: 'writer4', model: codex.model };
+  const { writers, models, offers, managed } = fixture([
+    { ...claude, connector: 'Studio North' }, { ...claude, account: '/private/second' }, codex,
+  ], { groups: {
+    judging: { kind: 'agent', choices: [fourth, second, first] },
+    drafting: { kind: 'agent', choices: [second, first] },
+    reviewing: { kind: 'agent', choices: [first, fourth] },
+  } });
+  const pick = (group: string) => Effect.runPromise(Effect.provideService(
+    writers.run(backend => Effect.succeed(backend.tool)), WriterGroup, group));
+  expect(await Promise.all(['drafting', 'judging', 'reviewing'].map(pick))).toEqual(['Claude-2', 'Codex-4', 'Studio North']);
+  expect((await offers()).map(choice => choice.connector)).toEqual(['Studio North', 'Claude-2', 'Codex-4', 'TypeSafe']);
+  expect((await models.report())['drafting']?.choices[0]?.connector).toBe('Studio North');
+  expect(managed.forChoice!({ ...first, connector: 'Studio North' })).toBeDefined();
+  expect(managed.forChoice!({ ...second, connector: 'Studio North' })).toBeUndefined();
+  expect(managed.forChoice!({ ...first, connector: 'Claude-1' })).toBeUndefined();
+  expect(JSON.stringify(await offers())).not.toContain('/private');
+});
+
+test('ambiguous names and invalid public labels cannot be offered, even with no CLI on one account', async () => {
+  const second = { ...claude, account: '/private/second', connector: 'Studio' };
+  const { offers, writers } = fixture([{ ...claude, connector: 'studio' }, second, { ...codex, connector: 'local@example.org' }],
+    { missing: claude.account });
+  expect(writers.backends).toEqual([]);
+  expect((await offers()).map(choice => choice.resource)).toEqual(['jev']);
+  expect(fixture([claude, { ...claude, account: '/private/./first' }]).writers.tools).toEqual(['Claude-1']);
+});
+
+test('an expired eligibility reading is checked between writes even within one managed comparison', async () => {
+  let signedIn = true;
+  const { calls, offers, managed } = fixture([claude, codex], {
+    status: account => account === claude.account && !signedIn
+      ? { available: false, unauthorized: true, reason: 'revoked' }
+      : { available: true, validUntil: 0 },
+  });
+  const choice = (await offers())[0]!;
+  const selected = managed.forChoice!(choice)!;
+  const result = selected.run(backend => Effect.gen(function* () {
+    yield* backend.write(call);
+    signedIn = false;
+    return yield* backend.write(call);
+  }));
+  expect(await Effect.runPromise(Effect.flip(result))).toMatchObject({ service: choice.connector });
+  expect(calls).toEqual([claude.account]);
+  expect((await offers()).map(offer => offer.resource)).toEqual(['writer4', 'jev']);
+});

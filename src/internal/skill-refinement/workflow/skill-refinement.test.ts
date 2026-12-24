@@ -14,8 +14,9 @@ import { SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { workflowDirectory } from '../../workflows';
 import { makeService } from '../service';
+import { refinementWriters } from '../model-bindings';
 import { AgentStep, SET_WORKFLOW_RUNS_SQL, RUN_STARTS, RUN_ENDS, A_STEP_FAILS } from '@jive-sh/workflow-platform';
-import { refinement } from 'skill-sync-managed-runtime';
+import { refinement, skillRefinement } from 'skill-sync-managed-runtime';
 import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
 import { CONSOLIDATION } from './consolidation';
@@ -128,7 +129,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   expect(declared.steps().map(({ name, description }) => ({ name, description }))).toEqual(
     Object.values(refinement.steps).map(({ name, description }) => ({ name, description })),
   );
-  expect(declared.graph?.()).toEqual(refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS }));
+  expect(declared.graph?.()).toEqual(refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS, compiled: skillRefinement.graph }));
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
@@ -147,15 +148,29 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
     expect(snapshot.type).toBe('workflowActivity');
     expect(snapshot.workflow.id).toBe(workflow);
     expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
-      kind: 'agent', models: [{ icon: 'anthropic', name: 'claude-opus-5-5' }],
+      kind: 'agent', modelGroup: 'drafting', models: snapshot.workflow.modelGroups.drafting.choices,
     }));
     expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
-      kind: 'decision', models: [{ icon: 'typesafe', name: 'Jev', kind: 'classification' }],
+      kind: 'decision', modelGroup: 'checking', models: [expect.objectContaining({ name: 'jev-latest', kind: 'classification' })],
     }));
+    expect(snapshot.workflow.modelGroups.drafting.choices.map((choice: { name: string }) => choice.name))
+      .toEqual(refinement.modelGroups.drafting.choices.map(choice => choice.model));
+    expect(snapshot.runtime.modelGroups.checking).toMatchObject({
+      active: 0, choices: [{ name: 'jev-latest', connector: 'TypeSafe', windows: [] }],
+    });
+    expect(snapshot.workflow.edges.every((edge: { guard?: string }) => edge.guard?.trim())).toBe(true);
     if (workflow === WORKFLOW) {
+      for (const step of Object.values(refinement.steps)) {
+        if ('modelGroup' in step) expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
+          id: step.name, modelGroup: step.modelGroup, kind: refinement.modelGroups[step.modelGroup].kind,
+        }));
+      }
+      expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ to: 'Pick', guard: 'Manual trigger' }));
+      expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ to: 'Pick', guard: 'On feedback' }));
       expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({ id: refinement.steps.DRAFT.name, title: refinement.titles.DRAFT }));
       expect(snapshot.runtime.workflow.windows[1].completed).toBe(1);
       expect(snapshot.runtime.steps.Draft.windows[1].time.total).toBeGreaterThanOrEqual(0);
+      expect(snapshot.runtime.steps.Draft.windows[1].time.average).toBe(snapshot.runtime.steps.Draft.windows[1].time.total);
       expect(snapshot.runtime.steps.Draft.windows[1].usage).toBeNull();
       expect(snapshot.runtime.workflow.windows[24].wait.total).toBeGreaterThanOrEqual(0);
       expect(snapshot.runtime.workflow.windows[168].cpu.total).toBeGreaterThanOrEqual(0);
@@ -974,12 +989,12 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
   const folders = setUp('alternate-writer');
   const made: Record<string, number> = {};
   const backend = (tool: string, model: string): InferenceSubscription => ({
-    tool, provider: tool === 'codex' ? 'codex' : 'claude', model, acpAgent: () => Option.none(),
+    tool, provider: tool === 'Codex-4' ? 'codex' : 'claude', model, acpAgent: () => Option.none(),
     async available() { return { available: true }; },
     *write(input) {
       if (input.system.includes('These are your rules, loaded at the start')) {
         made[tool] = (made[tool] ?? 0) + 1;
-        if (tool === 'claude' && made[tool] === 2) {
+        if (tool === 'Claude-1' && made[tool] === 2) {
           return yield* unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...spend, model, tool });
         }
         const written = yield* fakeWriter.write(input);
@@ -989,9 +1004,13 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
       return { ...written, spend: { ...spend, model, tool } };
     },
   });
-  const writers = selectWriter([backend('claude', 'claude-opus-5-5'), backend('codex', 'gpt-6.2-sol')]);
+  const subscriptions = [{ provider: 'codex' as const, account: '.codex', model: 'gpt-6.2-sol' }, ...SUBSCRIPTIONS];
+  const writers = refinementWriters({
+    subscriptions, home: folders.local, scratch: folders.local, claudeCommand: undefined,
+    open: ({ tool, setting }) => backend(tool, setting.model),
+  });
   const service = makeService(
-    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
+    { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     Layer.mergeAll(
       Layer.succeed(Jev, fakeJev),
       Layer.succeed(Writer, writers.writer),
@@ -1009,15 +1028,19 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
       .map(run => path.join(folders.local, 'runs', run, 'replies.json')).find(file => fs.existsSync(file));
     const replies = JSON.parse(fs.readFileSync(results!, 'utf8')) as Array<{ reply: string }>;
     expect(replies).toHaveLength(16);
-    expect(replies.every(r => r.reply.endsWith('[codex]'))).toBe(true);
-    expect(made['claude']).toBeGreaterThan(1);
+    expect(replies.every(r => r.reply.endsWith('[Codex-4]'))).toBe(true);
+    expect(made['Claude-1']).toBeGreaterThan(1);
+    expect((await service.models.report())['drafting']?.active).toBe(3);
     expect(fs.readdirSync(path.join(folders.local, 'judge-calibration'))).toHaveLength(2);
     const db = new Database(platformDatabase(folders), { readonly: true });
     try {
       const spent = db.query("SELECT requests, model FROM step_runs WHERE step='A/B' LIMIT 1").get() as { requests: number; model: string };
       expect(spent.requests).toBe(32);
-      expect(spent.model).toContain('claude (claude-opus-5-5)');
-      expect(spent.model).toContain('codex (gpt-6.2-sol)');
+      expect(spent.model).toContain('Claude-1 (claude-opus-5-5)');
+      expect(spent.model).toContain('Codex-4 (gpt-6.2-sol)');
+      const draft = db.query("SELECT model FROM step_runs WHERE step='Draft' LIMIT 1").get() as { model: string };
+      expect(draft.model).toContain('Claude-1 (claude-opus-5-5)');
+      expect(draft.model).not.toContain('Codex-4');
     } finally { db.close(); }
   } finally {
     void service.runtime.dispose();

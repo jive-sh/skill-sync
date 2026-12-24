@@ -2,11 +2,19 @@ import {
   A_STEP_FAILS, inOrder, RUN_ENDS, RUN_STARTS, type StepDeclaration, type WorkflowDeclaration,
 } from '@jive-sh/workflow-platform';
 import {
-  type ActivityClassifier, type ActivityEffect, type ActivityInput, type ActivityModel, type ActivityStep, type ActivityWorkflow,
+  activityInputTitle, type ActivityClassifier, type ActivityEffect, type ActivityInput, type ActivityModel,
+  type ActivityRuntime, type ActivityStep, type ActivityWorkflow,
 } from 'skill-sync-managed-runtime/activity';
 import type { InferenceSubscriptionSetting } from './writer/subscriptions';
 
+interface ModelActivity {
+  readonly groups: NonNullable<ActivityWorkflow['modelGroups']>;
+  readonly report: () => Promise<NonNullable<ActivityRuntime['modelGroups']>>;
+}
+
 interface StepActivity {
+  readonly routing?: ModelActivity;
+  readonly modelGroup?: string;
   readonly title?: string;
   readonly inputs?: readonly ActivityInput[];
   readonly effects?: readonly ActivityEffect[];
@@ -39,6 +47,11 @@ export function writerModels(settings: readonly InferenceSubscriptionSetting[]):
 
 type LocalStep = StepDeclaration & { readonly display?: StepActivity };
 
+export function workflowModels(declaration: WorkflowDeclaration) {
+  const steps: readonly LocalStep[] = declaration.steps();
+  return steps.find(step => step.display?.routing)?.display?.routing;
+}
+
 function publicStep(step: LocalStep): ActivityStep {
   const { effects, models, question, classifiers } = step.display ?? {};
   const base = {
@@ -49,6 +62,15 @@ function publicStep(step: LocalStep): ActivityStep {
     if (step.runsOnItsOwnTrigger) return { ...base, kind: 'code', effects: [enqueue(step.workflow)] };
     return { ...base, kind: 'subworkflow', workflow: step.workflow };
   }
+  const { routing, modelGroup } = step.display ?? {};
+  if (routing && modelGroup) {
+    const group = routing.groups[modelGroup];
+    if (group?.kind === 'agent') return { ...base, kind: 'agent', modelGroup, models: group.choices };
+    if (group?.kind === 'decision') return {
+      ...base, kind: 'decision', modelGroup,
+      models: group.choices.map(model => ({ ...model, kind: 'classification' as const })),
+    };
+  }
   if (classifiers || step.runs === 'classification') return { ...base, kind: 'decision', models: classifiers ?? [] };
   if (step.runs === 'agentic') return { ...base, kind: 'agent', ...(models && { models }) };
   return { ...base, kind: 'code' };
@@ -57,11 +79,12 @@ function publicStep(step: LocalStep): ActivityStep {
 /** Stable declaration names bind the activity nodes to SQLite step records, including repeated calls and loops. */
 export function workflowActivity(declaration: WorkflowDeclaration): ActivityWorkflow {
   const steps: readonly LocalStep[] = declaration.steps();
+  const routing = workflowModels(declaration);
   const graph = declaration.graph === undefined ? inOrder(steps) : declaration.graph();
   const inputs: ActivityInput[] = [];
   const edges: ActivityWorkflow['edges'][number][] = [];
   const connect = (from: string, to: string, when: string) => {
-    edges.push({ id: 'edge-' + edges.length, from, to, ...(when && when !== 'always' ? { guard: when } : {}) });
+    edges.push({ id: 'edge-' + edges.length, from, to, guard: when && when !== 'always' ? when : 'Completed' });
   };
   for (const edge of graph) {
     if (edge.from === RUN_STARTS || edge.from === A_STEP_FAILS) {
@@ -71,7 +94,7 @@ export function workflowActivity(declaration: WorkflowDeclaration): ActivityWork
       for (const trigger of triggers) {
         const id = trigger.id + '-' + inputs.length;
         inputs.push({ ...trigger, id });
-        connect(id, edge.to, failure || !step?.display?.inputs ? edge.when : '');
+        connect(id, edge.to, failure ? 'A step failed' : activityInputTitle(trigger));
       }
     } else {
       connect(edge.from, edge.to, edge.when);
@@ -79,6 +102,7 @@ export function workflowActivity(declaration: WorkflowDeclaration): ActivityWork
   }
   return {
     id: declaration.name, title: declaration.name, inputs, steps: steps.map(publicStep), edges,
+    ...(routing && { modelGroups: routing.groups }),
     ...(edges.some(e => e.to === RUN_ENDS) && { ends: [{ id: RUN_ENDS, title: 'End' }] }),
   };
 }

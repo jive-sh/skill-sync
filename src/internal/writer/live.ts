@@ -7,6 +7,7 @@ import { accountFolderOf, subscriptionName, type InferenceSubscriptionSetting } 
 /** What a provider needs to run one configured subscription on this machine. */
 interface ProviderContext {
   readonly setting: InferenceSubscriptionSetting;
+  readonly tool: string;
   readonly home: string;
   readonly scratch: string;
   readonly claudeCommand: string | undefined;
@@ -14,16 +15,14 @@ interface ProviderContext {
 
 /** Each provider the settings can name, as its subscription on this machine; none where its CLI is not installed. */
 const PROVIDERS: Readonly<Record<InferenceSubscriptionSetting['provider'], (context: ProviderContext) => InferenceSubscription | undefined>> = {
-  claude: ({ setting, home, scratch, claudeCommand }) => claudeCommand === undefined ? undefined
-    : claudeWriter({ claudeCommand, claudeConfigDir: accountFolderOf({ setting, home }), model: setting.model, scratch, tool: subscriptionName(setting) }),
-  codex: ({ setting, home, scratch }) => codexWriter({ home, scratch, account: accountFolderOf({ setting, home }), model: setting.model, tool: subscriptionName(setting) }),
+  claude: ({ setting, tool, home, scratch, claudeCommand }) => claudeCommand === undefined ? undefined
+    : claudeWriter({ claudeCommand, claudeConfigDir: accountFolderOf({ setting, home }), model: setting.model, scratch, tool }),
+  codex: ({ setting, tool, home, scratch }) => codexWriter({ home, scratch, account: accountFolderOf({ setting, home }), model: setting.model, tool }),
 };
 
-/**
- * The configured inference subscriptions, in their order, as one writer (`selectWriter`): every agent step of the comment
- * watch and of skill refinement calls a model through it. A subscription whose CLI is not installed is left out; none at all
- * where no subscription can run here.
- */
+export const liveSubscription = (context: ProviderContext) => PROVIDERS[context.setting.provider](context);
+
+/** The comment watch uses the configured order, skipping subscriptions whose CLI is missing. */
 export function liveWriters(input: {
   readonly home: string;
   readonly scratch: string;
@@ -31,7 +30,7 @@ export function liveWriters(input: {
   readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>;
 }) {
   const backends = input.subscriptions.flatMap((setting) => {
-    const backend = PROVIDERS[setting.provider]({ setting, home: input.home, scratch: input.scratch, claudeCommand: input.claudeCommand });
+    const backend = liveSubscription({ ...input, setting, tool: subscriptionName(setting) });
     return backend === undefined ? [] : [backend];
   });
   return backends.length === 0 ? undefined : selectWriter(backends);

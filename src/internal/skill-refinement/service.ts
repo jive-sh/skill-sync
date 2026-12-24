@@ -31,7 +31,7 @@ import { makeManagedWorkerFiles } from './managed-worker-files';
 import { managedWriter, type ManagedWriter } from './managed-writer';
 import { runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
-import { writerJev } from '../jev/writer';
+import { classifierBinding, refinementModels, refinementWriters } from './model-bindings';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
@@ -42,8 +42,6 @@ import type { Jev } from '../jev/interface';
 import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './workflow/skill-refinement';
 import { CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
 import { Writer } from '../writer/interface';
-import { liveWriters } from '../writer/live';
-import { writerModels } from '../workflow-activity';
 import { describeSubscriptions, readInferenceSubscriptions, type InferenceSubscriptionSetting } from '../writer/subscriptions';
 import type { WriterSelection } from '../writer/selection';
 import { openToRead } from '../database';
@@ -55,7 +53,7 @@ export interface ServiceConfig {
   /** Jev's API key, read when used; empty while none is set, so its steps fail with that reason. */
   readonly typesafeApiKey: () => string;
   readonly jevModel: string;
-  /** The inference subscriptions the generative steps run on, in their order: what an item runs on, with Jev and the code. */
+  /** The machine accounts available to bind to the workflow's declared resources. */
   readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>;
   /** The Opus judge's grades of the original replies, the bar Jev is calibrated against. */
   readonly opusJudgeGrades: ReadonlyArray<{ readonly case: string; readonly pass: boolean }>;
@@ -85,9 +83,10 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   const now = config.now ?? (() => Date.now() / 1000);
   const configFingerprint = () => JSON.stringify({
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
-    jev: config.jevModel, jevKeySet: config.typesafeApiKey().length > 0, subscriptions: describeSubscriptions(config.subscriptions),
+    jev: config.jevModel, jevKeySet: classifierBinding(config) !== undefined, subscriptions: describeSubscriptions(config.subscriptions),
+    bindings: config.subscriptions.map(({ resource, connector }) => [resource, connector]),
   });
-  const models = { jev: config.jevModel, writer: describeSubscriptions(config.subscriptions), preferences: writerModels(config.subscriptions) };
+  const models = refinementModels(config, writers);
   const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models });
   const consolidation = defineSkillConsolidation({ platform, folders, configFingerprint, models, parts: maintenance.parts, system: draftSystem });
   const layer = pipe(
@@ -114,6 +113,8 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       const work = await Effect.runPromise(d.pending());
       await Effect.runPromise(platform.tasks.recordListing({ workflow: d.name, work, everyItem: false }));
     }
+    // Keep admission, history and managed timers working on machines without a matching local CLI.
+    if (writers?.backends.length === 0) return;
     const state = new Map<string, { readonly limits: Awaited<ReturnType<typeof readLimits>>; readonly going: number; readonly noWork: string | null }>();
     for (const d of declared) {
       // A consolidation run starts only while one is due: a run waiting at its Pick would hold its run slot for nothing.
@@ -190,7 +191,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       },
     });
 
-  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, consolidation };
+  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, consolidation, models };
 };
 
 /** What the live modules need beyond the service's configuration: skill-sync's synced list. */
@@ -202,9 +203,9 @@ export interface LiveInputs {
   readonly addToSynced: AddToSynced;
 }
 
-/** The live modules the workflow's steps call: Jev (the writers answering its questions where TypeSafe cannot), the generative model and the synced skills. */
+/** The live modules the workflow's steps call: the declared Jev classifier, the generative model and the synced skills. */
 export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills' | 'syncedNames' | 'addToSynced'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
-  JevLive({ apiKey: config.typesafeApiKey, model: config.jevModel }, writerJev(writers)),
+  JevLive({ apiKey: () => classifierBinding(config)?.key ?? '', model: config.jevModel }),
   Layer.succeed(Writer, writers.writer),
   SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills, syncedNames: live.syncedNames, addToSynced: live.addToSynced }),
 );
@@ -310,8 +311,9 @@ export const startSkillRefinement = async (input: {
       readonly token: () => Promise<string>;
       readonly filesForRun: (run: string) => ReturnType<typeof makeManagedWorkerFiles>['forRun'] extends (run: string) => infer Files ? Files : never;
       readonly config: ServiceConfig;
-      /** The machine's order of inference subscriptions, which the managed steps' generative calls go to (`managedWriter`). */
+      /** Bind each managed claim to the exact connector offered by this machine. */
       readonly writer: ManagedWriter;
+      readonly modelOffers: ReturnType<typeof refinementModels>['modelOffers'];
     }) => Promise<{ readonly worked: boolean; readonly installedTask: string | undefined }>;
   };
 }): Promise<void> => {
@@ -336,8 +338,7 @@ export const startSkillRefinement = async (input: {
     opusActionJudgeGrades: OPUS_ACTION_JUDGE_ORIGINAL.grades,
     intakes: machineIntakeFolders({ home: input.home, own: copy.folders }),
   };
-  const writers = liveWriters({ home: input.home, scratch: runFolder(config.folders, 'writer-scratch'), claudeCommand: input.claudeCommand, subscriptions: config.subscriptions });
-  if (writers === undefined) return input.onState({ notRunning: `no configured inference subscription can run on this machine (${describeSubscriptions(config.subscriptions)})` });
+  const writers = refinementWriters({ home: input.home, scratch: runFolder(config.folders, 'writer-scratch'), claudeCommand: input.claudeCommand, subscriptions: config.subscriptions });
   // A machine's first start has no such folder yet, and the outbox opens before the service makes its own folders.
   fs.mkdirSync(config.folders.local, { recursive: true });
   const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
@@ -348,13 +349,13 @@ export const startSkillRefinement = async (input: {
   const cutOver = async () => outbox !== undefined && await Effect.runPromise(outbox.cutOver());
   const service = makeService(config, liveModules(config, input, writers), cutOver, writers);
   let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
-  console.log(`[skill refinement] working from ${copy.skillFolder}; Jev key ${config.typesafeApiKey().length > 0 ? 'set' : 'NOT set: Classify fails until it is'}; generative writers: ${writers.tools.join(', ')}`);
+  console.log(`[skill refinement] Jev ${classifierBinding(config) ? 'configured' : 'unavailable'}, writers: ${service.models.writer}`);
   // The engine starts with the runtime; resumed runs continue from their records.
   await service.runtime.runPromise(Effect.void);
   if (input.managed !== undefined && outbox !== undefined) {
     const managed = input.managed;
     // The same selection the local workflows use: a subscription either finds limited, both skip until its reset.
-    const writer = managedWriter({ writers, runsOn: describeSubscriptions(config.subscriptions), now: () => Date.now() / 1000 });
+    const writer = managedWriter({ writers, runsOn: service.models.writer, now: () => Date.now() / 1000 });
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(MANAGED_WORKER_WAIT_SECONDS * 1000); },
@@ -376,7 +377,10 @@ export const startSkillRefinement = async (input: {
             // local pause too, without interrupting feedback delivery to other machines.
             const limits = await Effect.runPromise(service.platform.storage.budgets.limitsOf(WORKFLOW));
             if (!workerEnabled(limits)) return false;
-            const result = await managed.workOnce({ deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config, writer });
+            const result = await managed.workOnce({
+              deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun,
+              config, writer, modelOffers: service.models.modelOffers,
+            });
             if (result.installedTask !== undefined) await Effect.runPromise(outbox.recordInstallation(result.installedTask));
             // An idle turn logs nothing; a step taken from the organization is the worker's only sign in the log that it works.
             if (result.worked) {

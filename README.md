@@ -150,16 +150,21 @@ with `#accounts`, `#computers`, `#refinement` or `#workflows`.
 ### Reading workflow activity
 
 Running and queued tasks describe the moment the daemon read them. A long queue can show fewer rows than its
-total so the response fits in 64 KiB. The 1-hour, 24-hour and 7-day counts use the time a task entered the
-queue or, where the engine records no queue, the time it started. The duration and CPU totals and percentiles
-use tasks that finished in that window, including work that started earlier. Workflow duration starts at
-queue entry when recorded. A step's duration starts at its first attempt.
+total so the response fits in 64 KiB. Finished counts, averages and percentiles use runs that finished the
+workflow in the selected hour, day or week, including work that started earlier. Each run contributes one measurement per step or
+queue it visited. Retries stay in the same measurement. Workflow duration starts at queue entry when recorded.
+A step's duration starts at its first attempt. Missing measurements remain unknown.
 
 The daemon reports queue wait only where it knows when a task entered the queue. When several triggers lead
 to the same step, the local records can show how many tasks reached the step without identifying the trigger.
-Comment watch groups independently scheduled workflows, so it has no run duration of its own. Model names show
-configured preferences in order. Token counts and list prices do not establish a billed amount or a share of a
-particular subscription period, so the daemon leaves those costs unavailable.
+Each incoming queue carries the trigger or outcome name. Comment watch groups independently scheduled workflows,
+so it has no run duration of its own.
+
+Skill refinement and Skill consolidation show each step's model preferences in order. The active choice is the
+first available connector for new work. A run keeps the model it used even if availability changes later.
+A window shows the percentage of the connector's allowance left. Zero means exhausted. An unknown reading
+stays unknown, and connectors without quota support have no windows. Token counts and list prices do not
+establish a billed amount or a share of a subscription period, so the daemon leaves those costs unavailable.
 
 Every file shows the first 8 characters of its SHA-256, amber when a folder's copy differs from the synced
 one. The page reloads itself when a new version of the service is deployed.
@@ -332,18 +337,13 @@ run history and files on this machine.
   `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR` when that is set, else the one whose `.local/` already holds the workflow's
   database, else the first Claude account's. Its `.local/` holds the queue, run files and databases; skill-sync never
   syncs a name starting with a dot, so they stay on the machine. The intakes of every copy on the machine are read.
-- **Models:** Jev, with the key in `TYPESAFE_API_KEY` or the skill folder's `typesafe-api-key` file, classifies and
-  judges. Draft, the A/B replies and the Opus judge run on the machine's inference subscriptions, in the order
-  `inferenceSubscriptions` gives them (see [Configuration](#configuration)), each through its provider's CLI, found as
-  for account usage. Code picks the subscription for each call, never a step: the first that may be tried answers. One
-  whose limit reading shows a limit on its model used up is skipped while the reading says so; one that refuses for a
-  usage limit is skipped until the reset its refusal states; one that cannot do the work for another reason outside the
-  step (an overload, a sign-in, a CLI that cannot start) passes the call to the next. Where TypeSafe cannot answer (no
-  credit, a 408, 429 or 5xx, unreachable, an unknown model), the same subscriptions answer Jev's questions as JSON, with
-  each probability the model's own estimate. Their answers are recorded under the model `jev fallback: <subscription>
-  (<model>)`. A step fails only when TypeSafe and every subscription refuse, and its outcome names each one's reason.
-  What a usage limit is, in every provider's words and every recorded outcome, is read in one place:
-  `src/internal/writer/limit.ts`. The managed worker's steps (below) call the same selection.
+- **Model selection.** Both runners use the model groups in `jive-agentic-workflow-skill-refinement`.
+  The writing group lists three Claude accounts using `claude-opus-5-5` followed by one Codex account using
+  `gpt-6.2-sol`. The classifier group uses `jev-latest` on TypeSafe. Set `TYPESAFE_API_KEY` or supply the key
+  in the skill folder's `typesafe-api-key` file. If Jev is unavailable, the step waits for a retry.
+  The local runner uses the first eligible writer in the declared order. After an outside failure during an
+  A/B comparison, the next eligible writer repeats the entire comparison. Both runners share the reset time
+  for a limited account. See [Configuration](#configuration) for account bindings.
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
@@ -351,13 +351,25 @@ run history and files on this machine.
   deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The daemon bundles the
   workflow version pinned in `managed-runtime/package.json`. Each claim includes that package version. The server
   assigns work only to a matching worker. If an older server rejects the version field, the worker keeps sending it
-  on every retry. Both runners use the configured subscription order through `src/internal/writer/selection.ts`.
-  If a subscription refuses partway through an A/B comparison, the next one repeats the whole comparison. Both
-  runners skip a subscription at its usage limit until it resets. The managed worker reads and installs skills through
+  on every retry. Each turn offers the declared resources this device can supply, with public connector names,
+  availability and remaining allowances. Account paths, sign-in details and API keys stay local. The worker uses
+  only the resource, model and connector selected for the claim. A refusal requires a new claim. A machine with
+  no matching writer can still deliver feedback and run the managed retry timer.
+  The managed worker reads and installs skills through
   the service using this machine’s sign-in. Once the worker confirms installation of an item this machine submitted,
   the daemon can drain active local runs and copy the pending intake into the managed outbox in one transaction.
   The original intake files and SQLite history stay on the machine. Grants need jive-daemon 0.23.0 or later,
   the first with the worker grant request.
+- **Moving from Skill refinement 0.8.0 to 0.9.0.** Upgrade the service to read both report formats before
+  starting a 0.45.0 daemon. Keep a 0.44.0 worker available for 0.8.0 work until the organization has verified
+  the pending tasks and their checkpoints. Before changing registration, check that the issuer accepts grouped
+  offers and that the new worker has a current grant, at least one eligible writer and access to Jev. A successful
+  sign-in or an idle turn alone cannot establish readiness. The issuer must authorize the exact model and resource.
+  Never retry a rejected grouped claim as an unversioned claim.
+- **Rolling back.** Keep the service that accepts both report formats. Check the pending task identities and
+  checkpoint compatibility before restoring the matching workflow and worker together. Remove the optional
+  `resource` and `connector` keys from the subscription settings before restarting a 0.44.0 daemon. Its strict
+  settings reader rejects both keys. Keep the local SQLite database, intake, managed outbox and run folders intact.
 - **Managed worker failures in the log:** connecting (getting a grant), delivering feedback and taking a turn of managed
   work each log their failure with its cause: on the first failure, when the reason changes, and once when that
   operation succeeds again, never on every retry. A Convex request ID is no change of reason. A failed connect is retried in 5 seconds; undelivered feedback stays
@@ -1501,22 +1513,34 @@ The commands of a Slack harness are a workflow of their own, **Answer harness co
 ## Configuration
 
 `~/.jive/skill-sync.jsonc` holds the endpoint, written on first run, what the machine watches (above)
-where you add it, and `inferenceSubscriptions`: the order every agent step of the comment watch and skill refinement runs
-in. Each entry names a provider whose CLI runs it (`claude` or `codex`), the account it runs as (its folder's name in the
-home folder, as the dashboard names accounts, or an absolute path) and the model it asks for:
+where you add it, and `inferenceSubscriptions`. The comment watch tries subscriptions in file order.
+Each entry names the provider whose CLI runs it (`claude` or `codex`), the account folder and the model.
+You can use a folder name in the home directory or an absolute path.
 
 ```json
 {
   "inferenceSubscriptions": [
-    { "provider": "codex", "account": ".codex", "model": "gpt-6.2-sol" },
-    { "provider": "claude", "account": ".claude-alex", "model": "claude-opus-5-5" }
+    { "provider": "codex", "account": ".codex", "model": "gpt-6.2-sol", "resource": "writer4" },
+    { "provider": "claude", "account": ".claude", "model": "claude-opus-5-5", "resource": "writer2", "connector": "Studio North" }
   ]
 }
 ```
 
+Skill refinement binds `writer1`, `writer2` and `writer3` to Claude and `writer4` to Codex. In the example,
+Skill refinement tries the second Claude slot before Codex. Set the optional `resource` to keep an account
+in a particular slot. Duplicate assignments or an incorrect provider or model leave that slot unbound.
+For entries without `resource`, the daemon fills unassigned slots in file order by matching provider and model.
+It assigns slots before checking for installed CLIs, so a missing CLI leaves a gap. Each group orders the
+same slots independently.
+
+The optional `connector` is a public name visible in workflow reports and claims. Without one, `writer2`
+appears as `Claude-2` even if it is the first available choice. Use a unique name of up to 48 letters, digits,
+spaces, underscores or hyphens, starting with a letter or digit. Avoid personal details and account names.
+The daemon rejects paths, addresses and reserved labels. If two bindings share a label, neither is offered.
+
 Where the file names none, the daemon writes, as it starts, the order the machine ran in before: Claude on the account
 skill refinement works from, the machine's other Claude accounts, then Codex where its CLI is installed. From then on the
-file is the only source of the order. A machine with no such account gets none written, and an empty order runs no agent
+file supplies the machine's accounts. A machine with no such account gets none written, and an empty order runs no agent
 step: the comment watch still finds, delivers and posts, and Find lesson and skill refinement wait for a subscription. The daemon reads it when it starts, and the comment watch whenever it starts again
 on a watch command. A subscription whose CLI is not installed is left out; a key misspelled or an entry missing a field
 is refused, and the comment watch and skill refinement say why.

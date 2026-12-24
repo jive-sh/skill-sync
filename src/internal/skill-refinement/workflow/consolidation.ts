@@ -25,7 +25,7 @@
  *   Record findings   every finding with what became of it, in the run's folder and, so every machine reads when the
  *                     last consolidation was, in the synced `autonomous-skill-refinement/consolidations/`.
  */
-import { jev } from 'skill-sync-managed-runtime/activity';
+import { refinement } from 'skill-sync-managed-runtime';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
@@ -282,13 +282,13 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     description: CONSOLIDATION_DESCRIPTION,
     steps: () => [
       activity({ step: PICK, inputs: [onEvent('synced skills', 'initial review', 'text changed', 'previous review installed changes')], question: 'Is a review due?' }),
-      activity({ step: CALIBRATE, classifiers: [jev], question: 'Are the judges calibrated?' }),
-      activity({ step: REVIEW, models: deps.models.preferences ?? [], question: 'Is there a finding to resolve?' }),
-      activity({ step: DRAFT, models: deps.models.preferences ?? [], question: 'Can a change be tested?' }),
-      activity({ step: CHOOSE, classifiers: [jev], question: 'Are there cases to compare?', effects: [action('evaluation case', 'assign section')] }),
-      activity({ step: AB, models: deps.models.preferences ?? [] }),
-      activity({ step: JUDGE, models: deps.models.preferences ?? [], question: 'Did a change win?' }),
-      activity({ step: INSTALL, classifiers: [jev], question: 'Are there more findings?', effects: installationEffects }),
+      activity({ step: CALIBRATE, routing: deps.models, modelGroup: refinement.steps.CALIBRATE.modelGroup, question: 'Are the judges calibrated?' }),
+      activity({ step: REVIEW, routing: deps.models, modelGroup: refinement.steps.DRAFT.modelGroup, question: 'Is there a finding to resolve?' }),
+      activity({ step: DRAFT, routing: deps.models, modelGroup: refinement.steps.DRAFT.modelGroup, question: 'Can a change be tested?' }),
+      activity({ step: CHOOSE, routing: deps.models, modelGroup: refinement.steps.CHOOSE.modelGroup, question: 'Are there cases to compare?', effects: [action('evaluation case', 'assign section')] }),
+      activity({ step: AB, routing: deps.models, modelGroup: refinement.steps.AB.modelGroup }),
+      activity({ step: JUDGE, routing: deps.models, modelGroup: refinement.steps.JUDGE.modelGroup, question: 'Did a change win?' }),
+      activity({ step: INSTALL, routing: deps.models, modelGroup: refinement.steps.INSTALL.modelGroup, question: 'Are there more findings?', effects: installationEffects }),
       activity({ step: RECORD, effects: [action('synced consolidation', 'record findings')] }),
     ],
     picksQueueHead: true,

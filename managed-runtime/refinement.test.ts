@@ -14,6 +14,16 @@ test('SQLite and the managed worker load the same published workflow release', (
   expect(runtime.runManagedTurn).toBe(runManagedTurn);
   expect(runtime.refinement).toBe(refinement);
   expect(skillRefinement.graph.title).toBe(refinement.WORKFLOW);
+  expect(runtime.skillRefinement).toBe(skillRefinement);
+  expect(skillRefinement.graph.modelGroups).toEqual(refinement.modelGroups);
+  for (const [key, local] of Object.entries(refinement.steps)) {
+    if (!('modelGroup' in local)) continue;
+    const step = skillRefinement.graph.steps.find(candidate => candidate.id === key.toLowerCase());
+    expect(step?.modelGroup).toBe(local.modelGroup);
+    for (const choice of refinement.modelGroups[local.modelGroup].choices) {
+      expect(step?.access?.resources).toContain(choice.resource);
+    }
+  }
   const shared = Object.keys(refinement.steps).filter((key) => key !== 'PICK').map((key) => key.toLowerCase());
   expect(Object.keys(skillRefinement.runnableSteps).sort()).toEqual([...shared, 'requeueDue'].sort());
 });
@@ -21,16 +31,19 @@ test('SQLite and the managed worker load the same published workflow release', (
 test('the managed diagram and SQLite route every feedback step the same way', () => {
   const ids = new Map<string, string>(Object.entries(refinement.steps).map(([id, step]) => [step.name, id.toLowerCase()]));
   // SQLite picks from the local queue. Jive starts with an assigned item and schedules retries separately.
-  const graph = refinement.graph({ RUN_STARTS: 'start', RUN_ENDS: 'end', A_STEP_FAILS: 'failure' });
-  const local = graph.flatMap(({ from, to }) => {
+  const graph = refinement.graph({ compiled: skillRefinement.graph, RUN_STARTS: 'start', RUN_ENDS: 'end', A_STEP_FAILS: 'failure' });
+  const local = graph.flatMap(({ from, to, when }) => {
     if (from === 'start' || from === 'failure' || (from === refinement.steps.PICK.name && to === 'end')) return [];
-    return [(from === refinement.steps.PICK.name ? 'item' : ids.get(from)) + '→' + (to === 'end' ? 'end' : ids.get(to))];
+    return [[from === refinement.steps.PICK.name ? 'item' : ids.get(from), to === 'end' ? 'end' : ids.get(to), when]];
   });
-  const managed = skillRefinement.graph.lines.flatMap(({ from, to }) => {
+  const managed = skillRefinement.graph.lines.flatMap(({ from, to, guard }) => {
     if ('event' in from && from.event !== 'task') return [];
     if ('step' in from && (from.step === 'requeueDue' || from.endState === 'failed')) return [];
-    return [('step' in from ? from.step : 'item') + '→' + ('step' in to ? to.step : 'end')];
+    return [[
+      'step' in from ? from.step : 'item', 'step' in to ? to.step : 'end',
+      'step' in from ? guard ?? from.endState : 'an item picked',
+    ]];
   });
-  // Jive distinguishes installed and noLongerApplies. Both leave the workflow at Install.
-  expect([...new Set(managed)].sort()).toEqual(local.sort());
+  // Distinct outcomes may leave the same step for the same destination. Keep each named queue.
+  expect(local).toEqual(managed);
 });

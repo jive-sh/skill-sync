@@ -47,10 +47,12 @@ class JevImpl implements IJev {
   constructor(private readonly client: HttpClient.HttpClient, private readonly config: JevConfig) {}
 
   *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable> {
+    const apiKey = this.config.apiKey();
+    if (!apiKey.trim()) return yield* Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason: 'no authorized classifier binding' }));
     const body = { model: this.config.model, state: input.state, questions: input.questions };
     const request = pipe(
       HttpClientRequest.post(SYSTEM_ONE_URL),
-      HttpClientRequest.bearerToken(this.config.apiKey()),
+      HttpClientRequest.bearerToken(apiKey),
       // Long context costs the same and lifts the 32k-per-question limit to 262k: a skill's sections fill a question.
       HttpClientRequest.setHeader('TypeSafe-Danger-Zone-Long-Context', 'true'),
       HttpClientRequest.bodyJsonUnsafe(body),

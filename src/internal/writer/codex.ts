@@ -56,7 +56,7 @@ export const codexWriter = ({ home, scratch, account, model, tool, command = fin
       const auth = await runCommand({ command, args: ['login', 'status'], cwd: scratch, env, timeoutMs: 5_000 });
       return auth.status === 0 && auth.failure === undefined
         ? { available: true }
-        : { available: false, reason: 'signed out or sign-in could not be verified' };
+        : { available: false, unauthorized: true, reason: 'signed out or sign-in could not be verified' };
     },
     *write(input: WriterInput) {
       const reply = yield* Effect.tryPromise({

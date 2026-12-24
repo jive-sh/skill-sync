@@ -1,12 +1,13 @@
 /** The SQLite adapter owns queue admission and retry timing. The package owns the steps, graph and execution. */
-import { refinement, refinementVersion } from 'skill-sync-managed-runtime';
-import { jev, type ActivityModel } from 'skill-sync-managed-runtime/activity';
+import { refinement, refinementVersion, skillRefinement } from 'skill-sync-managed-runtime';
+import type { refinementModels } from '../model-bindings';
+import { jev } from 'skill-sync-managed-runtime/activity';
 import { activity } from '../../workflow-activity';
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Option, Schema, Struct } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { WriterSelection } from '../../writer/selection';
+import { WriterGroup, type WriterSelection } from '../../writer/selection';
 import { shaOf } from '../skills/skill-text';
 import type { Intake } from '../feedback/intake';
 import type { WorkflowFolders } from '../paths';
@@ -37,7 +38,7 @@ export interface SkillRefinementDeps {
   readonly now: () => number;
   readonly writers?: WriterSelection | undefined;
   /** The models the agent steps run on, as the platform records them: Jev for the steps only Jev answers, the writer for the rest. */
-  readonly models: { readonly jev: string; readonly writer: string; readonly preferences?: readonly ActivityModel[] };
+  readonly models: ReturnType<typeof refinementModels>;
 }
 
 /**
@@ -66,7 +67,20 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     INSTALL: defineStep({ ...definition.INSTALL, at, model: deps.models.jev, writes: [] }),
   } satisfies Record<keyof typeof definition, unknown>;
   const { PICK, JUDGE } = steps;
-  const display = refinement.activityOf({ jev, models: deps.models.preferences ?? [] });
+  // Provide the group inside the recorded SQLite activity so concurrent retries cannot change one another's order.
+  const scoped = (group: string) => <A, E, R>(call: Effect.Effect<A, E, R>) => Effect.provideService(call, WriterGroup, group);
+  const calibrateOn = scoped(definition.CALIBRATE.modelGroup);
+  const draftOn = scoped(definition.DRAFT.modelGroup);
+  const compareOn = scoped(definition.AB.modelGroup);
+  const judgeOn = scoped(definition.JUDGE.modelGroup);
+  const routed = {
+    ...steps,
+    CALIBRATE: { run: (call, options) => steps.CALIBRATE.run(calibrateOn(call), options) },
+    DRAFT: { run: (call, options) => steps.DRAFT.run(draftOn(call), options) },
+    AB: { run: (call, options) => steps.AB.run(compareOn(call), options) },
+    JUDGE: { run: (call, options) => steps.JUDGE.run(judgeOn(call), options) },
+  } satisfies { [K in keyof typeof steps]: Pick<typeof steps[K], 'run'> };
+  const display = refinement.activityOf({ jev, models: [] });
   const { runFeedback, calibrate, calibrationLine, ab, judge } = refinement.refinementSteps({ ...deps, host: localHost });
 
   /** Pick: the queue's head, the platform's order. */
@@ -120,7 +134,10 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     // Draft, A/B and the Opus judge in Calibrate and Judge run on the writer; Classify, Choose examples and Install set Jev.
     model: deps.models.writer,
     description: WORKFLOW_DESCRIPTION,
-    steps: () => Struct.keys(definition).map((key) => activity({ step: steps[key], ...display[key] })),
+    steps: () => Struct.keys(definition).map(key => activity({
+      step: steps[key], ...display[key],
+      ...(key === 'PICK' ? {} : { routing: deps.models, modelGroup: definition[key].modelGroup }),
+    })),
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.map(deps.intake.open(), (open) => ({ lines: [{ label: 'feedback items to install', items: open }], waits: [] })), () => ({ lines: [], waits: [] })),
     // An item that failed on Jev or the generative model also runs on the retry time that failure gives it (`retry.ts`).
@@ -157,7 +174,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       return out as ReadonlyMap<string, { readonly fingerprint: string }>;
     }), () => new Map()),
     outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
-    graph: () => refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS }),
+    graph: () => refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS, compiled: skillRefinement.graph }),
   })(WORKFLOW, {
     payload: { run: Schema.String },
     idempotencyKey: ({ run }) => run,
@@ -169,12 +186,16 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     const { run } = payload as { readonly run: string };
     const picked = yield* PICK.run(pick(run));
     if (Option.isNone(picked)) return { item: null, outcome: 'nothing picked', finished: false };
-    return yield* runFeedback({ item: picked.value, run, steps });
+    return yield* runFeedback({ item: picked.value, run, steps: routed });
   }));
 
   return {
     workflow, layer, retryFallsDue, steps,
     /** What Skill consolidation runs the same way: the judges' calibration, A/B and Judge (`consolidation.ts`). */
-    parts: { calibrate, calibrationLine, ab, judge },
+    parts: {
+      calibrate: () => calibrateOn(calibrate()), calibrationLine,
+      ab: (input: Parameters<typeof ab>[0]) => compareOn(ab(input)),
+      judge: (input: Parameters<typeof judge>[0]) => judgeOn(judge(input)),
+    },
   };
 };

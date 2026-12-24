@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { classifierBinding, classifierConnector } from './model-bindings';
 import { managedDeploymentFetch } from './managed-deployment-fetch';
 import { managedWorkerCredentials } from './managed-worker-credentials';
 import type { runManagedTurn } from 'skill-sync-managed-runtime';
@@ -28,7 +29,7 @@ export const managedDaemon = ({ home, machineId, signal, skillSync }: {
       run ??= (await import('skill-sync-managed-runtime')).runManagedTurn;
       return credentials;
     },
-    workOnce: async ({ deployment, token, filesForRun, config, writer }: TurnInput) => {
+    workOnce: async ({ deployment, token, filesForRun, config, writer, modelOffers }: TurnInput) => {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       const worker = machineId();
       if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
@@ -36,7 +37,11 @@ export const managedDaemon = ({ home, machineId, signal, skillSync }: {
         deployment, token, filesForRun, worker, request: managedDeploymentFetch,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
-        jev: { apiKey: config.typesafeApiKey, model: config.jevModel },
+        jev: {
+          apiKey: () => classifierBinding(config)?.key ?? '', model: config.jevModel,
+          ...(classifierBinding(config) && { connector: classifierConnector }),
+        },
+        modelOffers,
         writer,
       });
     },

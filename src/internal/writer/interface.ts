@@ -4,6 +4,7 @@
  */
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Context, Data, type Effect, type Option } from 'effect';
+import type { ActivityModelWindow } from 'skill-sync-managed-runtime/activity';
 import type { InferenceSubscriptionSetting } from './subscriptions';
 
 /** What one call spent, as the model's API reported it, and its list price. */
@@ -42,9 +43,14 @@ export class Writer extends Context.Service<Writer, IWriter>()('Writer') {}
 export type WriterInput = Parameters<IWriter['write']>[0];
 
 /** Whether a subscription may be tried now; `retryAt` (unix seconds) is the reset its limit states, until which it is skipped. */
-export type WriterAvailability =
+export type WriterAvailability = {
+  /** The next quota reset that invalidates this reading, in unix seconds. */
+  readonly validUntil?: number;
+  readonly windows?: readonly ActivityModelWindow[] | null;
+} & (
   | { readonly available: true }
-  | { readonly available: false; readonly reason: string; readonly retryAt?: number };
+  | { readonly available: false; readonly reason: string; readonly retryAt?: number; readonly unauthorized?: boolean }
+);
 
 /** How to start an agent as an Agent Client Protocol agent over stdio (https://agentclientprotocol.com/protocol/v1/transports). */
 export interface AcpLaunch {

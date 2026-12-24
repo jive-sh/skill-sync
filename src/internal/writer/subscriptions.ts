@@ -2,7 +2,7 @@ import { parseSettings, updateSettings } from '../machine-jsonc';
 /**
  * THE INFERENCE SUBSCRIPTIONS EVERY AGENT STEP RUNS ON, IN ORDER: `inferenceSubscriptions` in `~/.jive/skill-sync.jsonc`, the
  * machine owner's configuration. Each names the provider whose CLI runs it, the account it runs as and the model it asks for.
- * Code tries them in this order and skips one that is limited until its reset (`selectWriter`); no workflow step names one.
+ * The comment watch uses this order directly. Skill refinement binds the entries to its declared writer resources.
  */
 import { Effect, Schema, SchemaIssue } from 'effect';
 import { randomUUID } from 'node:crypto';
@@ -12,11 +12,19 @@ import path from 'node:path';
 /** The key in the settings file. */
 export const SUBSCRIPTIONS_KEY = 'inferenceSubscriptions';
 
+/** Public connector labels are opt-in. Never derive them from a login or local path. */
+export const isConnectorLabel = (value: string) =>
+  value === value.trim() && /^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$/.test(value) && !/^(?:writer[0-9]+|jev|typesafe)$/i.test(value);
+
 export const InferenceSubscriptionSetting = Schema.Struct({
   provider: Schema.Literals(['claude', 'codex']),
   /** The account's folder: its name in the home folder, as the dashboard names accounts (`.claude-alex`, `.codex`), or an absolute path. */
   account: Schema.String.check(Schema.makeFilter((account) => path.isAbsolute(account) || /^\.[^/\\]+$/.test(account) || 'a folder name in the home folder, such as .claude-alex, or an absolute path')),
   model: Schema.NonEmptyString,
+  /** Optional logical slot in Skill refinement, independent of the comment watch order. */
+  connector: Schema.optionalKey(Schema.String.check(Schema.makeFilter((value) =>
+    isConnectorLabel(value) || 'a public connector name of up to 48 letters, digits, spaces, underscores or hyphens'))),
+  resource: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^writer[1-9]\d*$/))),
 });
 export type InferenceSubscriptionSetting = typeof InferenceSubscriptionSetting.Type;
 

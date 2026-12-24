@@ -37,7 +37,7 @@ test('a retry retains its arrival, original edge and both CPU measurements', () 
     ...input, records: [{ ...call, outcome: 'interrupted', ended: 3 }, { ...call, id: 2, started: 5, ended: 8 }],
   }));
   expect(result.steps['A']!.windows[1]).toMatchObject({
-    count: 1, completed: 1, finishedThrough: 1, time: { total: 7000 }, cpu: { total: 200 },
+    count: 1, completed: 1, finishedThrough: 1, time: { total: 7000, average: 7000 }, cpu: { total: 200, average: 200 },
   });
   expect(result.edges['a']!.windows[1]).toEqual(result.steps['A']!.windows[1]);
   expect(result.workflow.windows[1].time?.total).toBe(8000);

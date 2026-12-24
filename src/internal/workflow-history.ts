@@ -6,7 +6,7 @@ import {
   type ActivityWorkflow,
 } from 'skill-sync-managed-runtime/activity';
 import { openToRead } from './database';
-import { workflowActivity } from './workflow-activity';
+import { workflowActivity, workflowModels } from './workflow-activity';
 
 const steps = Table.make('step_runs', {
   id: Column.int().pipe(Column.primaryKey), workflow: Column.text(), run: Column.text(), step: Column.text(),
@@ -186,7 +186,7 @@ export function localRuntime(data: ActivityHistory): ActivityRuntime {
   };
 }
 
-const readOne = (input: Source) => Effect.gen(function* () {
+const readOne = (input: Source, modelGroups?: ActivityHistory['modelGroups']) => Effect.gen(function* () {
   const { declaration, platform, asOf } = input;
   const workflow = workflowActivity(declaration);
   const records = yield* recordsOf(input);
@@ -204,7 +204,7 @@ const readOne = (input: Source) => Effect.gen(function* () {
       });
     }
   }
-  return localRuntime(history({ workflow, asOf, records, unfinished, queued }));
+  return localRuntime({ ...history({ workflow, asOf, records, unfinished, queued }), ...(modelGroups && { modelGroups }) });
 });
 
 /** Feed-only workflows have no run of their own. Each node reports the independently triggered workflow it names. */
@@ -213,7 +213,14 @@ export const readActivity = (input: Source) => Effect.gen(function* () {
   const workflow = workflowActivity(declaration);
   const unavailable = unavailableRuntime(workflow, asOf);
   const read = (source: Source) => Effect.orElseSucceed(readOne(source), () => undefined);
-  if (!isMadeOfWorkflows(declaration)) return { workflow, runtime: (yield* read(input)) ?? unavailable };
+  if (!isMadeOfWorkflows(declaration)) {
+    const routing = workflowModels(declaration);
+    const modelGroups = routing && (yield* Effect.orElseSucceed(Effect.tryPromise(routing.report), () => undefined));
+    const runtime = yield* Effect.orElseSucceed(readOne(input, modelGroups), () => ({
+      ...unavailable, ...(modelGroups && { modelGroups }),
+    }));
+    return { workflow, runtime };
+  }
   const steps: Record<string, ActivityRuntime['workflow']> = {};
   for (const step of declaration.steps()) {
     const child = platform.steps.declaredWorkflows().find(d => d.name === step.workflow);

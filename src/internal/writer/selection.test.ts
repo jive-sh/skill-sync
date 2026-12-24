@@ -261,3 +261,50 @@ printf '{"is_error":false,"result":"%s","total_cost_usd":0,"usage":{"input_token
   expect(writers.tools).toEqual(order.map((account) => `claude:${account}`));
   expect((await Effect.runPromise(Effect.gen(() => writers.writer.write(prompt)))).text).toBe(answers);
 });
+
+test('availability expires at the next quota boundary, even inside the polling interval', async () => {
+  let time = now;
+  let reads = 0;
+  const backend: InferenceSubscription = {
+    tool: 'Team', provider: 'claude', model: 'claude-opus', acpAgent: () => Option.none(),
+    async available() {
+      reads++;
+      return accountAvailability({
+        now: time * 1000, model: this.model,
+        account: {
+          identity: { id: 'account', email: 'fixture@example.org', plan: null },
+          limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
+            { name: 'weekly', usedPercent: 100, resetsAt: (now + 4) * 1000, minutes: 10080 },
+            { name: 'daily', usedPercent: 65, resetsAt: (now + 7) * 1000, minutes: 1440 },
+          ] },
+        },
+      });
+    },
+    *write() { throw new Error('no model call'); },
+  };
+  const pool = selectWriter([backend], () => time);
+  expect(await pool.available()).toEqual([]);
+  time += 3;
+  expect(await pool.available()).toEqual([]);
+  expect(reads).toBe(1);
+  time++;
+  expect(await pool.available()).toEqual([backend]);
+  expect((await pool.status(backend)).windows?.map(window => window.remainingPercent)).toEqual([null, 35]);
+  time += 3;
+  expect((await pool.status(backend)).windows?.map(window => window.remainingPercent)).toEqual([null, null]);
+  expect(reads).toBe(3);
+});
+
+test('an exhausted account without a stated reset waits for a fresh reading', () => {
+  const reading = accountAvailability({
+    now: now * 1000, model: 'claude-opus',
+    account: {
+      identity: { id: 'account', email: 'fixture@example.org', plan: null },
+      limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
+        { name: 'weekly', usedPercent: 100, resetsAt: null, minutes: 10080 },
+      ] },
+    },
+  });
+  expect(reading).toMatchObject({ available: false, windows: [{ window: 'weekly', remainingPercent: 0 }] });
+  expect(reading).not.toHaveProperty('retryAt');
+});

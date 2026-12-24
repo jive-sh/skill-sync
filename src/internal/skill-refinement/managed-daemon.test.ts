@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { refinementVersion, runManagedTurn } from 'skill-sync-managed-runtime';
+import { refinementModels } from './model-bindings';
 import { managedDaemon } from './managed-daemon';
 import { describeManagedFailure } from './managed-worker-loop';
 
@@ -50,6 +51,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
   const requests: unknown[] = [];
   const offered: string[] = [];
   const versions: unknown[] = [];
+  const modelOffers: unknown[] = [];
   const labels: string[] = [];
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[url, init]: Parameters<typeof fetch>) => {
     const body = JSON.parse(String(init?.body));
@@ -59,6 +61,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     if (body.path === 'workers:take') {
       offered.push(...body.args[0].steps.map((step: { workflow: string }) => step.workflow));
       versions.push(body.args[0].packageVersions);
+      modelOffers.push(body.args[0].modelOffers);
       labels.push(body.args[0].worker);
     }
     return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
@@ -66,11 +69,12 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
   try {
     const worker = managedDaemon({ home, machineId: () => 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
+    const config = { ...turnConfig(home), jevModel: 'jev-latest', typesafeApiKey: () => 'private-fixture' };
     const result = await worker.workOnce({
       deployment: grant.deployment,
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
-      config: turnConfig(home),
+      config, modelOffers: refinementModels(config).modelOffers,
       writer: unusedWriter,
     });
     expect(result).toEqual({ worked: false, installedTask: undefined });
@@ -82,6 +86,9 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     // bundled worker's skillRefinementRetries was, made every take fail.
     expect(offered.length).toBeGreaterThan(0);
     expect(versions).toEqual([{ skillRefinement: refinementVersion }]);
+    expect(modelOffers).toEqual([[
+      { workflow: 'skillRefinement', resource: 'jev', model: 'jev-latest', connector: 'TypeSafe', available: true, windows: [] },
+    ]]);
     expect(new Set(offered)).toEqual(new Set(['skillRefinement']));
     expect(grants).toEqual(Array.from({ length: 3 }, () => ({
       _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
@@ -111,7 +118,7 @@ test.skipIf(process.platform === 'win32')('a signed-out machine takes no step, s
       deployment: grant.deployment,
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
-      config: turnConfig(home),
+      config: turnConfig(home), *modelOffers() { return []; },
       writer: unusedWriter,
     }).then(() => 'the turn succeeded', (error: Error) => error.message);
     expect(failure).toBe('this machine is not signed in to skill-sync, so it has no ID to work under');
@@ -138,7 +145,7 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
       deployment: grant.deployment,
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
-      config: turnConfig(home),
+      config: turnConfig(home), *modelOffers() { return []; },
       writer: unusedWriter,
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
@@ -170,7 +177,7 @@ test.skipIf(process.platform === 'win32')("the organization's refusal of a take 
       deployment: grant.deployment,
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
-      config: turnConfig(home),
+      config: turnConfig(home), *modelOffers() { return []; },
       writer: unusedWriter,
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: [Request ID: fixture] Server Error (WorkflowNotRegistered: workflow fixture is not installed in this organization)');
@@ -184,7 +191,7 @@ test.skipIf(process.platform === 'win32')("the organization's refusal of a take 
 /** The settings file a started runner reads its order of subscriptions from: Claude on the fixture's account. */
 const settingsIn = (home: string) => {
   mkdirSync(join(home, '.jive'), { recursive: true });
-  writeFileSync(join(home, '.jive', 'skill-sync.json'), JSON.stringify({ inferenceSubscriptions: [{ provider: 'claude', account: '.claude', model: 'fixture-claude' }] }));
+  writeFileSync(join(home, '.jive', 'skill-sync.json'), JSON.stringify({ inferenceSubscriptions: [{ provider: 'claude', account: '.claude', model: 'claude-opus-5-5' }] }));
 };
 
 test('a fresh skill copy starts its legacy intake when managed grants are unavailable', async () => {
@@ -271,8 +278,8 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
   writeFileSync(join(skill, 'SKILL.md'), 'Fixture skill');
   mkdirSync(join(home, '.jive'), { recursive: true });
   writeFileSync(join(home, '.jive', 'skill-sync.json'), JSON.stringify({ inferenceSubscriptions: [
-    { provider: 'claude', account: '.claude-first', model: 'fixture-claude' },
-    { provider: 'claude', account: '.claude', model: 'fixture-claude' },
+    { provider: 'claude', account: '.claude-first', model: 'claude-opus-5-5' },
+    { provider: 'claude', account: '.claude', model: 'claude-opus-5-5' },
   ] }));
   // Both accounts signed in with room left; the first refuses every call for a usage limit, as a used-up account answers,
   // with a reset half a year off in Claude's words, so the clock never reaches it while the test runs.
@@ -318,9 +325,9 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     if (code !== 0 || reported === undefined) throw new Error(`the runner reported no turn (exit ${code}): ${error}`);
     const turn: unknown = JSON.parse(reported);
     const answer = { written: { text: 'answered on .claude', spend: {
-      model: 'claude:.claude (fixture-claude)', inputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 4, outputTokens: 6, costUsd: 0.01,
+      model: 'Claude-2 (claude-opus-5-5)', inputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 4, outputTokens: 6, costUsd: 0.01,
     } } };
-    expect(turn).toEqual({ runsOn: 'claude:.claude-first (fixture-claude), claude:.claude (fixture-claude)', first: answer, second: answer });
+    expect(turn).toEqual({ runsOn: 'Claude-1 (claude-opus-5-5), Claude-2 (claude-opus-5-5)', first: answer, second: answer });
     // The first account was asked first, and once: its refusal's reset keeps it skipped until then.
     const calls = readFileSync(join(home, 'calls'), 'utf8').split('\n').filter((line) => / (first|second)$/.test(line));
     expect(calls).toEqual(['.claude-first first', '.claude first', '.claude second']);
@@ -331,27 +338,33 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
   }
 }, 20_000);
 
-test('a 0.7.0 server rejecting versioned claims never receives an unversioned retry', async () => {
+test.each([
+  { version: '0.7.0', unsupported: 'packageVersions' },
+  { version: '0.8.0', unsupported: 'modelGroups' },
+])('a $version server rejecting grouped claims never receives a downgraded retry', async ({ unsupported }) => {
   const offers: unknown[] = [];
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-old-deployment-'));
   try {
     const refusal = await runManagedTurn({
       deployment: new URL('https://fixture.convex.cloud'), worker: 'new-worker', token: async () => 'fixture',
       cacheRoot: home, skillSync: noSkillSyncService, writer: unusedWriter,
+      *modelOffers() { return []; },
       jev: { apiKey: () => '', model: 'fixture-jev' },
       filesForRun: () => { throw new Error('an incompatible worker must never claim a run'); },
       request: (async (...[, init]: Parameters<typeof fetch>) => {
         const body = JSON.parse(String(init?.body));
         if (body.path === 'workers:budgets') return Response.json({ status: 'success', value: [], logLines: [] });
-        offers.push(body.args[0].packageVersions);
+        offers.push(body.args[0]);
         return Response.json({
-          status: 'error', errorMessage: 'ArgumentValidationError: Object contains extra field packageVersions', logLines: [],
+          status: 'error', errorMessage: 'ArgumentValidationError: Object contains extra field ' + unsupported, logLines: [],
         }, { status: 560 });
       }) as typeof fetch,
     }).then(() => 'unexpected success', describeManagedFailure);
     expect(refusal).toContain('ArgumentValidationError');
     expect(offers.length).toBeGreaterThan(0);
-    for (const versions of offers) expect(versions).toEqual({ skillRefinement: refinementVersion });
+    for (const claim of offers) expect(claim).toMatchObject({
+      packageVersions: { skillRefinement: refinementVersion }, modelGroups: true,
+    });
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

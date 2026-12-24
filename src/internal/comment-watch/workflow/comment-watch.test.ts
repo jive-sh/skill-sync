@@ -137,6 +137,7 @@ test('the activity view reads independent queues and runs without exporting the 
     if (declaration.name === 'Comment watch') {
       expect(result.runtime.workflow.windows[1].completed).toBeNull();
       expect(result.runtime.steps['Find comments'].windows[1].completed).toBe(1);
+      expect(result.runtime.steps['Find comments'].windows[1]).not.toHaveProperty('finishedThrough');
       expect(result.runtime.steps['Post reply'].queued.length).toBeGreaterThan(0);
       expect(result.workflow.steps).not.toContainEqual(expect.objectContaining({ kind: 'subworkflow' }));
     }
@@ -148,6 +149,37 @@ test('the activity view reads independent queues and runs without exporting the 
       expect(result.runtime.workflow.windows[1].completed).toBe(0);
       expect(result.workflow.steps).toContainEqual(expect.objectContaining({ title: 'Check style', kind: 'decision' }));
     }
+  }
+}, 30000);
+
+test('a finished post includes steps before the oldest window and excludes an unfinished run of the same task', async () => {
+  const folder = folderFor();
+  const { platform } = await watchOn({ folder, told: new FakeT3(), sources: [docPlace().source()] });
+  const declaration = platform.steps.declaredWorkflows().find(d => d.name === 'Post reply')!;
+  await Effect.runPromise(platform.tasks.taskSummaries({ workflow: declaration.name }));
+  const db = new Database(watchDatabase(folder));
+  try {
+    db.exec(`
+      INSERT INTO tasks (workflow,item,item_key,created_at) VALUES ('Post reply','private item','private item',unixepoch()-700000);
+      INSERT INTO step_runs (workflow,run,step,subject,agent,started,ended,beat,outcome) VALUES
+        ('Post reply','early','Pick','private item',0,unixepoch()-690000,unixepoch()-689998,unixepoch()-689998,'success'),
+        ('Post reply','early','Check style','private item',0,unixepoch()-60,unixepoch()-55,unixepoch()-55,'success'),
+        ('Post reply','open','Pick','private item',0,unixepoch()-30,unixepoch()-20,unixepoch()-20,'success'),
+        ('Post reply','open','Check style','private item',0,unixepoch()-10,NULL,unixepoch()-10,NULL);
+    `);
+  } finally { db.close(); }
+  const { workflow, runtime } = await Effect.runPromise(platform.activity(declaration));
+  const entry = workflow.edges.find(edge => edge.to === 'Pick')!;
+  const check = workflow.edges.find(edge => edge.from === 'Pick' && edge.to === 'Check style')!;
+  const exit = workflow.edges.find(edge => edge.from === 'Check style' && edge.to === 'run ends')!;
+  for (const hours of [1, 24, 168] as const) {
+    expect(runtime.workflow.windows[hours].completed).toBe(1);
+    expect(runtime.ends!['run ends']!.windows[hours].completed).toBe(1);
+    expect(runtime.edges[exit.id]!.windows[hours].completed).toBeNull();
+    expect(runtime.steps['Pick']!.windows[hours]).toMatchObject({ completed: 1, finishedThrough: 1, time: { total: 2000 } });
+    expect(runtime.edges[entry.id]!.windows[hours]).toMatchObject({ finishedThrough: 1, time: { total: 2000 } });
+    expect(runtime.edges[check.id]!.windows[hours].finishedThrough).toBe(1);
+    expect(runtime.steps['Post']!.windows[hours].finishedThrough).toBe(0);
   }
 }, 30000);
 

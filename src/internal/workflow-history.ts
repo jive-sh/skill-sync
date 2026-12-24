@@ -164,11 +164,15 @@ interface Source {
   readonly asOf: number;
 }
 
+const unavailableRuntime = (workflow: ActivityWorkflow, asOf: number) => activityRuntime({
+  workflow, asOf, attempts: null, completions: null, running: null, queued: null,
+}, { metrics: 'finished' });
+
 /** The store keeps no trigger ID for a step with multiple inputs, and no record for an edge into an end. */
 export function localRuntime(data: ActivityHistory): ActivityRuntime {
-  const runtime = activityRuntime(data);
+  const runtime = activityRuntime(data, { metrics: 'finished' });
   const { workflow, asOf } = data;
-  const unavailable = activityRuntime({ workflow, asOf, attempts: null, completions: null, running: null, queued: null });
+  const unavailable = unavailableRuntime(workflow, asOf);
   const unknown = new Set<string>();
   for (const edge of workflow.edges) {
     const input = workflow.inputs.some(i => i.id === edge.from);
@@ -178,7 +182,7 @@ export function localRuntime(data: ActivityHistory): ActivityRuntime {
   return {
     ...runtime,
     edges: Object.fromEntries(Object.entries(runtime.edges).map(([id, value]) =>
-      [id, unknown.has(id) ? unavailable.workflow : value])),
+      [id, unknown.has(id) ? unavailable.edges[id]! : value])),
   };
 }
 
@@ -207,7 +211,7 @@ const readOne = (input: Source) => Effect.gen(function* () {
 export const readActivity = (input: Source) => Effect.gen(function* () {
   const { declaration, platform, asOf } = input;
   const workflow = workflowActivity(declaration);
-  const unavailable = activityRuntime({ workflow, asOf, attempts: null, completions: null, running: null, queued: null });
+  const unavailable = unavailableRuntime(workflow, asOf);
   const read = (source: Source) => Effect.orElseSucceed(readOne(source), () => undefined);
   if (!isMadeOfWorkflows(declaration)) return { workflow, runtime: (yield* read(input)) ?? unavailable };
   const steps: Record<string, ActivityRuntime['workflow']> = {};

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import type { ActivityWorkflow } from 'skill-sync-managed-runtime/activity';
+import { activityRuntime, type ActivityWorkflow } from 'skill-sync-managed-runtime/activity';
 import { history, localRuntime } from './workflow-history';
 import { activityFrame } from './workflows';
 
@@ -36,7 +36,9 @@ test('a retry retains its arrival, original edge and both CPU measurements', () 
   const result = localRuntime(history({
     ...input, records: [{ ...call, outcome: 'interrupted', ended: 3 }, { ...call, id: 2, started: 5, ended: 8 }],
   }));
-  expect(result.steps['A']!.windows[1]).toMatchObject({ count: 1, completed: 1, time: { total: 7000 }, cpu: { total: 200 } });
+  expect(result.steps['A']!.windows[1]).toMatchObject({
+    count: 1, completed: 1, finishedThrough: 1, time: { total: 7000 }, cpu: { total: 200 },
+  });
   expect(result.edges['a']!.windows[1]).toEqual(result.steps['A']!.windows[1]);
   expect(result.workflow.windows[1].time?.total).toBe(8000);
 });
@@ -49,11 +51,24 @@ test('two sources for one step leave both incoming edges unknown while the step 
       edges: [...workflow.edges, { id: 'extra', from: 'feedback', to: 'A' }],
     },
   }));
-  expect(result.steps['A']!.windows[1].completed).toBe(1);
+  expect(result.steps['A']!.windows[1]).toMatchObject({ completed: 1, finishedThrough: 1 });
   for (const id of ['a', 'extra']) {
-    expect(result.edges[id]!.windows[1]).toMatchObject({ count: null, completed: null });
+    expect(result.edges[id]!.windows[1]).toMatchObject({ count: null, completed: null, finishedThrough: null });
     expect(result.edges[id]!.queued).toBeNull();
   }
+  expect(result.edges['b']!.windows[1].finishedThrough).toBe(0);
+});
+
+test('parallel routes with the same endpoints cannot be distinguished by a SQLite step record', () => {
+  const result = localRuntime(history({
+    ...input, records: [{ ...call, ended: 2 }, second],
+    workflow: { ...workflow, edges: [
+      workflow.edges[0]!, { id: 'yes', from: 'A', to: 'B', guard: 'yes' }, { id: 'no', from: 'A', to: 'B', guard: 'no' },
+    ] },
+  }));
+  expect(result.steps['B']!.windows[1].finishedThrough).toBe(1);
+  expect(result.edges['a']!.windows[1].finishedThrough).toBe(1);
+  for (const id of ['yes', 'no']) expect(result.edges[id]!.windows[1].finishedThrough).toBeNull();
 });
 
 test('arrival and completion use their own window even when a task waited overnight', () => {
@@ -65,16 +80,26 @@ test('arrival and completion use their own window even when a task waited overni
   expect(result.workflow.windows[168].count).toBe(1);
 });
 
+test('a legacy snapshot crosses the wire without inventing finished counts from local completions', () => {
+  const runtime = activityRuntime(history(input));
+  const frame = activityFrame({ id: 'legacy', workflow, runtime })!;
+  expect(JSON.parse(frame).runtime).toEqual(runtime);
+  expect(frame).not.toContain('finishedThrough');
+});
+
 test('a second truncation for the wire still reports the full queue size', () => {
   const queued = Array.from({ length: 600 }, (_, id) => ({ id: String(id), title: 'é'.repeat(320), since: 100, edge: 'a' }));
-  const runtime = localRuntime(history({ ...input, records: [], queued }));
+  const runtime = localRuntime(history({ ...input, records: [call], queued }));
   const frame = activityFrame({ id: 'request', workflow, runtime })!;
   expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(65_536);
+  expect(frame).not.toContain(call.run);
   const value = JSON.parse(frame).runtime;
   expect(value.workflow.queued.length).toBeLessThan(50);
   expect(value.workflow.queuedCount).toBe(600);
   expect(value.edges.a.queuedCount).toBe(600);
   expect(value.steps.A.queuedCount).toBe(600);
-  expect(value.steps.A.windows[1].count).toBe(600);
+  expect(value.steps.A.windows[1]).toMatchObject({ count: 601, finishedThrough: 1 });
+  expect(value.edges.a.windows[1].finishedThrough).toBe(1);
+  expect(value.workflow.windows[1].completed).toBe(1);
   expect(activityFrame({ id: 'request', workflow: { ...workflow, title: 'é'.repeat(32_768) }, runtime })).toBeUndefined();
 });

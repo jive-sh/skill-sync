@@ -41,17 +41,19 @@ export function refinementWriters(input: {
   const resources = [...new Set(slots.map(choice => choice.resource))].sort((a, b) => slotNumber(a) - slotNumber(b));
   const accountId = (setting: InferenceSubscriptionSetting) =>
     JSON.stringify([setting.provider, absolute(accountFolderOf({ setting, home: input.home }))]);
-  const reserved = new Set(input.subscriptions.filter(setting => setting.resource !== undefined).map(accountId));
+  const matches = (resource: string, setting: InferenceSubscriptionSetting) => providerOf(setting.model) === setting.provider &&
+    slots.some(slot => slot.resource === resource && slot.model === setting.model);
+  // An invalid explicit entry leaves its own slot empty without displacing a valid entry for the same account.
+  const reserved = new Set(input.subscriptions.filter(setting =>
+    setting.resource !== undefined && matches(setting.resource, setting)).map(accountId));
   const unassigned = input.subscriptions.filter(setting => setting.resource === undefined && !reserved.has(accountId(setting)));
   const accounts = new Set<string>();
   const assignments = resources.flatMap(resource => {
-    const matches = (setting: InferenceSubscriptionSetting) => providerOf(setting.model) === setting.provider &&
-      slots.some(slot => slot.resource === resource && slot.model === setting.model);
     const explicit = input.subscriptions.filter(setting => setting.resource === resource);
-    const index = unassigned.findIndex(matches);
+    const index = unassigned.findIndex(candidate => matches(resource, candidate));
     const setting = explicit.length ? (explicit.length === 1 ? explicit[0] : undefined)
       : index < 0 ? undefined : unassigned.splice(index, 1)[0];
-    if (!setting || !matches(setting)) return [];
+    if (!setting || !matches(resource, setting)) return [];
     // A duplicate path must not bypass the same subscription's reset under a second name.
     const account = accountId(setting);
     if (accounts.has(account)) return [];

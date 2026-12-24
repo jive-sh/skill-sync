@@ -86,6 +86,8 @@ test('a missing CLI, signed-out account or mismatched binding cannot take anothe
   expect(fixture([{ ...codex, model: claude.model }]).writers.backends).toEqual([]);
   expect(fixture([claude, claude]).writers.tools).toEqual(['Claude-1']);
   expect(fixture([claude, { ...claude, resource: 'writer3' }]).writers.tools).toEqual(['Claude-3']);
+  expect(fixture([claude, { ...claude, resource: 'writer3', model: 'not-approved' }]).writers.tools).toEqual(['Claude-1']);
+  expect(fixture([claude, { ...claude, resource: 'writer99' }]).writers.tools).toEqual(['Claude-1']);
 });
 
 test('a reused managed selection rechecks the binding on each write and conceals a changed account', async () => {

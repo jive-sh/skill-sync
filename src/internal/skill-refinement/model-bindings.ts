@@ -38,7 +38,7 @@ export function refinementWriters(input: {
   const agents = Object.fromEntries(Object.entries(groups).filter(([, group]) => group.kind === 'agent'));
   // One copy per configured entry, so an entry repeated in the settings is still reported on its own.
   const entries = input.subscriptions.map(setting => ({ ...setting }));
-  const slots =uniqueChoices(agents).filter(c => /^writer[1-9]\d*$/.test(c.resource));
+  const slots = uniqueChoices(agents).filter(c => /^writer[1-9]\d*$/.test(c.resource));
   const slotNumber = (resource: string) => Number(resource.slice('writer'.length));
   const resources = [...new Set(slots.map(choice => choice.resource))].sort((a, b) => slotNumber(a) - slotNumber(b));
   const accountId = (setting: InferenceSubscriptionSetting) =>

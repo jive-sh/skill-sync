@@ -1,4 +1,4 @@
-import { mkdirSync, watch, type FSWatcher } from "node:fs";
+import { mkdirSync, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { autoUpgrade, exitWhenUninstalled } from "jive-abstract-library";
@@ -19,6 +19,7 @@ import {
   authHeaders, claimSignInRequest, fetchServer, openSignInRequest, SessionEnded, signInClaimSignature, SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected,
 } from "../internal/server";
 import { describeActivity, isQuiet, syncOnce, type Report } from "../internal/sync";
+import { watchSyncedFiles } from "../internal/synced-files-watch";
 import { checkSkillToAdd } from "../internal/skill-check";
 import { writeGlobalInstructions } from "../internal/global-instructions";
 import { detectFolders, readUsage } from "../internal/agents";
@@ -204,11 +205,7 @@ function applyPrefs(folders: ReadonlyArray<FolderPrefs>): void {
   for (const folder of next.keys()) {
     if (watchers.has(folder)) continue;
     mkdirSync(folder, { recursive: true });
-    let settle: ReturnType<typeof setTimeout> | undefined;
-    watchers.set(folder, watch(folder, { recursive: true }, () => {
-      if (settle !== undefined) clearTimeout(settle);
-      settle = setTimeout(runCycle, SETTLE_MS);
-    }));
+    watchers.set(folder, watchSyncedFiles({ folder, exclude: settings.exclude, settleMs: SETTLE_MS, onSettled: () => void runCycle() }));
   }
   const changed = JSON.stringify([...next].map(([path, skills]) => [path, [...skills].sort()]))
     !== JSON.stringify([...prefs].map(([path, skills]) => [path, [...skills].sort()]));

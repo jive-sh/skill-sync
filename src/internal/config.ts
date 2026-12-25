@@ -173,6 +173,19 @@ export function hashBytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+/** Whether the sync leaves a directory entry and everything under it alone: a hidden name, a lock, or a top-level name in `exclude`. */
+const neverUploadedEntry = (input: { readonly entry: string; readonly top: boolean; readonly exclude: ReadonlyArray<string> }): boolean =>
+  input.entry.startsWith(".") || isLock(input.entry) || (input.top && input.exclude.includes(input.entry));
+
+/**
+ * Whether the sync never uploads the file or folder at `relativePath` (relative to a synced folder, with either slash), by
+ * the rule `listLocalFiles` walks by. The daemon's watcher asks it, so a change the sync would never upload, such as a
+ * workflow's database under a skill's `.local`, starts no cycle. Pure.
+ */
+export const isNeverUploaded = (input: { readonly relativePath: string; readonly exclude: ReadonlyArray<string> }): boolean =>
+  input.relativePath.split(/[\\/]/).filter((entry) => entry !== "")
+    .some((entry, depth) => neverUploadedEntry({ entry, top: depth === 0, exclude: input.exclude }));
+
 /**
  * Every file under a synced folder, as paths relative to it with forward slashes.
  *
@@ -184,8 +197,7 @@ export function listLocalFiles(folder: string, exclude: ReadonlyArray<string> = 
   const found: string[] = [];
   const walk = (dir: string, top: boolean): void => {
     for (const entry of readdirSync(dir)) {
-      if (entry.startsWith(".") || isLock(entry)) continue;
-      if (top && exclude.includes(entry)) continue;
+      if (neverUploadedEntry({ entry, top, exclude })) continue;
       const full = join(dir, entry);
       if (statSync(full).isDirectory()) walk(full, false);
       else found.push(relative(folder, full).split(sep).join("/"));

@@ -1,9 +1,9 @@
 /** A single platform setup for all local workflows. Keep their durable stores in place across upgrades. */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
-import { Duration, Layer, Option } from 'effect';
-import { ClusterWorkflowEngine, RunnerAddress, SingleRunner } from 'effect/cluster';
+import { Duration, Effect, Layer, Option, pipe } from 'effect';
+import { ClusterWorkflowEngine, RunnerAddress, SingleRunner, SqlMessageStorage } from 'effect/cluster';
 import { Digest } from 'effect/crypto';
-import { createWorkflowPlatform, sqliteStorage, type ProcessIdentity, type RunLightNow, type TextStore } from '@jive-sh/workflow-platform';
+import { createWorkflowPlatform, ensureEngineIndexes, sqliteStorage, type ProcessIdentity, type RunLightNow, type TextStore } from '@jive-sh/workflow-platform';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -93,11 +93,24 @@ export const runSystemWorkflows = ({ platform, run, said }: {
   return () => { for (const timer of timers) clearTimeout(timer.next); };
 };
 
+/**
+ * The platform reads the engine's file with queries that need indexes the engine's own migrations don't make: without
+ * them every read of the runs not finished scanned every reply, about twice a second over 138,270 replies, about a
+ * quarter of a core (2026-12-25). Made after the migrations and before the engine starts, so nothing else writes to the file meanwhile;
+ * ones that can't be made now are made at the next start.
+ */
+const engineIndexes = (filename: string) => Layer.effectDiscard(pipe(
+  Effect.try({ try: () => ensureEngineIndexes(filename), catch: (cause) => cause }),
+  Effect.catch((cause) => Effect.logWarning(`the engine's indexes could not be made in ${filename}, so its reads scan every message until the next start: ${String(cause)}`)),
+));
+
 export const runner = (name: string, filename: string) => ClusterWorkflowEngine.layer.pipe(
   Layer.provideMerge(SingleRunner.layer({
     runnerStorage: 'sql',
     shardingConfig: { runnerAddress: Option.some(RunnerAddress.make(name, process.pid)), entityTerminationTimeout: Duration.minutes(10) },
   })),
+  Layer.provideMerge(engineIndexes(filename)),
+  Layer.provideMerge(SqlMessageStorage.layerMigrations({})),
   Layer.provideMerge(SqliteClient.layer({ filename, busyTimeout: Duration.seconds(1) })),
   Layer.provideMerge(Digest.layerWebCrypto),
 );

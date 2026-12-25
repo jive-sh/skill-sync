@@ -8,7 +8,7 @@ import type { WriterAvailability } from '../writer/interface';
 import { accountAvailability, WriterGroup, unavailable } from '../writer/selection';
 import type { InferenceSubscriptionSetting } from '../writer/subscriptions';
 import { managedWriter } from './managed-writer';
-import { classifierBinding, refinementModels, refinementWriters } from './model-bindings';
+import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
 
 const config = { jevModel: 'jev-latest', typesafeApiKey: () => 'private-token' };
 const claude = { provider: 'claude', model: 'claude-opus-5-5', account: '/private/first' } as const;
@@ -138,7 +138,9 @@ test('window readings preserve zero and unknown, omit private labels, and distin
       { name: '/private/account', usedPercent: 99, resetsAt: null, minutes: null },
     ] } },
   });
-  expect(status).toMatchObject({ validUntil: resetsAt / 1000, retryAt: resetsAt / 1000 });
+  // The monthly reading over 100% has no reset, so the account waits for a fresh reading rather than a stated time.
+  expect(status).toMatchObject({ available: false, reason: 'its monthly limit is used up', validUntil: resetsAt / 1000 });
+  expect(status).not.toHaveProperty('retryAt');
   const { models, offers } = fixture([claude, codex], {
     status: account => account === claude.account ? status : { available: true, planCode: 'private' },
   });
@@ -292,4 +294,65 @@ test('an expired eligibility reading is checked between writes even within one m
   expect(await Effect.runPromise(Effect.flip(result))).toMatchObject({ service: choice.connector });
   expect(calls).toEqual([claude.account]);
   expect((await offers()).map(offer => offer.resource)).toEqual(['writer4', 'jev']);
+});
+
+test.each<{
+  readonly name: string;
+  readonly subscriptions: readonly InferenceSubscriptionSetting[];
+  readonly missing?: string;
+  readonly unbound: { entry: string; reason: string }[];
+  readonly drafting: string | undefined;
+}>([
+  {
+    name: 'a model no step offers', subscriptions: [{ ...claude, model: 'claude-opus-4' }],
+    unbound: [{ entry: 'claude first claude-opus-4', reason: 'model not offered by any step' }],
+    drafting: 'no configured account is bound to a writer: claude first claude-opus-4 (model not offered by any step)',
+  },
+  {
+    name: "a duplicate of another entry's account", subscriptions: [claude, claude],
+    unbound: [{ entry: 'claude first claude-opus-5-5', reason: "duplicate of another entry's account" }],
+    drafting: undefined,
+  },
+  {
+    name: 'a CLI that is not installed', subscriptions: [claude], missing: claude.account,
+    unbound: [{ entry: 'claude first claude-opus-5-5', reason: 'CLI not installed' }],
+    drafting: 'no configured account is bound to a writer: claude first claude-opus-5-5 (CLI not installed)',
+  },
+  {
+    name: 'a connector name that is not allowed', subscriptions: [{ ...claude, connector: 'local@example.org' }],
+    unbound: [{ entry: 'claude first claude-opus-5-5', reason: 'connector name not allowed' }],
+    drafting: 'no configured account is bound to a writer: claude first claude-opus-5-5 (connector name not allowed)',
+  },
+  {
+    name: 'a connector name another entry uses',
+    subscriptions: [{ ...claude, connector: 'studio' }, { ...claude, account: '/private/second', connector: 'Studio' }],
+    unbound: [
+      { entry: 'claude first claude-opus-5-5', reason: 'connector name not allowed: another entry uses it' },
+      { entry: 'claude second claude-opus-5-5', reason: 'connector name not allowed: another entry uses it' },
+    ],
+    drafting: 'no configured account is bound to a writer: claude first claude-opus-5-5 (connector name not allowed: another entry uses it); '
+      + 'claude second claude-opus-5-5 (connector name not allowed: another entry uses it)',
+  },
+  {
+    name: 'a slot that takes another model', subscriptions: [{ ...claude, resource: 'writer4' }],
+    unbound: [{ entry: 'claude first claude-opus-5-5', reason: 'writer4 takes another model' }],
+    drafting: 'no configured account is bound to a writer: claude first claude-opus-5-5 (writer4 takes another model)',
+  },
+  {
+    name: 'a slot no step declares', subscriptions: [{ ...claude, resource: 'writer99' }],
+    unbound: [{ entry: 'claude first claude-opus-5-5', reason: 'no step declares writer99' }],
+    drafting: 'no configured account is bound to a writer: claude first claude-opus-5-5 (no step declares writer99)',
+  },
+  {
+    name: 'more accounts than slots for their model',
+    subscriptions: ['first', 'second', 'third', 'fourth'].map(name => ({ ...claude, account: '/private/' + name })),
+    unbound: [{ entry: 'claude fourth claude-opus-5-5', reason: 'every writer slot for its model is already bound' }],
+    drafting: undefined,
+  },
+  { name: 'no configured account', subscriptions: [], unbound: [], drafting: 'no account is configured in inferenceSubscriptions' },
+])('$name is reported with its reason, never a path outside the home folder', ({ subscriptions, missing, unbound, drafting }) => {
+  const { writers } = fixture(subscriptions, missing === undefined ? {} : { missing });
+  expect(writers.unbound).toEqual(unbound);
+  expect(draftingNotRunning(writers)).toBe(drafting);
+  expect(JSON.stringify([writers.unbound, draftingNotRunning(writers) ?? ''])).not.toContain('/private');
 });

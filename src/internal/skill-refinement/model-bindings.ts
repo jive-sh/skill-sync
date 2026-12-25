@@ -4,7 +4,7 @@ import {
   activityModelGroups, activityOfGraph, firstAvailableModel, jev,
   type ActivityModelBinding, type ModelChoice, type SelectedModel,
 } from 'skill-sync-managed-runtime/activity';
-import { resolve as absolute } from 'node:path';
+import { basename, resolve as absolute } from 'node:path';
 import type { InferenceSubscription } from '../writer/interface';
 import { liveSubscription } from '../writer/live';
 import { selectWriter, type WriterSelection } from '../writer/selection';
@@ -36,6 +36,8 @@ export function refinementWriters(input: {
   readonly open?: typeof liveSubscription;
 }, groups: Groups = refinement.modelGroups) {
   const agents = Object.fromEntries(Object.entries(groups).filter(([, group]) => group.kind === 'agent'));
+  // One copy per configured entry, so an entry repeated in the settings is still reported on its own.
+  const entries = input.subscriptions.map(setting => ({ ...setting }));
   const slots = uniqueChoices(agents).filter(c => /^writer[1-9]\d*$/.test(c.resource));
   const slotNumber = (resource: string) => Number(resource.slice('writer'.length));
   const resources = [...new Set(slots.map(choice => choice.resource))].sort((a, b) => slotNumber(a) - slotNumber(b));
@@ -44,35 +46,83 @@ export function refinementWriters(input: {
   const matches = (resource: string, setting: InferenceSubscriptionSetting) => providerOf(setting.model) === setting.provider &&
     slots.some(slot => slot.resource === resource && slot.model === setting.model);
   // An invalid explicit entry leaves its own slot empty without displacing a valid entry for the same account.
-  const reserved = new Set(input.subscriptions.filter(setting =>
+  const reserved = new Set(entries.filter(setting =>
     setting.resource !== undefined && matches(setting.resource, setting)).map(accountId));
-  const unassigned = input.subscriptions.filter(setting => setting.resource === undefined && !reserved.has(accountId(setting)));
+  const unassigned = entries.filter(setting => setting.resource === undefined && !reserved.has(accountId(setting)));
+  // The first reason an entry was left out is the one its owner needs to fix.
+  const leftOut = new Map<InferenceSubscriptionSetting, string>();
+  const leaveOut = (setting: InferenceSubscriptionSetting, reason: string) => { if (!leftOut.has(setting)) leftOut.set(setting, reason); };
+  const offered = (setting: InferenceSubscriptionSetting) => resources.some(resource => matches(resource, setting));
   const accounts = new Set<string>();
   const assignments = resources.flatMap(resource => {
-    const explicit = input.subscriptions.filter(setting => setting.resource === resource);
+    const explicit = entries.filter(setting => setting.resource === resource);
+    if (explicit.length > 1) for (const setting of explicit) leaveOut(setting, `another entry also names ${resource}`);
     const index = unassigned.findIndex(candidate => matches(resource, candidate));
     const setting = explicit.length ? (explicit.length === 1 ? explicit[0] : undefined)
       : index < 0 ? undefined : unassigned.splice(index, 1)[0];
-    if (!setting || !matches(resource, setting)) return [];
+    if (!setting) return [];
+    if (!matches(resource, setting)) {
+      leaveOut(setting, offered(setting) ? `${resource} takes another model` : 'model not offered by any step');
+      return [];
+    }
     // A duplicate path must not bypass the same subscription's reset under a second name.
     const account = accountId(setting);
-    if (accounts.has(account)) return [];
+    if (accounts.has(account)) {
+      leaveOut(setting, "duplicate of another entry's account");
+      return [];
+    }
     accounts.add(account);
     const tool = setting.connector ?? (setting.provider === 'claude' ? 'Claude-' : 'Codex-') + slotNumber(resource);
-    return isConnectorLabel(tool) ? [{ resource, setting, tool }] : [];
+    if (isConnectorLabel(tool)) return [{ resource, setting, tool }];
+    leaveOut(setting, 'connector name not allowed');
+    return [];
   });
   const backends = assignments.flatMap(({ setting, resource, tool }) => {
-    if (assignments.filter(a => a.tool.toLowerCase() === tool.toLowerCase()).length !== 1) return [];
+    if (assignments.filter(a => a.tool.toLowerCase() === tool.toLowerCase()).length !== 1) {
+      leaveOut(setting, 'connector name not allowed: another entry uses it');
+      return [];
+    }
     const backend = (input.open ?? liveSubscription)({
       setting, tool, home: input.home, scratch: input.scratch, claudeCommand: input.claudeCommand,
     });
-    if (!backend || backend.provider !== setting.provider || backend.model !== setting.model || backend.tool !== tool) return [];
+    if (!backend) {
+      leaveOut(setting, 'CLI not installed');
+      return [];
+    }
+    if (backend.provider !== setting.provider || backend.model !== setting.model || backend.tool !== tool) {
+      leaveOut(setting, 'its CLI did not start as configured');
+      return [];
+    }
     bindings.set(backend, { resource, model: setting.model, connector: tool });
     return [backend];
   });
+  const bound = new Set(backends.map(backend => bindings.get(backend)?.resource));
+  for (const setting of entries) {
+    if (assignments.some(a => a.setting === setting && bound.has(a.resource))) continue;
+    if (setting.resource !== undefined && !resources.includes(setting.resource)) leaveOut(setting, `no step declares ${setting.resource}`);
+    else if (!offered(setting)) leaveOut(setting, 'model not offered by any step');
+    else if (reserved.has(accountId(setting))) leaveOut(setting, "duplicate of another entry's account");
+    else leaveOut(setting, 'every writer slot for its model is already bound');
+  }
   const ordered = new Map(Object.entries(agents).map(([id, group]) => [id, group.choices.flatMap(choice =>
     backends.filter(backend => bindings.get(backend)?.resource === choice.resource && backend.model === choice.model))] as const));
-  return selectWriter(backends, undefined, { groups: ordered, defaultGroup: refinement.steps.DRAFT.modelGroup });
+  return {
+    ...selectWriter(backends, undefined, { groups: ordered, defaultGroup: refinement.steps.DRAFT.modelGroup }),
+    unbound: entries.flatMap(setting => {
+      const reason = leftOut.get(setting);
+      return reason === undefined ? [] : [{ entry: describeEntry(setting), reason }];
+    }),
+  };
+}
+
+/** Only the folder's own name: an absolute account path stays on the machine. */
+const describeEntry = ({ provider, account, model }: InferenceSubscriptionSetting) => `${provider} ${basename(account)} ${model}`;
+
+/** Why local drafting cannot run, for the dashboard; undefined while at least one account is bound. */
+export function draftingNotRunning(writers: ReturnType<typeof refinementWriters>) {
+  if (writers.backends.length > 0) return undefined;
+  if (writers.unbound.length === 0) return 'no account is configured in inferenceSubscriptions';
+  return 'no configured account is bound to a writer: ' + writers.unbound.map(({ entry, reason }) => `${entry} (${reason})`).join('; ');
 }
 
 export function boundWriter(writers: WriterSelection, choice: SelectedModel) {

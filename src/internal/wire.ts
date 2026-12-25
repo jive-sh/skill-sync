@@ -518,6 +518,8 @@ export interface RefinementPageData {
   readonly cpu: { readonly limit: number; readonly use: null };
   /** Each workflow's `WorkflowFigures`, by its name. */
   readonly figures: Readonly<Record<string, object>>;
+  /** Why no step can draft on this machine while the workflow still admits work; absent while an account is bound. */
+  readonly draftingNotRunning?: string;
 }
 
 /** A machine's skill refinement workflow: running, with what the dashboard draws, or why not. */

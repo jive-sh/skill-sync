@@ -31,7 +31,7 @@ import { makeManagedWorkerFiles } from './managed-worker-files';
 import { managedWriter, type ManagedWriter } from './managed-writer';
 import { runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
-import { classifierBinding, refinementModels, refinementWriters } from './model-bindings';
+import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
@@ -350,6 +350,10 @@ export const startSkillRefinement = async (input: {
   const service = makeService(config, liveModules(config, input, writers), cutOver, writers);
   let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
   console.log(`[skill refinement] Jev ${classifierBinding(config) ? 'configured' : 'unavailable'}, writers: ${service.models.writer}`);
+  for (const { entry, reason } of writers.unbound) console.log(`[skill refinement] ${entry} is not bound to a writer: ${reason}`);
+  // Admission, history and the managed worker keep running; only local drafting stops, and the dashboard says why.
+  const stoppedDrafting = draftingNotRunning(writers);
+  if (stoppedDrafting !== undefined) console.log(`[skill refinement] local drafting is not running: ${stoppedDrafting}`);
   // The engine starts with the runtime; resumed runs continue from their records.
   await service.runtime.runPromise(Effect.void);
   if (input.managed !== undefined && outbox !== undefined) {
@@ -467,6 +471,7 @@ export const startSkillRefinement = async (input: {
         runsNow: runsNow({ declared, unfinished, newest, claims: claimsCounting(await Effect.runPromise(platform.storage.claims.openAgentClaims()), new Set(unfinished.map((u) => u.run))) }),
         cpu: { limit: os.cpus().length, use: null },
         figures,
+        ...(stoppedDrafting === undefined ? {} : { draftingNotRunning: stoppedDrafting }),
       };
     },
     setLimit: async ({ workflow, limit, value }) => {

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, st
 import { dirname, join } from "node:path";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
 import { invalidPathReason } from "./path";
-import { fetchServer } from "./server";
+import { fetchServer, refused } from "./server";
 import { skillOf, type ListFilesResponse, type PutFileRequest } from "./wire";
 
 /**
@@ -205,12 +205,12 @@ async function put(config: Config, request: PutFileRequest): Promise<ServerVersi
     const current = await response.json() as { currentHash: string | null; currentEditedAt: number };
     return { hash: current.currentHash, editedAt: current.currentEditedAt };
   }
-  if (!response.ok) throw new Error(`PUT /files ${request.path}: ${response.status} ${await response.text()}`);
+  if (!response.ok) throw await refused({ route: `PUT /files ${request.path}`, response });
   return undefined;
 }
 
 async function call(config: Config, path: string): Promise<Response> {
   const response = await fetchServer(config, path);
-  if (!response.ok) throw new Error(`GET ${path}: ${response.status} ${await response.text()}`);
+  if (!response.ok) throw await refused({ route: `GET ${path}`, response });
   return response;
 }

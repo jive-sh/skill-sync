@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { join, relative, sep } from "node:path";
+import type { ServiceBackoff } from "./service-backoff";
 
 /**
  * Per-machine settings, sync state and the sync token, all under `~/.jive/`.
@@ -54,10 +55,14 @@ export interface Settings {
   readonly exclude: ReadonlyArray<string>;
 }
 
-/** Settings plus the session token, which the daemon has once a session started, and the machine key every request names (`MACHINE_KEY_HEADER`). */
+/**
+ * Settings plus the session token, which the daemon has once a session started, the machine key every request names
+ * (`MACHINE_KEY_HEADER`), and the daemon's one record of the service's refusals, which every request checks first.
+ */
 export interface Config extends Settings {
   readonly token: string;
   readonly machineKey: string;
+  readonly serviceBackoff: ServiceBackoff;
 }
 
 /**

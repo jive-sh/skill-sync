@@ -1,10 +1,12 @@
 import { Effect, Option, Schema } from 'effect';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { accountReading } from '../agents';
+import type { AccountReading } from '../agents/agent-tool';
 import { codex, extensionBinaries } from '../agents/codex';
 import { findCommand, runCommand } from '../agents/command';
 import { ACP_ADAPTERS, acpAdapterLaunch } from './acp-adapter';
-import { WriterError, type AcpLaunch, type InferenceSubscription, type WriterInput } from './interface';
+import { WriterError, type AcpLaunch, type InferenceSubscription, type WriterAvailability, type WriterInput } from './interface';
 import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 
@@ -37,6 +39,8 @@ export const codexWriter = ({ home, scratch, account, model, tool, command = fin
   const env = { PATH: process.env['PATH'], HOME: isolatedHome, CODEX_HOME: account, TZ: 'UTC' };
   // Looked for once: finding node can start the login shell.
   let maybeAcpAgent: Option.Option<AcpLaunch> | undefined;
+  /** `codex login status`'s answer for the reading it stood in for, so it runs no more often than the reading does. */
+  let signInCheck: { readonly reading: AccountReading; readonly availability: Promise<WriterAvailability> } | undefined;
   return {
     tool,
     provider: 'codex',
@@ -50,13 +54,18 @@ export const codexWriter = ({ home, scratch, account, model, tool, command = fin
     async available() {
       mkdirSync(isolatedHome, { recursive: true });
       const now = Date.now();
-      const context = { home, now, findCommand: () => command };
-      const reading = await codex.readAccount(account, context);
+      const reading = await accountReading({ tool: codex, account, context: { home, now, findCommand: () => command } });
       if (reading.identity !== null || reading.limits.state !== 'unknown') return accountAvailability({ account: reading, model, now });
-      const auth = await runCommand({ command, args: ['login', 'status'], cwd: scratch, env, timeoutMs: 5_000 });
-      return auth.status === 0 && auth.failure === undefined
-        ? { available: true }
-        : { available: false, unauthorized: true, reason: 'signed out or sign-in could not be verified' };
+      if (signInCheck?.reading !== reading) {
+        signInCheck = {
+          reading,
+          availability: runCommand({ command, args: ['login', 'status'], cwd: scratch, env, timeoutMs: 5_000 }).then((auth): WriterAvailability =>
+            auth.status === 0 && auth.failure === undefined
+              ? { available: true }
+              : { available: false, unauthorized: true, reason: 'signed out or sign-in could not be verified' }),
+        };
+      }
+      return signInCheck.availability;
     },
     *write(input: WriterInput) {
       const reply = yield* Effect.tryPromise({

@@ -297,8 +297,10 @@ An account is a folder in your home directory: `~/.claude` and each `~/.claude-<
 dashboard when they change.
 
 **The account's limits**, which its provider counts across every computer. The daemon asks the tool's own CLI,
-at most every five minutes per account. The CLI is signed in to the account and makes the call; skill-sync
-reads no credential file, and only the numbers and the account's email leave the machine.
+at most every five minutes per account, and again as soon as a limit the last reading showed resets. The CLI is signed
+in to the account and makes the call; skill-sync reads no credential file, and only the numbers and the account's email
+leave the machine. The same reading decides whether an inference subscription may be tried (see Configuration), so the
+dashboard and the agent steps never start the CLI twice for one reading.
 
 - **Claude**: `claude auth status` (who is signed in) and `claude -p /usage --no-session-persistence` (the
   session, weekly and per-model weekly limits). Neither starts a model turn, and the second saves no session.

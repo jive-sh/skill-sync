@@ -1,8 +1,10 @@
-import { expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, expect, setSystemTime, test } from 'bun:test';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect, Option } from 'effect';
+import { accountReading, ACCOUNT_READ_MS } from '../agents';
+import type { AgentTool } from '../agents/agent-tool';
 import { claudeWriter } from './claude';
 import { meetsActionBar } from '../skill-refinement/workflow/skill-refinement';
 import { canRetryWithAlternate, retryAt, retryInput } from '../skill-refinement/workflow/retry';
@@ -265,20 +267,26 @@ printf '{"is_error":false,"result":"%s","total_cost_usd":0,"usage":{"input_token
 test('availability expires at the next quota boundary, even inside the polling interval', async () => {
   let time = now;
   let reads = 0;
+  const tool: AgentTool = {
+    tool: 'claude', skillsFolders: () => [], globalInstructions: () => [], accounts: () => [],
+    readLocalUse: () => ({ state: 'unknown', reason: 'not read' }),
+    async readAccount() {
+      reads++;
+      return {
+        identity: { id: 'account', email: 'fixture@example.org', plan: null },
+        limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
+          { name: 'weekly', usedPercent: 100, resetsAt: (now + 4) * 1000, minutes: 10080 },
+          { name: 'daily', usedPercent: 65, resetsAt: (now + 7) * 1000, minutes: 1440 },
+        ] },
+      };
+    },
+  };
+  const account = mkdtempSync(join(tmpdir(), 'writer-boundary-'));
   const backend: InferenceSubscription = {
     tool: 'Team', provider: 'claude', model: 'claude-opus', acpAgent: () => Option.none(),
     async available() {
-      reads++;
-      return accountAvailability({
-        now: time * 1000, model: this.model,
-        account: {
-          identity: { id: 'account', email: 'fixture@example.org', plan: null },
-          limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
-            { name: 'weekly', usedPercent: 100, resetsAt: (now + 4) * 1000, minutes: 10080 },
-            { name: 'daily', usedPercent: 65, resetsAt: (now + 7) * 1000, minutes: 1440 },
-          ] },
-        },
-      });
+      const reading = await accountReading({ tool, account, context: { home: account, now: time * 1000, findCommand: () => undefined } });
+      return accountAvailability({ now: time * 1000, model: this.model, account: reading });
     },
     *write() { throw new Error('no model call'); },
   };
@@ -325,4 +333,100 @@ test.each([
   expect(reading).toMatchObject({ available: false, reason: 'its weekly limit is used up', windows: [{ window: 'weekly', remainingPercent: null }] });
   if (resetsAt === null) expect(reading).not.toHaveProperty('retryAt');
   else expect(reading).toMatchObject({ retryAt: resetsAt / 1000 });
+});
+
+afterEach(() => setSystemTime());
+
+/**
+ * A Claude account whose `claude` records every start in `calls` (its arguments, one line each). `/usage` runs the shell
+ * `usage` gives, handed the count of `/usage` starts so far, this one included; a model call answers `reply`.
+ */
+const countedClaude = (input: { readonly usage: (starts: string) => string; readonly reply: string }) => {
+  const home = mkdtempSync(join(tmpdir(), 'writer-counted-'));
+  const scratch = join(home, 'scratch');
+  mkdirSync(scratch);
+  const calls = join(home, 'calls');
+  const writer = claudeWriter({
+    claudeCommand: commandIn(home, 'claude', `
+printf '%s\\n' "$*" >> '${calls}'
+if [ "$1" = auth ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org","orgId":"org-fixture","subscriptionType":"max"}'; exit 0; fi
+if [ "$2" = /usage ]; then
+starts=$(grep -c '^-p /usage' '${calls}')
+${input.usage('$starts')}
+exit 0
+fi
+printf '%s\\n' '${input.reply}'`),
+    claudeConfigDir: home, model: 'claude-opus-test', scratch, tool: 'claude:.claude',
+  });
+  const starts = (args: string) => existsSync(calls) ? readFileSync(calls, 'utf8').split('\n').filter((line) => line.startsWith(args)).length : 0;
+  return { writer, starts };
+};
+
+const REPLY = JSON.stringify({ is_error: false, result: 'claude', total_cost_usd: 0, usage: { input_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 1 } });
+const LIMITED = JSON.stringify({ is_error: true, result: 'You hit your weekly limit · resets 6am (UTC)', total_cost_usd: 0, usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } });
+
+test.skipIf(process.platform === 'win32')('across ten minutes of calls with nothing changing, each account\'s CLIs start at most twice', async () => {
+  const start = Date.parse('2026-12-01T19:00:00Z');
+  const { writer, starts } = countedClaude({ usage: () => "printf '%s\\n' 'Current session: 2% used'", reply: REPLY });
+  const pool = selectWriter([writer]);
+  for (let at = start; at < start + 2 * ACCOUNT_READ_MS; at += 15_000) {
+    setSystemTime(new Date(at));
+    expect((await pool.status(writer)).available).toBe(true);
+  }
+  expect({ auth: starts('auth status'), usage: starts('-p /usage') }).toEqual({ auth: 2, usage: 2 });
+});
+
+test.skipIf(process.platform === 'win32')('a usage-limit refusal blocks the account at once, without waiting for the next reading', async () => {
+  const start = Date.parse('2026-12-01T19:00:00Z');
+  const { writer, starts } = countedClaude({ usage: () => "printf '%s\\n' 'Current session: 2% used'", reply: LIMITED });
+  const pool = selectWriter([writer]);
+  setSystemTime(new Date(start));
+  expect((await pool.status(writer)).available).toBe(true);
+  setSystemTime(new Date(start + 60_000));
+  const failure = await Effect.runPromise(Effect.flip(Effect.gen(() => pool.writer.write(prompt))));
+  expect(failure._tag).toBe('OutsideServiceUnavailable');
+  setSystemTime(new Date(start + 61_000));
+  expect(await pool.status(writer)).toMatchObject({ available: false, retryAt: utc('2026-12-02T06:00:00Z'), reason: expect.stringContaining('weekly limit') });
+  expect(starts('-p /usage')).toBe(1);
+});
+
+test.skipIf(process.platform === 'win32')('a reading whose limit resets is read again at the reset, not five minutes later', async () => {
+  const start = Date.parse('2026-12-01T17:58:00Z');
+  // The first reading shows the week used up until 18:00 UTC; the account is free again after it.
+  const { writer, starts } = countedClaude({
+    usage: (starts) => `if [ ${starts} -le 1 ]; then printf '%s\\n' 'Current week (all models): 100% used · resets 6pm (UTC)'; else printf '%s\\n' 'Current session: 2% used'; fi`,
+    reply: REPLY,
+  });
+  const pool = selectWriter([writer]);
+  setSystemTime(new Date(start));
+  expect(await pool.status(writer)).toMatchObject({ available: false, retryAt: utc('2026-12-01T18:00:00Z') });
+  setSystemTime(new Date(Date.parse('2026-12-01T17:59:59Z')));
+  expect((await pool.status(writer)).available).toBe(false);
+  expect(starts('-p /usage')).toBe(1);
+  setSystemTime(new Date(Date.parse('2026-12-01T18:00:00Z')));
+  expect((await pool.status(writer)).available).toBe(true);
+  expect(starts('-p /usage')).toBe(2);
+});
+
+test.skipIf(process.platform === 'win32')('a Codex account whose reading fails asks `codex login status` once per reading, not on every call', async () => {
+  const start = Date.parse('2026-12-01T19:00:00Z');
+  const home = mkdtempSync(join(tmpdir(), 'writer-counted-codex-'));
+  const scratch = join(home, 'scratch');
+  mkdirSync(scratch);
+  const calls = join(home, 'calls');
+  const writer = codexWriter({
+    home, scratch, account: join(home, '.codex'), model: 'gpt-test', tool: 'codex:.codex', command: commandIn(home, 'codex', `
+printf '%s\\n' "$1" >> '${calls}'
+if [ "$1" = app-server ]; then exit 1; fi
+if [ "$1" = login ]; then exit 0; fi
+exit 4`),
+  })!;
+  const pool = selectWriter([writer]);
+  for (let at = start; at < start + 2 * ACCOUNT_READ_MS; at += 15_000) {
+    setSystemTime(new Date(at));
+    expect((await pool.status(writer)).available).toBe(true);
+  }
+  const starts = readFileSync(calls, 'utf8').split('\n').filter((line) => line !== '');
+  expect({ appServer: starts.filter((line) => line === 'app-server').length, login: starts.filter((line) => line === 'login').length })
+    .toEqual({ appServer: 2, login: 2 });
 });

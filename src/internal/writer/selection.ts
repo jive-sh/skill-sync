@@ -66,28 +66,21 @@ export const WriterGroup = Context.Reference<string | undefined>('skill-sync/Wri
 
 /**
  * THE CONFIGURED ORDER, KEPT: each call goes to the first subscription that may be tried. One whose limit reading shows it
- * used up is skipped while the reading, asked again at most every 15 seconds, still does; one that refuses for a usage limit
- * is skipped until the reset its refusal states. One that cannot do the work for another reason outside the step (an
+ * used up is skipped while the reading still does: the account's one reading (`accountReading`), asked again at most every
+ * `ACCOUNT_READ_MS` and from the first reset it shows. One that refuses for a usage limit is skipped at once, until the
+ * reset its refusal states. One that cannot do the work for another reason outside the step (an
  * overload, a sign-in, a CLI that cannot start) passes the call to the next, and is tried again on the next call. Any other
  * failure fails the call: the next subscription is not tried for the step's own fault.
  */
 export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now = () => Date.now() / 1000,
   routing?: { readonly groups: ReadonlyMap<string, readonly InferenceSubscription[]>; readonly defaultGroup: string }) {
   const blocked = new Map<string, { readonly until: number; readonly reason: string }>();
-  const readings = new Map<InferenceSubscription, { expires: number; readonly status: Promise<WriterAvailability> }>();
   const block = (tool: string, until: number, reason: string) => {
     if (until > now()) blocked.set(tool, { until, reason });
   };
   const status = async (backend: InferenceSubscription): Promise<WriterAvailability> => {
-    let cached = readings.get(backend);
-    if (cached === undefined || cached.expires <= now()) {
-      const reading = backend.available().catch((): WriterAvailability =>
-        ({ available: false, unauthorized: true, reason: 'availability check failed' }));
-      cached = { expires: now() + 15, status: reading };
-      readings.set(backend, cached);
-    }
-    const reading = await cached.status;
-    cached.expires = Math.min(cached.expires, reading.validUntil ?? Infinity, reading.available ? Infinity : reading.retryAt ?? Infinity);
+    const reading = await backend.available().catch((): WriterAvailability =>
+      ({ available: false, unauthorized: true, reason: 'availability check failed' }));
     const held = blocked.get(backend.tool);
     if (held === undefined || held.until <= now() || (!reading.available && reading.unauthorized)) return reading;
     return { ...reading, available: false, retryAt: held.until, reason: held.reason };

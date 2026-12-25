@@ -5,6 +5,7 @@ import path from 'node:path';
 import { WriterError, type AcpLaunch, type InferenceSubscription, type Written } from './interface';
 import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
+import { accountReading } from '../agents';
 import { claude, claudeConfigDirEnv } from '../agents/claude';
 import { homedir } from 'node:os';
 import { ACP_ADAPTERS, acpAdapterLaunch } from './acp-adapter';
@@ -52,7 +53,9 @@ class ClaudeCliWriter implements InferenceSubscription {
 
   async available() {
     const now = Date.now();
-    const account = await claude.readAccount(this.config.claudeConfigDir, { home: homedir(), now, findCommand: () => this.config.claudeCommand });
+    const account = await accountReading({
+      tool: claude, account: this.config.claudeConfigDir, context: { home: homedir(), now, findCommand: () => this.config.claudeCommand },
+    });
     return accountAvailability({ account, model: this.config.model, now });
   }
   constructor(private readonly config: WriterConfig) {}

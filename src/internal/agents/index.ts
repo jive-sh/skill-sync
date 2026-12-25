@@ -25,7 +25,8 @@ export function detectFolders(home: string = homedir()): string[] {
  */
 export const ACCOUNT_READ_MS = 5 * 60_000;
 
-const accountCache = new Map<string, { readonly readAt: number; readonly reading: AccountReading }>();
+/** Each account's latest reading, by its folder: one read at a time, which callers asking while it runs share. */
+const accountCache = new Map<string, { expiresAt: number; readonly reading: Promise<AccountReading> }>();
 
 /**
  * Every account of every agent tool on this machine: who it is and its plan limits (from the tool's CLI,
@@ -46,7 +47,7 @@ export async function readUsage(input: Partial<AccountContext> = {}): Promise<Ac
     if (!accounts.some((entry) => entry.account === account)) accountCache.delete(account);
   }
   return Promise.all(accounts.map(async ({ tool, account }): Promise<AccountUsage> => {
-    const reading = await cachedAccount(tool, account, context);
+    const reading = await accountReading({ tool, account, context });
     let local: LocalUse;
     try {
       local = tool.readLocalUse(account, home, now);
@@ -57,18 +58,30 @@ export async function readUsage(input: Partial<AccountContext> = {}): Promise<Ac
   }));
 }
 
-async function cachedAccount(tool: AgentTool, account: string, context: AccountContext): Promise<AccountReading> {
+/**
+ * The account's reading, from the tool's CLI at most every `ACCOUNT_READ_MS`, and again from the first reset of a limit
+ * it shows, so a used-up limit reads as free from its reset on. The dashboard's usage (`readUsage`) and the writers'
+ * availability both read it here, so one reading per account serves both.
+ */
+export async function accountReading(input: { readonly tool: AgentTool; readonly account: string; readonly context: AccountContext }): Promise<AccountReading> {
+  const { tool, account, context } = input;
   const now = context.now;
   const cached = accountCache.get(account);
-  if (cached !== undefined && now - cached.readAt < ACCOUNT_READ_MS) return cached.reading;
-  let reading: AccountReading;
-  try {
-    reading = await tool.readAccount(account, context);
-  } catch (cause) {
-    reading = { identity: null, limits: { state: "unknown", reason: `could not read: ${describe(cause)}` } };
-  }
-  accountCache.set(account, { readAt: now, reading });
+  if (cached !== undefined && now < cached.expiresAt) return cached.reading;
+  const entry = {
+    expiresAt: now + ACCOUNT_READ_MS,
+    reading: tool.readAccount(account, context).catch((cause: unknown): AccountReading =>
+      ({ identity: null, limits: { state: "unknown", reason: `could not read: ${describe(cause)}` } })),
+  };
+  accountCache.set(account, entry);
+  const reading = await entry.reading;
+  entry.expiresAt = Math.min(entry.expiresAt, firstResetAfter({ reading, now }));
   return reading;
 }
+
+/** When the first limit the reading shows resets after `now`, in milliseconds; never when none does. Pure. */
+const firstResetAfter = (input: { readonly reading: AccountReading; readonly now: number }): number =>
+  input.reading.limits.state !== "reading" ? Infinity
+    : Math.min(...input.reading.limits.windows.flatMap((window) => window.resetsAt !== null && window.resetsAt > input.now ? [window.resetsAt] : []));
 
 const describe = (cause: unknown): string => cause instanceof Error ? cause.message : String(cause);

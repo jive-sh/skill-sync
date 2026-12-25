@@ -308,3 +308,21 @@ test('an exhausted account without a stated reset waits for a fresh reading', ()
   expect(reading).toMatchObject({ available: false, windows: [{ window: 'weekly', remainingPercent: 0 }] });
   expect(reading).not.toHaveProperty('retryAt');
 });
+
+test.each([
+  { name: 'with a stated reset', resetsAt: (now + 3600) * 1000 },
+  { name: 'without a stated reset', resetsAt: null },
+])('a limit reading over 100% blocks the account $name, as a used-up one does', ({ resetsAt }) => {
+  const reading = accountAvailability({
+    now: now * 1000, model: 'claude-opus',
+    account: {
+      identity: { id: 'account', email: 'fixture@example.org', plan: null },
+      limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
+        { name: 'weekly', usedPercent: 101, resetsAt, minutes: 10080 },
+      ] },
+    },
+  });
+  expect(reading).toMatchObject({ available: false, reason: 'its weekly limit is used up', windows: [{ window: 'weekly', remainingPercent: null }] });
+  if (resetsAt === null) expect(reading).not.toHaveProperty('retryAt');
+  else expect(reading).toMatchObject({ retryAt: resetsAt / 1000 });
+});

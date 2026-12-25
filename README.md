@@ -352,7 +352,7 @@ run history and files on this machine.
   workflow version pinned in `managed-runtime/package.json`. Each claim includes that package version. The server
   assigns work only to a matching worker. If an older server rejects the version field, the worker keeps sending it
   on every retry. Each turn offers the declared resources this device can supply, with public connector names,
-  availability and remaining allowances. Starting in 0.45.1, local activity reports and managed offers also
+  availability and remaining allowances. Starting in 0.45.2, local activity reports and managed offers also
   include recognized plan names and the reset time for each usage window when available. Account paths,
   sign-in details, unrecognized plan codes and API keys stay out of reports and offers. The worker uses
   only the resource, model and connector selected for the claim. A refusal requires a new claim. A machine with
@@ -363,13 +363,18 @@ run history and files on this machine.
   The original intake files and SQLite history stay on the machine. Grants need jive-daemon 0.23.0 or later,
   the first with the worker grant request.
 - **Moving from Skill refinement 0.8.0 to 0.9.1.** Upgrade the service to read both report formats before
-  starting a 0.45.0 daemon. Keep a 0.44.0 worker available for 0.8.0 work until the organization has verified
+  starting a 0.45.2 daemon. Keep a 0.44.0 worker available for 0.8.0 work until the organization has verified
   the pending tasks and their checkpoints. Before changing registration, check that the issuer accepts grouped
   offers and that the new worker has a current grant, at least one eligible writer and access to Jev. A successful
   sign-in or an idle turn alone cannot establish readiness. The issuer must authorize the exact model and resource.
   Never retry a rejected grouped claim as an unversioned claim.
-- **Upgrading to 0.45.1.** Before starting the daemon, verify that the service accepts plan names and reset
-  times in activity reports and the organization accepts both fields in model offers.
+- **Upgrading to 0.45.2.** 0.45.2 is the first published release with model groups; 0.45.0 and 0.45.1 were
+  never published. Before starting the daemon, verify that the service accepts plan names and reset times in
+  activity reports and the organization accepts both fields in model offers. A limit reading at or over 100%
+  makes the account unavailable, as in 0.44.0, until the reset it states or, without one, until a fresh reading.
+  When no configured entry binds to a declared writer, local drafting stops while admission, history and the
+  managed worker keep running: the computer's Skill refinement report carries the reason, and the start-up log
+  names each entry left unbound with its provider, account folder name, model and reason.
 - **Rolling back.** Keep the service that accepts both report formats. Check the pending task identities and
   checkpoint compatibility before restoring the matching workflow and worker together. Remove the optional
   `resource` and `connector` keys from the subscription settings before restarting a 0.44.0 daemon. Its strict
@@ -1535,7 +1540,9 @@ Skill refinement tries the second Claude slot before Codex. Set the optional `re
 in a particular slot. Duplicate assignments or an incorrect provider or model leave that slot unbound.
 For entries without `resource`, the daemon fills unassigned slots in file order by matching provider and model.
 It assigns slots before checking for installed CLIs, so a missing CLI leaves a gap. Each group orders the
-same slots independently.
+same slots independently. The daemon's start-up log names each entry left unbound and why: its model is not
+offered by any step, it duplicates another entry's account, its CLI is not installed, or its connector name
+is not allowed.
 
 The optional `connector` is a public name visible in workflow reports and claims. Without one, `writer2`
 appears as `Claude-2` even if it is the first available choice. Use a unique name of up to 48 letters, digits,

@@ -11,6 +11,7 @@ import {
 } from "./claude";
 import { codex, extensionBinaries, parseAppServerAnswers, parseCodexLine } from "./codex";
 import { grok, parseBillingAnswer, parseGrokUsage } from "./grok";
+import { antigravity, parseAgyUsage } from "./antigravity";
 import { ACCOUNT_READ_MS, readUsage } from ".";
 
 /**
@@ -363,7 +364,7 @@ test("every Claude account shows this machine's spend; an account with Bedrock o
     state: "spend", periodDays: PERIOD_DAYS, currency: "USD", exponent: 6,
     sessions: sessions.map(({ id, usd }) => ({ id, amount: usd * 1_000_000, lastActiveAt: asOf })), partial: false, provider,
   });
-  const bedrock: AccountLimits = { state: "none", reason: "Amazon Bedrock has no plan limits" };
+  const bedrock: AccountLimits = { state: "none", reason: "Uses Amazon Bedrock, not a Claude account" };
   expect(await readUsage({ home, now: NOW, findCommand: () => undefined })).toEqual([
     { tool: "claude", home: ".claude", identity: null, limits: bedrock, local: spend([{ id: "f1", usd: 3.25 }, { id: "f2", usd: 1.5 }], "bedrock") },
     { tool: "claude", home: ".claude-shell", identity: null, limits: { state: "unknown", reason: "`claude` was not found" }, local: spend([{ id: "s1", usd: 0.75 }], "bedrock") },
@@ -585,7 +586,7 @@ test("`codex app-server` answers read as the account and its main bucket's limit
 test("a signed-out or API-key Codex has no plan limits; a refused or changed answer is unknown", () => {
   const read = (account: object, rateLimits: object = codexRateLimitsAnswer) =>
     parseAppServerAnswers({ account: { id: 2, ...account }, rateLimits: { id: 3, ...rateLimits }, now: USAGE_NOW });
-  expect(read({ result: { account: null, requiresOpenaiAuth: true } })).toEqual({ identity: null, limits: { state: "none", reason: "signed out" } });
+  expect(read({ result: { account: null, requiresOpenaiAuth: true } })).toEqual({ identity: null, limits: { state: "none", reason: "No one signed in" } });
   expect(read({ result: { account: { type: "apiKey" }, requiresOpenaiAuth: true } }).limits).toEqual({ state: "none", reason: "signed in with apiKey: no plan limits" });
   expect(read(codexAccountAnswer, { error: { message: "usage endpoint unavailable" } }).limits)
     .toEqual({ state: "unknown", reason: "`account/rateLimits/read` failed: usage endpoint unavailable" });
@@ -682,7 +683,7 @@ test("a signed-out Claude account is said to be signed out, though `claude auth 
   write(join(home, "auth.json"), JSON.stringify({ loggedIn: false, authMethod: "none", apiProvider: "firstParty" }));
   const command = fakeCommand(join(home, "bin/claude"), `case "$1" in auth) cat '${join(home, "auth.json")}'; exit 1 ;; *) echo "Total cost: $0.0000" ;; esac\n`);
   expect(await readUsage({ home, now: USAGE_NOW, findCommand: ({ name }) => name === "claude" ? command : undefined })).toEqual([
-    { tool: "claude", home: ".claude-out", identity: null, limits: { state: "none", reason: "signed out" }, local: { state: "none" } },
+    { tool: "claude", home: ".claude-out", identity: null, limits: { state: "none", reason: "No one signed in" }, local: { state: "none" } },
   ]);
 });
 
@@ -753,4 +754,91 @@ test("a command last seen running is found from where it was remembered, once it
     { env: { PATH: "/usr/bin:/bin", SHELL: "/usr/bin/false", HOME: root }, encoding: "utf-8" });
   rmSync(root, { recursive: true, force: true });
   expect(run.stdout.trim()).toBe(tool);
+});
+
+// ── Missing folders and Antigravity ─────────────────────────────────────────────────────────────────
+
+test("a tool whose account folder does not exist reports no account, and its CLI is never run", async () => {
+  const home = makeHome();
+  const log = join(home, "runs.log");
+  const command = fakeCommand(join(home, "bin/any"), `echo "$0 $*" >> '${log}'\nexit 1\n`);
+  // `.gemini` without `antigravity-cli` is Gemini CLI's, not Antigravity's sign-in.
+  mkdirSync(join(home, ".gemini"));
+  write(join(home, ".claude-notes"), "a file, not an account");
+  expect(await readUsage({ home, now: USAGE_NOW, findCommand: () => command })).toEqual([]);
+  expect(await Bun.file(log).exists()).toBe(false);
+});
+
+test("Antigravity's account is ~/.gemini once agy has made its antigravity-cli folder there", () => {
+  const home = makeHome();
+  expect(antigravity.accounts(home)).toEqual([]);
+  mkdirSync(join(home, ".gemini"));
+  expect(antigravity.accounts(home)).toEqual([]);
+  mkdirSync(join(home, ".gemini/antigravity-cli"));
+  expect(antigravity.accounts(home)).toEqual([join(home, ".gemini")]);
+  expect(antigravity.skillsFolders(home)).toEqual([]);
+});
+
+/**
+ * `agy usage --json`'s answer in the shape T3 Code's Antigravity driver decodes (agy 1.6.2): a status, and quota groups
+ * whose buckets carry `window`, `remaining_fraction` and a UTC `reset_time`. Not a recorded answer: no machine here
+ * is signed in to agy's command line.
+ */
+const agyUsage = (groups: unknown, status = "SUCCESS") => JSON.stringify({ status, command: { name: "usage", data: { groups } } });
+const geminiBuckets = [
+  { id: "gemini-5h", window: "5h", remaining_fraction: 0.88, reset_time: "2026-11-01T10:51:00Z" },
+  { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.7, reset_time: "2026-11-06T09:00:00Z" },
+];
+
+test("`agy usage --json` reads as each bucket's share used and reset, named by window, and by group when there are several", () => {
+  expect(parseAgyUsage({ stdout: agyUsage([{ name: "Gemini", buckets: geminiBuckets }]), now: USAGE_NOW })).toEqual({
+    state: "reading", asOf: USAGE_NOW, source: "account",
+    windows: [
+      { name: "5-hour", minutes: 300, usedPercent: 12, resetsAt: Date.parse("2026-11-01T10:51:00Z") },
+      { name: "weekly", minutes: 10080, usedPercent: 30, resetsAt: Date.parse("2026-11-06T09:00:00Z") },
+    ],
+  });
+  const two = parseAgyUsage({ stdout: agyUsage([
+    { name: "Gemini Pro", buckets: [geminiBuckets[0]] },
+    { name: "Claude", buckets: [{ id: "claude-weekly", window: "weekly", remaining_fraction: 1 }] },
+    { name: "Shared pool" },
+  ]), now: USAGE_NOW });
+  expect(two.state === "reading" ? two.windows : []).toEqual([
+    { name: "5-hour Gemini Pro", minutes: 300, usedPercent: 12, resetsAt: Date.parse("2026-11-01T10:51:00Z") },
+    { name: "weekly Claude", minutes: 10080, usedPercent: 0, resetsAt: null },
+  ]);
+});
+
+test("an agy bucket with no share reported is left out; no buckets, a failed status or a changed shape are said so, not guessed", () => {
+  const unknownShare = parseAgyUsage({ stdout: agyUsage([{ name: "Gemini", buckets: [{ id: "x", window: "5h" }, geminiBuckets[1]] }]), now: USAGE_NOW });
+  expect(unknownShare.state === "reading" ? unknownShare.windows.map((window) => window.name) : []).toEqual(["weekly"]);
+  expect(parseAgyUsage({ stdout: agyUsage([{ name: "Workspace pool" }]), now: USAGE_NOW }))
+    .toEqual({ state: "none", reason: "Antigravity reported no quota for this plan" });
+  expect(parseAgyUsage({ stdout: agyUsage([], "FAILED"), now: USAGE_NOW })).toEqual({ state: "unknown", reason: "`agy usage` answered FAILED" });
+  expect(parseAgyUsage({ stdout: "not json", now: USAGE_NOW }).state).toBe("unknown");
+  expect(parseAgyUsage({ stdout: JSON.stringify({ status: "SUCCESS", command: { name: "models" } }), now: USAGE_NOW }).state).toBe("unknown");
+});
+
+test("readUsage asks agy for Antigravity's quota from the account's home, and a signed-out agy reads as no one signed in", async () => {
+  const home = makeHome();
+  mkdirSync(join(home, ".gemini/antigravity-cli"), { recursive: true });
+  const answer = join(home, "answer.json");
+  const homes = join(home, "homes.log");
+  write(answer, agyUsage([{ name: "Gemini", buckets: geminiBuckets }]));
+  const signedIn = fakeCommand(join(home, "bin/agy"), `echo "$HOME $*" >> '${homes}'\ncat '${answer}'\n`);
+  expect(await readUsage({ home, now: USAGE_NOW, findCommand: ({ name }) => name === "agy" ? signedIn : undefined })).toEqual([{
+    tool: "antigravity", home: ".gemini", identity: null,
+    limits: parseAgyUsage({ stdout: agyUsage([{ name: "Gemini", buckets: geminiBuckets }]), now: USAGE_NOW }),
+    local: { state: "unknown", reason: "Antigravity's use on this computer is not read" },
+  }]);
+  expect((await Bun.file(homes).text()).trim()).toBe(`${home} --no-server usage --json`);
+
+  const signedOutHome = makeHome();
+  mkdirSync(join(signedOutHome, ".gemini/antigravity-cli"), { recursive: true });
+  const signedOut = fakeCommand(join(signedOutHome, "bin/agy"),
+    "echo 'Error: Please sign in to view account usage. Launch the CLI without arguments to sign in.' >&2\nexit 1\n");
+  expect(await readUsage({ home: signedOutHome, now: USAGE_NOW, findCommand: ({ name }) => name === "agy" ? signedOut : undefined })).toEqual([{
+    tool: "antigravity", home: ".gemini", identity: null, limits: { state: "none", reason: "No one signed in" },
+    local: { state: "unknown", reason: "Antigravity's use on this computer is not read" },
+  }]);
 });

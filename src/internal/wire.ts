@@ -389,14 +389,14 @@ export type LocalUseTotal =
   | { readonly state: "unknown"; readonly reason: string };
 
 /**
- * One Claude, Codex or Grok account on a machine. Never a credential: the CLIs make the authenticated
+ * One Claude, Codex, Grok or Antigravity account on a machine. Never a credential: the CLIs make the authenticated
  * calls, and only these numbers and the account's email leave the machine.
  */
 export interface AccountUsage {
-  readonly tool: "claude" | "codex" | "grok";
+  readonly tool: "claude" | "codex" | "grok" | "antigravity";
   /** The account's folder in the home directory, such as `.claude-work` or `.codex`. */
   readonly home: string;
-  /** Null when the tool is signed out, or cannot say who is signed in (Grok). */
+  /** Null when the tool is signed out, or cannot say who is signed in (Grok, Antigravity). */
   readonly identity: AccountIdentity | null;
   readonly limits: AccountLimits;
   readonly local: LocalUse;
@@ -613,7 +613,7 @@ export interface MachineAccountView {
 
 /**
  * Which account a dashboard row is: its email, else the id its tool gives, else one folder on one machine,
- * for an account its tool cannot name (Grok, Amazon Bedrock, signed out).
+ * for an account its tool cannot name (Grok, Antigravity, Amazon Bedrock, signed out).
  */
 export type AccountKey =
   | { readonly kind: "email"; readonly email: string }

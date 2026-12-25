@@ -4,7 +4,7 @@ import { join, sep } from "node:path";
 import { Result, Schema, SchemaIssue } from "effect";
 import type { AccountIdentity, AccountLimits, LocalUse, Money, UsageWindow } from "../wire";
 import {
-  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, USD_MICROS, homesNamed, inSessionOrder, isDirectory, linesFromEnd, parseJson, unknownShape, windowName,
+  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, SIGNED_OUT, USD_MICROS, homesNamed, inSessionOrder, isDirectory, linesFromEnd, parseJson, unknownShape, windowName,
   type AccountContext, type AccountReading, type AgentTool,
 } from "./agent-tool";
 import { runCommand } from "./command";
@@ -64,7 +64,7 @@ const accountUsesBedrock = (accountPath: string): boolean => {
 
 async function readClaudeAccount(accountPath: string, { home, now, findCommand }: AccountContext): Promise<AccountReading> {
   if (accountUsesBedrock(accountPath)) {
-    return { identity: null, limits: { state: "none", reason: "Amazon Bedrock has no plan limits" } };
+    return { identity: null, limits: { state: "none", reason: "Uses Amazon Bedrock, not a Claude account" } };
   }
   const command = findCommand({ name: "claude", also: [join(home, ".claude", "local", "claude")] });
   if (command === undefined) return savedAccount(accountPath, home, "`claude` was not found");
@@ -88,7 +88,7 @@ async function readClaudeAccount(accountPath: string, { home, now, findCommand }
     return savedAccount(accountPath, home, `\`claude auth status\` failed: ${auth.failure ?? (auth.stderr.trim().slice(0, 160) || `exit ${auth.status}`)}`);
   }
   if (status.kind === "changed") return { identity: null, limits: status.limits };
-  if (status.kind === "signedOut") return { identity: null, limits: { state: "none", reason: "signed out" } };
+  if (status.kind === "signedOut") return { identity: null, limits: SIGNED_OUT };
   if (status.kind === "noPlan") return { identity: status.identity, limits: { state: "none", reason: status.reason } };
   if (usage.failure !== undefined || usage.status !== 0) {
     const saved = savedAccount(accountPath, home, `\`claude -p /usage\` failed: ${usage.failure ?? (usage.stderr.trim().slice(0, 160) || `exit ${usage.status}`)}`);

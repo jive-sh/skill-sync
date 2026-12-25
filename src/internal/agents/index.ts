@@ -5,9 +5,10 @@ import { findCommand } from "./command";
 import { claude } from "./claude";
 import { codex } from "./codex";
 import { grok } from "./grok";
+import { antigravity } from "./antigravity";
 
-/** Every coding agent skill-sync syncs skills for and reads usage of. */
-export const AGENT_TOOLS: ReadonlyArray<AgentTool> = [claude, codex, grok];
+/** Every coding agent skill-sync syncs skills for or reads usage of. */
+export const AGENT_TOOLS: ReadonlyArray<AgentTool> = [claude, codex, grok, antigravity];
 
 /**
  * Every skills folder any agent tool reads on this machine. Every one is a candidate, whether or not it

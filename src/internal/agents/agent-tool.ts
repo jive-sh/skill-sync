@@ -5,7 +5,7 @@ import { isLock } from "../config";
 import type { AccountIdentity, AccountLimits, AccountUsage, LocalUse, SessionUse } from "../wire";
 
 /**
- * One coding agent skill-sync works with (Claude Code, Codex, Grok): where it reads a user's skills, which
+ * One coding agent skill-sync works with (Claude Code, Codex, Grok, Antigravity): where it reads a user's skills, which
  * of its accounts are on this machine, and how much each has used.
  *
  * Everything skill-sync knows about one tool lives in that tool's implementation, so adding a tool is one
@@ -75,6 +75,9 @@ export const inSessionOrder = (sessions: ReadonlyArray<SessionUse>): ReadonlyArr
 
 /** A CLI asked for an account's limits gets this long to answer. */
 export const CLI_TIMEOUT_MS = 30_000;
+
+/** The account folder exists and its tool says no one is signed in to it; the dashboard shows the reason as the row's explanation. */
+export const SIGNED_OUT: AccountLimits = { state: "none", reason: "No one signed in" };
 
 const formatIssue = SchemaIssue.makeFormatterDefault();
 

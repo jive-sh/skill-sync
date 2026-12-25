@@ -128,7 +128,7 @@ restarts on it, still signed in. `skill-sync upgrade` does the same at once.
 `https://skill-sync.jive.sh/` shows the latest version published on npm. The address keeps the current tab open
 with `#accounts`, `#computers`, `#refinement` or `#workflows`.
 
-- **Accounts**: a table with one row per Claude, Codex and Grok account on the running computers.
+- **Accounts**: a table with one row per Claude, Codex, Grok and Antigravity account on the running computers.
   An account its tool can name (Claude's organization, Codex's email) is one row however many computers use
   it. Each limit gets a column with the share used and the time to its reset; then each computer's own use of
   the account over the last 30 days, and when the limits were read. See [Account usage](#account-usage).
@@ -275,7 +275,9 @@ edits it should not.
 
 An account is a folder in your home directory: `~/.claude` and each `~/.claude-<name>` for Claude (each a
 `CLAUDE_CONFIG_DIR`), `~/.codex` and each `~/.codex-<name>` for Codex (each a `CODEX_HOME`), `~/.grok` and each
-`~/.grok-<name>` for Grok (each a `GROK_HOME`). The daemon reads two things about each, and sends them to the
+`~/.grok-<name>` for Grok (each a `GROK_HOME`), and `~/.gemini` for Antigravity once its command line `agy` has made
+`~/.gemini/antigravity-cli` there. A folder that does not exist is not an account, so it never shows. The daemon
+reads two things about each, and sends them to the
 dashboard when they change.
 
 **The account's limits**, which its provider counts across every computer. The daemon asks the tool's own CLI,
@@ -289,7 +291,10 @@ reads no credential file, and only the numbers and the account's email leave the
 - **Codex**: `codex app-server`, the JSON-RPC interface Codex's editors and desktop app use: `account/read` and
   `account/rateLimits/read`.
 - **Grok**: `grok agent stdio`, asked `_x.ai/billing`, the request Grok's own `/usage` screen makes. Grok has no
-  command that says who is signed in, so its accounts show as unidentified.
+  command that says who is signed in, so each of its accounts shows as its folder, signed in with no account named.
+- **Antigravity**: `agy usage --json`, which reads the quota of the account `agy` is signed in to without starting a
+  conversation (agy 1.5.22 and later). It names no account, so the account shows as its folder. agy keeps its
+  sign-in in `~/.gemini/antigravity-cli`; a sign-in only an app keeps elsewhere (T3 Code keeps its own) is not read.
 
 The daemon runs with the service manager's PATH, not your shell's, so it looks for `claude` and `codex` on PATH,
 then in the folders installers put them in (`~/.local/bin`, `~/.bun/bin`, npm's and nvm's global folders,
@@ -312,6 +317,7 @@ account using Amazon Bedrock or an API key has no plan limits.
   Codex records in its session files.
 - **Grok**: what `grok usage <session-id>` reports, summed over sessions active in the period. A session's
   totals include history it inherited by resume or fork, so a fork counts that part twice.
+- **Antigravity**: not read; the row says "unknown".
 
 The daemon sends each session's figure with the session's id, and the dashboard counts every session once. A
 session found on several computers, because its files were copied or synced between them, counts on the computer

@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import { Result, Schema } from "effect";
 import type { AccountLimits, LocalUse, UsageWindow } from "../wire";
 import {
-  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, homesNamed, inSessionOrder, isDirectory, linesFromEnd, parseJson, unknownShape, windowName,
+  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, SIGNED_OUT, homesNamed, inSessionOrder, isDirectory, linesFromEnd, parseJson, unknownShape, windowName,
   type AccountContext, type AccountReading, type AgentTool,
 } from "./agent-tool";
 import { askJsonRpc, isFile, type RpcResponse } from "./command";
@@ -127,7 +127,7 @@ export function parseAppServerAnswers(input: { readonly account: RpcResponse; re
   const decodedAccount = Schema.decodeUnknownResult(AccountResponse)(input.account.result);
   if (Result.isFailure(decodedAccount)) return { identity: null, limits: unknownShape("Codex's `account/read` answer", decodedAccount.failure.issue) };
   const signedIn = decodedAccount.success.account;
-  if (signedIn === null) return { identity: null, limits: { state: "none", reason: "signed out" } };
+  if (signedIn === null) return { identity: null, limits: SIGNED_OUT };
   if (signedIn.type !== "chatgpt" || typeof signedIn.email !== "string") {
     return { identity: null, limits: { state: "none", reason: `signed in with ${signedIn.type}: no plan limits` } };
   }

@@ -64,7 +64,7 @@ import {
  * daemon that starts and finds that file is signed in, so a restart, a reboot or an upgrade needs no
  * sign-in. Signing out, or the server rejecting the token, deletes the file.
  *
- * Every minute it also reads each Claude, Codex and Grok account on the machine (`readUsage`): who it is
+ * Every minute it also reads each Claude, Codex, Grok and Antigravity account on the machine (`readUsage`): who it is
  * and its plan limits, asked of the tool's own CLI at most every five minutes, and this machine's use of
  * it, from the files the tool writes. It sends them over the same connection when they change, for the
  * dashboard. No credential is read or sent: the CLIs make the authenticated calls.

@@ -368,6 +368,12 @@ run history and files on this machine.
   offers and that the new worker has a current grant, at least one eligible writer and access to Jev. A successful
   sign-in or an idle turn alone cannot establish readiness. The issuer must authorize the exact model and resource.
   Never retry a rejected grouped claim as an unversioned claim.
+- **Moving from Skill refinement 0.9.1 to 0.9.2 (daemon 0.45.6).** 0.9.2 changes no step or route. Its worker
+  keeps the service's file index and the downloaded skill files in `managed-worker/` under the workflow's `.local`
+  folder, so a read asks only for what changed. Deleting that folder costs one full read. Deploy the organization
+  first. Its registration refuses while an item is running or waits partway through the workflow, so let a 0.45.3
+  or earlier worker finish those items before the deploy. Until a machine runs 0.45.6, it takes no Skill refinement
+  work, and items wait in their queues.
 - **Upgrading to 0.45.2.** 0.45.2 is the first published release with model groups; 0.45.0 and 0.45.1 were
   never published. Before starting the daemon, verify that the service accepts plan names and reset times in
   activity reports and the organization accepts both fields in model offers. A limit reading at or over 100%

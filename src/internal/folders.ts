@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { detectFolders } from "./agents";
 import { hashBytes, listLocalFiles, type Config } from "./config";
-import { fetchServer } from "./server";
+import { fetchServer, refused } from "./server";
 import {
   skillOf, type FileHash, type FolderPrefs, type FoldersRequest, type FoldersResponse, type LocalSkill,
 } from "./wire";
@@ -45,6 +45,6 @@ export async function register(config: Config, request: FoldersRequest): Promise
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
   });
-  if (!response.ok) throw new Error(`POST /folders: ${response.status} ${await response.text()}`);
+  if (!response.ok) throw await refused({ route: "POST /folders", response });
   return (await response.json() as FoldersResponse).folders;
 }

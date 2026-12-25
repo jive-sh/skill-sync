@@ -16,8 +16,10 @@ import { serve, type ControlRequest, type Reply } from "../internal/control";
 import { runWhileSettingsRefused } from "../internal/settings-refusal";
 import { describe, register } from "../internal/folders";
 import {
-  authHeaders, claimSignInRequest, fetchServer, openSignInRequest, SessionEnded, signInClaimSignature, SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected,
+  authHeaders, claimSignInRequest, fetchServer, isServiceWait, openSignInRequest, refused, ServiceRefused, SessionEnded, signInClaimSignature, SessionRefused,
+  startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService,
 } from "../internal/server";
+import { describeWait, ServiceBackoff } from "../internal/service-backoff";
 import { describeActivity, isQuiet, syncOnce, type Report } from "../internal/sync";
 import { watchSyncedFiles } from "../internal/synced-files-watch";
 import { checkSkillToAdd } from "../internal/skill-check";
@@ -146,6 +148,9 @@ function renamed(id: string): void {
   console.log(`renamed on the dashboard from ${machineId ?? "no ID"} to ${id}: skill refinement's next turn runs as ${id}`);
   machineId = id;
 }
+
+/** Every request to the service, from any session, waits on this after the service refused one for its load or its fault. */
+const serviceBackoff = new ServiceBackoff();
 
 /** The device token a sign-in gave, while signed in: it only starts sessions (`MachineSessionRequest`). */
 let deviceToken: string | undefined;
@@ -408,7 +413,7 @@ async function syncedSkills(): Promise<ReadonlyArray<ListedSkill>> {
 
 async function fetchSyncedSkills(config: Config): Promise<ReadonlyArray<ListedSkill>> {
   const response = await fetchServer(config, "/skills");
-  if (!response.ok) throw new Error(`GET /skills: ${response.status} ${await response.text()}`);
+  if (!response.ok) throw await refused({ route: "GET /skills", response });
   return (await response.json() as ListSkillsResponse).skills;
 }
 
@@ -631,6 +636,18 @@ function changeFlag(input: unknown, reply: Reply): void {
 
 let running = false;
 let cycleQueued = false;
+let serviceWaitTimer: ReturnType<typeof setTimeout> | undefined;
+
+/** True while the wait after a refusal (`serviceBackoff`) runs; one cycle is then due when it ends, whatever asked for this one. */
+function waitingForService(): boolean {
+  const waitMs = serviceBackoff.waitMs();
+  if (waitMs === 0) return false;
+  serviceWaitTimer ??= setTimeout(() => {
+    serviceWaitTimer = undefined;
+    void runCycle();
+  }, waitMs);
+  return true;
+}
 
 async function runCycle(): Promise<void> {
   if (session === undefined) return;
@@ -638,6 +655,7 @@ async function runCycle(): Promise<void> {
     cycleQueued = true;
     return;
   }
+  if (waitingForService()) return;
   running = true;
   try {
     // Folders sync one after another against the same server, so a change pushed from one folder is
@@ -653,8 +671,16 @@ async function runCycle(): Promise<void> {
         if (result.pushed.length > 0) cycleQueued = true;
       } catch (cause) {
         if (endRefusedSession(cause)) return;
-        // One failed folder must not end the daemon or the other folders: the usual cause is the network.
         const reason = cause instanceof Error ? cause.message : String(cause);
+        if (isServiceWait(cause)) {
+          // The service is refusing for its load or its fault: no folder asks it again until the wait ends. Only a request
+          // actually refused is logged, once.
+          if (cause instanceof ServiceRefused) console.error(`${folder}: sync failed: ${reason}`);
+          for (const waiting of prefs.keys()) report(waiting, "attention", `sync failed: ${reason}`);
+          waitingForService();
+          break;
+        }
+        // One failed folder must not end the daemon or the other folders: the usual cause is the network.
         console.error(`${folder}: sync failed: ${reason}`);
         report(folder, "attention", `sync failed: ${reason}`);
       }
@@ -704,7 +730,7 @@ async function poll(): Promise<void> {
     if (registered === "" || registrationStale()) await registerFolders();
   } catch (cause) {
     if (endRefusedSession(cause)) return;
-    console.error(`could not register folders: ${cause instanceof Error ? cause.message : String(cause)}`);
+    if (!(cause instanceof WaitingForService)) console.error(`could not register folders: ${cause instanceof Error ? cause.message : String(cause)}`);
   }
   await runCycle();
   if (session !== undefined) pollTimer = setTimeout(poll, socket === undefined ? POLL_DISCONNECTED_MS : POLL_CONNECTED_MS);
@@ -721,7 +747,7 @@ async function beginSession(token: string): Promise<void> {
   // Set before jive-daemon is asked: a resume that fails because it is not running yet is retried for this token.
   deviceToken = token;
   const key = await machineKey();
-  const device: Config = { ...settings!, token, machineKey: key.publicKey };
+  const device: Config = { ...settings!, token, machineKey: key.publicKey, serviceBackoff };
   const retiredKey = readRetiredMachineKey(RETIRED_MACHINE_KEY_PATH);
   const started = await startMachineSession({ config: device, machine: key, retiredKey });
   if (deviceToken !== token) return;
@@ -769,6 +795,8 @@ function resume(token: string): void {
   sessionRetry = undefined;
   if (!retrying) console.log(`resuming with the sign-in in ${TOKEN_PATH}; starting a session with ${settings!.endpoint}`);
   beginSession(token).catch((cause: unknown) => {
+    // After a refusal for the service's load or its fault, the next try is when that wait ends.
+    const retryMs = Math.max(POLL_DISCONNECTED_MS, serviceBackoff.waitMs());
     if (cause instanceof SessionRefused) {
       // Such as a machine with no ID: giving it one on the dashboard lifts the refusal, so the daemon keeps asking.
       if (sessionRefusal !== cause.message) console.error(`${cause.message}; asking again every ${POLL_DISCONNECTED_MS / 1000} seconds`);
@@ -780,9 +808,9 @@ function resume(token: string): void {
       tokenOfAnotherMachine = cause;
     } else {
       if (endRefusedSession(cause)) return;
-      console.error(`could not start a session: ${describeError(cause)}; trying again in ${POLL_DISCONNECTED_MS / 1000} seconds`);
+      if (!(cause instanceof WaitingForService)) console.error(`could not start a session: ${describeError(cause)}; trying again in ${describeWait(retryMs)}`);
     }
-    if (deviceToken === token) sessionRetry = setTimeout(() => resume(token), POLL_DISCONNECTED_MS);
+    if (deviceToken === token) sessionRetry = setTimeout(() => resume(token), retryMs);
   });
 }
 
@@ -877,8 +905,9 @@ async function signOut(): Promise<boolean> {
   if (token === undefined) return false;
   // Revoked, not just forgotten: a token copied while it was live would otherwise keep working. The device token
   // revokes itself, and every session it started with it, so this works while no session runs.
-  // A token the server already rejects is as revoked as it can be.
-  const revoked = await fetchServer({ ...settings!, token, machineKey: machine?.publicKey ?? "" }, "/cli/token", { method: "DELETE" })
+  // A token the server already rejects is as revoked as it can be. The revocation is sent even while syncing waits after
+  // a refusal (`serviceBackoff`): one request a person asked for costs less than a token left working.
+  const revoked = await fetchServer({ ...settings!, token, machineKey: machine?.publicKey ?? "", serviceBackoff: new ServiceBackoff() }, "/cli/token", { method: "DELETE" })
     .then((response) => response.ok, (cause: unknown) => cause instanceof TokenRejected);
   console.log(`signed out${revoked ? "" : " (the server could not be reached to revoke the token)"}`);
   return revoked;
@@ -964,7 +993,7 @@ async function addToSyncedList(skill: string): Promise<{ readonly added: boolean
   const check = checkSkillToAdd({ skill, folders: detectFolders(), exclude: config.exclude });
   if (!check.ok) throw new SkillRefused(check.reason);
   const response = await fetchServer(config, `/skills/${encodeURIComponent(skill)}`, { method: "PUT" });
-  if (!response.ok) throw new Error(`PUT /skills/${skill}: ${response.status} ${await response.text()}`);
+  if (!response.ok) throw await refused({ route: `PUT /skills/${skill}`, response });
   const { added } = await response.json() as AddSkillResponse;
   return { added, folders: check.folders, syncingFolders: check.folders.filter((folder) => prefs.has(folder)) };
 }

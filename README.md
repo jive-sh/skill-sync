@@ -278,6 +278,17 @@ says another machine changed something, and every 5 minutes (every 30 seconds wh
 down). A change to a path the sync never uploads (a name starting with a dot, such as skill refinement's `.local/`, a
 `*.lock`, or Claude's own `synced/` folder) starts no sync.
 
+When the service refuses a request for its load or its own fault (HTTP 429 or 5xx, such as Cloudflare's daily limits on
+the service's free plan, which reset at 00:00 UTC), the daemon sends nothing more to it for 30 seconds, then twice as long
+after each further refusal in a row, up to 30 minutes, or longer when the answer's `Retry-After` asks. The first answer
+that is not such a refusal ends the wait, and the daemon syncs once when a wait ends. Signing out still revokes the
+token during a wait. The log gets one line per refused request, naming the route, the status, the reason the answer
+gives (at most 300 characters, never the whole page) and how long the next request waits:
+
+```
+/Users/alex/.agents/skills: sync failed: GET /files?since=5427: HTTP 429 (This website has been temporarily rate limited | skill-sync.jive.sh | Cloudflare); refusal 1 in a row, so the next request to the service waits 30 s, until 2026-12-25T16:24:30.000Z
+```
+
 ## Account usage
 
 An account is a folder in your home directory: `~/.claude` and each `~/.claude-<name>` for Claude (each a

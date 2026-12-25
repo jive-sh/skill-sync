@@ -1,4 +1,6 @@
+import { Option } from "effect";
 import type { Config } from "./config";
+import { describeWait, isServiceOverloaded, type Wait } from "./service-backoff";
 import type { JiveMachine } from "./jive-daemon";
 import type { RetiredMachineKey } from "./machine";
 import {
@@ -45,24 +47,86 @@ export class TokenOfAnotherMachine extends Error {
 /** The server refused this daemon as one from before machine keys: only an upgrade helps. */
 export class UpgradeRequired extends Error {}
 
+/**
+ * The server refused a request. The message is one line: the route, the status and the reason the answer gives
+ * (`refusalReason`), never the whole answer, which for a request over Cloudflare's limit is a page of about 1,400 lines.
+ * With a `wait`, the refusal was for the service's load or its fault (`isServiceOverloaded`), and every request waits for it.
+ */
+export class ServiceRefused extends Error {
+  constructor(readonly refusal: { readonly route: string; readonly status: number; readonly reason: string; readonly wait: Option.Option<Wait> }) {
+    super(`${refusal.route}: HTTP ${refusal.status} (${refusal.reason})${Option.match(refusal.wait, {
+      onNone: () => "",
+      onSome: (wait) => `; refusal ${wait.refusalsInARow} in a row, so the next request to the service waits ${describeWait(wait.waitMs)}, until ${new Date(wait.until).toISOString()}`,
+    })}`);
+  }
+}
+
+/** A request not sent because the service refused an earlier one for its load or its fault, and that wait has not ended. */
+export class WaitingForService extends Error {
+  constructor(readonly route: string, readonly waitMs: number) {
+    super(`${route}: not sent, since the service refused an earlier request; the next request waits ${describeWait(waitMs)}`);
+  }
+}
+
+/** True when `cause` started the wait after a refusal, or was held by it: nothing more should be sent until it ends. */
+export const isServiceWait = (cause: unknown): boolean =>
+  cause instanceof WaitingForService || (cause instanceof ServiceRefused && Option.isSome(cause.refusal.wait));
+
+/** The most of an answer's own words a refusal's message carries. */
+const REASON_CHARS = 300;
+
+/** The `error` a JSON answer names. */
+const errorOf = (text: string): string | undefined => {
+  try {
+    const error = (JSON.parse(text) as { error?: unknown } | null)?.error;
+    return typeof error === "string" ? error : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * What a refused answer says, as one line of at most `REASON_CHARS` characters: its JSON `error`, else its HTML page's
+ * title (Cloudflare's "This website has been temporarily rate limited"), else its text. Pure.
+ */
+export const refusalReason = (text: string): string => {
+  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text)?.[1];
+  const words = (errorOf(text) ?? title ?? text).replace(/\s+/g, " ").trim();
+  return words.length > REASON_CHARS ? `${words.slice(0, REASON_CHARS)}…` : words;
+};
+
+/** A refused answer as the `ServiceRefused` its caller throws, read once. */
+export const refused = async (input: { readonly route: string; readonly response: Response }): Promise<ServiceRefused> =>
+  new ServiceRefused({ route: input.route, status: input.response.status, reason: refusalReason(await input.response.text().catch(() => "")), wait: Option.none() });
+
 export function authHeaders(config: Config, extra: Record<string, string>): Record<string, string> {
   return { authorization: `Bearer ${config.token}`, [MACHINE_KEY_HEADER]: config.machineKey, ...extra };
 }
 
 /**
- * Sends one request to the server with the token. Throws `TokenRejected` on 401, `TokenOfAnotherMachine` on the
- * service's machine mismatch and `UpgradeRequired` on its refusal of an old daemon; every other status is returned for the caller to judge, since some (a 409
- * from `PUT /files`) are answers rather than failures.
+ * Sends one request to the server with the token. While the wait after a refusal for the service's load or its fault runs
+ * (`ServiceBackoff`), sends nothing and throws `WaitingForService`; a 429 or 5xx starts or lengthens that wait and throws
+ * `ServiceRefused`, and any other answer ends it. Throws `TokenRejected` on 401, `TokenOfAnotherMachine` on the service's
+ * machine mismatch and `UpgradeRequired` on its refusal of an old daemon; every other status is returned for the caller to
+ * judge, since some (a 409 from `PUT /files`) are answers rather than failures.
  */
 export async function fetchServer(config: Config, path: string, init: RequestInit = {}): Promise<Response> {
+  const route = `${init.method ?? "GET"} ${path}`;
+  const waitMs = config.serviceBackoff.waitMs();
+  if (waitMs > 0) throw new WaitingForService(route, waitMs);
   const response = await fetch(`${config.endpoint}${path}`, {
     ...init,
     headers: authHeaders(config, (init.headers ?? {}) as Record<string, string>),
   });
+  if (isServiceOverloaded(response.status)) {
+    const wait = config.serviceBackoff.refused({ retryAfter: response.headers.get("retry-after") });
+    throw new ServiceRefused({ route, status: response.status, reason: refusalReason(await response.text().catch(() => "")), wait: Option.some(wait) });
+  }
+  config.serviceBackoff.answered();
   if (response.status === 401) {
     const body = await response.clone().json().catch(() => undefined) as { error?: unknown } | undefined;
-    if (body?.error === SESSION_ENDED_ERROR) throw new SessionEnded(`${init.method ?? "GET"} ${path}: ${SESSION_ENDED_ERROR}`, config.token);
-    throw new TokenRejected(`${init.method ?? "GET"} ${path}: the server rejected this machine's token`, config.token);
+    if (body?.error === SESSION_ENDED_ERROR) throw new SessionEnded(`${route}: ${SESSION_ENDED_ERROR}`, config.token);
+    throw new TokenRejected(`${route}: the server rejected this machine's token`, config.token);
   }
   if (response.status === MACHINE_MISMATCH_STATUS) {
     const body = await response.clone().json().catch(() => undefined) as Partial<MachineMismatch> | undefined;
@@ -116,11 +180,10 @@ export async function openSignInRequest(input: { readonly endpoint: string } & S
   return await response.json() as SignInRequestCreated;
 }
 
-/** The `error` a refusal names, else its status and body. */
+/** The `error` a refusal names, else its status and its reason (`refusalReason`). */
 async function refusalOf(response: Response): Promise<string> {
   const text = await response.text();
-  const error = (() => { try { return (JSON.parse(text) as { error?: unknown }).error; } catch { return undefined; } })();
-  return typeof error === "string" ? error : `${response.status} ${text}`;
+  return errorOf(text) ?? `${response.status} ${refusalReason(text)}`;
 }
 
 /** The machine key's signature of a sign-in request's secret (`SignInClaimRequest`), made once per request. */
@@ -135,6 +198,6 @@ export async function claimSignInRequest(input: { readonly endpoint: string; rea
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!response.ok) throw new Error(`POST /cli/sign-in-requests/claim: ${response.status} ${await response.text()}`);
+  if (!response.ok) throw await refused({ route: "POST /cli/sign-in-requests/claim", response });
   return await response.json() as SignInClaim;
 }

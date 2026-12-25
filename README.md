@@ -271,6 +271,13 @@ counts as an edit made when the daemon noticed it.
 Edit times come from each machine's clock, so a machine whose clock is far off can win or lose against
 edits it should not.
 
+## When a folder syncs
+
+The daemon syncs every ticked folder a second after a file the sync uploads changes in one of them, when the service
+says another machine changed something, and every 5 minutes (every 30 seconds while its connection to the service is
+down). A change to a path the sync never uploads (a name starting with a dot, such as skill refinement's `.local/`, a
+`*.lock`, or Claude's own `synced/` folder) starts no sync.
+
 ## Account usage
 
 An account is a folder in your home directory: `~/.claude` and each `~/.claude-<name>` for Claude (each a
@@ -336,7 +343,7 @@ run history and files on this machine.
 - **Where it works from:** the copy of the skill in an agent account folder (`~/.claude-alex/skills/…`): the one in
   `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR` when that is set, else the one whose `.local/` already holds the workflow's
   database, else the first Claude account's. Its `.local/` holds the queue, run files and databases; skill-sync never
-  syncs a name starting with a dot, so they stay on the machine. The intakes of every copy on the machine are read.
+  syncs a name starting with a dot, so they stay on the machine, and writing them starts no sync. The intakes of every copy on the machine are read.
 - **Model selection.** Both runners use the model groups in `jive-agentic-workflow-skill-refinement`.
   The writing group lists three Claude accounts using `claude-opus-5-5` followed by one Codex account using
   `gpt-6.2-sol`. The classifier group uses `jev-latest` on TypeSafe. Set `TYPESAFE_API_KEY` or supply the key

@@ -352,7 +352,9 @@ run history and files on this machine.
   workflow version pinned in `managed-runtime/package.json`. Each claim includes that package version. The server
   assigns work only to a matching worker. If an older server rejects the version field, the worker keeps sending it
   on every retry. Each turn offers the declared resources this device can supply, with public connector names,
-  availability and remaining allowances. Account paths, sign-in details and API keys stay local. The worker uses
+  availability and remaining allowances. Starting in 0.45.1, local activity reports and managed offers also
+  include recognized plan names and the reset time for each usage window when available. Account paths,
+  sign-in details, unrecognized plan codes and API keys stay out of reports and offers. The worker uses
   only the resource, model and connector selected for the claim. A refusal requires a new claim. A machine with
   no matching writer can still deliver feedback and run the managed retry timer.
   The managed worker reads and installs skills through
@@ -366,6 +368,8 @@ run history and files on this machine.
   offers and that the new worker has a current grant, at least one eligible writer and access to Jev. A successful
   sign-in or an idle turn alone cannot establish readiness. The issuer must authorize the exact model and resource.
   Never retry a rejected grouped claim as an unversioned claim.
+- **Upgrading to 0.45.1.** Before starting the daemon, verify that the service accepts plan names and reset
+  times in activity reports and the organization accepts both fields in model offers.
 - **Rolling back.** Keep the service that accepts both report formats. Check the pending task identities and
   checkpoint compatibility before restoring the matching workflow and worker together. Remove the optional
   `resource` and `connector` keys from the subscription settings before restarting a 0.44.0 daemon. Its strict

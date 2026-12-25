@@ -28,6 +28,31 @@ export const InferenceSubscriptionSetting = Schema.Struct({
 });
 export type InferenceSubscriptionSetting = typeof InferenceSubscriptionSetting.Type;
 
+// CLI plan codes can contain arbitrary account text. Only publish labels from the provider's own list.
+const PUBLIC_PLANS: Record<InferenceSubscriptionSetting['provider'], Readonly<Record<string, string>>> = {
+  claude: { max: 'Claude Max', pro: 'Claude Pro', team: 'Claude Team', enterprise: 'Claude Enterprise' },
+  // Codex status uses distinct names for the Pro tiers and calls the "team" plan Business.
+  codex: {
+    free: 'ChatGPT Free', go: 'ChatGPT Go', plus: 'ChatGPT Plus',
+    prolite: 'ChatGPT Pro 100', pro: 'ChatGPT Pro 200', promax: 'ChatGPT Pro 500',
+    team: 'ChatGPT Business', self_serve_business_usage_based: 'ChatGPT Business',
+    self_serve_business_prolite: 'ChatGPT Business Premium', business: 'ChatGPT Enterprise',
+    enterprise: 'ChatGPT Enterprise', ent26: 'ChatGPT Enterprise', hc_consumption: 'ChatGPT Enterprise',
+    law: 'ChatGPT Enterprise', finserv: 'ChatGPT Enterprise', enterprise_cbp_usage_based: 'ChatGPT Enterprise',
+    enterprise_cbp_automation: 'ChatGPT Enterprise (Automation)',
+    edu: 'ChatGPT Edu', edu_plus: 'ChatGPT Edu Plus', edu_pro: 'ChatGPT Edu Pro',
+    sci: 'ChatGPT Academic Researchers', sci_plus: 'ChatGPT Academic Researchers Plus',
+  },
+};
+
+export function publicPlan({ provider, code }: {
+  readonly provider: InferenceSubscriptionSetting['provider'];
+  readonly code: string | undefined;
+}) {
+  const plans = PUBLIC_PLANS[provider];
+  return code !== undefined && Object.hasOwn(plans, code) ? plans[code] : undefined;
+}
+
 const Subscriptions = Schema.Array(InferenceSubscriptionSetting);
 const decodeSubscriptions = Schema.decodeUnknownEffect(Subscriptions, { onExcessProperty: 'error' });
 const formatIssue = SchemaIssue.makeFormatterDefault();

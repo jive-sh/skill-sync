@@ -47,6 +47,8 @@ export type WriterAvailability = {
   /** The next quota reset that invalidates this reading, in unix seconds. */
   readonly validUntil?: number;
   readonly windows?: readonly ActivityModelWindow[] | null;
+  /** Private provider value. Only the corresponding public plan name may leave the writer. */
+  readonly planCode?: string;
 } & (
   | { readonly available: true }
   | { readonly available: false; readonly reason: string; readonly retryAt?: number; readonly unauthorized?: boolean }

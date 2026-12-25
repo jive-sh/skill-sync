@@ -8,7 +8,7 @@ import { resolve as absolute } from 'node:path';
 import type { InferenceSubscription } from '../writer/interface';
 import { liveSubscription } from '../writer/live';
 import { selectWriter, type WriterSelection } from '../writer/selection';
-import { accountFolderOf, isConnectorLabel, type InferenceSubscriptionSetting } from '../writer/subscriptions';
+import { accountFolderOf, isConnectorLabel, publicPlan, type InferenceSubscriptionSetting } from '../writer/subscriptions';
 import type { ServiceConfig } from './service';
 
 const { graph } = skillRefinement;
@@ -108,9 +108,11 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
     if (writers) await Promise.all(bound.map(async ({ choice, backend }) => {
       const status = await writers.status(backend);
       if ((!status.available && status.unauthorized) || boundWriter(writers, choice) !== backend) return;
+      const plan = publicPlan({ provider: backend.provider, code: status.planCode });
       entries.set(pair(choice), {
         connector: backend.tool, icon: backend.provider === 'claude' ? 'anthropic' : 'openai',
         available: status.available, windows: status.windows ?? null,
+        ...(plan === undefined ? {} : { plan }),
       });
     }));
     return (choice: ModelChoice) => entries.get(pair(choice));
@@ -121,8 +123,11 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
     return declared.flatMap(choice => {
       const binding = resolve(choice);
       if (!binding) return [];
-      const { connector, available, windows } = binding;
-      return [{ resource: choice.resource, model: choice.model, connector, available, windows: windows ?? null }];
+      const { connector, available, windows, plan } = binding;
+      return [{
+        resource: choice.resource, model: choice.model, connector, available, windows: windows ?? null,
+        ...(plan === undefined ? {} : { plan }),
+      }];
     });
   };
   return {

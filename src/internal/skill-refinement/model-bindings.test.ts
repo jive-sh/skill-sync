@@ -122,34 +122,89 @@ test('a managed refusal blocks that account for local work without switching acc
 });
 
 test('window readings preserve zero and unknown, omit private labels, and distinguish unsupported from unavailable', async () => {
-  const identity = { id: 'private-id', email: 'private@example.org', plan: null };
+  const identity = { id: 'private-id', email: 'private@example.org', plan: 'max' };
+  const now = Date.parse('2026-12-25T12:00:00Z');
+  const resetsAt = Date.parse('2026-12-25T13:00:00Z');
+  const passed = Date.parse('2026-12-25T11:00:00Z');
   const status = accountAvailability({
-    model: claude.model, now: 200,
-    account: { identity, limits: { state: 'reading', asOf: 100, source: 'account', windows: [
-      { name: 'weekly', usedPercent: 100, resetsAt: 300, minutes: 10080 },
+    model: claude.model, now,
+    account: { identity, limits: { state: 'reading', asOf: passed, source: 'account', windows: [
+      { name: 'weekly', usedPercent: 100, resetsAt, minutes: 10080 },
       { name: '5-hour', usedPercent: 23.5, resetsAt: null, minutes: 300 },
       { name: 'daily', usedPercent: Number.NaN, resetsAt: null, minutes: 1440 },
       { name: 'monthly', usedPercent: 102, resetsAt: null, minutes: null },
-      { name: 'weekly Fable', usedPercent: 20, resetsAt: 150, minutes: 10080 },
+      { name: 'weekly Fable', usedPercent: 20, resetsAt: passed, minutes: 10080 },
+      { name: 'daily Opus', usedPercent: 0, resetsAt, minutes: 1440 },
       { name: '/private/account', usedPercent: 99, resetsAt: null, minutes: null },
     ] } },
   });
-  const { models, offers } = fixture([claude, codex], { status: account => account === claude.account ? status : { available: true } });
+  expect(status).toMatchObject({ validUntil: resetsAt / 1000, retryAt: resetsAt / 1000 });
+  const { models, offers } = fixture([claude, codex], {
+    status: account => account === claude.account ? status : { available: true, planCode: 'private' },
+  });
   const report = await models.report();
+  const offered = await offers();
   expect(report['drafting']?.active).toBe(3);
   const windows = [
-    { window: 'weekly', remainingPercent: 0 }, { window: '5-hour', remainingPercent: 76.5 },
+    { window: 'weekly', remainingPercent: 0, resetsAt }, { window: '5-hour', remainingPercent: 76.5 },
     { window: 'daily', remainingPercent: null }, { window: 'monthly', remainingPercent: null },
-    { window: 'weekly Fable', remainingPercent: null },
+    { window: 'weekly Fable', remainingPercent: null, resetsAt: passed },
+    { window: 'daily Opus', remainingPercent: 100, resetsAt },
   ];
   expect(report['drafting']?.choices[0]?.windows).toEqual(windows);
-  expect((await offers())[0]).toMatchObject({ available: false, windows });
+  expect(offered[0]).toMatchObject({ available: false, plan: 'Claude Max', windows });
+  expect(report['drafting']?.choices[0]?.subscription?.plan).toBe('Claude Max');
+  expect(report['drafting']?.choices[3]?.subscription).not.toHaveProperty('plan');
+  expect(offered[1]).not.toHaveProperty('plan');
+  expect(JSON.stringify([offered, report])).not.toContain('private');
   expect(report['drafting']?.choices[3]?.windows).toBeNull();
   for (const state of ['none', 'unknown'] as const) {
     const reading = accountAvailability({ model: codex.model, now: 200, account: { identity, limits: { state, reason: 'private' } } });
     expect(reading.windows).toEqual(state === 'none' ? [] : null);
   }
 });
+
+test.each([
+  { code: 'promax', plan: 'ChatGPT Pro 500' },
+  { code: 'plus', plan: 'ChatGPT Plus' },
+])('Codex reports the public name for $code even when usage is unavailable', async ({ code, plan }) => {
+  const status = accountAvailability({
+    model: codex.model, now: 200,
+    account: {
+      identity: { id: 'private-id', email: 'private@example.org', plan: code },
+      limits: { state: 'unknown', reason: 'private' },
+    },
+  });
+  const { models, offers } = fixture([codex], { status: () => status });
+  expect((await offers())[0]).toMatchObject({ plan, windows: null });
+  expect((await models.report())['drafting']?.choices[3]?.subscription?.plan).toBe(plan);
+});
+
+test.each(['private', 'unknown', 'plus', 'Max', 'constructor', '__proto__', 'private@example.org', '/private/account'])(
+  'Claude omits unrecognized plan code %s from both reports and offers', async planCode => {
+    const { models, offers } = fixture([claude], { status: () => ({ available: true, planCode }) });
+    expect((await offers())[0]).not.toHaveProperty('plan');
+    expect((await models.report())['drafting']?.choices[0]?.subscription).not.toHaveProperty('plan');
+  },
+);
+
+test.each([0, -1, Number.NaN, Infinity, 300.5, Number.MAX_SAFE_INTEGER])(
+  'a malformed reset %s never reaches a model offer or report', async resetsAt => {
+    const status = accountAvailability({
+      model: claude.model, now: 200,
+      account: {
+        identity: { id: 'private-id', email: 'private@example.org', plan: null },
+        limits: { state: 'reading', asOf: 100, source: 'account', windows: [
+          { name: 'weekly', usedPercent: 20, resetsAt, minutes: 10080 },
+        ] },
+      },
+    });
+    const { models, offers } = fixture([claude], { status: () => status });
+    const windows = [{ window: 'weekly', remainingPercent: null }];
+    expect((await offers())[0]?.windows).toEqual(windows);
+    expect((await models.report())['drafting']?.choices[0]?.windows).toEqual(windows);
+  },
+);
 
 test('the local classifier never sends an unbound request or passes a refusal to a writer', async () => {
   const { writers, calls } = fixture([claude]);

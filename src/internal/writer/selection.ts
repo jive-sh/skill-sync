@@ -35,23 +35,29 @@ export function accountAvailability(input: { readonly account: AccountReading; r
   if (account.identity === null && !(account.limits.state === 'none' && account.limits.reason.startsWith('signed in with '))) {
     return { available: false, unauthorized: true, reason: 'signed out or sign-in could not be verified' };
   }
-  if (account.limits.state !== 'reading') return { available: true, windows: account.limits.state === 'none' ? [] : null };
+  const plan = account.identity?.plan == null ? {} : { planCode: account.identity.plan };
+  if (account.limits.state !== 'reading') return { available: true, ...plan, windows: account.limits.state === 'none' ? [] : null };
   // CLI output can include arbitrary text in the scope. Only publish recognized quota labels.
   const readings = account.limits.windows.filter(({ name }) =>
     /^(?:limit|monthly|weekly|daily|\d+-(?:day|hour|minute))(?: (?:Opus|Sonnet|Haiku|Fable))?$/i.test(name));
-  const windows = readings.length === 0 ? null : readings.map(({ name, usedPercent, resetsAt }) => ({
-    window: name,
-    remainingPercent: Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100
-      && (resetsAt === null || resetsAt > now) ? 100 - usedPercent : null,
-  }));
+  const windows = readings.length === 0 ? null : readings.map(({ name, usedPercent, resetsAt }) => {
+    // Retain expired timestamps so the diagram can distinguish a passed reset from an unknown one.
+    const validReset = resetsAt !== null && resetsAt > 0 && new Date(resetsAt).getTime() === resetsAt;
+    return {
+      window: name,
+      remainingPercent: Number.isFinite(usedPercent) && usedPercent >= 0 && usedPercent <= 100
+        && (resetsAt === null || (validReset && resetsAt > now)) ? 100 - usedPercent : null,
+      ...(validReset ? { resetsAt } : {}),
+    };
+  });
   const validUntil = Math.min(...account.limits.windows.flatMap(w => w.resetsAt !== null && w.resetsAt > now ? [w.resetsAt / 1000] : []));
   const validity = Number.isFinite(validUntil) ? { validUntil } : {};
   const usedUp = account.limits.windows
     .filter((window) => window.usedPercent === 100 && (window.resetsAt === null || window.resetsAt > now) && windowAppliesTo({ window, model }))
     .sort((a, b) => (b.resetsAt ?? Infinity) - (a.resetsAt ?? Infinity));
   const latest = usedUp[0];
-  return latest === undefined ? { available: true, windows, ...validity }
-    : { available: false, windows, reason: `its ${latest.name} limit is used up`, ...validity,
+  return latest === undefined ? { available: true, windows, ...plan, ...validity }
+    : { available: false, windows, ...plan, reason: `its ${latest.name} limit is used up`, ...validity,
       ...(latest.resetsAt === null ? {} : { retryAt: latest.resetsAt / 1000 }) };
 }
 

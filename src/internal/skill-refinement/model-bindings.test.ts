@@ -300,7 +300,7 @@ test.each<{
   readonly name: string;
   readonly subscriptions: readonly InferenceSubscriptionSetting[];
   readonly missing?: string;
-  readonly unbound: readonly { readonly entry: string; readonly reason: string }[];
+  readonly unbound: { entry: string; reason: string }[];
   readonly drafting: string | undefined;
 }>([
   {
@@ -351,7 +351,7 @@ test.each<{
   },
   { name: 'no configured account', subscriptions: [], unbound: [], drafting: 'no account is configured in inferenceSubscriptions' },
 ])('$name is reported with its reason, never a path outside the home folder', ({ subscriptions, missing, unbound, drafting }) => {
-  const { writers } = fixture(subscriptions, { missing });
+  const { writers } = fixture(subscriptions, missing === undefined ? {} : { missing });
   expect(writers.unbound).toEqual(unbound);
   expect(draftingNotRunning(writers)).toBe(drafting);
   expect(JSON.stringify([writers.unbound, draftingNotRunning(writers) ?? ''])).not.toContain('/private');

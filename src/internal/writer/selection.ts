@@ -53,7 +53,7 @@ export function accountAvailability(input: { readonly account: AccountReading; r
   const validUntil = Math.min(...account.limits.windows.flatMap(w => w.resetsAt !== null && w.resetsAt > now ? [w.resetsAt / 1000] : []));
   const validity = Number.isFinite(validUntil) ? { validUntil } : {};
   const usedUp = account.limits.windows
-    .filter((window) => window.usedPercent >= 100 && (window.resetsAt === null || window.resetsAt > now) && windowAppliesTo({ window, model }))
+    .filter((window) => window.usedPercent === 100 && (window.resetsAt === null || window.resetsAt > now) && windowAppliesTo({ window, model }))
     .sort((a, b) => (b.resetsAt ?? Infinity) - (a.resetsAt ?? Infinity));
   const latest = usedUp[0];
   return latest === undefined ? { available: true, windows, ...plan, ...validity }

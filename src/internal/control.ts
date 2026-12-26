@@ -8,6 +8,7 @@ import type { WatchChange } from "./comment-watch/settings";
 import type { ChangedFlag, Replied } from "./comment-watch/service";
 import type { Watching } from "./comment-watch/watching";
 import type { PrWatching } from "./pr-watch/watching";
+import type { RetractionOutcome, RetractionRefusalReason } from "./skill-refinement/feedback/retraction";
 import type { ListedSkill } from "./wire";
 
 /**
@@ -29,6 +30,8 @@ export type ControlRequest =
   | { readonly type: "add"; readonly skill: string }
   /** Hands one feedback item to this machine's skill refinement workflow: a few words naming it, and its text. */
   | { readonly type: "feedback"; readonly slug: string; readonly text: string }
+  /** Retracts one feedback item handed over by mistake, by the id `feedback` gave (`retraction.ts`). */
+  | { readonly type: "retract"; readonly item: string }
   /** What the daemon is watching for comments and pull requests, as its own reads found it. */
   | { readonly type: "watching" }
   | { readonly type: "listWatchDocs" }
@@ -61,6 +64,9 @@ export type ControlEvent =
   }
   /** The item is in the workflow's intake, under this id. */
   | { readonly type: "feedbackAdded"; readonly id: string }
+  | { readonly type: "feedbackRetracted"; readonly outcome: RetractionOutcome }
+  /** The item was not retracted, for `reason`, which `message` says in plain words. */
+  | { readonly type: "retractionRefused"; readonly reason: RetractionRefusalReason; readonly message: string }
   | { readonly type: "watching"; readonly comments: Watching; readonly prWatch: PrWatching }
   | { readonly type: "watchDocs"; readonly docs: ReadonlyArray<DriveDoc> }
   | { readonly type: "watchDocRead"; readonly doc: ReadableDoc }

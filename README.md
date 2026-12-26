@@ -23,6 +23,7 @@ skill-sync list      list the skills that sync, as the server holds them (needs 
 skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
 skill-sync show <skill> print a synced skill's description and where its copies are on this machine
 skill-sync feedback <slug> <file>  hand one feedback item to this machine's skill refinement workflow
+skill-sync retract <item>          retract one feedback item handed over by mistake, by the id feedback printed
 skill-sync watch harness <name>        choose the harness that answers new conversations everywhere this machine watches
 skill-sync watch pr <owner/repo> <author>  watch new and open pull requests by that author
 skill-sync unwatch pr <owner/repo> <author>  stop watching that repository and author pair
@@ -355,6 +356,30 @@ run history and files on this machine.
 
 - **Handing feedback over:** `skill-sync feedback <slug> <file>`, a few words naming the item and a file holding his
   exact words and what drew them. The daemon adds it to the workflow's intake and the next run takes it.
+- **Retracting feedback handed over by mistake:** `skill-sync retract <item>`, the id `skill-sync feedback` printed.
+  Never delete an outbox row or a task by hand: this command is the supported way, and it keeps a record of the
+  retraction. What it prints:
+  - **Not delivered yet:** the outbox keeps the item, marked retracted with the time and this machine's ID, and never
+    sends it. `Retracted <item> before it was delivered…`
+  - **Delivered:** the daemon asks the organization, with the intake token that delivered the item. The organization
+    finds the task by the item's id and this machine, so this works when the outbox row is gone. It withdraws the task
+    to Skill refinement's `retracted` end (the platform's `tasks.withdraw`), so no step starts for it again.
+    `Retracted <item>: the organization withdrew its task <task>…`
+  - **In a step that changes nothing in the skills:** the task ends retracted when that step's run ends, and the next
+    step never starts. `…it ends retracted when that step's run ends…`
+  - **Already retracted:** `<item> was already retracted, at <time>; nothing changed.` Running it again is safe.
+  - **Refused**, exit code 1, nothing changed:
+    - The item was installed: `…already ended installed, as "<rule>" in <skill>, at <time>`.
+    - It is in Skill refinement › Install: `…can't be stopped half way; run the command again once that step ends`.
+    - No item has that id from this machine: `No feedback item <item> was handed over from this machine…`.
+    - The organization can't be reached, for example while the skill-sync service refuses this machine a session:
+      `…the organization can't be reached now (<why>), so nothing was retracted…`. A retraction of an item not yet
+      delivered needs no connection and still works.
+    - The organization has no retract route yet: `…this organization doesn't offer retraction yet (HTTP 404…)`.
+  The organization answers `POST /worker/feedback/retract` with `{ "item": "<id>" }` under the intake token:
+  200 `{ outcome: "retracted", task }`, `{ outcome: "retractedWhenStepEnds", task, step }` or
+  `{ outcome: "alreadyRetracted", task, at }`; 404 `{ outcome: "notFound" }`; 409 `{ outcome: "ended", task, endedAs,
+  at, fields }` or `{ outcome: "inStep", task, step }`.
 - **Where it works from:** the copy of the skill in an agent account folder (`~/.claude-alex/skills/…`): the one in
   `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR` when that is set, else the one whose `.local/` already holds the workflow's
   database, else the first Claude account's. Its `.local/` holds the queue, run files and databases; skill-sync never

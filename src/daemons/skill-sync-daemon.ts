@@ -1,5 +1,5 @@
 import { mkdirSync, type FSWatcher } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { autoUpgrade, exitWhenUninstalled } from "jive-abstract-library";
 import { Effect, Option, Schema } from "effect";
@@ -31,6 +31,7 @@ import { extensionBinaries } from "../internal/agents/codex";
 import { locateSkillCopy } from "../internal/skill-refinement/paths";
 import { describeSubscriptions, ensureInferenceSubscriptions, orderBeforeTheSetting } from "../internal/writer/subscriptions";
 import { startSkillRefinement, type NotRunning, type SkillRefinementRunner } from "../internal/skill-refinement/service";
+import { describeRetraction, RetractionRefused } from "../internal/skill-refinement/feedback/retraction";
 import { managedDaemon } from "../internal/skill-refinement/managed-daemon";
 import { GoogleDocs } from "../internal/comment-watch/google-docs";
 import { FlagChange } from "../internal/comment-watch/flags/interface";
@@ -430,6 +431,27 @@ function addFeedback(item: { readonly slug: string; readonly text: string }, rep
       reply.send({ type: "feedbackAdded", id });
     },
     (cause) => reply.send({ type: "error", message: describeError(cause) }),
+  );
+}
+
+/** Retracts a feedback item handed over by mistake, for `skill-sync retract`, recorded as this machine's. */
+function retractFeedback(item: string, reply: Reply): void {
+  const runner = refinement;
+  if ("notRunning" in runner) {
+    reply.send({ type: "error", message: `skill refinement is not running on this machine, so nothing was retracted: ${runner.notRunning}` });
+    return;
+  }
+  runner.retractFeedback({ item, by: machineId ?? hostname() }).then(
+    (done) => {
+      if (done instanceof RetractionRefused) {
+        console.log(`skill refinement: feedback ${item} not retracted: ${done.message}`);
+        reply.send({ type: "retractionRefused", reason: done.reason, message: done.message });
+        return;
+      }
+      console.log(`skill refinement: ${describeRetraction(done)}`);
+      reply.send({ type: "feedbackRetracted", outcome: done });
+    },
+    (cause) => reply.send({ type: "error", message: `${item} was not retracted: ${describeError(cause)}` }),
   );
 }
 
@@ -1034,6 +1056,7 @@ function handleControl(message: ControlRequest, reply: Reply): void {
   else if (message.type === "list") list(reply);
   else if (message.type === "add") add(message.skill, reply);
   else if (message.type === "feedback") addFeedback(message, reply);
+  else if (message.type === "retract") retractFeedback(message.item, reply);
   else if (message.type === "watching") watching(reply);
   else if (message.type === "listWatchDocs") answerGoogleRequest(Effect.gen(function* () {
     const docs = yield* googleDocs.list();

@@ -8,6 +8,7 @@ import type { WatchChange } from "../comment-watch/settings";
 import type { ChangedFlag, Replied } from "../comment-watch/service";
 import type { Watching } from "../comment-watch/watching";
 import type { PrWatching } from "../pr-watch/watching";
+import { RetractionRefused, type RetractionOutcome } from "../skill-refinement/feedback/retraction";
 import type { ListedSkill } from "../wire";
 import { DaemonControl, type AddedSkill, type DaemonError, type IDaemonControl } from "./interface";
 
@@ -40,6 +41,13 @@ class DaemonControlImpl implements IDaemonControl {
     const event = yield* finalEvent({ type: "feedback", slug: item.slug, text: item.text });
     if (event.type !== "feedbackAdded") return yield* unexpected(event);
     return event.id;
+  }
+
+  *retractFeedback(item: string): Effect.fn.Return<RetractionOutcome | RetractionRefused, DaemonError> {
+    const event = yield* finalEvent({ type: "retract", item });
+    if (event.type === "retractionRefused") return new RetractionRefused({ reason: event.reason, message: event.message });
+    if (event.type !== "feedbackRetracted") return yield* unexpected(event);
+    return event.outcome;
   }
 
   *watching(): Effect.fn.Return<{ readonly comments: Watching; readonly prWatch: PrWatching }, DaemonError> {

@@ -17,7 +17,7 @@ import {
   claimsCounting,
   describeFailure, KEEP_RUNNING_EVERY_SECONDS, newRunId, oneTurnAtATime, planRunStarts, runsNow, START_LIMIT_SECONDS, TURN_LIMIT_MS,
 } from '@jive-sh/workflow-platform';
-import { Effect, Layer, ManagedRuntime, pipe, Scope } from 'effect';
+import { Effect, Layer, ManagedRuntime, Option, pipe, Scope } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -27,9 +27,10 @@ import { itemId, makeIntake } from './feedback/intake';
 import { importLegacyFeedback } from './feedback/import-legacy';
 import { makeFeedbackOutbox, openOutboxDatabase, type FeedbackToSend } from './feedback/outbox';
 import { makeManagedIntake } from './feedback/managed-intake';
+import { makeManagedRetraction, retractFeedback, type RetractionOutcome, type RetractionRefused } from './feedback/retraction';
 import { makeManagedWorkerFiles } from './managed-worker-files';
 import { managedWriter, type ManagedWriter } from './managed-writer';
-import { runManagedWorker, type ManagedOperation } from './managed-worker-loop';
+import { describeManagedFailure, runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
@@ -244,6 +245,8 @@ export interface SkillRefinementRunner {
    * same arrival, slug and words always make the same item, so a hand-over tried again makes no second one.
    */
   readonly addFeedback: (r: { readonly slug: string; readonly text: string; readonly arrived?: Date }) => Promise<string>;
+  /** Retracts one item handed over by mistake, recorded as `by`'s (`retraction.ts`); gives what it did, or why it didn't. */
+  readonly retractFeedback: (r: { readonly item: string; readonly by: string }) => Promise<RetractionOutcome | RetractionRefused>;
 }
 
 /** Why this machine runs no workflow, in a line for the daemon's log and the dashboard. */
@@ -440,6 +443,16 @@ export const startSkillRefinement = async (input: {
     await Effect.runPromise(destination.enqueue({ item, text }));
     return item;
   };
+  const retractFeedbackItem: SkillRefinementRunner['retractFeedback'] = ({ item, by }) => Effect.runPromise(Effect.catchTag(retractFeedback({
+    outbox: Option.fromUndefinedOr(outbox),
+    inLegacyIntake: (id) => Effect.map(service.intake.open(), (open) => open.includes(id)),
+    // The same connection the managed worker opens each turn: its intake token is the one that delivered the item.
+    organization: Option.map(Option.fromUndefinedOr(input.managed), (managed) => async (id: string) => {
+      const connection = await managed.connect();
+      return await makeManagedRetraction({ site: connection.site, token: connection.intakeToken })(id);
+    }),
+    by, now: () => Date.now(), describeFailure: describeManagedFailure,
+  }, item), 'RetractionRefused', (refused) => Effect.succeed(refused)));
   const feedback = z.strictObject({
     slug: z.string().max(42).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
     text: z.string().trim().min(1).max(32000),
@@ -485,5 +498,6 @@ export const startSkillRefinement = async (input: {
       console.log(`[skill refinement] ${workflow}: ${limit} limit set to ${String(value)} from the dashboard`);
     },
     addFeedback,
+    retractFeedback: retractFeedbackItem,
   });
 };

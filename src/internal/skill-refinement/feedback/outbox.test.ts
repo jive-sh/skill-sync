@@ -102,6 +102,57 @@ test('an outbox made before its migrations were recorded keeps what it holds', (
   expect(sent).toEqual([{ item: 'waiting', text: 'words' }]);
 }));
 
+test('an item retracted before delivery is never sent, keeps its words and who retracted it, and leaves the other items as they were', () => onFile(function* (file) {
+  const outbox = yield* outboxOf(file);
+  yield* outbox.enqueue({ item: '2026-12-26T20-00-00-mistake', text: 'sent by mistake' });
+  yield* outbox.enqueue({ item: '2026-12-26T20-01-00-kept', text: 'kept' });
+  expect(yield* outbox.retract({ item: '2026-12-26T20-00-00-mistake', at: 1000, by: 'machine-a' })).toEqual({ kind: 'withdrawn', at: 1000 });
+  expect(yield* outbox.retract({ item: '2026-12-26T20-00-00-mistake', at: 2000, by: 'machine-a' })).toEqual({ kind: 'alreadyRetracted', at: 1000, by: 'machine-a' });
+  const sent: unknown[] = [];
+  const accept = async (item: unknown) => { sent.push(item); return { task: 'remote' }; };
+  expect(yield* outbox.deliverNext(accept)).toBe(true);
+  expect(yield* outbox.deliverNext(accept)).toBe(false);
+  expect(sent).toEqual([{ item: '2026-12-26T20-01-00-kept', text: 'kept' }]);
+  // The record stays: the same words again are the same item, still retracted.
+  yield* outbox.enqueue({ item: '2026-12-26T20-00-00-mistake', text: 'sent by mistake' });
+  expect(yield* (yield* outboxOf(file)).deliverNext(accept)).toBe(false);
+}));
+
+test('a delivered item names its task, an unknown one is absent, and a retraction the organization made is recorded once', () => onFile(function* (file) {
+  const outbox = yield* outboxOf(file);
+  yield* outbox.enqueue({ item: 'delivered', text: 'words' });
+  yield* outbox.deliverNext(async () => ({ task: 'task-1' }));
+  expect(yield* outbox.retract({ item: 'delivered', at: 1000, by: 'machine-a' })).toEqual({ kind: 'delivered', task: 'task-1' });
+  expect(yield* outbox.retract({ item: 'never-added', at: 1000, by: 'machine-a' })).toEqual({ kind: 'absent' });
+  yield* outbox.recordRemoteRetraction({ item: 'delivered', at: 3000, by: 'machine-a' });
+  yield* outbox.recordRemoteRetraction({ item: 'delivered', at: 4000, by: 'machine-b' });
+  expect(yield* outbox.retract({ item: 'delivered', at: 5000, by: 'machine-a' })).toEqual({ kind: 'alreadyRetracted', at: 3000, by: 'machine-a' });
+}));
+
+test('a retraction waits for a delivery already sending, then finds the item delivered instead of withdrawing what was sent', () => onFile(function* (file) {
+  const outbox = yield* outboxOf(file);
+  yield* outbox.enqueue({ item: 'racing', text: 'words' });
+  let release = () => {};
+  const sending = new Promise<void>((resolve) => { release = resolve; });
+  let started = () => {};
+  const sendStarted = new Promise<void>((resolve) => { started = resolve; });
+  const delivery = Effect.runPromise(outbox.deliverNext(async () => { started(); await sending; return { task: 'task-racing' }; }));
+  yield* Effect.promise(() => sendStarted);
+  const retraction = Effect.runPromise(outbox.retract({ item: 'racing', at: 1000, by: 'machine-a' }));
+  release();
+  expect(yield* Effect.promise(() => delivery)).toBe(true);
+  expect(yield* Effect.promise(() => retraction)).toEqual({ kind: 'delivered', task: 'task-racing' });
+}));
+
+test('an outbox made before retraction was recorded gains it and keeps every item', () => onFile(function* (file) {
+  const released = new Database(file, { create: true });
+  released.run('CREATE TABLE feedback_outbox (item TEXT PRIMARY KEY, text TEXT NOT NULL, earlier_tries TEXT, remote_task TEXT)');
+  released.run("INSERT INTO feedback_outbox VALUES ('waiting', 'words', NULL, NULL)");
+  released.close();
+  const outbox = yield* outboxOf(file);
+  expect(yield* outbox.retract({ item: 'waiting', at: 1000, by: 'machine-a' })).toEqual({ kind: 'withdrawn', at: 1000 });
+}));
+
 test('an outbox that cannot be opened says why', () => onFile(function* (file) {
   yield* Effect.promise(() => Bun.write(file, 'this is no database, and it is longer than a header'.repeat(20)));
   const refused = yield* Effect.flip(openOutboxDatabase(file));

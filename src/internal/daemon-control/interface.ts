@@ -5,6 +5,7 @@ import type { WatchChange } from "../comment-watch/settings";
 import type { ChangedFlag, Replied } from "../comment-watch/service";
 import type { Watching } from "../comment-watch/watching";
 import type { PrWatching } from "../pr-watch/watching";
+import type { RetractionOutcome, RetractionRefused } from "../skill-refinement/feedback/retraction";
 import type { ListedSkill } from "../wire";
 
 export type DaemonError = DaemonNotRunning | DaemonFailed;
@@ -38,6 +39,8 @@ export interface IDaemonControl {
   addSkill(skill: string): Effect.fn.Return<AddedSkill, DaemonError>;
   /** Hands one feedback item to this machine's skill refinement workflow; returns its id in the intake. */
   addFeedback(item: { readonly slug: string; readonly text: string }): Effect.fn.Return<string, DaemonError>;
+  /** Retracts one feedback item handed over by mistake, by the id `addFeedback` returned; gives what it did, or why it didn't. */
+  retractFeedback(item: string): Effect.fn.Return<RetractionOutcome | RetractionRefused, DaemonError>;
   /** What the daemon is watching for comments and pull requests now, as its own reads found it. */
   watching(): Effect.fn.Return<{ readonly comments: Watching; readonly prWatch: PrWatching }, DaemonError>;
   changeWatch(change: WatchChange): Effect.fn.Return<{ readonly changed: boolean; readonly unavailable: string | null }, DaemonError>;

@@ -1,4 +1,4 @@
-import { Data, Effect, pipe } from 'effect';
+import { Data, Effect, pipe, Semaphore } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import { databaseFailure, openDatabase, type Database } from '../../database';
 import { outboxMigrations } from './outbox-migrations';
@@ -9,6 +9,16 @@ export interface FeedbackToSend {
   readonly earlierTries?: string;
 }
 
+/**
+ * What retracting an item found in this outbox: it was waiting and is now withdrawn, so it is never sent; it was
+ * retracted before; the organization holds it as `task`, so only the organization can withdraw it; or no item has that id.
+ */
+export type OutboxRetraction =
+  | { readonly kind: 'withdrawn'; readonly at: number }
+  | { readonly kind: 'alreadyRetracted'; readonly at: number; readonly by: string }
+  | { readonly kind: 'delivered'; readonly task: string }
+  | { readonly kind: 'absent' };
+
 export class OutboxError extends Data.TaggedError('OutboxError')<{ readonly reason: string }> {
   override get message(): string { return this.reason; }
 }
@@ -18,6 +28,10 @@ const feedback = Table.make('feedback_outbox', {
   text: Column.text(),
   earlier_tries: Column.text().pipe(Column.nullable),
   remote_task: Column.text().pipe(Column.nullable),
+  /** When the item was retracted (unix milliseconds), by `skill-sync retract` before delivery or by the organization after. */
+  retracted_at: Column.int().pipe(Column.nullable),
+  /** The machine that retracted it. */
+  retracted_by: Column.text().pipe(Column.nullable),
 });
 const cutover = Table.make('legacy_refinement_cutover', { done: Column.int().pipe(Column.primaryKey) });
 const proof = Table.make('managed_refinement_proof', { task: Column.text().pipe(Column.primaryKey) });
@@ -30,6 +44,9 @@ export const openOutboxDatabase = (filename: string) =>
   attempt('the feedback outbox could not be opened', openDatabase({ filename, migrations: outboxMigrations, migrationsTable: 'feedback_outbox_migrations' }));
 
 export const makeFeedbackOutbox = ({ execute, transaction }: Database) => {
+  // A delivery holds this while its item is being sent, so a retraction never withdraws an item the organization is receiving.
+  const sending = Semaphore.makeUnsafe(1);
+
   const enqueue = ({ item, text, earlierTries }: FeedbackToSend) => attempt(`Feedback ${item} could not be queued`, transaction(Effect.gen(function* () {
     const [previous] = yield* execute(pipe(
       Query.select({ text: feedback.text, earlierTries: feedback.earlier_tries }), Query.from(feedback), Query.where(Query.eq(feedback.item, item)),
@@ -65,11 +82,11 @@ export const makeFeedbackOutbox = ({ execute, transaction }: Database) => {
     (rows) => rows.length > 0,
   ));
 
-  /** Sends the oldest item not yet acknowledged; false when there is none. A failure of `send` is passed on as it came. */
-  const deliverNext = (send: (item: FeedbackToSend) => Promise<{ readonly task: string }>): Effect.Effect<boolean, unknown> => Effect.gen(function* () {
+  /** Sends the oldest item neither acknowledged nor retracted; false when there is none. A failure of `send` is passed on as it came. */
+  const deliverNext = (send: (item: FeedbackToSend) => Promise<{ readonly task: string }>): Effect.Effect<boolean, unknown> => sending.withPermit(Effect.gen(function* () {
     const [row] = yield* attempt('the feedback outbox could not be read', execute(pipe(
       Query.select({ item: feedback.item, text: feedback.text, earlierTries: feedback.earlier_tries }),
-      Query.from(feedback), Query.where(Query.isNull(feedback.remote_task)), Query.orderBy(feedback.item), Query.limit(1),
+      Query.from(feedback), Query.where(Query.and(Query.isNull(feedback.remote_task), Query.isNull(feedback.retracted_at))), Query.orderBy(feedback.item), Query.limit(1),
     )));
     if (row === undefined) return false;
     const { task } = yield* Effect.tryPromise({
@@ -81,7 +98,31 @@ export const makeFeedbackOutbox = ({ execute, transaction }: Database) => {
       Query.update(feedback, { remote_task: task }), Query.where(Query.and(Query.eq(feedback.item, row.item), Query.isNull(feedback.remote_task))),
     )));
     return true;
-  });
+  }));
 
-  return { enqueue, deliverNext, cutOver, commitLegacy, recordInstallation, installedRealFeedback };
+  /**
+   * Retracts an item this outbox holds: one still waiting is marked retracted, at `at` by `by`, and never sent. It waits for
+   * a delivery already sending, so an item being sent is found delivered rather than withdrawn behind the organization's back.
+   */
+  const retract = (input: { readonly item: string; readonly at: number; readonly by: string }): Effect.Effect<OutboxRetraction, OutboxError> =>
+    sending.withPermit(attempt(`the retraction of ${input.item} could not be recorded`, transaction(Effect.gen(function* () {
+      const [row] = yield* execute(pipe(
+        Query.select({ task: feedback.remote_task, at: feedback.retracted_at, by: feedback.retracted_by }),
+        Query.from(feedback), Query.where(Query.eq(feedback.item, input.item)),
+      ));
+      if (row === undefined) return { kind: 'absent' } as const;
+      if (row.at !== null) return { kind: 'alreadyRetracted', at: row.at, by: row.by ?? 'an unrecorded machine' } as const;
+      if (row.task !== null) return { kind: 'delivered', task: row.task } as const;
+      yield* execute(pipe(Query.update(feedback, { retracted_at: input.at, retracted_by: input.by }), Query.where(Query.eq(feedback.item, input.item))));
+      return { kind: 'withdrawn', at: input.at } as const;
+    }))));
+
+  /** Records on a delivered item that the organization withdrew its task; a later call leaves the first record as it is. */
+  const recordRemoteRetraction = (input: { readonly item: string; readonly at: number; readonly by: string }) =>
+    attempt(`the retraction of ${input.item} could not be recorded`, execute(pipe(
+      Query.update(feedback, { retracted_at: input.at, retracted_by: input.by }),
+      Query.where(Query.and(Query.eq(feedback.item, input.item), Query.isNull(feedback.retracted_at))),
+    )));
+
+  return { enqueue, deliverNext, retract, recordRemoteRetraction, cutOver, commitLegacy, recordInstallation, installedRealFeedback };
 };

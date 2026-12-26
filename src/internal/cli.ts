@@ -23,14 +23,15 @@ import { prWatchingLines } from "./pr-watch/watching";
 import { DISPATCH_FLAG, dispatchAlwaysOn } from "./comment-watch/dispatch/experiment";
 import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
 import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
+import { describeRetraction, RetractionRefused } from "./skill-refinement/feedback/retraction";
 
 /**
- * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `watch`, `unwatch`, `watching`, `reply`, `flag`, `upgrade` and `version`. Which
+ * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `retract`, `watch`, `unwatch`, `watching`, `reply`, `flag`, `upgrade` and `version`. Which
  * folders sync is chosen on the dashboard; skills are ticked there too, or added with `add` by the agent that
  * wrote one.
  *
  * The daemon owns the sync token and keeps it in `~/.jive/skill-sync-token.json`. `login`, `logout`, `list`,
- * `add`, `feedback`, `watch`, `unwatch`, `watching`, `reply` and `flag` are requests to it over the control socket; the daemon claims the token from the server itself, so it
+ * `add`, `feedback`, `retract`, `watch`, `unwatch`, `watching`, `reply` and `flag` are requests to it over the control socket; the daemon claims the token from the server itself, so it
  * never passes through here. Tab after `show` lists the synced skills and Tab after `add` the skills that could be
  * added, both asked of the daemon when Tab is pressed.
  */
@@ -55,6 +56,7 @@ const RETRIES = 20;
 
 class SkillNotOnThisMachine extends Data.TaggedError("SkillNotOnThisMachine")<{ readonly message: string }> {}
 class FeedbackNotRead extends Data.TaggedError("FeedbackNotRead")<{ readonly message: string }> {}
+class FeedbackNotRetracted extends Data.TaggedError("FeedbackNotRetracted")<{ readonly message: string }> {}
 class ReplyNotPosted extends Data.TaggedError("ReplyNotPosted")<{ readonly message: string }> {}
 class FlagNotChanged extends Data.TaggedError("FlagNotChanged")<{ readonly message: string }> {}
 class UpgradeFailed extends Data.TaggedError("UpgradeFailed")<{ readonly message: string }> {}
@@ -182,6 +184,20 @@ export const skillSync = Cli.make("skill-sync", {
           : error),
       );
       yield* Effect.log(`Added ${id} to the skill refinement queue; see it at ${DASHBOARD}#refinement`);
+    },
+  }),
+
+  retract: Cli.command({
+    description: "retract one feedback item handed over by mistake: `skill-sync retract <item>`, the id `skill-sync feedback` printed. An item not yet delivered is never sent; a delivered one's task is withdrawn by the organization, so no step starts for it. Running it again is safe",
+    flags: {},
+    *run({ args }) {
+      const [item] = args;
+      if (item === undefined || args.length > 1) {
+        return yield* new FeedbackNotRetracted({ message: "usage: skill-sync retract <item>, the id `skill-sync feedback` printed for it" });
+      }
+      const done = yield* withDaemon((daemon) => daemon.retractFeedback(item));
+      if (done instanceof RetractionRefused) return yield* new FeedbackNotRetracted({ message: done.message });
+      yield* Effect.log(describeRetraction(done));
     },
   }),
 
@@ -386,6 +402,7 @@ export function runSkillSync() {
       DaemonFailed: report,
       SkillNotOnThisMachine: report,
       FeedbackNotRead: report,
+      FeedbackNotRetracted: report,
       GoogleLoginFailed: report,
       ReplyNotPosted: report,
       FlagNotChanged: report,

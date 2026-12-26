@@ -6,6 +6,7 @@ import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
 import type { Watching } from "./comment-watch/watching";
 import { DaemonFailed, DaemonNotRunning } from "./control";
 import { DaemonControl, type IDaemonControl } from "./daemon-control/interface";
+import { RetractionRefused } from "./skill-refinement/feedback/retraction";
 import type { ListedSkill } from "./wire";
 
 /**
@@ -31,6 +32,7 @@ function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
     *listSyncedSkills() { return listed; },
     *addSkill() { return { added: true, folders: ["/home/.claude/skills"], syncingFolders: [] }; },
     *addFeedback() { return "2026-11-17T11-30-00-reply-first"; },
+    *retractFeedback(item) { return { outcome: "alreadyRetracted", item, at: 0 }; },
     *watching() { return { comments: { state: "nothing set up" }, prWatch: { state: "nothing set up" } }; },
     *changeWatch() { return { changed: true, unavailable: null }; },
     *reply() { return { posted: "https://example.invalid/1" }; },
@@ -176,6 +178,29 @@ test("feedback reports a refusal from an older daemon that sends an empty messag
   expect(result).toEqual({
     stdout: "", stderr: "the skill-sync daemon could not add feedback and returned no reason; check the intake before retrying\n", exitCode: 1,
   });
+});
+
+test("retract asks the daemon to retract the item and prints what it did", async () => {
+  const asked: string[] = [];
+  const result = await invoke(["retract", "2026-12-26T20-38-46-verify-routing"], fakeDaemon({
+    *retractFeedback(item) { asked.push(item); return { outcome: "retracted", item, task: "task-1" }; },
+  }));
+  expect(asked).toEqual(["2026-12-26T20-38-46-verify-routing"]);
+  expect(result).toEqual({
+    stdout: "Retracted 2026-12-26T20-38-46-verify-routing: the organization withdrew its task task-1 to Skill refinement's retracted end; no step will start for it and nothing was installed.\n",
+    stderr: "", exitCode: 0,
+  });
+});
+
+test("retract prints a refusal's words and fails, and without an item says how to call it", async () => {
+  const refused = await invoke(["retract", "never-added"], fakeDaemon({
+    *retractFeedback() { return new RetractionRefused({ reason: "notFound", message: "No feedback item never-added was handed over from this machine" }); },
+  }));
+  expect(refused).toEqual({ stdout: "", stderr: "No feedback item never-added was handed over from this machine\n", exitCode: 1 });
+  let asked = 0;
+  const usage = await invoke(["retract"], fakeDaemon({ *retractFeedback(item) { asked++; return { outcome: "retracted", item, task: "x" }; } }));
+  expect(usage).toMatchObject({ stderr: "usage: skill-sync retract <item>, the id `skill-sync feedback` printed for it\n", exitCode: 1 });
+  expect(asked).toBe(0);
 });
 
 test("feedback without a slug and a file says how to call it, and asks nothing of the daemon", async () => {

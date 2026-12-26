@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "@jive-sh/skill-sync",
-  "version": "0.45.7",
+  "version": "0.45.8",
   "type": "module",
   "description": "Keeps one skills directory identical across every machine you work on.",
   "dependencies": {
@@ -65,6 +65,7 @@
       ],
       "copy": [
         "README.md",
+        "docs/comment-router.txt",
         "docs/pr-watch.md"
       ],
       "provisionWithJive": null

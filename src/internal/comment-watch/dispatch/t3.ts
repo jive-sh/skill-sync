@@ -5,7 +5,8 @@ import type { ITold } from '../t3';
 import { Dispatched, type DispatchTurn, type IDispatcher } from './interface';
 
 /**
- * Hands a delivery to its project's T3 Comment Router (`t3.ts`), whose thread replies through `skill-sync reply`.
+ * Hands a delivery to its project's T3 Comment Router (`t3.ts`), which forwards it to the thread that owns it: the topical
+ * thread of each conversation, or the pull request's thread. That thread replies through `skill-sync reply`.
  * A target queue retries under the webhook's replay ID. A dedicated conversation queue waits for the original draft
  * after an ambiguous webhook failure.
  */

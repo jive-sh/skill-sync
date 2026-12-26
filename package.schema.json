@@ -284,6 +284,7 @@
                       "bun.lock",
                       "bunfig.toml",
                       "docs",
+                      "docs/comment-router.txt",
                       "docs/design-staying-signed-in.md",
                       "docs/lacking-durable-workflows.md",
                       "docs/pr-watch.md",

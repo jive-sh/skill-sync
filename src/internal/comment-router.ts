@@ -1,6 +1,7 @@
 /**
  * EACH T3 PROJECT'S "COMMENT ROUTER" THREAD, AND HOW A MESSAGE REACHES IT. The transport there is today posts to each Comment
- * Router's webhook: a T3 webhook task bound to that thread.
+ * Router's webhook: a T3 webhook task bound to that thread, whose prompt is `docs/comment-router.txt`. The Comment Router answers
+ * nothing itself: it hands each conversation to the topical thread that owns it, or the message to its pull request's thread.
  *
  * A delivery is posted again under the same id until T3 has answered for it, and the webhook's replay key, that id, drops
  * what it already has. The addresses are in a file of their own: whoever has one can wake the thread.
@@ -55,9 +56,10 @@ export interface ICommentRouterTransport {
 export const t3Unavailable = (reason: string) => new ServiceUnavailable({ service: 'T3', reason, plain: "T3 can't be told of it" });
 
 /**
- * The webhook a Comment Router is woken by. Its body says where the delivery is for, so the thread does what it says and
- * decides nothing: `deliverTo` is `comment router` (answer it there) or `pull request` (pass it to the thread of `prUrl`,
- * launching one with `agent` for the first). `kind` stays `thread-prompt`, which the task's filter matches.
+ * The webhook a Comment Router is woken by, with the body `docs/comment-router.txt` fills its fields from. The body says
+ * which way the delivery goes: `deliverTo` is `comment router` (forward each conversation to the existing topical thread
+ * that owns it, which answers) or `pull request` (pass it to the thread of `prUrl`, launching one with `agent` for the
+ * first). `kind` stays `thread-prompt`, which the task's filter matches.
  */
 export class CommentRouterWebhooks implements ICommentRouterTransport {
   constructor(private readonly input: {

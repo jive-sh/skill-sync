@@ -936,18 +936,26 @@ of those conversations goes to the harness the settings name. A Slack plan that 
 
 When upgrading from 0.16.x, replace the old `router` and `projects` keys with `commentRouters`, then restart the daemon.
 
-For T3 deliveries, the daemon selects both the project and the destination. A Doc or Confluence comment is answered in Comment Router.
-A PR comment is passed to the thread for the PR URL, starting that thread on the first delivery. Set the task's filter
-to `body.kind` equals `thread-prompt` and its replay key to `{{body.deliveryId}}` to suppress repeat deliveries.
-The task prompt uses the following fields to carry out the delivery.
+For T3 deliveries, the daemon selects both the project and the destination. The Comment Router answers nothing itself.
+It forwards a Doc, Confluence or other non-PR comment to the existing topical thread that owns that conversation, and
+that thread answers with `skill-sync reply`. A PR comment is passed to the thread for the PR URL, starting that thread on
+the first delivery. Set the task's filter to `body.kind` equals `thread-prompt` and its replay key to
+`{{body.deliveryId}}` to suppress repeat deliveries.
+
+**The task's prompt.** Copy [`docs/comment-router.txt`](docs/comment-router.txt) whole into the task as its prompt, both
+when setting up and when upgrading. It is the canonical prompt, and the installed package carries the same file. Its
+first line gives its version: after an upgrade, replace the task's prompt if that line differs. The prompt tells the
+Comment Router how to choose each conversation's owner, to verify the owner from its thread history, to forward each
+owner only its own conversations, and to ask that owner to write the response with a subagent. It uses the following
+fields of the webhook's body.
 
 | Field | Holds |
 | --- | --- |
 | `kind` | `thread-prompt` |
 | `deliveryId` | the delivery's ID, the same on every attempt |
-| `message` | the full message to answer or pass to the PR thread |
+| `message` | the full message to forward to its owners or pass to the PR thread |
 | `projectId` | the selected T3 project's ID |
-| `deliverTo` | `comment router` to answer here, or `pull request` to pass to the named PR thread |
+| `deliverTo` | `comment router` to forward to the topical threads that own its conversations, or `pull request` to pass to the named PR thread |
 | `prUrl` | the pull request's link, or empty |
 | `agent` | for starting a PR thread, the provider (`claude` or `codex`) of the first inference subscription in the configured order that may be tried now, read as the delivery is sent; empty where none may |
 
@@ -966,7 +974,8 @@ none.
 
 The dispatch experiment compares three ways a draft reply to a comment gets written, and how long each takes:
 
-- `t3`: the existing T3 webhook, whose Comment Router thread answers with `skill-sync reply`.
+- `t3`: the existing T3 webhook. Its Comment Router forwards the comment to the topical thread that owns it, which
+  answers with `skill-sync reply`.
 - `native`: a Claude Code session the daemon starts directly.
 - `custom`: skill-sync's own agent harness, which drives an agent over the
   [Agent Client Protocol](https://agentclientprotocol.com/protocol/v1/overview) (ACP) on the inference subscriptions

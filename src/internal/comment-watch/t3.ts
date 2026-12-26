@@ -1,4 +1,4 @@
-/** WHO IS TOLD OF A COMMENT IN T3: the "Comment Router" thread of the workflow's T3 project (`../comment-router.ts`). Where a delivery goes is decided in code (`routing.ts`). */
+/** WHO IS TOLD OF A COMMENT IN T3: the "Comment Router" thread of the workflow's T3 project (`../comment-router.ts`), which forwards it to the thread that answers. Its project and destination are decided in code (`routing.ts`). */
 import { Effect } from 'effect';
 import type { ICommentRouterTransport, RoutedMessage } from '../comment-router';
 import { projectOf, routeOf } from './routing';

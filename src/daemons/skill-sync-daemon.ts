@@ -113,7 +113,7 @@ const SETTINGS_RECHECK_MS = 10_000;
 const settingsRefusal = settingsProblem();
 if (settingsRefusal !== undefined) {
   const serving = await runWhileSettingsRefused({
-    refusal: settingsRefusal, serve, upgrade: () => autoUpgrade({ packageName: name }), recheck: settingsProblem,
+    refusal: settingsRefusal, serve, upgrade: () => autoUpgrade({ packageName: name, maybeCommandPath: Option.none() }), recheck: settingsProblem,
     restart: () => process.exit(1), recheckMs: SETTINGS_RECHECK_MS,
   });
   if (!serving) {
@@ -1051,7 +1051,7 @@ if (await serve(handleControl) === false) {
   process.exit(0);
 }
 // Only after taking the control socket: a daemon that stands down must not sync, or upgrade, too.
-autoUpgrade({ packageName: name });
+autoUpgrade({ packageName: name, maybeCommandPath: Option.none() });
 // Before anything that runs an agent step reads them, and before any settings edit a request makes can run beside it.
 const ensured = Effect.runSync(Effect.result(ensureInferenceSubscriptions({
   file: CONFIG_PATH,

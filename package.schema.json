@@ -166,20 +166,16 @@
             "runsOn": {
               "anyOf": [
                 {
-                  "anyOf": [
-                    {
-                      "type": "string",
-                      "minLength": 1
-                    },
-                    {
-                      "type": "array",
-                      "minItems": 1,
-                      "items": {
-                        "type": "string",
-                        "minLength": 1
-                      }
-                    }
-                  ]
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
                 },
                 {
                   "type": "object",
@@ -273,6 +269,44 @@
                 "minLength": 1
               }
             },
+            "copy": {
+              "type": "array",
+              "description": "Files and folders, by path from the package root, that the build copies verbatim into the published package and adds to its \"files\" and \"exports\" (a file as \"./<path>\", a folder as \"./<path>/*\"), e.g. [\"README.md\", \"LICENSE\"]. Anything the build generates or manages cannot be listed: \"package.json\", \"package.schema.json\", \"src\", \"dist\", \"bin\", \"postinstall.cjs\", \"node_modules\", \".git\", and a node_modules or .git folder at any depth. The build fails on an entry that does not exist.",
+              "allOf": [
+                {
+                  "uniqueItems": true,
+                  "items": {
+                    "enum": [
+                      ".github",
+                      ".github/workflows",
+                      ".github/workflows/pipeline.yml",
+                      ".gitignore",
+                      "bun.lock",
+                      "bunfig.toml",
+                      "docs",
+                      "docs/design-staying-signed-in.md",
+                      "docs/lacking-durable-workflows.md",
+                      "docs/pr-watch.md",
+                      "managed-runtime",
+                      "managed-runtime/activity.ts",
+                      "managed-runtime/index.d.ts",
+                      "managed-runtime/index.js",
+                      "managed-runtime/package.json",
+                      "managed-runtime/refinement.test.ts",
+                      "README.md",
+                      "scripts",
+                      "scripts/sync-smoke.ts",
+                      "tsconfig.json",
+                      "tsconfig.service.json"
+                    ]
+                  }
+                }
+              ],
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
             "provisionWithJive": {
               "anyOf": [
                 {
@@ -293,11 +327,12 @@
                   "type": "null"
                 }
               ],
-              "description": "null to publish to npm as before, or {\"serverUrl\": …} to have each deploy sign in to the Jive server with the job's GitHub OIDC token and call its packages.provision with that session right before publishing. The deploy fails, publishing nothing, if Jive refuses. Needs `id-token: write`, which the deploy job of Jive's reusable pipeline has."
+              "description": "null to publish to npm without provisioning, or {\"serverUrl\": …} to enable the publishing job to provision the package on its organization server with GitHub OIDC. A refusal stops the release before publish. Requires id-token: write."
             }
           },
           "required": [
             "daemons",
+            "copy",
             "provisionWithJive"
           ],
           "additionalProperties": true

@@ -96,6 +96,7 @@ export const skillSync = Cli.make("skill-sync", {
 
   logout: Cli.command({
     description: "revoke this machine's token and stop syncing until the next login",
+    flags: {},
     *run() {
       const revoked = yield* withDaemon((daemon) => daemon.logout());
       yield* Effect.log(revoked ? "Signed out; the token is revoked." : "Signed out locally; the server could not be reached to revoke the token.");
@@ -104,6 +105,7 @@ export const skillSync = Cli.make("skill-sync", {
 
   list: Cli.command({
     description: "list the skills that sync, as the server holds them; needs this machine signed in",
+    flags: {},
     *run() {
       const skills = yield* withDaemon((daemon) => daemon.listSyncedSkills());
       if (skills.length === 0) {
@@ -128,6 +130,7 @@ export const skillSync = Cli.make("skill-sync", {
     },
     next: (skill) => Cli.command({
       description: `put ${skill} on the synced list`,
+      flags: {},
       *run() {
         const result = yield* withDaemon((daemon) => daemon.addSkill(skill));
         yield* Effect.log(result.added ? `Added ${skill} to the synced list.` : `${skill} was already on the synced list.`);
@@ -145,6 +148,7 @@ export const skillSync = Cli.make("skill-sync", {
     },
     next: (skill) => Cli.command({
       description: `print ${skill}'s description and where its copies are on this machine`,
+      flags: {},
       *run() {
         const folders = detectFolders();
         const copies = skillCopies({ skill, folders });
@@ -160,6 +164,7 @@ export const skillSync = Cli.make("skill-sync", {
 
   feedback: Cli.command({
     description: "hand one feedback item to this machine's skill refinement workflow: `skill-sync feedback <slug> <file>`, a few words naming it and a file holding his exact words and what drew them",
+    flags: {},
     *run({ args }) {
       const [slug, file] = args;
       if (slug === undefined || file === undefined || args.length > 2) {
@@ -183,6 +188,7 @@ export const skillSync = Cli.make("skill-sync", {
   watch: {
     harness: Cli.command({
       description: "name the harness that answers new conversations everywhere this machine watches: `skill-sync watch harness <name>`, one of the names defined in \"harnesses\" in this machine's settings",
+      flags: {},
       *run({ args }) {
         const [harness] = args;
         if (harness === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch harness <name>", exitCode: 2 });
@@ -192,6 +198,7 @@ export const skillSync = Cli.make("skill-sync", {
     pr: pullWatch("watch"),
     page: Cli.command({
       description: "watch the comments on a Confluence page, a draft included: `skill-sync watch page <page link>`, the link as the browser shows it",
+      flags: {},
       *run({ args }) {
         const [link] = args;
         if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch page <page link>", exitCode: 2 });
@@ -205,6 +212,7 @@ export const skillSync = Cli.make("skill-sync", {
     "github-projects": watchTickets("github-projects"),
     slack: Cli.command({
       description: "watch a Slack channel for messages that mention this machine's bot, in its threads too",
+      flags: {},
       *run({ args }) {
         const [link] = args;
         if (!link || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch slack <channel link or id>", exitCode: 2 });
@@ -215,6 +223,7 @@ export const skillSync = Cli.make("skill-sync", {
     }),
     channel: Cli.command({
       description: "watch a Discord channel for messages that mention this machine's bot: `skill-sync watch channel <channel link or id>`",
+      flags: {},
       *run({ args }) {
         const [link] = args;
         if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch channel <channel link or id>", exitCode: 2 });
@@ -250,7 +259,7 @@ export const skillSync = Cli.make("skill-sync", {
         if (found._tag === "Some") return watchCommand({ action: "unwatch", kind: "page", page: found.value.page, site: found.value.site });
         return /^\d+$/.test(page)
           ? watchCommand({ action: "unwatch", kind: "page", page })
-          : Cli.command({ description: "not a page", *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
+          : Cli.command({ description: "not a page", flags: {}, *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
       },
     }),
     jira: unwatchTickets("jira"),
@@ -265,7 +274,7 @@ export const skillSync = Cli.make("skill-sync", {
         const channel = slackChannelOfLink(link);
         return channel._tag === "Some"
           ? watchCommand({ action: "unwatch", kind: "slack", channel: channel.value })
-          : Cli.command({ description: "not a channel", *run() { return yield* new Cli.CliError({ message: "expected a Slack channel link or ID", exitCode: 2 }); } });
+          : Cli.command({ description: "not a channel", flags: {}, *run() { return yield* new Cli.CliError({ message: "expected a Slack channel link or ID", exitCode: 2 }); } });
       },
     }),
     channel: Cli.choose({
@@ -278,7 +287,7 @@ export const skillSync = Cli.make("skill-sync", {
         const channel = channelOfLink(link);
         return channel._tag === "Some"
           ? watchCommand({ action: "unwatch", kind: "channel", channel: channel.value })
-          : Cli.command({ description: "not a channel", *run() { return yield* new Cli.CliError({ message: `${link} is neither a Discord channel link nor a channel id`, exitCode: 2 }); } });
+          : Cli.command({ description: "not a channel", flags: {}, *run() { return yield* new Cli.CliError({ message: `${link} is neither a Discord channel link nor a channel id`, exitCode: 2 }); } });
       },
     }),
   },
@@ -302,6 +311,7 @@ export const skillSync = Cli.make("skill-sync", {
 
   reply: Cli.command({
     description: "post text or JSON with ordered text and image parts once in a comment's conversation: `skill-sync reply <comment> <file>`",
+    flags: {},
     *run({ args }) {
       const [key, file] = args;
       if (key === undefined || file === undefined || args.length > 2) return yield* new ReplyNotPosted({ message: "usage: skill-sync reply <comment> <file>, the comment as it was named to you and the file holding your words" });
@@ -318,6 +328,7 @@ export const skillSync = Cli.make("skill-sync", {
   flag: {
     show: Cli.command({
       description: "print each of the comment watch's flag rules: whether it is on, and each variant's share of new conversations",
+      flags: {},
       *run({ args }) {
         if (args.length !== 0) return yield* new Cli.CliError({ message: "usage: skill-sync flag show", exitCode: 2 });
         const flags = yield* withDaemon((daemon) => daemon.flags());
@@ -335,6 +346,7 @@ export const skillSync = Cli.make("skill-sync", {
       *choices() { return (yield* flagsForTab).map((flag) => flag.flag); },
       next: (flag) => Cli.command({
         description: `give ${flag}'s variants new shares: <variant>=<percent>…`,
+        flags: {},
         *run({ args }) {
           const split = args.map((arg) => /^([^=\s]+)=(\d+)$/.exec(arg));
           if (args.length === 0 || split.some((share) => share === null)) {
@@ -348,13 +360,15 @@ export const skillSync = Cli.make("skill-sync", {
 
   upgrade: Cli.command({
     description: "upgrade skill-sync to the latest version with the package manager that installed it",
+    flags: {},
     *run() {
-      yield* pipe(upgrade({ packageName: name }), Effect.mapError((message) => new UpgradeFailed({ message: `Upgrade failed: ${message}` })));
+      yield* pipe(upgrade({ packageName: name, maybeCommandPath: Option.none() }), Effect.mapError((message) => new UpgradeFailed({ message: `Upgrade failed: ${message}` })));
     },
   }),
 
   version: Cli.command({
     description: "print the version of skill-sync installed here",
+    flags: {},
     *run() {
       yield* Effect.log(version);
     },
@@ -452,6 +466,7 @@ function turnFlag(on: boolean) {
     *choices() { return (yield* flagsForTab).map((flag) => flag.flag).filter((flag) => flag !== DISPATCH_FLAG); },
     next: (flag) => Cli.command({
       description: `turn ${flag} ${on ? "on" : "off"}`,
+      flags: {},
       *run({ args }) {
         if (args.length !== 0) return yield* new Cli.CliError({ message: `usage: skill-sync flag ${on ? "on" : "off"} <flag>`, exitCode: 2 });
         if (flag === DISPATCH_FLAG) return yield* new FlagNotChanged({ message: `not changed: ${dispatchAlwaysOn}` });
@@ -502,6 +517,7 @@ function watchTickets(kind: TicketKind) {
   const { linkOf, expected, platform } = TICKETS[kind];
   return Cli.command({
     description: `watch the tagged comments on a ${platform} project: \`skill-sync watch ${kind} <project link>\``,
+    flags: {},
     *run({ args }) {
       const [link] = args;
       if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <project link>`, exitCode: 2 });
@@ -523,7 +539,7 @@ function unwatchTickets(kind: TicketKind) {
       const found = linkOf(link);
       return found._tag === "Some"
         ? watchCommand({ action: "unwatch", kind, link: found.value })
-        : Cli.command({ description: "invalid project link", *run() { return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 }); } });
+        : Cli.command({ description: "invalid project link", flags: {}, *run() { return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 }); } });
     },
   });
 }
@@ -531,6 +547,7 @@ function unwatchTickets(kind: TicketKind) {
 function watchCommand(change: WatchChange) {
   return Cli.command({
     description: change.action === "watch" ? "add this comment watch" : "remove this comment watch",
+    flags: {},
     *run({ args }) {
       if (args.length !== 0) return yield* new Cli.CliError({ message: "unexpected arguments: " + args.join(" "), exitCode: 2 });
       yield* runWatchChange(change);

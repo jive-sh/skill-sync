@@ -1403,7 +1403,9 @@ Comment watch checks the current watch before queuing a reminder and again befor
 it skips resolved discussions and comments that no longer tag the agent. A reply to a later comment leaves an
 earlier comment due until the agent answers its own reply key. For comments delivered before dispatch tracking
 began, Comment watch also accepts a later agent reply from the same account in the same discussion, unless a
-draft for that key failed review. Neither 👀 nor `...` counts as an answer.
+draft for that key failed review. Neither 👀 nor `...` counts as an answer. Such a comment also stops waiting once a
+newer request in the same discussion reaches the agent in a later delivery: that delivery carries the discussion up
+to the newer request, the earlier comment included.
 
 **Reply times.** Agents leave timing out of their drafts. On every source, the Post reply workflow adds
 the saved harness and four durations to replies, plans and worker reports after the style check passes. It rounds each duration to the nearest

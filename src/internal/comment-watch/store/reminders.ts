@@ -97,6 +97,13 @@ const heard = Query.as(pipe(
       Query.select({ kind: n.kind }), Query.from(n), Query.where(Query.and(Query.eq(n.source, c.source), Query.eq(n.ref, c.ref), Query.eq(n.found, 'queued'))),
       Query.orderBy(n.rowid, 'desc'), Query.limit(1),
     )), 'plan rejected'),
+    // An untracked comment can be answered outside `skill-sync reply`. A newer request told later in its conversation carried it along.
+    Query.not(Query.and(LEGACY_COMMENT, Query.exists(pipe(
+      Query.select({ value: n.key }), Query.from(n), Query.innerJoin(later, Query.eq(later.id, n.delivery)),
+      Query.where(Query.and(
+        Query.eq(n.source, c.source), Query.eq(n.ref, c.ref), Query.gt(n.rowid, c.rowid), Query.neq(later.id, c.delivery), Query.isNotNull(later.told_at),
+      )),
+    )))),
     Query.not(Query.exists(pipe(
       Query.select({ value: p.id }), Query.from(p), Query.innerJoin(style, Query.eq(style.id, p.id)), Query.leftJoin(d, Query.eq(d.id, style.delivery)),
       Query.where(Query.and(TO_CORRECT, Query.eq(style.verdict, 'sent back'), Query.isNull(d.told_at))),

@@ -1219,6 +1219,42 @@ test('a live answer can stop a legacy reminder until a draft for that key needs 
   expect(run(() => store.cancelObsoleteReminder({ id: redraft.delivery, now: 1207, sources }))).toBeFalse();
 });
 
+// Like the Google Doc source, which reads no request in the person's untagged answer `b`.
+const answeredIn = (key: string) => [{ id: source.id, acceptsReminder: (event: ReminderEvent) => event.key !== key }];
+
+test.each([
+  { name: 'a newer request in its conversation reached its agent', tracked: false, newer: 'told', due: [] },
+  { name: 'no newer request', tracked: false, newer: 'none', due: ['a'] },
+  { name: 'the newer request has not reached its agent', tracked: false, newer: 'prepared', due: ['a'] },
+  { name: 'a tracked comment whose newer request reached its agent', tracked: true, newer: 'told', due: ['a'] },
+  { name: 'both reached its agent in one delivery', tracked: false, newer: 'together', due: ['a'] },
+] as const)('a legacy comment stops waiting only once a newer request in its conversation is told ($name)', ({ tracked, newer, due }) => {
+  const { store } = setUp();
+  const together = newer === 'together' ? ['a', 'b'] : ['a'];
+  take(store, listing('1', ...together));
+  const original = run(() => store.prepare({ target: A, events: together, sentBack: [], message: 'question', at: 1 }));
+  if (tracked) run(() => store.recordDispatch({ id: original.id, at: 2 }));
+  run(() => store.recordTold({ id: original.id, at: 2 }));
+  if (newer === 'prepared' || newer === 'told') {
+    take(store, listing('2', 'b'), 3);
+    const later = run(() => store.prepare({ target: A, events: ['b'], sentBack: [], message: 'answer', at: 3 }));
+    if (newer === 'told') run(() => store.recordTold({ id: later.id, at: 4 }));
+  }
+  expect(run(() => store.remindersDue(1000, answeredIn('b')))).toEqual([...due]);
+});
+
+test('a reminder of a legacy comment is cancelled once a newer request in its conversation is told', () => {
+  const { store } = setUp();
+  take(store, listing('1', 'a'));
+  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'question', at: 1 }));
+  run(() => store.recordTold({ id: original.id, at: 2 }));
+  take(store, listing('2', 'b'), 3);
+  const reminder = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 602, sources: answeredIn('b') })));
+  const later = run(() => store.prepare({ target: A, events: ['b'], sentBack: [], message: 'answer', at: 603 }));
+  run(() => store.recordTold({ id: later.id, at: 604 }));
+  expect(run(() => store.cancelObsoleteReminder({ id: reminder.delivery, now: 605, sources: answeredIn('b') }))).toBeTrue();
+});
+
 test('old final style refusals recover with reasons and no held files, but withdrawn work stays closed', () => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a', 'b'));

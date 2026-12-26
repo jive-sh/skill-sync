@@ -164,6 +164,41 @@ export async function startMachineSession(input: {
 /** The server refused to start a session, and said why: a machine with no ID, or a key it cannot move. */
 export class SessionRefused extends Error {}
 
+/** Why the daemon's last try to start a session with a saved sign-in failed, other than a `SessionRefused`, and when it tries again. */
+export interface SessionStartFailure {
+  readonly cause: unknown;
+  /** When the daemon tries again, in milliseconds since the epoch. */
+  readonly nextTryAt: number;
+}
+
+/** What a command that needs the service answers while the daemon holds no session: why, and what fixes it. Pure. */
+export const describeNoSession = (input: {
+  /** Why the saved token is another machine's, in the words the daemon tells a person. */
+  readonly tokenOfAnotherMachine: string | undefined;
+  readonly sessionRefusal: string | undefined;
+  /** True while the daemon holds a sign-in's device token, saved or just claimed. */
+  readonly holdsSignIn: boolean;
+  readonly sessionStartFailure: SessionStartFailure | undefined;
+  readonly now: number;
+}): string => {
+  if (input.tokenOfAnotherMachine !== undefined) return input.tokenOfAnotherMachine;
+  if (input.sessionRefusal !== undefined) return input.sessionRefusal;
+  if (!input.holdsSignIn) return "this machine is signed out; run `skill-sync login` first";
+  const failure = input.sessionStartFailure;
+  if (failure === undefined) return "this machine is signed in, and the daemon is starting a session with the Skill Sync service; try again in a few seconds";
+  const { cause } = failure;
+  // A refusal for the service's load or its fault ends by itself; any other cause names its own fix, such as `jive upgrade`.
+  const byService = isServiceWait(cause);
+  const why = cause instanceof ServiceRefused ? `the Skill Sync service refused to start a session: ${cause.refusal.reason}`
+    : cause instanceof WaitingForService ? "the Skill Sync service refused an earlier request from this machine"
+    : `no session is running: ${cause instanceof Error ? cause.message : String(cause)}`;
+  const waitMs = failure.nextTryAt - input.now;
+  const next = waitMs > 0
+    ? `The daemon tries again by itself at ${new Date(failure.nextTryAt).toISOString().replace("T", " ").slice(0, 19)} UTC, in ${describeWait(waitMs)}`
+    : "The daemon is trying again now, by itself";
+  return `this machine is still signed in, but ${why.replace(/[.\s]+$/, "")}. ${next}${byService ? "; nothing needs to be run." : "."}`;
+};
+
 /**
  * Opens a request to sign this machine in, by its key, asking for `id` if the server does not know the key yet. Sent
  * without a token: the machine has none yet. See `SignInRequestCreated` for what comes back and why the claim secret

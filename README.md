@@ -282,7 +282,9 @@ When the service refuses a request for its load or its own fault (HTTP 429 or 5x
 the service's free plan, which reset at 00:00 UTC), the daemon sends nothing more to it for 30 seconds, then twice as long
 after each further refusal in a row, up to 30 minutes, or longer when the answer's `Retry-After` asks. The first answer
 that is not such a refusal ends the wait, and the daemon syncs once when a wait ends. Signing out still revokes the
-token during a wait. The log gets one line per refused request, naming the route, the status, the reason the answer
+token during a wait. A daemon that restarts during such a refusal keeps its sign-in and cannot start a session until the
+service answers. While no session runs, `skill-sync list` and `skill-sync add` answer that the machine is still signed
+in, with the service's reason and the time of the next try, and never say to run `skill-sync login`. The log gets one line per refused request, naming the route, the status, the reason the answer
 gives (at most 300 characters, never the whole page) and how long the next request waits:
 
 ```

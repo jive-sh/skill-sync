@@ -2,8 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Option } from "effect";
 import type { Config } from "./config";
-import { fetchServer, refusalReason, ServiceRefused, WaitingForService } from "./server";
+import { describeNoSession, fetchServer, refusalReason, ServiceRefused, startMachineSession, WaitingForService } from "./server";
 import { FIRST_WAIT_MS, LONGEST_WAIT_MS, retryAfterMs, ServiceBackoff } from "./service-backoff";
 import { syncOnce } from "./sync";
 
@@ -139,6 +140,77 @@ test("a cycle over several folders sends one request when the service refuses, a
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+const D1_REASON: string = JSON.parse(D1_LIMIT).error;
+const SIGNED_OUT = "this machine is signed out; run `skill-sync login` first";
+const NOT_SIGNING = { publicKey: "machine-key", sign: () => Promise.reject(new Error("the service refused before any challenge was signed")) };
+
+test("a saved sign-in whose session the service refuses with HTTP 500 is still signed in, and says why and when it tries again", async () => {
+  const service = scriptedService([{ status: 500, body: D1_LIMIT }]);
+  running.push(service.server);
+  const config = configFor({ endpoint: service.endpoint, serviceBackoff: new ServiceBackoff(() => NOW) });
+  const answer = (cause: unknown): string => describeNoSession({
+    tokenOfAnotherMachine: undefined, sessionRefusal: undefined, holdsSignIn: true, sessionStartFailure: { cause, nextTryAt: NOW + FIRST_WAIT_MS }, now: NOW,
+  });
+
+  const refusal = await startMachineSession({ config, machine: NOT_SIGNING, retiredKey: undefined }).catch((cause: unknown) => cause);
+  expect(refusal).toBeInstanceOf(ServiceRefused);
+  expect(answer(refusal)).toBe(`this machine is still signed in, but the Skill Sync service refused to start a session: ${D1_REASON.slice(0, -1)}. `
+    + "The daemon tries again by itself at 2026-12-25 16:24:30 UTC, in 30 s; nothing needs to be run.");
+
+  // Inside the wait the next start sends nothing; on its own it can only say an earlier request was refused.
+  const held = await startMachineSession({ config, machine: NOT_SIGNING, retiredKey: undefined }).catch((cause: unknown) => cause);
+  expect(held).toBeInstanceOf(WaitingForService);
+  expect(answer(held)).toBe("this machine is still signed in, but the Skill Sync service refused an earlier request from this machine. "
+    + "The daemon tries again by itself at 2026-12-25 16:24:30 UTC, in 30 s; nothing needs to be run.");
+  expect(service.received).toEqual(["POST /cli/session-challenges"]);
+});
+
+const D1_REFUSAL = new ServiceRefused({
+  route: "POST /cli/session-challenges", status: 500, reason: D1_REASON, wait: Option.some({ refusalsInARow: 12, waitMs: 1_800_000, until: NOW + 1_800_000 }),
+});
+const ANOTHER_MACHINE = "The token in ~/.jive/skill-sync-token.json was issued to \"panda\", not to this computer's Jive machine key.";
+const NO_ID = "could not start a session: this machine has no ID; give it one on the dashboard";
+
+test.each([
+  { name: "no sign-in", holdsSignIn: false, tokenOfAnotherMachine: undefined, sessionRefusal: undefined, sessionStartFailure: undefined, answer: SIGNED_OUT },
+  {
+    name: "no sign-in after a failed start", holdsSignIn: false, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 }, answer: SIGNED_OUT,
+  },
+  {
+    name: "another machine's token", holdsSignIn: true, tokenOfAnotherMachine: ANOTHER_MACHINE, sessionRefusal: NO_ID,
+    sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 }, answer: ANOTHER_MACHINE,
+  },
+  {
+    name: "a refusal the service states", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: NO_ID,
+    sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 }, answer: NO_ID,
+  },
+  {
+    name: "a first start still under way", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined, sessionStartFailure: undefined,
+    answer: "this machine is signed in, and the daemon is starting a session with the Skill Sync service; try again in a few seconds",
+  },
+  {
+    name: "the service's refusal 12 in a row", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 },
+    answer: `this machine is still signed in, but the Skill Sync service refused to start a session: ${D1_REASON.slice(0, -1)}. `
+      + "The daemon tries again by itself at 2026-12-25 16:54:00 UTC, in 30 min; nothing needs to be run.",
+  },
+  {
+    name: "a next try already under way", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW - 1 },
+    answer: `this machine is still signed in, but the Skill Sync service refused to start a session: ${D1_REASON.slice(0, -1)}. `
+      + "The daemon is trying again now, by itself; nothing needs to be run.",
+  },
+  {
+    name: "jive-daemon not running", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    sessionStartFailure: { cause: new Error("jive-daemon is not running on this computer: run `jive upgrade`, which installs and starts the current jive-daemon"), nextTryAt: NOW + FIRST_WAIT_MS },
+    answer: "this machine is still signed in, but no session is running: jive-daemon is not running on this computer: run `jive upgrade`, which installs "
+      + "and starts the current jive-daemon. The daemon tries again by itself at 2026-12-25 16:24:30 UTC, in 30 s.",
+  },
+])("with no session, a command answers for $name", ({ holdsSignIn, tokenOfAnotherMachine, sessionRefusal, sessionStartFailure, answer }) => {
+  expect(describeNoSession({ tokenOfAnotherMachine, sessionRefusal, holdsSignIn, sessionStartFailure, now: NOW })).toBe(answer);
 });
 
 test("a refusal with a Retry-After holds requests until then", async () => {

@@ -16,8 +16,8 @@ import { serve, type ControlRequest, type Reply } from "../internal/control";
 import { runWhileSettingsRefused } from "../internal/settings-refusal";
 import { describe, register } from "../internal/folders";
 import {
-  authHeaders, claimSignInRequest, fetchServer, isServiceWait, openSignInRequest, refused, ServiceRefused, SessionEnded, signInClaimSignature, SessionRefused,
-  startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService,
+  authHeaders, claimSignInRequest, describeNoSession, fetchServer, isServiceWait, openSignInRequest, refused, ServiceRefused, SessionEnded, signInClaimSignature,
+  SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService, type SessionStartFailure,
 } from "../internal/server";
 import { describeWait, ServiceBackoff } from "../internal/service-backoff";
 import { describeActivity, isQuiet, syncOnce, type Report } from "../internal/sync";
@@ -757,6 +757,7 @@ async function beginSession(token: string): Promise<void> {
   }
   machineId = started.id;
   sessionRefusal = undefined;
+  sessionStartFailure = undefined;
   tokenOfAnotherMachine = undefined;
   session = { ...device, token: started.sessionToken };
   console.log(`signed in as ${machineId}: the server checked this machine's key's signature; syncing with ${device.endpoint}`);
@@ -809,6 +810,11 @@ function resume(token: string): void {
     } else {
       if (endRefusedSession(cause)) return;
       if (!(cause instanceof WaitingForService)) console.error(`could not start a session: ${describeError(cause)}; trying again in ${describeWait(retryMs)}`);
+      // A start held by the wait after an earlier refusal keeps that refusal as the reason: it is why no session runs.
+      if (deviceToken === token) sessionStartFailure = {
+        cause: cause instanceof WaitingForService && sessionStartFailure !== undefined ? sessionStartFailure.cause : cause,
+        nextTryAt: Date.now() + retryMs,
+      };
     }
     if (deviceToken === token) sessionRetry = setTimeout(() => resume(token), retryMs);
   });
@@ -845,6 +851,8 @@ function endSession(): string | undefined {
 
 /** Why the service refused this machine a session (`SessionRefused`), such as a machine with no ID; until a sign-in. */
 let sessionRefusal: string | undefined;
+/** Why the last start with the saved sign-in failed otherwise, such as the service over its daily limit; until a session starts or a sign-out. */
+let sessionStartFailure: SessionStartFailure | undefined;
 
 /**
  * Set when the server said the saved token was issued to another machine. The session is stopped and the
@@ -893,15 +901,16 @@ function endRefusedSession(cause: unknown): boolean {
 }
 
 /** Why a request that needs the server cannot be made: no session, or a token that is another machine's. */
-const signedOutMessage = (): string => tokenOfAnotherMachine !== undefined
-  ? describeTokenOfAnotherMachine(tokenOfAnotherMachine)
-  : sessionRefusal !== undefined ? sessionRefusal
-  : "this machine is signed out; run `skill-sync login` first";
+const signedOutMessage = (): string => describeNoSession({
+  tokenOfAnotherMachine: tokenOfAnotherMachine === undefined ? undefined : describeTokenOfAnotherMachine(tokenOfAnotherMachine),
+  sessionRefusal, holdsSignIn: deviceToken !== undefined, sessionStartFailure, now: Date.now(),
+});
 
 /** Revokes the token on the server, forgets it, and stops syncing. Returns whether the revoke succeeded. */
 async function signOut(): Promise<boolean> {
   const token = endSession();
   sessionRefusal = undefined;
+  sessionStartFailure = undefined;
   if (token === undefined) return false;
   // Revoked, not just forgotten: a token copied while it was live would otherwise keep working. The device token
   // revokes itself, and every session it started with it, so this works while no session runs.

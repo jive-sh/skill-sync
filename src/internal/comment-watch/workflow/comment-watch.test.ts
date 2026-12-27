@@ -16,6 +16,8 @@ import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.t
 import { keyOf } from '../key';
 import { acknowledgementLine, RESOLVING, SETTLED_REPLY } from '../protocol';
 import { handOver, IN_SETTLED_DISCUSSION } from '../replies';
+import { MODEL_MISSING_FAILURE, MODEL_RULE } from '../style';
+import { withModel } from '../fakes/model-line.test';
 import { workflowDirectory } from '../../workflows';
 import { watchDatabase, watchHeld } from '../paths';
 import { experimentVariants, FIND_EVERY_SECONDS, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
@@ -53,10 +55,15 @@ const watchOn = async (input: {
     writer: input.writer ?? new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
     handOverFeedback: input.handOverFeedback ?? refinementIntake(path.join(input.folder, 'refinement')).handOver,
   });
-  open.push(watch);
-  await watch.runtime.runPromise(Effect.void);
-  return watch;
+  // Its agents follow the style guide and name their model, except where a test hands words over as written.
+  const named: Watch = { ...watch, reply: (words) => watch.reply({ ...words, text: withModel(words.text) }) };
+  asWritten.set(named, watch.reply);
+  open.push(named);
+  await named.runtime.runPromise(Effect.void);
+  return named;
 };
+/** Each watch's reply as the service takes it, for words that name no model. */
+const asWritten = new WeakMap<Watch, Watch['reply']>();
 /** Ends it as a restart does: the next service opens the same folder. */
 const stop = async (watch: Watch) => { open.splice(open.indexOf(watch), 1); await watch.runtime.dispose(); };
 
@@ -670,14 +677,14 @@ for (const { name, make, fromBefore } of PLACES) {
     place.service.faults.push({ on: place.isReply, does: 'lost' });
     const handed = await Effect.runPromise(handOver({
       store: watch.store, sources: [place.source()], tag: TAG, now: () => Date.now() / 1000,
-    })({ key, text: RENAME_PLAN }));
+    })({ key, text: withModel(RENAME_PLAN) }));
     expect(handed).toHaveProperty('id');
     await post(watch);
     expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
     const plan = place.holding(RENAME_PLAN)[0]!;
     const footer = plan.split('\n\n').at(-1);
-    if (make === docPlace) expect(footer).toMatch(/^Harness: t3\nRead: .+\nWaiting: .+\nAgentic: .+\nTotal: .+$/);
-    else expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
+    if (make === docPlace) expect(footer).toMatch(/^Harness: t3\nModel: test-model-1\nRead: .+\nWaiting: .+\nAgentic: .+\nTotal: .+$/);
+    else expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Model:\*\* test-model-1\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
     const next = await restart();
     ahead += 61;
     await post(next);
@@ -902,6 +909,24 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Read access' }) })).toMatchObject({ posted: expect.any(String) });
     await idle(watch, 'Post reply');
     expect(place.holding(`🤖: ${ANSWER}`).length).toBe(1);
+  }, 60_000);
+
+  // ------------------------------------------------------------------------------------------------------ model
+
+  test(`${name}: a reply that names no model is sent back with why, and its words naming one are posted with the model under the harness`, async () => {
+    const { place, folder, t3, watch, key } = await asked();
+    expect(t3.woken.at(-1)!.message).toContain(MODEL_RULE);
+    const reply = asWritten.get(watch)!;
+    expect(await reply({ key, text: ANSWER })).toEqual({ refused: `The reply was sent back to drafting. ${MODEL_MISSING_FAILURE}` });
+    await idle(watch, 'Post reply');
+    expect(place.holding(ANSWER)).toEqual([]);
+    expect(rows(folder, 'SELECT model FROM comment_post_models')).toEqual([{ model: null }]);
+    expect(await reply({ key, text: `${ANSWER}\nModel: gpt-6.3-astra` })).toMatchObject({ posted: expect.any(String) });
+    await idle(watch, 'Post reply');
+    const [posted] = place.holding(`🤖: ${ANSWER}`);
+    expect(posted).not.toContain(`${ANSWER}\nModel:`);
+    const footer = posted!.split('\n\n').at(-1)!;
+    expect(footer).toStartWith(make === docPlace ? 'Harness: t3\nModel: gpt-6.3-astra\nRead: ' : '**Harness:** t3\n**Model:** gpt-6.3-astra\n**Read**: ');
   }, 60_000);
 
   test(`${name}: what is watched says when it was read, and while that fails since when and why, through a restart`, async () => {
@@ -1158,7 +1183,7 @@ test('a full Docs plan keeps its approval target when its timing receipt is retr
   place.service.faults.push({ on: async request => await place.isReply(request) && (await request.clone().text()).includes('Harness:'), does: 'lost' });
   const handed = await Effect.runPromise(handOver({
     store: watch.store, sources: [place.source()], tag: TAG, now: () => Date.now() / 1000,
-  })({ key, text: plan }));
+  })({ key, text: withModel(plan) }));
   expect(handed).toHaveProperty('id');
   await post(watch);
   expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
@@ -1206,7 +1231,7 @@ const expectTimedSlack = (slack: FakeSlack, root: string, body: string) => {
   expect(sent.thread_ts).toBe(root);
   const [words, footer] = sent.text.split('\n\n');
   expect(words).toBe(body);
-  expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
+  expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Model:\*\* test-model-1\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
   expect(sent.blocks[0]).toMatchObject({ type: 'rich_text' });
   expect(postedText({ ...slack.messages.at(-1)!, text: 'collapsed fallback' })).toBe(sent.text);
 };
@@ -1238,7 +1263,7 @@ test('Slack keeps 👀 through redrafting, restart and a lost response, then rec
   // Keep the draft timestamp after the dispatch. The give helper backdates its first clock read.
   const handed = await Effect.runPromise(handOver({
     store: next.store, sources: [source()], tag: TAG, now: () => Date.now() / 1000,
-  })({ key, text: ANSWER }));
+  })({ key, text: withModel(ANSWER) }));
   expect(handed).toHaveProperty('id');
   await post(next);
   expect(slack.posts).toHaveLength(1);
@@ -1285,7 +1310,7 @@ test('Slack retries a lost image reply with the same footer after its last image
     { text: '- I checked the first image.' }, { path: 'draft/first.png', alt: 'First' },
     { text: '- I checked the last image.' }, { path: 'draft/last.png', alt: 'Last' },
   ] });
-  const handed = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now: () => Date.now() / 1000 })({ key, text }));
+  const handed = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now: () => Date.now() / 1000 })({ key, text: withModel(text) }));
   expect(handed).toHaveProperty('id');
   slack.faults.push({ on: r => r.url.endsWith('/chat.postMessage'), does: 'lost' });
   await post(watch);
@@ -1456,7 +1481,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
 
   const handed = await Effect.runPromise(handOver({
     store: first.watch.store, sources: [first.source], tag: TAG, now: () => Date.now() / 1000, t3Project: 'project',
-  })({ key, text: done }));
+  })({ key, text: withModel(done) }));
   expect(handed).toHaveProperty('id');
   slack.faults.push({ on: (r) => r.url.endsWith('/chat.postMessage'), does: 'lost' });
   await post(first.watch);

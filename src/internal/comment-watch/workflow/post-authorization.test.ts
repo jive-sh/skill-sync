@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { FakeJev } from '../fakes/fake-jev.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
+import { withModel } from '../fakes/model-line.test';
 import { watchHeld } from '../paths';
 import { handOver } from '../replies';
 import { makeCommentWatch } from '../service';
@@ -57,7 +58,7 @@ async function approvedReply(harness = 'reviewer') {
       return yield* store.addPost({ key, purpose: 'reply', text: '🤖: ' + result, at: now(),
         images: [{ path: 'draft/tab.png', alt: 'The tab', after: 1 }] });
     }
-    const draft = yield* handOver({ store, sources, tag: 'clanker', now })({ key, text: result, harnessDelivery: delivery.id });
+    const draft = yield* handOver({ store, sources, tag: 'clanker', now })({ key, text: withModel(result), harnessDelivery: delivery.id });
     if (!('id' in draft)) throw new Error(JSON.stringify(draft));
     yield* store.recordTold({ id: delivery.id, at: now() });
     return draft.id;

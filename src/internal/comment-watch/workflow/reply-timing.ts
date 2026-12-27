@@ -73,6 +73,8 @@ export const timingFooter = (timing: ReplyTiming, style: 'plain' | 'markdown' = 
   const elapsed = (maybe: Option.Option<number>) => Option.match(maybe, { onNone: () => 'unknown', onSome: format });
   return ('durations' in timing ? [
     ...(Option.isSome(assignment) ? [`${bold('Harness:')} ${assignment.value}`] : []),
+    // The model exactly as the agent named it.
+    ...Option.match(timing.maybeModel, { onNone: () => [], onSome: (model) => [`${bold('Model:')} ${model}`] }),
     `${bold('Read')}: ${elapsed(timing.durations.maybeRead)}`,
     `${bold('Waiting')}: ${format(timing.durations.waiting)}`,
     `${bold('Agentic')}: ${format(timing.durations.agentic)}`,

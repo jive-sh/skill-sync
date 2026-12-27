@@ -32,7 +32,7 @@ import { CURRENT_REDRAFT } from './redrafts';
 import { cancelObsolete, DELAYED, dueAt, LEGACY_COMMENT, reminderDue, waiting } from './reminders';
 import { SqliteSettlements } from './settlements';
 import {
-  ambiguousHandoffs, attempts, c, comments, conversations, deliveries, discovery, dispatches, earlyReads, eventConversations, notices, p, pendingPlans, posts,
+  ambiguousHandoffs, attempts, c, comments, conversations, deliveries, discovery, dispatches, earlyReads, eventConversations, notices, p, pendingPlans, postModels, posts,
   progressRequests, reads, receiptAttempts, reminders, repairs, replyDurations as keptDurations, replyKinds, replyParts, replyTimes, routes, runs, sources, styles,
   titleOverflows, updates, withdrawals,
 } from './tables';
@@ -64,6 +64,7 @@ const conv = Table.alias(conversations, 'conv');
 const e = Table.alias(eventConversations, 'e');
 const k = Table.alias(replyKinds, 'k');
 const t = Table.alias(replyTimes, 't');
+const stated = Table.alias(postModels, 'stated');
 const r = Table.alias(reads, 'r');
 const found = Table.alias(discovery, 'found');
 const part = Table.alias(replyParts, 'part');
@@ -517,13 +518,15 @@ export class SqliteCommentStore implements ICommentStore {
     const [kept] = yield* this.database.execute(pipe(
       Query.select({
         read: keptDurations.read, waiting: keptDurations.waiting, agentic: keptDurations.agentic, posting: keptDurations.posting, total: keptDurations.total,
-        assignment: keptDurations.assignment,
+        assignment: keptDurations.assignment, model: stated.model,
       }),
-      Query.from(keptDurations), Query.where(Query.eq(keptDurations.id, id)),
+      Query.from(keptDurations), Query.leftJoin(stated, Query.eq(stated.post_id, keptDurations.id)), Query.where(Query.eq(keptDurations.id, id)),
     ));
     if (kept !== undefined) {
-      const { read, assignment, ...durations } = kept;
-      return Option.some<ReplyTiming>({ maybeAssignment: Option.fromNullishOr(assignment), durations: { maybeRead: Option.fromNullishOr(read), ...durations } });
+      const { read, assignment, model, ...durations } = kept;
+      return Option.some<ReplyTiming>({
+        maybeAssignment: Option.fromNullishOr(assignment), maybeModel: Option.fromNullishOr(model), durations: { maybeRead: Option.fromNullishOr(read), ...durations },
+      });
     }
     const [lines] = yield* this.database.execute(pipe(
       Query.select({
@@ -814,8 +817,11 @@ export class SqliteCommentStore implements ICommentStore {
       if (verified && missingClaim) return { refused: 'report the running worker before completion' };
       if (blockedWords !== undefined && missingClaim) return { refused: 'report the running worker before its Blocked post' };
       if (blockedWords !== undefined && same && previous.verifiedPost !== null) return { refused: 'this plan has its Done already' };
-      const answer = progress !== undefined ? yield* this.progressAnswer({ key, attempt: worker.attempt, turnStartedAt, words: progress, tag })
+      const found = progress !== undefined ? yield* this.progressAnswer({ key, attempt: worker.attempt, turnStartedAt, words: progress, tag })
         : blockedWords !== undefined ? yield* this.blockedAnswer({ run: worker.run, words: blockedWords, tag }) : null;
+      // Words that name no model are sent back: they get a post of their own, so the same words naming one are not that post.
+      const answer = found?.kind === 'answers' && report.statedModel !== undefined && Option.isNone(report.statedModel)
+        ? { ...found, id: keyOf({ of: found.id, id: 'no model' }) } : found;
       if (answer?.kind === 'answered') return { id: answer.id };
       if (answer?.kind === 'refused') return { refused: answer.why };
       const firstClaim = worker.state === 'running' && turnStartedAt === null;
@@ -842,7 +848,7 @@ export class SqliteCommentStore implements ICommentStore {
       }
       if (!AT_WORK.includes(worker.state)) yield* this.endProgress({ key, at });
       if (answer?.kind === 'answers') {
-        yield* this.keepUpdate({ id: answer.id, key, text: answer.text, update: answer.update, covers: answer.covers, at });
+        yield* this.keepUpdate({ id: answer.id, key, text: answer.text, update: answer.update, covers: answer.covers, at, ...(report.statedModel && { statedModel: report.statedModel }) });
         // A redraft of a check-in Check style sent back stands for its request in place of the draft.
         if (answer.request !== null && answer.request.closedAt === null) yield* this.closeProgress({ request: answer.request, outcome: 'reported', post: answer.id, at });
         else if (answer.request !== null) yield* this.progress.redrafted({ id: answer.request.id, post: answer.id });
@@ -865,7 +871,7 @@ export class SqliteCommentStore implements ICommentStore {
       }
       if (!verified) return { waiting: `the worker is ${worker.state} without verified completion` };
       const text = asAgents({ text: verified.words, opening: null, tag });
-      const draft = { key, purpose: 'reply' as const, text, ...(verified.images ? { images: verified.images } : {}) };
+      const draft = { key, purpose: 'reply' as const, text, ...(verified.images ? { images: verified.images } : {}), ...(report.statedModel && { statedModel: report.statedModel }) };
       const existing = yield* this.activeReply({ key, kind: null });
       if (existing !== null) {
         return existing.id === (yield* this.postFor(draft)).id ? { id: existing.id } : { refused: alreadyHas({ kind: null, url: existing.url }) };
@@ -940,13 +946,20 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   /** Keeps an update's words as the post `id`, once, with what it is and what it covers. */
-  private *keepUpdate({ id, key, text, update, covers, at }: {
+  private *keepUpdate({ id, key, text, update, covers, at, statedModel }: {
     readonly id: string; readonly key: string; readonly text: string; readonly update: UpdateKind; readonly covers: string; readonly at: number;
+    readonly statedModel?: Option.Option<string>;
   }) {
     if (yield* this.isKept(id)) return;
     yield* onDisk(() => this.held.write({ name: heldPost(id), text }));
     yield* this.database.execute(Query.insert(posts, { id, key, purpose: 'progress' as const, added_at: at }));
     yield* this.database.execute(Query.insert(updates, { id, kind: update, covers }));
+    if (statedModel !== undefined) yield* this.keepStatedModel({ id, statedModel });
+  }
+
+  /** Keeps the model an agent's words named for the post they are kept as, or that they named none. */
+  private *keepStatedModel({ id, statedModel }: { readonly id: string; readonly statedModel: Option.Option<string> }) {
+    yield* this.database.execute(Query.insert(postModels, { post_id: id, model: Option.getOrNull(statedModel) }));
   }
 
   /** Closes a request, and lets go of the words of its delivery where that was never told: no report could answer it now. */
@@ -1256,14 +1269,16 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   /**
-   * The post words are kept as: the one kept before with the same words, or, with a title too long to suggest, one of
-   * their own, since a rejected title must not reserve the receipt for a corrected plan with identical words.
+   * The post words are kept as: the one kept before with the same words, or, with a title too long to suggest or no model
+   * named, one of their own, since a draft sent back for either must not reserve the receipt for a corrected one with
+   * identical words.
    */
-  private *postFor({ key, purpose, text, threadTitle, images }: Omit<KeptPost, 'at'>) {
+  private *postFor({ key, purpose, text, threadTitle, images, statedModel }: Omit<KeptPost, 'at'>) {
     const id = purpose === 'acknowledgement' || purpose === 'settled' ? keyOf({ of: key, id: purpose }) : images ? keyOf({ of: replyId(key, text), id: JSON.stringify(images) }) : replyId(key, text);
     const maybeCount = threadTitle === undefined ? Option.none() : overlongTitle(threadTitle);
-    if (Option.isNone(maybeCount) || (yield* this.isKept(id))) return { id, maybeCount };
-    return { id: keyOf({ of: id, id: `title\n${threadTitle}` }), maybeCount };
+    const missingModel = statedModel !== undefined && Option.isNone(statedModel);
+    if ((Option.isNone(maybeCount) && !missingModel) || (yield* this.isKept(id))) return { id, maybeCount };
+    return { id: keyOf({ of: id, id: [...(Option.isSome(maybeCount) ? [`title\n${threadTitle}`] : []), ...(missingModel ? ['no model'] : [])].join('\n') }), maybeCount };
   }
 
   /** Keeps the watch's fixed reply to a comment in a settled discussion. */
@@ -1279,6 +1294,7 @@ export class SqliteCommentStore implements ICommentStore {
     if (input.images) yield* this.images.reserve(id, key, input.images);
     yield* onDisk(() => this.held.write({ name: heldPost(id), text }));
     if (purpose === 'reply') yield* this.database.execute(Query.insert(replyKinds, { id, kind: yield* this.replyKindOf({ key, text }) }));
+    if (input.statedModel !== undefined) yield* this.keepStatedModel({ id, statedModel: input.statedModel });
     if (Option.isSome(maybeCount)) yield* this.titles.recordOverflow({ id, words: maybeCount.value });
     else if (threadTitle !== undefined) yield* this.titles.suggest({ id, name: threadTitle, attempt: 0 });
     return id;
@@ -1289,10 +1305,10 @@ export class SqliteCommentStore implements ICommentStore {
       const [row] = yield* this.database.execute(pipe(
         Query.select({
           event: EVENT, purpose: p.purpose, postingAt: p.posting_at, thereBefore: p.there_before, postedPost: p.posted_post, postedUrl: p.posted_url, refused: p.refused,
-          verdict: s.verdict, reasons: s.reasons, overlongTitleWords: overflow.words, update: u.kind,
+          verdict: s.verdict, reasons: s.reasons, overlongTitleWords: overflow.words, update: u.kind, modelOf: stated.post_id, model: stated.model,
         }),
         Query.from(p), Query.innerJoin(c, Query.eq(c.key, p.key)), Query.leftJoin(s, Query.eq(s.id, p.id)), Query.leftJoin(overflow, Query.eq(overflow.post_id, p.id)),
-        Query.leftJoin(u, Query.eq(u.id, p.id)), Query.where(Query.eq(p.id, id)),
+        Query.leftJoin(u, Query.eq(u.id, p.id)), Query.leftJoin(stated, Query.eq(stated.post_id, p.id)), Query.where(Query.eq(p.id, id)),
       ));
       if (row === undefined) return yield* Effect.fail(new Error(`there is no post ${id}`));
       // A draft sent back is never posted, and its words are kept only until its thread is told.
@@ -1300,6 +1316,7 @@ export class SqliteCommentStore implements ICommentStore {
       return {
         id, event: row.event, purpose: row.purpose as Purpose, text: done ? '' : yield* onDisk(() => this.held.read(heldPost(id))),
         ...(row.overlongTitleWords === null ? {} : { overlongTitleWords: row.overlongTitleWords }),
+        missingModel: row.modelOf !== null && row.model === null,
         mayHaveJustLanded: row.postingAt !== null && row.postingAt > now - THREAD_SHOWS_A_POST_AFTER_SECONDS,
         thereBefore: row.thereBefore,
         posted: row.postedPost === null ? Option.none() : Option.some({ post: row.postedPost, url: row.postedUrl ?? '' }),

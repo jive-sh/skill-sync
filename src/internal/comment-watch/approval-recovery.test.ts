@@ -3,6 +3,7 @@ import { Effect } from 'effect';
 import { APPROVAL_REMINDERS, approvalReminderMessage } from './approval-reminders';
 import type { IHeld } from './held';
 import { keyOf } from './key';
+import { withModel } from './fakes/model-line.test';
 import { beforeMigrations, emptyDatabase, openedAsWatch, openStore } from './fakes/opened-store.test';
 import { workerReport, type WorkerReport, type WorkerSource } from './worker';
 
@@ -35,7 +36,7 @@ const terminal = (source: WorkerSource) => {
 };
 
 const decode = (source: WorkerSource, fields: object): WorkerReport => {
-  const report = workerReport({ text: JSON.stringify({ ...terminal(source), ...fields }), project: 'p', source, key: KEY });
+  const report = workerReport({ text: withModel(JSON.stringify({ ...terminal(source), ...fields })), project: 'p', source, key: KEY });
   if ('refused' in report) throw new Error(report.refused);
   return report;
 };

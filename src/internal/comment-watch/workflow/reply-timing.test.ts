@@ -46,17 +46,23 @@ test.each([
 
 test('the raw dispatch assignment precedes compact times, including a wait of more than thirteen hours', () => {
   const durations = { maybeRead: Option.some(6), waiting: 47528, agentic: 511, posting: 2, total: 48047 };
-  expect(timingFooter({ maybeAssignment: Option.some('custom'), durations }))
+  expect(timingFooter({ maybeAssignment: Option.some('custom'), maybeModel: Option.none(), durations }))
     .toBe('**Harness:** custom\n**Read**: 6s\n**Waiting**: 13h 12m 8s\n**Agentic**: 8m 31s\n**Total**: 13h 20m 47s');
-  expect(timingFooter({ maybeAssignment: Option.none(), durations }))
+  expect(timingFooter({ maybeAssignment: Option.none(), maybeModel: Option.none(), durations }))
     .toBe('**Read**: 6s\n**Waiting**: 47528s\n**Agentic**: 511s\n**Total**: 48047s');
 });
 
 test('the footer shows Read, Waiting, Agentic and Total, rounded to whole seconds, and Read unknown where it is', () => {
-  expect(timingFooter({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(2.6), waiting: 0.4, agentic: 12.5, posting: 1, total: 16.5 } }))
+  expect(timingFooter({ maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.some(2.6), waiting: 0.4, agentic: 12.5, posting: 1, total: 16.5 } }))
     .toBe('**Harness:** t3\n**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 13s\n**Total**: 17s');
-  expect(timingFooter({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.none(), waiting: 1, agentic: 2, posting: 0, total: 3 } }))
+  expect(timingFooter({ maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.none(), waiting: 1, agentic: 2, posting: 0, total: 3 } }))
     .toBe('**Harness:** t3\n**Read**: unknown\n**Waiting**: 1s\n**Agentic**: 2s\n**Total**: 3s');
+});
+
+test('the model the agent named goes under the Harness line, exactly as it named it', () => {
+  const timing = { maybeAssignment: Option.some('t3' as const), maybeModel: Option.some('gpt-6.3-astra'), durations: { maybeRead: Option.some(2), waiting: 0, agentic: 179, posting: 3, total: 184 } };
+  expect(timingFooter(timing, 'plain')).toBe('Harness: t3\nModel: gpt-6.3-astra\nRead: 2s\nWaiting: 0s\nAgentic: 2m 59s\nTotal: 3m 4s');
+  expect(timingFooter(timing)).toBe('**Harness:** t3\n**Model:** gpt-6.3-astra\n**Read**: 2s\n**Waiting**: 0s\n**Agentic**: 2m 59s\n**Total**: 3m 4s');
 });
 
 test('a reply first tried before 0.31.10 keeps the three lines that version worked out', () => {

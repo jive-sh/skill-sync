@@ -293,6 +293,23 @@ export const replyRefusal = (text: string): string | null => {
   return null;
 };
 
+/** What the last line of an agent's words starts with where it names the model writing them, which the footer shows. */
+export const MODEL_LINE = 'Model: ';
+
+/**
+ * An agent's words without their last line where it names the model writing them, and that model exactly as written. None
+ * where no such line ends them, or where it names no model: one word, at most 100 characters, with a letter and a digit
+ * and no angle bracket, so a blank, "unknown" or "<model id>" is none. Pure.
+ */
+export const withStatedModel = (text: string): { readonly words: string; readonly maybeModel: Option.Option<string> } => {
+  const lines = text.trimEnd().split(/\r?\n/);
+  const last = lines.at(-1)!;
+  if (!last.trimStart().startsWith(MODEL_LINE.trimEnd())) return { words: text, maybeModel: Option.none() };
+  const model = last.trimStart().slice(MODEL_LINE.trimEnd().length).trim();
+  const named = model.length <= 100 && /^[^\s<>]+$/u.test(model) && /\p{L}/u.test(model) && /\p{N}/u.test(model);
+  return { words: lines.slice(0, -1).join('\n').trimEnd(), maybeModel: named ? Option.some(model) : Option.none() };
+};
+
 /** Two posts' words as a service may have given them back: formatting marks and spacing apart. */
 export const sameWords = (a: string, b: string): boolean => {
   const plain = (t: string) => t.normalize('NFC').replace(/[\s*_~`​️]+/gu, '');

@@ -12,6 +12,7 @@ import { POST_WORKFLOW } from '../workflow/post';
 import { FakeJev } from './fake-jev.test';
 import { FakeT3 } from './fake-t3.test';
 import { FakeWriter, refinementIntake } from './fake-writer.test';
+import { withModel } from './model-line.test';
 import { TAG, type Place } from './places.test';
 
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
@@ -24,7 +25,7 @@ export type AnsweredPlace = Pick<Place, 'source' | 'comment' | 'approve' | 'hold
 export const answersThroughSlackHarness = async (place: AnsweredPlace) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-harness-watch-'));
   const told = new FakeT3();
-  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(`**Plan**\n- ${PLAN}`).mockResolvedValueOnce(`- ${ANSWER}`);
+  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(withModel(`**Plan**\n- ${PLAN}`)).mockResolvedValueOnce(withModel(`- ${ANSWER}`));
   /** Real time in the first turn: the fakes date what they hold from now. */
   let now = Date.now() / 1000 - 61;
   const watch = await makeCommentWatch({

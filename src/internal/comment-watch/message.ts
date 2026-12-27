@@ -1,5 +1,5 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, the style guide, each draft sent back, and the command that replies there. Pure. */
-import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, DONE, DONE_LINK, PLAN, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, DONE, DONE_LINK, MODEL_LINE, PLAN, withoutTag } from './protocol';
 import { proposalPrefix } from './source/discord-channel/approval';
 import { MAX_TITLE_WORDS } from './title';
 import { assignment, isWorkerSource, type Worker, type WorkerSource } from './worker';
@@ -26,7 +26,7 @@ export const reminderMessage = (input: {
       ...(correction ? [`Correct the ${correction} that failed review. Leave other posted replies alone.`] : []),
       event.kind === 'plan approved' ? 'Check the already approved work and supply its verified result.'
         : 'Preserve the original instructions. This reminder grants no approval to make changes.',
-      `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence.`,
+      `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence, and end it with a last line "${MODEL_LINE}<the exact ID of your model>".`,
     ].join('\n');
   return [
     request,

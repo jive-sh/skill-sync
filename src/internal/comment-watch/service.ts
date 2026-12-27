@@ -204,7 +204,7 @@ export const makeCommentWatch = async (input: {
       await post();
       const made = await Effect.runPromise(Effect.gen(() => store.post({ id: handed.id, now: now() })));
       if (made.refused !== null) return { refused: made.refused };
-      if (made.style?.verdict === 'sent back' && made.overlongTitleWords !== undefined) {
+      if (made.style?.verdict === 'sent back' && (made.overlongTitleWords !== undefined || made.missingModel)) {
         return { refused: `The reply was sent back to drafting. ${made.style.reasons.join(' ')}` };
       }
       // Other style feedback goes to the drafting thread in its own delivery.

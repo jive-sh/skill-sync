@@ -14,6 +14,7 @@ import { beforeMigrations } from '../../fakes/opened-store.test';
 import { FakeJev } from '../../fakes/fake-jev.test';
 import { FakeT3 } from '../../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../../fakes/fake-writer.test';
+import { withModel } from '../../fakes/model-line.test';
 import { keyOf } from '../../key';
 import { deliveryMessage } from '../../message';
 import { watchDatabase } from '../../paths';
@@ -79,7 +80,7 @@ const idle = (watch: Watch, workflow: string) => until(`${workflow} to end`, asy
 
 const messageTime = Date.parse('2026-12-15T10:00:00Z') / 1000;
 /** A comment from 10:00:00, its 👀 and everything after it at 10:00:03: Total runs from the comment, so it holds Read. */
-const instantFooter = '**Harness:** t3\n**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 0s\n**Total**: 3s';
+const instantFooter = '**Harness:** t3\n**Model:** test-model-1\n**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 0s\n**Total**: 3s';
 
 /** A watch on the fake Discord, read once, so what is said from now on is new. */
 const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scratch('watch'), readTime = () => messageTime + 3,
@@ -89,7 +90,9 @@ const watching = async (discord: FakeDiscord, jev = new FakeJev(), folder = scra
   const advance = (seconds: number) => { elapsed += seconds; };
   const source = sourceOn(discord);
   const told = new FakeT3();
-  const watch = await makeCommentWatch({ folder, sources: [source], told, t3Project: PROJECT, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch(source) });
+  const service = await makeCommentWatch({ folder, sources: [source], told, t3Project: PROJECT, jev, tag: TAG, now, writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)', handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver, ...dispatch(source) });
+  // Its agents follow the style guide and name their model.
+  const watch: Watch = { ...service, reply: (words) => service.reply({ ...words, text: withModel(words.text) }) };
   open.push(watch);
   await watch.runtime.runPromise(Effect.void);
   /** One turn of Find, waited for to its end. */
@@ -409,7 +412,7 @@ test.each(['requester', 'other', 'edited', 'replaced'])('a missed typed approval
 });
 
 /** 👀 and the request at 3 s, the draft at 15 s, sent at 21 s: Read, Waiting, Agentic and posting (6 s) add up to Total. */
-const footer = '**Harness:** t3\n**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 12s\n**Total**: 21s';
+const footer = '**Harness:** t3\n**Model:** test-model-1\n**Read**: 3s\n**Waiting**: 0s\n**Agentic**: 12s\n**Total**: 21s';
 
 test('a native draft passes through style and Discord timing, resumes for follow-up after the split changes to t3, and leaves approvals to T3', async () => {
   const discord = new FakeDiscord();
@@ -422,7 +425,7 @@ test('a native draft passes through style and Discord timing, resumes for follow
     *turn({ run, beforeSend }) {
       yield* beforeSend;
       turns.push({ session: run.session, resume: run.resume });
-      return Option.some(turns.length === 1 ? plan : '- I can confirm that.');
+      return Option.some(withModel(turns.length === 1 ? plan : '- I can confirm that.'));
     },
     release() {},
   };
@@ -507,7 +510,7 @@ test('a plan uses its redraft dispatch and the original receipt, with no timing 
   // Read 3 s; Waiting until each request: the first, and the redraft at 7 s after the draft sent back at 5 s; Agentic up to each
   // draft, the one sent back included; posting from 19 s to the thread started and the reply sent at 21 s.
   expect(discord.messagesIn(asked).at(-1)!.content).toBe(
-    `🤖: ${plan}\n\n**Harness:** t3\n**Read**: 3s\n**Waiting**: ${requested - 3 + 2}s\n**Agentic**: ${5 - requested + 12}s\n**Total**: 21s`,
+    `🤖: ${plan}\n\n**Harness:** t3\n**Model:** test-model-1\n**Read**: 3s\n**Waiting**: ${requested - 3 + 2}s\n**Agentic**: ${5 - requested + 12}s\n**Total**: 21s`,
   );
   discord.react({ message: discord.posted[0]!.id, by: ALEX, emoji: '👍' });
   await find();
@@ -525,7 +528,7 @@ test('a plan uses its redraft dispatch and the original receipt, with no timing 
   expect(jev.asked).toEqual([draft, plan, evidence('I renamed it.')]);
   expect(discord.messagesIn(asked).at(-1)!.content).toBe(
     // After an approval, Read runs from reading it to requesting its work, both at 21 s, and is never unknown.
-    `🤖: ${evidence('I renamed it.')}\n\n**Harness:** t3\n**Read**: 0s\n**Waiting**: 0s\n**Agentic**: 10s\n**Total**: 10s`,
+    `🤖: ${evidence('I renamed it.')}\n\n**Harness:** t3\n**Model:** test-model-1\n**Read**: 0s\n**Waiting**: 0s\n**Agentic**: 10s\n**Total**: 10s`,
   );
   expect(discord.posted).toHaveLength(3);
 }, 60_000);
@@ -561,7 +564,7 @@ test.each([
     for (const content of [body, tail, body]) discord.say({ channel: asked, by: BOT_AUTHOR, text: content });
   }
   seconds = 15;
-  const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
+  const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text: withModel(text) }));
   expect(result).toHaveProperty('id');
   seconds = 21;
   const interrupted = part === 'body' ? body : tail;
@@ -623,7 +626,7 @@ test('Discord recovers a lost image receipt across restart, verifies the whole r
     { text: '- A gate is a diamond.' }, { path: 'example/gate.png', alt: 'A diamond' },
     { text: '- A step is a rounded box.' }, { path: 'example/step.png', alt: 'A rounded rectangle' },
   ] });
-  const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
+  const result = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text: withModel(text) }));
   expect(result).toHaveProperty('id');
   discord.faults.push({ on: r => r.method === 'POST' && r.url.endsWith('/messages'), does: 'lost' });
   await watch.post();
@@ -662,7 +665,7 @@ test.each([false, true])('an upgrade recognizes a lost 0.31.21 receipt without r
   const text = `- I wrote ${'x'.repeat((multipart ? 1990 : 1998 - old.length) - '🤖: - I wrote .'.length)}.`;
   const body = `🤖: ${text}`;
   const now = () => messageTime + 3603;
-  const handed = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text }));
+  const handed = await Effect.runPromise(handOver({ store: watch.store, sources: [source], tag: TAG, now })({ key, text: withModel(text) }));
   if (!('id' in handed)) throw new Error('no draft');
   const { id } = handed;
   const event = Option.getOrThrow(await run(() => watch.store.event(key)));
@@ -682,6 +685,8 @@ test.each([false, true])('an upgrade recognizes a lost 0.31.21 receipt without r
   try {
     db.run('ALTER TABLE comment_reply_durations DROP COLUMN assignment');
     db.run("UPDATE comment_conversations SET assignment = 'off'");
+    // Nor did it keep the model the words named.
+    db.run('DELETE FROM comment_post_models');
     beforeMigrations(db);
   } finally { db.close(); }
   const restarted = await watching(discord, jev, folder, () => now() + 90);
@@ -706,7 +711,7 @@ test('Read stays unknown without a usable message timestamp or a confirmed 👀'
   await idle(watch, 'Deliver comments');
   for (const message of messages) {
     expect(await reply(commentKey({ channel: CHANNEL.id, message }), '- I checked it.')).toHaveProperty('posted');
-    expect(discord.messagesIn(message).at(-1)!.content).toBe('🤖: - I checked it.\n\n**Harness:** t3\n**Read**: unknown\n**Waiting**: 0s\n**Agentic**: 0s\n**Total**: 0s');
+    expect(discord.messagesIn(message).at(-1)!.content).toBe('🤖: - I checked it.\n\n**Harness:** t3\n**Model:** test-model-1\n**Read**: unknown\n**Waiting**: 0s\n**Agentic**: 0s\n**Total**: 0s');
   }
 }, 30_000);
 
@@ -2641,7 +2646,7 @@ test.each(['lost', 'unreachable'] as const)('a %s Discord response cannot duplic
   expect(discord.posted).toHaveLength(1);
 
   const text = completion('I renamed it.');
-  const handed = await Effect.runPromise(handOver({ store: live.watch.store, sources: [live.source], tag: TAG, now, t3Project: PROJECT })({ key, text }));
+  const handed = await Effect.runPromise(handOver({ store: live.watch.store, sources: [live.source], tag: TAG, now, t3Project: PROJECT })({ key, text: withModel(text) }));
   expect(handed).toHaveProperty('id');
   failPost();
   await live.watch.post();
@@ -2728,7 +2733,7 @@ test("an approved plan's thread gets a check-in each hour its worker turn runs, 
   expect(await live.reply(approval, workerStatus({ progress: update }))).toHaveProperty('posted');
   // Check style judged it, and the footer times it as it times any reply: an hour of work since the approval.
   expect(jev.asked.at(-1)).toBe(`1 hour check-in:\n${update}`);
-  expect(said().at(-1)).toBe(`🤖: 1 hour check-in:\n${update}\n\n**Harness:** t3\n**Read**: 0s\n**Waiting**: 0s\n**Agentic**: 1h\n**Total**: 1h`);
+  expect(said().at(-1)).toBe(`🤖: 1 hour check-in:\n${update}\n\n**Harness:** t3\n**Model:** test-model-1\n**Read**: 0s\n**Waiting**: 0s\n**Agentic**: 1h\n**Total**: 1h`);
   // The next hour counts from that check-in; with no report within two minutes of the ask, the check-in says so.
   clock.now += 3600;
   await turn();
@@ -2814,7 +2819,7 @@ test("a Blocked post ends the worker's turn and is no Done: the person's tagged 
   expect(await live.reply(approval, ended)).toHaveProperty('posted');
   expect(jev.asked.at(-1)).toBe(`**Blocked**\n${redrafted}\n${ANSWER_LINE}`);
   const posted = said().at(-1)!;
-  expect(posted.startsWith(`🤖: **Blocked**\n${redrafted}\n${ANSWER_LINE}\n\n**Harness:** t3\n**Read**: 0s\n`)).toBe(true);
+  expect(posted.startsWith(`🤖: **Blocked**\n${redrafted}\n${ANSWER_LINE}\n\n**Harness:** t3\n**Model:** test-model-1\n**Read**: 0s\n`)).toBe(true);
   expect(posted).toContain('\n**Total**: 30m');
   // The same words again are that post; other words for the same turn are refused while it stands.
   expect(await live.reply(approval, ended)).toHaveProperty('posted');
@@ -2842,7 +2847,7 @@ test("a Blocked post ends the worker's turn and is no Done: the person's tagged 
   await until('the request for a check-in', () => live.told.woken.length === 5);
   const update = '- Done: I switched the footer to seconds.\n- Remaining: CI is running on the branch now.';
   expect(await live.reply(approval, workerStatus({ progress: update, later: { run: 'run-2', active: true } }))).toHaveProperty('posted');
-  expect(said().at(-1)!.startsWith(`🤖: 1 hour check-in:\n${update}\n\n**Harness:** t3\n**Read**: `)).toBe(true);
+  expect(said().at(-1)!.startsWith(`🤖: 1 hour check-in:\n${update}\n\n**Harness:** t3\n**Model:** test-model-1\n**Read**: `)).toBe(true);
   // That turn's Done is the plan's.
   const done = workerStatus({ status: 'completed', verified: evidence('I showed elapsed time in seconds.'), later: { run: 'run-2', active: false } });
   expect(await live.reply(approval, done)).toHaveProperty('posted');

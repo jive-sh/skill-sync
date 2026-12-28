@@ -39,7 +39,7 @@ function fixture(subscriptions: readonly InferenceSubscriptionSetting[], options
     },
   }, options.groups);
   const models = refinementModels(config, writers);
-  const managed = managedWriter({ writers, runsOn: models.writer, now: () => Date.now() / 1000 });
+  const managed = managedWriter({ writers, runsOn: models.writer, now: () => Date.now() / 1000, onWithheldFailure: () => {} });
   const offers = () => Effect.runPromise(Effect.gen(() => models.modelOffers(skillRefinement)));
   return { calls, writers, models, managed, offers };
 }

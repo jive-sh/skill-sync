@@ -31,6 +31,7 @@ import { makeManagedRetraction, retractFeedback, type RetractionOutcome, type Re
 import { makeManagedWorkerFiles } from './managed-worker-files';
 import { managedWriter, type ManagedWriter } from './managed-writer';
 import { describeManagedFailure, runManagedWorker, type ManagedOperation } from './managed-worker-loop';
+import { describeManagedStep, type ManagedTurn } from './managed-step-log';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
@@ -317,7 +318,7 @@ export const startSkillRefinement = async (input: {
       /** Bind each managed claim to the exact connector offered by this machine. */
       readonly writer: ManagedWriter;
       readonly modelOffers: ReturnType<typeof refinementModels>['modelOffers'];
-    }) => Promise<{ readonly worked: boolean; readonly installedTask: string | undefined }>;
+    }) => Promise<ManagedTurn>;
   };
 }): Promise<void> => {
   const copy = locateSkillCopy({ home: input.home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
@@ -361,8 +362,6 @@ export const startSkillRefinement = async (input: {
   await service.runtime.runPromise(Effect.void);
   if (input.managed !== undefined && outbox !== undefined) {
     const managed = input.managed;
-    // The same selection the local workflows use: a subscription either finds limited, both skip until its reset.
-    const writer = managedWriter({ writers, runsOn: service.models.writer, now: () => Date.now() / 1000 });
     void runManagedWorker({
       signal: managed.signal,
       wait: async () => { await Bun.sleep(MANAGED_WORKER_WAIT_SECONDS * 1000); },
@@ -384,16 +383,20 @@ export const startSkillRefinement = async (input: {
             // local pause too, without interrupting feedback delivery to other machines.
             const limits = await Effect.runPromise(service.platform.storage.budgets.limitsOf(WORKFLOW));
             if (!workerEnabled(limits)) return false;
-            const result = await managed.workOnce({
-              deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun,
-              config, writer, modelOffers: service.models.modelOffers,
+            const writerFailures: Array<string> = [];
+            const { maybeStep, maybeInstalledTask } = await managed.workOnce({
+              deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config,
+              // The same selection the local workflows use: a subscription either finds limited, both skip until its reset.
+              writer: managedWriter({
+                writers, runsOn: service.models.writer, now: () => Date.now() / 1000,
+                onWithheldFailure: (reason) => { writerFailures.push(reason); },
+              }),
+              modelOffers: service.models.modelOffers,
             });
-            if (result.installedTask !== undefined) await Effect.runPromise(outbox.recordInstallation(result.installedTask));
+            if (Option.isSome(maybeInstalledTask)) await Effect.runPromise(outbox.recordInstallation(maybeInstalledTask.value));
             // An idle turn logs nothing; a step taken from the organization is the worker's only sign in the log that it works.
-            if (result.worked) {
-              console.log(`[skill refinement] the managed worker took a step of managed work and reported it${result.installedTask === undefined ? '' : `; it installed task ${result.installedTask}`}`);
-            }
-            return result.worked;
+            if (Option.isSome(maybeStep)) console.log(describeManagedStep({ step: maybeStep.value, maybeInstalledTask, writerFailures }));
+            return Option.isSome(maybeStep);
           },
         };
       },

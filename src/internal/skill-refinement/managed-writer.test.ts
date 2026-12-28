@@ -31,11 +31,15 @@ const subscription = (input: { readonly tool: string; readonly fails?: () => 'li
   return { backend, calls: () => calls };
 };
 
-/** The managed writer over `subscriptions`, in that order, on a clock the test moves. */
+/** The managed writer over `subscriptions`, in that order, on a clock the test moves; `withheld` holds each failure's own words it kept back. */
 const managed = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
   let clock = utc('2026-12-01T19:00:00Z');
-  const writer = managedWriter({ writers: selectWriter(subscriptions, () => clock), runsOn: 'the order', now: () => clock });
-  return { writer, at: (iso: string) => { clock = utc(iso); } };
+  const withheld: string[] = [];
+  const writer = managedWriter({
+    writers: selectWriter(subscriptions, () => clock), runsOn: 'the order', now: () => clock,
+    onWithheldFailure: (reason) => { withheld.push(reason); },
+  });
+  return { writer, withheld, at: (iso: string) => { clock = utc(iso); } };
 };
 
 test('the first subscription in the order answers, and the answer names the subscription and model', async () => {
@@ -83,8 +87,27 @@ test('a refusal that states no reset leaves the time to the platform', async () 
 test("a failure of the call's own is the step's, and the next subscription is not tried", async () => {
   const first = subscription({ tool: 'claude:.claude-alex', fails: () => 'own' });
   const second = subscription({ tool: 'codex:.codex' });
-  expect(await managed([first.backend, second.backend]).writer.write(request)).toEqual({ failed: 'the writer failed to write' });
+  const { writer, withheld } = managed([first.backend, second.backend]);
+  expect(await writer.write(request)).toEqual({ failed: 'the writer failed to write' });
   expect(second.calls()).toBe(0);
+  // The task gets only the line above; the subscription's own words go to this machine's log.
+  expect(withheld).toEqual(['claude:.claude-alex failed: the request was malformed']);
+});
+
+test("a comparison's own writer failure tells the step only that the writer failed, and keeps its own words for this machine's log", async () => {
+  const only = subscription({ tool: 'claude:.claude-alex', fails: () => 'own' });
+  const { writer, withheld } = managed([only.backend]);
+  const compare = Option.getOrThrow(writer.maybeSelection).run((backend) => Effect.gen(() => backend.write(request)));
+  const failure = await Effect.runPromise(Effect.flip(compare));
+  expect(failure).toMatchObject({ _tag: 'WriterError', reason: 'the writer failed to write' });
+  expect(withheld).toEqual(['claude:.claude-alex failed: the request was malformed']);
+});
+
+test('a refusal for a usage limit is no failure of the writer, so nothing is kept back for the log', async () => {
+  const only = subscription({ tool: 'claude:.claude-alex', fails: () => 'limit' });
+  const { writer, withheld } = managed([only.backend]);
+  expect(await writer.write(request)).toMatchObject({ unavailable: { service: 'writer' } });
+  expect(withheld).toEqual([]);
 });
 
 test('the managed comparison retries the whole pair on the next subscription after a refusal', async () => {

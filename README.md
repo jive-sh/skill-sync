@@ -441,8 +441,16 @@ run history and files on this machine.
   request ("the daemon could not read that request"); jive-daemon before 0.23.0 does not have that request; it tries
   again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers`.
   A refusal from the organization's server also names its tag and message, which a production Convex deployment
-  sends only in the error's data. Each turn that takes a step logs `[skill refinement] the managed worker took a step of
-  managed work and reported it`, with the task it installed when it installed one; an idle turn logs nothing.
+  sends only in the error's data. Each turn that takes a step logs one line naming the step, its workflow, its run and
+  its feedback item (none for the retry timer's turn), and how the step ended: `it ended <end state>`, `it failed:
+  <reason>`, or that neither report reached the organization, which gives the step out again once the run's lease ends.
+  A step that installed adds `; it installed task <task>`. For example: `[skill refinement] the managed worker took
+  step draft of skillRefinement run <run> for feedback item <item>: it ended drafted`. The reason is the one the worker
+  reported, with every address and every token the turn held taken out by the bundled workflow. When a writer (the
+  Claude or Codex CLI a step runs) fails, the organization's task records only `the writer failed to write` (`<connector>
+  failed to write` for a claim bound to a connector), since the
+  CLI's own words can name an account or a folder of this machine; the line adds them, `; the writer failed, in its own
+  words, which only this machine's log keeps: <words>`, and they go nowhere else. An idle turn logs nothing.
 - **The platform's own workflow beside it:** the daemon also runs workflow-platform's Retention every hour, first 5
   minutes after it starts. It deletes a finished run's step records once they are 7 days old and none of their step's
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.

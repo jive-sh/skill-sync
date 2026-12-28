@@ -3,7 +3,7 @@
  * Convert failures at the platform boundary and keep CLI diagnostics on the machine.
  */
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Option, Result, Schema } from 'effect';
+import { Effect, Option, pipe, Result, Schema } from 'effect';
 import { ManagedUnavailable, type runManagedTurn } from 'skill-sync-managed-runtime';
 import type { SelectedModel } from 'skill-sync-managed-runtime/activity';
 import { boundWriter } from './model-bindings';
@@ -38,6 +38,8 @@ export const managedWriter = (input: {
   readonly runsOn: string;
   /** Unix seconds: when a refusal's stated reset is read from. */
   readonly now: () => number;
+  /** Given each failure's own words where the task gets only `FAILED` or the connector's name, for this machine's log. */
+  readonly onWithheldFailure: (reason: string) => void;
 }): ManagedWriter => {
   const resetTime = (reason: string) => Option.map(Option.fromNullishOr(resetAfter({ message: reason, at: input.now() })), (seconds) => seconds * 1000);
   const toManaged = <E>(error: E) => error instanceof OutsideServiceUnavailable
@@ -57,13 +59,17 @@ export const managedWriter = (input: {
                 service: choice.connector, reason: 'writer binding changed', retryAt: Option.none(),
               }));
             }
-            const written = yield* Effect.mapError(Effect.gen(() => backend.write(call)), failure => {
-              if (failure instanceof WriterError) return new WriterError({ reason: connector ? connector + ' failed to write' : FAILED });
-              if (!connector) return toManaged(failure);
-              const retryAt = resetTime(failure.reason);
-              const retry = Option.isSome(retryAt) ? ' retry at ' + new Date(retryAt.value).toISOString() : '';
-              return new ManagedUnavailable({ service: connector, reason: 'writer unavailable' + retry, retryAt });
-            });
+            const written = yield* pipe(
+              Effect.gen(() => backend.write(call)),
+              Effect.tapError((failure) => failure instanceof WriterError ? Effect.sync(() => input.onWithheldFailure(failure.reason)) : Effect.void),
+              Effect.mapError(failure => {
+                if (failure instanceof WriterError) return new WriterError({ reason: connector ? connector + ' failed to write' : FAILED });
+                if (!connector) return toManaged(failure);
+                const retryAt = resetTime(failure.reason);
+                const retry = Option.isSome(retryAt) ? ' retry at ' + new Date(retryAt.value).toISOString() : '';
+                return new ManagedUnavailable({ service: connector, reason: 'writer unavailable' + retry, retryAt });
+              }),
+            );
             return reported(written, connector ?? backend.tool, choice?.model ?? backend.model);
           },
         });
@@ -87,6 +93,7 @@ export const managedWriter = (input: {
       if (failure instanceof OutsideServiceUnavailable) {
         return { unavailable: { service: failure.service, reason: failure.reason, maybeRetryAt: resetTime(failure.reason) } };
       }
+      input.onWithheldFailure(failure.reason);
       return { failed: FAILED };
     },
   };

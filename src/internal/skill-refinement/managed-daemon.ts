@@ -34,7 +34,7 @@ export const managedDaemon = ({ home, machineId, signal, skillSync }: {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       const worker = machineId();
       if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
-      const { maybeStep, maybeInstalledTask } = await run({
+      return await run({
         deployment, token, filesForRun, worker, request: managedDeploymentFetch,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
@@ -45,7 +45,6 @@ export const managedDaemon = ({ home, machineId, signal, skillSync }: {
         modelOffers,
         writer,
       });
-      return { worked: Option.isSome(maybeStep), installedTask: Option.getOrUndefined(maybeInstalledTask) };
     },
   };
 };

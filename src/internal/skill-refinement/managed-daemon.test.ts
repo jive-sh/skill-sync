@@ -78,7 +78,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
       config, modelOffers: refinementModels(config).modelOffers,
       writer: unusedWriter,
     });
-    expect(result).toEqual({ worked: false, installedTask: undefined });
+    expect(result).toEqual({ maybeStep: Option.none(), maybeInstalledTask: Option.none() });
     expect(requests).toEqual([
       { url: 'https://fixture.convex.cloud/api/query', rpc: 'workers:budgets', authorization: 'Bearer fixture.work.2' },
       { url: 'https://fixture.convex.cloud/api/mutation', rpc: 'workers:take', authorization: 'Bearer fixture.work.3' },
@@ -232,39 +232,68 @@ test('a fresh skill copy starts its legacy intake when managed grants are unavai
   }
 });
 
-test('a managed turn that takes a step says so in the log, and an idle turn says nothing', async () => {
+test("each managed turn that takes a step logs one line with its step, run, item and end, the writer's own words stay in this machine's log, and no credential reaches it", async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-turn-'));
   const skill = join(home, '.claude', 'skills', 'autonomous-skill-refinement');
   mkdirSync(skill, { recursive: true });
   writeFileSync(join(skill, 'SKILL.md'), 'Fixture skill');
   settingsIn(home);
+  // Signed in with room left, and every call fails in words naming an account and a folder, which the task never gets.
+  const claude = join(home, 'claude');
+  writeFileSync(claude, [
+    '#!/bin/sh',
+    `if [ "$1" = auth ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org","orgId":"org-fixture","subscriptionType":"max"}'; exit 0; fi`,
+    `if [ "$2" = /usage ]; then printf '%s\\n' 'Current session: 2% used'; exit 0; fi`,
+    'cat > /dev/null',
+    `printf '%s\\n' '{"is_error":true,"result":"the account fixture@example.org has no access to /home/fixture/.claude-work","total_cost_usd":0,"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":6}}'`,
+  ].join('\n'));
+  chmodSync(claude, 0o700);
   const service = JSON.stringify(join(import.meta.dir, 'service.ts'));
   const child = Bun.spawn([process.execPath, '-e', [
+    "import { Option } from 'effect';",
     'import { startSkillRefinement } from ' + service + ';',
-    "const turns = [{ worked: false }, { worked: true }, { worked: true, installedTask: 'task-1' }];",
+    "const step = (input) => Option.some({ workflow: 'skillRefinement', step: 'draft', ...input });",
+    'const turns = [',
+    '  async () => ({ maybeStep: Option.none(), maybeInstalledTask: Option.none() }),',
+    "  async () => ({ maybeStep: step({ run: 'run-1', maybeItem: Option.some('item-1'), end: { _tag: 'Completed', endState: 'drafted' } }), maybeInstalledTask: Option.none() }),",
+    "  async () => ({ maybeStep: step({ run: 'run-2', maybeItem: Option.some('item-2'), end: { _tag: 'Completed', endState: 'installed' } }), maybeInstalledTask: Option.some('task-1') }),",
+    // As the bundled runtime's steps do: the writer fails, the task records only that, and the run fails.
+    '  async ({ writer, token }) => {',
+    '    await token();',
+    "    const written = await writer.write({ system: 'the rules', prompt: 'the request' });",
+    "    return { maybeStep: Option.some({ workflow: 'skillRefinement', step: 'requeueDue', run: 'run-3', maybeItem: Option.none(), end: { _tag: 'Failed', reason: 'WriterError: ' + written.failed } }), maybeInstalledTask: Option.none() };",
+    '  },',
+    "  async () => ({ maybeStep: step({ run: 'run-4', maybeItem: Option.some('item-4'), end: { _tag: 'Unreported' } }), maybeInstalledTask: Option.none() }),",
+    '];',
     'await startSkillRefinement({',
-    "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: 'unused', syncedSkills: async () => [],",
+    "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: " + JSON.stringify(claude) + ', syncedSkills: async () => [],',
     '  managed: { signal: new AbortController().signal,',
-    "    connect: async () => ({ deployment: new URL('https://fixture.convex.cloud/'), site: new URL('https://fixture.convex.site'),",
-    "      workToken: async () => 'fixture', intakeToken: async () => 'fixture' }),",
-    '    workOnce: async () => {',
+    "    connect: async () => ({ deployment: new URL('https://fixture.convex.cloud/?token=deployment-secret'), site: new URL('https://fixture.convex.site/?token=site-secret'),",
+    "      workToken: async () => 'work-token-secret', intakeToken: async () => 'intake-token-secret' }),",
+    '    workOnce: async (input) => {',
     '      const turn = turns.shift();',
     '      if (turn === undefined) process.exit(0);',
-    '      return { worked: turn.worked, installedTask: turn.installedTask };',
+    '      return await turn(input);',
     '    } },',
     "  onState: state => { if ('notRunning' in state) throw new Error(state.notRunning); },",
     '});',
   ].join('\n')], {
-    env: { HOME: home, TYPESAFE_API_KEY: '' },
+    env: { HOME: home, PATH: process.env['PATH'] ?? '/usr/bin:/bin', TYPESAFE_API_KEY: '' },
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
   });
   try {
-    const output = await new Response(child.stdout).text();
-    expect(await child.exited).toBe(0);
+    const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+    expect({ code, error: error.split('\n').filter((line) => line.includes('the managed worker')) }).toEqual({ code: 0, error: [] });
+    // The idle turn logs nothing.
     expect(output.split('\n').filter((line) => line.includes('the managed worker'))).toEqual([
-      '[skill refinement] the managed worker took a step of managed work and reported it',
-      '[skill refinement] the managed worker took a step of managed work and reported it; it installed task task-1',
+      '[skill refinement] the managed worker took step draft of skillRefinement run run-1 for feedback item item-1: it ended drafted',
+      '[skill refinement] the managed worker took step draft of skillRefinement run run-2 for feedback item item-2: it ended installed; it installed task task-1',
+      "[skill refinement] the managed worker took step requeueDue of skillRefinement run run-3: it failed: WriterError: the writer failed to write; the writer failed, in its own words, which only this machine's log keeps: claude failed: the account fixture@example.org has no access to /home/fixture/.claude-work",
+      "[skill refinement] the managed worker took step draft of skillRefinement run run-4 for feedback item item-4: neither its end nor its failure reached the organization, which gives the step out again once the run's lease ends",
     ]);
+    for (const secret of ['work-token-secret', 'intake-token-secret', 'deployment-secret', 'site-secret', 'token=', 'fixture.convex']) {
+      expect(output + error).not.toContain(secret);
+    }
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;

@@ -27,8 +27,12 @@ const startProxyingDaemon = async (
         return;
       }
       if (request._tag === 'ProxyOrganizationWorkerFunction') {
-        const parsedArgs = JSON.parse(request.argsJson);
-        const answer = handleFunction({ kind: request.kind, path: request.path, args: Array.isArray(parsedArgs) ? (parsedArgs[0] ?? {}) : parsedArgs });
+        const parsedArgs: unknown = JSON.parse(request.argsJson);
+        if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
+          socket.end(JSON.stringify({ requestId, response: { _tag: 'Refused', reason: 'Worker proxy arguments must be a JSON object.' } }) + '\n');
+          return;
+        }
+        const answer = handleFunction({ kind: request.kind, path: request.path, args: parsedArgs as Record<string, unknown> });
         socket.end(JSON.stringify({
           requestId,
           response: { _tag: 'ProxiedWorkerFunction', status: answer.status, bodyJson: answer.bodyJson },

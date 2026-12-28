@@ -87,6 +87,21 @@ test.skipIf(process.platform === 'win32')('managedWorkerProxy checks jive-daemon
       });
       expect(await rpcRes.json()).toEqual({ status: 'success', value: [] });
 
+      // ConvexHttpClient sends 1-element array args (`[{ ... }]`); verify we unwrap to a plain JSON object on the wire.
+      const arrayArgsRes = await makeJiveDaemonConvexFetch(home)('https://jive-daemon-proxy.invalid/api/mutation', {
+        method: 'POST',
+        body: JSON.stringify({ path: 'workers:take', args: [{ steps: [{ workflow: 'skillRefinement', step: 'draft' }], leaseMs: 60_000 }] }),
+      });
+      expect(await arrayArgsRes.json()).toEqual({ status: 'success', value: [] });
+
+      // Multi-element or non-object arrays must be refused before calling jive-daemon.
+      await expect(
+        makeJiveDaemonConvexFetch(home)('https://jive-daemon-proxy.invalid/api/mutation', {
+          method: 'POST',
+          body: JSON.stringify({ path: 'workers:take', args: [{}, {}] }),
+        }),
+      ).rejects.toThrow('unsupported Convex RPC args shape');
+
       const httpRes = await makeJiveDaemonSiteSender(home)('/worker/feedback', {}, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -97,8 +112,19 @@ test.skipIf(process.platform === 'win32')('managedWorkerProxy checks jive-daemon
       expect(received.map((r) => r['_tag'])).toEqual([
         'GetSession',
         'ProxyOrganizationWorkerFunction',
+        'ProxyOrganizationWorkerFunction',
         'ProxyOrganizationWorkerHttp',
       ]);
+      // Assert every proxied RPC sent a plain JSON object in argsJson (never an array).
+      const rpcRequests = received.filter((r) => r['_tag'] === 'ProxyOrganizationWorkerFunction');
+      for (const rpc of rpcRequests) {
+        const parsed: unknown = JSON.parse(String(rpc['argsJson']));
+        expect(typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)).toBe(true);
+      }
+      expect(JSON.parse(String(rpcRequests[1]?.['argsJson']))).toEqual({
+        steps: [{ workflow: 'skillRefinement', step: 'draft' }],
+        leaseMs: 60_000,
+      });
       // Never sends GetWorkerToken!
       expect(received.some((r) => r['_tag'] === 'GetWorkerToken')).toBe(false);
       expect(proxy.deployment.href).toBe('https://jive-daemon-proxy.invalid/');

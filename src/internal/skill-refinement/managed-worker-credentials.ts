@@ -92,7 +92,12 @@ export const makeJiveDaemonConvexFetch = (home: string, organization = ORGANIZAT
     if (typeof fnPath !== 'string' || fnPath.length === 0) {
       throw new Error(`Worker proxy received Convex RPC without function path on ${url.pathname}`);
     }
-    const argsJson = JSON.stringify(parsed.args ?? {});
+    const rawArgs = parsed.args ?? {};
+    const unwrappedArgs = Array.isArray(rawArgs) ? (rawArgs.length === 1 ? rawArgs[0] : undefined) : rawArgs;
+    if (typeof unwrappedArgs !== 'object' || unwrappedArgs === null || Array.isArray(unwrappedArgs)) {
+      throw new Error(`Worker proxy received unsupported Convex RPC args shape on ${url.pathname}`);
+    }
+    const argsJson = JSON.stringify(unwrappedArgs);
     const answer = await askJiveDaemon({
       home,
       request: {

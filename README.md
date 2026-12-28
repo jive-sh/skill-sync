@@ -280,7 +280,8 @@ down). A change to a path the sync never uploads (a name starting with a dot, su
 `*.lock`, or Claude's own `synced/` folder) starts no sync.
 
 When the service refuses a request for its load or its own fault (HTTP 429 or 5xx, such as Cloudflare's daily limits on
-the service's free plan, which reset at 00:00 UTC), the daemon sends nothing more to it for 30 seconds, then twice as long
+the service's free plan, which reset at 00:00 UTC), the daemon sends nothing more to it, and its managed skill
+refinement worker takes no step (Managed worker failures in the log, below), for 30 seconds, then twice as long
 after each further refusal in a row, up to 30 minutes, or longer when the answer's `Retry-After` asks. The first answer
 that is not such a refusal ends the wait, and the daemon syncs once when a wait ends. Signing out still revokes the
 token during a wait. A daemon that restarts during such a refusal keeps its sign-in and cannot start a session until the
@@ -441,7 +442,12 @@ run history and files on this machine.
   request ("the daemon could not read that request"); jive-daemon before 0.23.0 does not have that request; it tries
   again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers`.
   A refusal from the organization's server also names its tag and message, which a production Convex deployment
-  sends only in the error's data. Each turn that takes a step logs one line naming the step, its workflow, its run and
+  sends only in the error's data. While the daemon waits after the Skill Sync service refused a request for its load or
+  its fault, the worker asks the organization for no step, since each step reads the synced skills through that service
+  and would fail at once: the turn logs, once per wait, `[skill refinement] the managed worker could not take a turn of
+  managed work: the Skill Sync service is refusing this machine's requests, so it takes nothing until <time>, when the
+  wait after its last refusal ends; …`, and the first turn after the wait logs that it took a turn again. A step the
+  worker took before the refusal finishes or fails as it would have. Each turn that takes a step logs one line naming the step, its workflow, its run and
   its feedback item (none for the retry timer's turn), and how the step ended: `it ended <end state>`, `it failed:
   <reason>`, or that neither report reached the organization, which gives the step out again once the run's lease ends.
   A step that installed adds `; it installed task <task>`. For example: `[skill refinement] the managed worker took

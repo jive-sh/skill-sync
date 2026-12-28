@@ -61,6 +61,20 @@ test("each refusal in a row doubles the wait from 30 s up to 30 min, and the fir
   expect(backoff.refused({ retryAfter: null }).waitMs).toBe(FIRST_WAIT_MS);
 });
 
+test("a wait ends at the time its refusal set, and none holds once that passes or the service answers", () => {
+  let clock = NOW;
+  const backoff = new ServiceBackoff(() => clock);
+  expect(backoff.waitEndsAt()).toEqual(Option.none());
+  const { until } = backoff.refused({ retryAfter: null });
+  clock += FIRST_WAIT_MS - 1;
+  expect(backoff.waitEndsAt()).toEqual(Option.some(until));
+  clock += 1;
+  expect(backoff.waitEndsAt()).toEqual(Option.none());
+  backoff.refused({ retryAfter: null });
+  backoff.answered();
+  expect(backoff.waitEndsAt()).toEqual(Option.none());
+});
+
 test.each([
   { name: "seconds longer than the doubled wait", header: "3600", waitMs: 3_600_000 },
   { name: "seconds shorter than the doubled wait", header: "5", waitMs: FIRST_WAIT_MS },

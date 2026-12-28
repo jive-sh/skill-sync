@@ -1105,7 +1105,7 @@ startSkillRefinement({
   home: homedir(),
   settingsFile: CONFIG_PATH,
   managed: managedDaemon({
-    home: homedir(), machineId: () => machineId, signal: new AbortController().signal,
+    home: homedir(), machineId: () => machineId, serviceBackoff, signal: new AbortController().signal,
     skillSync: async (path, init) => {
       if (session === undefined) throw new Error(signedOutMessage());
       return await fetchServer(session, path, init);

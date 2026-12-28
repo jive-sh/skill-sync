@@ -8,7 +8,8 @@ import { createInterface } from 'node:readline';
 import { refinementVersion, runManagedTurn } from 'skill-sync-managed-runtime';
 import { refinementModels } from './model-bindings';
 import { managedDaemon } from './managed-daemon';
-import { describeManagedFailure } from './managed-worker-loop';
+import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
+import { ServiceBackoff } from '../service-backoff';
 
 /** A jive-daemon on `jive`'s socket that grants every worker token request; `grants` holds each request. */
 const startGrantingDaemon = async (jive: string) => {
@@ -68,7 +69,7 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
   }) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const config = { ...turnConfig(home), jevModel: 'jev-latest', typesafeApiKey: () => 'private-fixture' };
     const result = await worker.workOnce({
@@ -113,7 +114,7 @@ test.skipIf(process.platform === 'win32')('a signed-out machine takes no step, s
     throw new Error('a signed-out machine reached the deployment');
   }) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machineId: () => undefined, signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => undefined, serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const failure = await worker.workOnce({
       deployment: grant.deployment,
@@ -131,6 +132,57 @@ test.skipIf(process.platform === 'win32')('a signed-out machine takes no step, s
   }
 });
 
+test.skipIf(process.platform === 'win32')('while the Skill Sync service refuses requests the worker loop takes no step and says once until when, and its first turn after the wait asks for one', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const { server } = await startGrantingDaemon(jive);
+  let clock = Date.parse('2026-12-28T12:00:00Z');
+  const serviceBackoff = new ServiceBackoff(() => clock);
+  // The service's first refusal holds every request for 30 s, until 12:00:30.
+  serviceBackoff.refused({ retryAfter: null });
+  const stop = new AbortController();
+  const calls: string[] = [];
+  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[, init]: Parameters<typeof fetch>) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body.path);
+    if (body.path === 'workers:take') stop.abort();
+    return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
+  }) as typeof fetch);
+  const logged: string[] = [];
+  try {
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff, signal: stop.signal, skillSync: noSkillSyncService });
+    await runManagedWorker({
+      signal: stop.signal,
+      // Each wait between turns moves the daemon's clock 20 s, so the second ends the refusal's wait.
+      wait: async () => { calls.push('wait'); clock += 20_000; },
+      connect: async () => {
+        const grant = await worker.connect();
+        return {
+          sendFeedback: async () => { throw new Error('the fixture queues no feedback'); },
+          workOnce: async () => Option.isSome((await worker.workOnce({
+            deployment: grant.deployment, token: grant.workToken,
+            filesForRun: () => { throw new Error('the fixture has no claimed run'); },
+            config: turnConfig(home), *modelOffers() { return []; }, writer: unusedWriter,
+          })).maybeStep),
+        };
+      },
+      deliverNext: async () => false,
+      onUnavailable: () => {},
+      onFailing: ({ operation, cause }) => { logged.push(`${operation} failing: ${cause}`); },
+      onRecovered: ({ operation, lastFailure }) => { logged.push(`${operation} recovered after: ${lastFailure}`); },
+    });
+    // Two turns inside the wait send nothing to the organization; the first after it asks for a step.
+    expect(calls).toEqual(['wait', 'wait', 'workers:budgets', 'workers:take']);
+    const held = "the Skill Sync service is refusing this machine's requests, so it takes nothing until 2026-12-28T12:00:30.000Z, when the wait after its last refusal ends";
+    expect(logged).toEqual([`work failing: ${held}`, `work recovered after: ${held}`]);
+  } finally {
+    rpc.mockRestore();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 // The platform retries a failed take for about 5 seconds before the turn fails, hence the longer timeout.
 test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches the log as its path and status, never quoted", async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
@@ -140,7 +192,7 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
   const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (..._request: Parameters<typeof fetch>) =>
     new Response('<html>upstream proxy page fixture.work.1</html>', { status: 502 })) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const failure = await worker.workOnce({
       deployment: grant.deployment,
@@ -172,7 +224,7 @@ test.skipIf(process.platform === 'win32')("the organization's refusal of a take 
     }, { status: 560 });
   }) as typeof fetch);
   try {
-    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
     const failure = await worker.workOnce({
       deployment: grant.deployment,

@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { classifierBinding, classifierConnector } from './model-bindings';
 import { managedDeploymentFetch } from './managed-deployment-fetch';
 import { managedWorkerCredentials } from './managed-worker-credentials';
+import type { ServiceBackoff } from '../service-backoff';
 import type { runManagedTurn } from 'skill-sync-managed-runtime';
 import type { startSkillRefinement } from './service';
 
@@ -11,8 +12,10 @@ type TurnInput = Parameters<Managed['workOnce']>[0];
 /** One request to skill-sync's service, signed in as this machine: the managed steps read and install the synced skills through it. */
 export type SkillSyncServiceRequest = Parameters<typeof runManagedTurn>[0]['skillSync'];
 
-export const managedDaemon = ({ home, machineId, signal, skillSync }: {
+export const managedDaemon = ({ home, machineId, serviceBackoff, signal, skillSync }: {
   readonly home: string;
+  /** The daemon's one wait after the Skill Sync service refused a request for its load or its fault (`fetchServer`). */
+  readonly serviceBackoff: ServiceBackoff;
   /**
    * This machine's ID while it is signed in: the label the workflow platform shows for the worker ("run by <label>").
    * People see it there, so it is the ID and never the machine's key.
@@ -34,6 +37,11 @@ export const managedDaemon = ({ home, machineId, signal, skillSync }: {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       const worker = machineId();
       if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
+      // A step taken now would fail at its first read of the synced skills, and the organization would hand out the next at once.
+      const maybeWaitEnd = serviceBackoff.waitEndsAt();
+      if (Option.isSome(maybeWaitEnd)) {
+        throw new Error(`the Skill Sync service is refusing this machine's requests, so it takes nothing until ${new Date(maybeWaitEnd.value).toISOString()}, when the wait after its last refusal ends`);
+      }
       return await run({
         deployment, token, filesForRun, worker, request: managedDeploymentFetch,
         skillSync,

@@ -9,6 +9,7 @@
  * passing fault, and doubles with each refusal in a row up to `LONGEST_WAIT_MS`; the first answer that is not such a
  * refusal ends it.
  */
+import { Option } from "effect";
 
 /** As long as the daemon waits between polls while its connection is down, so one passing fault costs no more than that. */
 export const FIRST_WAIT_MS = 30_000;
@@ -52,6 +53,11 @@ export class ServiceBackoff {
   /** Milliseconds before the next request may go; 0 when one may go now. */
   waitMs(): number {
     return Math.max(0, this.until - this.clock());
+  }
+
+  /** When the next request may go, in milliseconds since the epoch, while a wait holds requests; none when one may go now. */
+  waitEndsAt(): Option.Option<number> {
+    return this.waitMs() > 0 ? Option.some(this.until) : Option.none();
   }
 
   /** The service refused a request for its load or its fault: the next one waits the longer of the doubled wait and its `Retry-After`. */

@@ -15,9 +15,15 @@ import { localHost, readJson, writeJson } from './local-host';
 import { canRetryWithAlternate, retryAt, retryInput, writerHeldUntil, type Outcome as NotedOutcome } from './retry';
 
 export const {
-  WORKFLOW, WORKFLOW_DESCRIPTION, OWNING_SKILL, installationEffects, Calibration, Chosen, Drafted, Ranked, Replies,
-  Outcome, draftSystem, draftVersion, chanceOfGain, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, meetsActionBar,
+  WORKFLOW, WORKFLOW_DESCRIPTION, OWNING_SKILL, installationEffects, Calibration, Chosen, Ranked,
+  draftSystem, draftVersion, chanceOfGain, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, meetsActionBar,
 } = refinement;
+// SQLite holds these two results with their fields in this order.
+const { costUsd: draftCost, ...draftedFields } = refinement.Drafted.fields;
+export const Drafted = Schema.Struct({ ...draftedFields, costUsd: draftCost });
+const { file, replies, costUsd, ...reuse } = refinement.Replies.fields;
+export const Replies = Schema.Struct({ file, replies, costUsd, ...reuse });
+export const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
 export type Outcome = typeof Outcome.Type;
 export type Chosen = typeof Chosen.Type;
 export type Drafted = typeof Drafted.Type;
@@ -56,32 +62,41 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
 
   const { steps: definition } = refinement;
   const steps = {
-    PICK: defineStep({ ...definition.PICK, at }),
+    PICK: defineStep({ ...definition.PICK, at, subject: Option.getOrNull }),
     CALIBRATE: defineStep({ ...definition.CALIBRATE, at }),
     CLASSIFY: defineStep({ ...definition.CLASSIFY, at, model: deps.models.jev }),
-    DRAFT: defineStep({ ...definition.DRAFT, at }),
+    DRAFT: defineStep({ ...definition.DRAFT, success: Drafted, at }),
     CHOOSE: defineStep({ ...definition.CHOOSE, at, model: deps.models.jev }),
     RETIRE: defineStep({ ...definition.RETIRE, at, model: deps.models.jev }),
-    AB: defineStep({ ...definition.AB, at }),
+    AB: defineStep({ ...definition.AB, success: Replies, at }),
     JUDGE: defineStep({ ...definition.JUDGE, at }),
     INSTALL: defineStep({ ...definition.INSTALL, at, model: deps.models.jev, writes: [] }),
   } satisfies Record<keyof typeof definition, unknown>;
   const { PICK, JUDGE } = steps;
   // Provide the group inside the recorded SQLite activity so concurrent retries cannot change one another's order.
   const scoped = (group: string) => <A, E, R>(call: Effect.Effect<A, E, R>) => Effect.provideService(call, WriterGroup, group);
-  const calibrateOn = scoped(definition.CALIBRATE.modelGroup);
+  /** SQLite holds a calibration without the verdicts that this machine's own copy of it has. */
+  const calibrateOn = <E, R>(call: Effect.Effect<typeof Calibration.Type, E, R>) => Effect.map(
+    scoped(definition.CALIBRATE.modelGroup)(call), (calibration) => ({ ...calibration, verdicts: Option.none(), actions: Option.none() }));
   const draftOn = scoped(definition.DRAFT.modelGroup);
   const compareOn = scoped(definition.AB.modelGroup);
   const judgeOn = scoped(definition.JUDGE.modelGroup);
+  /** A step's first call in a run has no number in SQLite. */
+  const nth = (call: number) => call === 1 ? undefined : { call };
   const routed = {
-    ...steps,
-    CALIBRATE: { run: (call, options) => steps.CALIBRATE.run(calibrateOn(call), options) },
-    DRAFT: { run: (call, options) => steps.DRAFT.run(draftOn(call), options) },
-    AB: { run: (call, options) => steps.AB.run(compareOn(call), options) },
-    JUDGE: { run: (call, options) => steps.JUDGE.run(judgeOn(call), options) },
-  } satisfies { [K in keyof typeof steps]: Pick<typeof steps[K], 'run'> };
+    CALIBRATE: { run: (execute, call) => steps.CALIBRATE.run(calibrateOn(execute), nth(call)) },
+    CLASSIFY: { run: (execute, call) => steps.CLASSIFY.run(execute, nth(call)) },
+    DRAFT: { run: (execute, call) => steps.DRAFT.run(draftOn(execute), nth(call)) },
+    CHOOSE: { run: (execute, call) => steps.CHOOSE.run(execute, nth(call)) },
+    RETIRE: { run: (execute, call) => steps.RETIRE.run(execute, nth(call)) },
+    AB: { run: (execute, call) => steps.AB.run(compareOn(execute), nth(call)) },
+    JUDGE: { run: (execute, call) => steps.JUDGE.run(judgeOn(execute), nth(call)) },
+    INSTALL: { run: (execute, call) => steps.INSTALL.run(execute, nth(call)) },
+  } satisfies refinement.Activities<unknown, unknown>;
   const display = refinement.activityOf({ jev, models: [] });
-  const { runFeedback, calibrate, calibrationLine, ab, judge } = refinement.refinementSteps({ ...deps, host: localHost });
+  const { runFeedback, calibrate, calibrationLine, ab, judge } = refinement.refinementSteps({
+    ...deps, host: localHost, maybeWriters: Option.fromUndefinedOr(deps.writers), maybeCheckpoint: Option.none(),
+  });
 
   /** Pick: the queue's head, the platform's order. */
   const pick = (run: string) => Effect.map(queueNow({ workflow: WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));

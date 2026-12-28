@@ -1,7 +1,7 @@
-import { Effect, Result } from 'effect';
+import { Effect, Option, Result } from 'effect';
 import { refinement, skillRefinement, type runManagedTurn } from 'skill-sync-managed-runtime';
 import {
-  activityModelGroups, activityOfGraph, firstAvailableModel, jev,
+  activityModelGroups, activityOfGraph, jev, MODEL_BINDING_DEFAULTS, selectModel,
   type ActivityModelBinding, type ModelChoice, type SelectedModel,
 } from 'skill-sync-managed-runtime/activity';
 import { basename, resolve as absolute } from 'node:path';
@@ -136,12 +136,13 @@ export function boundWriter(writers: WriterSelection, choice: SelectedModel) {
 /** Check the key at the point of use. A missing classifier cannot be replaced with an unrelated writer. */
 export function classifierBinding(config: Config) {
   const key = Result.getOrElse(Result.try(() => config.typesafeApiKey().trim()), () => '');
-  const selected = firstAvailableModel({
+  const maybeSelected = selectModel({
     group: checking,
     resolve: ({ resource, model }) => resource === 'jev' && model === config.jevModel && key.length > 0
-      ? { icon: jev.icon, connector: classifierConnector, available: true, windows: [] } : undefined,
+      ? Option.some({ ...MODEL_BINDING_DEFAULTS, icon: jev.icon, connector: classifierConnector, available: true, maybeWindows: Option.some([]) })
+      : Option.none(),
   });
-  return selected === null ? undefined : { selected, key };
+  return Option.getOrUndefined(Option.map(maybeSelected, (selected) => ({ selected, key })));
 }
 
 export function refinementModels(config: Config, writers?: WriterSelection) {
@@ -153,29 +154,29 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
     const entries = new Map<string, ActivityModelBinding>();
     const classifier = classifierBinding(config);
     if (classifier) entries.set(pair(classifier.selected), {
-      connector: classifier.selected.connector, icon: jev.icon, available: true, windows: [],
+      ...MODEL_BINDING_DEFAULTS, connector: classifier.selected.connector, icon: jev.icon, available: true, maybeWindows: Option.some([]),
     });
     if (writers) await Promise.all(bound.map(async ({ choice, backend }) => {
       const status = await writers.status(backend);
       if ((!status.available && status.unauthorized) || boundWriter(writers, choice) !== backend) return;
       const plan = publicPlan({ provider: backend.provider, code: status.planCode });
       entries.set(pair(choice), {
-        connector: backend.tool, icon: backend.provider === 'claude' ? 'anthropic' : 'openai',
-        available: status.available, windows: status.windows ?? null,
-        ...(plan === undefined ? {} : { plan }),
+        ...MODEL_BINDING_DEFAULTS, connector: backend.tool, icon: backend.provider === 'claude' ? 'anthropic' : 'openai',
+        available: status.available, maybeWindows: Option.fromNullishOr(status.windows), maybePlan: Option.fromUndefinedOr(plan),
       });
     }));
-    return (choice: ModelChoice) => entries.get(pair(choice));
+    return (choice: ModelChoice) => Option.fromUndefinedOr(entries.get(pair(choice)));
   };
   const modelOffers: Offers = function* (workflow) {
     if (workflow.name !== skillRefinement.name) return [];
     const resolve = yield* Effect.promise(snapshot);
     return declared.flatMap(choice => {
-      const binding = resolve(choice);
+      const binding = Option.getOrUndefined(resolve(choice));
       if (!binding) return [];
-      const { connector, available, windows, plan } = binding;
+      const { connector, available, maybeWindows } = binding;
+      const plan = Option.getOrUndefined(binding.maybePlan);
       return [{
-        resource: choice.resource, model: choice.model, connector, available, windows: windows ?? null,
+        resource: choice.resource, model: choice.model, connector, available, windows: Option.getOrNull(maybeWindows),
         ...(plan === undefined ? {} : { plan }),
       }];
     });

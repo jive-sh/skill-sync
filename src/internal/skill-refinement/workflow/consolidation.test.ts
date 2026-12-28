@@ -117,6 +117,21 @@ test('a consolidation reviews every skill, example and case together, merges two
   expect(fs.readdirSync(path.join(folders.skills, 'agentic-collaboration', 'examples'))).toEqual(['tool-first-a.md']);
 }, 90_000);
 
+test("the review reads the section a case was placed in, and Draft reads a case the finding names as its file has it", async () => {
+  const folders = setUp('names-a-case');
+  const file = path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases', 'case-01.json');
+  const label = 'agentic-collaboration § 2. Replies';
+  const named = { ...JSON.parse(fs.readFileSync(file, 'utf8')) as object, section: { skill: 'agentic-collaboration', label, by: 'Classify', confidence: 0.9 } };
+  fs.writeFileSync(file, JSON.stringify(named));
+  const reviews: string[] = [];
+  const drafts: string[] = [];
+  await consolidate({ folders, writer: consolidating({ reviews, drafts, findings: [{ ...overlap, kind: 'stale', what: 'case-01 is about an old tool', quotes: ['case-01'] }], candidate: {
+    summary: 'finds nothing to edit', edits: [{ skill: 'agentic-collaboration', find: 'no such line', replace: 'x' }],
+  } }) });
+  expect(reviews[0]).toContain(`case-01: reply first (${label})`);
+  expect(drafts[0]).toContain(`Case case-01:\n${JSON.stringify(named, null, 1)}`);
+}, 90_000);
+
 test('a consolidation refuses a change that leaves the skills longer', async () => {
   const folders = setUp('grows');
   const record = await consolidate({ folders, writer: consolidating({ reviews: [], findings: [{ ...overlap, kind: 'wordy', what: 'the reply rule is wordy', quotes: [RULE] }], candidate: {

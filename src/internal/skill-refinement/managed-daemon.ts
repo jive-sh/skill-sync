@@ -1,3 +1,4 @@
+import { Option } from 'effect';
 import { join } from 'node:path';
 import { classifierBinding, classifierConnector } from './model-bindings';
 import { managedDeploymentFetch } from './managed-deployment-fetch';
@@ -33,17 +34,18 @@ export const managedDaemon = ({ home, machineId, signal, skillSync }: {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       const worker = machineId();
       if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
-      return run({
+      const { maybeStep, maybeInstalledTask } = await run({
         deployment, token, filesForRun, worker, request: managedDeploymentFetch,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
         jev: {
           apiKey: () => classifierBinding(config)?.key ?? '', model: config.jevModel,
-          ...(classifierBinding(config) && { connector: classifierConnector }),
+          maybeConnector: Option.map(Option.fromUndefinedOr(classifierBinding(config)), () => classifierConnector),
         },
         modelOffers,
         writer,
       });
+      return { worked: Option.isSome(maybeStep), installedTask: Option.getOrUndefined(maybeInstalledTask) };
     },
   };
 };

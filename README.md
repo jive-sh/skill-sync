@@ -415,6 +415,11 @@ run history and files on this machine.
   offers and that the new worker has a current grant, at least one eligible writer and access to Jev. A successful
   sign-in or an idle turn alone cannot establish readiness. The issuer must authorize the exact model and resource.
   Never retry a rejected grouped claim as an unversioned claim.
+- **Moving from Skill refinement 0.9.1 to 0.11.0.** Deploy the organization with 0.11.0 first, then the daemon. Tasks that
+  wait go over as they are, but a running step holds the change: pause the workflow until no step runs. Once the
+  organization's new code is deployed, a 0.9.1 daemon gets no more steps. A daemon that goes first gets no
+  managed work until the organization follows. Local items wait in their queue through the change, and a local run goes on
+  in the new daemon, which runs the step it was stopped in again.
 - **Upgrading to 0.45.2.** 0.45.2 is the first published release with model groups; 0.45.0 and 0.45.1 were
   never published. Before starting the daemon, verify that the service accepts plan names and reset times in
   activity reports and the organization accepts both fields in model offers. A limit reading at or over 100%

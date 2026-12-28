@@ -22,7 +22,7 @@ export const localHost = {
     const retired = retiredCasesFolder(folders);
     return [...fs.readdirSync(evalCasesFolder(folders)), ...(fs.existsSync(retired) ? fs.readdirSync(retired) : [])];
   }),
-  writeWithSpend, unavailable,
+  writeWithSpend, writeOnSubscription: writeWithSpend, unavailable,
   recordJevSpend: (id: string, model: string, inputTokens: number, outputTokens: number) => Effect.flatMap(AgentStep, (step) => Effect.sync(() => {
     step.usage(id, namesOnStep(step, model), { input_tokens: inputTokens, output_tokens: outputTokens });
   })),

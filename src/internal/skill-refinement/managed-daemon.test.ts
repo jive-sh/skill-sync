@@ -1,4 +1,5 @@
 import { expect, spyOn, test } from 'bun:test';
+import { Option } from 'effect';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -31,7 +32,7 @@ const startGrantingDaemon = async (jive: string) => {
 };
 
 /** These turns claim no run, so no step calls a model. */
-const unusedWriter = { runsOn: 'claude:.claude (fixture-claude)', write: async () => { throw new Error('the fixture claims no run'); } };
+const unusedWriter = { maybeSelection: Option.none(), selectionFor: () => Option.none(), runsOn: 'claude:.claude (fixture-claude)', write: async () => { throw new Error('the fixture claims no run'); } };
 
 /** These turns claim no run, so no step reads or installs a skill through skill-sync's service. */
 const noSkillSyncService = async (): Promise<Response> => { throw new Error('the fixture has no skill-sync service'); };
@@ -326,7 +327,7 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     const turn: unknown = JSON.parse(reported);
     const answer = { written: { text: 'answered on .claude', spend: {
       model: 'Claude-2 (claude-opus-5-5)', inputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 4, outputTokens: 6, costUsd: 0.01,
-    } } };
+    }, maybeUsage: { _id: 'Option', _tag: 'None' } } };
     expect(turn).toEqual({ runsOn: 'Claude-1 (claude-opus-5-5), Claude-2 (claude-opus-5-5)', first: answer, second: answer });
     // The first account was asked first, and once: its refusal's reset keeps it skipped until then.
     const calls = readFileSync(join(home, 'calls'), 'utf8').split('\n').filter((line) => / (first|second)$/.test(line));
@@ -349,7 +350,7 @@ test.each([
       deployment: new URL('https://fixture.convex.cloud'), worker: 'new-worker', token: async () => 'fixture',
       cacheRoot: home, skillSync: noSkillSyncService, writer: unusedWriter,
       *modelOffers() { return []; },
-      jev: { apiKey: () => '', model: 'fixture-jev' },
+      jev: { apiKey: () => '', model: 'fixture-jev', maybeConnector: Option.none() },
       filesForRun: () => { throw new Error('an incompatible worker must never claim a run'); },
       request: (async (...[, init]: Parameters<typeof fetch>) => {
         const body = JSON.parse(String(init?.body));

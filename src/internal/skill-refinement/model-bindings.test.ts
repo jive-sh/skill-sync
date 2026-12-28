@@ -58,7 +58,7 @@ test('local execution and worker offers follow the declared order, even with ide
   expect(report['checking']).toMatchObject({ active: 0, choices: [{ connector: 'TypeSafe', windows: [] }] });
   const first = await Effect.runPromise(Effect.gen(() => writers.writer.write(call)));
   expect(first.spend.tool).toBe(offered[0]!.connector);
-  const selected = managed.forChoice!(offered[1]!)!;
+  const selected = Option.getOrThrow(managed.selectionFor(offered[1]!));
   const answer = await Effect.runPromise(selected.run(backend => Effect.gen(() => backend.write(call))));
   expect(answer.spend.model).toBe('Claude-2 (claude-opus-5-5)');
   expect(calls).toEqual([claude.account, second.account]);
@@ -77,9 +77,9 @@ test('a missing CLI, signed-out account or mismatched binding cannot take anothe
   expect((await offers()).map(entry => entry.resource)).toEqual(['writer2', 'jev']);
   expect((await models.report())['drafting']?.active).toBe(1);
   const exact = { resource: 'writer2', model: claude.model, connector: 'Claude-2' };
-  expect(managed.forChoice!(exact)).toBeDefined();
+  expect(Option.isSome(managed.selectionFor(exact))).toBe(true);
   for (const change of [{ model: 'other' }, { connector: 'Claude-1' }, { resource: 'writer3' }]) {
-    expect(managed.forChoice!({ ...exact, ...change })).toBeUndefined();
+    expect(Option.isNone(managed.selectionFor({ ...exact, ...change }))).toBe(true);
   }
   expect((await writers.available()).map(b => b.tool)).toEqual(['Claude-2']);
   expect(fixture([{ ...claude, resource: 'writer1' }, { ...claude, resource: 'writer1' }]).writers.backends).toEqual([]);
@@ -93,7 +93,7 @@ test('a missing CLI, signed-out account or mismatched binding cannot take anothe
 test('a reused managed selection rechecks the binding on each write and conceals a changed account', async () => {
   const { calls, offers, writers, managed } = fixture([claude, codex]);
   const choice = (await offers())[0]!;
-  const selected = managed.forChoice!(choice)!;
+  const selected = Option.getOrThrow(managed.selectionFor(choice));
   const pair = selected.run(backend => Effect.gen(function* () {
     yield* backend.write(call);
     Object.assign(writers.backends[0]!, { tool: '/private/replaced' });
@@ -108,7 +108,7 @@ test('a reused managed selection rechecks the binding on each write and conceals
 test('a managed refusal blocks that account for local work without switching accounts inside the claim', async () => {
   const { calls, offers, writers, managed, models } = fixture([claude, codex], { refuse: claude.account });
   const choice = (await offers())[0]!;
-  const selected = managed.forChoice!(choice)!;
+  const selected = Option.getOrThrow(managed.selectionFor(choice));
   const write = () => selected.run(backend => Effect.gen(() => backend.write(call)));
   const failure = await Effect.runPromise(Effect.flip(write()));
   expect(failure).toMatchObject({ service: choice.connector, retryAt: Option.some(Date.parse('2099-01-01T00:00:00Z')) });
@@ -262,9 +262,9 @@ test('each group orders the same bound accounts independently, including resourc
   expect(await Promise.all(['drafting', 'judging', 'reviewing'].map(pick))).toEqual(['Claude-2', 'Codex-4', 'Studio North']);
   expect((await offers()).map(choice => choice.connector)).toEqual(['Studio North', 'Claude-2', 'Codex-4', 'TypeSafe']);
   expect((await models.report())['drafting']?.choices[0]?.connector).toBe('Studio North');
-  expect(managed.forChoice!({ ...first, connector: 'Studio North' })).toBeDefined();
-  expect(managed.forChoice!({ ...second, connector: 'Studio North' })).toBeUndefined();
-  expect(managed.forChoice!({ ...first, connector: 'Claude-1' })).toBeUndefined();
+  expect(Option.isSome(managed.selectionFor({ ...first, connector: 'Studio North' }))).toBe(true);
+  expect(Option.isNone(managed.selectionFor({ ...second, connector: 'Studio North' }))).toBe(true);
+  expect(Option.isNone(managed.selectionFor({ ...first, connector: 'Claude-1' }))).toBe(true);
   expect(JSON.stringify(await offers())).not.toContain('/private');
 });
 
@@ -285,7 +285,7 @@ test('an expired eligibility reading is checked between writes even within one m
       : { available: true, validUntil: 0 },
   });
   const choice = (await offers())[0]!;
-  const selected = managed.forChoice!(choice)!;
+  const selected = Option.getOrThrow(managed.selectionFor(choice));
   const result = selected.run(backend => Effect.gen(function* () {
     yield* backend.write(call);
     signedIn = false;

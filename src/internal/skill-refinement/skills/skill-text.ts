@@ -4,15 +4,15 @@
  * to every machine; this module reads skill-sync's synced list (`SyncedSkills`) before an install and after it, and puts a
  * skill a change creates on that list through skill-sync's own `add` (`AddToSynced`).
  */
-import { Context, Duration, Effect, Layer } from 'effect';
+import { Context, Duration, Effect, Layer, Option } from 'effect';
 import { refinement } from 'skill-sync-managed-runtime';
 import type { ListedSkill } from '../../wire';
 import fs from 'node:fs';
 import path from 'node:path';
 
 export const {
-  applyChange, applyEdits, lineBudgetOf, sentencesRemovedBy, pointedSections, sectionsOf, sentencesRemoved,
-  sentencesInSeveralSkills, shaOf, totalWords, words, SkillFilesError, SkillChangedError, syncedEditOf,
+  applyChange, applyEdits, findLineBudget, sentencesRemovedBy, pointedSections, sectionsOf, sentencesRemoved,
+  sentencesInSeveralSkills, shaOf, totalWords, words, SkillFilesError, SkillChangedError, findSyncedEdit,
 } = refinement.skillText;
 type SkillSection = refinement.skillText.SkillSection;
 type SkillText = refinement.skillText.SkillText;
@@ -46,7 +46,9 @@ class SkillFolder implements ISkillFiles {
 
   private *syncedEdit(skill: string): Effect.fn.Return<SyncedEdit | null, SkillFilesError> {
     const skills = yield* Effect.tryPromise({ try: this.syncedSkills, catch: (e) => new SkillFilesError({ reason: `the synced list could not be read: ${e instanceof Error ? e.message : String(e)}` }) });
-    return syncedEditOf(skills, skill);
+    const listed = skills.map(({ name, files, editedAt, editedBy }) =>
+      ({ name, files, maybeEdit: Option.all({ at: Option.fromNullOr(editedAt), by: Option.fromNullOr(editedBy) }) }));
+    return Option.getOrNull(findSyncedEdit(listed, skill));
   }
 
   *sections(): Effect.fn.Return<ReadonlyArray<SkillSection>, SkillFilesError> {
@@ -109,13 +111,15 @@ class SkillFolder implements ISkillFiles {
     const dir = path.join(this.root, input.primary);
     const skillFile = (skill: string) => path.join(this.root, skill, 'SKILL.md');
     const historyFile = path.join(dir, 'history.md');
-    const exampleFile = input.example === undefined ? null : path.join(dir, 'examples', input.example.name);
-    const caseFile = input.evalCase === undefined ? null : path.join(this.root, 'agentic-collaboration', 'evals', 'cases', input.evalCase.file);
+    const example = Option.getOrUndefined(input.maybeExample);
+    const evalCase = Option.getOrUndefined(input.maybeEvalCase);
+    const exampleFile = example === undefined ? null : path.join(dir, 'examples', example.name);
+    const caseFile = evalCase === undefined ? null : path.join(this.root, 'agentic-collaboration', 'evals', 'cases', evalCase.file);
     /** A file this change writes may already hold what it writes, from an earlier try of the same install; any other content is not its own. */
     const holdsOther = (file: string, text: string) => fs.existsSync(file) && fs.readFileSync(file, 'utf8') !== text;
     yield* attempt('the change could not be written', () => {
-      if (exampleFile !== null && holdsOther(exampleFile, input.example!.text)) throw new Error(`example ${input.example!.name} already exists`);
-      if (caseFile !== null && holdsOther(caseFile, input.evalCase!.json)) throw new Error(`A/B case ${input.evalCase!.file} already exists`);
+      if (exampleFile !== null && holdsOther(exampleFile, example!.text)) throw new Error(`example ${example!.name} already exists`);
+      if (caseFile !== null && holdsOther(caseFile, evalCase!.json)) throw new Error(`A/B case ${evalCase!.file} already exists`);
       for (const c of input.created) if (holdsOther(skillFile(c.skill), c.text) || (fs.existsSync(path.join(this.root, c.skill)) && !fs.existsSync(skillFile(c.skill)))) throw new Error(`skill ${c.skill} already exists`);
     });
     // A new skill first, and on the synced list, so a rule this change moves into it is synced before it leaves its old home.
@@ -150,24 +154,24 @@ class SkillFolder implements ISkillFiles {
       }
       if (exampleFile !== null) {
         fs.mkdirSync(path.dirname(exampleFile), { recursive: true });
-        fs.writeFileSync(exampleFile, input.example!.text);
+        fs.writeFileSync(exampleFile, example!.text);
       }
-      if (caseFile !== null) fs.writeFileSync(caseFile, input.evalCase!.json);
+      if (caseFile !== null) fs.writeFileSync(caseFile, evalCase!.json);
       for (const e of input.examples) {
         const file = path.join(this.root, e.skill, 'examples', e.name);
-        if (e.text === null) fs.rmSync(file, { force: true });
+        if (Option.isNone(e.text)) fs.rmSync(file, { force: true });
         else {
           fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(file, e.text);
+          fs.writeFileSync(file, e.text.value);
         }
       }
       for (const d of input.deleted) fs.rmSync(path.join(this.root, d.skill), { recursive: true, force: true });
     });
     return {
       skills: [
-        ...input.edited.map((e) => ({ skill: e.skill, beforeSha: e.onSha, afterSha: shaOf(e.newText), wordsBefore: words(before.get(e.skill)!.text), wordsAfter: words(e.newText), created: false })),
-        ...input.created.map((c) => ({ skill: c.skill, beforeSha: null, afterSha: shaOf(c.text), wordsBefore: 0, wordsAfter: words(c.text), created: true })),
-        ...input.deleted.map((d) => ({ skill: d.skill, beforeSha: d.onSha, afterSha: null, wordsBefore: words(before.get(d.skill)!.text), wordsAfter: 0, created: false })),
+        ...input.edited.map((e) => ({ skill: e.skill, maybeBeforeSha: Option.some(e.onSha), maybeAfterSha: Option.some(shaOf(e.newText)), wordsBefore: words(before.get(e.skill)!.text), wordsAfter: words(e.newText), created: false })),
+        ...input.created.map((c) => ({ skill: c.skill, maybeBeforeSha: Option.none(), maybeAfterSha: Option.some(shaOf(c.text)), wordsBefore: 0, wordsAfter: words(c.text), created: true })),
+        ...input.deleted.map((d) => ({ skill: d.skill, maybeBeforeSha: Option.some(d.onSha), maybeAfterSha: Option.none(), wordsBefore: words(before.get(d.skill)!.text), wordsAfter: 0, created: false })),
       ],
       files: [
         ...input.edited.map((e) => skillFile(e.skill)), ...input.created.map((c) => skillFile(c.skill)), ...input.deleted.map((d) => path.join(this.root, d.skill)), historyFile,

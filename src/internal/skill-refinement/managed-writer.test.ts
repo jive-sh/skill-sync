@@ -45,7 +45,7 @@ test('the first subscription in the order answers, and the answer names the subs
   expect(writer.runsOn).toBe('the order');
   expect(await writer.write(request)).toEqual({ written: { text: 'claude:.claude-alex', spend: {
     model: 'claude:.claude-alex (fixture-model)', inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01,
-  } } });
+  }, maybeUsage: Option.none() } });
   expect(second.calls()).toBe(0);
 });
 
@@ -72,18 +72,18 @@ test('with no subscription free, the runner is told so and when the first stated
   expect(answer.unavailable.service).toBe('writer');
   expect(answer.unavailable.reason).toContain('claude:.claude-alex You\'ve hit your weekly limit');
   expect(answer.unavailable.reason).toContain('codex:.codex You\'ve hit your weekly limit');
-  expect(answer.unavailable.retryAt).toBe(Date.parse('2026-12-01T21:00:00Z'));
+  expect(answer.unavailable.maybeRetryAt).toEqual(Option.some(Date.parse('2026-12-01T21:00:00Z')));
 });
 
 test('a refusal that states no reset leaves the time to the platform', async () => {
   const only = subscription({ tool: 'claude:.claude-alex', fails: () => 'overload' });
-  expect(await managed([only.backend]).writer.write(request)).toMatchObject({ unavailable: { retryAt: null } });
+  expect(await managed([only.backend]).writer.write(request)).toMatchObject({ unavailable: { maybeRetryAt: Option.none() } });
 });
 
 test("a failure of the call's own is the step's, and the next subscription is not tried", async () => {
   const first = subscription({ tool: 'claude:.claude-alex', fails: () => 'own' });
   const second = subscription({ tool: 'codex:.codex' });
-  expect(await managed([first.backend, second.backend]).writer.write(request)).toEqual({ failed: 'claude:.claude-alex failed: the request was malformed' });
+  expect(await managed([first.backend, second.backend]).writer.write(request)).toEqual({ failed: 'the writer failed to write' });
   expect(second.calls()).toBe(0);
 });
 
@@ -92,7 +92,7 @@ test('the managed comparison retries the whole pair on the next subscription aft
   const first = subscription({ tool: 'primary', fails: () => ++calls === 2 ? 'limit' : null });
   const second = subscription({ tool: 'alternate' });
   const { writer } = managed([first.backend, second.backend]);
-  const comparison = writer.selection!.run((backend) => Effect.gen(function* () {
+  const comparison = Option.getOrThrow(writer.maybeSelection).run((backend) => Effect.gen(function* () {
     const current = yield* backend.write(request);
     const candidate = yield* backend.write(request);
     return [current.spend.model, candidate.spend.model];
@@ -107,7 +107,7 @@ test('the managed comparison retries the whole pair on the next subscription aft
 test('the managed comparison reports the earliest reset when every subscription refuses', async () => {
   const first = subscription({ tool: 'primary', fails: () => 'limit' });
   const { writer } = managed([first.backend]);
-  const compare = writer.selection!.run((backend) => Effect.gen(() => backend.write(request)));
+  const compare = Option.getOrThrow(writer.maybeSelection).run((backend) => Effect.gen(() => backend.write(request)));
   const failure = await Effect.runPromise(Effect.flip(compare));
   expect(failure).toMatchObject({
     _tag: 'OutsideServiceUnavailable', service: 'writer', retryAt: Option.some(utc('2026-12-01T21:00:00Z') * 1000),
@@ -118,7 +118,7 @@ test('a managed judge below the calibration bar tries another subscription', asy
   const first = subscription({ tool: 'primary' });
   const second = subscription({ tool: 'alternate' });
   const { writer } = managed([first.backend, second.backend]);
-  const judged = writer.selection!.run((backend) => backend.tool === 'primary'
+  const judged = Option.getOrThrow(writer.maybeSelection).run((backend) => backend.tool === 'primary'
     ? Effect.fail({ _tag: 'OutsideServiceUnavailable', service: backend.tool, reason: 'below the action judge baseline', retryAt: Option.none() })
     : Effect.succeed(backend.tool));
   expect(await Effect.runPromise(judged)).toBe('alternate');

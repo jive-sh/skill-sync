@@ -2,7 +2,7 @@ import { isMadeOfWorkflows, queueOrder, RUN_ENDS, type WorkflowDeclaration, type
 import { Effect, pipe } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import {
-  activityRuntime, type ActivityAttempt, type ActivityCompletion, type ActivityHistory, type ActivityRuntime,
+  finishedActivityRuntime, type ActivityAttempt, type ActivityCompletion, type ActivityHistory, type ActivityRuntime,
   type ActivityWorkflow,
 } from 'skill-sync-managed-runtime/activity';
 import { openToRead } from './database';
@@ -164,13 +164,13 @@ interface Source {
   readonly asOf: number;
 }
 
-const unavailableRuntime = (workflow: ActivityWorkflow, asOf: number) => activityRuntime({
+const unavailableRuntime = (workflow: ActivityWorkflow, asOf: number) => finishedActivityRuntime({
   workflow, asOf, attempts: null, completions: null, running: null, queued: null,
-}, { metrics: 'finished' });
+}, { localCounts: 'available' });
 
 /** The store keeps no trigger ID for a step with multiple inputs, and no record for an edge into an end. */
 export function localRuntime(data: ActivityHistory): ActivityRuntime {
-  const runtime = activityRuntime(data, { metrics: 'finished' });
+  const runtime = finishedActivityRuntime(data, { localCounts: 'available' });
   const { workflow, asOf } = data;
   const unavailable = unavailableRuntime(workflow, asOf);
   const unknown = new Set<string>();

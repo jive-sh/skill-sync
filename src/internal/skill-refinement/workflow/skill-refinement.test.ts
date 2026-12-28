@@ -10,14 +10,14 @@ import path from 'node:path';
 import { Jev, type IJev } from '../../jev/interface';
 import { Writer, WriterError, type IWriter, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
-import { SkillFilesLive } from '../skills/skill-text';
+import { SkillFiles, SkillFilesLive } from '../skills/skill-text';
 import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { workflowDirectory } from '../../workflows';
 import { makeService } from '../service';
 import { refinementWriters } from '../model-bindings';
 import { AgentStep, SET_WORKFLOW_RUNS_SQL, RUN_STARTS, RUN_ENDS, A_STEP_FAILS } from '@jive-sh/workflow-platform';
 import { refinement, skillRefinement } from 'skill-sync-managed-runtime';
-import { chanceOfGain, chooseExamples, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
+import { chanceOfGain, chooseExamples, type Chosen, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
 import { CONSOLIDATION } from './consolidation';
 
@@ -248,8 +248,8 @@ test('a candidate that passes fewer of a case\'s replies than the current text n
     { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank({ judged }).winner).toBeNull();
-  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: ['case-35'] });
+  expect(rank({ judged, wordsAfter: new Map() }).winner).toEqual(Option.none());
+  expect(rank({ judged, wordsAfter: new Map() }).versions[1]).toMatchObject({ losesTo: ['case-35'] });
 });
 
 test('a win says how often chance alone gives a gain that size', () => {
@@ -261,7 +261,7 @@ test('a win says how often chance alone gives a gain that size', () => {
     { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank({ judged }).why).toContain('replies 2 of 2 against 0 of 2, a gain chance gives 17% of the time');
+  expect(rank({ judged, wordsAfter: new Map() }).why).toContain('replies 2 of 2 against 0 of 2, a gain chance gives 17% of the time');
 });
 
 test('a judge that agrees with him less often than the Opus judge ends the run before any model call', async () => {
@@ -294,17 +294,20 @@ test('a judge that agrees with him less often than the Opus judge ends the run b
   void service.runtime.dispose();
 }, 60_000);
 
+/** What a case may leave out. */
+const NO_FIELDS = { feedbackItem: Option.none(), kind: Option.none(), intended: Option.none(), action: Option.none(), section: Option.none() };
+
 test("the action judge grades only the point his reaction is about, never the rest of the task", () => {
-  const prompt = actionJudgePrompt({ id: 'c', kind: 'action', his_question: 'Fix the passkey hole, with tests.', original_reply: 'Locked creation to Alex.', his_reaction: 'anyone can create an organization', action: { state_before: [], wanted: 'Organization creation stays open to every account.', went_wrong: 'Creation was locked to one account.' } }, 'PLAN: ... REPLY: ...');
+  const prompt = actionJudgePrompt({ ...NO_FIELDS, id: 'c', kind: Option.some('action'), his_question: 'Fix the passkey hole, with tests.', original_reply: 'Locked creation to Alex.', his_reaction: 'anyone can create an organization', action: Option.some({ state_before: [], wanted: 'Organization creation stays open to every account.', went_wrong: 'Creation was locked to one account.' }) }, 'PLAN: ... REPLY: ...');
   expect(prompt).toContain('Grade only the point his reaction is about');
   expect(prompt).toContain('how complete the code or tests are');
 });
 
 test('the judge goes by case kind: an action case to the Opus judge, any other to Jev', () => {
-  const base = { his_question: 'q', original_reply: 'r', his_reaction: 'x' };
-  expect(judgeOf({ id: 'a', kind: 'action', ...base })).toBe('opus');
-  expect(judgeOf({ id: 'b', ...base })).toBe('jev');
-  expect(judgeOf({ id: 'c', kind: 'good', ...base })).toBe('jev');
+  const base = { ...NO_FIELDS, his_question: 'q', original_reply: 'r', his_reaction: 'x' };
+  expect(judgeOf({ ...base, id: 'a', kind: Option.some('action') })).toBe('opus');
+  expect(judgeOf({ ...base, id: 'b' })).toBe('jev');
+  expect(judgeOf({ ...base, id: 'c', kind: Option.some('good') })).toBe('jev');
 });
 
 test('a candidate that fails a case the current text passes never wins', () => {
@@ -314,8 +317,8 @@ test('a candidate that fails a case the current text passes never wins', () => {
     { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank({ judged }).winner).toBeNull();
-  expect(rank({ judged }).versions[1]).toMatchObject({ losesTo: ['case-01'] });
+  expect(rank({ judged, wordsAfter: new Map() }).winner).toEqual(Option.none());
+  expect(rank({ judged, wordsAfter: new Map() }).versions[1]).toMatchObject({ losesTo: ['case-01'] });
 });
 
 test("a candidate that does not pass the item's own case never wins", () => {
@@ -323,7 +326,7 @@ test("a candidate that does not pass the item's own case never wins", () => {
     { caseId: 'this item (x)', version: 0, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 0, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.2, pass: false },
   ];
-  expect(rank({ judged }).winner).toBeNull();
+  expect(rank({ judged, wordsAfter: new Map() }).winner).toEqual(Option.none());
 });
 
 test("a candidate that passes the item's own case wins although the current skill fails it, which every feedback item's current skill does", () => {
@@ -331,7 +334,7 @@ test("a candidate that passes the item's own case wins although the current skil
     { caseId: 'this item (x)', version: 0, score: 0.1, pass: false }, { caseId: 'this item (x)', version: 0, score: 0.1, pass: false },
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
   ];
-  expect(rank({ judged }).winner).toBe(1);
+  expect(rank({ judged, wordsAfter: new Map() }).winner).toEqual(Option.some(1));
 });
 
 test('an item whose current skill fails its own case installs the candidate that passes it, in the same run', async () => {
@@ -555,17 +558,17 @@ test('an item that ends without an install waits while its inputs stand, and run
 }, 150_000);
 
 test("Draft is told the skill's line budget when the skill states a cap, and nothing about one otherwise", () => {
-  const input = { itemText: 'item', section: 's', sectionConfidence: 0.5, kind: 'new', notes: '', examples: [], skill: 'jive' };
+  const input = { itemText: 'item', section: 's', sectionConfidence: 0.5, kind: 'new', notes: '', examples: [], skill: 'jive', maybeSkills: Option.none() };
   const capped = `${Array.from({ length: 199 }, (_, i) => `line ${i}`).join('\n')}\n- **Cap: 200 lines.** Compact by re-checking each rule.\n`;
   expect(draftPrompt({ ...input, skillText: capped })).toContain('The skill has 200 lines and states its own cap of 200, so it has no room for a line more.');
   expect(draftPrompt({ ...input, skillText: '## A\n- rule\n' })).not.toContain('cap of');
-  const revised = reviseDraftPrompt({ ...input, skillText: capped, evalCase: { his_question: 'q', original_reply: 'r', his_reaction: 'x', state_before: [], wanted: 'w', went_wrong: 'g' }, tried: [{ summary: 'one', why: 'the skill would have 203 lines, over its own cap of 200' }], whyNoneWon: 'none applied' });
+  const revised = reviseDraftPrompt({ ...input, skillText: capped, evalCase: { his_question: 'q', original_reply: 'r', his_reaction: 'x', state_before: [], wanted: 'w', went_wrong: 'g' }, tried: [{ summary: 'one', why: 'the skill would have 203 lines, over its own cap of 200', rejected: Option.none() }], whyNoneWon: 'none applied' });
   expect(revised).toContain('over its own cap of 200');
   expect(revised).toContain('cap of 200, so it has no room');
 });
 
 test('Draft makes the feedback case answerable by the tool-free A/B writer', () => {
-  const prompted = draftPrompt({ itemText: 'The decision reply lacked a link to the existing proposal.', section: 'Options', sectionConfidence: 0.9, kind: 'repeat', notes: '', examples: [], skill: 'senior-swe', skillText: '- Link to the proposal.' });
+  const prompted = draftPrompt({ itemText: 'The decision reply lacked a link to the existing proposal.', section: 'Options', sectionConfidence: 0.9, kind: 'repeat', notes: '', examples: [], skill: 'senior-swe', skillText: '- Link to the proposal.', maybeSkills: Option.none() });
   expect(prompted).toContain('the replay writer sees only his_question and state_before and has no tools');
   expect(prompted).toContain('include any earlier requirements still in force and the concrete facts, figures or links it will need');
   expect(prompted).toContain('If the handoff lacks a necessary detail, use a clearly hypothetical fixture');
@@ -574,7 +577,7 @@ test('Draft makes the feedback case answerable by the tool-free A/B writer', () 
   expect(prompted).toContain('Write wanted as only what his reaction asks for');
 
   const proposal = 'https://proposals.example/initial-compute';
-  const replay = writerPrompt({ id: 'this item', kind: 'action', his_question: 'Put the compute decision to me.', original_reply: 'I recommended an option with no link.', his_reaction: 'Link the proposal.', action: { state_before: [`The comparison is at ${proposal}.`], wanted: 'Include the link when asking for a decision.', went_wrong: 'The proposal was not linked.' } });
+  const replay = writerPrompt({ ...NO_FIELDS, id: 'this item', kind: Option.some('action'), his_question: 'Put the compute decision to me.', original_reply: 'I recommended an option with no link.', his_reaction: 'Link the proposal.', action: Option.some({ state_before: [`The comparison is at ${proposal}.`], wanted: 'Include the link when asking for a decision.', went_wrong: 'The proposal was not linked.' }) });
   expect(replay).toContain(proposal);
   expect(replay).not.toContain('Include the link when asking for a decision.');
 });
@@ -1050,10 +1053,10 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
 test('a later Draft round sees every rule a candidate was refused for deleting, whole, with what keeps each', () => {
   const rules = Array.from({ length: 9 }, (_, i) => `Rule ${i + 1} requires the agent to do thing ${i + 1}`);
   const prompt = reviseDraftPrompt({
-    itemText: 'item', section: 's', sectionConfidence: 1, kind: 'new', notes: '', examples: [], skill: 'agentic-collaboration', skillText: 'text',
+    itemText: 'item', section: 's', sectionConfidence: 1, kind: 'new', notes: '', examples: [], skill: 'agentic-collaboration', skillText: 'text', maybeSkills: Option.none(),
     evalCase: { his_question: 'q', original_reply: 'r', his_reaction: 'x', state_before: [], wanted: 'w', went_wrong: 'g' },
     tried: [{ summary: 'moves blockers to the doc', why: `it deletes a rule no synced skill states after it, which needs his yes: "${rules[0]}" and 8 more`,
-      rejected: rules.map((removed, i) => (i === 0 ? { removed, contradictedBy: 'only put blockers in the doc' } : { removed })) }],
+      rejected: Option.some(rules.map((removed, i) => ({ removed, contradictedBy: i === 0 ? Option.some('only put blockers in the doc') : Option.none() }))) }],
     whyNoneWon: 'none applied',
   });
   for (const rule of rules) expect(prompt).toContain(`"${rule}"`);
@@ -1076,7 +1079,8 @@ const chooseOn = async (folders: WorkflowFolders, section: string) => {
     },
   };
   const chosen = await Effect.runPromise(pipe(
-    chooseExamples({ sections: [section], casesFolder: path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases') }),
+    // The daemon's own Jev answers for the package's: both have the same key.
+    chooseExamples({ sections: [section], casesFolder: path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases') }) as Effect.Effect<Chosen, unknown, Jev | AgentStep | SkillFiles>,
     Effect.provideService(Jev, countingJev),
     Effect.provideService(AgentStep, { usage: () => {}, report: () => {}, touched: () => {}, model: 'jev-latest', waiting: () => {} }),
     Effect.provide(SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
@@ -1100,7 +1104,7 @@ test('Choose examples asks Jev nothing for a case whose recorded section still e
   fs.writeFileSync(skillFile(folders), fs.readFileSync(skillFile(folders), 'utf8').replace(RULE, `${BETTER}\n- Lead with the answer.`).replace('- Test before installing.', '- Test every change before installing it.'));
   const { chosen, asked } = await chooseOn(folders, 'agentic-collaboration § 2. Replies');
   expect(asked).toEqual([]);
-  expect(chosen).toMatchObject({ cases: ['case-01', 'good-01'], considered: 3, placed: 0 });
+  expect(chosen).toMatchObject({ cases: ['case-01', 'good-01'], considered: 3, placed: Option.some(0) });
 });
 
 test("Choose examples asks Jev again for a case whose recorded section was renamed, writes the answer into the case, and asks no other case", async () => {
@@ -1112,7 +1116,7 @@ test("Choose examples asks Jev again for a case whose recorded section was renam
   const { chosen, asked } = await chooseOn(folders, 'agentic-collaboration § 2. Answers');
   // Two cases, each asked which skill and then which of its sections.
   expect(asked).toEqual(['skill', 'section', 'skill', 'section']);
-  expect(chosen).toMatchObject({ cases: ['case-01', 'good-01'], considered: 3, placed: 2 });
+  expect(chosen).toMatchObject({ cases: ['case-01', 'good-01'], considered: 3, placed: Option.some(2) });
   const recorded = JSON.parse(fs.readFileSync(path.join(casesOf(folders), 'case-01.json'), 'utf8')) as Record<string, unknown>;
   expect(recorded).toMatchObject({ id: 'case-01', his_question: 'status?', section: { skill: 'agentic-collaboration', label: 'agentic-collaboration § 2. Answers', by: 'Choose examples', confidence: 0.25 } });
   // The case file is all that changed: no other file, and nothing half written, is left beside it.
@@ -1128,7 +1132,7 @@ test('a section one machine placed a case in is read by another machine from the
   fs.cpSync(casesOf(first), casesOf(second), { recursive: true });
   const { chosen, asked } = await chooseOn(second, 'agentic-collaboration § 2. Replies');
   expect(asked).toEqual([]);
-  expect(chosen).toMatchObject({ cases: placedHere.chosen.cases, considered: 3, placed: 0 });
+  expect(chosen).toMatchObject({ cases: placedHere.chosen.cases, considered: 3, placed: Option.some(0) });
   expect(fs.readdirSync(second.local).includes('case-sections')).toBe(false);
 });
 
@@ -1282,8 +1286,8 @@ test('of candidates that pass the same cases, the one leaving the skills shortes
     { caseId: 'this item (x)', version: 1, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 1, score: 0.9, pass: true },
     { caseId: 'this item (x)', version: 2, score: 0.9, pass: true }, { caseId: 'this item (x)', version: 2, score: 0.9, pass: true },
   ];
-  expect(rank({ judged, wordsAfter: new Map([[1, 500], [2, 480]]) }).winner).toBe(2);
-  expect(rank({ judged, wordsAfter: new Map([[1, 470], [2, 480]]) }).winner).toBe(1);
+  expect(rank({ judged, wordsAfter: new Map([[1, 500], [2, 480]]) }).winner).toEqual(Option.some(2));
+  expect(rank({ judged, wordsAfter: new Map([[1, 470], [2, 480]]) }).winner).toEqual(Option.some(1));
 });
 
 test('a local run can replay records from before per-skill hashes, section tracking and reply reuse', () => {
@@ -1291,7 +1295,8 @@ test('a local run can replay records from before per-skill hashes, section track
     candidates: [{ summary: 'Edit one rule', applies: true, why: 'applies' }] };
   const chosen = { cases: ['case-01'], considered: 1 };
   const replies = { file: 'ab.json', replies: 4, costUsd: 0 };
-  expect(Schema.decodeUnknownSync(refinement.steps.DRAFT.success)(draft)).toEqual(draft);
-  expect(Schema.decodeUnknownSync(refinement.steps.CHOOSE.success)(chosen)).toEqual(chosen);
-  expect(Schema.decodeUnknownSync(refinement.steps.AB.success)(replies)).toEqual(replies);
+  const reread = <A, I>(schema: Schema.Codec<A, I>, value: unknown) => Schema.encodeSync(schema)(Schema.decodeUnknownSync(schema)(value));
+  expect(reread(refinement.steps.DRAFT.success, draft)).toEqual(draft);
+  expect(reread(refinement.steps.CHOOSE.success, chosen)).toEqual(chosen);
+  expect(reread(refinement.steps.AB.success, replies)).toEqual(replies);
 });

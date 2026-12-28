@@ -31,7 +31,7 @@ import { Effect, Option, Result, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { jsonIn, Writer } from '../writer/interface';
-import { readCases } from '../evals/cases';
+import { encodeCase, readCases } from '../evals/cases';
 import { evalCasesFolder, retiredCasesFolder, runFolder, type WorkflowFolders } from '../paths';
 import { sentencesInSeveralSkills, shaOf, SkillFiles, skillsTextSha, totalWords } from '../skills/skill-text';
 import {
@@ -63,6 +63,8 @@ const KIND_ORDER: ReadonlyArray<Finding['kind']> = ['contradiction', 'overlap', 
 const Reviewed = Schema.Struct({ findings: Schema.Array(Finding), wordsBefore: Schema.Finite, file: Schema.String, costUsd: Schema.Finite });
 const DraftedFinding = Schema.Struct({ ...Drafted.fields, forAlex: Schema.optionalKey(Schema.String) });
 type DraftedFinding = typeof DraftedFinding.Type;
+/** What Draft change reads of the writer's answer. */
+const FindingDraft = Schema.Struct({ candidates: Schema.Array(Candidate), history: Schema.String, for_alex: Schema.optionalKey(Schema.NullOr(Schema.String)) });
 /** What became of a finding: installed, left for Alex, or tried with no change installed ('not reached' is in records of runs before 0.23.0). */
 export const FindingOutcome = Schema.Struct({
   finding: Finding,
@@ -185,7 +187,7 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     for (const [skill, names] of now.examples) {
       for (const name of names) examples.push({ skill, name, title: (yield* files.exampleText({ skill, name })).split('\n').find((l) => l.trim() !== '')?.replace(/^#+\s*/, '').slice(0, 160) ?? '' });
     }
-    const cases = (yield* readCases(evalCasesFolder(deps.folders))).map((c) => ({ id: c.id, gist: `${c.his_reaction.replace(/\s+/g, ' ').slice(0, 160)}${c.section === undefined ? '' : ` (${c.section.label})`}` }));
+    const cases = (yield* readCases(evalCasesFolder(deps.folders))).map((c) => ({ id: c.id, gist: `${c.his_reaction.replace(/\s+/g, ' ').slice(0, 160)}${Option.match(c.section, { onNone: () => '', onSome: ({ label }) => ` (${label})` })}` }));
     const howToChange = (yield* files.skillText(OWNING_SKILL)).text;
     const written = yield* writeWithSpend(writer, 'review', {
       system: deps.system(howToChange),
@@ -207,7 +209,7 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     // The example files and cases the finding names, whole, so a merge of them can be written.
     const extraExamples: string[] = [];
     for (const [skill, names] of now.examples) for (const name of names) if (quoted.includes(name) || input.finding.what.includes(name)) extraExamples.push(`Example ${skill}/examples/${name}:\n${yield* files.exampleText({ skill, name })}`);
-    const extraCases = (yield* readCases(evalCasesFolder(deps.folders))).filter((c) => new RegExp(`\\b${c.id}\\b`).test(`${quoted}\n${input.finding.what}`)).map((c) => `Case ${c.id}:\n${JSON.stringify(c, null, 1)}`);
+    const extraCases = (yield* readCases(evalCasesFolder(deps.folders))).filter((c) => new RegExp(`\\b${c.id}\\b`).test(`${quoted}\n${input.finding.what}`)).map((c) => `Case ${c.id}:\n${JSON.stringify(encodeCase(c), null, 1)}`);
     const history = historyOf({ root: deps.folders.skills, skills: input.finding.skills.filter((s) => now.texts.has(s)) });
     const howToChange = (yield* files.skillText(OWNING_SKILL)).text;
     const written = yield* writeWithSpend(writer, `draft finding ${input.n}`, {
@@ -215,31 +217,35 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
       prompt: consolidationDraftPrompt({ finding: input.finding, skills: skillsContext({ now, first: input.finding.skills }), history, extra: [...extraExamples, ...extraCases].join('\n\n') }),
     });
     const reply = yield* Effect.mapError(
-      Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Struct({ candidates: Schema.Array(Candidate), history: Schema.String, for_alex: Schema.optionalKey(Schema.NullOr(Schema.String)) })))(jsonIn(written.text)),
+      Schema.decodeUnknownEffect(Schema.fromJsonString(FindingDraft))(jsonIn(written.text)),
       (e) => `the draft for finding ${input.n} was not the JSON asked for: ${e.message}`,
     );
     const file = path.join(runFolder(deps.folders, input.run), `draft-finding-${input.n}.json`);
     const on = shasOf(now);
     const base = { skill: primary, draftedOn: now.texts.get(primary)!.sha, on, file, costUsd: written.spend.costUsd };
+    const replied = Schema.encodeSync(FindingDraft)(reply);
+    const drafted = { ...base, on: Option.some(on) };
     if (typeof reply.for_alex === 'string' && reply.for_alex.trim() !== '') {
-      yield* writeJson(file, { ...reply, ...base, history: reply.history, raw: written.text, checks: [] });
-      return { ...base, candidates: [], forAlex: reply.for_alex } satisfies DraftedFinding;
+      yield* writeJson(file, { ...replied, ...base, history: reply.history, raw: written.text, checks: [] });
+      return { ...drafted, candidates: [], forAlex: reply.for_alex } satisfies DraftedFinding;
     }
     const candidates = yield* Effect.forEach(reply.candidates, (candidate) => Effect.map(
       checkCandidate({ now, primary, itemText: history, candidate, casesFolder: evalCasesFolder(deps.folders), mustShrink: true, mayDeleteRules: true }),
       (checked) => ({ summary: candidate.summary, ...checked }),
     ));
-    yield* writeJson(file, { ...reply, ...base, raw: written.text, history: reply.history, historyRead: history, checks: candidates });
-    return { ...base, candidates } satisfies DraftedFinding;
+    yield* writeJson(file, { ...replied, ...base, raw: written.text, history: reply.history, historyRead: history, checks: Schema.encodeSync(Drafted.fields.candidates)(candidates) });
+    return { ...drafted, candidates } satisfies DraftedFinding;
   });
 
   const install = (input: { readonly item: string; readonly drafted: DraftedFinding; readonly winner: number }) => Effect.gen(function* () {
-    const reply = yield* readJson<{ readonly candidates: ReadonlyArray<Candidate>; readonly history: string; readonly historyRead: string }>(input.drafted.file);
+    const reply = Schema.decodeUnknownSync(Schema.Struct({ ...FindingDraft.fields, historyRead: Schema.String }))(yield* readJson<unknown>(input.drafted.file));
     const winner = reply.candidates[input.winner - 1]!;
-    const deletesPrimary = (winner.deleted_skills ?? []).includes(input.drafted.skill);
+    const deletesPrimary = Option.exists(winner.deleted_skills, (deleted) => deleted.includes(input.drafted.skill));
     const installed = yield* installCandidate({
       primary: input.drafted.skill, historySkill: deletesPrimary ? OWNING_SKILL : input.drafted.skill,
-      draftedOn: input.drafted.on ?? {}, candidate: winner, authorizations: input.drafted.candidates[input.winner - 1]?.authorizations ?? [],
+      draftedOn: Option.getOrElse(input.drafted.on, () => ({})), candidate: winner,
+      authorizations: Option.getOrElse(input.drafted.candidates[input.winner - 1]!.authorizations, () => []),
+      maybeCheckpoint: Option.none(), maybeExample: Option.none(), maybeEvalCase: Option.none(),
       itemText: reply.historyRead, mustShrink: true, mayDeleteRules: true, history: reply.history,
       cases: { folder: evalCasesFolder(deps.folders), retiredFolder: retiredCasesFolder(deps.folders), by: input.item },
     });
@@ -265,12 +271,12 @@ export const defineSkillConsolidation = (deps: ConsolidationDeps) => {
     if (drafted.forAlex !== undefined) return { status: 'for Alex' as const, why: drafted.forAlex };
     const applying = drafted.candidates.flatMap((c, i) => (c.applies ? [{ version: i + 1, check: c }] : []));
     if (applying.length === 0) return { status: 'not installed' as const, why: `no candidate applies: ${drafted.candidates.map((c) => c.why).join('; ')}` };
-    const chosen: Chosen = yield* CHOOSE.run(chooseExamples({ sections: [...new Set(applying.flatMap((a) => a.check.sections ?? []))], casesFolder: evalCasesFolder(deps.folders) }), call);
-    const wordsAfter = new Map(applying.map((a) => [a.version, a.check.words?.after ?? Number.POSITIVE_INFINITY] as const));
+    const chosen: Chosen = yield* CHOOSE.run(chooseExamples({ sections: [...new Set(applying.flatMap((a) => Option.getOrElse(a.check.sections, () => [])))], casesFolder: evalCasesFolder(deps.folders) }), call);
+    const wordsAfter = new Map(applying.map((a) => [a.version, Option.match(a.check.words, { onNone: () => Number.POSITIVE_INFINITY, onSome: ({ after }) => after })] as const));
     // No case is owned by a section it rewrites: nothing can fail, and its gates (`checkCandidate`) are the test. The shortest installs.
     const winner = chosen.cases.length === 0
       ? [...applying].sort((a, b) => wordsAfter.get(a.version)! - wordsAfter.get(b.version)!)[0]!.version
-      : (yield* JUDGE.run(parts.judge({ run: input.run, replies: yield* AB.run(parts.ab({ run: input.run, drafted, cases: chosen.cases, ownCase: null, round: input.n, previous: null }), call), round: input.n, currentTextVerdicts: null, wordsAfter }), call)).winner;
+      : Option.getOrNull((yield* JUDGE.run(parts.judge({ run: input.run, replies: yield* AB.run(parts.ab({ run: input.run, drafted, cases: chosen.cases, maybeOwnCase: Option.none(), round: input.n, maybePrevious: Option.none() }), call), round: input.n, maybeCurrentTextVerdicts: Option.none(), wordsAfter }), call)).winner);
     if (winner === null) return { status: 'not installed' as const, why: 'no candidate passes every case the current text passes' };
     const installed = yield* INSTALL.run(install({ item: input.item, drafted, winner }), call);
     return { status: 'installed' as const, why: `${drafted.candidates[winner - 1]!.summary}: ${installedWords(installed)}${chosen.cases.length === 0 ? '; no A/B case covers the sections it changes' : ''}` };

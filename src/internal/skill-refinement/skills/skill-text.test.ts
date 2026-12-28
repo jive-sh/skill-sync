@@ -3,12 +3,12 @@
  * and drops the other), and the intake read across every copy of the skill on a machine.
  */
 import { afterAll, expect, spyOn, test } from 'bun:test';
-import { Effect, Result } from 'effect';
+import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeIntake } from '../feedback/intake';
 
-import { applyChange, applyEdits, lineBudgetOf, sentencesRemovedBy, pointedSections, sectionsOf, sentencesRemoved, shaOf, SkillFiles, SkillFilesLive, skillsTextSha, syncedEditOf, type PullWait, type SyncedSkills } from './skill-text';
+import { applyChange, applyEdits, findLineBudget, sentencesRemovedBy, pointedSections, sectionsOf, sentencesRemoved, shaOf, SkillFiles, SkillFilesLive, skillsTextSha, findSyncedEdit, type PullWait, type SyncedSkills } from './skill-text';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-text-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -33,7 +33,7 @@ const listed = (at: Date, machine: string): SyncedSkills => async () => [{ name:
 const NO_WAIT = { tries: 0, interval: '0 millis' } as const;
 
 const install = (skills: string, list: SyncedSkills, pullWait: PullWait = NO_WAIT) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(function* () {
-  return yield* files.install({ primary: 'jive', edited: [{ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- a new rule\n` }], created: [], deleted: [], examples: [], history: '## A new rule', example: { name: 'x.md', text: 'x' }, evalCase: { file: 'case-01.json', json: '{}' } });
+  return yield* files.install({ primary: 'jive', edited: [{ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- a new rule\n` }], created: [], deleted: [], examples: [], history: '## A new rule', maybeExample: Option.some({ name: 'x.md', text: 'x' }), maybeEvalCase: Option.some({ file: 'case-01.json', json: '{}' }) });
 })).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => new Set(fs.readdirSync(skills)), syncedSkills: list, pullWait })))));
 
 test('an install on a copy that has not pulled the latest synced edit of the skill is refused', async () => {
@@ -117,10 +117,10 @@ test('the same install written twice, as after a changed skill, adds one history
 
 test("the synced list gives a skill's last edit and its machine, and none for a skill with no files", () => {
   const at = new Date('2026-11-16T19:51:05-08:00');
-  const skills = [{ name: 'effect', files: 10, words: 100, editedAt: 1, editedBy: 'y' }, { name: 'jive', files: 15, words: 100, editedAt: at.getTime(), editedBy: 'rose' }, { name: 'new', files: 0, words: null, editedAt: null, editedBy: null }];
-  expect(syncedEditOf(skills, 'jive')).toMatchObject({ at: at.getTime(), machine: 'rose' });
-  expect(syncedEditOf(skills, 'new')).toBeNull();
-  expect(syncedEditOf([], 'jive')).toBeNull();
+  const skills = [{ name: 'effect', files: 10, maybeEdit: Option.some({ at: 1, by: 'y' }) }, { name: 'jive', files: 15, maybeEdit: Option.some({ at: at.getTime(), by: 'rose' }) }, { name: 'new', files: 0, maybeEdit: Option.none() }];
+  expect(findSyncedEdit(skills, 'jive')).toMatchObject({ value: { at: at.getTime(), machine: 'rose' } });
+  expect(findSyncedEdit(skills, 'new')).toEqual(Option.none());
+  expect(findSyncedEdit([], 'jive')).toEqual(Option.none());
 });
 
 test('the intake lists the items of every copy of the skill and adds to its own', async () => {
@@ -167,8 +167,8 @@ test("a change that leaves a skill over its own stated line cap does not apply",
 });
 
 test("a skill's line budget counts its lines against the cap it states, and a skill stating none has none", () => {
-  expect(lineBudgetOf('a\nb\n- **Cap: 2 lines.**\n')).toEqual({ lines: 3, cap: 2 });
-  expect(lineBudgetOf('a\nb\n')).toBeNull();
+  expect(findLineBudget('a\nb\n- **Cap: 2 lines.**\n')).toEqual(Option.some({ lines: 3, cap: 2 }));
+  expect(findLineBudget('a\nb\n')).toEqual(Option.none());
 });
 
 test("one hash of the skills' text, which changes with any skill's text and with no other file", () => {

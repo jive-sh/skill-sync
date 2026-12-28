@@ -1,7 +1,6 @@
 import { join } from 'node:path';
 import { classifierBinding, classifierConnector } from './model-bindings';
-import { managedDeploymentFetch } from './managed-deployment-fetch';
-import { managedWorkerCredentials } from './managed-worker-credentials';
+import { managedWorkerProxy } from './managed-worker-credentials';
 import type { runManagedTurn } from 'skill-sync-managed-runtime';
 import type { startSkillRefinement } from './service';
 
@@ -9,6 +8,8 @@ type Managed = NonNullable<Parameters<typeof startSkillRefinement>[0]['managed']
 type TurnInput = Parameters<Managed['workOnce']>[0];
 /** One request to skill-sync's service, signed in as this machine: the managed steps read and install the synced skills through it. */
 export type SkillSyncServiceRequest = Parameters<typeof runManagedTurn>[0]['skillSync'];
+
+const NO_WORKER_TOKEN = async (): Promise<string> => '';
 
 export const managedDaemon = ({ home, machineId, signal, skillSync }: {
   readonly home: string;
@@ -25,16 +26,20 @@ export const managedDaemon = ({ home, machineId, signal, skillSync }: {
   return {
     signal,
     connect: async () => {
-      const credentials = await managedWorkerCredentials(home);
+      const proxy = await managedWorkerProxy(home);
       run ??= (await import('skill-sync-managed-runtime')).runManagedTurn;
-      return credentials;
+      return proxy;
     },
-    workOnce: async ({ deployment, token, filesForRun, config, writer, modelOffers }: TurnInput) => {
+    workOnce: async ({ deployment, request, filesForRun, config, writer, modelOffers }: TurnInput) => {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       const worker = machineId();
       if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
       return run({
-        deployment, token, filesForRun, worker, request: managedDeploymentFetch,
+        deployment,
+        token: NO_WORKER_TOKEN,
+        filesForRun,
+        worker,
+        request,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
         jev: {

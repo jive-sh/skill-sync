@@ -4,7 +4,7 @@ import { Option } from 'effect';
 const CONVEX_FUNCTION_FAILED_STATUS = 560;
 
 /** Why an answer is not a Convex function result, in words that never quote the answer's raw text; none when it is one. */
-const whyNotAFunctionResult = (answer: { readonly ok: boolean; readonly status: number; readonly text: string }): Option.Option<string> => {
+export const whyNotAFunctionResult = (answer: { readonly ok: boolean; readonly status: number; readonly text: string }): Option.Option<string> => {
   let body: unknown;
   try {
     body = JSON.parse(answer.text);

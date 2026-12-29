@@ -6,11 +6,17 @@ import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Option } from 'effect';
 import type { ChoiceAnswer, ChoiceQuestion, IJev, JevError } from '../jev/interface';
 import { isUpdateHeading, judgedUpdateWords } from './progress';
-import { afterDoneLink, partsOf, PLAN, SENTENCES_PER_BULLET, sentencesIn } from './protocol';
+import { afterDoneLink, MODEL_LINE, partsOf, PLAN, SENTENCES_PER_BULLET, sentencesIn } from './protocol';
 import { MAX_TITLE_WORDS } from './title';
 
 export const titleLengthFailure = (count: number) =>
   `The suggested title has ${count} words. Shorten it to ${MAX_TITLE_WORDS} or fewer words or omit the title and resubmit.`;
+
+const MODEL_EXAMPLE = `"${MODEL_LINE}claude-opus-5-5"`;
+/** The style guide's rule that a reply names the model that wrote it, in its last line, which the footer shows. */
+export const MODEL_RULE = `End every reply with one last line, "${MODEL_LINE}" and the exact ID of the model writing it, such as ${MODEL_EXAMPLE}. The watch moves that line into the reply's footer.`;
+/** Why Check style sends back a reply whose words end with no line naming the model that wrote them. */
+export const MODEL_MISSING_FAILURE = `State the model that wrote this reply: end it with one last line, "${MODEL_LINE}" and that model's exact ID, such as ${MODEL_EXAMPLE}, and resubmit.`;
 
 const ARTIFACTS = 'documents, sections, files, commits, pull requests and other artifacts';
 const SENTENCES = 'Every statement, even a short confirmation, needs an explicit subject and a finite verb. A complete imperative can omit the subject.';
@@ -21,6 +27,7 @@ export const STYLE_GUIDE: ReadonlyArray<string> = [
   `Write complete sentences in plain English, as you would speak to a colleague. ${SENTENCES}`,
   'You can use a category label as a parent bullet. Write the details in nested bullets beneath it.',
   `Link directly to the specific ${ARTIFACTS} you name. ${NO_LINK}`,
+  MODEL_RULE,
 ];
 
 /** One option Jev may choose: what it means, and, where choosing it fails the draft, what the drafter is told. */

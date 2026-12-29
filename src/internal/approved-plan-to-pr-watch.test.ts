@@ -15,6 +15,7 @@ import { ACKNOWLEDGEMENT } from './comment-watch/protocol';
 import { FakeJev } from './comment-watch/fakes/fake-jev.test';
 import { FakeT3 } from './comment-watch/fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from './comment-watch/fakes/fake-writer.test';
+import { withModel } from './comment-watch/fakes/model-line.test';
 import { FIND_EVERY_SECONDS, makeCommentWatch } from './comment-watch/service';
 import { answerText, SlackApi } from './slack/api';
 import { slackTokenFile } from './slack/app';
@@ -76,7 +77,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
   }) : plan;
   // Keep the execution turn open while the fake agent uses the actual workflow API.
   const resultDraft = Promise.withResolvers<string>();
-  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(answer)
+  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(withModel(answer))
     .mockReturnValueOnce(resultDraft.promise).mockImplementation(async ({ prompt }) => {
       const pr = selected.find(p => prompt.includes(p.url) && prompt.includes(p.head));
       if (!pr) throw new Error('Expected a brief for a selected PR at its current revision');
@@ -192,7 +193,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       expect(confirmed).toContain(link);
       return '- [acme/repo#' + number + '](' + url + ') has a [review thread](' + link + ').';
     });
-    resultDraft.resolve(lines.join('\n'));
+    resultDraft.resolve(withModel(lines.join('\n')));
     await active.turn();
 
     // Restart after the jobs finish but before Comment Watch posts the approval result.
@@ -229,7 +230,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
   } finally {
     delayed?.resolve();
     await active?.stop();
-    resultDraft.resolve('- Stopped.');
+    resultDraft.resolve(withModel('- Stopped.'));
     invoke.mockRestore();
     tell.mockRestore();
     rmSync(home, { recursive: true, force: true });

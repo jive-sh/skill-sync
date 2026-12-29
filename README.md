@@ -1230,7 +1230,8 @@ a JSON file containing the following parts in reading order.
     { "text": "- The diamond marks a decision." },
     { "path": "icons/gate.png", "alt": "A decision gate drawn as a plain diamond" },
     { "text": "- The preceding step shows which model runs first." },
-    { "path": "icons/step.png", "alt": "A rounded step with overlapping model initials in priority order" }
+    { "path": "icons/step.png", "alt": "A rounded step with overlapping model initials in priority order" },
+    { "text": "Model: claude-opus-5-5" }
   ]
 }
 ```
@@ -1266,7 +1267,7 @@ title, or says it has no title yet. With any reply, an answer or a plan, the age
 1–3 words: it passes a JSON file instead of plain text to the same `skill-sync reply <comment> <file>` command.
 
 ```json
-{"text":"- The build on main is green again.","threadTitle":"Main build status"}
+{"text":"- The build on main is green again.\nModel: claude-opus-5-5","threadTitle":"Main build status"}
 ```
 
 Plain text, or JSON without `threadTitle`, keeps the title. The parent that reports a worker can also include
@@ -1401,6 +1402,7 @@ There is no historical replay or inference from the topic of an older answer.
 ```text
 - Done in https://github.com/OWNER/REPO/commit/FULL_SHA. I changed the date format.
 - The [date format checks](https://github.com/OWNER/REPO/actions/runs/RUN_ID) passed.
+Model: claude-opus-5-5
 ```
 
 For the first Slack claim, the daemon matches `slack-<approval-key>-1` to the client request ID encoded in
@@ -1453,17 +1455,22 @@ Google's limit. If you run the command while the daemon starts, it waits for the
 **The style guide.** Write one or more bullets with at most two sentences each. Use complete sentences in plain English.
 A category label may introduce nested bullets. Link directly to each specific document, section, file, commit, pull
 request or other artifact you name. Product names and ordinary confirmations do not need links.
-For a plan, put `**Plan**` on its own line above the bullets.
+For a plan, put `**Plan**` on its own line above the bullets. End every reply with one last line, `Model: ` and the
+exact ID of the model writing it, such as `Model: claude-opus-5-5`. In a JSON reply that line ends `"text"`, the last
+text part, or the words of `"progress"`, `"blocked"` or `"verified"`. The watch takes the line off the words and shows the
+model in the footer.
 
 `skill-sync reply` checks the bullet format and sentence count. **Comment watch › Post reply › Check style** checks
-the length of any suggested title first, then the English and links in each bullet.
+the length of any suggested title first, and that the words named their model, then the English and links in each bullet.
+Use one model ID of at most 100 characters. Include at least one ASCII letter and one digit. Separate groups of
+letters and digits with a period, underscore, colon, slash or hyphen. The watch checks the format only.
 A bullet with bullets nested beneath it is a category label when no full stop, question mark or exclamation mark ends
 a sentence in it and it is all bold or at most eight words. Check style checks a category label's links but doesn't
 judge it as a sentence.
 Jev, TypeSafe's classifier, judges the English and links, with a generative
 agent answering the same questions if TypeSafe is unavailable. The watch sends every distinct failing draft back to its author
-with the reasons. The same draft stays refused. For a title length error you can keep
-the reply text unchanged. To submit a correction, edit the file and run
+with the reasons. The same draft stays refused. For a title length error, or a missing model line, you can keep
+the reply text unchanged and fix only that. To submit a correction, edit the file and run
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.
 The guide and Jev's questions are in [the reply style rules](src/internal/comment-watch/style.ts).
 
@@ -1501,11 +1508,13 @@ newer request in the same discussion reaches the agent in a later delivery: that
 to the newer request, the earlier comment included.
 
 **Reply times.** Agents leave timing out of their drafts. On every source, the Post reply workflow adds
-the saved harness and four durations to replies, plans and worker reports after the style check passes. It rounds each duration to the nearest
+the saved harness, the model the agent named and four durations to replies, plans and worker reports after the style
+check passes. It rounds each duration to the nearest
 second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 seconds reads as `1d 2h 3m 4s`.
 
 ```
 **Harness:** t3
+**Model:** claude-opus-5-5
 **Read**: 6s
 **Waiting**: 13h 12m 8s
 **Agentic**: 8m 31s
@@ -1514,6 +1523,10 @@ second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 s
 
 - **Harness** shows the request's saved variant (`t3`, `native`, `custom` or `slack:<name>`). Named Slack
   conversations keep `slack:<name>` on approval. T3 worker updates use `t3`.
+- **Model** shows the model the reply's last line named, exactly as the agent wrote it (see
+  [the style guide](#reply-handling)). A harness may pass a comment through other agents before one answers, as T3 does
+  through its Comment Router, so the agent that writes the words names its own model. A reply handed over before 0.51.0
+  has no Model line.
 - **Read** runs from the original message timestamp to just before the watch requests 👀. It shows `unknown` if the
   timestamp is missing or invalid, or if the watch has no confirmed 👀 for that comment. For a 👍 reaction or a
   plan approval, Read runs from when the watch detects it to the first request to an agent. Discord does not
@@ -1527,7 +1540,8 @@ second, skips zero units and shows `0s` for zero. A day is 24 hours, so 93,784 s
   it (its style check and the time to start a thread), has no line of its own. Where Read is `unknown`, Total starts
   when the watch read the comment.
 
-Before sending, the watch saves the assignment and unrounded seconds in `comment_reply_durations`. Retries reuse
+Before sending, the watch saves the assignment and unrounded seconds in `comment_reply_durations`. It keeps the named
+model in `comment_post_models` when the agent hands the reply over. Retries reuse
 the original footer and message boundaries, even if the last receipt was lost during an upgrade. Replies first tried
 before 0.31.22 keep their four lines in seconds, or three lines for versions before 0.31.10. The watch
 omits timing from automatic acknowledgements and older replies without a recorded dispatch.

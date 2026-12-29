@@ -293,6 +293,22 @@ export const replyRefusal = (text: string): string | null => {
   return null;
 };
 
+/** What the last line of an agent's words starts with where it names the model writing them, which the footer shows. */
+export const MODEL_LINE = 'Model: ';
+
+/** Strip the metadata before judging the prose. A single final ID can go into plain text or Markdown without escaping. */
+export const withStatedModel = (text: string): { readonly words: string; readonly maybeModel: Option.Option<string> } => {
+  const lines = text.trimEnd().split(/\r\n?|\n/);
+  const label = MODEL_LINE.trimEnd();
+  const metadata = (line: string) => line.trimStart().startsWith(label);
+  const last = lines.at(-1)!;
+  if (!metadata(last)) return { words: text, maybeModel: Option.none() };
+  const model = last.trimStart().slice(label.length).trim();
+  const body = lines.slice(0, -1);
+  const named = !body.some(metadata) && model.length <= 100 && /^[a-z0-9]+(?:[._:/-][a-z0-9]+)*$/i.test(model) && /[a-z]/i.test(model) && /\d/.test(model);
+  return { words: body.filter(line => !metadata(line)).join('\n').trimEnd(), maybeModel: named ? Option.some(model) : Option.none() };
+};
+
 /** Two posts' words as a service may have given them back: formatting marks and spacing apart. */
 export const sameWords = (a: string, b: string): boolean => {
   const plain = (t: string) => t.normalize('NFC').replace(/[\s*_~`​️]+/gu, '');

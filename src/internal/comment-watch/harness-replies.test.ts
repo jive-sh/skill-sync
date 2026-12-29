@@ -6,6 +6,7 @@ import path from 'node:path';
 import { FakeJev } from './fakes/fake-jev.test';
 import { FakeT3 } from './fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from './fakes/fake-writer.test';
+import { withModel } from './fakes/model-line.test';
 import { authorizeHarnessResult, handOver } from './replies';
 import { makeCommentWatch } from './service';
 import { CHANNEL, FakeSlack, MENTION } from './source/slack-channel/fake-slack.test';
@@ -49,7 +50,7 @@ async function fixture(harness = 'reviewer', vote = '+1', t3Project?: string) {
   }));
   const { id } = await prepare();
   const claim = (delivery = id) => run(() => store.recordDispatch({ id: delivery, at: now(), exclusive: true }));
-  const give = (text = result, delivery = id) => Effect.runPromise(handOver({ store, sources, tag: 'clanker', now })({ key, text, harnessDelivery: delivery }));
+  const give = (text = result, delivery = id) => Effect.runPromise(handOver({ store, sources, tag: 'clanker', now })({ key, text: withModel(text), harnessDelivery: delivery }));
   const post = async () => {
     await watch.post();
     const deadline = Date.now() + 10_000;

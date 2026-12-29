@@ -4,6 +4,7 @@
  * run is the child thread's (T3's `readTask`, `hasPendingChildRuns` and `latestTerminalResultRun`).
  */
 import { expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { workerReport, type Worker, type WorkerSource } from './worker';
 
 const KEY = '048cc4d09d9b0952ac330e34';
@@ -111,18 +112,30 @@ const BLOCKED = [
 
 test.each(SOURCES.flatMap((source) => (['running', 'waiting'] as const).map((status) => ({ source, status }))))('$source: a $status worker gives the hour’s check-in', ({ source, status }) => {
   expect(reported({ source, state: firstRun({ source, status }), fields: { progress: `  ${CHECK_IN}\n` } })).toEqual({
-    worker: workerOf({ source, run: 1, state: status }), firstRun: child(source).run(1), progress: CHECK_IN,
+    worker: workerOf({ source, run: 1, state: status }), firstRun: child(source).run(1), progress: CHECK_IN, statedModel: Option.none(),
   });
 });
 
 test.each(SOURCES)('%s: a worker turn that ended gives a Blocked report, and so does a later one', (source) => {
   expect(reported({ source, state: firstRun({ source, status: 'completed' }), fields: { blocked: `\n${BLOCKED}  ` } })).toEqual({
-    worker: workerOf({ source, run: 1, state: 'completed' }), firstRun: child(source).run(1), blocked: BLOCKED,
+    worker: workerOf({ source, run: 1, state: 'completed' }), firstRun: child(source).run(1), blocked: BLOCKED, statedModel: Option.none(),
   });
   const later = report({ source, status: 'completed', ended: 2, latest: 2, active: null });
   expect(reported({ source, state: later, fields: { blocked: BLOCKED } })).toEqual({
-    worker: workerOf({ source, run: 2, state: 'completed' }), firstRun: child(source).run(1), blocked: BLOCKED,
+    worker: workerOf({ source, run: 2, state: 'completed' }), firstRun: child(source).run(1), blocked: BLOCKED, statedModel: Option.none(),
   });
+});
+
+test.each(SOURCES)('%s: the last line of a check-in, a Blocked report or a verified result names its model, and is taken off before its words are checked', (source) => {
+  const model = '\nModel: claude-opus-5-5';
+  expect(reported({ source, state: firstRun({ source, status: 'running' }), fields: { progress: CHECK_IN + model } }))
+    .toMatchObject({ progress: CHECK_IN, statedModel: Option.some('claude-opus-5-5') });
+  expect(reported({ source, state: firstRun({ source, status: 'completed' }), fields: { blocked: BLOCKED + model } }))
+    .toMatchObject({ blocked: BLOCKED, statedModel: Option.some('claude-opus-5-5') });
+  const done = `- Done in https://github.com/owner/repo/commit/${'a'.repeat(40)}. I added it.\n- The [checks](https://example.org/runs/23) passed.`;
+  const ended = report({ source, status: 'completed', ended: 1, latest: 1, active: null });
+  expect(workerReport({ key: KEY, source, project: PROJECT, text: JSON.stringify({ ...ended, verified: done + model }) }))
+    .toMatchObject({ verified: { words: done }, statedModel: Option.some('claude-opus-5-5') });
 });
 
 test.each(SOURCES.flatMap((source) => [

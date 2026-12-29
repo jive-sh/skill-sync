@@ -12,6 +12,8 @@ import { POST_WORKFLOW } from '../workflow/post';
 import { FakeJev } from './fake-jev.test';
 import { FakeT3 } from './fake-t3.test';
 import { FakeWriter, refinementIntake } from './fake-writer.test';
+import { TEST_MODEL, withModel } from './model-line.test';
+import { MODEL_MISSING_FAILURE } from '../style';
 import { TAG, type Place } from './places.test';
 
 const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } as const;
@@ -24,7 +26,8 @@ export type AnsweredPlace = Pick<Place, 'source' | 'comment' | 'approve' | 'hold
 export const answersThroughSlackHarness = async (place: AnsweredPlace) => {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'slack-harness-watch-'));
   const told = new FakeT3();
-  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(`**Plan**\n- ${PLAN}`).mockResolvedValueOnce(`- ${ANSWER}`);
+  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(`**Plan**\n- ${PLAN}`)
+    .mockResolvedValueOnce(withModel(`**Plan**\n- ${PLAN}`)).mockResolvedValueOnce(withModel(`- ${ANSWER}`));
   /** Real time in the first turn: the fakes date what they hold from now. */
   let now = Date.now() / 1000 - 61;
   const watch = await makeCommentWatch({
@@ -58,14 +61,19 @@ export const answersThroughSlackHarness = async (place: AnsweredPlace) => {
     await turn();
     place.comment('rename the tab');
     await turn();
-    expect(invoke).toHaveBeenCalledTimes(1);
-    expect(place.holding(PLAN)).toHaveLength(1);
-    place.approve(PLAN);
+    expect(place.holding(PLAN)).toHaveLength(0);
     await turn();
     expect(invoke).toHaveBeenCalledTimes(2);
-    expect(invoke.mock.calls.map(([{ settings }]) => settings)).toEqual([reviewer, reviewer]);
-    expect(invoke.mock.calls[1]![0].prompt).toContain(PLAN);
+    expect(invoke.mock.calls[1]![0].prompt).toContain(MODEL_MISSING_FAILURE);
+    expect(place.holding(PLAN)).toHaveLength(1);
+    expect(place.holding(PLAN)[0]).toContain(TEST_MODEL);
+    place.approve(PLAN);
+    await turn();
+    expect(invoke).toHaveBeenCalledTimes(3);
+    expect(invoke.mock.calls.map(([{ settings }]) => settings)).toEqual([reviewer, reviewer, reviewer]);
+    expect(invoke.mock.calls[2]![0].prompt).toContain(PLAN);
     expect(place.holding(ANSWER)).toHaveLength(1);
+    expect(place.holding(ANSWER)[0]).toContain(TEST_MODEL);
     expect(told.posts).toEqual([]);
   } finally {
     invoke.mockRestore();

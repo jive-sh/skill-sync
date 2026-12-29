@@ -1,5 +1,6 @@
 /**
- * POST REPLY: one run for each submitted draft. Check style counts title words before Jev judges the reply.
+ * POST REPLY: one run for each submitted draft. Check style counts title words, and sends back words that named no model,
+ * before Jev judges the reply.
  * Deliver comments sends every failed draft and its reasons back to the thread that wrote it. The same draft keeps its
  * verdict, and each correction gets its own check. Only a passing reply is posted in the conversation (`post-once.ts`).
  * After a confirmed reply the watch clears its receipt and any platform notices. Find reconciles failed cleanup.
@@ -17,7 +18,7 @@ import { afterOpening } from '../protocol';
 import { authorizeHarnessResult, IN_SETTLED_DISCUSSION } from '../replies';
 import { isOrderKind, type ICommentSource, type SourceFailure } from '../source/interface';
 import type { ICommentStore, Style } from '../store/interface';
-import { judgeStyle, titleLengthFailure } from '../style';
+import { judgeStyle, MODEL_MISSING_FAILURE, titleLengthFailure } from '../style';
 import { Made, postOnce } from './post-once';
 
 export { POST_WORKFLOW };
@@ -51,7 +52,7 @@ export const definePost = (deps: {
   const PICK = defineStep({ name: 'Pick', runs: 'deterministic', at, description: 'Takes the head of the queue of posts to make.', success: Schema.Option(Schema.String), subject: (o) => Option.getOrNull(o) });
   const CHECK = defineStep({
     name: 'Check style', runs: 'classification', at,
-    description: "Refuses a post for an agent's work in a settled discussion. Checks the length of any suggested title before Jev judges the reply. Sends every failing draft back with reasons.",
+    description: "Refuses a post for an agent's work in a settled discussion. Checks the length of any suggested title, and that the words named the model that wrote them, before Jev judges the reply. Sends every failing draft back with reasons.",
     success: Checked, reason: (c) => [c.verdict, ...c.reasons].join('; '),
   });
   const POST = defineStep({ name: 'Post', runs: 'deterministic', at, description: "Makes the post in its comment's conversation, unless it is there already, and records it.", success: Made, reason: (p) => `${p.outcome}${p.why === '' ? '' : `: ${p.why}`}` });
@@ -91,6 +92,7 @@ export const definePost = (deps: {
     if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
     const { failures, by } = post.overlongTitleWords !== undefined
       ? { failures: [titleLengthFailure(post.overlongTitleWords)], by: 'title word count' }
+      : post.missingModel ? { failures: [MODEL_MISSING_FAILURE], by: 'no model named' }
       : yield* pipe(
         judgeStyle({ jev: deps.jev, words: afterOpening(post.text) }),
         Effect.map((j) => ({ failures: j.failures, by: `${j.model}, ${j.inputTokens} tokens in and ${j.outputTokens} out` })),

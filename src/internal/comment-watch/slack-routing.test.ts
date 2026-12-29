@@ -9,6 +9,7 @@ import * as harness from '../slack-harness';
 import { FakeJev } from './fakes/fake-jev.test';
 import { FakeT3 } from './fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from './fakes/fake-writer.test';
+import { withModel } from './fakes/model-line.test';
 import { PLACES, TAG } from './fakes/places.test';
 import { answersThroughSlackHarness, type AnsweredPlace } from './fakes/slack-harness-watch.test';
 import { ACKNOWLEDGEMENT } from './protocol';
@@ -31,7 +32,7 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
   const slack = new FakeSlack();
   const told = new FakeT3();
   const tell = spyOn(told, 'tell');
-  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(plan)
+  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(withModel(plan))
     // Leave the approval in flight so the restarted watch has to reconcile it.
     .mockImplementation(({ signal }) => new Promise<string>((_, reject) => {
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });

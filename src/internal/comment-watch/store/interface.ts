@@ -64,9 +64,10 @@ export interface ReplyDurations {
 /**
  * What a reply's footer shows, frozen at its first send so a retry posts the same words. A reply first tried before 0.31.10
  * keeps its three lines. A reply first tried from 0.31.10 through 0.31.21 has durations but no saved footer assignment.
+ * The model is the one its agent's words named; none for words handed over before 0.51.0, whose footer has no Model line.
  */
 export type ReplyTiming =
-  | { readonly maybeAssignment: Option.Option<Assignment>; readonly durations: ReplyDurations }
+  | { readonly maybeAssignment: Option.Option<Assignment>; readonly maybeModel: Option.Option<string>; readonly durations: ReplyDurations }
   | { readonly threeLines: { readonly maybeRead: Option.Option<number>; readonly maybeAgentic: Option.Option<number>; readonly maybeTotal: Option.Option<number> } };
 
 /** One confirmed message of a split reply. Its words stay only in the held draft. */
@@ -78,6 +79,8 @@ export interface PartReceipt {
 export interface Post {
   readonly id: string;
   readonly overlongTitleWords?: number;
+  /** Whether its agent's words named no model in their last line, so Check style sends them back. */
+  readonly missingModel: boolean;
   readonly event: KnownEvent;
   readonly purpose: Purpose;
   readonly text: string;
@@ -332,7 +335,11 @@ export interface ICommentStore {
    * kind, an answer, a plan and an addendum (a reaction, one reply of any kind), from whichever agent hands it over first:
    * different words of a kind it already has fail with `ReplyKindTaken`.
    */
-  addPost(input: { readonly key: string; readonly purpose: 'reply' | 'acknowledgement'; readonly text: string; readonly at: number; readonly threadTitle?: string; readonly images?: ReadonlyArray<ImagePlacement> }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
+  addPost(input: {
+    readonly key: string; readonly purpose: 'reply' | 'acknowledgement'; readonly text: string; readonly at: number; readonly threadTitle?: string; readonly images?: ReadonlyArray<ImagePlacement>;
+    /** For an agent's words: the model their last line named, which their footer shows, or none where it named none. */
+    readonly statedModel?: Option.Option<string>;
+  }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */
   replyTiming(input: { readonly id: string; readonly at: number }): Effect.fn.Return<Option.Option<ReplyTiming>, WatchStoreError>;

@@ -14,6 +14,7 @@ import { SETTLE_WORKFLOW } from '../workflow/settle';
 import { FakeJev } from './fake-jev.test';
 import { FakeT3 } from './fake-t3.test';
 import { FakeWriter, refinementIntake } from './fake-writer.test';
+import { withModel } from './model-line.test';
 import { TAG } from './places.test';
 
 /** A ticket with nothing asked in it yet. Each `at` is in seconds from now. */
@@ -54,7 +55,7 @@ export const requestReopensDiscussion = async (place: OneConversation) => {
     await idle(POST_WORKFLOW);
   };
   const answer = async (text: string) => {
-    expect(await watch.reply({ key: told.keys().at(-1)!, text })).toHaveProperty('posted');
+    expect(await watch.reply({ key: told.keys().at(-1)!, text: withModel(text) })).toHaveProperty('posted');
     await idle(POST_WORKFLOW);
     expect(place.holding(text)).toHaveLength(1);
   };

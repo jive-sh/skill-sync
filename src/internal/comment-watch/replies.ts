@@ -1,6 +1,6 @@
 /** WHAT AN ANSWERING THREAD HANDS BACK with `skill-sync reply`: its words, made into a post the protocol lets it make, and kept to be checked against the style guide and posted once. */
 import { Effect, Option, pipe, Result } from 'effect';
-import { asAgents, isPlan, replyRefusal } from './protocol';
+import { asAgents, isPlan, replyRefusal, withStatedModel } from './protocol';
 import { projectOf } from './routing';
 import { isWorkerSource, workerReport } from './worker';
 import { Refused, ServiceUnavailable, type ICommentSource, type SourceFailure } from './source/interface';
@@ -67,7 +67,8 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const draft = harness ? undefined : parseImageDraft(input.text);
     if (draft && 'refused' in draft) return { refused: draft.refused };
     const titled = harness ? undefined : draft ?? Option.getOrUndefined(titledReply(input.text));
-    const words = titled?.text ?? input.text;
+    // The model the words end by naming goes to the footer, not into the words; Check style sends back words that name none.
+    const { words, maybeModel } = withStatedModel(titled?.text ?? input.text);
     const why = replyRefusal(words);
     if (why !== null) return { refused: why };
     const text = asAgents({ text: words, opening: event.opening, tag });
@@ -77,7 +78,7 @@ export const handOver = (deps: { readonly store: ICommentStore; readonly sources
     const bytes = Buffer.byteLength(text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return { refused: `it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be` };
     const handed = yield* pipe(
-      Effect.gen(() => store.addPost({ key: event.key, purpose: 'reply', text, at: now(), ...(draft ? { images: draft.images } : {}),
+      Effect.gen(() => store.addPost({ key: event.key, purpose: 'reply', text, statedModel: maybeModel, at: now(), ...(draft ? { images: draft.images } : {}),
         ...(typeof titled?.threadTitle === 'string' ? { threadTitle: titled.threadTitle } : {}) })),
       Effect.map((id): Handed => ({ id })),
       Effect.catchTag('ReplyKindTaken', (taken) => Effect.succeed<Handed>({ refused: taken.plain })),

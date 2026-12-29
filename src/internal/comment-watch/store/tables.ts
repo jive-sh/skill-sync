@@ -84,6 +84,15 @@ export const styles = Table.make('comment_post_styles', {
   delivery: Column.text().pipe(Column.nullable),
 });
 
+/**
+ * The model an agent's words named in their last line, which their footer shows; null where they named none, and Check style
+ * sends them back. Words handed over before 0.51.0 have no row: they are not asked for one, and their footer has no Model line.
+ */
+export const postModels = Table.make('comment_post_models', {
+  post_id: Column.text().pipe(Column.primaryKey),
+  model: Column.text().pipe(Column.nullable),
+});
+
 /** A message gets one reply of each kind. A reply kept before 0.31.3 has no kind and limits none. */
 export const replyKinds = Table.make('comment_reply_kinds', {
   id: Column.text().pipe(Column.primaryKey),

@@ -127,7 +127,7 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   run(() => store.recordTold({ id: delivery.id, at: 10 }));
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'first', at: 17 }));
   // No 👀 time: the clock starts when the comment was found, at 3 s, and Read is unknown.
-  const expected = Option.some({ maybeAssignment: Option.some('t3' as const), durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
+  const expected = Option.some({ maybeAssignment: Option.some('t3' as const), maybeModel: Option.none(), durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
   expect(run(() => store.replyTiming({ id, at: 21 }))).toEqual(expected);
   run(() => store.recordPosting({ id, thereBefore: [], at: 21 }));
   run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));
@@ -139,8 +139,26 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   run(() => restarted.recordRead({ ...read, eyesAt: 122 }));
   // From the comment at 1 s: Read 3 s to 👀 at 4 s, Waiting 1 s to the request at 5 s, Agentic 116 s to the draft, posting 2 s.
   expect(run(() => restarted.replyTiming({ id: second, at: 123 }))).toEqual(Option.some({
-    maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(3), waiting: 1, agentic: 116, posting: 2, total: 122 },
+    maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.some(3), waiting: 1, agentic: 116, posting: 2, total: 122 },
   }));
+});
+
+test('a reply keeps the model its words named, shows it under the harness on every retry and after a restart, and one naming none is its own post', () => {
+  const { store, db, held } = setUp();
+  take(store, listing('1', 'a'), 3);
+  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
+  const unnamed = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - It is fixed.', statedModel: Option.none(), at: 8 }));
+  expect(run(() => store.post({ id: unnamed, now: 8 })).missingModel).toBeTrue();
+  run(() => store.recordStyle({ id: unnamed, style: { verdict: 'sent back', reasons: ['no model'] }, at: 8 }));
+  // The same words, now naming their model, are a post of their own and not the one sent back.
+  const named = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - It is fixed.', statedModel: Option.some('claude-opus-5-5'), at: 9 }));
+  expect(named).not.toBe(unnamed);
+  expect(run(() => store.post({ id: named, now: 9 })).missingModel).toBeFalse();
+  const footer = (on: SqliteCommentStore, at: number) => timingFooter(Option.getOrThrow(run(() => on.replyTiming({ id: named, at }))), 'plain');
+  expect(footer(store, 11)).toBe('Harness: t3\nModel: claude-opus-5-5\nRead: unknown\nWaiting: 2s\nAgentic: 4s\nTotal: 8s');
+  expect(footer(store, 60)).toBe(footer(store, 11));
+  expect(footer(openStore(db, held), 200)).toBe(footer(store, 11));
 });
 
 test('Agentic counts every draft, the ones sent back included, and Read, Waiting, Agentic and posting add up to Total', () => {
@@ -158,7 +176,7 @@ test('Agentic counts every draft, the ones sent back included, and Read, Waiting
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 20 }));
   const timing = run(() => store.replyTiming({ id, at: 23 }));
   // Read 3; Waiting 2 to the request and 4 from the draft sent back to the redraft's; Agentic 3 and 8, one a draft; posting 3.
-  expect(timing).toEqual(Option.some({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(3), waiting: 6, agentic: 11, posting: 3, total: 23 } }));
+  expect(timing).toEqual(Option.some({ maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.some(3), waiting: 6, agentic: 11, posting: 3, total: 23 } }));
   const frozen = Option.getOrThrow(timing);
   if (!('durations' in frozen)) throw new Error('a reply first tried now has its parts');
   const { maybeRead, waiting, agentic, posting, total } = frozen.durations;
@@ -177,7 +195,7 @@ test('a reminder cancelled after its request was sent is no request the reply an
   const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 610 }));
   // From the one request at 2 s to the draft at 610 s. Counting the cancelled one would make it 601 s of Waiting.
   expect(run(() => store.replyTiming({ id, at: 612 }))).toEqual(Option.some({
-    maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.none(), waiting: 1, agentic: 608, posting: 2, total: 611 },
+    maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.none(), waiting: 1, agentic: 608, posting: 2, total: 611 },
   }));
 });
 
@@ -188,7 +206,7 @@ test('after an approval, Read runs from reading it to requesting its work, and i
   run(() => store.recordDispatch({ id: delivery.id, at: 14 }));
   run(() => store.recordTold({ id: delivery.id, at: 14 }));
   const id = run(() => store.addPost({ key: 'approval', purpose: 'reply', text: '🤖: - Done in https://example.invalid/commit. It is done.', at: 30 }));
-  expect(run(() => store.replyTiming({ id, at: 31 }))).toEqual(Option.some({ maybeAssignment: Option.some('t3'), durations: { maybeRead: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 } }));
+  expect(run(() => store.replyTiming({ id, at: 31 }))).toEqual(Option.some({ maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 } }));
 });
 
 test('a reaction counts the delay before the first dispatch as Read exactly once, even on retry', () => {
@@ -795,6 +813,24 @@ const claimed = (store: SqliteCommentStore) => {
   run(() => store.recordPosted({ id: start, post: 'start', url: 'https://example.invalid/start', at: CLAIM_AT }));
 };
 const dueAt = (store: SqliteCommentStore, now: number) => run(() => store.progress.pending(now));
+
+test.each([
+  { kind: 'progress', draft: workerIs('running', { progress: UPDATE }) },
+  { kind: 'blocked', draft: workerIs('completed', { blocked: BLOCKED }) },
+  { kind: 'verified', draft: workerIs('completed', { verified: VERIFIED }) },
+])('a worker can resubmit the same $kind words with a missing model fixed', ({ draft }) => {
+  const { store } = approvedPlan();
+  claimed(store);
+  const at = CLAIM_AT + HOUR;
+  if (draft.progress) Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: at })));
+  const first = idOf(report(store, { ...draft, statedModel: Option.none() }, at + 1));
+  expect(run(() => store.post({ id: first, now: at + 1 }))).toMatchObject({ missingModel: true, fixed: null });
+  run(() => store.recordStyle({ id: first, style: { verdict: 'sent back', reasons: ['no model'] }, at: at + 2 }));
+  const corrected = idOf(report(store, { ...draft, statedModel: Option.some('gpt-6.3-astra') }, at + 3));
+  expect(corrected).not.toBe(first);
+  expect(run(() => store.post({ id: corrected, now: at + 3 }))).toMatchObject({ missingModel: false, fixed: null });
+  expect(run(() => store.toPost(at + 3))).toEqual([corrected]);
+});
 
 test("a plan's check-in is asked for an hour after its worker turn starts, then an hour after each one, its parent's bullets or that it gave no update", () => {
   const { store, files } = approvedPlan();

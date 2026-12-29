@@ -287,4 +287,5 @@ export const watchDatabaseMigrations: Migrations = {
   '2_reopened_discussions': Effect.gen(function* () {
     if (!(yield* hasColumn({ table: 'comment_settle_signals', column: 'reopened_by' }))) yield* run(['ALTER TABLE comment_settle_signals ADD COLUMN reopened_by TEXT']);
   }),
+  '3_post_models': run(['CREATE TABLE IF NOT EXISTS comment_post_models (post_id TEXT PRIMARY KEY REFERENCES comment_posts (id), model TEXT)']),
 };

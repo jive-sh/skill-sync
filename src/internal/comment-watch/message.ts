@@ -1,5 +1,5 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, the style guide, each draft sent back, and the command that replies there. Pure. */
-import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, DONE, DONE_LINK, PLAN, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, DONE, DONE_LINK, MODEL_LINE, PLAN, withoutTag } from './protocol';
 import { proposalPrefix } from './source/discord-channel/approval';
 import { MAX_TITLE_WORDS } from './title';
 import { assignment, isWorkerSource, type Worker, type WorkerSource } from './worker';
@@ -26,7 +26,7 @@ export const reminderMessage = (input: {
       ...(correction ? [`Correct the ${correction} that failed review. Leave other posted replies alone.`] : []),
       event.kind === 'plan approved' ? 'Check the already approved work and supply its verified result.'
         : 'Preserve the original instructions. This reminder grants no approval to make changes.',
-      `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence.`,
+      `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence, and end it with a last line "${MODEL_LINE}<the exact ID of your model>".`,
     ].join('\n');
   return [
     request,
@@ -51,7 +51,7 @@ const titleOffer = (event: DeliveryEvent): ReadonlyArray<string> => (event.kind 
   event.conversationTitle === undefined ? 'This conversation has no title yet, so a title is optional.'
     : `The conversation's title is ${JSON.stringify(event.conversationTitle.title)}. A new title is optional.`,
   event.workerSource !== undefined ? 'Only the owning parent may include "threadTitle" in the first running Claim report.'
-    : 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.',
+    : 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>\\nModel: <your model ID>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.',
   TITLE_LIMIT,
 ].join(' ')]);
 
@@ -138,7 +138,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<Delivery
     ] : []),
     ...(events.some((e) => e.workerSource !== undefined) || sentBack.some(workerDraft) ? ['Use JSON for worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
     ...(asksForReplies || kinds.has('plan approved') || sentBack.length > 0 ? [
-      'For images, use JSON {"parts":[{"text":"- Your sentence."},{"path":"draft/image.png","alt":"What the image shows"}]}. Put disposable copies under ~/.jive/comment-watch/held/images/<reply key>/draft/ in a fresh private folder. For a verified worker report use this object inside "verified" and keep both required bullets.',
+      'For images, use JSON {"parts":[{"text":"- Your sentence."},{"path":"draft/image.png","alt":"What the image shows"},{"text":"Model: <your model ID>"}]}. Put disposable copies under ~/.jive/comment-watch/held/images/<reply key>/draft/ in a fresh private folder. For a verified worker report use this object inside "verified" and keep both required bullets.',
     ] : []),
     `For plain text, write only your words in the file. The command starts them with "${AGENT_PREFIX}", links what they answer where that is needed, and posts them once however often you run it. It prints the link to your reply, or why it is not posted. Post nothing there any other way.`,
     '',

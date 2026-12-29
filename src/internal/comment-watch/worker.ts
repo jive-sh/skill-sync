@@ -1,7 +1,7 @@
 import { imageDraft, type ImagePlacement } from './images';
 import { Option, Schema } from 'effect';
 import { blockedRefusal, MAX_PROGRESS_SENTENCES, PROGRESS_REPORT_WITHIN_SECONDS, progressRefusal } from './progress';
-import { replyRefusal } from './protocol';
+import { MODEL_LINE, replyRefusal, withStatedModel } from './protocol';
 
 export type WorkerSource = 'discord' | 'slack';
 export const isWorkerSource = (source: string): source is WorkerSource => source === 'discord' || source === 'slack';
@@ -54,6 +54,8 @@ export interface WorkerReport {
   readonly progress?: string;
   /** The bullets of a Blocked post (`progress.ts`): the worker's turn ended on a decision only the person can make. */
   readonly blocked?: string;
+  /** With words to post (`verified`, `progress` or `blocked`): the model their last line names, or none where it names none. */
+  readonly statedModel?: Option.Option<string>;
 }
 
 const decode = Schema.decodeUnknownOption(Report);
@@ -169,19 +171,19 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   if (blocked !== undefined) {
     // A Blocked report ends the worker's turn: it comes once the child's run has ended, and is no Done.
     if (worker.state !== 'completed') return { refused: `the worker is ${worker.state}: a Blocked report ends its turn, so send it with the task's state once that turn has ended` };
-    const words = blocked.trim();
+    const { words, maybeModel } = withStatedModel(blocked.trim());
     const why = blockedRefusal(words);
     if (why !== null) return { refused: why };
     if (words.length > MAX_REPORTED_POST_LENGTH) return { refused: `a Blocked report holds at most ${MAX_REPORTED_POST_LENGTH} characters, and this one holds ${words.length}` };
-    return { worker, firstRun, blocked: words };
+    return { worker, firstRun, blocked: words, statedModel: maybeModel };
   }
   if (progress !== undefined) {
     if (!AT_WORK.includes(worker.state)) return { refused: `the worker is ${worker.state}: report that without "progress"` };
-    const words = progress.trim();
+    const { words, maybeModel } = withStatedModel(progress.trim());
     const why = progressRefusal(words);
     if (why !== null) return { refused: why };
     if (words.length > MAX_REPORTED_POST_LENGTH) return { refused: `a check-in holds at most ${MAX_REPORTED_POST_LENGTH} characters, and this one holds ${words.length}` };
-    return { worker, firstRun, progress: words };
+    return { worker, firstRun, progress: words, statedModel: maybeModel };
   }
   if (verified === undefined) {
     const { threadTitle } = decoded.value;
@@ -190,14 +192,14 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   const draft = typeof verified === 'string' ? undefined : imageDraft(verified);
   if (draft && 'refused' in draft) return { refused: draft.refused };
   if (draft?.threadTitle !== undefined) return { refused: 'Only a running Claim can suggest a thread title.' };
-  const words = typeof verified === 'string' ? verified.trim() : draft!.text;
+  const { words, maybeModel } = withStatedModel(typeof verified === 'string' ? verified.trim() : draft!.text);
   const match = completion.exec(words);
   if (worker.state !== 'completed' || match === null || URL.parse(match[2]!) === null || URL.parse(match[2]!)?.pathname === '/' || match[2]!.startsWith(match[1]!) || words.length > MAX_REPORTED_POST_LENGTH) {
     return { refused: 'verified completion requires a finished task, a full commit link and a separate passing check formatted as "- The [checks](https://…) passed."' };
   }
   const why = replyRefusal(words);
   if (why !== null) return { refused: why };
-  return { worker, firstRun, verified: { words, ...(draft ? { images: draft.images } : {}), commit: match[1]!, evidence: match[2]! } };
+  return { worker, firstRun, verified: { words, ...(draft ? { images: draft.images } : {}), commit: match[1]!, evidence: match[2]! }, statedModel: maybeModel };
 };
 
 export const recoveryMessage = (input: { readonly key: string; readonly url: string; readonly worker: Worker; readonly delivery: string; readonly reminder?: string }) => {
@@ -221,10 +223,13 @@ export const progressRequestMessage = (input: { readonly key: string; readonly u
     `Forward this progress request to the owning topical thread ${worker.owner} using t3_thread_send mode auto with clientRequestId ${delivery}-owner. Only that parent may inspect task_status for ${worker.task}.`,
     `The watch posts a check-in each hour in the conversation of the plan approved at ${url} while its worker turn runs. Use t3_thread_read on ${worker.thread} now to see what the worker has finished and what it is doing. Never message, interrupt or restart it. Do not poll task_status on a running task.`,
     `If it still runs or waits, report with skill-sync reply ${key} <file> using JSON {"attempt":${worker.attempt},"task":<structured task result>,"thread":<t3_thread_read.thread>,"progress":"<the check-in's bullets>"}. For the same running first run of a Discord delegation, reuse the unchanged delegate_task result with the fresh thread. For a later run use the original ended task's task_status. Never infer state from messages.`,
-    `Write "progress" from that state as two bullets, in complete sentences in plain English: "- Done: " what was finished, and "- Remaining: " what remains, in at most ${MAX_PROGRESS_SENTENCES} sentences in all, and fewer where they say it. The watch posts them under the line "<N> hour check-in:".`,
+    `Write "progress" from that state as two bullets, in complete sentences in plain English: "- Done: " what was finished, and "- Remaining: " what remains, in at most ${MAX_PROGRESS_SENTENCES} sentences in all, and fewer where they say it. The watch posts them under the line "<N> hour check-in:". ${MODEL_IN_REPORT}`,
     `If the work needs the person's decision, end the worker's turn and report "blocked" instead, as your assignment says. If it has ended, report its end as usual, without "progress". Report within ${PROGRESS_REPORT_WITHIN_SECONDS / 60} minutes of this request: after that the check-in says you gave no update, and a later report is refused.`,
   ].join('\n');
 };
+
+/** How a worker report's words name the model that wrote them, as every reply's do. */
+const MODEL_IN_REPORT = `End the words of "progress", "blocked" or "verified" with one last line, "${MODEL_LINE}" and the exact ID of the model writing them, such as "${MODEL_LINE}claude-opus-5-5". The watch moves that line into the footer.`;
 
 /** The topical parent alone has access to task_status. T3's webhook just wakes the router. */
 export const reportInstructions = (attempt: number, source?: string) => [
@@ -234,6 +239,7 @@ export const reportInstructions = (attempt: number, source?: string) => [
   ] : []),
   'Do not poll task_status on a running task. Report a running Claim or pending request when supported by structured evidence. On completion notification use the original task_status and a fresh thread. For a later run in the same child, even after a provider switch, keep the original ended task and its provider. Report its pending child run or matching latest terminal run.',
   `When the work needs the person's decision, end the worker's turn and report "blocked": three bullets in order, "- Done: " what has shipped so far, with versions or commit links. "- Remaining: " what is left and why it can't go on without them. Finish with the question, with each option a bullet of its own under it and the one you recommend ending "(recommended)". It is posted at once, with a last bullet the watch adds: only a reply that tags the agent reaches it. That answer comes to you as a comment like any other: send it into the same child with t3_thread_send to start its next turn, and report that turn when it runs. Retry a refused or lost report with fresh state. Keep the task ID. Only after checking successful work and its evidence, include "verified" (Verified completion) with two Markdown bullets: "- Done in https://github.com/OWNER/REPO/commit/FULL_SHA. What changed." and "- The [checks](https://…/specific-result) passed." Never claim success for a handoff, timeout, cancellation or blocked task.`,
+  MODEL_IN_REPORT,
 ].join('\n');
 
 export const assignment = ({ key, source }: { key: string; source: WorkerSource }) => [

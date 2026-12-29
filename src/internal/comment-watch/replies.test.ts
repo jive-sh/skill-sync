@@ -26,7 +26,7 @@ const event = (over: Partial<SourceEvent>): SourceEvent => ({
 // -------------------------------------------------------------------------------------------- what a thread is told
 
 const message = (...events: ReadonlyArray<SourceEvent>) => deliveryMessage({ events, sentBack: [], tag: 'clanker' });
-const SUGGEST_TITLE = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.';
+const SUGGEST_TITLE = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>\\nModel: <your model ID>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.';
 const TITLE_LIMIT = 'Suggest a plain title of 1–3 words only if it describes this discussion noticeably more clearly. Otherwise omit "threadTitle". Never change the title yourself.';
 /** What an item says of a conversation that has no title, on any source. */
 const UNTITLED = `This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE} ${TITLE_LIMIT}`;

@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, afterDoneLink, AGENT_PREFIX, asAgents, commandOf, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, partsOf, replyRefusal, RESOLVING, sameWords, withoutTag } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, afterDoneLink, AGENT_PREFIX, asAgents, commandOf, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, partsOf, replyRefusal, RESOLVING, sameWords, withoutTag, withStatedModel } from './protocol';
 
 const TAG = 'clanker';
 const MISSING = missingPermissionNotice({ permission: 'the Write role in o/r', grant: 'have an admin of the repository add it', tag: TAG });
@@ -283,4 +283,28 @@ test.each([
   { name: 'other words first', bullet: 'I am Done in https://github.com/o/r/commit/0123. I renamed it.' },
 ])('a bullet with $name has no Done link', ({ bullet }) => {
   expect(afterDoneLink(bullet)).toEqual(Option.none());
+});
+
+test.each([
+  { name: 'a model ID', text: '- It is fixed.\nModel: claude-opus-5-5', words: '- It is fixed.', model: 'claude-opus-5-5' },
+  { name: 'a dotted ID after a plan, with a trailing blank line', text: '**Plan**\n- I will rename it.\n\nModel: gpt-6.3-astra\n', words: '**Plan**\n- I will rename it.', model: 'gpt-6.3-astra' },
+  { name: 'a provider and version', text: '- It is fixed.\nModel: provider/claude_opus-5-5:0', words: '- It is fixed.', model: 'provider/claude_opus-5-5:0' },
+  { name: 'Windows line ends', text: '- It is fixed.\r\nModel: gemini-3-pro', words: '- It is fixed.', model: 'gemini-3-pro' },
+])('words ending with a Model line naming $name lose that line and name the model as written', ({ text, words, model }) => {
+  expect(withStatedModel(text)).toEqual({ words, maybeModel: Option.some(model) });
+});
+
+test.each([
+  { name: 'no Model line', text: '- It is fixed.', words: '- It is fixed.' },
+  { name: 'a Model line that is not the last', text: 'Model: claude-opus-5-5\n- It is fixed.', words: 'Model: claude-opus-5-5\n- It is fixed.' },
+  { name: 'two Model lines', text: '- It is fixed.\n  Model: bad1\nModel: good2', words: '- It is fixed.' },
+  ...['[gpt1](https://example.com)', '@agent1', '`model1`', 'm\u0000x1', 'm\u202ex1', 'https://test1', 'a1'.repeat(51)].map(model => ({
+    name: 'an unsafe or overlong ID', text: `- It is fixed.\nModel: ${model}`, words: '- It is fixed.',
+  })),
+  { name: 'an empty Model line', text: '- It is fixed.\nModel: ', words: '- It is fixed.' },
+  { name: '"unknown"', text: '- It is fixed.\nModel: unknown', words: '- It is fixed.' },
+  { name: 'a placeholder', text: '- It is fixed.\nModel: <model id>', words: '- It is fixed.' },
+  { name: 'a name of several words', text: '- It is fixed.\nModel: Claude Opus 5.5', words: '- It is fixed.' },
+])('words with $name name no model', ({ text, words }) => {
+  expect(withStatedModel(text)).toEqual({ words, maybeModel: Option.none() });
 });

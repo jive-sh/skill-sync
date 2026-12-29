@@ -8,6 +8,7 @@ import * as harness from '../../slack-harness';
 import { FakeJev } from '../fakes/fake-jev.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
+import { withModel } from '../fakes/model-line.test';
 import { targetKey } from '../key';
 import { watchDatabase } from '../paths';
 import { FIND_EVERY_SECONDS, makeCommentWatch } from '../service';
@@ -29,12 +30,12 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
   const report = '- I could not verify that the review thread was created.';
   const redraft = state === 'redraft after withdrawal';
   const jev = new FakeJev();
-  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(plan);
+  const invoke = spyOn(harness, 'runSlackHarness').mockResolvedValueOnce(withModel(plan));
   if (redraft) {
     jev.fragmentsIn.add('Unconfirmed draft');
-    invoke.mockResolvedValueOnce('- Unconfirmed draft.');
+    invoke.mockResolvedValueOnce(withModel('- Unconfirmed draft.'));
   }
-  invoke.mockResolvedValue(report);
+  invoke.mockResolvedValue(withModel(report));
   let now = Date.now() / 1000;
   const start = async () => {
     const source = slack.source(join(home, 'tokens'), channels);

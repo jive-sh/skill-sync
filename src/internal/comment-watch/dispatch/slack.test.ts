@@ -186,6 +186,7 @@ test('a native Plan list containing the proposed steps becomes an approvable pla
     ] },
   ] }).split('\n').slice(1).join('\n');
   const draft = slackCommentDraft(raw);
+  expect(slackCommentDraft(`${raw}\nModel: gpt-6.3-astra\n`)).toBe(`${draft}\nModel: gpt-6.3-astra`);
   expect(draft).toBe('**Plan**\n- I will look up the open pull requests.\n- I will create one entry for each.');
   expect(replyRefusal(draft)).toBeNull();
   expect(isPlan('🤖: ' + draft)).toBeTrue();

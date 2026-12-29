@@ -190,7 +190,28 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       },
     });
 
-  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, models };
+  const pageData = async (stoppedDrafting?: string): Promise<RefinementPageData> => {
+    const now = Date.now() / 1000;
+    const declared = platform.steps.declaredWorkflows();
+    // The engine keeps unfinished runs after an upgrade removes their workflow. Only registered workflows can resume.
+    const active = new Set(declared.map(d => d.name));
+    const unfinished = (await Effect.runPromise(platform.storage.engine.unfinishedRuns())).filter(run => active.has(run.workflow));
+    const newest = await Effect.runPromise(platform.storage.stepRecords.newestStepRecords(unfinished.map((u) => u.run)));
+    const figures: Record<string, object> = {};
+    for (const d of declared) {
+      const read = await Effect.runPromise(platform.figures({ workflow: d.name, now, hours: FIGURES_HOURS }));
+      if (read !== null) figures[d.name] = read;
+    }
+    return {
+      view: thinnedView(await Effect.runPromise(platform.view({ now, top: WORKFLOW }))),
+      runsNow: runsNow({ declared, unfinished, newest, claims: claimsCounting(await Effect.runPromise(platform.storage.claims.openAgentClaims()), new Set(unfinished.map((u) => u.run))) }),
+      cpu: { limit: os.cpus().length, use: null },
+      figures,
+      ...(stoppedDrafting === undefined ? {} : { draftingNotRunning: stoppedDrafting }),
+    };
+  };
+
+  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, models, pageData };
 };
 
 /** What the live modules need beyond the service's configuration: skill-sync's synced list. */
@@ -468,24 +489,7 @@ export const startSkillRefinement = async (input: {
         return { item };
       },
     }] },
-    pageData: async () => {
-      const now = Date.now() / 1000;
-      const declared = platform.steps.declaredWorkflows();
-      const unfinished = await Effect.runPromise(platform.storage.engine.unfinishedRuns());
-      const newest = await Effect.runPromise(platform.storage.stepRecords.newestStepRecords(unfinished.map((u) => u.run)));
-      const figures: Record<string, object> = {};
-      for (const d of declared) {
-        const read = await Effect.runPromise(platform.figures({ workflow: d.name, now, hours: FIGURES_HOURS }));
-        if (read !== null) figures[d.name] = read;
-      }
-      return {
-        view: thinnedView(await Effect.runPromise(platform.view({ now, top: WORKFLOW }))),
-        runsNow: runsNow({ declared, unfinished, newest, claims: claimsCounting(await Effect.runPromise(platform.storage.claims.openAgentClaims()), new Set(unfinished.map((u) => u.run))) }),
-        cpu: { limit: os.cpus().length, use: null },
-        figures,
-        ...(stoppedDrafting === undefined ? {} : { draftingNotRunning: stoppedDrafting }),
-      };
-    },
+    pageData: () => service.pageData(stoppedDrafting),
     setLimit: async ({ workflow, limit, value }) => {
       if (!platform.steps.declaredWorkflows().some((d) => d.name === workflow)) throw new Error(`no workflow ${workflow} runs here`);
       if (value !== null && (!Number.isInteger(value) || value < 0)) throw new Error(`a limit is a whole number of 0 or more, not ${value}`);

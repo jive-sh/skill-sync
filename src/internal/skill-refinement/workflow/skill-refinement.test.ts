@@ -483,12 +483,16 @@ test('an upgrade ignores unfinished Skill consolidation work and can still trans
   await previous.runtime.runPromise(Effect.void);
   await previous.runtime.dispose();
 
-  // A run left in the old engine when the daemon stopped, with no reply yet.
-  const engine = new Database(engineDatabase(folders));
-  try {
-    engine.run(`INSERT INTO cluster_messages (id, shard_id, entity_type, entity_id, kind, tag, payload, headers, request_id)
-      VALUES (1, 'default:1', 'Workflow/Skill consolidation', 'unfinished', 0, 'run', '{"run":"unfinished"}', '{}', 1)`);
-  } finally { engine.close(); }
+  // A run left in the engine when the daemon stopped, with no reply yet.
+  const unfinished = (id: number, workflow: string) => {
+    const run = `unfinished-${id}`;
+    const engine = new Database(engineDatabase(folders));
+    try {
+      engine.query(`INSERT INTO cluster_messages (id, shard_id, entity_type, entity_id, kind, tag, payload, headers, request_id)
+        VALUES (?, 'default:1', ?, ?, 0, 'run', ?, '{}', ?)`).run(id, `Workflow/${workflow}`, run, JSON.stringify({ run }), id);
+    } finally { engine.close(); }
+  };
+  unfinished(1, retired);
 
   const service = open();
   try {
@@ -503,6 +507,10 @@ test('an upgrade ignores unfinished Skill consolidation work and can still trans
       },
     });
     expect(copied).toBe(1);
+    unfinished(2, WORKFLOW);
+    const { runsNow } = await service.pageData();
+    expect(runsNow).not.toContainEqual(expect.objectContaining({ workflow: retired }));
+    expect(runsNow).toContainEqual(expect.objectContaining({ workflow: WORKFLOW, runs: 1 }));
     expect(await Effect.runPromise(service.platform.storage.engine.runningRuns(retired))).toBe(1);
   } finally { await service.runtime.dispose(); }
 });

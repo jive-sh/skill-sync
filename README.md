@@ -525,7 +525,8 @@ run history and files on this machine.
   lines the winner replaces, nothing is installed, and the item's next run drafts on the new text. Still open:
   skill-sync keeps the later of two edits to a file, so a `history.md` entry two machines append within one sync cycle
   loses one of them, and two machines can pick the same A/B case number.
-- A machine with no copy of the skill, or no `claude` CLI, runs no workflow; the dashboard says which.
+- Skill refinement requires a local copy of `autonomous-skill-refinement`. If no configured writer is available,
+  the daemon can still accept feedback. The dashboard shows why local drafting stopped.
 
 ## Comment watch
 

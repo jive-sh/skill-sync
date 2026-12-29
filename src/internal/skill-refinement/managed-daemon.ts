@@ -1,8 +1,7 @@
 import { Option } from 'effect';
 import { join } from 'node:path';
 import { classifierBinding, classifierConnector } from './model-bindings';
-import { managedDeploymentFetch } from './managed-deployment-fetch';
-import { managedWorkerCredentials } from './managed-worker-credentials';
+import { managedWorkerProxy } from './managed-worker-credentials';
 import type { ServiceBackoff } from '../service-backoff';
 import type { runManagedTurn } from 'skill-sync-managed-runtime';
 import type { startSkillRefinement } from './service';
@@ -12,8 +11,12 @@ type TurnInput = Parameters<Managed['workOnce']>[0];
 /** One request to skill-sync's service, signed in as this machine: the managed steps read and install the synced skills through it. */
 export type SkillSyncServiceRequest = Parameters<typeof runManagedTurn>[0]['skillSync'];
 
-export const managedDaemon = ({ home, machineId, serviceBackoff, signal, skillSync }: {
+const NO_WORKER_TOKEN = async (): Promise<string> => '';
+
+export const managedDaemon = ({ home, organization, machineId, serviceBackoff, signal, skillSync }: {
   readonly home: string;
+  /** The Jive organization to proxy managed worker traffic to; defaults to `jive-sh`. */
+  readonly organization?: string;
   /** The daemon's one wait after the Skill Sync service refused a request for its load or its fault (`fetchServer`). */
   readonly serviceBackoff: ServiceBackoff;
   /**
@@ -29,11 +32,11 @@ export const managedDaemon = ({ home, machineId, serviceBackoff, signal, skillSy
   return {
     signal,
     connect: async () => {
-      const credentials = await managedWorkerCredentials(home);
+      const proxy = await managedWorkerProxy(home, organization);
       run ??= (await import('skill-sync-managed-runtime')).runManagedTurn;
-      return credentials;
+      return proxy;
     },
-    workOnce: async ({ deployment, token, filesForRun, config, writer, modelOffers }: TurnInput) => {
+    workOnce: async ({ deployment, request, filesForRun, config, writer, modelOffers }: TurnInput) => {
       if (run === undefined) throw new Error('Managed skill refinement is not connected');
       const worker = machineId();
       if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
@@ -43,7 +46,11 @@ export const managedDaemon = ({ home, machineId, serviceBackoff, signal, skillSy
         throw new Error(`the Skill Sync service is refusing this machine's requests, so it takes nothing until ${new Date(maybeWaitEnd.value).toISOString()}, when the wait after its last refusal ends`);
       }
       return await run({
-        deployment, token, filesForRun, worker, request: managedDeploymentFetch,
+        deployment,
+        token: NO_WORKER_TOKEN,
+        filesForRun,
+        worker,
+        request,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
         jev: {

@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from 'bun:test';
+import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -11,25 +11,49 @@ import { managedDaemon } from './managed-daemon';
 import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
 import { ServiceBackoff } from '../service-backoff';
 
-/** A jive-daemon on `jive`'s socket that grants every worker token request; `grants` holds each request. */
-const startGrantingDaemon = async (jive: string) => {
-  const grants: unknown[] = [];
+/** A fake jive-daemon on `jive`'s socket handling `GetSession` and `ProxyOrganizationWorkerFunction`. */
+const startProxyingDaemon = async (
+  jive: string,
+  handleFunction: (req: { readonly organization: string; readonly kind: string; readonly path: string; readonly args: Record<string, unknown> }) => { readonly status: number; readonly bodyJson: string },
+) => {
+  const seen: Array<Record<string, unknown>> = [];
   const server = createServer(socket => {
     createInterface({ input: socket }).once('line', line => {
       const { requestId, request } = JSON.parse(line);
-      grants.push(request);
-      socket.end(JSON.stringify({ requestId, response: {
-        _tag: 'WorkerToken', organization: 'jive-sh', purpose: 'work',
-        deployment: 'https://fixture.convex.cloud', token: 'fixture.work.' + grants.length,
-        expiresAt: Date.now() + 60_000,
-      } }) + '\n');
+      seen.push(request);
+      if (request._tag === 'GetSession') {
+        socket.end(JSON.stringify({
+          requestId,
+          response: { _tag: 'SignedIn', username: 'fixture', expiresAt: new Date(Date.now() + 60_000).toISOString(), confirmedByServer: true },
+        }) + '\n');
+        return;
+      }
+      if (request._tag === 'ProxyOrganizationWorkerFunction') {
+        const parsedArgs: unknown = JSON.parse(request.argsJson);
+        if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
+          socket.end(JSON.stringify({ requestId, response: { _tag: 'Refused', reason: 'Worker proxy arguments must be a JSON object.' } }) + '\n');
+          return;
+        }
+        const answer = handleFunction({
+          organization: request.organization,
+          kind: request.kind,
+          path: request.path,
+          args: parsedArgs as Record<string, unknown>,
+        });
+        socket.end(JSON.stringify({
+          requestId,
+          response: { _tag: 'ProxiedWorkerFunction', status: answer.status, bodyJson: answer.bodyJson },
+        }) + '\n');
+        return;
+      }
+      socket.end(JSON.stringify({ requestId, response: { _tag: 'Refused', reason: `unexpected ${request._tag}` } }) + '\n');
     });
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(join(jive, 'jive-daemon.sock'), resolve);
   });
-  return { grants, server };
+  return { seen, server };
 };
 
 /** These turns claim no run, so no step calls a model. */
@@ -45,12 +69,11 @@ const turnConfig = (home: string) => ({
   opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
 });
 
-test.skipIf(process.platform === 'win32')('with fresh Jive grants and the packaged zero agent budget, the daemon reports writers but asks only for code', async () => {
+test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the packaged zero agent budget, the daemon reports writers, asks only for code, and requests zero worker tokens', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
-  const { grants, server } = await startGrantingDaemon(jive);
-  const requests: unknown[] = [];
+  const proxiedCalls: Array<{ readonly organization: string; readonly kind: string; readonly path: string }> = [];
   const offered: { workflow: string; step: string }[] = [];
   const { budgets } = skillRefinement.graph;
   const windows = [{ window: 'Weekly', remainingPercent: 63, resetsAt: 1_900_000_000_000 }];
@@ -58,23 +81,23 @@ test.skipIf(process.platform === 'win32')('with fresh Jive grants and the packag
   const versions: unknown[] = [];
   const modelOffers: unknown[] = [];
   const labels: string[] = [];
-  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[url, init]: Parameters<typeof fetch>) => {
-    const body = JSON.parse(String(init?.body));
-    requests.push({
-      url: String(url), rpc: body.path, authorization: new Headers(init?.headers).get('authorization'),
-    });
-    if (body.path === 'workers:take') {
-      offered.push(...body.args[0].steps);
-      versions.push(body.args[0].packageVersions);
-      modelOffers.push(body.args[0].modelOffers);
-      labels.push(body.args[0].worker);
+  const { seen, server } = await startProxyingDaemon(jive, ({ organization, kind, path, args }) => {
+    proxiedCalls.push({ organization, kind, path });
+    if (path === 'workers:take') {
+      offered.push(...(args['steps'] as { workflow: string; step: string }[]));
+      versions.push(args['packageVersions']);
+      modelOffers.push(args['modelOffers']);
+      labels.push(String(args['worker']));
     }
-    const value = body.path === 'workers:budgets' ? [{ workflow: skillRefinement.name, budgets }] : null;
-    return Response.json({ status: 'success', value, logLines: [] });
-  }) as typeof fetch);
+    const value = path === 'workers:budgets' ? [{ workflow: skillRefinement.name, budgets }] : null;
+    return {
+      status: 200,
+      bodyJson: JSON.stringify({ status: 'success', value, logLines: [] }),
+    };
+  });
   try {
     const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
-    const grant = await worker.connect();
+    const connection = await worker.connect();
     const config = {
       ...turnConfig(home), jevModel: 'jev-latest', typesafeApiKey: () => 'private-fixture',
       subscriptions: [
@@ -98,16 +121,16 @@ test.skipIf(process.platform === 'win32')('with fresh Jive grants and the packag
     const models = refinementModels(config, writers);
     expect((await models.report())['drafting']?.active).toBe(1);
     const result = await worker.workOnce({
-      deployment: grant.deployment,
-      token: grant.workToken,
+      deployment: connection.deployment,
+      request: connection.request,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config, modelOffers: models.modelOffers,
       writer: unusedWriter,
     });
     expect(result).toEqual({ maybeStep: Option.none(), maybeInstalledTask: Option.none() });
-    expect(requests).toEqual([
-      { url: 'https://fixture.convex.cloud/api/query', rpc: 'workers:budgets', authorization: 'Bearer fixture.work.2' },
-      { url: 'https://fixture.convex.cloud/api/mutation', rpc: 'workers:take', authorization: 'Bearer fixture.work.3' },
+    expect(proxiedCalls).toEqual([
+      { organization: 'jive-sh', kind: 'query', path: 'workers:budgets' },
+      { organization: 'jive-sh', kind: 'mutation', path: 'workers:take' },
     ]);
     // The jive-sh organization installs only skillRefinement since its 0.12.0; a step of any other workflow, as the
     // bundled worker's skillRefinementRetries was, made every take fail.
@@ -124,13 +147,15 @@ test.skipIf(process.platform === 'win32')('with fresh Jive grants and the packag
       { workflow: 'skillRefinement', resource: 'jev', model: 'jev-latest', connector: 'TypeSafe', available: true, windows: [] },
     ]]);
     expect(new Set(offered.map(step => step.workflow))).toEqual(new Set(['skillRefinement']));
-    expect(grants).toEqual(Array.from({ length: 3 }, () => ({
-      _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
-    })));
+    expect(seen.map((entry) => entry['_tag'])).toEqual([
+      'GetSession',
+      'ProxyOrganizationWorkerFunction',
+      'ProxyOrganizationWorkerFunction',
+    ]);
+    expect(seen.some((entry) => entry['_tag'] === 'GetWorkerToken')).toBe(false);
     // The platform shows this label as "run by <label>", so it is the machine's ID and never its key.
     expect(labels).toEqual(['fixture-machine']);
   } finally {
-    rpc.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmdirSync(jive);
     rmdirSync(home);
@@ -141,24 +166,24 @@ test.skipIf(process.platform === 'win32')('a signed-out machine takes no step, s
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
-  const { server } = await startGrantingDaemon(jive);
-  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (..._request: Parameters<typeof fetch>): Promise<Response> => {
-    throw new Error('a signed-out machine reached the deployment');
-  }) as typeof fetch);
+  let proxied = 0;
+  const { server } = await startProxyingDaemon(jive, () => {
+    proxied += 1;
+    throw new Error('a signed-out machine reached the proxy');
+  });
   try {
     const worker = managedDaemon({ home, machineId: () => undefined, serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
-    const grant = await worker.connect();
+    const connection = await worker.connect();
     const failure = await worker.workOnce({
-      deployment: grant.deployment,
-      token: grant.workToken,
+      deployment: connection.deployment,
+      request: connection.request,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home), *modelOffers() { return []; },
       writer: unusedWriter,
     }).then(() => 'the turn succeeded', (error: Error) => error.message);
     expect(failure).toBe('this machine is not signed in to skill-sync, so it has no ID to work under');
-    expect(rpc).not.toHaveBeenCalled();
+    expect(proxied).toBe(0);
   } finally {
-    rpc.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
@@ -168,19 +193,20 @@ test.skipIf(process.platform === 'win32')('while the Skill Sync service refuses 
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
-  const { server } = await startGrantingDaemon(jive);
   let clock = Date.parse('2026-12-28T12:00:00Z');
   const serviceBackoff = new ServiceBackoff(() => clock);
   // The service's first refusal holds every request for 30 s, until 12:00:30.
   serviceBackoff.refused({ retryAfter: null });
   const stop = new AbortController();
   const calls: string[] = [];
-  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[, init]: Parameters<typeof fetch>) => {
-    const body = JSON.parse(String(init?.body));
-    calls.push(body.path);
-    if (body.path === 'workers:take') stop.abort();
-    return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
-  }) as typeof fetch);
+  const { server } = await startProxyingDaemon(jive, ({ path }) => {
+    calls.push(path);
+    if (path === 'workers:take') stop.abort();
+    return {
+      status: 200,
+      bodyJson: JSON.stringify({ status: 'success', value: path === 'workers:budgets' ? [] : null, logLines: [] }),
+    };
+  });
   const logged: string[] = [];
   try {
     const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff, signal: stop.signal, skillSync: noSkillSyncService });
@@ -189,11 +215,11 @@ test.skipIf(process.platform === 'win32')('while the Skill Sync service refuses 
       // Each wait between turns moves the daemon's clock 20 s, so the second ends the refusal's wait.
       wait: async () => { calls.push('wait'); clock += 20_000; },
       connect: async () => {
-        const grant = await worker.connect();
+        const connection = await worker.connect();
         return {
           sendFeedback: async () => { throw new Error('the fixture queues no feedback'); },
           workOnce: async () => Option.isSome((await worker.workOnce({
-            deployment: grant.deployment, token: grant.workToken,
+            deployment: connection.deployment, request: connection.request,
             filesForRun: () => { throw new Error('the fixture has no claimed run'); },
             config: turnConfig(home), *modelOffers() { return []; }, writer: unusedWriter,
           })).maybeStep),
@@ -209,7 +235,6 @@ test.skipIf(process.platform === 'win32')('while the Skill Sync service refuses 
     const held = "the Skill Sync service is refusing this machine's requests, so it takes nothing until 2026-12-28T12:00:30.000Z, when the wait after its last refusal ends";
     expect(logged).toEqual([`work failing: ${held}`, `work recovered after: ${held}`]);
   } finally {
-    rpc.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
@@ -220,22 +245,22 @@ test.skipIf(process.platform === 'win32')("a deployment's raw error page reaches
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
-  const { server } = await startGrantingDaemon(jive);
-  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (..._request: Parameters<typeof fetch>) =>
-    new Response('<html>upstream proxy page fixture.work.1</html>', { status: 502 })) as typeof fetch);
+  const { server } = await startProxyingDaemon(jive, () => ({
+    status: 502,
+    bodyJson: '<html>upstream proxy page</html>',
+  }));
   try {
     const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
-    const grant = await worker.connect();
+    const connection = await worker.connect();
     const failure = await worker.workOnce({
-      deployment: grant.deployment,
-      token: grant.workToken,
+      deployment: connection.deployment,
+      request: connection.request,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home), *modelOffers() { return []; },
       writer: unusedWriter,
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
   } finally {
-    rpc.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
@@ -246,28 +271,28 @@ test.skipIf(process.platform === 'win32')("the organization's refusal of a take 
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
-  const { server } = await startGrantingDaemon(jive);
-  const rpc = spyOn(globalThis, 'fetch').mockImplementation((async (...[, init]: Parameters<typeof fetch>) => {
-    const body = JSON.parse(String(init?.body));
-    if (body.path === 'workers:budgets') return Response.json({ status: 'success', value: [], logLines: [] });
-    return Response.json({
-      status: 'error', errorMessage: '[Request ID: fixture] Server Error',
-      errorData: { tag: 'WorkflowNotRegistered', message: 'workflow fixture is not installed in this organization' }, logLines: [],
-    }, { status: 560 });
-  }) as typeof fetch);
+  const { server } = await startProxyingDaemon(jive, ({ path }) => {
+    if (path === 'workers:budgets') return { status: 200, bodyJson: JSON.stringify({ status: 'success', value: [], logLines: [] }) };
+    return {
+      status: 560,
+      bodyJson: JSON.stringify({
+        status: 'error', errorMessage: '[Request ID: fixture] Server Error',
+        errorData: { tag: 'WorkflowNotRegistered', message: 'workflow fixture is not installed in this organization' }, logLines: [],
+      }),
+    };
+  });
   try {
     const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
-    const grant = await worker.connect();
+    const connection = await worker.connect();
     const failure = await worker.workOnce({
-      deployment: grant.deployment,
-      token: grant.workToken,
+      deployment: connection.deployment,
+      request: connection.request,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config: turnConfig(home), *modelOffers() { return []; },
       writer: unusedWriter,
     }).then(() => 'the turn succeeded', describeManagedFailure);
     expect(failure).toBe('PlatformCallFailed: call=take; cause: [Request ID: fixture] Server Error (WorkflowNotRegistered: workflow fixture is not installed in this organization)');
   } finally {
-    rpc.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
@@ -279,7 +304,7 @@ const settingsIn = (home: string) => {
   writeFileSync(join(home, '.jive', 'skill-sync.json'), JSON.stringify({ inferenceSubscriptions: [{ provider: 'claude', account: '.claude', model: 'claude-opus-5-5' }] }));
 };
 
-test('a fresh skill copy starts its legacy intake when managed grants are unavailable', async () => {
+test('a fresh skill copy starts its legacy intake when managed proxy is unavailable', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-fresh-'));
   const skill = join(home, '.claude', 'skills', 'autonomous-skill-refinement');
   mkdirSync(skill, { recursive: true });
@@ -290,7 +315,7 @@ test('a fresh skill copy starts its legacy intake when managed grants are unavai
     'import { startSkillRefinement } from ' + service + ';',
     'await startSkillRefinement({',
     "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: 'unused', syncedSkills: async () => [],",
-    "  managed: { signal: new AbortController().signal, connect: async () => { throw new Error('no grant'); },",
+    "  managed: { signal: new AbortController().signal, connect: async () => { throw new Error('no proxy'); },",
     "    workOnce: async () => { throw new Error('no connection'); } },",
     '  onState: async state => {',
     "    if ('notRunning' in state) throw new Error(state.notRunning);",
@@ -307,7 +332,7 @@ test('a fresh skill copy starts its legacy intake when managed grants are unavai
     // The daemon's log gets the failed connect once, with its cause and what the worker does next.
     expect({ code: await child.exited, error }).toEqual({
       code: 0,
-      error: '[skill refinement] the managed worker could not connect: no grant; it tries again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers\n',
+      error: '[skill refinement] the managed worker could not connect: no proxy; it tries again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers\n',
     });
   } finally {
     if (child.exitCode === null) child.kill();
@@ -342,8 +367,7 @@ test("each managed turn that takes a step logs one line with its step, run, item
     "  async () => ({ maybeStep: step({ run: 'run-1', maybeItem: Option.some('item-1'), end: { _tag: 'Completed', endState: 'drafted' } }), maybeInstalledTask: Option.none() }),",
     "  async () => ({ maybeStep: step({ run: 'run-2', maybeItem: Option.some('item-2'), end: { _tag: 'Completed', endState: 'installed' } }), maybeInstalledTask: Option.some('task-1') }),",
     // As the bundled runtime's steps do: the writer fails, the task records only that, and the run fails.
-    '  async ({ writer, token }) => {',
-    '    await token();',
+    '  async ({ writer }) => {',
     "    const written = await writer.write({ system: 'the rules', prompt: 'the request' });",
     "    return { maybeStep: Option.some({ workflow: 'skillRefinement', step: 'requeueDue', run: 'run-3', maybeItem: Option.none(), end: { _tag: 'Failed', reason: 'WriterError: ' + written.failed } }), maybeInstalledTask: Option.none() };",
     '  },',
@@ -352,8 +376,7 @@ test("each managed turn that takes a step logs one line with its step, run, item
     'await startSkillRefinement({',
     "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: " + JSON.stringify(claude) + ', syncedSkills: async () => [],',
     '  managed: { signal: new AbortController().signal,',
-    "    connect: async () => ({ deployment: new URL('https://fixture.convex.cloud/?token=deployment-secret'), site: new URL('https://fixture.convex.site/?token=site-secret'),",
-    "      workToken: async () => 'work-token-secret', intakeToken: async () => 'intake-token-secret' }),",
+    "    connect: async () => ({ deployment: new URL('https://jive-daemon-proxy.invalid/?token=deployment-secret'), request: fetch, sendHttp: async () => new Response('{}') }),",
     '    workOnce: async (input) => {',
     '      const turn = turns.shift();',
     '      if (turn === undefined) process.exit(0);',
@@ -375,7 +398,7 @@ test("each managed turn that takes a step logs one line with its step, run, item
       "[skill refinement] the managed worker took step requeueDue of skillRefinement run run-3: it failed: WriterError: the writer failed to write; the writer failed, in its own words, which only this machine's log keeps: claude failed: the account fixture@example.org has no access to /home/fixture/.claude-work",
       "[skill refinement] the managed worker took step draft of skillRefinement run run-4 for feedback item item-4: neither its end nor its failure reached the organization, which gives the step out again once the run's lease ends",
     ]);
-    for (const secret of ['work-token-secret', 'intake-token-secret', 'deployment-secret', 'site-secret', 'token=', 'fixture.convex']) {
+    for (const secret of ['deployment-secret', 'token=', 'jive-daemon-proxy.invalid']) {
       expect(output + error).not.toContain(secret);
     }
   } finally {
@@ -418,8 +441,7 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     'await startSkillRefinement({',
     "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: " + JSON.stringify(claude) + ', syncedSkills: async () => [],',
     '  managed: { signal: new AbortController().signal,',
-    "    connect: async () => ({ deployment: new URL('https://fixture.convex.cloud/'), site: new URL('https://fixture.convex.site'),",
-    "      workToken: async () => 'fixture', intakeToken: async () => 'fixture' }),",
+    "    connect: async () => ({ deployment: new URL('https://jive-daemon-proxy.invalid/'), request: fetch, sendHttp: async () => new Response('{}') }),",
     // As the bundled runner's steps call the writer they are handed: twice, the second while the first account's limit holds.
     '    workOnce: async ({ writer }) => {',
     "      const first = await writer.write({ system: 'the rules', prompt: 'first' });",
@@ -460,7 +482,7 @@ test.each([
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-old-deployment-'));
   try {
     const refusal = await runManagedTurn({
-      deployment: new URL('https://fixture.convex.cloud'), worker: 'new-worker', token: async () => 'fixture',
+      deployment: new URL('https://fixture.convex.cloud'), worker: 'new-worker', token: async () => '',
       cacheRoot: home, skillSync: noSkillSyncService, writer: unusedWriter,
       *modelOffers() { return []; },
       jev: { apiKey: () => '', model: 'fixture-jev', maybeConnector: Option.none() },

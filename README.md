@@ -70,8 +70,11 @@ Each machine has a key and an ID:
   changes nothing else. The dashboard, the refinement tab and the workflow platform's "run by" label all show the ID.
   A connected daemon hears of a rename at once, and skill refinement's next turn runs under the new ID.
 
-The skill-sync daemon needs jive-daemon 0.30.0 or later. When jive-daemon is not running, or is too old to answer, the
+The skill-sync daemon needs jive-daemon 0.42.0 or later. When jive-daemon is not running, or is too old to answer, the
 daemon does not sign in and logs that you should run `jive upgrade`, which installs and starts the current jive-daemon.
+Managed skill-refinement workers talk to the organization server directly through local `jive-daemon`
+(`ProxyOrganizationWorkerFunction` and `ProxyOrganizationWorkerHttp` over `~/.jive/jive-daemon.sock`), so `skill-sync`
+never requests or holds a worker token or session credential.
 
 **Signing in.** The first `skill-sync login` on a computer needs `--id <id>`. Without one, or with an invalid ID or one
 another machine has, the sign-in is refused with the reason. A machine the service already knows keeps its ID, and a

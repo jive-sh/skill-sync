@@ -12,7 +12,7 @@
         "@agentclientprotocol/sdk": "2.15.0",
         "@effect/platform-bun": "^4.2.1",
         "@effect/sql-sqlite-bun": "4.2.1",
-        "@jive-sh/jive": "0.41.0",
+        "@jive-sh/jive": "0.42.0",
         "@jive-sh/workflow-platform": "^0.7.0",
         "@openfeature/core": "1.12.0",
         "@openfeature/server-sdk": "1.23.0",
@@ -34,7 +34,7 @@
     "managed-runtime": {
       "name": "skill-sync-managed-runtime",
       "dependencies": {
-        "@jive-sh/workflow-platform": "5.8.1",
+        "@jive-sh/workflow-platform": "^5.10.0",
         "effect": "4.2.1",
         "jive-agentic-workflow-skill-refinement": "0.11.0",
       },
@@ -133,19 +133,19 @@
 
     "@hono/node-server": ["@hono/node-server@2.1.13", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw=="],
 
-    "@jive-sh/jive": ["@jive-sh/jive@0.41.0", "", { "dependencies": { "@effect/platform-bun": "^4.1.7", "@jive-sh/server-client": "0.68.0", "convex": "^1.48.0", "effect": "^4.1.7", "effective-modules": "0.3.7" }, "optionalDependencies": { "@jive-sh/jive-darwin-arm64": "npm:@jive-sh/jive@0.41.0-latest-darwin-arm64", "@jive-sh/jive-darwin-x64": "npm:@jive-sh/jive@0.41.0-latest-darwin-x64", "@jive-sh/jive-linux-arm64": "npm:@jive-sh/jive@0.41.0-latest-linux-arm64", "@jive-sh/jive-linux-x64": "npm:@jive-sh/jive@0.41.0-latest-linux-x64", "@jive-sh/jive-windows-x64": "npm:@jive-sh/jive@0.41.0-latest-windows-x64" }, "hasInstallScript": true, "bin": { "jive": "commands/jive", "jive-daemon": "commands/jive-daemon", "jive-ssh-sign": "commands/jive-ssh-sign" } }, "sha512-GHt/H9YsqkPL10dUoCbCEzqIyoV8VSKAeBZ+YKMeo+wVLxOz9CVVkYgk5okIwvW+5nyR6Fi+IpoqjCgrTK/L7A=="],
+    "@jive-sh/jive": ["@jive-sh/jive@0.42.0", "", { "dependencies": { "@effect/platform-bun": "^4.1.7", "@jive-sh/server-client": "0.75.0", "convex": "^1.48.0", "effect": "^4.1.7", "effective-modules": "0.3.7" }, "optionalDependencies": { "@jive-sh/jive-darwin-arm64": "npm:@jive-sh/jive@0.42.0-latest-darwin-arm64", "@jive-sh/jive-darwin-x64": "npm:@jive-sh/jive@0.42.0-latest-darwin-x64", "@jive-sh/jive-linux-arm64": "npm:@jive-sh/jive@0.42.0-latest-linux-arm64", "@jive-sh/jive-linux-x64": "npm:@jive-sh/jive@0.42.0-latest-linux-x64", "@jive-sh/jive-windows-x64": "npm:@jive-sh/jive@0.42.0-latest-windows-x64" }, "hasInstallScript": true, "bin": { "jive": "commands/jive", "jive-daemon": "commands/jive-daemon", "jive-ssh-sign": "commands/jive-ssh-sign" } }, "sha512-btsAUm9pxg8sJH4z9p6R6eIgPwGHuBrWjpVy5vVT/2JiLW0mH1qTN8+TM2L4bR+U4WwOH3rbBocrfV6cNvWDVQ=="],
 
-    "@jive-sh/jive-darwin-arm64": ["@jive-sh/jive@0.41.0-latest-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-2arelQh8EMHbgKaAYUDLN79DY7BV7hXtRTkdRY0QFDLeJnOaK0tCKSUgoNAxIjObINBTbDdwp9R/d9AG6iFfpw=="],
+    "@jive-sh/jive-darwin-arm64": ["@jive-sh/jive@0.42.0-latest-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-0sVvQ4AK6NMTMeP1GQkPGhdBVPYyvSNLKLFsQJ8qTvYItnOiyK3qZ68htTBd2mXvIGfsNRdoDSLtYnzf3t/DJw=="],
 
-    "@jive-sh/jive-darwin-x64": ["@jive-sh/jive@0.41.0-latest-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-VGFk5YEb9OCqWaNQPWsma2GV9RRjbDEIBI7p2kebGc+aS5yJHHtv4xWDxKdOxedhJbncX+EWG0KJrWUSZ5h4CQ=="],
+    "@jive-sh/jive-darwin-x64": ["@jive-sh/jive@0.42.0-latest-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-uy2TLUQrYZPmzC3rTbYXIDQR9xoZTQp9fquyjDgnoIPaKGiXwLjDbifEA8WiAqv/IsNAemuMCkqAZsH/k6QCdQ=="],
 
-    "@jive-sh/jive-linux-arm64": ["@jive-sh/jive@0.41.0-latest-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-C1TaVjDCIYUZR7L90YvpPpCa0mq0NUr6KHV7Qd9EHySccW9qgobwU3OrU8yfBOem7vrWyl/Oz13fTuwMGIfLHQ=="],
+    "@jive-sh/jive-linux-arm64": ["@jive-sh/jive@0.42.0-latest-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-ljOKwNhqNzZ2mWhlsATlQJyNHTvnoLhPlOV2WKmenoIzhTNlcFNNn81gYfet2RYoB0XvSfsseXmm+nWBPsHJmQ=="],
 
-    "@jive-sh/jive-linux-x64": ["@jive-sh/jive@0.41.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-hl5F7sQvihzrmAdk1C5G18fi1xOEz4jAIdH0GpgxmvcA3tp8a/LBcVu8Fk1Vibr1Pyke5XRiVZe6IyNROK1yyA=="],
+    "@jive-sh/jive-linux-x64": ["@jive-sh/jive@0.42.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-29I7wPjrGWV0RiDAgVqepldDqGNNspdlIvw7veQy/mUItF3A/dk2g6uJyyCp1dCdx/OEo8b8zxwbsYzhJrz8fA=="],
 
-    "@jive-sh/jive-windows-x64": ["@jive-sh/jive@0.41.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-USqag/+y7m9+fi/e3OS9MdtNBe+0r10mTQbTFMyXqp2/RNWR8SmWDl6QsLP76SToUlcjjzEAQKWsQTcyVfyxjw=="],
+    "@jive-sh/jive-windows-x64": ["@jive-sh/jive@0.42.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-THpaA5jQI9nkPoKkn1gnC8Z6eZl6QdqhkmcW5jEXwUtKD3Cyyx9vL0GHVZA2E56WO0o4BX8BPgxCIY5LEUkWoA=="],
 
-    "@jive-sh/server-client": ["@jive-sh/server-client@0.68.0", "", { "peerDependencies": { "convex": "^1.48.0" } }, "sha512-z9bPd8Sh+DodJjyr9Aip6HmAixr3HIuTc2WmTPdVrnL2ojktcMMvenbNzMeNftUZfq9railrSYs8jAhHMJc3eg=="],
+    "@jive-sh/server-client": ["@jive-sh/server-client@0.75.0", "", { "peerDependencies": { "convex": "^1.52.0" } }, "sha512-Yv4kO4+cF1jUYj19CttL/j8firmZj/41S1D7vau9ha2Urp9cIGQ3REa1du7YcuYniuHBKc/05wQZfkgyYmTuqg=="],
 
     "@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@0.7.0", "", { "peerDependencies": { "effect": "^4.0.0" } }, "sha512-P1P8PXYwOjWzgf+UvYFPRoc+8xswPM8JlMbPWJF/oh6wusV+ecnyW2//zBKihKu0LdhIfL1SBxvY+o7q0lrYUg=="],
 
@@ -505,7 +505,7 @@
 
     "negotiator/content-type": ["content-type@2.1.0", "", {}, "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag=="],
 
-    "skill-sync-managed-runtime/@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@5.8.1", "", { "dependencies": { "@convex-dev/state-machines": "0.2.1" }, "peerDependencies": { "convex": "^1.51.0", "effect": "^4.1.7", "elkjs": "^0.12.2" }, "optionalPeers": ["elkjs"] }, "sha512-dxSgbONm35OuytsLA2QfaEvFT907WxA70wbU0vy7A7CW30nf6j07niax990lGd6B59xAeoL6T0vc9oX4HvS+qg=="],
+    "skill-sync-managed-runtime/@jive-sh/workflow-platform": ["@jive-sh/workflow-platform@5.10.1", "", { "dependencies": { "@convex-dev/state-machines": "0.2.1" }, "peerDependencies": { "convex": "^1.51.0", "effect": "^4.1.7", "elkjs": "^0.12.2" }, "optionalPeers": ["elkjs"] }, "sha512-2uB1KMwjJUnOBupB3v7KHT/R8x4e4cuzFDXtJxzeDKWADQghqnOnJtvu36YMkXZZWBDrDKpHKdKPbolf9XSUEA=="],
 
     "skill-sync-managed-runtime/jive-agentic-workflow-skill-refinement": ["jive-agentic-workflow-skill-refinement@0.11.0", "", { "peerDependencies": { "@jive-sh/workflow-platform": "^5.6.0", "effect": "^4.1.7" } }, "sha512-BQoSbZCUCzhkyv/USBhx1rfd46AcRpQPEfCLbIuegFDOv96WRJd12Mj+/C4PFGzHJDRhSllWuVq/SaTPeEeTjw=="],
 

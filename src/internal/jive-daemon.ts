@@ -9,8 +9,8 @@ import { join } from 'node:path';
  */
 
 const PROTOCOL_VERSION = 1;
-const ANSWER_TIMEOUT_SECONDS = 5;
-const ANSWER_MAX_CHARACTERS = 16_384;
+const DEFAULT_ANSWER_TIMEOUT_SECONDS = 5;
+const DEFAULT_ANSWER_MAX_CHARACTERS = 16_384;
 
 /** What to run when jive-daemon is missing, stopped or too old to answer. */
 export const RUN_JIVE_UPGRADE = 'run `jive upgrade`, which installs and starts the current jive-daemon';
@@ -21,9 +21,17 @@ export interface JiveDaemonAnswer {
   readonly response: { readonly _tag?: unknown; readonly [field: string]: unknown } | undefined;
 }
 
-/** Sends `request` and reads one answer line. `what` names the request in every error, such as "the worker grant request". */
-export const askJiveDaemon = (input: { readonly home: string; readonly request: object; readonly what: string }) => new Promise<JiveDaemonAnswer & { readonly sentId: string }>((resolve, reject) => {
+/** Sends `request` and reads one answer line. `what` names the request in every error, such as "the worker proxy request". */
+export const askJiveDaemon = (input: {
+  readonly home: string;
+  readonly request: object;
+  readonly what: string;
+  readonly timeoutSeconds?: number;
+  readonly maxCharacters?: number;
+}) => new Promise<JiveDaemonAnswer & { readonly sentId: string }>((resolve, reject) => {
   const sentId = crypto.randomUUID();
+  const timeoutSeconds = input.timeoutSeconds ?? DEFAULT_ANSWER_TIMEOUT_SECONDS;
+  const maxCharacters = input.maxCharacters ?? DEFAULT_ANSWER_MAX_CHARACTERS;
   const socket = createConnection(join(input.home, '.jive', 'jive-daemon.sock'));
   // The first reason settles the promise; the close that follows every failure changes nothing.
   const fail = (reason: string) => {
@@ -31,12 +39,12 @@ export const askJiveDaemon = (input: { readonly home: string; readonly request: 
     reject(new Error(reason));
   };
   let line = '';
-  socket.setTimeout(ANSWER_TIMEOUT_SECONDS * 1000, () => fail(`jive-daemon did not answer ${input.what} within ${ANSWER_TIMEOUT_SECONDS} seconds`));
+  socket.setTimeout(timeoutSeconds * 1000, () => fail(`jive-daemon did not answer ${input.what} within ${timeoutSeconds} seconds`));
   socket.setEncoding('utf8');
   socket.on('connect', () => socket.write(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, requestId: sentId, request: input.request }) + '\n'));
   socket.on('data', (chunk: string) => {
     line += chunk;
-    if (line.length > ANSWER_MAX_CHARACTERS) return fail(`jive-daemon answered ${input.what} with more than ${ANSWER_MAX_CHARACTERS} characters`);
+    if (line.length > maxCharacters) return fail(`jive-daemon answered ${input.what} with more than ${maxCharacters} characters`);
     const end = line.indexOf('\n');
     if (end < 0) return;
     let envelope: JiveDaemonAnswer;

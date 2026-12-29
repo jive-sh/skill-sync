@@ -29,6 +29,7 @@ import { makeFeedbackOutbox, openOutboxDatabase, type FeedbackToSend } from './f
 import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedRetraction, retractFeedback, type RetractionOutcome, type RetractionRefused } from './feedback/retraction';
 import { makeManagedWorkerFiles } from './managed-worker-files';
+import type { OrganizationSiteSender } from './organization-site';
 import { managedWriter, type ManagedWriter } from './managed-writer';
 import { describeManagedFailure, runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { describeManagedStep, type ManagedTurn } from './managed-step-log';
@@ -301,18 +302,17 @@ export const startSkillRefinement = async (input: {
   readonly addToSynced: AddToSynced;
   /** Called once the runner is up, and again with why whenever it is waiting or cannot run. */
   readonly onState: (state: SkillRefinementRunner | NotRunning) => void;
-  /** Present only when the daemon can acquire purpose-scoped credentials for its configured organization. */
+  /** Present only when the daemon can proxy managed organization work through local `jive-daemon`. */
   readonly managed?: {
     readonly signal: AbortSignal;
     readonly connect: () => Promise<{
       readonly deployment: URL;
-      readonly site: URL;
-      readonly workToken: () => Promise<string>;
-      readonly intakeToken: () => Promise<string>;
+      readonly request: typeof fetch;
+      readonly sendHttp: OrganizationSiteSender;
     }>;
     readonly workOnce: (input: {
       readonly deployment: URL;
-      readonly token: () => Promise<string>;
+      readonly request: typeof fetch;
       readonly filesForRun: (run: string) => ReturnType<typeof makeManagedWorkerFiles>['forRun'] extends (run: string) => infer Files ? Files : never;
       readonly config: ServiceConfig;
       /** Bind each managed claim to the exact connector offered by this machine. */
@@ -368,8 +368,8 @@ export const startSkillRefinement = async (input: {
       deliverNext: (send) => Effect.runPromise(outbox.deliverNext(send)),
       connect: async () => {
         const connection = await managed.connect();
-        const sendFeedback = makeManagedIntake({ site: connection.site, token: connection.intakeToken });
-        const files = makeManagedWorkerFiles({ site: connection.site, token: connection.workToken });
+        const sendFeedback = makeManagedIntake({ send: connection.sendHttp });
+        const files = makeManagedWorkerFiles({ send: connection.sendHttp });
         managedOutbox = outbox;
         if (!await cutOver() && await Effect.runPromise(outbox.installedRealFeedback())) {
           await service.copyDrainedQueue({ managedCompletedRealWork: true, commit: (items) => Effect.runPromise(outbox.commitLegacy(items)) }).catch(() => {
@@ -385,7 +385,7 @@ export const startSkillRefinement = async (input: {
             if (!workerEnabled(limits)) return false;
             const writerFailures: Array<string> = [];
             const { maybeStep, maybeInstalledTask } = await managed.workOnce({
-              deployment: connection.deployment, token: connection.workToken, filesForRun: files.forRun, config,
+              deployment: connection.deployment, request: connection.request, filesForRun: files.forRun, config,
               // The same selection the local workflows use: a subscription either finds limited, both skip until its reset.
               writer: managedWriter({
                 writers, runsOn: service.models.writer, now: () => Date.now() / 1000,
@@ -449,10 +449,10 @@ export const startSkillRefinement = async (input: {
   const retractFeedbackItem: SkillRefinementRunner['retractFeedback'] = ({ item, by }) => Effect.runPromise(Effect.catchTag(retractFeedback({
     outbox: Option.fromUndefinedOr(outbox),
     inLegacyIntake: (id) => Effect.map(service.intake.open(), (open) => open.includes(id)),
-    // The same connection the managed worker opens each turn: its intake token is the one that delivered the item.
+    // The same connection the managed worker opens each turn, proxied through jive-daemon.
     organization: Option.map(Option.fromUndefinedOr(input.managed), (managed) => async (id: string) => {
       const connection = await managed.connect();
-      return await makeManagedRetraction({ site: connection.site, token: connection.intakeToken })(id);
+      return await makeManagedRetraction({ send: connection.sendHttp })(id);
     }),
     by, now: () => Date.now(), describeFailure: describeManagedFailure,
   }, item), 'RetractionRefused', (refused) => Effect.succeed(refused)));

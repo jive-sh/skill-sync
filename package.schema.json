@@ -29,6 +29,10 @@
         "module"
       ]
     },
+    "private": {
+      "type": "boolean",
+      "description": "If true, npm never gets this package: a deploy that would publish it is skipped, and jive.cicd.requiredSecrets needs no NPM_TOKEN for it."
+    },
     "scripts": {
       "type": "object",
       "properties": {
@@ -271,7 +275,7 @@
             },
             "copy": {
               "type": "array",
-              "description": "Files and folders, by path from the package root, that the build copies verbatim into the published package and adds to its \"files\" and \"exports\" (a file as \"./<path>\", a folder as \"./<path>/*\"), e.g. [\"README.md\", \"LICENSE\"]. Anything the build generates or manages cannot be listed: \"package.json\", \"package.schema.json\", \"src\", \"dist\", \"bin\", \"postinstall.cjs\", \"node_modules\", \".git\", and a node_modules or .git folder at any depth. The build fails on an entry that does not exist.",
+              "description": "Files and folders, by path from the package root, that the build copies verbatim into the published package and adds to its \"files\" and \"exports\" (a file as \"./<path>\", a folder as \"./<path>/*\"), e.g. [\"README.md\", \"LICENSE\"]. Anything the build generates or manages cannot be listed: \"package.json\", \"package.schema.json\", \"src\", \"dist\", \"commands\", \"bin\", \"postinstall.cjs\", \"node_modules\", \".git\", and a node_modules or .git folder at any depth. The build fails on an entry that does not exist.",
               "allOf": [
                 {
                   "uniqueItems": true,
@@ -295,6 +299,7 @@
                       "managed-runtime/package.json",
                       "managed-runtime/refinement.test.ts",
                       "README.md",
+                      "renovate.json",
                       "scripts",
                       "scripts/sync-smoke.ts",
                       "tsconfig.json",
@@ -307,34 +312,11 @@
                 "type": "string",
                 "minLength": 1
               }
-            },
-            "provisionWithJive": {
-              "anyOf": [
-                {
-                  "type": "object",
-                  "properties": {
-                    "serverUrl": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "The Jive server deployment's URL, e.g. \"https://api.jive.sh\"."
-                    }
-                  },
-                  "required": [
-                    "serverUrl"
-                  ],
-                  "additionalProperties": true
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "null to publish to npm without provisioning, or {\"serverUrl\": …} to enable the publishing job to provision the package on its organization server with GitHub OIDC. A refusal stops the release before publish. Requires id-token: write."
             }
           },
           "required": [
             "daemons",
-            "copy",
-            "provisionWithJive"
+            "copy"
           ],
           "additionalProperties": true
         }

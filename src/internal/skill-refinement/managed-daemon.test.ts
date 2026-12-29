@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test';
+import { expect, spyOn, test } from 'bun:test';
 import { Option } from 'effect';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -159,6 +159,94 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmdirSync(jive);
     rmdirSync(home);
+  }
+});
+
+test.skipIf(process.platform === 'win32')('against a pre-0.42.0 jive-daemon, managedDaemon automatically falls back to GetWorkerToken for a full worker turn', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-fallback-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const seen: Array<Record<string, unknown>> = [];
+  const server = createServer(socket => {
+    createInterface({ input: socket }).once('line', line => {
+      const { requestId, request } = JSON.parse(line);
+      seen.push(request);
+      if (request._tag === 'GetSession') {
+        socket.end(JSON.stringify({
+          requestId,
+          response: { _tag: 'SignedIn', username: 'fixture', expiresAt: new Date(Date.now() + 60_000).toISOString(), confirmedByServer: true },
+        }) + '\n');
+        return;
+      }
+      if (request._tag === 'ProxyOrganizationWorkerFunction') {
+        socket.end(JSON.stringify({
+          requestId: '',
+          response: { _tag: 'Failed', message: 'the daemon could not read that request' },
+        }) + '\n');
+        return;
+      }
+      if (request._tag === 'GetWorkerToken') {
+        socket.end(JSON.stringify({
+          requestId,
+          response: {
+            _tag: 'WorkerToken',
+            organization: request.organization,
+            purpose: request.purpose,
+            deployment: 'https://fixture.convex.cloud',
+            token: 'legacy.worker.token',
+            expiresAt: Date.now() + 120_000,
+          },
+        }) + '\n');
+        return;
+      }
+      socket.end(JSON.stringify({ requestId, response: { _tag: 'Refused', reason: `unexpected ${request._tag}` } }) + '\n');
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(join(jive, 'jive-daemon.sock'), resolve);
+  });
+  const directCalls: Array<{ readonly url: string; readonly path: string; readonly auth: string | null }> = [];
+  const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
+  const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = input instanceof Request ? input.url : String(input);
+    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
+    const parsed = JSON.parse(String(init?.body ?? '{}')) as { readonly path?: string };
+    directCalls.push({ url, path: String(parsed.path ?? ''), auth: headers.get('authorization') });
+    const value = parsed.path === 'workers:budgets'
+      ? [{ workflow: skillRefinement.name, budgets: skillRefinement.graph.budgets }]
+      : null;
+    return Response.json({ status: 'success', value, logLines: [] });
+  }) as typeof fetch);
+  try {
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const connection = await worker.connect();
+    const result = await worker.workOnce({
+      deployment: connection.deployment,
+      request: connection.request,
+      filesForRun: () => { throw new Error('the fixture has no claimed run'); },
+      config: turnConfig(home),
+      *modelOffers() { return []; },
+      writer: unusedWriter,
+    });
+    expect(result).toEqual({ maybeStep: Option.none(), maybeInstalledTask: Option.none() });
+    expect(directCalls).toEqual([
+      { url: 'https://fixture.convex.cloud/api/query', path: 'workers:budgets', auth: 'Bearer legacy.worker.token' },
+      { url: 'https://fixture.convex.cloud/api/mutation', path: 'workers:take', auth: 'Bearer legacy.worker.token' },
+    ]);
+    expect(seen.map((entry) => entry['_tag'])).toEqual([
+      'GetSession',
+      'ProxyOrganizationWorkerFunction',
+      'GetWorkerToken',
+      'ProxyOrganizationWorkerFunction',
+      'GetWorkerToken',
+    ]);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+  } finally {
+    fetchSpy.mockRestore();
+    warnSpy.mockRestore();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

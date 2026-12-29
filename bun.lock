@@ -12,7 +12,7 @@
         "@agentclientprotocol/sdk": "2.15.0",
         "@effect/platform-bun": "^4.2.1",
         "@effect/sql-sqlite-bun": "4.2.1",
-        "@jive-sh/jive": "0.31.0",
+        "@jive-sh/jive": "0.41.0",
         "@jive-sh/workflow-platform": "^0.7.0",
         "@openfeature/core": "1.12.0",
         "@openfeature/server-sdk": "1.23.0",
@@ -133,17 +133,17 @@
 
     "@hono/node-server": ["@hono/node-server@2.1.13", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw=="],
 
-    "@jive-sh/jive": ["@jive-sh/jive@0.31.0", "", { "dependencies": { "@effect/platform-bun": "^4.1.7", "@jive-sh/server-client": "0.68.0", "convex": "^1.48.0", "effect": "^4.1.7", "effective-modules": "0.3.7" }, "optionalDependencies": { "@jive-sh/jive-darwin-arm64": "npm:@jive-sh/jive@0.31.0-latest-darwin-arm64", "@jive-sh/jive-darwin-x64": "npm:@jive-sh/jive@0.31.0-latest-darwin-x64", "@jive-sh/jive-linux-arm64": "npm:@jive-sh/jive@0.31.0-latest-linux-arm64", "@jive-sh/jive-linux-x64": "npm:@jive-sh/jive@0.31.0-latest-linux-x64", "@jive-sh/jive-windows-x64": "npm:@jive-sh/jive@0.31.0-latest-windows-x64" }, "bin": { "jive": "bin/jive", "jive-ssh": "bin/jive-ssh", "jive-daemon": "bin/jive-daemon", "jive-ssh-sign": "bin/jive-ssh-sign", "jive-native-host": "bin/jive-native-host" } }, "sha512-PCoRXIF6g02D9f0vUl8jdUb4zubl2VivRc/+FMLiC9V1oc8dNmVDUIYqnlNqZy2YbBpJwSo+BQMNNgkNLU+G8w=="],
+    "@jive-sh/jive": ["@jive-sh/jive@0.41.0", "", { "dependencies": { "@effect/platform-bun": "^4.1.7", "@jive-sh/server-client": "0.68.0", "convex": "^1.48.0", "effect": "^4.1.7", "effective-modules": "0.3.7" }, "optionalDependencies": { "@jive-sh/jive-darwin-arm64": "npm:@jive-sh/jive@0.41.0-latest-darwin-arm64", "@jive-sh/jive-darwin-x64": "npm:@jive-sh/jive@0.41.0-latest-darwin-x64", "@jive-sh/jive-linux-arm64": "npm:@jive-sh/jive@0.41.0-latest-linux-arm64", "@jive-sh/jive-linux-x64": "npm:@jive-sh/jive@0.41.0-latest-linux-x64", "@jive-sh/jive-windows-x64": "npm:@jive-sh/jive@0.41.0-latest-windows-x64" }, "hasInstallScript": true, "bin": { "jive": "commands/jive", "jive-daemon": "commands/jive-daemon", "jive-ssh-sign": "commands/jive-ssh-sign" } }, "sha512-GHt/H9YsqkPL10dUoCbCEzqIyoV8VSKAeBZ+YKMeo+wVLxOz9CVVkYgk5okIwvW+5nyR6Fi+IpoqjCgrTK/L7A=="],
 
-    "@jive-sh/jive-darwin-arm64": ["@jive-sh/jive@0.31.0-latest-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-1lkSl7qKOUN0BbbU1eZDkrwgk74eVOvC6FYXf5yPUVBKp2XcexNrkF5sT4GGB5CmBLSk4WcbPPrqgHuy3Fzfzg=="],
+    "@jive-sh/jive-darwin-arm64": ["@jive-sh/jive@0.41.0-latest-darwin-arm64", "", { "os": "darwin", "cpu": "arm64" }, "sha512-2arelQh8EMHbgKaAYUDLN79DY7BV7hXtRTkdRY0QFDLeJnOaK0tCKSUgoNAxIjObINBTbDdwp9R/d9AG6iFfpw=="],
 
-    "@jive-sh/jive-darwin-x64": ["@jive-sh/jive@0.31.0-latest-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-9bileSdFz3TqHz2oBs6r69jrbD4a0+kN/9x4W0PxZ+1HgvqGveGI0lOVCm2yZEVlY+lSqKk2yL1pML208GOsag=="],
+    "@jive-sh/jive-darwin-x64": ["@jive-sh/jive@0.41.0-latest-darwin-x64", "", { "os": "darwin", "cpu": "x64" }, "sha512-VGFk5YEb9OCqWaNQPWsma2GV9RRjbDEIBI7p2kebGc+aS5yJHHtv4xWDxKdOxedhJbncX+EWG0KJrWUSZ5h4CQ=="],
 
-    "@jive-sh/jive-linux-arm64": ["@jive-sh/jive@0.31.0-latest-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-3tn6VrQjk/TDlmbaFdhGEXOfcCj46z1n0ukyEbmBGXDNoIskt6FqEOsgQMcDXIE6A/LJbCV79uzoCzCAp29tjg=="],
+    "@jive-sh/jive-linux-arm64": ["@jive-sh/jive@0.41.0-latest-linux-arm64", "", { "os": "linux", "cpu": "arm64" }, "sha512-C1TaVjDCIYUZR7L90YvpPpCa0mq0NUr6KHV7Qd9EHySccW9qgobwU3OrU8yfBOem7vrWyl/Oz13fTuwMGIfLHQ=="],
 
-    "@jive-sh/jive-linux-x64": ["@jive-sh/jive@0.31.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-ifXZPPqRIiokbSOa2VpSqkRQuIzsJ3lOc+svRYnyKEtGOn8/ohB+3GYQt82XnGYzMWkuhx28ITZCK1v9torv/Q=="],
+    "@jive-sh/jive-linux-x64": ["@jive-sh/jive@0.41.0-latest-linux-x64", "", { "os": "linux", "cpu": "x64" }, "sha512-hl5F7sQvihzrmAdk1C5G18fi1xOEz4jAIdH0GpgxmvcA3tp8a/LBcVu8Fk1Vibr1Pyke5XRiVZe6IyNROK1yyA=="],
 
-    "@jive-sh/jive-windows-x64": ["@jive-sh/jive@0.31.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-uekA8uiMjUtep+HSl2vpPILVrXaRgM758LO57pTFaP1J6Q/hIkEGAX6eTad8iFZKzHY1HODnVjqix6FoxkxrWQ=="],
+    "@jive-sh/jive-windows-x64": ["@jive-sh/jive@0.41.0-latest-windows-x64", "", { "os": "win32", "cpu": "x64" }, "sha512-USqag/+y7m9+fi/e3OS9MdtNBe+0r10mTQbTFMyXqp2/RNWR8SmWDl6QsLP76SToUlcjjzEAQKWsQTcyVfyxjw=="],
 
     "@jive-sh/server-client": ["@jive-sh/server-client@0.68.0", "", { "peerDependencies": { "convex": "^1.48.0" } }, "sha512-z9bPd8Sh+DodJjyr9Aip6HmAixr3HIuTc2WmTPdVrnL2ojktcMMvenbNzMeNftUZfq9railrSYs8jAhHMJc3eg=="],
 

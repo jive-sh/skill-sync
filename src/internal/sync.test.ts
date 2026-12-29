@@ -1,5 +1,11 @@
-import { expect, test } from "bun:test";
-import { describeActivity } from "./sync";
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { Config, State } from "./config";
+import { ServiceBackoff } from "./service-backoff";
+import { describeActivity, syncOnce } from "./sync";
+import type { ListFilesResponse, PutFileRequest } from "./wire";
 
 test("a cycle's activity counts files per skill and direction, never listing paths", () => {
   expect(describeActivity({
@@ -9,4 +15,90 @@ test("a cycle's activity counts files per skill and direction, never listing pat
     rejected: ["bad/../x"],
   })).toBe("pulled 3 files: agentic-collaboration 2, senior-swe 1; pushed 1 file: jive 1");
   expect(describeActivity({ pulled: [], pushed: [], deletedLocally: [], rejected: [] })).toBe("");
+});
+
+/** The most rows the service's `GET /files` answers at once (`listFiles` in jive-sh/skill-sync-service's `src/index.ts`). */
+const SERVICE_PAGE_ROWS = 500;
+
+/**
+ * The service's file routes in this process, kept as the service keeps them: one row per path, each write taking the next
+ * change number, a listing of the rows after a cursor oldest first and a page at a time, and the latest edit winning.
+ */
+function fileService() {
+  const rows = new Map<string, { readonly hash: string | null; readonly seq: number; readonly editedAt: number }>();
+  const contents = new Map<string, Uint8Array>();
+  let seq = 0;
+  const write = (input: { readonly path: string; readonly hash: string | null; readonly editedAt: number }): void => {
+    seq += 1;
+    rows.set(input.path, { hash: input.hash, seq, editedAt: input.editedAt });
+  };
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (request.method === "GET" && url.pathname === "/files") {
+        const since = Number(url.searchParams.get("since") ?? 0);
+        const page = [...rows].filter(([, row]) => row.seq > since).sort(([, a], [, b]) => a.seq - b.seq).slice(0, SERVICE_PAGE_ROWS);
+        const body: ListFilesResponse = {
+          cursor: page.length > 0 ? page[page.length - 1]![1].seq : since,
+          files: page.map(([path, row]) => ({ path, hash: row.hash, editedAt: row.editedAt, updatedBy: "machine-1" })),
+        };
+        return Response.json(body);
+      }
+      if (request.method === "PUT" && url.pathname === "/files") {
+        const put = await request.json() as PutFileRequest;
+        const held = rows.get(put.path);
+        if (held !== undefined && held.hash === put.hash) return Response.json({ ok: true, unchanged: true });
+        if (held !== undefined && put.editedAt <= held.editedAt) {
+          return Response.json({ error: "a later edit is held", currentHash: held.hash, currentEditedAt: held.editedAt }, { status: 409 });
+        }
+        if (put.hash !== null && put.content !== null) contents.set(put.hash, Buffer.from(put.content, "base64"));
+        write({ path: put.path, hash: put.hash, editedAt: put.editedAt });
+        return Response.json({ ok: true });
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/content/")) {
+        const bytes = contents.get(url.pathname.slice("/content/".length));
+        return bytes === undefined ? Response.json({ error: "no such content" }, { status: 404 }) : new Response(bytes);
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  return { server, write, head: () => seq, endpoint: `http://127.0.0.1:${server.port}` };
+}
+
+const running: Array<{ stop: () => void }> = [];
+afterEach(() => {
+  for (const server of running.splice(0)) server.stop();
+});
+
+test("a skill added to the list in one folder is in every folder of the machine after the add's cycle and its follow-up pass, however many rows the service holds", async () => {
+  const service = fileService();
+  running.push(service.server);
+  // The service keeps a row for every path ever written, deleted files and other skills' included: more than two pages.
+  for (let file = 0; file < 2 * SERVICE_PAGE_ROWS; file++) service.write({ path: `retired-skill/example-${file}.md`, hash: null, editedAt: 1 });
+  const config: Config = { endpoint: service.endpoint, exclude: ["synced"], token: "session-token", machineKey: "machine-key", serviceBackoff: new ServiceBackoff() };
+  const home = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    // Four folders in the order the daemon syncs them, each caught up with the service and syncing only `jive`.
+    const folders = ["agents", "claude-alex", "claude-chaine", "grok"].map((name) => join(home, name));
+    const states = new Map<string, State>(folders.map((folder) => [folder, { cursor: service.head(), known: {}, skills: ["jive"] }]));
+    const written = join(home, "claude-alex", "software-architecture", "SKILL.md");
+    mkdirSync(dirname(written), { recursive: true });
+    writeFileSync(written, "---\nname: software-architecture\ndescription: a new skill\n---\n");
+
+    // `skill-sync add software-architecture`: the daemon's cycle with the new list, then the follow-up pass the push asks for.
+    const synced = new Set(["jive", "software-architecture"]);
+    for (let pass = 0; pass < 2; pass++) {
+      for (const folder of folders) await syncOnce(config, folder, states.get(folder)!, synced);
+    }
+
+    const copy = (folder: string): string => {
+      const file = join(folder, "software-architecture", "SKILL.md");
+      return existsSync(file) ? readFileSync(file, "utf-8") : "(absent)";
+    };
+    expect(folders.map((folder) => ({ folder, content: copy(folder) })))
+      .toEqual(folders.map((folder) => ({ folder, content: readFileSync(written, "utf-8") })));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

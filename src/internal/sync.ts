@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
 import { invalidPathReason } from "./path";
 import { fetchServer, refused } from "./server";
-import { skillOf, type ListFilesResponse, type PutFileRequest } from "./wire";
+import { skillOf, type ListFilesResponse, type PutFileRequest, type RemoteFile } from "./wire";
 
 /**
  * One sync cycle: take every newer edit the server has, then send every newer edit this folder has.
@@ -89,11 +89,24 @@ interface Cycle {
 /** When this file was last edited here, to the millisecond the server stores. */
 const editedAt = (file: string): number => Math.floor(statSync(file).mtimeMs);
 
+/**
+ * Every edit after the cursor. The server answers a page at a time, so the pull reads pages until one comes back empty:
+ * after a skill is added the cursor starts again from 0, and the newest edits are on the last page.
+ */
 async function pull(ctx: Cycle, deletedHere: ReadonlySet<string>, present: Set<string>): Promise<void> {
-  const { config, folder, state, report } = ctx;
-  const body = await (await call(config, `/files?since=${state.cursor}`)).json() as ListFilesResponse;
+  for (;;) {
+    const since = ctx.state.cursor;
+    const body = await (await call(ctx.config, `/files?since=${since}`)).json() as ListFilesResponse;
+    await pullPage(ctx, body.files, deletedHere, present);
+    ctx.state.cursor = body.cursor;
+    // A page that does not move the cursor would be asked for again forever.
+    if (body.files.length === 0 || body.cursor <= since) return;
+  }
+}
 
-  for (const file of body.files) {
+async function pullPage(ctx: Cycle, files: ReadonlyArray<RemoteFile>, deletedHere: ReadonlySet<string>, present: Set<string>): Promise<void> {
+  const { folder, state, report } = ctx;
+  for (const file of files) {
     // The server is not trusted to supply a path either: one bad row would otherwise write outside the
     // skills directory on every machine that syncs.
     const badPath = invalidPathReason(file.path);
@@ -121,8 +134,6 @@ async function pull(ctx: Cycle, deletedHere: ReadonlySet<string>, present: Set<s
 
     await apply(ctx, file, present);
   }
-
-  state.cursor = body.cursor;
 }
 
 async function push(ctx: Cycle, present: Set<string>): Promise<void> {

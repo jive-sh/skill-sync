@@ -9,7 +9,7 @@ import { refinement } from 'skill-sync-managed-runtime';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export const { CasesError, EvalCase, encodeCase, actionJudgePrompt, judgeOf, judgeVersion, replayable, writerPrompt } = refinement.evals;
+export const { CasesError, EvalCase, actionJudgePrompt, judgeOf, judgeVersion, replayable, writerPrompt } = refinement.evals;
 type EvalCase = refinement.evals.EvalCase;
 type CasesError = refinement.evals.CasesError;
 type CaseSection = refinement.evals.CaseSection;

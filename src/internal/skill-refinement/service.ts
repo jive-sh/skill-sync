@@ -42,8 +42,7 @@ import { skillRefinementPlatform } from './platform';
 import { thinQueueHistory } from './queue-history';
 import { SkillFiles, SkillFilesLive, skillsTextSha, type AddToSynced, type SyncedNames, type SyncedSkills } from './skills/skill-text';
 import type { Jev } from '../jev/interface';
-import { defineSkillRefinement, draftSystem, draftVersion, WORKFLOW } from './workflow/skill-refinement';
-import { CONSOLIDATION, defineSkillConsolidation } from './workflow/consolidation';
+import { defineSkillRefinement, draftVersion, WORKFLOW } from './workflow/skill-refinement';
 import { Writer } from '../writer/interface';
 import { describeSubscriptions, readInferenceSubscriptions, type InferenceSubscriptionSetting } from '../writer/subscriptions';
 import type { WriterSelection } from '../writer/selection';
@@ -72,7 +71,7 @@ export interface ServiceConfig {
  * EACH WORKFLOW STARTS AT ONE RUN AND ONE AGENT (`spawn-subthread` section 2, step 3): set once, never changed here; the
  * owner changes them in the `workflow_budgets` table.
  */
-const STARTING_LIMITS = [WORKFLOW, CONSOLIDATION].map((workflow) => ({ workflow, agents: 1 }));
+const STARTING_LIMITS = [{ workflow: WORKFLOW, agents: 1 }];
 
 /** The workflow, its engine and its modules, on one machine's folders; a test gives fake modules. */
 export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Writer | SkillFiles>, legacyCutOver: () => Promise<boolean> = async () => false, writers?: WriterSelection) => {
@@ -91,10 +90,9 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   });
   const models = refinementModels(config, writers);
   const maintenance = defineSkillRefinement({ platform, intake, folders, opusJudgeGrades: config.opusJudgeGrades, opusActionJudgeGrades: config.opusActionJudgeGrades, configFingerprint, now, writers, models });
-  const consolidation = defineSkillConsolidation({ platform, folders, configFingerprint, models, parts: maintenance.parts, system: draftSystem });
   const layer = pipe(
-    // The platform's own workflows (Retention) run in the same engine as these.
-    Layer.mergeAll(maintenance.layer as Layer.Layer<never>, consolidation.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
+    // The platform runs Retention in the same engine as Skill refinement.
+    Layer.mergeAll(maintenance.layer as Layer.Layer<never>, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(runner('skill-refinement', engineDatabase(folders))),
     Layer.provideMerge(modules),
     Layer.provideMerge(Layer.effectDiscard(startLimits(platformDatabase(folders), STARTING_LIMITS))),
@@ -120,12 +118,10 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     if (writers?.backends.length === 0) return;
     const state = new Map<string, { readonly limits: Awaited<ReturnType<typeof readLimits>>; readonly going: number; readonly noWork: string | null }>();
     for (const d of declared) {
-      // A consolidation run starts only while one is due: a run waiting at its Pick would hold its run slot for nothing.
-      const idle = d.name === CONSOLIDATION && consolidation.due() === null;
       state.set(d.name, {
         limits: await readLimits(d.name),
         going: await Effect.runPromise(platform.storage.engine.runningRuns(d.name)),
-        noWork: idle ? 'no consolidation is due' : await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(d.name)),
+        noWork: await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(d.name)),
       });
     }
     const plans = planRunStarts({
@@ -194,7 +190,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
       },
     });
 
-  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, consolidation, models };
+  return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, models };
 };
 
 /** What the live modules need beyond the service's configuration: skill-sync's synced list. */
@@ -386,7 +382,7 @@ export const startSkillRefinement = async (input: {
             const writerFailures: Array<string> = [];
             const { maybeStep, maybeInstalledTask } = await managed.workOnce({
               deployment: connection.deployment, request: connection.request, filesForRun: files.forRun, config,
-              // The same selection the local workflows use: a subscription either finds limited, both skip until its reset.
+              // Both runners skip a subscription until its reset if either sees it reach its limit.
               writer: managedWriter({
                 writers, runsOn: service.models.writer, now: () => Date.now() / 1000,
                 onWithheldFailure: (reason) => { writerFailures.push(reason); },

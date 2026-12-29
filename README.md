@@ -166,7 +166,7 @@ to the same step, the local records can show how many tasks reached the step wit
 Each incoming queue carries the trigger or outcome name. Comment watch groups independently scheduled workflows,
 so it has no run duration of its own.
 
-Skill refinement and Skill consolidation show each step's model preferences in order. The active choice is the
+Skill refinement shows each step's model preferences in order. The active choice is the
 first available connector for new work. A run keeps the model it used even if availability changes later.
 A window shows the percentage of the connector's allowance left. Zero means exhausted. An unknown reading
 stays unknown, and connectors without quota support have no windows. Token counts and list prices do not
@@ -473,8 +473,8 @@ run history and files on this machine.
   skill-sync deletes on every machine, and its `history.md` is kept under the changed skill's), write, merge or delete
   example files, and merge an A/B case into another that tests the same behavior (Jev must find them the same, 0.8 or
   more; the merged case is retired, never deleted). `autonomous-skill-refinement` and `agentic-collaboration` are never
-  deleted. A candidate that deletes a skill or example file another skill still names never applies. Both workflows use
-  the candidate checks in `jive-agentic-workflow-skill-refinement` through `src/internal/skill-refinement/workflow/change.ts`.
+  deleted. A candidate that deletes a skill or example file another skill still names never applies. Skill refinement uses
+  the candidate checks in `jive-agentic-workflow-skill-refinement`.
 - **Which changes install:** Judge ranks each candidate against the current text, case by case. A candidate that passes
   fewer of a case's replies than the current text loses that case, and a candidate that loses any case, or fails the
   item's own case, never installs. Of the rest, the most passes win, and of candidates equal on passes, the one that
@@ -484,7 +484,7 @@ run history and files on this machine.
 - **Rules a candidate deletes:** in Skill refinement, a candidate whose change deletes a sentence no synced skill states
   after it never applies, unless his own words quoted in the item directly contradict it and the replacement keeps the
   rest, or his words ask for everything the sentence requires to go, which deletes it with nothing in its place (Jev,
-  0.8 or more). Skill consolidation has no such check (below). A rule
+  0.8 or more). A rule
   the same candidate states in another skill, a new one included, is still stated, so a move applies; a deleted
   skill's every sentence is checked the same way. Its draft
   file records every such sentence whole under `rejected`, with his quote when one contradicts part of it, and the next
@@ -525,26 +525,6 @@ run history and files on this machine.
   lines the winner replaces, nothing is installed, and the item's next run drafts on the new text. Still open:
   skill-sync keeps the later of two edits to a file, so a `history.md` entry two machines append within one sync cycle
   loses one of them, and two machines can pick the same A/B case number.
-- **Skill consolidation:** a second workflow, beside Skill refinement on the same engine, reviews every synced skill
-  together, because changes made one item at a time only grow them: on Alex's Mac all 9 installs to 2026-12-14 grew a
-  skill (405 words in all) and none shrank one. One is due when none was ever recorded, when the last one on any machine
-  installed a change, or when the synced skills changed since it was recorded: so consolidations run back to back, each
-  reviewing the text the last one left, until a review finds nothing it can install, and start again on the next change
-  to a skill. Its Review step gives the generative model every synced skill whole, every example file's title, every A/B
-  case's gist and every sentence two skills both state, and lists findings of five kinds: contradictions, overlap to
-  merge (a rule, example, case or whole skill covering what another does), stale text to delete (an example, case, rule
-  or skill no longer relevant), wordy text and unclear text. Each run takes every finding, contradictions first, through
-  Draft, Choose cases, A/B, Judge and Install as an item would go, with the same gates but one, and one more. It may delete or merge any
-  rule, skill, example file or A/B case, since shrinking the skills is its job: no check refuses it for deleting a rule
-  no skill states after it, and failing no A/B case the current text passes is its test (on 2026-12-14 that check
-  refused every draft of Alex's Mac's first consolidation). And a candidate must leave the synced skills
-  fewer words, with no file more than the skills it creates. A contradiction is resolved toward his newer dated words
-  in the skills' `history.md`, quoted as the authorization; where they do not settle it, Draft says why and the
-  finding is recorded for him, never decided. A change no A/B case covers (no case is owned by a section it rewrites)
-  is tested by its gates alone, and the shortest candidate installs. Every finding and what became of it (installed,
-  for Alex, or not installed and why) is written to the run's `findings.json` and to
-  `autonomous-skill-refinement/consolidations/<item>.json`, which syncs, with the synced skills' words before and
-  after and the hash of their text after, which the next due check compares. The code is in `src/internal/skill-refinement/workflow/consolidation.ts`.
 - A machine with no copy of the skill, or no `claude` CLI, runs no workflow; the dashboard says which.
 
 ## Comment watch

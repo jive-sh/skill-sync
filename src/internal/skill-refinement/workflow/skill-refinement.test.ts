@@ -11,15 +11,15 @@ import { Jev, type IJev } from '../../jev/interface';
 import { Writer, WriterError, type IWriter, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFiles, SkillFilesLive } from '../skills/skill-text';
-import { installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
+import { engineDatabase, installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
 import { workflowDirectory } from '../../workflows';
 import { makeService } from '../service';
 import { refinementWriters } from '../model-bindings';
-import { AgentStep, SET_WORKFLOW_RUNS_SQL, RUN_STARTS, RUN_ENDS, A_STEP_FAILS } from '@jive-sh/workflow-platform';
+import { AgentStep, RUN_STARTS, RUN_ENDS, A_STEP_FAILS } from '@jive-sh/workflow-platform';
 import { refinement, skillRefinement } from 'skill-sync-managed-runtime';
 import { chanceOfGain, chooseExamples, type Chosen, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, WORKFLOW } from './skill-refinement';
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
-import { CONSOLIDATION } from './consolidation';
+import { setWorkflowLimit, startLimits } from '../../workflow-limits';
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -52,12 +52,6 @@ const setUp = (name: string): WorkflowFolders => {
   fs.writeFileSync(path.join(skill, 'evals', 'cases', 'good-01.json'), JSON.stringify({ id: 'good-01', kind: 'good', his_question: 'is the build green?', original_reply: 'GOOD: yes, green', his_reaction: 'good', intended }));
   fs.mkdirSync(path.join(folders.local, 'intake'), { recursive: true });
   fs.writeFileSync(path.join(folders.local, 'intake', '2026-11-17T00-00-00-reply-first.md'), 'His words: "reply first". What drew it: I ran a tool before replying.');
-  // Skill consolidation is due on skills with no consolidation recorded; these tests are of Skill refinement alone, so it starts no run.
-  const limits = new Database(platformDatabase(folders), { create: true });
-  try {
-    limits.run('CREATE TABLE IF NOT EXISTS workflow_budgets (workflow TEXT PRIMARY KEY, budget INTEGER NOT NULL, runs INTEGER, changed_at REAL NOT NULL)');
-    limits.query(SET_WORKFLOW_RUNS_SQL).run(CONSOLIDATION, 0, Date.now() / 1000);
-  } finally { limits.close(); }
   return folders;
 };
 
@@ -139,45 +133,42 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   await Bun.sleep(1500);
 
   const directory = workflowDirectory('test', [{ platform: service.platform, events: [] }]);
-  for (const workflow of [WORKFLOW, CONSOLIDATION]) {
-    const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'selected', workflow }))!;
-    expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(65_536);
-    expect(frame).not.toContain('reply-first');
-    expect(frame).not.toContain('.claude');
-    const snapshot = JSON.parse(frame);
-    expect(snapshot.type).toBe('workflowActivity');
-    expect(snapshot.workflow.id).toBe(workflow);
-    expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
-      kind: 'agent', modelGroup: 'drafting', models: snapshot.workflow.modelGroups.drafting.choices,
+  expect(JSON.parse(directory.catalogMessage()).workflows).toEqual([expect.objectContaining({ name: WORKFLOW })]);
+  const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'selected', workflow: WORKFLOW }))!;
+  expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(65_536);
+  expect(frame).not.toContain('reply-first');
+  expect(frame).not.toContain('.claude');
+  const snapshot = JSON.parse(frame);
+  expect(snapshot.type).toBe('workflowActivity');
+  expect(snapshot.workflow.id).toBe(WORKFLOW);
+  expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
+    kind: 'agent', modelGroup: 'drafting', models: snapshot.workflow.modelGroups.drafting.choices,
+  }));
+  expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
+    kind: 'decision', modelGroup: 'checking', models: [expect.objectContaining({ name: 'jev-latest', kind: 'classification' })],
+  }));
+  expect(snapshot.workflow.modelGroups.drafting.choices.map((choice: { name: string }) => choice.name))
+    .toEqual(refinement.modelGroups.drafting.choices.map(choice => choice.model));
+  expect(snapshot.runtime.modelGroups.checking).toMatchObject({
+    active: 0, choices: [{ name: 'jev-latest', connector: 'TypeSafe', windows: [] }],
+  });
+  expect(snapshot.workflow.edges.every((edge: { guard?: string }) => edge.guard?.trim())).toBe(true);
+  for (const step of Object.values(refinement.steps)) {
+    if ('modelGroup' in step) expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
+      id: step.name, modelGroup: step.modelGroup, kind: refinement.modelGroups[step.modelGroup].kind,
     }));
-    expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
-      kind: 'decision', modelGroup: 'checking', models: [expect.objectContaining({ name: 'jev-latest', kind: 'classification' })],
-    }));
-    expect(snapshot.workflow.modelGroups.drafting.choices.map((choice: { name: string }) => choice.name))
-      .toEqual(refinement.modelGroups.drafting.choices.map(choice => choice.model));
-    expect(snapshot.runtime.modelGroups.checking).toMatchObject({
-      active: 0, choices: [{ name: 'jev-latest', connector: 'TypeSafe', windows: [] }],
-    });
-    expect(snapshot.workflow.edges.every((edge: { guard?: string }) => edge.guard?.trim())).toBe(true);
-    if (workflow === WORKFLOW) {
-      for (const step of Object.values(refinement.steps)) {
-        if ('modelGroup' in step) expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
-          id: step.name, modelGroup: step.modelGroup, kind: refinement.modelGroups[step.modelGroup].kind,
-        }));
-      }
-      expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ to: 'Pick', guard: 'Manual trigger' }));
-      expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ to: 'Pick', guard: 'On feedback' }));
-      expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({ id: refinement.steps.DRAFT.name, title: refinement.titles.DRAFT }));
-      expect(snapshot.runtime.workflow.windows[1].completed).toBe(1);
-      expect(snapshot.runtime.steps.Draft.windows[1].time.total).toBeGreaterThanOrEqual(0);
-      expect(snapshot.runtime.steps.Draft.windows[1].time.average).toBe(snapshot.runtime.steps.Draft.windows[1].time.total);
-      expect(snapshot.runtime.steps.Draft.windows[1].usage).toBeNull();
-      expect(snapshot.runtime.workflow.windows[24].wait.total).toBeGreaterThanOrEqual(0);
-      expect(snapshot.runtime.workflow.windows[168].cpu.total).toBeGreaterThanOrEqual(0);
-      expect(snapshot.runtime.workflow.running).toEqual([]);
-      expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ from: 'Judge', to: 'Draft' }));
-    }
   }
+  expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ to: 'Pick', guard: 'Manual trigger' }));
+  expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ to: 'Pick', guard: 'On feedback' }));
+  expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({ id: refinement.steps.DRAFT.name, title: refinement.titles.DRAFT }));
+  expect(snapshot.runtime.workflow.windows[1].completed).toBe(1);
+  expect(snapshot.runtime.steps.Draft.windows[1].time.total).toBeGreaterThanOrEqual(0);
+  expect(snapshot.runtime.steps.Draft.windows[1].time.average).toBe(snapshot.runtime.steps.Draft.windows[1].time.total);
+  expect(snapshot.runtime.steps.Draft.windows[1].usage).toBeNull();
+  expect(snapshot.runtime.workflow.windows[24].wait.total).toBeGreaterThanOrEqual(0);
+  expect(snapshot.runtime.workflow.windows[168].cpu.total).toBeGreaterThanOrEqual(0);
+  expect(snapshot.runtime.workflow.running).toEqual([]);
+  expect(snapshot.workflow.edges).toContainEqual(expect.objectContaining({ from: 'Judge', to: 'Draft' }));
 
   const skill = fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md'), 'utf8');
   expect(skill).toContain(BETTER);
@@ -186,6 +177,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'history.md'), 'utf8')).toContain('"reply first"');
 
   const db = new Database(platformDatabase(folders), { readonly: true });
+  expect(db.query("SELECT workflow FROM workflow_budgets WHERE workflow = 'Skill consolidation'").get()).toBeNull();
   // The first run's steps: the run that starts after it waits at Pick, with nothing left to pick.
   const steps = db.query('SELECT step, outcome, requests, fresh, cache_read, model FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number; fresh: number; cache_read: number; model: string | null }>;
   db.close();
@@ -479,6 +471,41 @@ const roundsService = (input: { readonly folders: WorkflowFolders } & RoundsSett
     SkillFilesLive({ root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(input.folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
   ),
 );
+
+test('an upgrade ignores unfinished Skill consolidation work and can still transfer pending feedback', async () => {
+  const folders = setUp('upgrade');
+  const retired = 'Skill consolidation';
+  const open = () => roundsService({ folders, reviseWins: false, skillPulledDuringRoundOne: null });
+  // Keep local refinement paused so its feedback is available for the managed handoff.
+  await Effect.runPromise(startLimits(platformDatabase(folders), [{ workflow: retired, agents: 1 }]));
+  await Effect.runPromise(setWorkflowLimit(platformDatabase(folders), { workflow: WORKFLOW, limit: 'runs', value: 0 }));
+  const previous = open();
+  await previous.runtime.runPromise(Effect.void);
+  await previous.runtime.dispose();
+
+  // A run left in the old engine when the daemon stopped, with no reply yet.
+  const engine = new Database(engineDatabase(folders));
+  try {
+    engine.run(`INSERT INTO cluster_messages (id, shard_id, entity_type, entity_id, kind, tag, payload, headers, request_id)
+      VALUES (1, 'default:1', 'Workflow/Skill consolidation', 'unfinished', 0, 'run', '{"run":"unfinished"}', '{}', 1)`);
+  } finally { engine.close(); }
+
+  const service = open();
+  try {
+    await service.turn();
+    expect(service.platform.steps.declaredWorkflows().some(d => d.name === retired)).toBeFalse();
+    expect(await Effect.runPromise(service.platform.storage.budgets.limitsOf(retired))).toEqual({ agents: 1, runs: 1 });
+    expect(await Effect.runPromise(service.platform.storage.engine.runningRuns(retired))).toBe(1);
+    const copied = await service.copyDrainedQueue({
+      managedCompletedRealWork: true,
+      commit: async items => {
+        expect(items.map(item => item.item)).toEqual(['2026-11-17T00-00-00-reply-first']);
+      },
+    });
+    expect(copied).toBe(1);
+    expect(await Effect.runPromise(service.platform.storage.engine.runningRuns(retired))).toBe(1);
+  } finally { await service.runtime.dispose(); }
+});
 
 test('with no winner, Draft writes again from why each reply failed, on the same case, and only the new candidates are written and judged', async () => {
   roundPrompts.length = 0;

@@ -12,7 +12,7 @@ import path from 'node:path';
 
 export const {
   applyChange, applyEdits, findLineBudget, sentencesRemovedBy, pointedSections, sectionsOf, sentencesRemoved,
-  sentencesInSeveralSkills, shaOf, totalWords, words, SkillFilesError, SkillChangedError, findSyncedEdit,
+  shaOf, words, SkillFilesError, SkillChangedError, findSyncedEdit,
 } = refinement.skillText;
 type SkillSection = refinement.skillText.SkillSection;
 type SkillText = refinement.skillText.SkillText;

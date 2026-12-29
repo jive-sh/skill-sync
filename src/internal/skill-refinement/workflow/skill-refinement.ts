@@ -15,22 +15,20 @@ import { localHost, readJson, writeJson } from './local-host';
 import { canRetryWithAlternate, retryAt, retryInput, writerHeldUntil, type Outcome as NotedOutcome } from './retry';
 
 export const {
-  WORKFLOW, WORKFLOW_DESCRIPTION, OWNING_SKILL, installationEffects, Calibration, Chosen, Ranked,
-  draftSystem, draftVersion, chanceOfGain, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, meetsActionBar,
+  WORKFLOW, WORKFLOW_DESCRIPTION, Calibration, Chosen,
+  draftVersion, chanceOfGain, draftPrompt, failureReasons, placeBySkill, rank, reviseDraftPrompt, meetsActionBar,
 } = refinement;
 // SQLite holds these two results with their fields in this order.
 const { costUsd: draftCost, ...draftedFields } = refinement.Drafted.fields;
-export const Drafted = Schema.Struct({ ...draftedFields, costUsd: draftCost });
+const Drafted = Schema.Struct({ ...draftedFields, costUsd: draftCost });
 const { file, replies, costUsd, ...reuse } = refinement.Replies.fields;
-export const Replies = Schema.Struct({ file, replies, costUsd, ...reuse });
+const Replies = Schema.Struct({ file, replies, costUsd, ...reuse });
 export const Outcome = Schema.Struct({ item: Schema.NullOr(Schema.String), outcome: Schema.String, finished: Schema.Boolean });
 export type Outcome = typeof Outcome.Type;
 export type Chosen = typeof Chosen.Type;
-export type Drafted = typeof Drafted.Type;
-export type Replies = typeof Replies.Type;
 export const chooseExamples = (input: Parameters<typeof refinement.chooseExamples>[0]) => refinement.chooseExamples(input, localHost);
 
-export interface SkillRefinementDeps {
+interface SkillRefinementDeps {
   readonly platform: WorkflowPlatform<never>;
   readonly intake: Intake;
   readonly folders: WorkflowFolders;
@@ -94,7 +92,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     INSTALL: { run: (execute, call) => steps.INSTALL.run(execute, nth(call)) },
   } satisfies refinement.Activities<unknown, unknown>;
   const display = refinement.activityOf({ jev, models: [] });
-  const { runFeedback, calibrate, calibrationLine, ab, judge } = refinement.refinementSteps({
+  const { runFeedback } = refinement.refinementSteps({
     ...deps, host: localHost, maybeWriters: Option.fromUndefinedOr(deps.writers), maybeCheckpoint: Option.none(),
   });
 
@@ -204,13 +202,5 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
     return yield* runFeedback({ item: picked.value, run, steps: routed });
   }));
 
-  return {
-    workflow, layer, retryFallsDue, steps,
-    /** What Skill consolidation runs the same way: the judges' calibration, A/B and Judge (`consolidation.ts`). */
-    parts: {
-      calibrate: () => calibrateOn(calibrate()), calibrationLine,
-      ab: (input: Parameters<typeof ab>[0]) => compareOn(ab(input)),
-      judge: (input: Parameters<typeof judge>[0]) => judgeOn(judge(input)),
-    },
-  };
+  return { workflow, layer, retryFallsDue, steps };
 };

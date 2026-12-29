@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from 'bun:test';
+import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
@@ -14,7 +14,7 @@ import { ServiceBackoff } from '../service-backoff';
 /** A fake jive-daemon on `jive`'s socket handling `GetSession` and `ProxyOrganizationWorkerFunction`. */
 const startProxyingDaemon = async (
   jive: string,
-  handleFunction: (req: { readonly organization: string; readonly kind: string; readonly path: string; readonly args: Record<string, unknown> }) => { readonly status: number; readonly bodyJson: string },
+  handleFunction: (req: { readonly organization: string; readonly kind: string; readonly path: string; readonly args: Record<string, unknown> }) => { readonly status: number; readonly bodyJson: string } | { readonly unreadable: true },
 ) => {
   const seen: Array<Record<string, unknown>> = [];
   const server = createServer(socket => {
@@ -40,6 +40,10 @@ const startProxyingDaemon = async (
           path: request.path,
           args: parsedArgs as Record<string, unknown>,
         });
+        if ('unreadable' in answer) {
+          socket.end(JSON.stringify({ requestId: '', response: { _tag: 'Failed', message: 'the daemon could not read that request' } }) + '\n');
+          return;
+        }
         socket.end(JSON.stringify({
           requestId,
           response: { _tag: 'ProxiedWorkerFunction', status: answer.status, bodyJson: answer.bodyJson },
@@ -152,7 +156,6 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
       'ProxyOrganizationWorkerFunction',
       'ProxyOrganizationWorkerFunction',
     ]);
-    expect(seen.some((entry) => entry['_tag'] === 'GetWorkerToken')).toBe(false);
     // The platform shows this label as "run by <label>", so it is the machine's ID and never its key.
     expect(labels).toEqual(['fixture-machine']);
   } finally {
@@ -162,93 +165,33 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
   }
 });
 
-test.skipIf(process.platform === 'win32')('against a pre-0.42.0 jive-daemon, managedDaemon automatically falls back to GetWorkerToken for a full worker turn', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-fallback-'));
+test.skipIf(process.platform === 'win32')('an unsupported worker turn reports how to upgrade jive-daemon and stops at the proxy', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
-  const seen: Array<Record<string, unknown>> = [];
-  const server = createServer(socket => {
-    createInterface({ input: socket }).once('line', line => {
-      const { requestId, request } = JSON.parse(line);
-      seen.push(request);
-      if (request._tag === 'GetSession') {
-        socket.end(JSON.stringify({
-          requestId,
-          response: { _tag: 'SignedIn', username: 'fixture', expiresAt: new Date(Date.now() + 60_000).toISOString(), confirmedByServer: true },
-        }) + '\n');
-        return;
-      }
-      if (request._tag === 'ProxyOrganizationWorkerFunction') {
-        socket.end(JSON.stringify({
-          requestId: '',
-          response: { _tag: 'Failed', message: 'the daemon could not read that request' },
-        }) + '\n');
-        return;
-      }
-      if (request._tag === 'GetWorkerToken') {
-        socket.end(JSON.stringify({
-          requestId,
-          response: {
-            _tag: 'WorkerToken',
-            organization: request.organization,
-            purpose: request.purpose,
-            deployment: 'https://fixture.convex.cloud',
-            token: 'legacy.worker.token',
-            expiresAt: Date.now() + 120_000,
-          },
-        }) + '\n');
-        return;
-      }
-      socket.end(JSON.stringify({ requestId, response: { _tag: 'Refused', reason: `unexpected ${request._tag}` } }) + '\n');
-    });
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(join(jive, 'jive-daemon.sock'), resolve);
-  });
-  const directCalls: Array<{ readonly url: string; readonly path: string; readonly auth: string | null }> = [];
-  const warnSpy = spyOn(console, 'warn').mockImplementation(() => {});
-  const fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const url = input instanceof Request ? input.url : String(input);
-    const headers = new Headers(input instanceof Request ? input.headers : init?.headers);
-    const parsed = JSON.parse(String(init?.body ?? '{}')) as { readonly path?: string };
-    directCalls.push({ url, path: String(parsed.path ?? ''), auth: headers.get('authorization') });
-    const value = parsed.path === 'workers:budgets'
-      ? [{ workflow: skillRefinement.name, budgets: skillRefinement.graph.budgets }]
-      : null;
-    return Response.json({ status: 'success', value, logLines: [] });
-  }) as typeof fetch);
+  const { seen, server } = await startProxyingDaemon(jive, () => ({ unreadable: true }));
   try {
     const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
     const connection = await worker.connect();
-    const result = await worker.workOnce({
+    const failure = await worker.workOnce({
       deployment: connection.deployment,
       request: connection.request,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
-      config: turnConfig(home),
-      *modelOffers() { return []; },
+      config: turnConfig(home), *modelOffers() { return []; },
       writer: unusedWriter,
-    });
-    expect(result).toEqual({ maybeStep: Option.none(), maybeInstalledTask: Option.none() });
-    expect(directCalls).toEqual([
-      { url: 'https://fixture.convex.cloud/api/query', path: 'workers:budgets', auth: 'Bearer legacy.worker.token' },
-      { url: 'https://fixture.convex.cloud/api/mutation', path: 'workers:take', auth: 'Bearer legacy.worker.token' },
-    ]);
-    expect(seen.map((entry) => entry['_tag'])).toEqual([
-      'GetSession',
-      'ProxyOrganizationWorkerFunction',
-      'GetWorkerToken',
-      'ProxyOrganizationWorkerFunction',
-      'GetWorkerToken',
-    ]);
-    expect(warnSpy).toHaveBeenCalledTimes(1);
+    }).then(() => 'the turn succeeded', describeManagedFailure);
+    expect(failure).toContain('jive-daemon could not read the worker function proxy request');
+    expect(failure).toContain('run `jive upgrade`');
+    // The runtime retries a failed claim. Every attempt must stay on the daemon socket.
+    expect(seen[0]?.['_tag']).toBe('GetSession');
+    expect(seen[1]?.['path']).toBe('workers:budgets');
+    expect(seen[2]?.['path']).toBe('workers:take');
+    for (const request of seen.slice(1)) expect(request['_tag']).toBe('ProxyOrganizationWorkerFunction');
   } finally {
-    fetchSpy.mockRestore();
-    warnSpy.mockRestore();
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
-});
+}, 20_000);
 
 test.skipIf(process.platform === 'win32')('a signed-out machine takes no step, since it has no ID to work under', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));

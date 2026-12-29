@@ -29,7 +29,7 @@ import { makeFeedbackOutbox, openOutboxDatabase, type FeedbackToSend } from './f
 import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedRetraction, retractFeedback, type RetractionOutcome, type RetractionRefused } from './feedback/retraction';
 import { makeManagedWorkerFiles } from './managed-worker-files';
-import type { OrganizationSiteSender } from './organization-site';
+import type { OrganizationSiteSender } from './managed-worker-credentials';
 import { managedWriter, type ManagedWriter } from './managed-writer';
 import { describeManagedFailure, runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { describeManagedStep, type ManagedTurn } from './managed-step-log';
@@ -368,8 +368,8 @@ export const startSkillRefinement = async (input: {
       deliverNext: (send) => Effect.runPromise(outbox.deliverNext(send)),
       connect: async () => {
         const connection = await managed.connect();
-        const sendFeedback = makeManagedIntake({ send: connection.sendHttp });
-        const files = makeManagedWorkerFiles({ send: connection.sendHttp });
+        const sendFeedback = makeManagedIntake(connection.sendHttp);
+        const files = makeManagedWorkerFiles(connection.sendHttp);
         managedOutbox = outbox;
         if (!await cutOver() && await Effect.runPromise(outbox.installedRealFeedback())) {
           await service.copyDrainedQueue({ managedCompletedRealWork: true, commit: (items) => Effect.runPromise(outbox.commitLegacy(items)) }).catch(() => {
@@ -452,7 +452,7 @@ export const startSkillRefinement = async (input: {
     // The same connection the managed worker opens each turn, proxied through jive-daemon.
     organization: Option.map(Option.fromUndefinedOr(input.managed), (managed) => async (id: string) => {
       const connection = await managed.connect();
-      return await makeManagedRetraction({ send: connection.sendHttp })(id);
+      return await makeManagedRetraction(connection.sendHttp)(id);
     }),
     by, now: () => Date.now(), describeFailure: describeManagedFailure,
   }, item), 'RetractionRefused', (refused) => Effect.succeed(refused)));

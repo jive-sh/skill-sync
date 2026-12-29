@@ -1,8 +1,7 @@
 import type { FeedbackToSend } from './outbox';
-import { makeOrganizationSite } from '../organization-site';
+import type { OrganizationSiteSender } from '../managed-worker-credentials';
 
-export const makeManagedIntake = (options: Parameters<typeof makeOrganizationSite>[0]) => {
-  const send = makeOrganizationSite(options);
+export const makeManagedIntake = (send: OrganizationSiteSender) => {
   return async (item: FeedbackToSend): Promise<{ readonly task: string }> => {
     const response = await send('/worker/feedback', {}, {
       method: 'POST',

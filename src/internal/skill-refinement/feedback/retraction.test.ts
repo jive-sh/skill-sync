@@ -133,25 +133,22 @@ test('a malformed id, and an item only the local runner holds, are refused befor
   expect(org.asked).toEqual([]);
 });
 
-test('the organization is asked only at its HTTPS site, with the intake token, for the item alone', async () => {
-  const requests: Array<{ readonly url: string; readonly auth: string | null; readonly body: unknown; readonly redirect: RequestInit['redirect'] }> = [];
+test('retraction sends only the item ID through the proxy and preserves organization outcomes', async () => {
   const answers = [
     Response.json({ outcome: 'retracted', task: 't1' }),
     Response.json({ outcome: 'notFound' }, { status: 404 }),
     new Response('Not Found', { status: 404 }),
-    Response.json({ refused: true, reason: "This worker's token doesn't allow this." }, { status: 403 }),
+    Response.json({ refused: true, reason: 'Permission denied.' }, { status: 403 }),
   ];
-  const retract = makeManagedRetraction({
-    site: new URL('https://organization.example/'),
-    token: async () => 'intake-token',
-    request: (async (url: URL, init: RequestInit) => {
-      requests.push({ url: url.href, auth: new Headers(init.headers).get('authorization'), body: JSON.parse(String(init.body)), redirect: init.redirect });
-      return answers.shift() ?? new Response(null, { status: 500 });
-    }) as typeof fetch,
+  const retract = makeManagedRetraction(async (path, query, init) => {
+    expect(path).toBe('/worker/feedback/retract');
+    expect(query).toEqual({});
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toEqual({ item: ITEM });
+    return answers.shift() ?? new Response(null, { status: 500 });
   });
   expect(await retract(ITEM)).toEqual({ outcome: 'retracted', task: 't1' });
   expect(await retract(ITEM)).toEqual({ outcome: 'notFound' });
   expect(await retract(ITEM)).toEqual({ outcome: 'notOffered', status: 404 });
   expect(await retract(ITEM)).toEqual({ outcome: 'refused', status: 403 });
-  expect(requests[0]).toEqual({ url: 'https://organization.example/worker/feedback/retract', auth: 'Bearer intake-token', body: { item: ITEM }, redirect: 'error' });
 });

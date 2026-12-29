@@ -41,24 +41,24 @@ test('a lost acknowledgement leaves the oldest item ahead of later work across a
   expect(received).toEqual([first, second]);
 }));
 
-test('managed intake submits the item only to the configured HTTPS origin and requires a task receipt', async () => {
-  const item = { item: 'feedback', text: 'words', earlierTries: 'previous attempt' };
+test('managed intake sends the item through the proxy and requires a task receipt', async () => {
+  const item = {
+    item: 'feedback',
+    text: 'words',
+    earlierTries: 'previous attempt',
+  };
   let requests = 0;
-  const send = makeManagedIntake({
-    site: new URL('https://organization.example/'),
-    token: async () => 'test-token',
-    request: (async (url: URL, init: RequestInit) => {
-      expect(url.href).toBe('https://organization.example/worker/feedback');
-      expect(init.redirect).toBe('error');
-      expect(new Headers(init.headers).get('authorization')).toBe('Bearer test-token');
-      expect(JSON.parse(String(init.body))).toEqual(item);
-      requests += 1;
-      return Response.json(requests === 1 ? { added: true } : { task: 'task-1', added: false });
-    }) as typeof fetch,
+  const send = makeManagedIntake(async (path, query, init) => {
+    expect(path).toBe('/worker/feedback');
+    expect(query).toEqual({});
+    expect(init.method).toBe('POST');
+    expect(new Headers(init.headers).get('content-type')).toBe('application/json');
+    expect(JSON.parse(String(init.body))).toEqual(item);
+    requests += 1;
+    return Response.json(requests === 1 ? { added: true } : { task: 'task-1', added: false });
   });
   await expect(send(item)).rejects.toThrow('did not name a task');
   expect(await send(item)).toEqual({ task: 'task-1' });
-  expect(() => makeManagedIntake({ site: new URL('http://organization.example'), token: async () => 'test-token' })).toThrow('configured HTTPS');
 });
 
 test('enqueue refuses changed content under the same feedback id', () => onFile(function* (file) {

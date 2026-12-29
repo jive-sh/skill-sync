@@ -3,8 +3,8 @@ import { join } from 'node:path';
 
 /**
  * Requests to jive-daemon on its socket, `~/.jive/jive-daemon.sock`: newline-delimited JSON in its protocol
- * (`@jive-sh/jive`'s `src/modules/extension-daemon/protocol.ts`), one request per connection. skill-sync asks it for
- * worker grants, for this machine's key and for the key's signatures. The key never leaves jive-daemon: in the Secure
+ * (`@jive-sh/jive`'s `src/modules/extension-daemon/protocol.ts`), one request per connection. skill-sync uses it for
+ * worker requests, this machine's key and the key's signatures. The key never leaves jive-daemon: in the Secure
  * Enclave on a Mac, a TPM on Linux, else an owner-only file.
  */
 

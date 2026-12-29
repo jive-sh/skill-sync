@@ -1,12 +1,12 @@
 /**
  * RETRACTING A FEEDBACK ITEM handed over by mistake (`skill-sync retract <item>`). An item still in this machine's outbox
  * is withdrawn there and never sent. A delivered item is withdrawn by the organization that holds its task, found by the
- * item's id and this machine's token alone, so it works when the outbox row is gone: `POST /worker/feedback/retract`, which
+ * item's id and this machine's identity, so it works when the outbox row is gone: `POST /worker/feedback/retract`, which
  * withdraws the task to the skill refinement workflow's `retracted` end, so no step starts for it again. Every retraction
  * is recorded (the outbox row and the task keep what, when and by which machine), never erased.
  */
 import { Data, Effect, Option, Schema } from 'effect';
-import { makeOrganizationSite } from '../organization-site';
+import type { OrganizationSiteSender } from '../managed-worker-credentials';
 import type { OutboxRetraction } from './outbox';
 
 /** What a retraction did. Each is plain JSON, as the daemon sends it to the CLI. */
@@ -69,9 +69,8 @@ export type OrganizationAnswer = typeof OrganizationAnswer.Type;
 /** The organization's answer, or why it gave none this version understands. */
 export type OrganizationRetraction = OrganizationAnswer | { readonly outcome: 'notOffered'; readonly status: number } | { readonly outcome: 'refused'; readonly status: number };
 
-/** Asks the organization at `site` to withdraw the task this machine's item became, with its intake token. */
-export const makeManagedRetraction = (options: Parameters<typeof makeOrganizationSite>[0]) => {
-  const send = makeOrganizationSite(options);
+/** Withdraws the task for this machine's item through jive-daemon. */
+export const makeManagedRetraction = (send: OrganizationSiteSender) => {
   return async (item: string): Promise<OrganizationRetraction> => {
     const response = await send('/worker/feedback/retract', {}, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ item }),

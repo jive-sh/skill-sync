@@ -11,8 +11,6 @@ type TurnInput = Parameters<Managed['workOnce']>[0];
 /** One request to skill-sync's service, signed in as this machine: the managed steps read and install the synced skills through it. */
 export type SkillSyncServiceRequest = Parameters<typeof runManagedTurn>[0]['skillSync'];
 
-const NO_WORKER_TOKEN = async (): Promise<string> => '';
-
 export const managedDaemon = ({ home, organization, machineId, serviceBackoff, signal, skillSync }: {
   readonly home: string;
   /** The Jive organization to proxy managed worker traffic to; defaults to `jive-sh`. */
@@ -47,7 +45,8 @@ export const managedDaemon = ({ home, organization, machineId, serviceBackoff, s
       }
       return await run({
         deployment,
-        token: NO_WORKER_TOKEN,
+        // The pinned runtime requires this callback. The proxy discards the authorization header.
+        token: async () => '',
         filesForRun,
         worker,
         request,

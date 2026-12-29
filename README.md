@@ -72,7 +72,7 @@ Each machine has a key and an ID:
 
 The skill-sync daemon needs jive-daemon 0.42.0 or later. When jive-daemon is not running, or is too old to answer, the
 daemon does not sign in and logs that you should run `jive upgrade`, which installs and starts the current jive-daemon.
-Managed skill-refinement workers talk to the organization server directly through local `jive-daemon`
+Managed skill-refinement workers reach the organization server only through the local `jive-daemon`
 (`ProxyOrganizationWorkerFunction` and `ProxyOrganizationWorkerHttp` over `~/.jive/jive-daemon.sock`), so `skill-sync`
 never requests or holds a worker token or session credential.
 
@@ -367,7 +367,7 @@ run history and files on this machine.
   retraction. What it prints:
   - **Not delivered yet:** the outbox keeps the item, marked retracted with the time and this machine's ID, and never
     sends it. `Retracted <item> before it was delivered…`
-  - **Delivered:** the daemon asks the organization, with the intake token that delivered the item. The organization
+  - **Delivered:** the daemon sends the retraction through `jive-daemon`. The organization
     finds the task by the item's id and this machine, so this works when the outbox row is gone. It withdraws the task
     to Skill refinement's `retracted` end (the platform's `tasks.withdraw`), so no step starts for it again.
     `Retracted <item>: the organization withdrew its task <task>…`
@@ -382,7 +382,7 @@ run history and files on this machine.
       `…the organization can't be reached now (<why>), so nothing was retracted…`. A retraction of an item not yet
       delivered needs no connection and still works.
     - The organization has no retract route yet: `…this organization doesn't offer retraction yet (HTTP 404…)`.
-  The organization answers `POST /worker/feedback/retract` with `{ "item": "<id>" }` under the intake token:
+  For `POST /worker/feedback/retract` with `{ "item": "<id>" }`, the organization returns one of these responses.
   200 `{ outcome: "retracted", task }`, `{ outcome: "retractedWhenStepEnds", task, step }` or
   `{ outcome: "alreadyRetracted", task, at }`; 404 `{ outcome: "notFound" }`; 409 `{ outcome: "ended", task, endedAs,
   at, fields }` or `{ outcome: "inStep", task, step }`.
@@ -400,9 +400,9 @@ run history and files on this machine.
 - **Taking over from another runner:** while another live process runs the workflow on the same data (the
   `skill-refinement.service` a machine had before, or a copy started by hand), the daemon waits and checks every
   minute, so stopping that process hands the work over. It reads that from the engine's own runner records.
-- **Managed worker:** the daemon asks the sibling Jive daemon for short-lived grants for the configured `jive-sh`
-  deployment. Before cutover, a machine without a grant keeps feedback in its local intake. The daemon bundles the
-  workflow version pinned in `managed-runtime/package.json`. Each claim includes that package version. The server
+- **Managed worker:** the daemon checks the local Jive session, then sends worker requests to the configured
+  organization through `jive-daemon`. If the proxy is unavailable, pending feedback stays on the machine.
+  Each claim includes the workflow version pinned in `managed-runtime/package.json` and bundled with the daemon. The server
   assigns work only to a matching worker. If an older server rejects the version field, the worker keeps sending it
   on every retry. Each turn offers the declared resources this device can supply, with public connector names,
   availability and remaining allowances. Starting in 0.45.2, local activity reports and managed offers also
@@ -413,12 +413,11 @@ run history and files on this machine.
   The managed worker reads and installs skills through
   the service using this machine’s sign-in. Once the worker confirms installation of an item this machine submitted,
   the daemon can drain active local runs and copy the pending intake into the managed outbox in one transaction.
-  The original intake files and SQLite history stay on the machine. Grants need jive-daemon 0.23.0 or later,
-  the first with the worker grant request.
+  The original intake files and SQLite history stay on the machine.
 - **Moving from Skill refinement 0.8.0 to 0.9.1.** Upgrade the service to read both report formats before
   starting a 0.45.2 daemon. Keep a 0.44.0 worker available for 0.8.0 work until the organization has verified
   the pending tasks and their checkpoints. Before changing registration, check that the issuer accepts grouped
-  offers and that the new worker has a current grant, at least one eligible writer and access to Jev. A successful
+  offers and that the new worker has access through the proxy, at least one eligible writer and access to Jev. A successful
   sign-in or an idle turn alone cannot establish readiness. The issuer must authorize the exact model and resource.
   Never retry a rejected grouped claim as an unversioned claim.
 - **Moving from Skill refinement 0.9.1 to 0.11.0.** Deploy the organization with 0.11.0 first, then the daemon. Tasks that
@@ -437,15 +436,13 @@ run history and files on this machine.
   checkpoint compatibility before restoring the matching workflow and worker together. Remove the optional
   `resource` and `connector` keys from the subscription settings before restarting a 0.44.0 daemon. Its strict
   settings reader rejects both keys. Keep the local SQLite database, intake, managed outbox and run folders intact.
-- **Managed worker failures in the log:** connecting (getting a grant), delivering feedback and taking a turn of managed
+- **Managed worker failures in the log:** checking the Jive session, delivering feedback and taking a turn of managed
   work each log their failure with its cause: on the first failure, when the reason changes, and once when that
   operation succeeds again, never on every retry. A Convex request ID is no change of reason. A failed connect is retried in 5 seconds; undelivered feedback stays
   queued on the machine and a failed turn is retried, both on the worker's next turn. A cause is jive-daemon's own
   reason (not running, refused, or a release without the request), or the managed deployment's path and HTTP status
-  with the `code` and `message` of a JSON error, never the deployment's raw answer, which could hold anything. For
-  example: `[skill refinement] the managed worker could not connect: jive-daemon could not read the GetWorkerToken
-  request ("the daemon could not read that request"); jive-daemon before 0.23.0 does not have that request; it tries
-  again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers`.
+  with the `code` and `message` of a JSON error, never the deployment's raw answer, which could hold anything.
+  If `jive-daemon` cannot read a worker request, run `jive upgrade` to install and start a compatible version.
   A refusal from the organization's server also names its tag and message, which a production Convex deployment
   sends only in the error's data. While the daemon waits after the Skill Sync service refused a request for its load or
   its fault, the worker asks the organization for no step, since each step reads the synced skills through that service

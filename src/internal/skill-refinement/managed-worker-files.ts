@@ -1,8 +1,6 @@
-import { makeOrganizationSite } from './organization-site';
+import type { OrganizationSiteSender } from './managed-worker-credentials';
 
-export const makeManagedWorkerFiles = (options: Parameters<typeof makeOrganizationSite>[0]) => {
-  const send = makeOrganizationSite(options);
-
+export const makeManagedWorkerFiles = (send: OrganizationSiteSender) => {
   return {
     forRun: (run: string) => ({
       async write({ name, bytes }: { readonly name: string; readonly bytes: Uint8Array }) {

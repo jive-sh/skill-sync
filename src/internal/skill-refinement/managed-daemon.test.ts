@@ -5,8 +5,8 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { refinementVersion, runManagedTurn } from 'skill-sync-managed-runtime';
-import { refinementModels } from './model-bindings';
+import { refinementVersion, runManagedTurn, skillRefinement } from 'skill-sync-managed-runtime';
+import { refinementModels, refinementWriters } from './model-bindings';
 import { managedDaemon } from './managed-daemon';
 import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
 import { ServiceBackoff } from '../service-backoff';
@@ -45,13 +45,15 @@ const turnConfig = (home: string) => ({
   opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
 });
 
-test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflow and takes a turn with a fresh Jive grant', async () => {
+test.skipIf(process.platform === 'win32')('with fresh Jive grants and the packaged zero agent budget, the daemon reports writers but asks only for code', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
   const { grants, server } = await startGrantingDaemon(jive);
   const requests: unknown[] = [];
-  const offered: string[] = [];
+  const offered: { workflow: string; step: string }[] = [];
+  const { budgets } = skillRefinement.graph;
+  const windows = [{ window: 'Weekly', remainingPercent: 63, resetsAt: 1_900_000_000_000 }];
   const versions: unknown[] = [];
   const modelOffers: unknown[] = [];
   const labels: string[] = [];
@@ -61,22 +63,34 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
       url: String(url), rpc: body.path, authorization: new Headers(init?.headers).get('authorization'),
     });
     if (body.path === 'workers:take') {
-      offered.push(...body.args[0].steps.map((step: { workflow: string }) => step.workflow));
+      offered.push(...body.args[0].steps);
       versions.push(body.args[0].packageVersions);
       modelOffers.push(body.args[0].modelOffers);
       labels.push(body.args[0].worker);
     }
-    return Response.json({ status: 'success', value: body.path === 'workers:budgets' ? [] : null, logLines: [] });
+    const value = body.path === 'workers:budgets' ? [{ workflow: skillRefinement.name, budgets }] : null;
+    return Response.json({ status: 'success', value, logLines: [] });
   }) as typeof fetch);
   try {
     const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
     const grant = await worker.connect();
-    const config = { ...turnConfig(home), jevModel: 'jev-latest', typesafeApiKey: () => 'private-fixture' };
+    const config = {
+      ...turnConfig(home), jevModel: 'jev-latest', typesafeApiKey: () => 'private-fixture',
+      subscriptions: [{ provider: 'claude' as const, account: home, model: 'claude-opus-5-5' }],
+    };
+    const writers = refinementWriters({
+      subscriptions: config.subscriptions, home, scratch: home, claudeCommand: undefined,
+      open: ({ setting, tool }) => ({
+        provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
+        async available() { return { available: true, planCode: 'max', windows }; },
+        *write() { throw new Error('the agent budget is zero'); },
+      }),
+    });
     const result = await worker.workOnce({
       deployment: grant.deployment,
       token: grant.workToken,
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
-      config, modelOffers: refinementModels(config).modelOffers,
+      config, modelOffers: refinementModels(config, writers).modelOffers,
       writer: unusedWriter,
     });
     expect(result).toEqual({ maybeStep: Option.none(), maybeInstalledTask: Option.none() });
@@ -86,12 +100,16 @@ test.skipIf(process.platform === 'win32')('the daemon loads the packaged workflo
     ]);
     // The jive-sh organization installs only skillRefinement since its 0.12.0; a step of any other workflow, as the
     // bundled worker's skillRefinementRetries was, made every take fail.
-    expect(offered.length).toBeGreaterThan(0);
+    expect(budgets).toEqual({ agents: 0, cpu: 1 });
+    const code = skillRefinement.graph.steps.filter(step => step.kind === 'code').map(step => step.id);
+    expect(code).toContain('requeueDue');
+    expect(offered.map(step => step.step).sort()).toEqual(code.sort());
     expect(versions).toEqual([{ skillRefinement: refinementVersion }]);
     expect(modelOffers).toEqual([[
+      { workflow: 'skillRefinement', resource: 'writer1', model: 'claude-opus-5-5', connector: 'Claude-1', available: true, plan: 'Claude Max', windows },
       { workflow: 'skillRefinement', resource: 'jev', model: 'jev-latest', connector: 'TypeSafe', available: true, windows: [] },
     ]]);
-    expect(new Set(offered)).toEqual(new Set(['skillRefinement']));
+    expect(new Set(offered.map(step => step.workflow))).toEqual(new Set(['skillRefinement']));
     expect(grants).toEqual(Array.from({ length: 3 }, () => ({
       _tag: 'GetWorkerToken', organization: 'jive-sh', purpose: 'work',
     })));

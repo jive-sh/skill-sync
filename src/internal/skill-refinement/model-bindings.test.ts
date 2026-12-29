@@ -44,6 +44,81 @@ function fixture(subscriptions: readonly InferenceSubscriptionSetting[], options
   return { calls, writers, models, managed, offers };
 }
 
+test('a subscription lookup reads only the exact bound writer and shares its public fields with both reports', async () => {
+  const reads: string[] = [];
+  const second = { ...claude, resource: 'writer2', account: '/private/second' };
+  const target = { resource: second.resource, model: second.model };
+  const windows = [{ window: 'weekly', remainingPercent: 0, resetsAt: 1_900_000_000_000 }, { window: 'daily', remainingPercent: null }];
+  const { models, offers } = fixture([second, claude], {
+    status: account => {
+      reads.push(account);
+      return account === second.account
+        ? { available: false, reason: '/private/reason', planCode: 'max', windows: windows.map(window => ({ ...window, account })) }
+        : { available: true };
+    },
+  });
+  for (const other of [
+    { ...target, model: codex.model },
+    { ...target, resource: 'writer3' },
+    { resource: 'jev', model: config.jevModel },
+  ]) expect(await models.findSubscription(other)).toEqual(Option.none());
+  expect(reads).toEqual([]);
+  expect(await models.findSubscription(target)).toEqual(Option.some({
+    available: false, maybePlan: Option.some('Claude Max'), maybeWindows: Option.some(windows),
+  }));
+  expect(reads).toEqual([second.account]);
+  const offered = await offers();
+  expect(offered[1]).toEqual({
+    ...target, available: false, connector: 'Claude-2', plan: 'Claude Max', windows,
+  });
+  const report = await models.report();
+  expect(report['drafting']?.choices[1]).toMatchObject({ connector: 'Claude-2', subscription: { plan: 'Claude Max' }, windows });
+  expect(report['checking']?.choices[0]).toMatchObject({ connector: 'TypeSafe', windows: [] });
+  expect(reads).toEqual([second.account, claude.account, second.account, claude.account, second.account]);
+  expect(JSON.stringify([offered, report])).not.toContain('private');
+});
+
+test('a locally bound pair outside the packaged writer declarations is never probed or offered', async () => {
+  const choice = { resource: 'writer4', model: claude.model };
+  let reads = 0;
+  const { writers, models, offers } = fixture([{ ...claude, ...choice }], {
+    groups: { drafting: { kind: 'agent', choices: [choice] } },
+    status: () => { reads++; return { available: true }; },
+  });
+  expect(writers.tools).toEqual(['Claude-4']);
+  expect(await models.findSubscription(choice)).toEqual(Option.none());
+  expect((await offers()).map(offer => offer.resource)).toEqual(['jev']);
+  expect(reads).toBe(0);
+});
+
+test('a writer with unknown usage differs from one with no windows, and revocation hides the whole subscription', async () => {
+  const choice = { resource: 'writer1', model: claude.model };
+  let status: WriterAvailability = { available: true, planCode: '/private/plan', windows: null };
+  const { models, offers } = fixture([claude], { status: () => status });
+  expect(await models.findSubscription(choice)).toEqual(Option.some({
+    available: true, maybePlan: Option.none(), maybeWindows: Option.none(),
+  }));
+  status = { available: true, windows: [] };
+  expect(await models.findSubscription(choice)).toEqual(Option.some({
+    available: true, maybePlan: Option.none(), maybeWindows: Option.some([]),
+  }));
+  status = { available: false, unauthorized: true, reason: '/private/revoked', planCode: 'max', windows: [] };
+  expect(await models.findSubscription(choice)).toEqual(Option.none());
+  expect((await offers()).map(offer => offer.resource)).toEqual(['jev']);
+  expect((await models.report())['drafting']?.active).toBeNull();
+});
+
+test('a changed writer binding invalidates the in-flight subscription read and prevents another probe', async () => {
+  let reads = 0;
+  const { models, writers } = fixture([claude], { status: () => { reads++; return { available: true }; } });
+  const choice = { resource: 'writer1', model: claude.model };
+  const pending = models.findSubscription(choice);
+  Object.assign(writers.backends[0]!, { tool: 'Replaced' });
+  expect(await pending).toEqual(Option.none());
+  expect(await models.findSubscription(choice)).toEqual(Option.none());
+  expect(reads).toBe(1);
+});
+
 test('local execution and worker offers follow the declared order, even with identical models and reversed settings', async () => {
   const second = { ...claude, resource: 'writer2', account: '/private/second' };
   const { calls, writers, models, offers, managed } = fixture([codex, second, claude]);

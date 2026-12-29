@@ -16,12 +16,15 @@ type Groups = Readonly<Record<string, { readonly kind: string; readonly choices:
 const pair = ({ resource, model }: ModelChoice) => JSON.stringify([resource, model]);
 const uniqueChoices = (groups: Groups) => [...new Map(Object.values(groups).flatMap(group =>
   group.choices.map(choice => [pair(choice), choice] as const))).values()];
+const agentGroups = (groups: Groups) => Object.fromEntries(Object.entries(groups).filter(([, group]) => group.kind === 'agent'));
 const declared = uniqueChoices(refinement.modelGroups);
+const declaredWriters = new Set(uniqueChoices(agentGroups(refinement.modelGroups)).map(pair));
 const checking = refinement.modelGroups[refinement.steps.CLASSIFY.modelGroup];
 export const classifierConnector = 'TypeSafe';
 
 type Config = Pick<ServiceConfig, 'jevModel' | 'typesafeApiKey'>;
 type Offers = NonNullable<Parameters<typeof runManagedTurn>[0]['modelOffers']>;
+type Subscription = Pick<ActivityModelBinding, 'available' | 'maybePlan' | 'maybeWindows'>;
 
 // Keep the public binding separate from private CLI instances, including class-based adapters.
 const bindings = new WeakMap<InferenceSubscription, SelectedModel>();
@@ -35,7 +38,7 @@ export function refinementWriters(input: {
   readonly claudeCommand: string | undefined;
   readonly open?: typeof liveSubscription;
 }, groups: Groups = refinement.modelGroups) {
-  const agents = Object.fromEntries(Object.entries(groups).filter(([, group]) => group.kind === 'agent'));
+  const agents = agentGroups(groups);
   // One copy per configured entry, so an entry repeated in the settings is still reported on its own.
   const entries = input.subscriptions.map(setting => ({ ...setting }));
   const slots = uniqueChoices(agents).filter(c => /^writer[1-9]\d*$/.test(c.resource));
@@ -148,21 +151,36 @@ export function classifierBinding(config: Config) {
 export function refinementModels(config: Config, writers?: WriterSelection) {
   const bound = (writers?.backends ?? []).flatMap(backend => {
     const choice = bindings.get(backend);
-    return choice ? [{ choice, backend }] : [];
+    return choice && declaredWriters.has(pair(choice)) ? [{ choice, backend }] : [];
   });
+  const byChoice = new Map(bound.map(binding => [pair(binding.choice), binding] as const));
+  /** Read only this declared writer. Keep an exhausted subscription visible, but omit a revoked or changed binding. */
+  const findSubscription = async (requested: ModelChoice): Promise<Option.Option<Subscription>> => {
+    const binding = byChoice.get(pair(requested));
+    if (!writers || !binding) return Option.none();
+    const { choice, backend } = binding;
+    if (boundWriter(writers, choice) !== backend) return Option.none();
+    const status = await writers.status(backend);
+    if ((!status.available && status.unauthorized) || boundWriter(writers, choice) !== backend) return Option.none();
+    return Option.some({
+      available: status.available,
+      maybePlan: Option.fromUndefinedOr(publicPlan({ provider: backend.provider, code: status.planCode })),
+      maybeWindows: Option.map(Option.fromNullishOr(status.windows), windows => windows.map(({ window, remainingPercent, resetsAt }) => ({
+        window, remainingPercent, ...(resetsAt === undefined ? {} : { resetsAt }),
+      }))),
+    });
+  };
   const snapshot = async () => {
     const entries = new Map<string, ActivityModelBinding>();
     const classifier = classifierBinding(config);
     if (classifier) entries.set(pair(classifier.selected), {
       ...MODEL_BINDING_DEFAULTS, connector: classifier.selected.connector, icon: jev.icon, available: true, maybeWindows: Option.some([]),
     });
-    if (writers) await Promise.all(bound.map(async ({ choice, backend }) => {
-      const status = await writers.status(backend);
-      if ((!status.available && status.unauthorized) || boundWriter(writers, choice) !== backend) return;
-      const plan = publicPlan({ provider: backend.provider, code: status.planCode });
+    await Promise.all(bound.map(async ({ choice, backend }) => {
+      const subscription = await findSubscription(choice);
+      if (Option.isNone(subscription)) return;
       entries.set(pair(choice), {
-        ...MODEL_BINDING_DEFAULTS, connector: backend.tool, icon: backend.provider === 'claude' ? 'anthropic' : 'openai',
-        available: status.available, maybeWindows: Option.fromNullishOr(status.windows), maybePlan: Option.fromUndefinedOr(plan),
+        ...MODEL_BINDING_DEFAULTS, ...subscription.value, connector: choice.connector, icon: backend.provider === 'claude' ? 'anthropic' : 'openai',
       });
     }));
     return (choice: ModelChoice) => Option.fromUndefinedOr(entries.get(pair(choice)));
@@ -185,6 +203,7 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
     jev: config.jevModel,
     writer: bound.map(({ backend: { tool, model } }) => `${tool} (${model})`).join(', ') || 'no bound writer',
     groups: activityOfGraph(graph).modelGroups ?? {},
+    findSubscription,
     report: async () => activityModelGroups({ graph, resolve: await snapshot() }),
     modelOffers,
   };

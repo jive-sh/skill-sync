@@ -34,7 +34,7 @@
   "scripts": {
     "jive:cicd:build:plan": "jive-library cicd build-plan",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "tsc --noEmit -p tsconfig.service.json && tsc --noEmit -p tsconfig.json && bun test",
+    "jive:cicd:audit": "case \"$JIVE_BUILD_TARGET\" in ''|base|linux-x64) tsc --noEmit -p tsconfig.service.json && tsc --noEmit -p tsconfig.json && bun test ;; *) jive-library cicd audit ;; esac",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",

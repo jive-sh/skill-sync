@@ -1,5 +1,5 @@
 import * as acp from '@agentclientprotocol/sdk';
-import { expect, test } from 'bun:test';
+import { afterAll, expect, test } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -68,8 +68,90 @@ const customLine = async (input: { readonly bin: string; readonly provider: stri
   }
 };
 
-// The Jive build supplies the host platform package as a file dependency of dist/base. Install the tarball outside
-// the checkout so neither the developer dependencies nor the runner's working directory can satisfy the daemon.
+interface StagedHostPlatform {
+  readonly stagingRoot: string;
+  readonly packageName: string;
+  readonly packageDir: string;
+}
+
+let stagedHostPlatform: StagedHostPlatform | undefined;
+
+afterAll(() => {
+  if (stagedHostPlatform !== undefined) {
+    fs.rmSync(stagedHostPlatform.stagingRoot, { recursive: true, force: true });
+    stagedHostPlatform = undefined;
+  }
+});
+
+/**
+ * Builds the host platform package once through `jive-library cicd build` inside an isolated temp workspace so
+ * the `base` CI leg never writes into the checkout's `dist/` (which only uploads `dist/base`).
+ */
+const ensureHostPlatformPackage = (base: string): StagedHostPlatform => {
+  if (stagedHostPlatform !== undefined) return stagedHostPlatform;
+
+  const repoRoot = path.resolve(import.meta.dir, '../../../..');
+  const repoDist = path.join(repoRoot, 'dist');
+  const distEntriesBefore = fs.readdirSync(repoDist).sort();
+  if (process.env['JIVE_BUILD_TARGET'] === 'base') {
+    expect(distEntriesBefore).toEqual(['base']);
+  }
+
+  const hostTarget = `${process.platform === 'win32' ? 'windows' : process.platform}-${process.arch}`;
+  const hostPackageName = `${name}-${hostTarget}`;
+  const baseManifest = JSON.parse(fs.readFileSync(path.join(base, 'package.json'), 'utf8')) as {
+    readonly optionalDependencies?: Readonly<Record<string, string>>;
+  };
+  const expectedOptionalSpec = baseManifest.optionalDependencies?.[hostPackageName];
+  expect(expectedOptionalSpec).toBeString();
+  if (expectedOptionalSpec === undefined || expectedOptionalSpec.length === 0) {
+    throw new Error(`${base}/package.json optionalDependencies is missing ${hostPackageName}`);
+  }
+
+  const stagingRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ss-platform-')));
+  try {
+    const workspace = path.join(stagingRoot, 'workspace');
+    fs.mkdirSync(workspace);
+    for (const entry of fs.readdirSync(repoRoot)) {
+      if (entry === 'dist' || entry === '.git') continue;
+      fs.symlinkSync(path.join(repoRoot, entry), path.join(workspace, entry));
+    }
+
+    const build = spawnSync(process.execPath, ['run', 'jive:cicd:build'], {
+      cwd: workspace,
+      env: { ...process.env, JIVE_BUILD_TARGET: hostTarget, JIVE_CI_TELEMETRY_DISABLED: '1' },
+      encoding: 'utf8',
+      timeout: 240_000,
+    });
+    expect({
+      command: 'jive-library cicd build',
+      target: hostTarget,
+      status: build.status,
+      error: build.error,
+      stdout: build.stdout,
+      stderr: build.stderr,
+    }).toMatchObject({ status: 0 });
+    expect(fs.readdirSync(repoDist).sort()).toEqual(distEntriesBefore);
+
+    const packageDir = path.join(workspace, 'dist', hostTarget);
+    const platformManifestPath = path.join(packageDir, 'package.json');
+    const platformManifest = JSON.parse(fs.readFileSync(platformManifestPath, 'utf8')) as Record<string, unknown>;
+    platformManifest['name'] = hostPackageName;
+    if (!expectedOptionalSpec.startsWith('file:')) {
+      platformManifest['version'] = expectedOptionalSpec;
+    }
+    fs.writeFileSync(platformManifestPath, `${JSON.stringify(platformManifest, null, 2)}\n`);
+
+    stagedHostPlatform = { stagingRoot, packageName: hostPackageName, packageDir };
+    return stagedHostPlatform;
+  } catch (error) {
+    fs.rmSync(stagingRoot, { recursive: true, force: true });
+    throw error;
+  }
+};
+
+// Build the host platform package in a temp workspace via `jive-library cicd build` so dist/base stays unedited
+// and the checkout's dist/ keeps only dist/base. Install outside the checkout so dev deps cannot satisfy the daemon.
 test.skipIf(!process.env['CI']).each(['npm', 'bun'])(
   '%s installs the packed CLI and daemon, detects Claude and Codex independently, and both adapters initialize over ACP',
   async (manager) => {
@@ -83,18 +165,19 @@ test.skipIf(!process.env['CI']).each(['npm', 'bun'])(
     };
     try {
       const base = path.resolve(import.meta.dir, '../../../../dist/base');
+      const hostPlatform = ensureHostPlatformPackage(base);
       const tarball = path.join(root, run('npm', 'pack', base, '--silent', '--ignore-scripts'));
       const npm = manager === 'npm';
       const modules = path.join(root, npm ? 'lib' : '', 'node_modules');
       const installed = path.join(modules, name);
       if (npm) {
-        run('npm', 'install', '--global', '--prefix', root, '--no-audit', '--no-fund', '--install-links', tarball);
+        const platformTarball = path.join(root, run('npm', 'pack', hostPlatform.packageDir, '--silent', '--ignore-scripts'));
+        run('npm', 'install', '--global', '--prefix', root, '--no-audit', '--no-fund', '--install-links', platformTarball, tarball);
       } else {
         // As in Jive’s local install, Bun needs the host platform folder as a direct dependency. Only the
         // packed skill-sync manifest supplies the adapters, just as it does in a registry install.
-        const { optionalDependencies } = JSON.parse(fs.readFileSync(path.join(base, 'package.json'), 'utf8'));
         fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({
-          private: true, dependencies: { [name]: 'file:' + tarball, ...optionalDependencies },
+          private: true, dependencies: { [name]: 'file:' + tarball, [hostPlatform.packageName]: 'file:' + hostPlatform.packageDir },
         }));
         run(process.execPath, 'install', '--linker', 'hoisted', '--ignore-scripts');
         run('node', path.join(installed, 'postinstall.cjs'), '--repair-only');

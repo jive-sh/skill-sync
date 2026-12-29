@@ -45,8 +45,13 @@ export class HttpApi {
     readonly service: string;
     /** The only origin the token is ever sent to. */
     readonly origin: string;
-    /** How the token is sent in `authorization`: an OAuth token as `Bearer`, a Discord bot's as `Bot`. */
-    readonly scheme: 'Bearer' | 'Bot';
+    /**
+     * How the token is sent: in `authorization`, an OAuth token as `Bearer` and a Discord bot's as `Bot`; or alone in a header
+     * the service names, as Figma takes a personal access token in `x-figma-token`.
+     */
+    readonly scheme: 'Bearer' | 'Bot' | { readonly header: string };
+    /** Statuses besides 401 the service answers a token it no longer takes with, as Figma answers 403: a fresh one is asked for once. */
+    readonly refusesTokenWith?: ReadonlyArray<number>;
     readonly headers: Readonly<Record<string, string>>;
     readonly client: HttpClient.HttpClient;
     readonly signIn: ISignIn;
@@ -119,10 +124,14 @@ export class HttpApi {
     const { service, origin, scheme, headers, client, signIn } = this.input;
     if (new URL(request.url).origin !== origin) return yield* Effect.fail(new Refused({ service, reason: `${new URL(request.url).origin} is not ${origin}, the one place its sign-in is for`, status: null, plain: `${service} pointed somewhere else` }));
     let fresh = false;
+    /** A fresh token already asked for, after a refusal that may be the service's answer to the token. */
+    let renewed: string | undefined;
     for (let waits = 0; ;) {
-      const token = yield* signIn.token({ fresh });
+      const token = renewed ?? (yield* signIn.token({ fresh }));
+      renewed = undefined;
+      const signed = typeof scheme === 'string' ? HttpClientRequest.setHeader(request, 'authorization', `${scheme} ${token}`) : HttpClientRequest.setHeader(request, scheme.header, token);
       const response = yield* pipe(
-        client.execute(pipe(request, HttpClientRequest.setHeader('authorization', `${scheme} ${token}`), HttpClientRequest.setHeaders(headers))),
+        client.execute(pipe(signed, HttpClientRequest.setHeaders(headers))),
         Effect.mapError((e) => new ServiceUnavailable({ service, reason: this.input.privateContent ? 'request failed' : e.message, plain: `${service} can't be reached` })),
         Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service, reason: `no answer within ${CALL_LIMIT}`, plain: `${service} didn't answer` })) }),
       );
@@ -138,7 +147,13 @@ export class HttpApi {
         continue;
       }
       const failure = failureOf({ service, status: response.status, headers: response.headers, text: this.input.privateContent ? '' : yield* Effect.orElseSucceed(response.text, () => '') });
-      if (!retry || failure._tag !== 'SignInExpired' || fresh) return yield* Effect.fail(failure);
+      if (!retry || fresh) return yield* Effect.fail(failure);
+      if (failure._tag !== 'SignInExpired') {
+        // A refusal that may be about the token is asked again only with a token that differs: the same one would be refused.
+        if (this.input.refusesTokenWith?.includes(response.status) !== true) return yield* Effect.fail(failure);
+        renewed = yield* signIn.token({ fresh: true });
+        if (renewed === token) return yield* Effect.fail(failure);
+      }
       fresh = true;
     }
   }

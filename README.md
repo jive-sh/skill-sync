@@ -34,6 +34,8 @@ skill-sync watch channel <channel-link>      watch a Discord channel for message
 skill-sync unwatch channel <channel-link>    stop watching that Discord channel (its link or its ID)
 skill-sync watch slack <channel-link>        watch a Slack channel for messages that mention the bot, in its threads too
 skill-sync unwatch slack <channel-link>      stop watching that Slack channel (its link or its ID)
+skill-sync watch figma <file-link>           watch a Figma file's comments
+skill-sync unwatch figma <file-link>         stop watching that Figma file
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post a text or illustrated reply once in the original conversation
 skill-sync flag show                   print the comment watch's flag rules: on or off, and each variant's share
@@ -549,7 +551,7 @@ run history and files on this machine.
 
 [PR Watch](docs/pr-watch.md) is a separate workflow for review requests, intake channels and [opening threads for existing requests](docs/pr-watch.md#open-threads-for-existing-review-requests). The daemon starts each one on its own, and an agent reaches PR Watch as it reaches any workflow, [from Slack](#let-a-slack-agent-use-the-workflows) or [over MCP](#connect-a-workflow-client-over-mcp).
 
-Leave a comment on a pull request, in a Google Doc or on a Confluence page, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
+Leave a comment on a pull request, in a Google Doc, on a Confluence page or on a Figma file, or mention the bot in a Discord or Slack channel, and an agent answers it there. On a machine whose settings name
 somewhere to watch, the daemon finds each new comment for the agent, shows 👀 on it, hands it to the harness
 the settings name, and posts the answer once. A machine whose settings name nothing runs none of this and makes no files for it.
 
@@ -562,14 +564,17 @@ daemon never deletes it.
   Discord and Slack it mentions this machine's bot. That holds for every message, replies in a conversation the agent is
   already in included: people in a thread talk to each other too, and the agent never answers a message that wasn't
   addressed to it. It holds whoever wrote the message, on a watched pull request (a comment, review or line comment), on a
-  watched Doc subtab, on a watched Confluence page (an inline or a footer comment, or a reply in its thread), and in a
-  watched Discord or Slack channel and the bot's threads there. Any capitals and any place in the words count. Not in a
+  watched Doc subtab, on a watched Confluence page (an inline or a footer comment, or a reply in its thread), on a
+  watched Figma file (a comment or a reply to one), and in a watched Discord or Slack channel and the bot's threads there. Any capitals and any place in the words count. Not in a
   longer name (`@clankers`, `x@clanker.io`), a quoted line, or code. A message that starts with a command, such as
   `clanker APPROVED`, addresses the agent by itself, with or without the @.
 - **In a Doc,** your own comments and replies on a watched subtab need the tag too. Text typed in the Doc itself is not
   read.
 - **On a Confluence page,** a post starting with 🤖, with or without the colon, is an agent's: that is how
   `@ozyman42/confluence-review-loop` marks its replies. A resolved inline thread is never answered.
+- **On a Figma file,** a comment and its replies are one thread, and the agent answers with a reply to that comment,
+  since [Figma takes replies only to a top-level comment](https://developers.figma.com/docs/rest-api/comments-endpoints/#post-comments-endpoint).
+  A thread someone resolved in Figma is never answered.
 - **In a Discord channel,** a message for the agent starts a conversation: an @mention of the machine's bot, a reply to
   one of its messages that pings it (Discord then lists the bot in the message's mentions), or the tag typed in its words.
   The bot skips its own mention and uses up to the first three words of the opening message to name a new public thread,
@@ -604,7 +609,7 @@ daemon never deletes it.
 - **A change waits for approval.** The agent posts a proposal beginning with `🤖: **Plan**`. A 👍 approves the plan
   immediately above it, as a reaction on the plan or in a reply that addresses the agent, and so does a reply starting
   `clanker APPROVED`. A 👎 rejects it. No “yes” approves anything, tagged or not: it is an ordinary comment where it
-  addresses the agent. On pull requests and Confluence pages, only your own reactions on the latest plan count. Google
+  addresses the agent. On pull requests, Confluence pages and Figma files, only your own reactions on the latest plan count. Google
   Docs requires a reply, `clanker APPROVED`, because the Docs and Drive APIs omit reactions.
   On every source, Comment watch posts “Plan is approved, working on it...” before it sends the approval
   to the agent. This confirms receipt. The agent reports the result separately. A completed change
@@ -641,17 +646,22 @@ daemon never deletes it.
     on an unpublished draft. A ✅ settles nothing yet: the reaction query tells only whether this account reacted,
     and it counts once that query is shown to give how many people did. `clanker COMPLETE` always works.
   - **Linear:** the comment thread is resolved, and the issue stays as it is.
+  - **Figma:** the thread is marked settled and stays open in Figma, since
+    [Figma's API has no call that resolves a comment](https://developers.figma.com/docs/rest-api/comments-endpoints/).
+    A ✅ on the first comment or on the Done counts, as `clanker COMPLETE` does.
   - **Jira:** the ticket's discussion is marked settled, since Jira can't close comments. Only `clanker COMPLETE` works
     there, since [Jira's public API gives no reactions](https://jira.atlassian.com/browse/JRACLOUD-78153).
   - **GitHub Projects:** an issue's discussion is marked settled, and so is a pull request's own conversation. An inline
     review thread is resolved. The signal there is a 🎉, as on any pull request.
 - **Resolving a discussion with its place's own button is the same as `clanker COMPLETE`.** That button is the ✓ on a
-  Google Docs comment, or Resolve on a Confluence inline comment, a Linear comment thread or a GitHub review thread. It
+  Google Docs comment, or Resolve on a Confluence inline comment, a Linear comment thread, a Figma comment or a GitHub
+  review thread. It
   settles a discussion that holds a request for the agent or a reply from it, unless another signal settled it first.
   Its work stops as after a COMPLETE: no agent is asked to answer it, and what an agent hands over there is refused. The
   watch posts nothing in it, since a post would open it again: no “Marked as done” notice, no 👀, and no fixed reply to
   a request read with the resolve. If someone opens it again, the watch resolves it again on the next read, without a
-  notice, as after a COMPLETE, and a request written after that gets the fixed reply. Slack, Discord and Jira have no
+  notice, as after a COMPLETE, and a request written after that gets the fixed reply. On Figma, where the watch can't
+  resolve a comment, a thread someone opens again stays open and is only marked settled. Slack, Discord and Jira have no
   such button, and neither does the own conversation of a pull request or an issue, so only the signals above settle a
   discussion there. Discord archives an idle thread by itself, so an archived thread is not settled.
 - **A settled discussion that is still open is settled again.** Every read says of each thread whether it is closed on
@@ -668,6 +678,7 @@ daemon never deletes it.
   - **Google Docs:** Editor access to the Doc, for the account the machine posts as.
   - **Confluence:** permission to comment in the space, for the account signed in to Chrome.
   - **Linear:** the `write` scope on the access token.
+  - **Figma:** none, since the watch resolves no Figma comment.
 - **A comment in a settled discussion gets one fixed reply from the watch**: “🤖: This thread is already settled. Start a
   new comment thread for anything new.” No agent is asked to answer it. A discussion counts as settled from the moment
   the watch reads the signal, so a comment read in the same pass as a `clanker COMPLETE` gets this reply too, and so
@@ -696,7 +707,7 @@ daemon never deletes it.
   does not authorize work. The agent acknowledges the specific message and asks for clarification if the intent is
   unclear. Display names do not establish identity. Bot reactions never count.
 - **👀** stays on a comment until the agent posts a reply to it, even if the draft fails the style check. It is a reaction on a pull
-  request, a Confluence comment, a Slack message or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence comment the watch never queued is
+  request, a Confluence or Figma comment, a Slack message or a Discord message (the bot's own), and the reply "🤖: 👀" in a Doc. A 👀 on a Confluence or Figma comment the watch never queued is
   left alone, since another automation on your account may have put it there. A reply to a later comment takes none off an earlier one. One that never goes
   says no answer came.
 
@@ -711,7 +722,9 @@ so pages on another Confluence site are watched the same way.
 `skill-sync unwatch page <page-link>` stops watching it, and Tab after `unwatch page` offers the watched pages'
 links. Run `skill-sync watch channel <channel-link>` to watch a Discord channel, with the link Copy Link gives
 on the channel (or the channel's ID), and `skill-sync unwatch channel <channel-link>` to stop; Tab after `unwatch channel`
-offers the watched channels. These commands save the change in `~/.jive/skill-sync.jsonc` and reload the comment watch in the running daemon.
+offers the watched channels. Run `skill-sync watch figma <file-link>` to watch a Figma file
+(**Watching a Figma file**, below, says how to connect Figma) and `skill-sync unwatch figma <file-link>` to stop; Tab after
+`unwatch figma` offers the watched files' links. These commands save the change in `~/.jive/skill-sync.jsonc` and reload the comment watch in the running daemon.
 
 **Watching project tickets.** Anyone who can comment on a watched ticket can ask Clanker for a reply.
 Jira, Linear and GitHub Projects are three kinds of source, each with its own command.
@@ -764,6 +777,38 @@ the watch starts at the first poll that sees the ticket.
 On one daemon, overlapping watches share one comment key. The first watch to queue the comment owns its reply.
 The daemon rechecks membership, access and the original discussion before delivery and posting.
 Project watches post answers without adding a separate receipt or forwarding comments to skill refinement.
+
+**Watching a Figma file.** Anyone who can comment on a watched Figma file can ask the agent for a reply. Copy the
+file's link from the browser's address bar:
+
+```sh
+skill-sync watch figma 'https://www.figma.com/design/<file key>/<file name>'
+skill-sync watching
+skill-sync unwatch figma 'https://www.figma.com/design/<file key>'
+```
+
+The settings keep the link as `https://www.figma.com/<kind of file>/<file key>`, and a file is one source by its key, so a
+`/file/` and a `/design/` link to it are the same file. A link with more parts after the file's name, such as a
+branch's, is refused rather than taken for the file it starts with. What was in the file at its first read is not new.
+
+The watch reads and posts as the Figma account that a
+[personal access token](https://developers.figma.com/docs/rest-api/personal-access-tokens/) belongs to. It reads
+the token from `~/.jive/comment-watch-figma-token` on the machine that watches.
+
+1. In Figma's file browser, open the account menu, then **Settings**, then **Security**. Under **Personal access
+   tokens**, click **Generate new token**
+   ([Figma's steps](https://developers.figma.com/docs/rest-api/personal-access-tokens/#generate-a-personal-access-token)).
+2. Choose an expiry, and the [scopes](https://developers.figma.com/docs/rest-api/scopes/) `file_comments:read`,
+   `file_comments:write`, `file_metadata:read` and `current_user:read`. The watch reads comments and the file's name,
+   posts replies and 👀, and learns which account it is. Scopes never reach past the account's own access to a file.
+3. Save the token alone in `~/.jive/comment-watch-figma-token`, private to the daemon user (mode `0600`).
+
+The token is read on every request, so a new one written there is used from the next read. Figma answers a token it
+no longer takes with 403, as it does a file the account can't see; where Figma refuses the account too, `skill-sync
+watching` says "Figma needs signing in again". Each read makes two requests: one for the file's name, and one that
+returns all its comments with their reactions. Comment calls are in
+[rate-limit Tier 2](https://developers.figma.com/docs/rest-api/rate-limits/). A limit that says to wait longer than 30
+seconds fails that read, and the next read tries again.
 
 **Connecting Slack.** Each machine watches one Slack workspace. Use an internal app in that workspace.
 Anyone who can write in a watched channel can ask the harness’s agents to do work and approve their own requests.
@@ -1226,7 +1271,7 @@ Plain text, or JSON without `threadTitle`, keeps the title. The parent that repo
 appears in the conversation.
 
 Each source decides whether a conversation's title changes. Today only Discord renames, and only a thread its bot
-started, with the checks below. A Google Doc's, a pull request's, a Slack and a Confluence conversation have no title
+started, with the checks below. A Google Doc's, a pull request's, a Slack, a Confluence and a Figma conversation have no title
 the watch changes: their sources take the suggestion and change nothing.
 
 **One answer, one plan and one addendum for each message.** An addendum is a Discord reply whose first bullet starts
@@ -1383,13 +1428,14 @@ No row appears for a claim, an unchecked result, a rejected draft or an unconfir
   <author>  failing since <when>: GitHub has no such account; never read  <link>
 Confluence at <site>  read <when>  <link>
   <a page's title>  read <when>  <link>
+<a Figma file's name>  read <when>  <link>
 Slack #<channel>  read <when>  <link>
 Discord #<channel>  read <when>  <link>
   replies in threads  failing since <when>: the bot can't start threads here: it needs Create Public Threads and Send Messages in Threads, so it answers each message with a Discord reply to it; last read <when>  <link>
 Discord channel <id>  failing since <when>: Discord has no bot token on this machine: set one on the skill-sync dashboard, or put it in <file>; never read  <link>
 ```
 
-Every name is the one Google or GitHub gave at the last good read, and every line says when that was and, while its reads
+Every name is the one its service, such as Google, GitHub or Figma, gave at the last good read, and every line says when that was and, while its reads
 fail, since when and why. Everything the settings name is a line, also what matches nothing. With no daemon running it says
 so and exits 1; it starts none. `--json` gives the same, times in ISO 8601.
 
@@ -1499,7 +1545,7 @@ separately.
   comment and reply for the agent that no agent has replied to yet and that isn't queued already, by its own id, however long
   it has been there: a reply is anything this account wrote starting `🤖:` after it in its thread, but a 👀 or a "...". A
   reply in a thread whose first comment was answered is queued like any other, so a `clanker APPROVED` to a plan always
-  reaches its project. What was there when a pull request author, a Confluence page or a Discord or Slack channel was first watched is not new: a channel
+  reaches its project. What was there when a pull request author, a Confluence page, a Figma file or a Discord or Slack channel was first watched is not new: a channel
   is read from the newest message it held then. A read that fails (no answer, a limit reached, an expired sign-in)
   moves nothing and holds up no other source; the next read starts where the last good one ended. An edit to a Doc comment
   is not a new one, and a comment on a whole Doc is on no subtab, so it is only counted in the step's record. A pull request
@@ -1536,7 +1582,8 @@ separately.
 - **A cheap read.** One GraphQL query covers every repository and author: which pull requests changed, the reactions on
   open plans, and which review threads are resolved. A pull request's comments are read only when it changed. For Jira,
   Linear and GitHub Projects the watch reads each ticket with a discussion once after a restart, and then when it changes. A Confluence page costs more: each read asks for
-  the page, its inline and footer comments, and the replies of each thread, one request each. In Discord the watch
+  the page, its inline and footer comments, and the replies of each thread, one request each. A Figma file costs two
+  requests a read: its name, and every comment with its reactions. In Discord the watch
   reads new messages, checks unanswered comments and open plans, and revisits the latest 100 messages and one older
   page per channel and active bot thread each turn. It asks Discord who reacted, including when the count stays the same.
   Discord does not date reactions. On first watch or upgrade, the first scan of each historical page records existing

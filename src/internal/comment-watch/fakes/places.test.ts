@@ -1,4 +1,7 @@
-/** Both kinds of place behind one set of moves, so what every source must do is tested the same way on each. */
+/** Each kind of place behind one set of moves, so what every source must do is tested the same way on each. */
+import { HttpApi } from '../source/http-api';
+import { FakeFigma, OTHER_FILE } from '../source/figma-file/fake-figma.test';
+import { FIGMA_TOKEN, FigmaFileSource, ORIGIN as FIGMA_ORIGIN } from '../source/figma-file/impl';
 import { GitHubPullRequestsSource } from '../source/github-pull-requests/impl';
 import { GoogleDocSource } from '../source/google-doc/impl';
 import type { ICommentSource } from '../source/interface';
@@ -40,7 +43,13 @@ export interface Place {
   readonly isSettling: (request: Request) => Promise<boolean> | boolean;
   /** What the service answers a request this account may not make. */
   readonly forbidden: () => Response;
+  /** Why a read says it failed where the service answers every request 403: Figma answers a token it does not take so. */
+  readonly everythingForbidden: string;
+  /** Whether the watch can close a discussion there, so a request that does is one the place can refuse. */
+  readonly resolves: boolean;
 }
+
+const NOT_ALLOWED = "the signed-in account isn't allowed to";
 
 const bodyOf = async (request: Request) => JSON.stringify(await request.clone().json().catch(() => ''));
 
@@ -69,6 +78,8 @@ export const docPlace = (): Place & { readonly doc: FakeGoogleDoc } => {
     isEyes: async (request) => request.method === 'POST' && (await bodyOf(request)).includes('👀'),
     isSettling: async (request) => (await bodyOf(request)).includes('"RESOLVE"'),
     forbidden: () => Response.json({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'The caller does not have permission' } }, { status: 403 }),
+    everythingForbidden: NOT_ALLOWED,
+    resolves: true,
   };
 };
 
@@ -99,6 +110,39 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
     isEyes: async (request) => request.method === 'POST' && (await bodyOf(request)).includes('EYES'),
     isSettling: async (request) => (await bodyOf(request)).includes('resolveReviewThread'),
     forbidden: () => Response.json({ data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', path: ['resolveReviewThread'], message: 'Resource not accessible by personal access token' }] }),
+    everythingForbidden: NOT_ALLOWED,
+    resolves: true,
+  };
+};
+
+export const figmaPlace = (): Place & { readonly figma: FakeFigma } => {
+  const figma = new FakeFigma();
+  const signIn = new FakeSignIn();
+  const pathOf = (request: Request) => new URL(request.url).pathname;
+  return {
+    service: figma, signIn, figma,
+    source: () => new FigmaFileSource({ kind: 'figma', link: figma.link, tag: TAG }, {
+      api: new HttpApi({ client: figma.client(), service: 'Figma', origin: FIGMA_ORIGIN, ...FIGMA_TOKEN, headers: {}, signIn }),
+    }),
+    later: () => undefined,
+    comment: (text) => { figma.comment({ text: `@clanker ${text}` }); },
+    commentUntagged: (text) => { figma.comment({ text }); },
+    commentBy: (by, text) => { figma.comment({ text, by }); },
+    commentElsewhere: (text) => { figma.comment({ text: `@clanker ${text}`, file: OTHER_FILE }); },
+    reply: (to, text) => { figma.reply({ to: figma.rootOf(to), text: `@clanker ${text}` }); },
+    post: (to, text) => { figma.reply({ to: figma.rootOf(to), text }); },
+    approve: (text) => { figma.react({ on: figma.idOf(text), emoji: ':+1:' }); },
+    eyes: (text) => figma.eyesOn(figma.idOf(text)),
+    holding: (text) => figma.holding(text),
+    rewrite: (from, to) => { for (const c of figma.comments) if (c.message.includes(from)) c.message = to; },
+    remove: (text) => { const i = figma.comments.findIndex((c) => c.parent_id !== '' && c.message.includes(text)); if (i >= 0) figma.comments.splice(i, 1); },
+    isReply: (request) => request.method === 'POST' && pathOf(request).endsWith('/comments'),
+    isEyes: (request) => request.method === 'POST' && pathOf(request).endsWith('/reactions'),
+    // Figma's API resolves no comment: nothing the watch sends closes a discussion.
+    isSettling: () => false,
+    forbidden: () => Response.json({ status: 403, err: 'Forbidden' }, { status: 403 }),
+    everythingForbidden: 'Figma needs signing in again',
+    resolves: false,
   };
 };
 
@@ -109,4 +153,5 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
 export const PLACES: ReadonlyArray<{ readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }> = [
   { name: 'a Google Doc', make: docPlace, fromBefore: true },
   { name: 'pull requests', make: pullsPlace, fromBefore: false },
+  { name: 'a Figma file', make: figmaPlace, fromBefore: false },
 ];

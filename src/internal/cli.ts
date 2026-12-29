@@ -16,7 +16,7 @@ import { gitHubProjectsWatch } from "./comment-watch/source/github-projects/sett
 import { googleLogin } from "./comment-watch/source/google-doc/oauth";
 import { jiraWatch } from "./comment-watch/source/jira/settings";
 import { linearWatch } from "./comment-watch/source/linear/settings";
-import type { TicketKind } from "./comment-watch/source/ticket-watch";
+import { EXPECTED_FIGMA_LINK, figmaFileLink } from "./comment-watch/source/figma-file/settings";
 import { slackChannelOfLink } from "./comment-watch/source/slack-channel/settings";
 import { watchingLines } from "./comment-watch/watched";
 import { prWatchingLines } from "./pr-watch/watching";
@@ -61,8 +61,14 @@ class ReplyNotPosted extends Data.TaggedError("ReplyNotPosted")<{ readonly messa
 class FlagNotChanged extends Data.TaggedError("FlagNotChanged")<{ readonly message: string }> {}
 class UpgradeFailed extends Data.TaggedError("UpgradeFailed")<{ readonly message: string }> {}
 
-/** Each kind of ticket project, with its platform in the words the commands print. */
-const TICKETS = { jira: { ...jiraWatch, platform: "Jira Cloud" }, linear: { ...linearWatch, platform: "Linear" }, "github-projects": { ...gitHubProjectsWatch, platform: "GitHub" } };
+/** Each kind of place watched by its link alone, with its platform and what it is in the words the commands print. */
+const BY_LINK = {
+  jira: { ...jiraWatch, platform: "Jira Cloud", place: "project" },
+  linear: { ...linearWatch, platform: "Linear", place: "project" },
+  "github-projects": { ...gitHubProjectsWatch, platform: "GitHub", place: "project" },
+  figma: { linkOf: figmaFileLink, expected: EXPECTED_FIGMA_LINK, platform: "Figma", place: "file" },
+};
+type ByLinkKind = keyof typeof BY_LINK;
 
 export const skillSync = Cli.make("skill-sync", {
   login: Cli.command({
@@ -223,9 +229,10 @@ export const skillSync = Cli.make("skill-sync", {
         yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page });
       },
     }),
-    jira: watchTickets("jira"),
-    linear: watchTickets("linear"),
-    "github-projects": watchTickets("github-projects"),
+    jira: watchByLink("jira"),
+    linear: watchByLink("linear"),
+    "github-projects": watchByLink("github-projects"),
+    figma: watchByLink("figma"),
     slack: Cli.command({
       description: "watch a Slack channel for messages that mention this machine's bot, in its threads too",
       flags: {},
@@ -278,9 +285,10 @@ export const skillSync = Cli.make("skill-sync", {
           : Cli.command({ description: "not a page", flags: {}, *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
       },
     }),
-    jira: unwatchTickets("jira"),
-    linear: unwatchTickets("linear"),
-    "github-projects": unwatchTickets("github-projects"),
+    jira: unwatchByLink("jira"),
+    linear: unwatchByLink("linear"),
+    "github-projects": unwatchByLink("github-projects"),
+    figma: unwatchByLink("figma"),
     slack: Cli.choose({
       description: "stop watching a Slack channel by link or ID",
       *choices() {
@@ -309,7 +317,7 @@ export const skillSync = Cli.make("skill-sync", {
   },
 
   watching: Cli.command({
-    description: "list the Google Docs subtabs, GitHub pull requests, Confluence pages, Discord channels and Slack channels this machine's daemon is watching for comments, and when each was last read",
+    description: "list the Google Docs subtabs, GitHub pull requests, Confluence pages, Jira, Linear and GitHub projects, Figma files, Discord channels and Slack channels this machine's daemon is watching for comments, and when each was last read",
     flags: { json: Cli.flag.boolean({ description: "print the same as JSON" }) },
     *run({ flags }) {
       // Never starts a daemon: one just started would show what it is about to read, not what was being watched.
@@ -530,14 +538,14 @@ function pullWatch(action: "watch" | "unwatch") {
   });
 }
 
-function watchTickets(kind: TicketKind) {
-  const { linkOf, expected, platform } = TICKETS[kind];
+function watchByLink(kind: ByLinkKind) {
+  const { linkOf, expected, platform, place } = BY_LINK[kind];
   return Cli.command({
-    description: `watch the tagged comments on a ${platform} project: \`skill-sync watch ${kind} <project link>\``,
+    description: `watch the tagged comments on a ${platform} ${place}: \`skill-sync watch ${kind} <${place} link>\``,
     flags: {},
     *run({ args }) {
       const [link] = args;
-      if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <project link>`, exitCode: 2 });
+      if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <${place} link>`, exitCode: 2 });
       const found = linkOf(link);
       if (found._tag === "None") return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 });
       yield* runWatchChange({ action: "watch", kind, link: found.value });
@@ -545,10 +553,10 @@ function watchTickets(kind: TicketKind) {
   });
 }
 
-function unwatchTickets(kind: TicketKind) {
-  const { linkOf, expected, platform } = TICKETS[kind];
+function unwatchByLink(kind: ByLinkKind) {
+  const { linkOf, expected, platform, place } = BY_LINK[kind];
   return Cli.choose({
-    description: `stop watching a ${platform} project by link`,
+    description: `stop watching a ${platform} ${place} by link`,
     *choices() {
       return (yield* placesForTab).flatMap((place) => place.kind === kind ? [place.link] : []);
     },
@@ -556,7 +564,7 @@ function unwatchTickets(kind: TicketKind) {
       const found = linkOf(link);
       return found._tag === "Some"
         ? watchCommand({ action: "unwatch", kind, link: found.value })
-        : Cli.command({ description: "invalid project link", flags: {}, *run() { return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 }); } });
+        : Cli.command({ description: `invalid ${place} link`, flags: {}, *run() { return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 }); } });
     },
   });
 }
@@ -575,6 +583,7 @@ function watchCommand(change: WatchChange) {
 /** What a watch change names, in the words the command prints. */
 const changeTarget = (change: Exclude<WatchChange, { kind: "harness" }>): string => {
   if (change.kind === "jira" || change.kind === "linear" || change.kind === "github-projects") return change.link;
+  if (change.kind === "figma") return "Figma file " + change.link;
   if (change.kind === "doc") return change.document;
   if (change.kind === "channel" || change.kind === "slack") return (change.kind === "slack" ? "Slack" : "Discord") + " channel " + change.channel;
   if (change.kind === "pr") return change.repository + " by " + change.author;

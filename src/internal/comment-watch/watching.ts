@@ -123,7 +123,13 @@ export interface WatchedTickets extends ReadState {
   readonly link: string;
   readonly name: string | null;
 }
-export type WatchedPlace = WatchedTickets | WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel;
+export interface WatchedFigmaFile extends ReadState {
+  readonly kind: 'figma';
+  /** The file's name, as the last read found it. */
+  readonly name: string | null;
+  readonly link: string;
+}
+export type WatchedPlace = WatchedTickets | WatchedGoogleDoc | WatchedRepository | WatchedConfluenceSite | WatchedDiscordChannel | WatchedSlackChannel | WatchedFigmaFile;
 
 /** What the running daemon watches, or why it watches nothing. */
 export type Watching =

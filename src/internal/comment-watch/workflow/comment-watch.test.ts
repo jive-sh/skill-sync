@@ -12,7 +12,7 @@ import { FakeJev } from '../fakes/fake-jev.test';
 import { beforeMigrations } from '../fakes/opened-store.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
-import { PLACES, docPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
+import { PLACES, docPlace, figmaPlace, pullsPlace, TAG, type Place } from '../fakes/places.test';
 import { keyOf } from '../key';
 import { acknowledgementLine, RESOLVING, SETTLED_REPLY } from '../protocol';
 import { handOver, IN_SETTLED_DISCUSSION } from '../replies';
@@ -676,7 +676,7 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
     const plan = place.holding(RENAME_PLAN)[0]!;
     const footer = plan.split('\n\n').at(-1);
-    if (make === docPlace) expect(footer).toMatch(/^Harness: t3\nRead: .+\nWaiting: .+\nAgentic: .+\nTotal: .+$/);
+    if (place.source().replyFormat === 'plain') expect(footer).toMatch(/^Harness: t3\nRead: .+\nWaiting: .+\nAgentic: .+\nTotal: .+$/);
     else expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
     const next = await restart();
     ahead += 61;
@@ -935,10 +935,10 @@ for (const { name, make, fromBefore } of PLACES) {
   }, 90_000);
 
   for (const answer of [
-    { status: 404, reason: "not there, or the signed-in account can't see it" },
-    { status: 403, reason: "the signed-in account isn't allowed to" },
-    { status: 500, reason: /^(Google Docs|GitHub) is at fault \(500\)$/ },
-    { status: 429, reason: /^(Google Docs|GitHub)'s limit on requests is reached$/ },
+    { status: 404, reason: () => "not there, or the signed-in account can't see it" },
+    { status: 403, reason: (place: Place) => place.everythingForbidden },
+    { status: 500, reason: () => /^(Google Docs|GitHub|Figma) is at fault \(500\)$/ },
+    { status: 429, reason: () => /^(Google Docs|GitHub|Figma)'s limit on requests is reached$/ },
   ]) {
     test(`${name}: a place never read, because it answers ${answer.status}, is listed with why`, async () => {
       const { place, folder, watch } = await setUp({ unread: true });
@@ -947,8 +947,8 @@ for (const { name, make, fromBefore } of PLACES) {
       await find(folder, watch);
       const found = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace)[0]!;
       expect(found.lastRead).toBeNull();
-      expect(found.failing!.reason).toMatch(answer.reason);
-      for (const line of found.kind === 'google-doc' ? found.subtabs : found.kind === 'github-pull-requests' ? found.authors : found.kind === 'confluence' ? found.pages : []) expect(line.failing!.reason).toMatch(answer.reason);
+      expect(found.failing!.reason).toMatch(answer.reason(place));
+      for (const line of found.kind === 'google-doc' ? found.subtabs : found.kind === 'github-pull-requests' ? found.authors : found.kind === 'confluence' ? found.pages : []) expect(line.failing!.reason).toMatch(answer.reason(place));
     }, 60_000);
   }
 }
@@ -1199,7 +1199,7 @@ test('a platform view draws the watch with each of its workflows', async () => {
   expect(view.workflows.map((w) => w.name)).toEqual(['Retention', 'Find comments', 'Deliver comments', 'Post reply', 'Settle plan', 'Review thread title', 'Hand over feedback', 'Ask for progress', 'Request missing replies', 'Comment watch']);
 });
 
-test('every place both kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests']); });
+test('every place the kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests', 'a Figma file']); });
 
 const expectTimedSlack = (slack: FakeSlack, root: string, body: string) => {
   const sent = slack.posts.at(-1)!;
@@ -1860,7 +1860,10 @@ test.each([false, true])('confirmed Slack replies clear only the bot receipt bef
 }, 60000);
 
 for (const { name, make } of PLACES) {
-  test(`${name}: each unanswered comment in a settled discussion gets the watch's fixed reply once, and wakes no agent`, async () => {
+  // Where the watch cannot close a discussion (Figma), nothing it sends can fail to close one, and its thread shows as one
+  // settling changes nothing, so an agent's unanswered request there gets no fixed reply: a Figma file's own test says what does.
+  const resolves = make().resolves;
+  if (resolves) test(`${name}: each unanswered comment in a settled discussion gets the watch's fixed reply once, and wakes no agent`, async () => {
     const place = make();
     const folder = folderFor();
     const t3 = new FakeT3();
@@ -1934,7 +1937,7 @@ for (const { name, make } of PLACES) {
   const signals = (folder: string) => rows(folder, 'SELECT settled, finished_at IS NOT NULL AS finished FROM comment_settle_signals ORDER BY rowid');
   const NOTICE = `🤖: ${RESOLVING}`;
 
-  test(`${name}: the discussion says once that it is being resolved, before it is, through a failure to resolve it and a restart`, async () => {
+  if (resolves) test(`${name}: the discussion says once that it is being resolved, before it is, through a failure to resolve it and a restart`, async () => {
     const { place, folder, t3, watch } = await markedDone();
     place.service.faults.push({ on: place.isSettling, does: 'unreachable' });
     await settleOnce(watch);
@@ -1983,7 +1986,7 @@ for (const { name, make } of PLACES) {
     expect(signals(folder)).toEqual([{ settled: 1, finished: 1 }]);
   }, 60_000);
 
-  test(`${name}: a permission the watch lacks is named in the discussion once, which stays open, and marking it done again tries again`, async () => {
+  if (resolves) test(`${name}: a permission the watch lacks is named in the discussion once, which stays open, and marking it done again tries again`, async () => {
     const { place, folder, t3, watch } = await markedDone();
     // Two people mark it done before the watch acts on either.
     place.post('make a logo', 'clanker COMPLETE');
@@ -2173,6 +2176,43 @@ test('a Slack thread the bot was called into midway stays open once settled: its
   expect(told.woken).toHaveLength(1);
   expect(slack.posts.map((p) => p.text)).toEqual([`🤖: ${RESOLVING}`, `🤖: ${SETTLED_REPLY}`]);
   expect(slack.messages.some((m) => m.ts === root)).toBeTrue();
+}, 60_000);
+
+test("a Figma thread stays open in Figma once settled: it says so once, its agent is asked for no missing reply, people talking are left alone, and a follow-up gets the fixed reply, through a restart", async () => {
+  const place = figmaPlace();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [place.source()] });
+  const watch = await start();
+  await find(folder, watch);
+  place.comment('make a logo');
+  await find(folder, watch);
+  expect(told.woken).toHaveLength(1);
+  place.post('make a logo', 'clanker COMPLETE');
+  await find(folder, watch);
+  await settleAll(folder, watch);
+  expect(rows(folder, 'SELECT said, outcome, settled FROM comment_settle_signals')).toEqual([{ said: 'clanker COMPLETE', outcome: `${KEPT_OPEN}: Figma's API has no way to resolve a comment`, settled: 1 }]);
+  ahead += 3600;
+  await find(folder, watch);
+  await watch.remind();
+  await idle(watch, 'Request missing replies');
+  await deliver(watch);
+  expect(told.woken).toHaveLength(1);
+  expect(rows(folder, 'SELECT COUNT(*) AS n FROM comment_reminders')).toEqual([{ n: 0 }]);
+  expect(await give(watch, keyOfComment(told), ANSWER)).toEqual({ refused: IN_SETTLED_DISCUSSION });
+  place.post('make a logo', 'Thanks, that looks right.');
+  place.reply('make a logo', 'What about the favicon?');
+  await find(folder, watch);
+  await post(watch);
+  await settleAll(folder, watch);
+  await stop(watch);
+  const next = await start();
+  await find(folder, next);
+  await post(next);
+  await settleAll(folder, next);
+  expect(told.woken).toHaveLength(1);
+  expect(place.holding('🤖:')).toEqual([`🤖: ${RESOLVING}`, `🤖: ${SETTLED_REPLY}`]);
+  expect(place.figma.comments.every((c) => c.resolved_at === null)).toBeTrue();
 }, 60_000);
 
 test.each([

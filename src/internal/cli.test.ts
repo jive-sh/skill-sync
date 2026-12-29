@@ -404,6 +404,7 @@ test.each([
   { kind: "jira", given: "https://ORG.atlassian.net/browse/APP", link: "https://org.atlassian.net/projects/APP", other: "https://github.com/orgs/org/projects/3" },
   { kind: "linear", given: "https://linear.app/team/project/name-abcdef123456/issues", link: "https://linear.app/team/project/abcdef123456", other: "https://org.atlassian.net/projects/APP" },
   { kind: "github-projects", given: "https://github.com/orgs/org/projects/3/views/9", link: "https://github.com/orgs/org/projects/3", other: "https://github.com/org/repo" },
+  { kind: "figma", given: "https://figma.com/design/AbCdEf123456/Checkout-flow?node-id=1-2&t=x", link: "https://www.figma.com/design/AbCdEf123456", other: "https://www.figma.com/design/AbCdEf123456/branch/GhIj789/Checkout-flow" },
 ])("watch $kind and unwatch $kind send a normalized link to the daemon, and refuse any other", async ({ kind, given, link, other }) => {
   const changes: unknown[] = [];
   const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });

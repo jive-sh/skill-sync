@@ -18,7 +18,12 @@ export class FakeService {
   /** The tokens that work now. */
   readonly tokens = new Set(['token-1']);
 
-  constructor(private readonly origin: string, private readonly handle: Handler) {}
+  constructor(private readonly origin: string, private readonly handle: Handler, private readonly signIn: {
+    /** The header a token comes in alone, where the service takes it so and not in `authorization`. */
+    readonly header?: string;
+    /** What the service answers a token it does not take: 401, but for a service that says otherwise. */
+    readonly refused?: () => Response;
+  } = {}) {}
 
   readonly fetch = async (...[input, init]: Parameters<typeof globalThis.fetch>): Promise<Response> => {
     const request = new Request(input as string, init);
@@ -29,7 +34,8 @@ export class FakeService {
     const fault = i < 0 ? undefined : this.faults.splice(i, 1)[0]!;
     if (fault?.does === 'unreachable') throw new TypeError('fetch failed');
     if (fault !== undefined && typeof fault.does === 'object') return fault.does.answer();
-    if (!this.tokens.has((request.headers.get('authorization') ?? '').replace(/^(?:Bearer|Bot) /, ''))) return Response.json({ error: { code: 401, message: 'Invalid Credentials' } }, { status: 401 });
+    const token = this.signIn.header === undefined ? (request.headers.get('authorization') ?? '').replace(/^(?:Bearer|Bot) /, '') : request.headers.get(this.signIn.header) ?? '';
+    if (!this.tokens.has(token)) return this.signIn.refused?.() ?? Response.json({ error: { code: 401, message: 'Invalid Credentials' } }, { status: 401 });
     const answer = await this.handle(request);
     if (fault?.does === 'lost') throw new TypeError('the connection was closed');
     return answer;

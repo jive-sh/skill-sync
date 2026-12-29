@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { DEFAULT_TAG } from './protocol';
 import { ConfluencePageWatchChange, type ConfluencePageSettings } from './source/confluence-page/settings';
 import { DiscordChannelWatchChange, type DiscordChannelSettings } from './source/discord-channel/settings';
+import { FigmaFileWatchChange, type FigmaFileSettings } from './source/figma-file/settings';
 import { GitHubPullRequestsWatchChange, type GitHubPullRequestsSettings } from './source/github-pull-requests/settings';
 import { GoogleDocWatchChange, GoogleSignIn, type GoogleDocSettings } from './source/google-doc/settings';
 import { SlackApp } from '../slack/app';
@@ -22,7 +23,7 @@ import { linearWatch } from './source/linear/settings';
 import type { TicketSettings } from './source/ticket-watch';
 import { KINDS } from './source/kinds';
 
-export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings | TicketSettings;
+export type SourceSettings = GoogleDocSettings | GitHubPullRequestsSettings | ConfluencePageSettings | DiscordChannelSettings | SlackChannelSettings | TicketSettings | FigmaFileSettings;
 export interface CommentWatchSettings {
   /** The name that tags the agent wherever comments are watched, without its @. In Discord and Slack a mention of the bot tags it too. */
   readonly tag: string;
@@ -73,7 +74,7 @@ export const decodeSettings = (raw: unknown): Effect.Effect<CommentWatchSettings
 const HarnessChange = Schema.Struct({ action: Schema.Literal('watch'), kind: Schema.Literal('harness'), harness: SettingsName });
 
 /** A change from a watch command: which harness answers, or what is watched, each kind's own. */
-export const WatchChange = Schema.Union([HarnessChange, ...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members, ...jiraWatch.Change.members, ...linearWatch.Change.members, ...gitHubProjectsWatch.Change.members]);
+export const WatchChange = Schema.Union([HarnessChange, ...GitHubPullRequestsWatchChange.members, GoogleDocWatchChange, ...ConfluencePageWatchChange.members, ...DiscordChannelWatchChange.members, ...SlackChannelWatchChange.members, ...jiraWatch.Change.members, ...linearWatch.Change.members, ...gitHubProjectsWatch.Change.members, ...FigmaFileWatchChange.members]);
 export type WatchChange = typeof WatchChange.Type;
 
 const watchSettings = (raw: unknown): Effect.Effect<CommentWatchSettings, string> => raw === undefined

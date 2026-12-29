@@ -18,7 +18,7 @@ test('a Doc and pull requests, read as written', () => {
 
 test('what is wrong is said of the source it is wrong with', () => {
   const why = (raw: unknown) => { const r = Effect.runSync(Effect.result(decodeSettings(raw))); return Result.isFailure(r) ? r.failure : ''; };
-  expect(why({ harness: 't3', sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence, discord-channel, slack-channel, jira, linear, github-projects");
+  expect(why({ harness: 't3', sources: [doc, { kind: 'wiki' }] })).toBe("source 2's kind is none of google-doc, github-pull-requests, confluence, discord-channel, slack-channel, jira, linear, github-projects, figma");
   expect(why({ harness: 't3', sources: [doc, { ...pulls, author: 'x' }] })).toStartWith('source 2 (github-pull-requests): ');
 });
 

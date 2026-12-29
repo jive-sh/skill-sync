@@ -31,15 +31,11 @@
     },
     "private": {
       "type": "boolean",
-      "description": "If true, npm never gets this package: a deploy that would publish it is skipped, and jive.cicd.requiredSecrets needs no NPM_TOKEN for it."
+      "description": "If true, npm never gets this package: a deploy that would publish it is skipped."
     },
     "scripts": {
       "type": "object",
       "properties": {
-        "jive:cicd:get-config": {
-          "type": "string",
-          "minLength": 1
-        },
         "jive:cicd:build": {
           "type": "string",
           "minLength": 1
@@ -59,10 +55,17 @@
         "jive:cicd:deploy": {
           "type": "string",
           "minLength": 1
+        },
+        "jive:cicd:build:plan": {
+          "type": "string",
+          "minLength": 1
+        },
+        "jive:cicd:get-config": {
+          "type": "string",
+          "minLength": 1
         }
       },
       "required": [
-        "jive:cicd:get-config",
         "jive:cicd:build",
         "jive:cicd:audit",
         "jive:cicd:deploy:plan",
@@ -322,7 +325,6 @@
         }
       },
       "required": [
-        "cicd",
         "library"
       ],
       "additionalProperties": true

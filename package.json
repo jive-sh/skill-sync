@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "@jive-sh/skill-sync",
-  "version": "0.50.1",
+  "version": "0.50.2",
   "type": "module",
   "description": "Keeps one skills directory identical across every machine you work on.",
   "dependencies": {
@@ -24,7 +24,7 @@
     "@types/bun": "^1.3.14",
     "effect": "^4.2.1",
     "effect-qb": "0.26.1",
-    "jive-abstract-library": "0.31.0",
+    "jive-abstract-library": "0.32.0",
     "jsonc-parser": "3.3.1",
     "oauth4webapi": "3.8.9",
     "skill-sync-managed-runtime": "workspace:*",
@@ -32,7 +32,7 @@
     "zod": "4.6.7"
   },
   "scripts": {
-    "jive:cicd:get-config": "jive-library cicd get-config",
+    "jive:cicd:build:plan": "jive-library cicd build-plan",
     "jive:cicd:build": "jive-library cicd build",
     "jive:cicd:audit": "tsc --noEmit -p tsconfig.service.json && tsc --noEmit -p tsconfig.json && bun test",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
@@ -42,23 +42,6 @@
     "install:local": "bun run build:local && bun uninstall --global @jive-sh/skill-sync ; bun add -g \"$(pwd)/dist/base\""
   },
   "jive": {
-    "cicd": {
-      "deploy": {
-        "verb": "Publish Tag",
-        "branches": {
-          "main": [
-            "latest"
-          ]
-        },
-        "previews": false,
-        "sequentially": true
-      },
-      "runsOnPullRequests": true,
-      "runsOn": "ubuntu-latest",
-      "requiredSecrets": [
-        "NPM_TOKEN"
-      ]
-    },
     "library": {
       "daemons": [
         "skill-sync-daemon"

@@ -11,7 +11,8 @@ import {
 } from "./claude";
 import { codex, extensionBinaries, parseAppServerAnswers, parseCodexLine } from "./codex";
 import { grok, parseBillingAnswer, parseGrokUsage } from "./grok";
-import { ACCOUNT_READ_MS, readUsage } from ".";
+import { ACCOUNT_READ_MS, detectFolders, readUsage } from ".";
+import { antigravity } from "./antigravity";
 
 /**
  * Pins how account folders are found and how each tool's usage record is read. The records below are
@@ -174,6 +175,15 @@ test("skills folders: each Claude and Grok account's own, and ~/.agents/skills f
   expect(codex.skillsFolders(home)).toEqual([]);
   mkdirSync(join(home, ".agents"));
   expect(codex.skillsFolders(home)).toEqual([join(home, ".agents/skills")]);
+});
+
+test("Antigravity's skills folder is ~/.gemini/config/skills once ~/.gemini exists, with no instruction file to keep", () => {
+  const home = makeHome();
+  expect(antigravity.skillsFolders(home)).toEqual([]);
+  mkdirSync(join(home, ".gemini"));
+  expect(antigravity.skillsFolders(home)).toEqual([join(home, ".gemini/config/skills")]);
+  expect(antigravity.globalInstructions(home)).toEqual([]);
+  expect(detectFolders(home)).toContain(join(home, ".gemini/config/skills"));
 });
 
 test("`grok usage` output reads as the session's cost in dollars; a changed shape is a failure, not a guess", () => {

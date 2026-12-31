@@ -5,6 +5,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { detectFolders } from '../agents';
 
 /** The skill this workflow serves, whose folder holds its rules, its Jev key and this machine's data. */
 export const OWNING_SKILL_FOLDER = 'autonomous-skill-refinement';
@@ -39,11 +40,12 @@ const copyAt = (skillFolder: string): SkillCopy => ({
   accountFolder: path.dirname(path.dirname(skillFolder)),
 });
 
-/** Every copy of the skill in a dot-folder of `home` (`~/.claude-alex/skills/…`, `~/.grok/skills/…`), by folder name. */
-export const skillCopies = (home: string): ReadonlyArray<string> => fs.readdirSync(home)
-  .filter((d) => d.startsWith('.'))
-  .sort()
-  .map((d) => path.join(home, d, 'skills', OWNING_SKILL_FOLDER))
+/**
+ * Every copy of the skill in a skills folder an agent reads (`detectFolders`: `~/.claude-alex/skills/…`,
+ * `~/.gemini/config/skills/…`), in that folder order.
+ */
+export const skillCopies = (home: string): ReadonlyArray<string> => detectFolders(home)
+  .map((d) => path.join(d, OWNING_SKILL_FOLDER))
   .filter((d) => fs.existsSync(path.join(d, 'SKILL.md')));
 
 /**

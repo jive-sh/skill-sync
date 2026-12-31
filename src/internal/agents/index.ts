@@ -1,21 +1,25 @@
 import { homedir } from "node:os";
 import type { AccountUsage, LocalUse } from "../wire";
-import type { AccountContext, AccountReading, AgentTool } from "./agent-tool";
+import type { AccountContext, AccountReading, AgentSkills, AgentTool } from "./agent-tool";
 import { findCommand } from "./command";
+import { antigravity } from "./antigravity";
 import { claude } from "./claude";
 import { codex } from "./codex";
 import { grok } from "./grok";
 
-/** Every coding agent skill-sync syncs skills for and reads usage of. */
+/** Every coding agent whose accounts and usage skill-sync reads. */
 export const AGENT_TOOLS: ReadonlyArray<AgentTool> = [claude, codex, grok];
 
+/** Every coding agent skill-sync syncs skills for: those whose usage it reads, and Antigravity, whose usage it does not. */
+export const AGENT_SKILLS: ReadonlyArray<AgentSkills> = [...AGENT_TOOLS, antigravity];
+
 /**
- * Every skills folder any agent tool reads on this machine. Every one is a candidate, whether or not it
+ * Every skills folder any agent reads on this machine. Every one is a candidate, whether or not it
  * exists yet, so an account added later joins without anyone listing it. Which of them actually sync is
  * the user's choice on the dashboard; a folder that is synced and missing is created.
  */
 export function detectFolders(home: string = homedir()): string[] {
-  return [...new Set(AGENT_TOOLS.flatMap((tool) => tool.skillsFolders(home)))].sort();
+  return [...new Set(AGENT_SKILLS.flatMap((agent) => agent.skillsFolders(home)))].sort();
 }
 
 /**

@@ -25,10 +25,10 @@ test("a skills folder's listing skips lock files and lock folders at any depth",
   }
 });
 
-test("agent homes are Claude's and Grok's homes and Codex's ~/.agents, never locks, files or look-alikes", () => {
+test("agent homes are Claude's and Grok's homes, Codex's ~/.agents and Antigravity's ~/.gemini/config, never locks, files or look-alikes", () => {
   const home = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
   try {
-    for (const dir of [".claude", ".claude-work", ".claude-work.lock", ".grok", ".grok-team", ".grokish", ".codex", ".codexish", ".config"]) {
+    for (const dir of [".claude", ".claude-work", ".claude-work.lock", ".grok", ".grok-team", ".grokish", ".codex", ".codexish", ".config", ".gemini", ".geminiish"]) {
       mkdirSync(join(home, dir));
     }
     writeFileSync(join(home, ".grok-file"), "x");
@@ -36,6 +36,7 @@ test("agent homes are Claude's and Grok's homes and Codex's ~/.agents, never loc
       join(home, ".agents/skills"),
       join(home, ".claude-work/skills"),
       join(home, ".claude/skills"),
+      join(home, ".gemini/config/skills"),
       join(home, ".grok-team/skills"),
       join(home, ".grok/skills"),
     ].sort());

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { AGENT_TOOLS } from "./agents";
+import { AGENT_SKILLS } from "./agents";
 import type { GlobalInstructions } from "./agents/agent-tool";
 
 /**
@@ -68,7 +68,7 @@ export function writeGlobalInstructions(input: {
   readonly home?: string;
 }): ReadonlyArray<InstructionsChange> {
   const home = input.home ?? homedir();
-  return AGENT_TOOLS.flatMap((tool) => tool.globalInstructions(home)).map((target) => writeOne(target, input.synced));
+  return AGENT_SKILLS.flatMap((agent) => agent.globalInstructions(home)).map((target) => writeOne(target, input.synced));
 }
 
 function writeOne(target: GlobalInstructions, synced: ReadonlyMap<string, ReadonlySet<string>>): InstructionsChange {

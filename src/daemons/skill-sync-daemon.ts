@@ -54,7 +54,7 @@ import {
 /**
  * Keeps every enabled skills folder on this machine identical to every other machine's.
  *
- * Folders are detected: the skills folders each agent tool reads (`AGENT_TOOLS`, `detectFolders`). Which of them sync, and the one list of skills that syncs in all of them, are
+ * Folders are detected: the skills folders each agent reads (`AGENT_SKILLS`, `detectFolders`). Which of them sync, and the one list of skills that syncs in all of them, are
  * held by the server and changed from the dashboard, so they survive a reinstall and apply the moment
  * they change. A skill not on the list is never pushed or pulled.
  *

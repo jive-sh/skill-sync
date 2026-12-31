@@ -5,24 +5,31 @@ import { isLock } from "../config";
 import type { AccountIdentity, AccountLimits, AccountUsage, LocalUse, SessionUse } from "../wire";
 
 /**
- * One coding agent skill-sync works with (Claude Code, Codex, Grok): where it reads a user's skills, which
- * of its accounts are on this machine, and how much each has used.
+ * Where one coding agent skill-sync syncs skills for (Claude Code, Codex, Grok, Antigravity) reads a user's skills.
  *
- * Everything skill-sync knows about one tool lives in that tool's implementation, so adding a tool is one
- * new file and one line in `AGENT_TOOLS`, and no other code tests a folder name to tell tools apart.
+ * Everything skill-sync knows about where one agent finds skills lives in that agent's implementation, so supporting
+ * an agent is one new file and one line in `AGENT_SKILLS`, and no other code tests a folder name to tell agents apart.
  */
-export interface AgentTool {
-  readonly tool: AccountUsage["tool"];
+export interface AgentSkills {
   /**
-   * The skills folders this tool reads a user's skills from on this machine, whether or not they exist
+   * The skills folders this agent reads a user's skills from on this machine, whether or not they exist
    * yet: a folder that is ticked on the dashboard and missing is created.
    */
   skillsFolders(home: string): string[];
   /**
    * The global instruction files, one per account, in which skill-sync keeps pointers to the skills synced into a
-   * skills folder (`global-instructions.ts`). Empty for a tool whose user writes that file themselves.
+   * skills folder (`global-instructions.ts`). Empty for an agent that finds skills without them, or whose user
+   * writes that file themselves.
    */
   globalInstructions(home: string): ReadonlyArray<GlobalInstructions>;
+}
+
+/**
+ * An agent whose accounts skill-sync also reads (Claude Code, Codex, Grok): which of them are on this machine, and how
+ * much each has used. Such an agent is also one line in `AGENT_TOOLS`.
+ */
+export interface AgentTool extends AgentSkills {
+  readonly tool: AccountUsage["tool"];
   /** This tool's account folders in `home`, as absolute paths. */
   accounts(home: string): string[];
   /**

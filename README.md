@@ -1,11 +1,12 @@
 # @jive-sh/skill-sync
 
-Keeps the skills you choose identical across every Claude, Codex and Grok skills folder on every machine
-you work on, and points Codex at them in its global instructions.
+Keeps the skills you choose identical across every Claude, Codex, Grok and Antigravity skills folder on every
+machine you work on, and points Codex at them in its global instructions.
 
 A daemon finds each agent home on the machine (Claude's `~/.claude` and every `~/.claude-<name>`, Grok's
-`~/.grok` and every `~/.grok-<name>` (each a `GROK_HOME`), and Codex's `~/.agents`, counted as soon as
-either `~/.agents` or `~/.codex` exists; anything named `*.lock` is
+`~/.grok` and every `~/.grok-<name>` (each a `GROK_HOME`), Codex's `~/.agents`, counted as soon as
+either `~/.agents` or `~/.codex` exists, and Antigravity's `~/.gemini/config`, counted as soon as `~/.gemini`
+exists; anything named `*.lock` is
 another program's lock and is ignored, as a home and as a file or folder inside a skills folder) and syncs the `skills`
 folder in each through a Cloudflare Worker: file index in D1, contents in R2 addressed by hash. `skill-sync login` asks the daemon to sign in and prints a
 `skill-sync.jive.sh` page, opening it in your browser when the machine has one. You approve there with your
@@ -266,6 +267,19 @@ The block sits between two marker lines, and the daemon rewrites only what is be
 you add to the file outside it stays. Unticking the folder takes the block out, and deletes a file that held nothing
 else. Codex reads `AGENTS.override.md` instead while that file is not empty, so the daemon logs it when one is there.
 skill-sync never writes a Claude account's `CLAUDE.md`.
+
+## Antigravity's skills folder
+
+Antigravity's App, CLI and IDE all read a user's skills from `~/.gemini/config/skills`, one folder per skill with its
+`SKILL.md` ([Antigravity's docs](https://antigravity.google/docs/skills), "Where skills live"), so that is the folder
+skill-sync offers for Antigravity once `~/.gemini` exists. The App and the CLI also read `~/.agents/skills`, but the
+standalone IDE does not, and a session on a host reached over SSH loads skills from that host's `~/.gemini`
+([Antigravity's docs](https://antigravity.google/docs/ssh)). A skill in both folders loads once, from
+`~/.gemini/config/skills` ([Antigravity's docs](https://antigravity.google/docs/customization-discovery), "Which
+customization wins"). Antigravity reads every skill's description on every turn, so skill-sync writes no instruction
+file and no `skills.json` for it, and it reads no Antigravity account or usage. Gemini CLI keeps its data in `~/.gemini`
+too, so a machine with only Gemini CLI is offered the folder as well; like every folder seen for the first time, it syncs
+only once ticked.
 
 ## The latest edit wins
 

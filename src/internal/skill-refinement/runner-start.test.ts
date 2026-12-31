@@ -5,7 +5,7 @@ import { afterAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
-import { engineDatabase, locateSkillCopy, platformDatabase } from './paths';
+import { engineDatabase, locateSkillCopy, machineIntakeFolders, platformDatabase } from './paths';
 import { otherLiveRunner, workerEnabled } from './service';
 
 const root = path.join(import.meta.dir, '../../../.synctest', `runner-start-${Date.now().toString(36)}`);
@@ -41,6 +41,15 @@ test('a set account folder decides the copy, and one without the skill means no 
   expect(locateSkillCopy({ home, claudeConfigDir: path.join(home, '.claude-alex') })?.accountFolder).toBe(path.join(home, '.claude-alex'));
   expect(locateSkillCopy({ home, claudeConfigDir: path.join(home, '.claude-none') })).toBeNull();
   expect(locateSkillCopy({ home: homeWith('none', []), claudeConfigDir: undefined })).toBeNull();
+});
+
+test('feedback an Antigravity agent leaves in the copy it loaded, under ~/.gemini/config/skills, is read with the rest', () => {
+  const accounts = ['.claude-alex', '.gemini/config'];
+  const home = homeWith('antigravity', accounts);
+  const intakes = accounts.map((account) => path.join(home, account, 'skills', 'autonomous-skill-refinement', '.local', 'intake'));
+  for (const intake of intakes) fs.mkdirSync(intake, { recursive: true });
+  const own = locateSkillCopy({ home, claudeConfigDir: undefined })!.folders;
+  expect(machineIntakeFolders({ home, own })).toEqual(intakes);
 });
 
 test('a live runner heartbeating on the same engine database holds the work; a stale or dead one does not', async () => {

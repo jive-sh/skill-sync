@@ -25,6 +25,7 @@ import { lastSyncThroughService, serviceFileSync } from "../internal/sync";
 import { checkedAddress, GitSkillsRepository, repositoryRemote, sshCommandFor } from "../internal/git-sync";
 import { readSkillsRepository, reportSkillsRepositoryHead } from "../internal/skills-repository";
 import { watchSyncedFiles } from "../internal/synced-files-watch";
+import { settingsReload, watchSettingsFile } from "../internal/settings-file-watch";
 import { checkSkillToAdd } from "../internal/skill-check";
 import { writeGlobalInstructions } from "../internal/global-instructions";
 import { detectFolders, readUsage } from "../internal/agents";
@@ -539,6 +540,7 @@ function reportWorkflows(): void {
  */
 async function restartWatches(previous: CommentWatch): Promise<void> {
   await Effect.runPromise(readWatchSettings(CONFIG_PATH));
+  settingsFileReload.restarted();
   await (await currentHarnessCommands).stop();
   await Promise.allSettled(activeWatchRequests);
   await Promise.all([previous.stop?.(), (await currentPrWatch).stop?.()]);
@@ -547,6 +549,9 @@ async function restartWatches(previous: CommentWatch): Promise<void> {
   currentHarnessCommands = runHarnessCommands();
   reportWorkflows();
 }
+
+/** A hand edit to the settings file applies as a watch command's does. */
+const settingsFileReload = settingsReload({ file: CONFIG_PATH, startProblem: settingsProblem, restartWatches: async () => restartWatches(await currentWatch) });
 
 function changeWatch(change: WatchChange, reply: Reply): void {
   const edit = edited.then(async () => {
@@ -1188,6 +1193,14 @@ startSkillRefinement({
   void reportRefinement();
 });
 startWatches();
+settingsFileReload.started();
+watchSettingsFile({
+  file: CONFIG_PATH, settleMs: SETTLE_MS,
+  onSettled: () => {
+    edited = edited.then(() => settingsFileReload.reload())
+      .catch((cause) => console.error(`${CONFIG_PATH} changed, but it was not applied: ${describeError(cause)}`));
+  },
+});
 // Each watch validates its settings before polling. A bad one must leave the other, sync and upgrades running.
 void currentWatch.then(async (watch) => {
   if (watch.notWatching !== null && (await watch.watching()).state === "not watching") {

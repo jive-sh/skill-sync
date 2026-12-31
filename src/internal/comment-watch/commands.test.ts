@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Effect } from 'effect';
@@ -12,8 +12,10 @@ const docSource = { kind: 'google-doc', document: 'doc-1', tabs: ['t.1'], tokenC
 
 function startDaemon(home: string) {
   const env = { ...process.env, HOME: home, PATH: join(home, 'bin') + ':' + process.env['PATH'] };
-  const daemon = Bun.spawn([process.execPath, 'src/daemons/skill-sync-daemon.ts'], { cwd: project, env, stdout: 'ignore', stderr: 'pipe' });
+  const daemon = Bun.spawn([process.execPath, 'src/daemons/skill-sync-daemon.ts'], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' });
   const errors = daemon.stderr.text();
+  /** Everything the daemon logged that is not an error, once it has exited. */
+  const said = daemon.stdout.text();
   const cli = async (...args: string[]) => {
     const child = Bun.spawn([process.execPath, 'src/entrypoints/skill-sync.ts', ...args], { cwd: project, env, stdout: 'pipe', stderr: 'pipe' });
     const [code, out, err] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
@@ -33,7 +35,7 @@ function startDaemon(home: string) {
     rmSync(home, { recursive: true, force: true });
     return errors;
   };
-  return { daemon, cli, watching, stop };
+  return { daemon, cli, watching, stop, said };
 }
 
 const harnesses = { t3: { kind: 't3', project: 'project-1' }, reviewer: { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' } };
@@ -123,6 +125,114 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
   } finally {
     await stop();
   }
+}, 45_000);
+
+/** Settings that watch one Google Doc, naming every inference subscription so the daemon writes none in at its start. */
+const watchingDoc = (document: string) => ({
+  endpoint: 'https://example.invalid', exclude: ['synced'], inferenceSubscriptions: [], harnesses,
+  commentWatch: { harness: 't3', sources: [{ ...docSource, document }] },
+});
+
+/** A daemon started on settings that watch doc-1, and its settings file. */
+function daemonWatchingDoc() {
+  const home = mkdtempSync(join(tmpdir(), 'ss-'));
+  const dir = join(home, '.jive');
+  mkdirSync(dir);
+  const settings = join(dir, 'skill-sync.jsonc');
+  writeFileSync(settings, JSON.stringify(watchingDoc('doc-1')));
+  writeFileSync(join(dir, 'comment-watch-t3.json'), JSON.stringify({ commentRouters: { 'project-1': 'https://example.invalid/t3' } }));
+  return { settings, ...startDaemon(home) };
+}
+
+/** Past the daemon's settle delay for a change to the settings file (`SETTLE_MS`, a second), so the change has been taken up. */
+const SETTLED_MS = 2_000;
+
+/** What `skill-sync watching` says once it names `document`, or after 15 seconds, whatever it says then. */
+async function watchingOnceItNames(cli: ReturnType<typeof startDaemon>['cli'], document: string): Promise<string> {
+  const deadline = Date.now() + 15_000;
+  let out = '';
+  while (Date.now() < deadline) {
+    out = (await cli('watching', '--json')).out;
+    if (out.includes(document)) return out;
+    await Bun.sleep(100);
+  }
+  return out;
+}
+
+test.skipIf(process.platform === 'win32')('a hand edit to the settings file moves the running watch, whether the editor replaces the file or writes it in place', async () => {
+  const { settings, cli, watching, stop, said } = daemonWatchingDoc();
+  try {
+    expect(await watching()).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
+    // As an editor saves: the new text under another name, renamed over the file.
+    writeFileSync(settings + '.edit', JSON.stringify(watchingDoc('doc-2')));
+    renameSync(settings + '.edit', settings);
+    const replaced = await watchingOnceItNames(cli, 'doc-2');
+    expect(replaced).toContain('doc-2');
+    expect(replaced).not.toContain('doc-1');
+    writeFileSync(settings, JSON.stringify(watchingDoc('doc-3')));
+    const written = await watchingOnceItNames(cli, 'doc-3');
+    expect(written).toContain('doc-3');
+    expect(written).not.toContain('doc-2');
+  } finally {
+    await stop();
+  }
+  expect((await said).split('\n').filter((line) => line === `${settings} changed: restarted the watches on its new commentWatch`)).toHaveLength(2);
+}, 45_000);
+
+test.skipIf(process.platform === 'win32')('a hand edit the daemon cannot use leaves the watch on the settings it had, and the log says why', async () => {
+  const { settings, cli, watching, stop } = daemonWatchingDoc();
+  let log: string;
+  try {
+    expect(await watching()).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
+    for (const unusable of [
+      // Saved halfway: not JSONC at all.
+      JSON.stringify(watchingDoc('doc-2')).slice(0, 40),
+      // Comment watch's settings are fine, but the watches would restart on subscriptions they cannot use.
+      JSON.stringify({ ...watchingDoc('doc-2'), inferenceSubscriptions: [{ provider: 'nobody' }] }),
+      // What the daemon's next start would refuse.
+      JSON.stringify({ ...watchingDoc('doc-2'), endpoint: undefined }),
+    ]) {
+      writeFileSync(settings, unusable);
+      await Bun.sleep(SETTLED_MS);
+      expect(await cli('watching', '--json')).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
+    }
+  } finally {
+    log = await stop();
+  }
+  expect(log.split('\n').filter((line) => line.startsWith(`${settings} changed, but the daemon cannot use it, so it keeps the settings it had: `))).toEqual([
+    expect.stringContaining('Invalid JSONC'), expect.stringContaining('inferenceSubscriptions'), expect.stringContaining('needs an endpoint'),
+  ]);
+}, 45_000);
+
+test.skipIf(process.platform === 'win32')("a hand edit to a setting only the daemon's start reads says when it takes effect, beside what it applied now", async () => {
+  const { settings, cli, watching, stop, said } = daemonWatchingDoc();
+  try {
+    expect(await watching()).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
+    writeFileSync(settings, JSON.stringify({ ...watchingDoc('doc-2'), endpoint: 'https://other.invalid', exclude: ['synced', 'drafts'] }));
+    expect(await watchingOnceItNames(cli, 'doc-2')).toContain('doc-2');
+  } finally {
+    await stop();
+  }
+  expect((await said).split('\n')).toContain(
+    `${settings} changed: restarted the watches on its new commentWatch; endpoint (read by sync and sign-in) and exclude (read by sync) take effect when the daemon restarts`,
+  );
+}, 45_000);
+
+test.skipIf(process.platform === 'win32')("a watch command's own edit to the settings file restarts the watches once, not again when the daemon hears the file change", async () => {
+  const { settings, cli, watching, stop, said } = daemonWatchingDoc();
+  try {
+    expect(await watching()).toMatchObject({ code: 0, out: expect.stringContaining('doc-1') });
+    expect(await cli('unwatch', 'doc', 'doc-1')).toMatchObject({ code: 0 });
+    await Bun.sleep(SETTLED_MS);
+    // A hand edit after it is applied, and logged, as usual: the one line the log should hold.
+    writeFileSync(settings, JSON.stringify(watchingDoc('doc-2')));
+    expect(await watchingOnceItNames(cli, 'doc-2')).toContain('doc-2');
+  } finally {
+    await stop();
+  }
+  expect((await said).split('\n').filter((line) => line.startsWith(`${settings} changed`))).toEqual([
+    `${settings} changed: restarted the watches on its new commentWatch`,
+  ]);
 }, 45_000);
 
 test('the configured sign-in lists all Drive pages and checks a Doc with one comment-capable read', async () => {

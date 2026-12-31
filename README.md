@@ -1086,7 +1086,7 @@ harness for its own work, such as [drafting a PR brief](docs/pr-watch.md#draft-t
    `"tabs": [{ "tab": "t.1", "project": "…" }]`.
 5. Give a PR Watch rule whose `brief.harness` is `"t3"` a harness of that name. T3 is no longer built in.
 
-Then restart the daemon. Comments found before the upgrade stay with the T3 project they were found for. The next comment in one
+Then save the file: the daemon applies it at once. Comments found before the upgrade stay with the T3 project they were found for. The next comment in one
 of those conversations goes to the harness the settings name. A Slack plan that was waiting for approval must be requested again.
 
 **T3 deliveries.** Bind a T3 webhook task to the **Comment Router** thread of each project that uses T3. Add the task URLs to
@@ -1759,6 +1759,15 @@ The optional `connector` is a public name visible in workflow reports and claims
 appears as `Claude-2` even if it is the first available choice. Use a unique name of up to 48 letters, digits,
 spaces, underscores or hyphens, starting with a letter or digit. Avoid personal details and account names.
 The daemon rejects paths, addresses and reserved labels. If two bindings share a label, neither is offered.
+
+The daemon follows the file while it runs. Saving it (in place, or as editors do, by renaming a new copy over it) applies
+`commentWatch`, `harnesses`, `pullRequestWatch` and `inferenceSubscriptions` within about a second, by restarting the comment
+watch, PR Watch and the harness commands, as `skill-sync watch` does. The log says what it applied:
+`~/.jive/skill-sync.jsonc changed: restarted the watches on its new commentWatch`. `endpoint`, `exclude`, and the subscriptions
+skill refinement runs on are read only when the daemon starts; the same line names each one changed and says it takes effect
+when the daemon restarts. A file the daemon cannot use (broken JSONC, a setting a watch would refuse, no `endpoint`) changes
+nothing: the daemon keeps the settings it had and logs why, starting
+`~/.jive/skill-sync.jsonc changed, but the daemon cannot use it, so it keeps the settings it had:`.
 
 Where the file names none, the daemon writes, as it starts, the order the machine ran in before: Claude on the account
 skill refinement works from, the machine's other Claude accounts, then Codex where its CLI is installed. From then on the

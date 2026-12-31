@@ -7,6 +7,7 @@ the commit that builds the workflow.
 Each entry: what is done by hand, what should replace it, and where that belongs.
 
 ## Agent guards run only as prose rules
+- **Ticket:** [jive-sh/skill-sync#28](https://github.com/jive-sh/skill-sync/issues/28) (open) covers this entry.
 - **By hand:** rules such as "quote his question before answering", "stay within the reply length cap" and
   "back every claim with a tool result" live only as text in synced skills, so they hold only when an agent
   rereads and obeys them.
@@ -14,6 +15,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** skill-sync (agentic-sync), syncing hooks alongside skills.
 
 ## Cross-OS tests for daemons and auto-upgrade
+- **Ticket:** [jive-sh/jive-abstract-library#1](https://github.com/jive-sh/jive-abstract-library/issues/1) (open)
+  covers installing a built package on macOS and Windows in CI.
 - **By hand:** auto-upgrade (jive-abstract-library 0.1.8) was verified once by hand on macOS under launchd and
   in a Docker systemd container; Windows was never run. A package's CI runs on the one machine type its
   `jive.cicd.runsOn` names.
@@ -22,6 +25,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   test on. Needs Alex's approval: it changes the pipeline every Jive package shares.
 
 ## Waiting for npm to serve a release's base package
+- **Ticket:** [jive-sh/jive-abstract-library#22](https://github.com/jive-sh/jive-abstract-library/issues/22) (open) covers this entry.
 - **By hand:** a release now waits for its platform packages to download before publishing the base package
   (jive-abstract-library 0.1.9), but not for the base package itself. Before installing jive-abstract-library
   0.1.9 into skill-sync, an agent polled its tarball URL until npm served it, about 6 minutes after the publish.
@@ -36,6 +40,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** this list until each machine has upgraded.
 
 ## Laptop upgrades for Jive and agenticloud-connect
+- **Ticket:** [jive-sh/jive#37](https://github.com/jive-sh/jive/issues/37) (open) covers this entry.
 - **By hand:** upgrading `@jive-sh/jive` and `@ozyman42/agenticloud-connect` on a laptop requires reaching
   the machine, running each package's installer, and checking both installed versions.
 - **Should be:** the machine's daemon detects new releases and upgrades both packages locally, without
@@ -43,25 +48,9 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** the machine's `jive-daemon` in `@jive-sh/jive`, using the shared upgrade machinery in
   `jive-abstract-library` and the release and install path for each package.
 
-## Signing agent socket moves between ozy-cli versions
-- **By hand:** after a reboot, git commit signing and GitHub pushes failed because git's `gpg.ssh.program` and
-  `~/.ssh/config`'s `IdentityAgent` pointed at the socket path of the globally installed ozy-cli 0.4.9, while
-  the running agent (the checkout's 0.5.0 build) listens at `~/.ozy/ozy-signing-agent.sock`. Worked around per
-  command with `git -c gpg.ssh.program=…` and `-c core.sshCommand="ssh -o IdentityAgent=…"`.
-- **Should be:** the installer that registers the signing agent also writes the git and SSH settings that
-  point at it, so they cannot disagree.
-- **Belongs in:** ozy-cli's install (and Jive's key handling, which is meant to move server-side).
-
-## ozy-cli's tests never run in CI
-- **By hand:** an agent ran `bun test` in ozy-cli before releasing 0.5.0 and found all 4 tests in
-  `src/modules/cli/package/package-json.test.ts` failing (the schema requires `$schema` and `license`; the
-  fixtures omit them). CI never saw this: ozy-cli's `jive:cicd:audit` runs only `tsc`.
-- **Should be:** the audit hook runs the package's tests, so a failing test fails the build.
-- **Belongs in:** ozy-cli's `jive:cicd:audit` script, once the tests pass; generally, jive-abstract-library's
-  scaffolded audit script.
-
 ## Proving a release builds before it publishes
-- **By hand:** every push to a deploy branch publishes, so before pushing ozy-cli 0.5.0 to `main` an agent
+- **Ticket:** [jive-sh/jive#38](https://github.com/jive-sh/jive/issues/38) (open) covers this entry.
+- **By hand:** every push to a deploy branch publishes, so before pushing a package release to `main` an agent
   copied the package to a temporary directory and ran `CI=true bun run jive:cicd:build` there, to avoid
   burning a version on a broken build.
 - **Should be:** releases land through a pull request whose pipeline run (build and audit, no deploy) gates
@@ -70,6 +59,9 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   already runs on pull requests (`runsOnPullRequests`).
 
 ## skill-sync-service is tested by hand, with hooks of its own
+- **Ticket:** [jive-sh/skill-sync-service#11](https://github.com/jive-sh/skill-sync-service/issues/11) (open)
+  covers moving the hooks into an abstract; the end-to-end test in the audit is not in it yet.
+- **Ticket:** [jive-sh/skill-sync-service#15](https://github.com/jive-sh/skill-sync-service/issues/15) (open) covers this entry.
 - **By hand:** jive-sh/skill-sync-service deploys on the Jive pipeline (schema, then `wrangler deploy`), but its
   audit hook only typechecks. An agent runs the end-to-end test (`test/e2e.ts`) against a local `wrangler dev`,
   since the test imports this package's source from a sibling checkout. The test checks the hub's data but not
@@ -83,6 +75,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** a new `jive-abstract-worker-cloudflare`, extended by skill-sync-service.
 
 ## Cleaning up daemons registered from a build checkout
+- **Ticket:** [jive-sh/jive-abstract-library#23](https://github.com/jive-sh/jive-abstract-library/issues/23) (open) covers this entry.
 - **By hand:** running `dist/base/bin/<command>` to test a local build registers a second daemon from the checkout
   (a LaunchAgent and a `~/.jive/daemons` record) beside the real install; an agent then removes it by hand from
   its record. It has happened at least twice: one such daemon synced skills and then signed the machine out.
@@ -91,8 +84,9 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-library's launcher (`internal/common/command-launcher.ts`).
 
 ## Running a compiled release away from its build machine
-- **By hand:** ozy-cli 0.5.0 built and published, then every `ozy` command crashed on install with
-  `Cannot find module '/home/runner/work/ozy-cli/ozy-cli/node_modules/playwright-core/package.json'`: a
+- **Ticket:** [jive-sh/jive-abstract-library#24](https://github.com/jive-sh/jive-abstract-library/issues/24) (open) covers this entry.
+- **By hand:** a command-line package built and published, then every one of its commands crashed on install with
+  `Cannot find module '/home/runner/work/<package>/<package>/node_modules/playwright-core/package.json'`: a
   dependency read its package.json from its build-time path at load. CI passed because that path exists on the
   runner. An agent found it by installing by hand, then proved the 0.5.1 fix by building in a temp copy,
   deleting its `node_modules`, and running the binary.
@@ -101,6 +95,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-library's builder, so every package built from it gets the check.
 
 ## Checking the live dashboard needs a passkey
+- **Ticket:** [jive-sh/skill-sync-service#12](https://github.com/jive-sh/skill-sync-service/issues/12) (open)
+  covers this entry.
 - **By hand:** after each service deploy, an agent can confirm sync from daemon logs and D1, but cannot see the
   live dashboard: it needs a passkey session, and a passkey prompt in an agent's browser times out with nobody
   there to approve it.
@@ -109,6 +105,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** skill-sync-service's deploy step, once the service is on the Jive pipeline.
 
 ## Minting the Convex team access token for a backend's pipeline
+- **Ticket:** [jive-sh/jive-abstract-backend-convex#5](https://github.com/jive-sh/jive-abstract-backend-convex/issues/5) (open) covers this entry.
 - **By hand:** for jive-abstract-backend-convex, an agent called the Convex Management API's
   `create_access_token` for team `jive` with this Mac's Convex CLI login, saved the token to
   `~/.jive/convex-team-token.json` and set it as the repository secret `CONVEX_TEAM_ACCESS_TOKEN` with
@@ -119,6 +116,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   `jive:cicd:deploy` hook in jive-abstract-backend-convex as its caller.
 
 ## Regenerating a Convex backend's generated code
+- **Ticket:** [jive-sh/jive-abstract-backend-convex#6](https://github.com/jive-sh/jive-abstract-backend-convex/issues/6) (open) covers this entry.
 - **By hand:** `convex codegen` refuses to run without a deployment ("No CONVEX_DEPLOYMENT set"), so to commit
   `convex/_generated` for jive-abstract-backend-convex's test fixture an agent minted a deploy key and pushed
   the fixture to a throwaway deployment.
@@ -127,10 +125,13 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-backend-convex's `dev` command.
 
 ## Releasing a contract change through every dependent package
+- **Ticket:** [jive-sh/organization#12](https://github.com/jive-sh/organization/issues/12) (open, Renovate opens
+  the bumps) and [jive-sh/organization#13](https://github.com/jive-sh/organization/issues/13) (open, a workflow
+  merges them).
 - **By hand:** replacing the `jive:cicd:deploy:url` hook with `jive:cicd:deploy:plan` (2026-10-26) meant an
   agent pushed jive-sh/jive's shared pipeline, released jive-abstract-library 0.2.0, waited for npm to serve it,
   then bumped and released each package that depends on it, layer by layer: the other abstracts, then the
-  connector abstracts built on them, then skill-sync, ozy-cli and effective-modules. Every one of those pushes
+  connector abstracts built on them, then skill-sync and the other libraries. Every one of those pushes
   failed sequencing until its own release landed, because the pipeline runs its actions from jive-sh/jive's
   `main`.
 - **Should be:** a release that knows which Jive packages depend on the one just published, and opens or
@@ -138,17 +139,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** `@jive-sh/jive` (the "topological release gating across packages" planned as its
   direction), reading each package's dependencies on the others.
 
-## Registering an organization, its code repository and its npm connection on @jive-sh/server
-- **By hand:** `packages.provision` serves only a repository registered to an organization that has connected an
-  npm account. Until the resources' own calls exist, a person runs `convex run seed:organizationWithRepository`
-  with the repository's GitHub ids, and `bun run connect-npm` in @jive-sh/server, which prompts for the npm token
-  and the authenticator-app secret without echoing them, against the deployment.
-- **Should be:** `organizations.create`, `codeRepositories.provision` (reading the ids through a GitHub
-  connection and setting up branch protection) and `connections.create` for npm, called by a signed-in person
-  (Jive API v1 design doc §3, §7, §8).
-- **Belongs in:** @jive-sh/server, with the person's sign-in through `jive.sh`.
-
 ## Testing Cli's Tab completion in zsh, fish and PowerShell
+- **Ticket:** [jive-sh/jive-abstract-library#25](https://github.com/jive-sh/jive-abstract-library/issues/25) (open) covers this entry.
 - **By hand:** jive-abstract-library's CI runner has only bash, so its real-shell tests
   (`src/internal/modules/shell-completion/scripts.test.ts`) skip zsh, fish and PowerShell there. For the 0.7.0
   release (2026-10-31) an agent ran the suite in a local Debian container after installing zsh, fish, libicu and
@@ -159,12 +151,14 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   audit hook; a pipeline change, so Alex's decision.
 
 ## Regenerating the Jive design page
+- **Ticket:** [jive-sh/jive#39](https://github.com/jive-sh/jive/issues/39) (open) covers this entry.
 - **By hand:** someone runs `bun run --cwd design generate` in jive-sh/jive, checked out in the chaine monorepo, to refresh
   `design/jive_design.html`, so the page shows stale versions and packages until then.
 - **Should be:** a workflow that regenerates it whenever a package folder changes or a package publishes.
 - **Belongs in:** the local Jive daemon, as an `effect/workflow` definition. Needs Alex's yes: it adds a new mechanism to the daemon.
 
 ## Creating an Expo app's EAS project before its first deploy
+- **Ticket:** [jive-sh/jive-abstract-app-expo#6](https://github.com/jive-sh/jive-abstract-app-expo/issues/6) (open) covers this entry.
 - **By hand:** jive-abstract-app-expo's hooks need `expo.owner` and `expo.extra.eas.projectId` in the app's
   `app.json`, so for @jive-sh/app (2026-11-01) an agent ran `eas init --non-interactive --force` with the `jive-ci`
   robot's token, which created the project `jive-sh/jive-sh` and wrote its id.
@@ -173,6 +167,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-app-expo's deploy, provisioning through @jive-sh/server (`jive provision`).
 
 ## Creating the DNS records a custom domain needs
+- **Ticket:** [jive-sh/jive-abstract-app-expo#7](https://github.com/jive-sh/jive-abstract-app-expo/issues/7) (open) covers this entry.
 - **By hand:** jive-abstract-app-expo and jive-abstract-backend-convex print the records a custom domain needs
   (`jive.sh` on EAS Hosting, `api.jive.sh` on Convex) and a person or agent creates them in the domain's DNS zone.
   For jive.sh (2026-11-01) an agent created the three EAS records through Cloudflare's API. The old apex record
@@ -186,6 +181,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   installed in @jive-sh/server and called by both abstracts' deploys.
 
 ## Testing skill-sync's Tab completion in a real shell
+- **Ticket:** [jive-sh/skill-sync#33](https://github.com/jive-sh/skill-sync/issues/33) (open) covers this entry.
 - **By hand:** for the move onto jive-abstract-library's `Cli` (2026-11-01) an agent drove an interactive zsh
   with `expect`, its `.zshrc` holding the line `skill-sync --setup-completion` writes and `skill-sync` on PATH
   pointing at the compiled binary, and pressed Tab after `skill-sync `, `show ` and `add ` against the live
@@ -197,6 +193,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   (the entry above).
 
 ## Firebase project and FCM key for an Expo app's Android push
+- **Ticket:** [jive-sh/jive-abstract-app-expo#8](https://github.com/jive-sh/jive-abstract-app-expo/issues/8) (open) covers this entry.
 - **By hand:** for `@jive-sh/app`'s phone approval (2026-11-01), an agent created GCP and Firebase project `jive-sh`
   with gcloud and Firebase's REST API, registered Android app `sh.jive.app`, downloaded `google-services.json` into
   the app, created a key for service account `expo-push@jive-sh.iam.gserviceaccount.com` (role
@@ -209,6 +206,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   `@jive-sh/server`.
 
 ## Checking an Expo app's release on the user's path
+- **Ticket:** [jive-sh/jive-abstract-app-expo#9](https://github.com/jive-sh/jive-abstract-app-expo/issues/9) (open) covers this entry.
 - **By hand:** after `@jive-sh/app` 0.5.1 (2026-11-01), an agent downloaded the EAS APK and matched its signing
   certificate against the fingerprint jive.sh's live `assetlinks.json` grants, loaded the live jive.sh in headless
   Chromium at desktop size and as a Pixel 7 to see the install QR code and the Install link, and loaded the EAS build
@@ -218,6 +216,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-app-expo's deploy hook, with the browser check in its audit's hook tests.
 
 ## Creating a new package's repository and its NPM_TOKEN
+- **Ticket:** [jive-sh/jive#41](https://github.com/jive-sh/jive/issues/41) (open) covers this entry.
 - **By hand:** for jive-abstract-app-github-pages (2026-11-04) an agent ran `gh repo create jive-sh/<name> --public`,
   then `~/.jive/set-secret ~/.jive/npm-token.json NPM_TOKEN jive-sh/<name>` so its pipeline could publish, then
   pushed the first commit.
@@ -227,6 +226,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   jive-abstract-library's deploy.
 
 ## Setting a repository's GitHub Pages source
+- **Ticket:** [jive-sh/jive-connector-github#14](https://github.com/jive-sh/jive-connector-github/issues/14) (open) covers this entry.
 - **By hand:** jive-abstract-app-github-pages publishes a site to `gh-pages` and requests its build, but a repository
   whose Pages site does not exist, or whose source is not `gh-pages` at `/`, fails the deploy until a repository
   administrator sets it at `https://github.com/<owner>/<repo>/settings/pages`. "Enforce HTTPS" is set the same way.
@@ -238,6 +238,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   jive-abstract-app-github-pages's deploy.
 
 ## Building against an unpublished release of a dependency
+- **Ticket:** [jive-sh/jive#40](https://github.com/jive-sh/jive/issues/40) (open) covers this entry.
 - **By hand:** to build the service's Skill refinement tab against skill-sync's unreleased wire types, an agent
   copied skill-sync's `dist/base` and current `src` into the service's `node_modules/@jive-sh/skill-sync`, because the
   service's `^0.7.0` is not published and `bun install` fails on it; the service's other packages (React, elkjs,
@@ -255,6 +256,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** `jive load` and `jive init` in @jive-sh/jive.
 
 ## Loading a new, empty repository into a workspace
+- **Ticket:** [jive-sh/jive#41](https://github.com/jive-sh/jive/issues/41) (open) covers this entry.
 - **By hand:** `ozyman42/dns` was created empty with `gh repo create --private`. `jive load` reads a repo's package name
   from its `package.json` before placing it, so it can't load an empty repo. An agent cloned it to
   `packages/@ozyman42/dns` with git, set by hand the signing config `jive init` sets, pushed the first commit, and only
@@ -269,6 +271,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   installed version.
 
 ## HTTPS for T3 Code on the agentic-workspace droplet
+- **Ticket:** [open-empires/decomp-project-image#8](https://github.com/open-empires/decomp-project-image/issues/8) (open) covers this entry.
 - **By hand:** on 2026-11-19 an agent installed Caddy 2.11.9 (with caddy-dns/acmedns) and acme-dns 2.0.2 on the
   droplet, wrote `/etc/caddy/Caddyfile`, `/etc/acme-dns/config.cfg` and both units, created the `acme-dns` user,
   registered the one acme-dns account, and removed T3's `--tailscale-serve` drop-in so Caddy owns tailnet port 443.
@@ -277,19 +280,10 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Should be:** the droplet's image installs both binaries, both configs and units and the user, and runs T3 without
   `--tailscale-serve`; a fresh Volume's acme-dns registration and the CNAME it needs come from a workflow, not by hand.
 - **Belongs in:** decomp-project-image (`image/provision.sh`, `image/t3.service`).
-- **In flight:** [open-empires/decomp-project-image#1](https://github.com/open-empires/decomp-project-image/pull/1)
-  (draft) puts the install in the image; the registration workflow is still missing.
-
-## A Cloudflare deploy token for a new Worker repository
-- **By hand:** on 2026-11-19 `@jive-sh/skill-sync-service`'s first pipeline run failed because its repository has no
-  `CLOUDFLARE_API_TOKEN` (the only copy sits on `jive-sh/skill-sync`, which does not deploy). An agent ran
-  `wrangler login --device` on the droplet, Alex approved the sign-in on his own computer, and the agent stored the
-  resulting OAuth access token as the repository secret. That token expires an hour after it is issued.
-- **Should be:** a Cloudflare connector in `@jive-sh/server`, so a Worker's deploy job signs in with `jive login --cicd`
-  and the server deploys or hands it a short-lived token; no Cloudflare token in any repository.
-- **Belongs in:** `@jive-sh/server` (a Cloudflare connector, `jive-connector-*`) and `@jive-sh/jive` (`jive provision`).
 
 ## Testing a package's daemon install and start
+- **Ticket:** [jive-sh/jive-abstract-library#1](https://github.com/jive-sh/jive-abstract-library/issues/1) (open)
+  covers this entry.
 - **By hand:** on 2026-11-19, for `@ozyman42/agenticloud-connect`, an agent installed the built package globally with
   `HOME` set to a scratch folder and fake `systemctl` and `loginctl` first on `PATH`, read the record and unit the
   installer wrote, ran the unit's `ExecStart` with a bare `PATH` against fake `jive` and `jive-ssh`, then removed the
@@ -299,20 +293,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   registration, and checks it deregisters after an uninstall.
 - **Belongs in:** jive-abstract-library's tests, run by its pipeline on Linux, macOS and Windows runners.
 
-## Deploying skill-sync-service once its Cloudflare token has expired
-- **By hand:** on 2026-11-28 the push of skill-sync-service 1ed2208 failed its deploy: Cloudflare refused the
-  repository's `CLOUDFLARE_API_TOKEN` secret, set 2026-11-19 ("Invalid access token", code 9109), at the `schema`
-  step, so nothing deployed. An agent ran `bun run jive:cicd:deploy` from the agenticloud droplet's checkout of that
-  commit, with the OAuth sign-in wrangler keeps there, which deployed version dc8bc8ef.
-  On 2026-12-15, before pushing skill-sync-service b0f834b (the Discord bot token field), an agent refreshed the
-  Wrangler sign-in on agentic-workspace (`wrangler whoami`) and set its OAuth token, which expires within the hour, as
-  the repository's `CLOUDFLARE_API_TOKEN` with `gh secret set`, so the pipeline's deploy (version ddaf27e7) worked.
-- **Should be:** the deploy job signs in to Jive with its OIDC token (`jive login --cicd`) and Jive's server acts on
-  Cloudflare through a provider holding the account's OAuth refresh token, so no deploy depends on a token that
-  expires in a repository secret.
-- **Belongs in:** `@jive-sh/server` (a Cloudflare provider) and the reusable pipeline in `@jive-sh/jive`.
-
 ## Installing a package made from an unpublished workspace abstract
+- **Ticket:** [jive-sh/jive#40](https://github.com/jive-sh/jive/issues/40) (open) covers this entry.
 - **By hand:** on 2026-11-28 in the open-empires workspace, `jive create agentic workforce --name decomp-workforce`
   made `@open-empires/agentic-workforce-decomp` from the workspace's build of `jive-abstract-agentic-workforce` and pinned its
   dependency to `0.1.0`, which npm does not have. `bun install` in it stops at that 404 and writes no `node_modules`,
@@ -350,20 +332,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
     imports that `jive create` wrote.
 - **Belongs in:** `@jive-sh/jive` (`src/modules/bun/impl.ts`'s `link()` and the install step of `load` and `init`).
 
-## Building an abstract whose dependencies are local paths
-- **By hand:** jive-abstract-library 0.14.5's build packs `dist/base` and installs it into the package's own
-  `node_modules`; a `file:` dependency in the packed manifest (`file:../workflow-platform/next` in
-  `jive-abstract-agentic-workforce`) resolves from the pack's location and fails, so the template step never runs.
-  An agent ran `jive-abstraction build-template` after the failed build to get `dist/base/template`. On 2026-11-28
-  the organization abstract built cleanly once its workspace-only packages moved to `peerDependencies` (the `file:`
-  paths only in `devDependencies`), so the failure is now limited to an abstract that lists a `file:` path in
-  `dependencies`.
-- **Should be:** the build makes the template whether or not the local install succeeds, or rewrites local
-  dependency paths for the packed copy.
-- **Belongs in:** jive-abstract-library's build (its local-install step) and jive-abstract-abstraction's
-  `cicd build`, which runs the template step only after that build succeeds.
-
 ## Generated Convex code in an abstract's sample
+- **Ticket:** [jive-sh/jive-abstract-connector#23](https://github.com/jive-sh/jive-abstract-connector/issues/23) (open) covers this entry.
 - **By hand:** an abstract's sample Convex component or app (`src/template/`) needs its `_generated` code to
   typecheck, and Convex generates it only against a deployment. The abstract's repository holds no deployment, so the
   sample's generated code is refreshed by running a package made from the template and copying its output back.
@@ -376,6 +346,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-abstraction's template step, or a Convex-component abstract built on it.
 
 ## Loading a repository made for a package `jive create` already wrote
+- **Ticket:** [jive-sh/jive#41](https://github.com/jive-sh/jive/issues/41) (open) covers this entry.
 - **By hand:** on 2026-11-28 `jive create` wrote `@open-empires/agentic-workforce-decomp` and `open-empires-organization`, and
   `gh repo create --private --add-readme` made their repos in `open-empires`. `jive load` adopts only a folder that is
   already a checkout of the repo, and it can't clone a README-only repo, since that has no `package.json`. So an agent
@@ -387,6 +358,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** `@jive-sh/jive` (`placeAsSubmodule` in `src/modules/git/impl.ts`, and `create`).
 
 ## Reading which EAS update a deploy published
+- **Ticket:** [jive-sh/jive-abstract-app-expo#10](https://github.com/jive-sh/jive-abstract-app-expo/issues/10) (open) covers this entry.
 - **By hand:** on 2026-11-29, releasing @jive-sh/app 0.10.0, an agent needed the id of the EAS update the deploy
   published to channel `production`, to tell Alex which id his phone's version line should show. The deploy runs
   `eas update --json` (`publishUpdate` in jive-abstract-app-expo's `src/internal/modules/eas/impl.ts`) but discards
@@ -399,6 +371,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-app-expo's `publishUpdate`, which parses the `--json` output it already asks for.
 
 ## Retiring a package name on npm
+- **Ticket:** [jive-sh/jive-connector-npm#8](https://github.com/jive-sh/jive-connector-npm/issues/8) (open) covers this entry.
 - **By hand:** to deprecate (2026-12-01) and try to unpublish (2026-12-02) five retired Jive package names, an agent
   pushed a one-off maintenance branch to jive-sh/jive-abstract-connector
   whose build hook ran npm with the repository's NPM_TOKEN secret, then deleted the branch. npm refused every
@@ -412,6 +385,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   on @jive-sh/workflow-platform.
 
 ## Checking a release as the package it ships, and that its tests catch what they claim
+- **Ticket:** [jive-sh/jive#29](https://github.com/jive-sh/jive/issues/29) (open, the packed install) and
+  [jive-sh/skill-sync#31](https://github.com/jive-sh/skill-sync/issues/31) (open, the planted breaks).
 - **By hand:** before skill-sync 0.11.0 shipped, an agent installed the packed package into a scratch home and drove its
   daemon against fakes of Google's, GitHub's and T3's APIs with a scratch script, and ran a second scratch script that
   breaks each rule of the comment watch in a copy of the source and runs the tests nearest it, to see one fail.
@@ -420,6 +395,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-library's build and audit hooks, so every package built from it gets both.
 
 ## Checking the Confluence comment source against a live page
+- **Ticket:** [jive-sh/skill-sync#29](https://github.com/jive-sh/skill-sync/issues/29) (open) covers this entry.
 - **By hand:** before the Confluence source shipped, on 2026-12-03, an agent ran the daemon from a checkout with `HOME` in a
   scratch folder, a local listener standing in for T3's webhook, and the test draft "Comment loop test (delete me)" watched.
   It posted one `@clanker` reply there through Chrome, watched 👀 appear, the delivery arrive and `skill-sync reply` post
@@ -430,6 +406,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** skill-sync's release steps, once Jive's pipeline can run a job on a Mac signed in to Confluence.
 
 ## Checking that an Expo app's installed build takes each update it is sent
+- **Ticket:** [jive-sh/jive-abstract-app-expo#11](https://github.com/jive-sh/jive-abstract-app-expo/issues/11) (open) covers this entry.
 - **By hand:** on 2026-12-06, after @jive-sh/app's phone footer said "0.37.0 · Up to date" while 0.38.0 to 0.41.0 had been
   published, an agent pushed a throwaway branch of jive-sh/app whose workflow downloaded the installed production APK
   from EAS, ran it three times on an Android emulator and read expo-updates' log and screenshots; it did the same after
@@ -443,6 +420,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   phone check-in read.
 
 ## A release stopped by a platform package the registry is slow to list
+- **Ticket:** [jive-sh/jive-abstract-library#22](https://github.com/jive-sh/jive-abstract-library/issues/22) (open) covers this entry.
 - **By hand:** skill-sync 0.16.0's publish job (jive-sh/skill-sync run 48152422473, 2026-12-08) published all five
   platform packages; npm acknowledged each, but after 15 minutes the registry still did not list
   `@jive-sh/skill-sync@0.16.0-latest-linux-x64`, so the deploy step stopped before publishing the base package. An
@@ -455,6 +433,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   of the release workflow on the workflow platform.
 
 ## Watching skill-sync-service's D1 reads against the free daily limit
+- **Ticket:** [jive-sh/skill-sync#34](https://github.com/jive-sh/skill-sync/issues/34) (open) covers this entry.
 - **By hand:** on 2026-12-08 the Jive Cloudflare account read 5.6 million D1 rows, over the free plan's 5 million a
   day, and D1 refused every query until the 00:00 UTC reset, which took skill syncing and the dashboard down. Nothing
   warned before the limit; an agent then pulled each query's rows read per day from Cloudflare's D1 analytics by hand
@@ -465,6 +444,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   through the Cloudflare connector once it is released.
 
 ## Machines' refinement health read by hand
+- **Ticket:** [jive-sh/jive-agentic-workflow-skill-refinement#12](https://github.com/jive-sh/jive-agentic-workflow-skill-refinement/issues/12)
+  (open) names this entry as replaced by the rebuild.
 - **By hand:** on 2026-12-09 an agent read each machine's last report from skill-sync-service's `machine_refinements`
   table with `wrangler d1 execute` to find why fox's Classify failed every run (Jev refused 255 or more sections) and
   why panda's Draft failed (Claude signed out, then its usage limit), and read one machine's run files to find that 1
@@ -474,6 +455,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** skill-sync-service, beside the reports it already stores, as a workflow on @jive-sh/workflow-platform.
 
 ## Items whose every candidate deletes a rule only he can remove
+- **Ticket:** [jive-sh/jive-agentic-workflow-skill-refinement#12](https://github.com/jive-sh/jive-agentic-workflow-skill-refinement/issues/12)
+  (open) names this entry as replaced by the rebuild.
 - **By hand:** nothing yet. On 2026-12-09, 9 of one machine's 39 blocked items ended "no candidate applies: it deletes
   a rule no synced skill states after it, which needs his yes", and no step asks him for that yes, so they stay blocked.
 - **Should be:** a step that turns each such item into one decision for him (the rule, the item's words, the
@@ -481,6 +464,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** the Skill refinement workflow (`src/internal/skill-refinement/workflow/skill-refinement.ts`).
 
 ## Restarting jive-daemon on agentic-workspace after the T3 server restarts
+- **Ticket:** [jive-sh/jive#42](https://github.com/jive-sh/jive/issues/42) (open) covers this entry.
 - **By hand:** on 2026-12-10 at about 06:05 UTC, jive-ssh-sign failed on agentic-workspace with "jive's daemon is not
   running". Only root's jive-daemon was running. The daemon for /Users/alex, which serves its jive-daemon.sock and
   signing-agent.sock, had stopped around a T3 server restart, and nothing started it again. The documented fix,
@@ -492,6 +476,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   that installs jive for each user.
 
 ## Enrolling npm trust grants after the target list changes
+- **Ticket:** [jive-sh/organization#27](https://github.com/jive-sh/organization/issues/27) (open) covers this entry.
 - **By hand:** jive-sh-organization's `npmTrust:syncApprovedGrants` makes the exact publish grants the trusted-publishing
   batch needs from `src/convex/npmTrustTargets.json`, but no deploy step calls it. After 0.10.1 changed the list on
   2026-12-10, an agent ran it with a deploy key (`{"added":21,"packages":33}`), as another agent did on 2026-12-04.
@@ -500,6 +485,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   the trust list moves into the abstract.
 
 ## Reading back an organization's server after its deploy
+- **Ticket:** [jive-sh/jive-abstract-organization#47](https://github.com/jive-sh/jive-abstract-organization/issues/47) (open) covers this entry.
 - **By hand:** after each jive-sh-organization deploy on 2026-12-10 (0.10.4 to 0.11.0), an agent read the live server
   with the deploy key and a scratch script: its connections, every connector mount's `connection:offers`, the npm trust
   batch, and each installed workflow's `workflows:get` with the package version it came from. The deploy job reports
@@ -509,6 +495,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-organization's `jive:cicd:deploy` hook, after it registers the workflows.
 
 ## An organization's deploy test runs only by hand
+- **Ticket:** [jive-sh/jive-abstract-organization#48](https://github.com/jive-sh/jive-abstract-organization/issues/48) (open) covers this entry.
 - **By hand:** jive-sh-organization's deploy test (`bun run test`) pushes the organization to a freshly started local
   Convex backend and checks what each kind of caller can reach. The organization's audit hook runs only `tsc`, so CI
   never runs it. On 2026-12-10 agents ran it by hand against backends a scratch script started on 127.0.0.1, because
@@ -518,6 +505,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-organization's `jive:cicd:audit` hook, for every organization.
 
 ## Removing nested copies of jive-abstract-connector from an organization's lockfile
+- **Ticket:** [jive-sh/jive-abstract-organization#49](https://github.com/jive-sh/jive-abstract-organization/issues/49) (open) covers this entry.
 - **By hand:** when the connectors moved to a new jive-abstract-connector, bun kept the old version nested under each
   provider abstract that depends on it by range (96 lines of jive-sh-organization's bun.lock on 2026-12-10), so the
   server bundled two copies of the abstract. An agent deleted those lines, reinstalled and checked that one copy was
@@ -527,6 +515,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
   prepare-dependency-lock action runs.
 
 ## Turning on the Discord bot's Message Content intent
+- **Ticket:** [jive-sh/skill-sync#30](https://github.com/jive-sh/skill-sync/issues/30) (open) covers this entry.
 - **By hand:** on 2026-12-15 an agent turned on the comment watch bot's limited Message Content intent with one
   `PATCH /applications/@me` (flags 0 to 524288), so a person's message in the bot's thread is read without a mention.
   Until then `skill-sync watching` said the bot could not read those.
@@ -535,6 +524,7 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** skill-sync's Discord comment source (`src/internal/comment-watch/source/discord-channel/`).
 
 ## Mutation checks run on throwaway CI branches
+- **Ticket:** [jive-sh/skill-sync#31](https://github.com/jive-sh/skill-sync/issues/31) (open) covers this entry.
 - **By hand:** to show that a test catches the defect it guards, an agent commits a deliberate break to a branch of its
   own (`ci/<change>-mutation-<what>`), pushes it, and reads the failing tests off its run, one branch per break. On
   2026-12-17 the comment watch's explicit-tag rule was checked this way on every source, and the check-ins and Blocked

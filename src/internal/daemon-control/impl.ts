@@ -84,10 +84,12 @@ class DaemonControlImpl implements IDaemonControl {
     const statuses = yield* pipe(daemonStatuses, Effect.catch(() => Effect.succeed([])));
     const ours = statuses.filter((status) => status.registration.packageName === name && status.executableExists);
     for (const { registration } of ours) {
+      // A daemon that is still starting has no socket yet either, so this must never stop one: `kickstart` without -k
+      // and `start` leave a running or starting daemon alone, where `kickstart -k` and `restart` would kill it.
       const command: string[] = registration.kind === "launchd"
-        ? ["launchctl", "kickstart", "-k", `gui/${process.getuid?.() ?? 0}/${registration.unit}`]
+        ? ["launchctl", "kickstart", `gui/${process.getuid?.() ?? 0}/${registration.unit}`]
         : registration.kind === "systemd"
-          ? ["systemctl", "--user", "restart", registration.unit]
+          ? ["systemctl", "--user", "start", registration.unit]
           : ["schtasks", "/Run", "/TN", registration.unit];
       const result = yield* Effect.sync(() => spawnSync(command[0]!, command.slice(1), { stdio: ["ignore", "ignore", "pipe"] }));
       if (result.status !== 0) {

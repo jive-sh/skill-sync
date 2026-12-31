@@ -50,7 +50,10 @@ export interface IDaemonControl {
   flags(): Effect.fn.Return<ReadonlyArray<ShownFlag>, DaemonError>;
   /** Changes a flag rule; says how it reads now, or why it was not changed. */
   changeFlag(change: FlagChange): Effect.fn.Return<ChangedFlag, DaemonError>;
-  /** Starts this package's registered daemon through its service manager (launchd, systemd or Task Scheduler). */
+  /**
+   * Starts this package's registered daemon through its service manager (launchd, systemd or Task Scheduler), and leaves
+   * one that is running or still starting alone.
+   */
   startDaemon(): Effect.fn.Return<void>;
 }
 

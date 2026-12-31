@@ -234,15 +234,29 @@ export const makeJiveDaemonModelReport = (home: string, organization = ORGANIZAT
   };
 };
 
+/**
+ * Refuses a session answer other than `SignedIn`. Only a signed-out answer, or a sign-in still waiting for approval, says
+ * to sign in: an answer to another request, or one jive-daemon couldn't give, says why, since signing in changes nothing.
+ */
+const requireSignedIn = (answer: JiveDaemonAnswer & { readonly sentId: string }): void => {
+  const response = answer.response;
+  const unanswered = (reason: string) => new Error(`could not learn from jive-daemon whether this machine is signed in to Jive: ${reason}`);
+  if (response?._tag === 'Failed' && answer.requestId === '') {
+    throw unanswered(`it could not read the request, so it is older than skill-sync needs; ${RUN_JIVE_UPGRADE}`);
+  }
+  if (answer.requestId !== answer.sentId) throw unanswered('it answered another request');
+  if (response?._tag === 'SignedIn') return;
+  if (response?._tag === 'SignedOut' || response?._tag === 'SigningIn') throw new Error('jive-daemon is not signed in to Jive; run `jive user login`');
+  if (response?._tag === 'Failed' && typeof response['message'] === 'string') throw unanswered(response['message']);
+  throw unanswered('its answer was neither signed in nor signed out');
+};
+
 export const managedWorkerProxy = async (home: string, organization = ORGANIZATION) => {
-  const sessionAnswer = await askJiveDaemon({
+  requireSignedIn(await askJiveDaemon({
     home,
     request: { _tag: 'GetSession' },
     what: 'the Jive session check for managed work',
-  });
-  if (sessionAnswer.requestId !== sessionAnswer.sentId || sessionAnswer.response?._tag !== 'SignedIn') {
-    throw new Error('jive-daemon is not signed in to Jive; run `jive user login`');
-  }
+  }));
   return {
     deployment: PROXY_DEPLOYMENT_URL,
     request: makeJiveDaemonConvexFetch(home, organization),

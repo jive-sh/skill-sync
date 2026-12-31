@@ -164,6 +164,68 @@ test.skipIf(process.platform === 'win32')('managedWorkerProxy checks jive-daemon
   }
 });
 
+const SIGN_IN = 'jive-daemon is not signed in to Jive; run `jive user login`';
+const NOT_LEARNED = 'could not learn from jive-daemon whether this machine is signed in to Jive: ';
+
+test.skipIf(process.platform === 'win32').each([
+  { label: 'a signed-out answer', answeredId: (sent: string) => sent, response: { _tag: 'SignedOut' }, message: SIGN_IN },
+  {
+    label: 'a sign-in waiting for approval',
+    answeredId: (sent: string) => sent,
+    response: { _tag: 'SigningIn', loginUrl: 'https://jive.sh/login/approve', expiresAt: new Date(Date.now() + 600_000).toISOString() },
+    message: SIGN_IN,
+  },
+  {
+    label: 'a signed-out answer to another request',
+    answeredId: () => 'another-request',
+    response: { _tag: 'SignedOut' },
+    message: `${NOT_LEARNED}it answered another request`,
+  },
+  {
+    label: 'a session check that failed',
+    answeredId: (sent: string) => sent,
+    response: { _tag: 'Failed', message: 'Jive\'s server could not check this machine\'s session: HTTP 503' },
+    message: `${NOT_LEARNED}Jive's server could not check this machine's session: HTTP 503`,
+  },
+  {
+    label: 'an unreadable request',
+    answeredId: () => '',
+    response: { _tag: 'Failed', message: 'the daemon could not read that request' },
+    message: `${NOT_LEARNED}it could not read the request, so it is older than skill-sync needs; run \`jive upgrade\``,
+  },
+  {
+    label: 'an answer of another kind',
+    answeredId: (sent: string) => sent,
+    response: { _tag: 'Posted' },
+    message: `${NOT_LEARNED}its answer was neither signed in nor signed out`,
+  },
+])('managedWorkerProxy answers $label with its own reason and sends nothing more', async ({ answeredId, response, message }) => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-session-'));
+  try {
+    mkdirSync(join(home, '.jive'));
+    const received: Array<Record<string, unknown>> = [];
+    const server = createServer((socket) => {
+      createInterface({ input: socket }).once('line', (line) => {
+        const { requestId, request } = JSON.parse(line);
+        received.push(request);
+        socket.end(JSON.stringify({ requestId: answeredId(requestId), response }) + '\n');
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(join(home, '.jive', 'jive-daemon.sock'), resolve);
+    });
+    try {
+      await expect(managedWorkerProxy(home)).rejects.toThrow(message);
+      expect(received.map((r) => r['_tag'])).toEqual(['GetSession']);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test.skipIf(process.platform === 'win32').each([
   {
     label: 'unreadable request',

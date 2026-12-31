@@ -23,6 +23,8 @@ import type { ListedSkill } from "./wire";
 export type ControlRequest =
   /** `id` is the ID to ask for when the service does not know this machine's key yet, or knows it with no ID; null for a machine that has one, and the service refuses it for any other. */
   | { readonly type: "login"; readonly id: string | null }
+  /** Signs the comment watch in to Figma (`FigmaSignIns`): answered with `open`, then `figmaSignedIn` once approved. */
+  | { readonly type: "figmaLogin" }
   | { readonly type: "logout" }
   /** The synced list, which the daemon fetches from the server with its token. */
   | { readonly type: "list" }
@@ -45,10 +47,15 @@ export type ControlRequest =
   | { readonly type: "changeFlag"; readonly change: FlagChange };
 
 export type ControlEvent =
-  /** Sign-in has started: the page that approves it with a passkey, from a browser on this computer or any other. */
+  /**
+   * Sign-in has started: the page that approves it, from a browser on this computer or any other; with a passkey for
+   * `login`, in Figma for `figmaLogin`.
+   */
   | { readonly type: "open"; readonly url: string }
   /** `machine` is the machine's ID. */
   | { readonly type: "signedIn"; readonly machine: string }
+  /** `account` is the handle of the Figma account the comment watch now reads and posts as. */
+  | { readonly type: "figmaSignedIn"; readonly account: string }
   | { readonly type: "signedOut"; readonly revoked: boolean }
   | { readonly type: "list"; readonly skills: ReadonlyArray<ListedSkill> }
   /**

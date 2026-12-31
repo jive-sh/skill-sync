@@ -37,6 +37,7 @@ skill-sync watch slack <channel-link>        watch a Slack channel for messages 
 skill-sync unwatch slack <channel-link>      stop watching that Slack channel (its link or its ID)
 skill-sync watch figma <file-link>           watch a Figma file's comments
 skill-sync unwatch figma <file-link>         stop watching that Figma file
+skill-sync figma-login                       sign the Figma watch in on this computer with one link, approved in any browser
 skill-sync watching  list what this machine watches for comments, and when each was last read (--json for the same as JSON)
 skill-sync reply <comment> <file>  post a text or illustrated reply once in the original conversation
 skill-sync flag show                   print the comment watch's flag rules: on or off, and each variant's share
@@ -864,24 +865,34 @@ The settings keep the link as `https://www.figma.com/<kind of file>/<file key>`,
 `/file/` and a `/design/` link to it are the same file. A link with more parts after the file's name, such as a
 branch's, is refused rather than taken for the file it starts with. What was in the file at its first read is not new.
 
-The watch reads and posts as the Figma account that a
-[personal access token](https://developers.figma.com/docs/rest-api/personal-access-tokens/) belongs to. It reads
-the token from `~/.jive/comment-watch-figma-token` on the machine that watches.
+The watch reads and posts as the Figma account signed in on the machine that watches. To sign in, run this on that
+machine:
 
-1. In Figma's file browser, open the account menu, then **Settings**, then **Security**. Under **Personal access
-   tokens**, click **Generate new token**
-   ([Figma's steps](https://developers.figma.com/docs/rest-api/personal-access-tokens/#generate-a-personal-access-token)).
-2. Choose an expiry, and the [scopes](https://developers.figma.com/docs/rest-api/scopes/) `file_comments:read`,
-   `file_comments:write`, `file_metadata:read` and `current_user:read`. The watch reads comments and the file's name,
-   posts replies and 👀, and learns which account it is. Scopes never reach past the account's own access to a file.
-3. Save the token alone in `~/.jive/comment-watch-figma-token`, private to the daemon user (mode `0600`).
+```sh
+skill-sync figma-login
+```
 
-The token is read on every request, so a new one written there is used from the next read. Figma answers a token it
-no longer takes with 403, as it does a file the account can't see; where Figma refuses the account too, `skill-sync
-watching` says "Figma needs signing in again". Each read makes two requests: one for the file's name, and one that
-returns all its comments with their reactions. Comment calls are in
-[rate-limit Tier 2](https://developers.figma.com/docs/rest-api/rate-limits/). A limit that says to wait longer than 30
-seconds fails that read, and the next read tries again.
+It prints one link. Open it in a browser on any device, your phone included, and click **Allow access** in Figma. The
+page then names the Figma account the watch uses, and so does the command. The link works once, for 10 minutes, and
+only for the computer that printed it. To sign in as another account, run the command again.
+
+The sign-in asks for the [scopes](https://developers.figma.com/docs/rest-api/scopes/) `file_comments:read`,
+`file_comments:write`, `file_metadata:read` and `current_user:read`: the watch reads comments and the file's name,
+posts replies and 👀, and learns which account it is. Scopes never reach past the account's own access to a file.
+
+The daemon keeps the sign-in in `~/.jive/comment-watch-figma.json`, readable by its owner alone (mode `0600`). Figma's
+access tokens last 90 days by default; the daemon renews one a day before it runs out, and at once when Figma refuses
+it. Figma's app needs its client secret to give and renew tokens
+([Figma's OAuth apps](https://developers.figma.com/docs/rest-api/oauth-apps/)), and only the Skill Sync service holds
+it, so both go through the service: it passes Figma's answer back to the daemon that asked and keeps no token. Figma
+keeps one access token per app and account, and a renewal ends the last one, so sign one computer in per Figma
+account. Where Figma no longer takes the sign-in, `skill-sync watching` says "Figma needs signing in again: run
+`skill-sync figma-login` on this computer".
+
+Each read, every 30 seconds, makes two requests: one for the file's name, and one that returns all its comments with
+their reactions. On a Starter plan, Figma allows up to 5 comment requests a minute and up to 10 file-name requests a
+minute ([rate limits](https://developers.figma.com/docs/rest-api/rate-limits/)), so one watched file uses 2 of the 5
+before any reply. A limit that says to wait longer than 30 seconds fails that read, and the next read tries again.
 
 **Connecting Slack.** Each machine watches one Slack workspace. Use an internal app in that workspace.
 Anyone who can write in a watched channel can ask the harness’s agents to do work and approve their own requests.

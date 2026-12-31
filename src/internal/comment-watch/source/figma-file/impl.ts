@@ -25,10 +25,10 @@ import { fileKeyOf, type FigmaFileSettings } from './settings';
 export const SERVICE = 'Figma';
 export const ORIGIN = 'https://api.figma.com';
 /**
- * How Figma takes a personal access token, in `X-Figma-Token` (https://developers.figma.com/docs/rest-api/personal-access-tokens/),
+ * How Figma takes an OAuth app's access token, as `Bearer` (https://developers.figma.com/docs/rest-api/oauth-apps/#use-the-oauth-2-token),
  * and refuses one it no longer takes: with 403 (https://developers.figma.com/docs/rest-api/comments-endpoints/).
  */
-export const FIGMA_TOKEN = { scheme: { header: 'x-figma-token' }, refusesTokenWith: [403] } as const;
+export const FIGMA_TOKEN = { scheme: 'Bearer', refusesTokenWith: [403] } as const;
 
 /** Any cursor says the file was read once: what was in it at its first read was there before it was watched. */
 const READ_ONCE = 'read once';
@@ -41,7 +41,7 @@ const eventOf = (reading: Reading<Comment>): string => (reading.kind === 'reacti
 /** Who left a ✅ on a comment, by their Figma ids. */
 const checkedBy = (comment: Comment): ReadonlyArray<string> => comment.reactions.filter((r) => emojiOf(r.emoji) === '✅').map((r) => r.user.id);
 
-const expired = (reason: string) => new SignInExpired({ service: SERVICE, reason, plain: `${SERVICE} needs signing in again` });
+const expired = (reason: string) => new SignInExpired({ service: SERVICE, reason, plain: `${SERVICE} needs signing in again: run \`skill-sync figma-login\` on this computer` });
 
 export class FigmaFileSource implements ICommentSource {
   readonly id: string;

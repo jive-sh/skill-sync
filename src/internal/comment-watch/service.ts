@@ -43,6 +43,7 @@ import { handOver } from './replies';
 import { readWatchSettings, watchHarness, type CommentWatchSettings } from './settings';
 import { channelDispatch } from './dispatch/slack';
 import type { ICommentSource } from './source/interface';
+import type { SourceDeps } from './source/kind';
 import { CommandSignIn } from './source/sign-in';
 import { sourcesOf } from './source/sources';
 import { openCommentStore } from './store/impl';
@@ -336,6 +337,7 @@ export const startCommentWatch = async (input: {
   readonly home: string; readonly settingsFile: string; readonly claudeCommand: string | undefined;
   /** Hands one feedback item to this machine's skill refinement; the same arrival and slug always name the same item. */
   readonly handOverFeedback: (item: { readonly arrived: Date; readonly slug: string; readonly text: string }) => Promise<string>;
+  readonly skillSync: SourceDeps['skillSync'];
 }): Promise<CommentWatch> => {
   const { home } = input;
   const cannot = (reason: string) => watchingNothing({ why: reason, watching: { state: 'not watching', reason } });
@@ -354,7 +356,7 @@ export const startCommentWatch = async (input: {
   if (subscriptions._tag === 'Failure') return cannot(subscriptions.failure);
   const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
   const { tag } = comments;
-  const sources = sourcesOf({ settings: comments, client, signIn: (by) => new CommandSignIn({ ...by, home }), home });
+  const sources = sourcesOf({ settings: comments, client, signIn: (by) => new CommandSignIn({ ...by, home }), home, skillSync: input.skillSync });
   const folder = watchFolder(home);
   const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
   const account = copy?.accountFolder ?? path.join(home, '.claude');

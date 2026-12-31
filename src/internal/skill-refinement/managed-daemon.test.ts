@@ -12,6 +12,8 @@ import { describeManagedFailure, runManagedWorker } from './managed-worker-loop'
 import { managedWriter } from './managed-writer';
 import { ServiceBackoff } from '../service-backoff';
 import { accountAvailability } from '../writer/selection';
+// These turns claim no run, so no step reads or installs a skill through skill-sync's service.
+import { noSkillSyncService } from '../fakes/fake-fetch.test';
 
 interface WorkerCall {
   readonly organization: string;
@@ -71,9 +73,6 @@ const startProxyingDaemon = async (
 
 /** These turns claim no run, so no step calls a model. */
 const unusedWriter = { maybeSelection: Option.none(), selectionFor: () => Option.none(), runsOn: 'claude:.claude (fixture-claude)', write: async () => { throw new Error('the fixture claims no run'); } };
-
-/** These turns claim no run, so no step reads or installs a skill through skill-sync's service. */
-const noSkillSyncService = async (): Promise<Response> => { throw new Error('the fixture has no skill-sync service'); };
 
 const turnConfig = (home: string) => ({
   folders: { local: home, skills: home }, typesafeApiKey: () => '',

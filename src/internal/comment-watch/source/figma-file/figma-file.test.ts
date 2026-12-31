@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
-import { FakeSignIn } from '../../../fakes/fake-fetch.test';
+import { FakeSignIn, noSkillSyncService } from '../../../fakes/fake-fetch.test';
 import { keyOf } from '../../key';
 import { decodeSettings } from '../../settings';
 import { watchingLines } from '../../watched';
@@ -74,6 +74,17 @@ test('what the first read finds is from before; a later request is answered in i
   expect((await run(() => source.thread(event))).map((p) => [p.text, p.mine])).toEqual([['@clanker from before', true], ['@clanker and now this', false], ['🤖: - An answer.', true]]);
   expect(listing.watched).toEqual([{ id: FILE, kind: 'figma', name: 'Checkout flow', link: figma.link, missing: null, entries: [] }]);
   expect(listing.threads.every((t) => t.closed)).toBeTrue();
+});
+
+test('every read and post sends the access token as `Authorization: Bearer`, and in no header of its own', async () => {
+  const { figma, source, read } = watching();
+  await read();
+  figma.comment({ text: '@clanker a question' });
+  const event = (await read()).events[0]!.event;
+  await run(() => source.reply(event, '🤖: - An answer.'));
+  await run(() => source.showReceived({ desired: function* () { return 'show' as const; }, requested: () => function* () { /* nothing to record */ } }));
+  expect(new Set(figma.requests.map((r) => r.method))).toEqual(new Set(['GET', 'POST']));
+  expect(figma.requests.every((r) => r.headers.get('authorization') === 'Bearer token-1' && !r.headers.has('x-figma-token'))).toBeTrue();
 });
 
 test("the account's own 👍 on the newest plan approves it, any skin tone, and its 👎 rejects it; anyone else's decides nothing, nor does the account's 👀", async () => {
@@ -167,8 +178,9 @@ test('a token Figma no longer takes needs signing in again, though it was read b
   const { figma, source } = watching(new FakeFigma(), signIn);
   const { cursor } = await run(() => source.newSince(Option.none()));
   figma.tokens.clear();
-  expect(await whyNot(source, Option.some(cursor))).toEqual({ tag: 'SignInExpired', plain: 'Figma needs signing in again' });
-  expect(await whyNot(watching(figma).source, Option.none())).toEqual({ tag: 'SignInExpired', plain: 'Figma needs signing in again' });
+  const signInAgain = { tag: 'SignInExpired' as const, plain: 'Figma needs signing in again: run `skill-sync figma-login` on this computer' };
+  expect(await whyNot(source, Option.some(cursor))).toEqual(signInAgain);
+  expect(await whyNot(watching(figma).source, Option.none())).toEqual(signInAgain);
   // Figma's 403 has the sign-in asked for a fresh token, as a 401 does elsewhere.
   figma.tokens.add('token-2');
   signIn.newest = 'token-2';
@@ -193,7 +205,7 @@ test("Figma's limit on requests is waited out where it says to wait 30 seconds o
 
 test("a Figma file in the settings is one source by its key, named once whatever kind its link names, watched and unwatched by its link", async () => {
   const settings = Effect.runSync(decodeSettings({ harness: 't3', sources: [{ kind: 'figma', link: `https://www.figma.com/design/${FILE}` }] }));
-  expect(sourcesOf({ settings, client: new FakeFigma().client(), signIn: () => new FakeSignIn(), home: '/nowhere' }).map((s) => s.id)).toEqual([`figma:${FILE}`]);
+  expect(sourcesOf({ settings, client: new FakeFigma().client(), signIn: () => new FakeSignIn(), home: '/nowhere', skillSync: noSkillSyncService }).map((s) => s.id)).toEqual([`figma:${FILE}`]);
   const twice = await Effect.runPromise(Effect.flip(decodeSettings({ harness: 't3', sources: [{ kind: 'figma', link: `https://www.figma.com/design/${FILE}` }, { kind: 'figma', link: `https://www.figma.com/file/${FILE}` }] })));
   expect(twice).toBe(`Figma file ${FILE} is named twice`);
   expect(await Effect.runPromise(Effect.flip(decodeSettings({ harness: 't3', sources: [{ kind: 'figma', link: `https://www.figma.com/design/${FILE}/Name` }] })))).toContain('expected a Figma file link');

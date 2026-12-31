@@ -15,6 +15,11 @@ export interface SourceDeps {
   readonly signIn: (by: { readonly service: string; readonly command: ReadonlyArray<string> }) => ISignIn;
   /** The home folder commands run in. */
   readonly home: string;
+  /**
+   * A request to the Skill Sync service as this machine, with its session, for a sign-in the service holds the app's secret
+   * for: Figma's, which only the service can renew.
+   */
+  readonly skillSync: (path: string, init: RequestInit) => Promise<Response>;
 }
 
 export interface ISourceKind {

@@ -26,11 +26,11 @@ import { addableSkills, formatSkillCopies, skillCopies } from "./local-skills";
 import { describeRetraction, RetractionRefused } from "./skill-refinement/feedback/retraction";
 
 /**
- * The CLI that accompanies the daemon: `login`, `logout`, `list`, `add`, `show`, `feedback`, `retract`, `watch`, `unwatch`, `watching`, `reply`, `flag`, `upgrade` and `version`. Which
+ * The CLI that accompanies the daemon: `login`, `figma-login`, `logout`, `list`, `add`, `show`, `feedback`, `retract`, `watch`, `unwatch`, `watching`, `reply`, `flag`, `upgrade` and `version`. Which
  * folders sync is chosen on the dashboard; skills are ticked there too, or added with `add` by the agent that
  * wrote one.
  *
- * The daemon owns the sync token and keeps it in `~/.jive/skill-sync-token.json`. `login`, `logout`, `list`,
+ * The daemon owns the sync token and keeps it in `~/.jive/skill-sync-token.json`. `login`, `figma-login`, `logout`, `list`,
  * `add`, `feedback`, `retract`, `watch`, `unwatch`, `watching`, `reply` and `flag` are requests to it over the control socket; the daemon claims the token from the server itself, so it
  * never passes through here. Tab after `show` lists the synced skills and Tab after `add` the skills that could be
  * added, both asked of the daemon when Tab is pressed.
@@ -99,6 +99,18 @@ export const skillSync = Cli.make("skill-sync", {
         show: (url) => Effect.log(`Open this private link in a browser on this computer within five minutes.\n${url}`),
       });
       yield* Effect.log(`Signed in to Google Docs as ${flags.account.value}. Watch settings are unchanged.`);
+    },
+  }),
+
+  "figma-login": Cli.command({
+    description: "sign the comment watch in to Figma with one link, approved in a browser on this computer or any other; the daemon keeps the sign-in and renews it",
+    flags: {},
+    *run() {
+      const account = yield* withDaemon((daemon) => daemon.figmaLogin({ openSignInPage: (url) => pipe(
+        Effect.log(`Approve Figma access for the comment watch at ${url} (in a browser on this computer or any other, such as your phone). The link works once, for 10 minutes. Waiting…`),
+        Effect.andThen(Effect.sync(() => openBrowser(url))),
+      ) }));
+      yield* Effect.log(`Signed in to Figma as ${account}. The comment watch reads and answers comments on the Figma files this computer watches; \`skill-sync watching\` lists them.`);
     },
   }),
 

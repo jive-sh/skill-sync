@@ -5,7 +5,8 @@
  * - a comment's `parent_id` names the comment it answers, and a reply must answer a top-level comment;
  * - a reaction is an emoji's shortcode, and only who left one may take it off; a comment's author alone may delete it;
  * - nothing resolves or edits a comment;
- * - a token it does not take is answered 403, as a file the account may not see is (`{ status, err }`).
+ * - an OAuth app's token comes as `Authorization: Bearer` (https://developers.figma.com/docs/rest-api/oauth-apps/), and one it
+ *   does not take, or a token sent any other way, is answered 403, as a file the account may not see is (`{ status, err }`).
  * Every name, id and error message here is made up.
  */
 import { FakeService } from '../../../fakes/fake-fetch.test';
@@ -37,7 +38,7 @@ export class FakeFigma extends FakeService {
   private now = Date.parse('2026-12-01T09:00:00Z');
 
   constructor() {
-    super(ORIGIN, (request) => this.answer(request), { header: 'x-figma-token', refused: () => error(403, 'Invalid token') });
+    super(ORIGIN, (request) => this.answer(request), { refused: () => error(403, 'Invalid token') });
   }
 
   /** A top-level comment, by the owner or by someone else with `by`. */
@@ -81,6 +82,7 @@ export class FakeFigma extends FakeService {
   }
 
   private async answer(request: Request): Promise<Response> {
+    if (!(request.headers.get('authorization') ?? '').startsWith('Bearer ') || request.headers.has('x-figma-token')) return error(403, 'Invalid token');
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/v1/me') return Response.json({ ...OWNER, email: 'owner@example.invalid' });
     const route = /^\/v1\/files\/([^/]+)(\/meta|\/comments(?:\/([^/]+)(\/reactions)?)?)$/.exec(url.pathname);

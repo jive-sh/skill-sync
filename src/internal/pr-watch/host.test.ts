@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startCommentWatch } from '../comment-watch/service';
+import { noSkillSyncService } from '../fakes/fake-fetch.test';
 import { readPrSettings } from '../watch-settings';
 import { startPrWatch } from './host';
 import { prWatchFolder } from './paths';
@@ -26,7 +27,7 @@ function machine(rules?: ReadonlyArray<object>) {
   return {
     home,
     reviews: () => startPrWatch({ ...input, settings: readPrSettings(settingsFile) }),
-    comments: () => startCommentWatch({ ...input, handOverFeedback: async () => '' }),
+    comments: () => startCommentWatch({ ...input, handOverFeedback: async () => '', skillSync: noSkillSyncService }),
   };
 }
 

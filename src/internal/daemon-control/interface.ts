@@ -31,6 +31,11 @@ export interface IDaemonControl {
    * any other, and the method returns the machine's name once the daemon has claimed its token.
    */
   login(input: { readonly id: Option.Option<string>; readonly openSignInPage: (url: string) => Effect.Effect<void> }): Effect.fn.Return<string, DaemonError>;
+  /**
+   * Signs the comment watch in to Figma. `openSignInPage` is given the link that approves it in Figma, from a browser on this
+   * computer or any other, and the method returns the Figma account's handle once the daemon keeps its sign-in.
+   */
+  figmaLogin(input: { readonly openSignInPage: (url: string) => Effect.Effect<void> }): Effect.fn.Return<string, DaemonError>;
   /** Signs this machine out; returns whether the server revoked the token. */
   logout(): Effect.fn.Return<boolean, DaemonError>;
   /** The synced list, as the server holds it. */

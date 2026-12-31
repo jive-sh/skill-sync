@@ -19,8 +19,6 @@ export class FakeService {
   readonly tokens = new Set(['token-1']);
 
   constructor(private readonly origin: string, private readonly handle: Handler, private readonly signIn: {
-    /** The header a token comes in alone, where the service takes it so and not in `authorization`. */
-    readonly header?: string;
     /** What the service answers a token it does not take: 401, but for a service that says otherwise. */
     readonly refused?: () => Response;
   } = {}) {}
@@ -34,7 +32,7 @@ export class FakeService {
     const fault = i < 0 ? undefined : this.faults.splice(i, 1)[0]!;
     if (fault?.does === 'unreachable') throw new TypeError('fetch failed');
     if (fault !== undefined && typeof fault.does === 'object') return fault.does.answer();
-    const token = this.signIn.header === undefined ? (request.headers.get('authorization') ?? '').replace(/^(?:Bearer|Bot) /, '') : request.headers.get(this.signIn.header) ?? '';
+    const token = (request.headers.get('authorization') ?? '').replace(/^(?:Bearer|Bot) /, '');
     if (!this.tokens.has(token)) return this.signIn.refused?.() ?? Response.json({ error: { code: 401, message: 'Invalid Credentials' } }, { status: 401 });
     const answer = await this.handle(request);
     if (fault?.does === 'lost') throw new TypeError('the connection was closed');
@@ -45,6 +43,9 @@ export class FakeService {
     return Effect.runSync(pipe(HttpClient.HttpClient, Effect.provide(pipe(FetchHttpClient.layer, Layer.provide(Layer.succeed(FetchHttpClient.Fetch, this.fetch as typeof globalThis.fetch))))));
   }
 }
+
+/** The Skill Sync service where a test reaches none, as `SourceDeps.skillSync`. */
+export const noSkillSyncService = async (): Promise<Response> => { throw new Error('the fixture has no skill-sync service'); };
 
 /** A sign-in whose token a test changes; asked fresh, it gives the newest. */
 export class FakeSignIn implements ISignIn {

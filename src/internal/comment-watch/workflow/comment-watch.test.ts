@@ -947,7 +947,7 @@ for (const { name, make, fromBefore } of PLACES) {
     await find(folder, watch);
     const failing = await watched(watch);
     expect(failing.lastRead).toBe(read.lastRead);
-    expect(failing.failing!.reason).toEndWith('needs signing in again');
+    expect(failing.failing!.reason).toContain('needs signing in again');
     const since = failing.failing!.since;
     expect(Date.parse(since) - Date.parse(read.lastRead!)).toBeGreaterThan(90_000);
     const next = await restart();

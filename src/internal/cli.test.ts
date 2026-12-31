@@ -28,6 +28,10 @@ const dispatchRule: ShownFlag = {
 function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
   return {
     *login() { return "rose"; },
+    *figmaLogin({ openSignInPage }) {
+      yield* openSignInPage("https://skill-sync.example/figma/sign-in?state=s&code_challenge=c");
+      return "The owner";
+    },
     *logout() { return true; },
     *listSyncedSkills() { return listed; },
     *addSkill() { return { added: true, folders: ["/home/.claude/skills"], syncingFolders: [] }; },
@@ -75,6 +79,22 @@ test("login prints the machine that signed in", async () => {
     stdout: "Signed in. rose is syncing; choose what syncs at https://skill-sync.jive.sh/\n",
     stderr: "",
     exitCode: 0,
+  });
+});
+
+test("figma-login prints the link to approve, then the Figma account the watch now uses; a refusal says why on stderr", async () => {
+  expect(await invoke(["figma-login"])).toEqual({
+    stdout: "Approve Figma access for the comment watch at https://skill-sync.example/figma/sign-in?state=s&code_challenge=c "
+      + "(in a browser on this computer or any other, such as your phone). The link works once, for 10 minutes. Waiting…\n"
+      + "Signed in to Figma as The owner. The comment watch reads and answers comments on the Figma files this computer watches; "
+      + "`skill-sync watching` lists them.\n",
+    stderr: "",
+    exitCode: 0,
+  });
+  const expired = "The link expired before Figma answered. Run `skill-sync figma-login` again.";
+  expect(await invoke(["figma-login"], fakeDaemon({ *figmaLogin() { return yield* new DaemonFailed({ message: expired }); } }))).toMatchObject({
+    stderr: `${expired}\n`,
+    exitCode: 1,
   });
 });
 

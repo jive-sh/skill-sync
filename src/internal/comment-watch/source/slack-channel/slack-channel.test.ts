@@ -688,7 +688,7 @@ test('Comment Watch and dashboard verify the same Slack installation, with no ex
   expect(await run(() => slackBotOf({ client, tokenFile: file, slack: { ...installation, appId: 'AOTHER' } })))
     .toMatchObject({ state: 'invalid' });
   const source = (appId: string) => slackChannelKind.sources({
-    deps: { client, home, signIn() { throw new Error('unexpected sign-in'); } },
+    deps: { client, home, signIn() { throw new Error('unexpected sign-in'); }, skillSync() { throw new Error('unexpected request to the Skill Sync service'); } },
     settings: {
       tag: 'clanker', slack: { ...installation, appId },
       sources: [{ kind: 'slack-channel', channel: CHANNEL }],

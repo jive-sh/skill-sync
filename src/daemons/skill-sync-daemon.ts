@@ -50,6 +50,7 @@ import { replaceSlackTokens, slackBotOf } from "../internal/slack/bot";
 import { slackTokenFile } from "../internal/slack/app";
 import { discordBotOf, saveBotToken } from "../internal/discord/bot";
 import { botTokenFile } from "../internal/discord/token-file";
+import { FigmaSignIns, figmaGrantFile } from "../internal/comment-watch/source/figma-file/oauth";
 import {
   DAEMON_VERSION_HEADER, isMachineId, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
   type Refinement, type SlackTokens,
@@ -303,6 +304,9 @@ function connect(): void {
     if (message.type === "setSlackTokens") setSlackTokens(message);
     if (message.type === "setDiscordBotToken") setDiscordBotToken(message.token);
     if (message.type === "renamed" && socket === ws && session === config && isMachineId(message.id)) renamed(message.id);
+    if (message.type === "figmaAuthorized" && socket === ws && session === config && typeof message.state === "string" && typeof message.code === "string") {
+      answerFigmaAuthorized(ws, message);
+    }
   };
   ws.onclose = () => {
     if (socket === ws) {
@@ -463,7 +467,14 @@ function retractFeedback(item: string, reply: Reply): void {
 
 // ── The watches ───────────────────────────────────────────────────────────────────────────────────
 
+/** A request to the service as this machine, in the session running when it is sent. */
+const skillSyncService = async (path: string, init: RequestInit = {}): Promise<Response> => {
+  if (session === undefined) throw new Error(signedOutMessage());
+  return await fetchServer(session, path, init);
+};
+
 const watchOptions = {
+  skillSync: skillSyncService,
   home: homedir(), settingsFile: CONFIG_PATH,
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   /** Comment watch hands the feedback a comment gives to this machine's skill refinement, as `skill-sync feedback` does. */
@@ -625,6 +636,46 @@ function setDiscordBotToken(token: string): void {
   void reportDiscordBot().catch((cause) => console.error(`discord: the bot could not be checked: ${describeError(cause)}`));
   // The watch reads which bot it is as it starts.
   edited = edited.then(async () => restartWatches(await currentWatch)).catch((cause) => console.error(`discord: the comment watch did not restart: ${describeError(cause)}`));
+}
+
+const figmaFile = figmaGrantFile(watchOptions.home);
+/** The Figma sign-in `skill-sync figma-login` waits on, whose code Figma's answer brings over the hub connection. */
+const figmaSignIns = new FigmaSignIns({ file: figmaFile, skillSync: skillSyncService, now: Date.now });
+
+/** `skill-sync figma-login`: the link to approve, then the Figma account once its approval reaches this daemon. */
+function figmaLogin(reply: Reply): void {
+  const config = session;
+  if (config === undefined) {
+    reply.send({ type: "error", message: signedOutMessage() });
+    return;
+  }
+  void Effect.runPromise(Effect.gen(function* () {
+    const { link, signedIn } = yield* figmaSignIns.open({ endpoint: config.endpoint, machineKey: config.machineKey });
+    reply.send({ type: "open", url: link });
+    return yield* Effect.result(signedIn);
+  })).then(
+    (result) => {
+      if (result._tag === "Failure") {
+        reply.send({ type: "error", message: result.failure.message });
+        return;
+      }
+      console.log(`figma: signed in as ${result.success}; the sign-in is kept in ${figmaFile}`);
+      reply.send({ type: "figmaSignedIn", account: result.success });
+      // Each Figma file's source reads which account it is as it starts.
+      edited = edited.then(async () => restartWatches(await currentWatch)).catch((cause) => console.error(`figma: the comment watch did not restart: ${describeError(cause)}`));
+    },
+    (cause) => reply.send({ type: "error", message: `could not start a Figma sign-in: ${describeError(cause)}` }),
+  );
+}
+
+/** Figma's code for a sign-in, from the hub: what became of it goes back for the page the person sees. Neither carries a token. */
+function answerFigmaAuthorized(ws: WebSocket, authorized: { readonly state: string; readonly code: string }): void {
+  void Effect.runPromise(Effect.provide(Effect.gen(() => figmaSignIns.authorized(authorized)), FetchHttpClient.layer)).then((result) => {
+    if (!result.ok) console.error(`figma: a sign-in was not kept: ${result.reason}`);
+    if (socket === ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "figmaSignInResult", state: authorized.state, result } satisfies DaemonMessage));
+    }
+  });
 }
 
 /** What it is watching, for the CLI and its completion. */
@@ -1113,6 +1164,7 @@ function add(skill: string, reply: Reply): void {
 
 function handleControl(message: ControlRequest, reply: Reply): void {
   if (message.type === "login") login(reply, message.id);
+  else if (message.type === "figmaLogin") figmaLogin(reply);
   // A token issued to another machine is that machine's sign-in: revoking it would sign that machine out.
   else if (message.type === "logout" && tokenOfAnotherMachine !== undefined) reply.send({ type: "error", message: signedOutMessage() });
   else if (message.type === "logout") void signOut().then((revoked) => reply.send({ type: "signedOut", revoked }));
@@ -1170,10 +1222,7 @@ startSkillRefinement({
   managed: managedDaemon({
     home: homedir(), machineId: () => machineId, serviceBackoff, signal: new AbortController().signal,
     reportingSession: () => reportingSession.signal,
-    skillSync: async (path, init) => {
-      if (session === undefined) throw new Error(signedOutMessage());
-      return await fetchServer(session, path, init);
-    },
+    skillSync: skillSyncService,
   }),
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   syncedSkills,

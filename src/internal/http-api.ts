@@ -45,11 +45,8 @@ export class HttpApi {
     readonly service: string;
     /** The only origin the token is ever sent to. */
     readonly origin: string;
-    /**
-     * How the token is sent: in `authorization`, an OAuth token as `Bearer` and a Discord bot's as `Bot`; or alone in a header
-     * the service names, as Figma takes a personal access token in `x-figma-token`.
-     */
-    readonly scheme: 'Bearer' | 'Bot' | { readonly header: string };
+    /** How the token is sent in `authorization`: an OAuth token as `Bearer` and a Discord bot's as `Bot`. */
+    readonly scheme: 'Bearer' | 'Bot';
     /** Statuses besides 401 the service answers a token it no longer takes with, as Figma answers 403: a fresh one is asked for once. */
     readonly refusesTokenWith?: ReadonlyArray<number>;
     readonly headers: Readonly<Record<string, string>>;
@@ -129,7 +126,7 @@ export class HttpApi {
     for (let waits = 0; ;) {
       const token = renewed ?? (yield* signIn.token({ fresh }));
       renewed = undefined;
-      const signed = typeof scheme === 'string' ? HttpClientRequest.setHeader(request, 'authorization', `${scheme} ${token}`) : HttpClientRequest.setHeader(request, scheme.header, token);
+      const signed = HttpClientRequest.setHeader(request, 'authorization', `${scheme} ${token}`);
       const response = yield* pipe(
         client.execute(pipe(signed, HttpClientRequest.setHeaders(headers))),
         Effect.mapError((e) => new ServiceUnavailable({ service, reason: this.input.privateContent ? 'request failed' : e.message, plain: `${service} can't be reached` })),

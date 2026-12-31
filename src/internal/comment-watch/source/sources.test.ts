@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
-import { FakeSignIn } from '../../fakes/fake-fetch.test';
+import { FakeSignIn, noSkillSyncService } from '../../fakes/fake-fetch.test';
 import { pullsPlace } from '../fakes/places.test';
 import { decodeSettings } from '../settings';
 import { sourcesOf } from './sources';
@@ -12,7 +12,7 @@ test("each Doc is a source signed in by its own command, and every repository an
   const { github } = pullsPlace();
   const signedIn: Array<{ readonly service: string; readonly command: ReadonlyArray<string> }> = [];
   const settings = Effect.runSync(decodeSettings({ tag: 'robin', harness: 't3', sources: [doc('a'), pulls('an-author'), doc('b'), pulls('another-author')] }));
-  const sources = sourcesOf({ settings, client: github.client(), signIn: (by) => { signedIn.push(by); return new FakeSignIn(); }, home: '/nowhere' });
+  const sources = sourcesOf({ settings, client: github.client(), signIn: (by) => { signedIn.push(by); return new FakeSignIn(); }, home: '/nowhere', skillSync: noSkillSyncService });
   expect(sources.map((s) => s.id)).toEqual(['google-doc:a', 'google-doc:b', 'github']);
   expect(signedIn).toEqual([{ service: 'Google Docs', command: ['print-token', 'a'] }, { service: 'Google Docs', command: ['print-token', 'b'] }, { service: 'GitHub', command: ['gh', 'auth', 'token'] }]);
   // Both authors, and the tag the settings name.
@@ -27,12 +27,12 @@ test("each Doc is a source signed in by its own command, and every repository an
 
 test('settings that name no pull requests read GitHub not at all', () => {
   const settings = Effect.runSync(decodeSettings({ harness: 't3', sources: [doc('a')] }));
-  expect(sourcesOf({ settings, client: pullsPlace().github.client(), signIn: () => new FakeSignIn(), home: '/nowhere' }).map((s) => s.id)).toEqual(['google-doc:a']);
+  expect(sourcesOf({ settings, client: pullsPlace().github.client(), signIn: () => new FakeSignIn(), home: '/nowhere', skillSync: noSkillSyncService }).map((s) => s.id)).toEqual(['google-doc:a']);
 });
 
 test('each Confluence site is one source, whatever its pages', () => {
   const settings = Effect.runSync(decodeSettings({ harness: 't3', sources: [doc('a'), { kind: 'confluence', site: 'https://transcore.jira.com', pages: ['1', '2'] }, { kind: 'confluence', site: 'https://other.atlassian.net', pages: ['1'] }] }));
-  const sources = sourcesOf({ settings, client: pullsPlace().github.client(), signIn: () => new FakeSignIn(), home: '/nowhere' });
+  const sources = sourcesOf({ settings, client: pullsPlace().github.client(), signIn: () => new FakeSignIn(), home: '/nowhere', skillSync: noSkillSyncService });
   expect(sources.map((s) => s.id)).toEqual(['google-doc:a', 'confluence:https://transcore.jira.com', 'confluence:https://other.atlassian.net']);
   expect(sources[1]!.settings[0]!.entries.map((e) => e.id)).toEqual(['1', '2']);
 });

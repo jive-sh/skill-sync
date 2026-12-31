@@ -475,7 +475,49 @@ export type DaemonMessage =
   | { readonly type: "refinement"; readonly refinement: Refinement }
   /** The Discord bot the comment watch reads and answers as, sent on connecting and after the dashboard sets its token. */
   | { readonly type: "discordBot"; readonly bot: DiscordBot }
-  | { readonly type: "slackBot"; readonly bot: SlackBot };
+  | { readonly type: "slackBot"; readonly bot: SlackBot }
+  /** What became of the `figmaAuthorized` code for `state`, for the page the person sees after approving in Figma. */
+  | { readonly type: "figmaSignInResult"; readonly state: string; readonly result: FigmaSignInResult };
+
+/**
+ * Signing the comment watch in to Figma with one link, on a computer with no browser. Figma's OAuth app needs its client
+ * secret to turn a code into tokens and to refresh them (https://developers.figma.com/docs/rest-api/oauth-apps/), so only
+ * the service holds it, and the service holds no token:
+ * 1. `skill-sync figma-login` has the daemon make a PKCE verifier it keeps in memory, and a `state` naming this machine's key
+ *    (`figmaSignInState`). It prints `FIGMA_SIGN_IN_PATH` on the service with the state and the verifier's S256 challenge.
+ * 2. That page sends the browser to Figma with the app's client ID. Approved, Figma sends it to `FIGMA_CALLBACK_PATH`.
+ * 3. The service hands the code to the one daemon connected with the key the state names (`figmaAuthorized`) and shows
+ *    the person that daemon's `figmaSignInResult`.
+ * 4. The daemon takes a code only for the state it is waiting on, once, and exchanges it with its verifier at
+ *    `FIGMA_TOKEN_PATH`, signed in as itself. The tokens come back in that answer only, and it keeps them in one private file.
+ */
+export const FIGMA_SIGN_IN_PATH = "/figma/sign-in";
+export const FIGMA_CALLBACK_PATH = "/figma/callback";
+export const FIGMA_TOKEN_PATH = "/figma/token";
+
+/** `<machine key>.<nonce>`: the machine the code goes to, and 32 random bytes in base64url that only its daemon knows. */
+export const figmaSignInState = (input: { readonly machineKey: string; readonly nonce: string }): string => `${input.machineKey}.${input.nonce}`;
+const FIGMA_SIGN_IN_STATE = /^(B[A-Za-z0-9_-]{86})\.[A-Za-z0-9_-]{43}$/;
+/** The machine key a state names, or null for text that is not a state. Pure. */
+export const machineKeyOfFigmaSignInState = (state: string): string | null => FIGMA_SIGN_IN_STATE.exec(state)?.[1] ?? null;
+
+/** `POST FIGMA_TOKEN_PATH`, by a signed-in daemon. The service adds the app's client ID and secret and asks Figma. */
+export type FigmaTokenRequest =
+  | { readonly grantType: "authorization_code"; readonly code: string; readonly codeVerifier: string }
+  | { readonly grantType: "refresh_token"; readonly refreshToken: string };
+
+/**
+ * The service's answer to a `FigmaTokenRequest` it sent on, with HTTP 200: Figma's status and JSON body as Figma gave them,
+ * or why Figma gave none. Figma's 429 or 5xx never reaches the daemon as the service's own, which would hold back every
+ * other request it makes to the service (`isServiceOverloaded`). A request the service sends nowhere is answered 400 or 404
+ * with its `error`.
+ */
+export type FigmaTokenAnswer =
+  | { readonly answered: true; readonly status: number; readonly body: unknown }
+  | { readonly answered: false; readonly reason: string };
+
+/** The Figma account now signed in, by its handle, or why no sign-in was kept, in words for the person. */
+export type FigmaSignInResult = { readonly ok: true; readonly account: string } | { readonly ok: false; readonly reason: string };
 
 /** Both credentials are replaced together. Only SlackBot may appear in a snapshot. */
 export interface SlackTokens { readonly botToken: string; readonly userToken: string }
@@ -524,7 +566,9 @@ export type HubToDaemon =
   | { readonly type: "setDiscordBotToken"; readonly token: string }
   | ({ readonly type: "setSlackTokens" } & SlackTokens)
   /** The machine's new ID (`isMachineId`) after a rename on the dashboard: the daemon names itself by it from now on. */
-  | { readonly type: "renamed"; readonly id: string };
+  | { readonly type: "renamed"; readonly id: string }
+  /** The code Figma sent to `FIGMA_CALLBACK_PATH` with a state naming this machine; answered with `figmaSignInResult`. */
+  | { readonly type: "figmaAuthorized"; readonly state: string; readonly code: string };
 
 /** Which of a workflow's two limits a dashboard control sets: how many runs it keeps going, or how many may be on an agent at once. */
 export type LimitName = "runs" | "agents";

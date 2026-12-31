@@ -19,6 +19,12 @@ class DaemonControlImpl implements IDaemonControl {
     return event.machine;
   }
 
+  *figmaLogin({ openSignInPage }: { readonly openSignInPage: (url: string) => Effect.Effect<void> }): Effect.fn.Return<string, DaemonError> {
+    const event = yield* finalEvent({ type: "figmaLogin" }, (event) => event.type === "open" ? openSignInPage(event.url) : Effect.void);
+    if (event.type !== "figmaSignedIn") return yield* unexpected(event);
+    return event.account;
+  }
+
   *logout(): Effect.fn.Return<boolean, DaemonError> {
     const event = yield* finalEvent({ type: "logout" });
     if (event.type !== "signedOut") return yield* unexpected(event);
@@ -99,7 +105,7 @@ class DaemonControlImpl implements IDaemonControl {
   }
 }
 
-/** The event that ends the conversation, after handing each earlier one (only `open`, during login) to `onEvent`. */
+/** The event that ends the conversation, after handing each earlier one (only `open`, during a sign-in) to `onEvent`. */
 function finalEvent(
   message: ControlRequest,
   onEvent: (event: ControlEvent) => Effect.Effect<void> = () => Effect.void,

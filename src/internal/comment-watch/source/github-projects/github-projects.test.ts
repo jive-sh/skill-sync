@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
-import { FakeService, FakeSignIn } from '../../fakes/fake-fetch.test';
+import { FakeService, FakeSignIn, noSkillSyncService } from '../../fakes/fake-fetch.test';
 import { requestReopensDiscussion } from '../../fakes/reopened-discussion.test';
 import { keyOf } from '../../key';
 import { afterRead } from '../../watching';
@@ -85,7 +85,7 @@ export class FakeProject {
 
   source(number = 1, generation = 'first') {
     const settings: TicketSettings = { kind: 'github-projects', link: `https://github.com/orgs/org/projects/${number}`, watchId: 'watch', generation };
-    return sourcesOf({ settings: { tag: 'clanker', sources: [settings] }, client: this.service.client(), home: '/unused', signIn: () => new FakeSignIn() })[0]!;
+    return sourcesOf({ settings: { tag: 'clanker', sources: [settings] }, client: this.service.client(), home: '/unused', signIn: () => new FakeSignIn(), skillSync: noSkillSyncService })[0]!;
   }
 }
 

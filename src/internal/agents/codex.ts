@@ -74,9 +74,12 @@ export function extensionBinaries(home: string): string[] {
     .map((binary) => binary.path);
 }
 
-async function readCodexAccount(account: string, { home, now, findCommand }: AccountContext): Promise<AccountReading> {
+async function readCodexAccount(account: string, { home, now, findCommand, liveOnly }: AccountContext): Promise<AccountReading> {
+  const fallback = (reason: string): AccountReading => ({
+    identity: null, limits: liveOnly ? { state: "unknown", reason } : savedLimits(account, reason),
+  });
   const command = findCommand({ name: "codex", also: [...appBundles(home), ...extensionBinaries(home)] });
-  if (command === undefined) return { identity: null, limits: savedLimits(account, "`codex` was not found") };
+  if (command === undefined) return fallback("`codex` was not found");
   // `account/rateLimits/read` is sent without params: older versions refuse any (`invalid type: map, expected unit`).
   const asked = await askJsonRpc({
     name: "codex app-server",
@@ -85,6 +88,7 @@ async function readCodexAccount(account: string, { home, now, findCommand }: Acc
     env: { ...process.env, CODEX_HOME: account },
     cwd: tmpdir(),
     timeoutMs: CLI_TIMEOUT_MS,
+    ...(liveOnly && { signal: liveOnly.signal }),
     messages: [
       { id: 1, method: "initialize", params: { clientInfo: { name: "skill-sync", title: null, version: "1" }, capabilities: null } },
       { method: "initialized" },
@@ -92,7 +96,7 @@ async function readCodexAccount(account: string, { home, now, findCommand }: Acc
       { id: REQUEST_RATE_LIMITS, method: "account/rateLimits/read" },
     ],
   });
-  if (asked.kind === "failed") return { identity: null, limits: savedLimits(account, asked.reason) };
+  if (asked.kind === "failed") return fallback(asked.reason);
   return parseAppServerAnswers({ account: asked.answers.get(REQUEST_ACCOUNT)!, rateLimits: asked.answers.get(REQUEST_RATE_LIMITS)!, now });
 }
 

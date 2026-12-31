@@ -228,6 +228,8 @@ function applyPrefs(folders: ReadonlyArray<FolderPrefs>): void {
 // ── Hub connection ──────────────────────────────────────────────────────────────────────────────────
 
 let socket: WebSocket | undefined;
+let reportingSession = new AbortController();
+reportingSession.abort();
 let lastPong = 0;
 let reconnectDelay = RECONNECT_MIN_MS;
 /** What the hub was last told about each folder (state and detail), so only changes are sent. */
@@ -241,6 +243,9 @@ function connect(): void {
   // The version goes with it: an upgrade restarts the daemon, so each connection runs exactly one version.
   const ws = new WebSocket(url, { headers: authHeaders(config, { [DAEMON_VERSION_HEADER]: version }) } as unknown as string[]);
   ws.onopen = () => {
+    if (session !== config) { ws.close(); return; }
+    reportingSession.abort();
+    reportingSession = new AbortController();
     socket = ws;
     lastPong = Date.now();
     reconnectDelay = RECONNECT_MIN_MS;
@@ -299,7 +304,10 @@ function connect(): void {
     if (message.type === "renamed" && socket === ws && session === config && isMachineId(message.id)) renamed(message.id);
   };
   ws.onclose = () => {
-    if (socket === ws) socket = undefined;
+    if (socket === ws) {
+      reportingSession.abort();
+      socket = undefined;
+    }
     // Only the session that opened it reconnects: after a sign-out, or a sign-in with a new token, this
     // socket belongs to nobody.
     if (session !== config) return;
@@ -902,6 +910,7 @@ function stopSession(): Config | undefined {
   const config = session;
   if (config === undefined) return undefined;
   session = undefined;
+  reportingSession.abort();
   if (pollTimer !== undefined) clearTimeout(pollTimer);
   socket?.close();
   socket = undefined;
@@ -1155,6 +1164,7 @@ startSkillRefinement({
   settingsFile: CONFIG_PATH,
   managed: managedDaemon({
     home: homedir(), machineId: () => machineId, serviceBackoff, signal: new AbortController().signal,
+    reportingSession: () => reportingSession.signal,
     skillSync: async (path, init) => {
       if (session === undefined) throw new Error(signedOutMessage());
       return await fetchServer(session, path, init);

@@ -51,11 +51,13 @@ export const codexWriter = ({ home, scratch, account, model, tool, command = fin
       if (Option.isSome(maybeAcpAgent)) mkdirSync(isolatedHome, { recursive: true });
       return maybeAcpAgent;
     },
-    async available() {
+    async available(observation) {
       mkdirSync(isolatedHome, { recursive: true });
-      const now = Date.now();
-      const reading = await accountReading({ tool: codex, account, context: { home, now, findCommand: () => command } });
-      if (reading.identity !== null || reading.limits.state !== 'unknown') return accountAvailability({ account: reading, model, now });
+      const now = observation?.observedAt ?? Date.now();
+      const reading = await accountReading({
+        tool: codex, account, context: { home, now, findCommand: () => command, ...(observation && { liveOnly: observation }) },
+      });
+      if (observation || reading.identity !== null || reading.limits.state !== 'unknown') return accountAvailability({ account: reading, model, now });
       if (signInCheck?.reading !== reading) {
         signInCheck = {
           reading,

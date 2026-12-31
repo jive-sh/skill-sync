@@ -1,6 +1,6 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Context, Effect, Result } from 'effect';
-import { type InferenceSubscription, type IWriter, type WriterAvailability, type WriterSpend } from './interface';
+import { type InferenceSubscription, type IWriter, type UsageObservation, type WriterAvailability, type WriterSpend } from './interface';
 import { resetAfter } from './limit';
 import type { AccountReading } from '../agents/agent-tool';
 import type { UsageWindow } from '../wire';
@@ -51,7 +51,10 @@ export function accountAvailability(input: { readonly account: AccountReading; r
     };
   });
   const validUntil = Math.min(...account.limits.windows.flatMap(w => w.resetsAt !== null && w.resetsAt > now ? [w.resetsAt / 1000] : []));
-  const validity = Number.isFinite(validUntil) ? { validUntil } : {};
+  const validity = {
+    ...(Number.isFinite(validUntil) ? { validUntil } : {}),
+    ...(account.limits.source === 'account' && account.limits.cliFailure === undefined ? { observedAt: account.limits.asOf } : {}),
+  };
   const usedUp = account.limits.windows
     .filter((window) => window.usedPercent >= 100 && (window.resetsAt === null || window.resetsAt > now) && windowAppliesTo({ window, model }))
     .sort((a, b) => (b.resetsAt ?? Infinity) - (a.resetsAt ?? Infinity));
@@ -78,8 +81,10 @@ export function selectWriter(backends: ReadonlyArray<InferenceSubscription>, now
   const block = (tool: string, until: number, reason: string) => {
     if (until > now()) blocked.set(tool, { until, reason });
   };
-  const status = async (backend: InferenceSubscription): Promise<WriterAvailability> => {
-    const reading = await backend.available().catch((): WriterAvailability =>
+  const status = async (backend: InferenceSubscription, observation?: UsageObservation): Promise<WriterAvailability> => {
+    const prior = blocked.get(backend.tool);
+    if (observation && prior && prior.until > now()) return { available: false, retryAt: prior.until, reason: prior.reason };
+    const reading = await backend.available(observation).catch((): WriterAvailability =>
       ({ available: false, unauthorized: true, reason: 'availability check failed' }));
     const held = blocked.get(backend.tool);
     if (held === undefined || held.until <= now() || (!reading.available && reading.unauthorized)) return reading;

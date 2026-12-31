@@ -24,13 +24,23 @@ export function detectFolders(home: string = homedir()): string[] {
 
 /**
  * How long an account reading is kept before its CLI is asked again. Each ask starts the tool's CLI
- * (about two seconds of CPU for `claude`) and calls its service, so it happens at most this often per
- * account, while this machine's use, read from local files, is read on every call.
+ * (about two seconds of CPU for `claude`) and calls its service. Only an active long step needs a
+ * newer observation between regular reads.
  */
 export const ACCOUNT_READ_MS = 5 * 60_000;
 
 /** Each account's latest reading, by its folder: one read at a time, which callers asking while it runs share. */
-const accountCache = new Map<string, { expiresAt: number; readonly reading: Promise<AccountReading> }>();
+interface CachedAccount {
+  readonly startedAt: number;
+  expiresAt: number;
+  readonly reading: Promise<AccountReading>;
+  refreshable: boolean;
+}
+const accountCache = new Map<string, CachedAccount>();
+const refreshing = new Map<string, { readonly reading: Promise<AccountReading>; expiresAt: number }>();
+
+const live = ({ identity, limits }: AccountReading) =>
+  identity !== null && limits.state === "reading" && limits.source === "account" && limits.cliFailure === undefined;
 
 /**
  * Every account of every agent tool on this machine: who it is and its plan limits (from the tool's CLI,
@@ -63,22 +73,52 @@ export async function readUsage(input: Partial<AccountContext> = {}): Promise<Ac
 }
 
 /**
- * The account's reading, from the tool's CLI at most every `ACCOUNT_READ_MS`, and again from the first reset of a limit
- * it shows, so a used-up limit reads as free from its reset on. The dashboard's usage (`readUsage`) and the writers'
- * availability both read it here, so one reading per account serves both.
+ * Ordinary polls need not wait for a probe, but must see its result once it succeeds. Keep failed
+ * probes separate so their backoff cannot replace the last usable reading.
  */
-export async function accountReading(input: { readonly tool: AgentTool; readonly account: string; readonly context: AccountContext }): Promise<AccountReading> {
+export async function accountReading(input: {
+  readonly tool: AgentTool; readonly account: string; readonly context: AccountContext;
+}): Promise<AccountReading> {
   const { tool, account, context } = input;
   const now = context.now;
   const cached = accountCache.get(account);
-  if (cached !== undefined && now < cached.expiresAt) return cached.reading;
+  if (cached !== undefined && now < cached.expiresAt &&
+    (!context.liveOnly || !cached.refreshable || now <= cached.startedAt)) return cached.reading;
+  if (context.liveOnly) {
+    if (context.liveOnly.signal.aborted) return { identity: null, limits: { state: "unknown", reason: "cancelled" } };
+    const pending = refreshing.get(account);
+    if (pending && now < pending.expiresAt) return pending.reading;
+  }
   const entry = {
+    startedAt: now,
+    refreshable: false,
     expiresAt: now + ACCOUNT_READ_MS,
     reading: tool.readAccount(account, context).catch((cause: unknown): AccountReading =>
       ({ identity: null, limits: { state: "unknown", reason: `could not read: ${describe(cause)}` } })),
   };
-  accountCache.set(account, entry);
+  const discard = () => {
+    if (refreshing.get(account) === entry) refreshing.delete(account);
+  };
+  if (context.liveOnly) {
+    refreshing.set(account, entry);
+    // A retry can arrive before the cancelled CLI has exited.
+    context.liveOnly.signal.addEventListener("abort", discard, { once: true });
+  } else accountCache.set(account, entry);
   const reading = await entry.reading;
+  if (context.liveOnly) {
+    context.liveOnly.signal.removeEventListener("abort", discard);
+    if (context.liveOnly.signal.aborted || refreshing.get(account) !== entry || accountCache.get(account) !== cached) {
+      discard();
+      return { identity: null, limits: { state: "unknown", reason: "cancelled or superseded" } };
+    }
+    if (!live(reading)) return reading;
+    discard();
+    if (reading.limits.state !== "reading" || reading.limits.asOf !== now) {
+      return { identity: null, limits: { state: "unknown", reason: "superseded" } };
+    }
+    accountCache.set(account, entry);
+  }
+  entry.refreshable = live(reading);
   entry.expiresAt = Math.min(entry.expiresAt, firstResetAfter({ reading, now }));
   return reading;
 }

@@ -2,7 +2,7 @@ import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Option, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { WriterError, type AcpLaunch, type InferenceSubscription, type Written } from './interface';
+import { WriterError, type AcpLaunch, type InferenceSubscription, type UsageObservation, type Written } from './interface';
 import { isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 import { accountReading } from '../agents';
@@ -51,10 +51,11 @@ class ClaudeCliWriter implements InferenceSubscription {
   get tool() { return this.config.tool; }
   get model() { return this.config.model; }
 
-  async available() {
-    const now = Date.now();
+  async available(observation?: UsageObservation) {
+    const now = observation?.observedAt ?? Date.now();
     const account = await accountReading({
-      tool: claude, account: this.config.claudeConfigDir, context: { home: homedir(), now, findCommand: () => this.config.claudeCommand },
+      tool: claude, account: this.config.claudeConfigDir,
+      context: { home: homedir(), now, findCommand: () => this.config.claudeCommand, ...(observation && { liveOnly: observation }) },
     });
     return accountAvailability({ account, model: this.config.model, now });
   }

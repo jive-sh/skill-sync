@@ -224,6 +224,7 @@ export interface CommandResult {
 
 /** Runs a command to completion without blocking the daemon, killing it after `timeoutMs`. */
 export function runCommand(input: {
+  readonly signal?: AbortSignal;
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly env: NodeJS.ProcessEnv;
@@ -231,7 +232,7 @@ export function runCommand(input: {
   readonly timeoutMs: number;
 }): Promise<CommandResult> {
   return new Promise((resolve) => {
-    const child = spawn(input.command, [...input.args], { env: input.env, cwd: input.cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(input.command, [...input.args], { env: input.env, cwd: input.cwd, stdio: ["ignore", "pipe", "pipe"], signal: input.signal });
     let stdout = "";
     let stderr = "";
     let failure: string | undefined;
@@ -275,6 +276,7 @@ export interface RpcMessage {
  * conversation, since the server answers nothing after a refused handshake. `name` says which CLI in a failure.
  */
 export function askJsonRpc(input: {
+  readonly signal?: AbortSignal;
   readonly name: string;
   readonly command: string;
   readonly args: ReadonlyArray<string>;
@@ -290,7 +292,7 @@ export function askJsonRpc(input: {
   const requestIds = input.messages.flatMap((message) => message.id === undefined ? [] : [message.id]);
   const handshakeId = requestIds[0];
   return new Promise((resolve) => {
-    const child = spawn(input.command, [...input.args], { env: input.env, cwd: input.cwd, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(input.command, [...input.args], { env: input.env, cwd: input.cwd, stdio: ["pipe", "pipe", "pipe"], signal: input.signal });
     const answers = new Map<number, RpcResponse>();
     let stderr = "";
     let pending = "";

@@ -1,20 +1,29 @@
-import { expect, test } from 'bun:test';
-import { Option } from 'effect';
+import { expect, jest, test } from 'bun:test';
+import { Effect, Option } from 'effect';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { refinementVersion, runManagedTurn, skillRefinement } from 'skill-sync-managed-runtime';
+import { refinement, refinementVersion, runManagedTurn, skillRefinement } from 'skill-sync-managed-runtime';
 import { refinementModels, refinementWriters } from './model-bindings';
 import { managedDaemon } from './managed-daemon';
 import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
+import { managedWriter } from './managed-writer';
 import { ServiceBackoff } from '../service-backoff';
+import { accountAvailability } from '../writer/selection';
+
+interface WorkerCall {
+  readonly organization: string;
+  readonly kind: string;
+  readonly path: string;
+  readonly args: Record<string, unknown>;
+}
 
 /** A fake jive-daemon on `jive`'s socket handling `GetSession` and `ProxyOrganizationWorkerFunction`. */
 const startProxyingDaemon = async (
   jive: string,
-  handleFunction: (req: { readonly organization: string; readonly kind: string; readonly path: string; readonly args: Record<string, unknown> }) => { readonly status: number; readonly bodyJson: string } | { readonly unreadable: true },
+  handleFunction: (req: WorkerCall, onClose: (done: () => void) => void) => { readonly status: number; readonly bodyJson: string } | { readonly unreadable: true },
 ) => {
   const seen: Array<Record<string, unknown>> = [];
   const server = createServer(socket => {
@@ -39,7 +48,7 @@ const startProxyingDaemon = async (
           kind: request.kind,
           path: request.path,
           args: parsedArgs as Record<string, unknown>,
-        });
+        }, done => socket.once('close', done));
         if ('unreadable' in answer) {
           socket.end(JSON.stringify({ requestId: '', response: { _tag: 'Failed', message: 'the daemon could not read that request' } }) + '\n');
           return;
@@ -162,6 +171,170 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmdirSync(jive);
     rmdirSync(home);
+  }
+});
+
+test.skipIf(process.platform === 'win32')('a managed draft renews its own lease and sends only fresh public usage through the organization proxy', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'usage-proxy-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const started = Date.parse('2026-12-30T12:00:00Z');
+  const workflow = skillRefinement.name;
+  const run = 'fixture-run';
+  const leaseMs = 120_000;
+  const machine = 'fixture-machine';
+  const item = '2026-12-30T12-00-00-report-usage';
+  const modelChoice = { ...refinement.modelGroups.drafting.choices[0], connector: 'Claude-1' };
+  const { model } = modelChoice;
+  const { model: jevModel } = refinement.modelGroups.checking.choices[0];
+  const skill = refinement.OWNING_SKILL;
+  const text = '## Reports\nReport usage.\n';
+  const hash = refinement.skillText.shaOf(text);
+  const classified = { skill, section: skill + ' § Reports', sectionConfidence: 1, kind: 'new', kindConfidence: 1, jevModel };
+  // Draft replays the two completed activities and verifies the saved progress against the task.
+  const progress = JSON.stringify({ entries: [
+    { key: 'CALIBRATE', value: {
+      fingerprint: 'fixture', file: 'judge-calibration/fixture.json', usable: true,
+      agreed: 1, graded: 1, opusAgreed: 1, opusGraded: 1,
+      actionAgreed: 0, actionGraded: 0, actionBaselineAgreed: 1, actionBaselineGraded: 1,
+    } },
+    { key: 'CLASSIFY', value: classified },
+  ] });
+  const files = new Map([['item.md', 'Keep the account name private.'], ['progress.json', progress]]);
+  const claim = {
+    workflow, run, step: 'draft', modelChoice, modelResource: modelChoice.resource,
+    task: {
+      id: 'fixture-task', fields: { item, machine, classified, progressSha: refinement.skillText.shaOf(progress) },
+      files: [...files.keys()].map(name => ({ name, ref: name })), notes: [],
+    },
+    resources: {
+      writer1: { connection: 'worker', provider: 'agentic', type: 'generative-inference', instance: model },
+      jev: { connection: 'worker', provider: 'classifier', type: 'classifier', instance: jevModel },
+    },
+  };
+  const received = Promise.withResolvers<void>();
+  const calls: WorkerCall[] = [];
+  const { seen, server } = await startProxyingDaemon(jive, (call, onClose) => {
+    calls.push(call);
+    const success = (value: unknown) => ({ status: 200, bodyJson: JSON.stringify({ status: 'success', value, logLines: [] }) });
+    if (call.path === 'workers:budgets') return success([{ workflow, budgets: { agents: 1, cpu: 1 } }]);
+    if (call.path === 'workers:take' && call.args['reportOnly'] === undefined) return success(claim);
+    if (call.path === 'workers:take') onClose(received.resolve);
+    return success(null);
+  });
+  const stop = new AbortController();
+  // Release the stub even if reporting regresses, so the turn finishes and its actual calls are visible.
+  const deadline = setTimeout(() => received.resolve(), 3_000);
+  try {
+    const worker = managedDaemon({
+      home, organization: 'fixture-org', machineId: () => machine, serviceBackoff: new ServiceBackoff(), signal: stop.signal,
+      async skillSync(path) {
+        if (path === '/files?since=0') return Response.json({ cursor: 1, files: [{ path: skill + '/SKILL.md', hash }] });
+        if (path === '/files?since=1') return Response.json({ cursor: 1, files: [] });
+        if (path === '/skills') return Response.json({ skills: [{ name: skill, files: 1, editedAt: null, editedBy: null }] });
+        if (path === '/content/' + hash) return new Response(text);
+        return new Response(null, { status: 404 });
+      },
+    });
+    const connection = await worker.connect();
+    const config = {
+      ...turnConfig(home), jevModel, typesafeApiKey: () => 'fixture-only',
+      subscriptions: ['.claude-private', '.claude-saved', '.claude-stale'].map(account => ({ provider: 'claude' as const, model, account })),
+    };
+    const writes: string[] = [];
+    const observations = new Map<string, number>();
+    const writers = refinementWriters({
+      subscriptions: config.subscriptions,
+      home, scratch: home, claudeCommand: undefined,
+      open: ({ setting, tool }) => ({
+        provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
+        async available(read) {
+          if (!read) return { available: true, windows: [{ window: 'weekly', remainingPercent: 87 }] };
+          observations.set(tool, read.observedAt);
+          return accountAvailability({
+            model, now: read.observedAt,
+            account: {
+              identity: { id: setting.account, email: 'private@example.org', plan: 'max' },
+              limits: {
+                state: 'reading', source: tool === 'Claude-2' ? 'saved' : 'account',
+                asOf: tool === 'Claude-3' ? started : read.observedAt,
+                windows: [
+                  { name: 'weekly', minutes: 10080, usedPercent: 100, resetsAt: null },
+                  { name: 'private@example.org', minutes: null, usedPercent: 10, resetsAt: null },
+                ],
+              },
+            },
+          });
+        },
+        *write() {
+          writes.push(tool);
+          // Let the pinned worker issue its first heartbeat while the writer is still busy.
+          jest.advanceTimersByTime(leaseMs / 3);
+          yield* Effect.promise(() => received.promise);
+          return {
+            text: JSON.stringify({
+              candidates: [], history: 'Keep account names private.', example: { name: 'usage.md', text: 'Usage' },
+              eval_case: {
+                his_question: 'Usage?', original_reply: 'Account name', his_reaction: 'Keep it private.',
+                state_before: ['A reading is available.'], wanted: 'Usage only', went_wrong: 'Named the account',
+              },
+            }),
+            spend: { model, inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 },
+          };
+        },
+      }),
+    });
+    const models = refinementModels(config, writers);
+    jest.useFakeTimers({ now: started });
+    const turn = await worker.workOnce({
+      ...connection, config, modelOffers: models.modelOffers,
+      usage: { signal: stop.signal, *enabled() { return true; }, observeOffers: models.observeOffers },
+      writer: managedWriter({ writers, runsOn: models.writer, now: () => Date.now() / 1000, onWithheldFailure: () => {} }),
+      filesForRun: claimedRun => {
+        expect(claimedRun).toBe(run);
+        return {
+          async read({ ref }) { return new TextEncoder().encode(Option.getOrThrow(Option.fromUndefinedOr(files.get(ref)))); },
+          async write({ name, bytes }) {
+            files.set(name, new TextDecoder().decode(bytes));
+            return { name, ref: name };
+          },
+        };
+      },
+    });
+    expect(Option.getOrThrow(turn.maybeStep)).toEqual({
+      workflow, run, step: 'draft', maybeItem: Option.some(item), end: { _tag: 'Completed', endState: 'draftAgain' },
+    });
+    expect(writes).toEqual([modelChoice.connector]);
+    expect(calls.map(call => call.path)).toEqual(['workers:budgets', 'workers:take', 'workers:heartbeat', 'workers:take', 'workers:complete']);
+    expect(calls[1]?.args['steps']).toContainEqual({ workflow, step: 'draft' });
+    expect(calls[1]?.args['modelOffers']).toContainEqual({
+      ...modelChoice, workflow, available: true, windows: [{ window: 'weekly', remainingPercent: 87 }],
+    });
+    expect(calls[2]?.args).toEqual({ workflow, run, leaseMs });
+    const observedAt = started + leaseMs / 3;
+    expect(Object.fromEntries(observations)).toEqual({ 'Claude-1': observedAt, 'Claude-2': observedAt, 'Claude-3': observedAt });
+    expect(calls[3]).toEqual({
+      organization: 'fixture-org', kind: 'mutation', path: 'workers:take',
+      args: {
+        steps: [], leaseMs, modelGroups: true, packageVersions: { [workflow]: refinementVersion },
+        reportOnly: { workflow, run, observedAt },
+        modelOffers: [
+          { ...modelChoice, workflow, available: false, plan: 'Claude Max', windows: [{ window: 'weekly', remainingPercent: 0 }] },
+          { workflow, resource: 'jev', model: jevModel, connector: 'TypeSafe', available: true, windows: [] },
+        ],
+      },
+    });
+    expect(calls[4]?.args).toMatchObject({
+      workflow, run, endState: 'draftAgain',
+      measurements: { spend: { requests: 1, fresh: 3, cacheRead: 1, cacheWrite: 0, output: 2, costUsd: 0.01 } },
+    });
+    expect(seen.map(entry => entry['_tag'])).toEqual(['GetSession', ...calls.map(() => 'ProxyOrganizationWorkerFunction')]);
+  } finally {
+    jest.useRealTimers();
+    clearTimeout(deadline);
+    stop.abort();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

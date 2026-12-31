@@ -29,6 +29,7 @@ import { makeFeedbackOutbox, openOutboxDatabase, type FeedbackToSend } from './f
 import { makeManagedIntake } from './feedback/managed-intake';
 import { makeManagedRetraction, retractFeedback, type RetractionOutcome, type RetractionRefused } from './feedback/retraction';
 import { makeManagedWorkerFiles } from './managed-worker-files';
+import type { ManagedUsage } from './managed-usage';
 import type { OrganizationSiteSender } from './managed-worker-credentials';
 import { managedWriter, type ManagedWriter } from './managed-writer';
 import { describeManagedFailure, runManagedWorker, type ManagedOperation } from './managed-worker-loop';
@@ -335,6 +336,7 @@ export const startSkillRefinement = async (input: {
       /** Bind each managed claim to the exact connector offered by this machine. */
       readonly writer: ManagedWriter;
       readonly modelOffers: ReturnType<typeof refinementModels>['modelOffers'];
+      readonly usage?: ManagedUsage;
     }) => Promise<ManagedTurn>;
   };
 }): Promise<void> => {
@@ -370,6 +372,7 @@ export const startSkillRefinement = async (input: {
   const cutOver = async () => outbox !== undefined && await Effect.runPromise(outbox.cutOver());
   const service = makeService(config, liveModules(config, input, writers), cutOver, writers);
   let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
+  let reporting = new AbortController();
   console.log(`[skill refinement] Jev ${classifierBinding(config) ? 'configured' : 'unavailable'}, writers: ${service.models.writer}`);
   for (const { entry, reason } of writers.unbound) console.log(`[skill refinement] ${entry} is not bound to a writer: ${reason}`);
   // Admission, history and the managed worker keep running; only local drafting stops, and the dashboard says why.
@@ -409,6 +412,14 @@ export const startSkillRefinement = async (input: {
                 onWithheldFailure: (reason) => { writerFailures.push(reason); },
               }),
               modelOffers: service.models.modelOffers,
+              usage: {
+                signal: reporting.signal,
+                *enabled() {
+                  const limits = yield* Effect.result(service.platform.storage.budgets.limitsOf(WORKFLOW));
+                  return limits._tag === 'Success' && workerEnabled(limits.success);
+                },
+                observeOffers: service.models.observeOffers,
+              },
             });
             if (Option.isSome(maybeInstalledTask)) await Effect.runPromise(outbox.recordInstallation(maybeInstalledTask.value));
             // An idle turn logs nothing; a step taken from the organization is the worker's only sign in the log that it works.
@@ -495,6 +506,10 @@ export const startSkillRefinement = async (input: {
       if (value !== null && (!Number.isInteger(value) || value < 0)) throw new Error(`a limit is a whole number of 0 or more, not ${value}`);
       if (value === null && limit === 'agents') throw new Error('the agents\' limit needs a number');
       await Effect.runPromise(setWorkflowLimit(platformDatabase(copy.folders), { workflow, limit, value }));
+      if (workflow === WORKFLOW && value === 0) {
+        reporting.abort();
+        reporting = new AbortController();
+      }
       // A run past a lower limit stands down at its next agent step; a higher one starts more at once.
       platform.wakes.runPlanChanged({ workflow, source: `its ${limit === 'runs' ? 'run' : 'agents\''} limit set from the dashboard` });
       service.kick();

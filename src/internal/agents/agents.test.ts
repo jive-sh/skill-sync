@@ -4,14 +4,14 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AccountLimits, AccountUsage, LocalUse } from "../wire";
-import { PERIOD_DAYS, linesFromEnd, type AccountContext } from "./agent-tool";
+import { PERIOD_DAYS, linesFromEnd, type AccountContext, type AccountReading, type AgentTool } from "./agent-tool";
 import {
   claude, claudeStatePath, estimateSpend, isBedrockModelId, latestSessionCost, parseAuthStatus, parseClaudeState, parseResetTime,
   parseUsageOutput, settingsUseBedrock, type SessionCost,
 } from "./claude";
 import { codex, extensionBinaries, parseAppServerAnswers, parseCodexLine } from "./codex";
 import { grok, parseBillingAnswer, parseGrokUsage } from "./grok";
-import { ACCOUNT_READ_MS, detectFolders, readUsage } from ".";
+import { ACCOUNT_READ_MS, accountReading, detectFolders, readUsage } from ".";
 import { antigravity } from "./antigravity";
 
 /**
@@ -609,6 +609,72 @@ function fakeCommand(path: string, script: string): string {
   chmodSync(path, 0o755);
   return path;
 }
+
+const providerReading = (asOf: number): AccountReading => ({
+  identity: { id: "fixture", email: "fixture@example.com", plan: "max" },
+  limits: { state: "reading", source: "account", asOf, windows: [] },
+});
+
+const accountReader = (readAccount: AgentTool["readAccount"]) => {
+  const account = "/fixture/" + crypto.randomUUID();
+  const tool = { ...claude, readAccount };
+  return (elapsed: number, signal?: AbortSignal) => accountReading({
+    tool, account, context: {
+      home: "/fixture", now: USAGE_NOW + elapsed, findCommand: () => undefined, ...(signal && { liveOnly: { signal } }),
+    },
+  });
+};
+
+test.each([
+  { name: "saved", limits: { state: "reading", source: "saved", asOf: USAGE_NOW + 1, windows: [] } },
+  { name: "failed CLI", limits: { state: "reading", source: "account", asOf: USAGE_NOW + 1, windows: [], cliFailure: "offline" } },
+  { name: "old", limits: { state: "reading", source: "account", asOf: USAGE_NOW - 1, windows: [] } },
+  { name: "unknown", limits: { state: "unknown", reason: "unavailable" } },
+] satisfies Array<{ name: string; limits: AccountLimits }>)("a $name probe cannot replace an ordinary reading", async ({ limits }) => {
+  const read = accountReader(async (_, { now, liveOnly }) => liveOnly ? { ...providerReading(now), limits } : providerReading(now));
+  const first = await read(0);
+  await read(1, new AbortController().signal);
+  expect(await read(2)).toBe(first);
+});
+
+test("a cancelled probe neither blocks its replacement nor evicts it when the old CLI finally exits", async () => {
+  const old = Promise.withResolvers<AccountReading>();
+  const next = Promise.withResolvers<AccountReading>();
+  const calls: number[] = [];
+  const read = accountReader(async (_, { now, liveOnly }) => {
+    calls.push(now);
+    if (!liveOnly) return providerReading(now);
+    return now === USAGE_NOW + 1 ? old.promise : next.promise;
+  });
+  const first = await read(0);
+  const controller = new AbortController();
+  const cancelled = read(1, controller.signal);
+  controller.abort();
+  const signal = new AbortController().signal;
+  const replacement = read(2, signal);
+  old.resolve(providerReading(USAGE_NOW + 1));
+  await cancelled;
+  expect(await read(3)).toBe(first);
+  const coalesced = read(2, signal);
+  next.resolve(providerReading(USAGE_NOW + 2));
+  expect(await replacement).toBe(await coalesced);
+  expect(await read(4)).toEqual(providerReading(USAGE_NOW + 2));
+  expect(calls).toEqual([USAGE_NOW, USAGE_NOW + 1, USAGE_NOW + 2]);
+});
+
+test("a delayed or out-of-order probe cannot supersede a newer ordinary poll", async () => {
+  const old = Promise.withResolvers<AccountReading>();
+  const read = accountReader(async (_, { now, liveOnly }) => liveOnly ? old.promise : providerReading(now));
+  await read(0);
+  const signal = new AbortController().signal;
+  const delayed = read(ACCOUNT_READ_MS - 1, signal);
+  const current = await read(ACCOUNT_READ_MS);
+  old.resolve(providerReading(USAGE_NOW + ACCOUNT_READ_MS - 1));
+  await delayed;
+  expect(await read(ACCOUNT_READ_MS + 1)).toBe(current);
+  await read(ACCOUNT_READ_MS - 1, signal);
+  expect(await read(ACCOUNT_READ_MS + 2)).toBe(current);
+});
 
 test("readUsage asks each tool's CLI for its accounts, once per ACCOUNT_READ_MS, and falls back to saved records when it fails", async () => {
   const home = makeHome();

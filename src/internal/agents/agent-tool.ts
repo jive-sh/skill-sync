@@ -54,6 +54,8 @@ export interface GlobalInstructions {
 export interface AccountContext {
   readonly home: string;
   readonly now: number;
+  /** A report must contact the provider. Never fall back to session files for this read. */
+  readonly liveOnly?: { readonly signal: AbortSignal };
   /** The path of a command, or undefined when it is not installed; `also` lists paths to try after the usual ones. */
   readonly findCommand: (input: { readonly name: string; readonly also?: ReadonlyArray<string> }) => string | undefined;
 }

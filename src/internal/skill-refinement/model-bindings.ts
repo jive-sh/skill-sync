@@ -5,7 +5,7 @@ import {
   type ActivityModelBinding, type ModelChoice, type SelectedModel,
 } from 'skill-sync-managed-runtime/activity';
 import { basename, resolve as absolute } from 'node:path';
-import type { InferenceSubscription } from '../writer/interface';
+import type { InferenceSubscription, UsageObservation } from '../writer/interface';
 import { liveSubscription } from '../writer/live';
 import { selectWriter, type WriterSelection } from '../writer/selection';
 import { accountFolderOf, isConnectorLabel, publicPlan, type InferenceSubscriptionSetting } from '../writer/subscriptions';
@@ -155,12 +155,13 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
   });
   const byChoice = new Map(bound.map(binding => [pair(binding.choice), binding] as const));
   /** Read only this declared writer. Keep an exhausted subscription visible, but omit a revoked or changed binding. */
-  const findSubscription = async (requested: ModelChoice): Promise<Option.Option<Subscription>> => {
+  const findSubscription = async (requested: ModelChoice, observation?: UsageObservation): Promise<Option.Option<Subscription>> => {
     const binding = byChoice.get(pair(requested));
     if (!writers || !binding) return Option.none();
     const { choice, backend } = binding;
     if (boundWriter(writers, choice) !== backend) return Option.none();
-    const status = await writers.status(backend);
+    const status = await writers.status(backend, observation);
+    if (observation && (observation.signal.aborted || status.observedAt !== observation.observedAt)) return Option.none();
     if ((!status.available && status.unauthorized) || boundWriter(writers, choice) !== backend) return Option.none();
     return Option.some({
       available: status.available,
@@ -170,25 +171,27 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
       }))),
     });
   };
-  const snapshot = async () => {
+  const snapshot = async (observation?: UsageObservation) => {
     const entries = new Map<string, ActivityModelBinding>();
     const classifier = classifierBinding(config);
     if (classifier) entries.set(pair(classifier.selected), {
       ...MODEL_BINDING_DEFAULTS, connector: classifier.selected.connector, icon: jev.icon, available: true, maybeWindows: Option.some([]),
     });
     await Promise.all(bound.map(async ({ choice, backend }) => {
-      const subscription = await findSubscription(choice);
+      const subscription = await findSubscription(choice, observation);
       if (Option.isNone(subscription)) return;
       entries.set(pair(choice), {
         ...MODEL_BINDING_DEFAULTS, ...subscription.value, connector: choice.connector, icon: backend.provider === 'claude' ? 'anthropic' : 'openai',
       });
     }));
-    return (choice: ModelChoice) => Option.fromUndefinedOr(entries.get(pair(choice)));
+    return (choice: ModelChoice) => {
+      const binding = byChoice.get(pair(choice));
+      if (observation && binding && writers && boundWriter(writers, binding.choice) !== binding.backend) return Option.none();
+      return Option.fromUndefinedOr(entries.get(pair(choice)));
+    };
   };
-  const modelOffers: Offers = function* (workflow) {
-    if (workflow.name !== skillRefinement.name) return [];
-    const resolve = yield* Effect.promise(snapshot);
-    return declared.flatMap(choice => {
+  const offersFrom = (resolve: Awaited<ReturnType<typeof snapshot>>) =>
+    declared.flatMap(choice => {
       const binding = Option.getOrUndefined(resolve(choice));
       if (!binding) return [];
       const { connector, available, maybeWindows } = binding;
@@ -198,6 +201,15 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
         ...(plan === undefined ? {} : { plan }),
       }];
     });
+  const modelOffers: Offers = function* (workflow) {
+    if (workflow.name !== skillRefinement.name) return [];
+    return offersFrom(yield* Effect.promise(() => snapshot()));
+  };
+  const observeOffers = function* (observation: UsageObservation, selected: SelectedModel) {
+    if (!writers || !boundWriter(writers, selected) || observation.signal.aborted) return [];
+    const offers = offersFrom(yield* Effect.promise(() => snapshot(observation)));
+    // Require this run's own writer to have answered, even when other subscriptions were readable.
+    return offers.some(choice => pair(choice) === pair(selected) && choice.connector === selected.connector) ? offers : [];
   };
   return {
     jev: config.jevModel,
@@ -206,5 +218,6 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
     findSubscription,
     report: async () => activityModelGroups({ graph, resolve: await snapshot() }),
     modelOffers,
+    observeOffers,
   };
 }

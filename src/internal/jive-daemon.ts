@@ -28,11 +28,13 @@ export const askJiveDaemon = (input: {
   readonly what: string;
   readonly timeoutSeconds?: number;
   readonly maxCharacters?: number;
+  readonly signal?: AbortSignal;
 }) => new Promise<JiveDaemonAnswer & { readonly sentId: string }>((resolve, reject) => {
+  if (input.signal?.aborted) return reject(input.signal.reason);
   const sentId = crypto.randomUUID();
   const timeoutSeconds = input.timeoutSeconds ?? DEFAULT_ANSWER_TIMEOUT_SECONDS;
   const maxCharacters = input.maxCharacters ?? DEFAULT_ANSWER_MAX_CHARACTERS;
-  const socket = createConnection(join(input.home, '.jive', 'jive-daemon.sock'));
+  const socket = createConnection({ path: join(input.home, '.jive', 'jive-daemon.sock'), signal: input.signal });
   // The first reason settles the promise; the close that follows every failure changes nothing.
   const fail = (reason: string) => {
     socket.destroy();
@@ -41,7 +43,10 @@ export const askJiveDaemon = (input: {
   let line = '';
   socket.setTimeout(timeoutSeconds * 1000, () => fail(`jive-daemon did not answer ${input.what} within ${timeoutSeconds} seconds`));
   socket.setEncoding('utf8');
-  socket.on('connect', () => socket.write(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, requestId: sentId, request: input.request }) + '\n'));
+  socket.on('connect', () => {
+    if (input.signal?.aborted) return fail('Worker request cancelled');
+    socket.write(JSON.stringify({ protocolVersion: PROTOCOL_VERSION, requestId: sentId, request: input.request }) + '\n');
+  });
   socket.on('data', (chunk: string) => {
     line += chunk;
     if (line.length > maxCharacters) return fail(`jive-daemon answered ${input.what} with more than ${maxCharacters} characters`);

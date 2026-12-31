@@ -2,6 +2,9 @@ import { Option } from 'effect';
 import { askJiveDaemon, RUN_JIVE_UPGRADE, type JiveDaemonAnswer } from '../jive-daemon';
 import { whyNotAFunctionResult } from './managed-deployment-fetch';
 
+export class WorkerProxyRefused extends Error {}
+export const refusedStatus = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
+
 const ORGANIZATION = 'jive-sh';
 const PROXY_TIMEOUT_SECONDS = 30;
 /** Enough for base64-encoded worker file transfers up to 16 MiB. */
@@ -22,10 +25,10 @@ const requireProxiedResponse = (
   const response = envelope.response;
   if ((response?._tag === 'Failed' && envelope.requestId === '')
     || (response?._tag === 'Refused' && response['reason'] === 'the daemon could not read that request')) {
-    throw new Error(`jive-daemon could not read ${what}. To enable worker requests, ${RUN_JIVE_UPGRADE}.`);
+    throw new WorkerProxyRefused(`jive-daemon could not read ${what}. To enable worker requests, ${RUN_JIVE_UPGRADE}.`);
   }
   if (response?._tag === 'Refused' && typeof response['reason'] === 'string') {
-    throw new Error(`jive-daemon refused ${what}: ${response['reason']}`);
+    throw new WorkerProxyRefused(`jive-daemon refused ${what}: ${response['reason']}`);
   }
   if (response?._tag === 'Failed' && typeof response['message'] === 'string') {
     throw new Error(`jive-daemon could not answer ${what}: ${response['message']}. Check \`jive daemons\` and retry.`);
@@ -100,6 +103,7 @@ export const makeJiveDaemonConvexFetch = (home: string, organization = ORGANIZAT
     const argsJson = JSON.stringify(unwrappedArgs);
     const answer = await askJiveDaemon({
       home,
+      ...(fnPath === 'workers:take' && 'reportOnly' in unwrappedArgs && init?.signal ? { signal: init.signal } : {}),
       request: {
         _tag: 'ProxyOrganizationWorkerFunction',
         organization,
@@ -118,7 +122,9 @@ export const makeJiveDaemonConvexFetch = (home: string, organization = ORGANIZAT
     });
     const maybeRefusal = whyNotAFunctionResult({ ok: response.ok, status: response.status, text: proxied.bodyJson });
     if (Option.isSome(maybeRefusal)) {
-      throw new Error(`the managed deployment answered ${url.pathname} with HTTP ${response.status}${maybeRefusal.value}`);
+      const message = `the managed deployment answered ${url.pathname} with HTTP ${response.status}${maybeRefusal.value}`;
+      if (refusedStatus(response.status)) throw new WorkerProxyRefused(message);
+      throw new Error(message);
     }
     return response;
   }) as typeof fetch;

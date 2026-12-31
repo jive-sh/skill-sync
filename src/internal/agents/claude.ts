@@ -62,12 +62,15 @@ const accountUsesBedrock = (accountPath: string): boolean => {
 
 // ── The account ─────────────────────────────────────────────────────────────────────────────────────
 
-async function readClaudeAccount(accountPath: string, { home, now, findCommand }: AccountContext): Promise<AccountReading> {
+async function readClaudeAccount(accountPath: string, { home, now, findCommand, liveOnly }: AccountContext): Promise<AccountReading> {
+  const fallback = (reason: string): AccountReading => liveOnly
+    ? { identity: null, limits: { state: "unknown", reason } }
+    : savedAccount(accountPath, home, reason);
   if (accountUsesBedrock(accountPath)) {
     return { identity: null, limits: { state: "none", reason: "Amazon Bedrock has no plan limits" } };
   }
   const command = findCommand({ name: "claude", also: [join(home, ".claude", "local", "claude")] });
-  if (command === undefined) return savedAccount(accountPath, home, "`claude` was not found");
+  if (command === undefined) return fallback("`claude` was not found");
   const { CLAUDE_CONFIG_DIR: _inherited, ...env } = process.env;
   const run = (args: ReadonlyArray<string>) => runCommand({
     command,
@@ -76,6 +79,7 @@ async function readClaudeAccount(accountPath: string, { home, now, findCommand }
     // Away from any project, so no project's settings or hooks apply.
     cwd: tmpdir(),
     timeoutMs: CLI_TIMEOUT_MS,
+    ...(liveOnly && { signal: liveOnly.signal }),
   });
   const [auth, usage] = await Promise.all([
     run(["auth", "status"]),
@@ -85,13 +89,13 @@ async function readClaudeAccount(accountPath: string, { home, now, findCommand }
   // Signed out, it still prints its JSON, and exits 1.
   const status = auth.failure === undefined ? parseAuthStatus(auth.stdout) : undefined;
   if (status === undefined || (status.kind === "changed" && auth.status !== 0)) {
-    return savedAccount(accountPath, home, `\`claude auth status\` failed: ${auth.failure ?? (auth.stderr.trim().slice(0, 160) || `exit ${auth.status}`)}`);
+    return fallback(`\`claude auth status\` failed: ${auth.failure ?? (auth.stderr.trim().slice(0, 160) || `exit ${auth.status}`)}`);
   }
   if (status.kind === "changed") return { identity: null, limits: status.limits };
   if (status.kind === "signedOut") return { identity: null, limits: { state: "none", reason: "signed out" } };
   if (status.kind === "noPlan") return { identity: status.identity, limits: { state: "none", reason: status.reason } };
   if (usage.failure !== undefined || usage.status !== 0) {
-    const saved = savedAccount(accountPath, home, `\`claude -p /usage\` failed: ${usage.failure ?? (usage.stderr.trim().slice(0, 160) || `exit ${usage.status}`)}`);
+    const saved = fallback(`\`claude -p /usage\` failed: ${usage.failure ?? (usage.stderr.trim().slice(0, 160) || `exit ${usage.status}`)}`);
     return { identity: status.identity, limits: saved.limits };
   }
   return { identity: status.identity, limits: parseUsageOutput(usage.stdout, now) };

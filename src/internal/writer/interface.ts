@@ -44,6 +44,8 @@ export type WriterInput = Parameters<IWriter['write']>[0];
 
 /** Whether a subscription may be tried now; `retryAt` (unix seconds) is the reset its limit states, until which it is skipped. */
 export type WriterAvailability = {
+  /** Only the CLI's live quota response carries the time its provider read began, in Unix milliseconds. */
+  readonly observedAt?: number;
   /** The next quota reset that invalidates this reading, in unix seconds. */
   readonly validUntil?: number;
   readonly windows?: readonly ActivityModelWindow[] | null;
@@ -62,6 +64,11 @@ export interface AcpLaunch {
   readonly env: Readonly<Record<string, string>>;
 }
 
+export interface UsageObservation {
+  readonly observedAt: number;
+  readonly signal: AbortSignal;
+}
+
 /**
  * ONE INFERENCE SUBSCRIPTION: one provider's CLI on one account, asking for one model. Every agent step reaches a model only
  * through one of these, picked by code in the configured order (`selectWriter`), never by the step.
@@ -73,7 +80,7 @@ export interface InferenceSubscription extends IWriter {
   readonly provider: InferenceSubscriptionSetting['provider'];
   readonly model: string;
   /** Whether it may be tried now: signed in, and no limit its account reports used up. */
-  available(): Promise<WriterAvailability>;
+  available(observation?: UsageObservation): Promise<WriterAvailability>;
   /** The same account as an ACP agent, for the agent harness; none where its adapter cannot start here (`acpAdapterLaunch`). */
   acpAgent(): Option.Option<AcpLaunch>;
 }

@@ -254,6 +254,37 @@ export interface ListedSkill {
   readonly editedBy: string | null;
 }
 
+/** The latest commit on a skills repository's default branch, as daemons reported it, and when it moved there (milliseconds). */
+export interface SkillsRepositoryHead {
+  readonly sha: string;
+  readonly reportedAt: number;
+}
+
+/**
+ * `GET /skills-repository`: the GitHub repository (`<owner>/<name>`) skill files sync through, the Jive organization whose
+ * key reaches it over SSH, and its latest commit, null before the first report. A service that names none answers 404,
+ * and files sync through the service.
+ */
+export interface SkillsRepositoryState {
+  readonly repository: string;
+  readonly organization: string;
+  readonly head: SkillsRepositoryHead | null;
+}
+
+/**
+ * `PUT /skills-repository/head`: a daemon saw `to` on the repository, having read `from` here (null before any head). The
+ * head moves only while it is still `from`, and the hub then sends every daemon `changed`.
+ */
+export interface HeadReport {
+  readonly from: string | null;
+  readonly to: string;
+}
+/** Whether the report moved the head, and the head after it. */
+export interface HeadReported {
+  readonly moved: boolean;
+  readonly head: SkillsRepositoryHead | null;
+}
+
 /**
  * The header a daemon names its own version in when it opens its WebSocket to the hub, so the dashboard
  * can show which version each machine runs. Daemons before 0.4.6 do not send it.

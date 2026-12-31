@@ -1,9 +1,30 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
+import { emptyReport, type FileSync, type Report } from "./file-sync";
 import { invalidPathReason } from "./path";
 import { fetchServer, refused } from "./server";
-import { skillOf, type ListFilesResponse, type PutFileRequest, type RemoteFile } from "./wire";
+import {
+  skillOf, type AddSkillResponse, type ListedSkill, type ListFilesResponse, type ListSkillsResponse, type PutFileRequest, type RemoteFile,
+} from "./wire";
+
+/**
+ * File sync through the service's file routes (`GET /files`, `GET /content/<hash>`, `PUT /files`) and its synced list
+ * (`GET /skills`, `PUT /skills/<name>`), used while the service names no skills repository.
+ */
+export const serviceFileSync = (config: Config): FileSync => ({
+  syncFolder: ({ folder, state, serviceList }) => syncOnce(config, folder, state, serviceList),
+  listSkills: async () => {
+    const response = await fetchServer(config, "/skills");
+    if (!response.ok) throw await refused({ route: "GET /skills", response });
+    return (await response.json() as ListSkillsResponse).skills satisfies ReadonlyArray<ListedSkill>;
+  },
+  addSkill: async ({ skill }) => {
+    const response = await fetchServer(config, `/skills/${encodeURIComponent(skill)}`, { method: "PUT" });
+    if (!response.ok) throw await refused({ route: `PUT /skills/${skill}`, response });
+    return { added: (await response.json() as AddSkillResponse).added };
+  },
+});
 
 /**
  * One sync cycle: take every newer edit the server has, then send every newer edit this folder has.
@@ -17,45 +38,12 @@ import { skillOf, type ListFilesResponse, type PutFileRequest, type RemoteFile }
  * mistake the pull for a local edit.
  */
 
-export interface Report {
-  readonly pulled: string[];
-  readonly pushed: string[];
-  readonly deletedLocally: string[];
-  /** Paths the server offered that this machine refused to write. */
-  readonly rejected: string[];
-}
-
-/** True when a report has nothing in it worth telling anyone. */
-export function isQuiet(report: Report): boolean {
-  return [report.pulled, report.pushed, report.deletedLocally, report.rejected].every((list) => list.length === 0);
-}
-
-/**
- * What a cycle changed, as the dashboard shows it under the folder: per direction, how many files in
- * which skills ("pulled 64 files: agentic-collaboration 52, senior-swe 12"), never the file paths, which
- * after a large pull fill the page. Empty when nothing changed.
- */
-export function describeActivity(report: Report): string {
-  const direction = (verb: string, paths: ReadonlyArray<string>): string => {
-    if (paths.length === 0) return "";
-    const perSkill = new Map<string, number>();
-    for (const path of paths) perSkill.set(skillOf(path), (perSkill.get(skillOf(path)) ?? 0) + 1);
-    const skills = [...perSkill].sort(([a], [b]) => a.localeCompare(b)).map(([skill, files]) => `${skill} ${files}`);
-    return `${verb} ${paths.length} ${paths.length === 1 ? "file" : "files"}: ${skills.join(", ")}`;
-  };
-  return [
-    direction("pulled", report.pulled),
-    direction("pushed", report.pushed),
-    direction("deleted", report.deletedLocally),
-  ].filter(Boolean).join("; ");
-}
-
 /**
  * `skills` is the synced list. Every other skill in the folder is local to it: never pushed, never
  * overwritten, never deleted by a sync.
  */
-export async function syncOnce(config: Config, folder: string, state: State, skills: ReadonlySet<string>): Promise<Report> {
-  const report: Report = { pulled: [], pushed: [], deletedLocally: [], rejected: [] };
+export async function syncOnce(config: Config, folder: string, state: State, skills: ReadonlySet<string>, deletions?: Map<string, number>): Promise<Report> {
+  const report = emptyReport();
   mkdirSync(folder, { recursive: true });
 
   // A skill added to the list since last cycle may have server files older than the cursor; re-read from the start.
@@ -72,7 +60,7 @@ export async function syncOnce(config: Config, folder: string, state: State, ski
   // deletion counts as an edit made now: the pull leaves these paths alone and the push deletes them.
   const deletedHere = new Set(Object.keys(state.known).filter((path) => !present.has(path)));
 
-  const ctx: Cycle = { config, folder, state, report, skills };
+  const ctx: Cycle = { config, folder, state, report, skills, ...(deletions === undefined ? {} : { deletions }) };
   await pull(ctx, deletedHere, present);
   await push(ctx, present);
   return report;
@@ -84,6 +72,21 @@ interface Cycle {
   readonly state: State;
   readonly report: Report;
   readonly skills: ReadonlySet<string>;
+  /** Filled with each synced path the service holds as deleted, and when it was deleted (`lastSyncThroughService`). */
+  readonly deletions?: Map<string, number>;
+}
+
+/**
+ * A folder's last sync through the service, before it syncs through the skills repository: every row the service holds,
+ * read from the start, so the folder ends up with the service's latest copy of every synced file. Answers each synced
+ * path the service holds as deleted, with when it was deleted, so the repository can tell a deletion from a file never
+ * there.
+ */
+export async function lastSyncThroughService(config: Config, folder: string, state: State, skills: ReadonlySet<string>): Promise<ReadonlyMap<string, number>> {
+  const deletions = new Map<string, number>();
+  state.cursor = 0;
+  await syncOnce(config, folder, state, skills, deletions);
+  return deletions;
 }
 
 /** When this file was last edited here, to the millisecond the server stores. */
@@ -115,6 +118,7 @@ async function pullPage(ctx: Cycle, files: ReadonlyArray<RemoteFile>, deletedHer
       continue;
     }
     if (!ctx.skills.has(skillOf(file.path))) continue;
+    if (file.hash === null) ctx.deletions?.set(file.path, file.editedAt);
     // Never written here: the file listing skips lock names, so a pulled one would read as deleted next cycle.
     if (file.path.split("/").some(isLock)) continue;
     // Deleted here, which is newer than anything the server has; the push sends the deletion.

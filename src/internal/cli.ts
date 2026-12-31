@@ -112,7 +112,7 @@ export const skillSync = Cli.make("skill-sync", {
   }),
 
   list: Cli.command({
-    description: "list the skills that sync, as the server holds them; needs this machine signed in",
+    description: "list the skills that sync, as the skills repository (or the server) holds them; needs this machine signed in",
     flags: {},
     *run() {
       const skills = yield* withDaemon((daemon) => daemon.listSyncedSkills());

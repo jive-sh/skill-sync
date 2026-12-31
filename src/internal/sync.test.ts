@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Config, State } from "./config";
 import { ServiceBackoff } from "./service-backoff";
-import { describeActivity, syncOnce } from "./sync";
+import { describeActivity } from "./file-sync";
+import { lastSyncThroughService, syncOnce } from "./sync";
 import type { ListFilesResponse, PutFileRequest } from "./wire";
 
 test("a cycle's activity counts files per skill and direction, never listing paths", () => {
@@ -98,6 +99,31 @@ test("a skill added to the list in one folder is in every folder of the machine 
     };
     expect(folders.map((folder) => ({ folder, content: copy(folder) })))
       .toEqual(folders.map((folder) => ({ folder, content: readFileSync(written, "utf-8") })));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a folder's last sync through the service reads every row from the start, applies it, and answers each synced deletion with when it was made", async () => {
+  const service = fileService();
+  running.push(service.server);
+  service.write({ path: "jive/deleted-long-ago.md", hash: null, editedAt: 1_000 });
+  service.write({ path: "other-skill/deleted.md", hash: null, editedAt: 2_000 });
+  // Over a page of rows, so the deletion made last is on the last page.
+  for (let file = 0; file < SERVICE_PAGE_ROWS; file++) service.write({ path: `retired-skill/example-${file}.md`, hash: null, editedAt: 1 });
+  service.write({ path: "jive/deleted-just-now.md", hash: null, editedAt: 3_000 });
+  const config: Config = { endpoint: service.endpoint, exclude: ["synced"], token: "session-token", machineKey: "machine-key", serviceBackoff: new ServiceBackoff() };
+  const home = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const folder = join(home, "claude-alex");
+    mkdirSync(join(folder, "jive"), { recursive: true });
+    writeFileSync(join(folder, "jive", "deleted-just-now.md"), "deleted on another machine\n");
+    // Caught up with the service before the last deletion, with the file still agreed.
+    const state: State = { cursor: service.head() - 1, known: { "jive/deleted-just-now.md": new Bun.CryptoHasher("sha256").update("deleted on another machine\n").digest("hex") }, skills: ["jive"] };
+    const deletions = await lastSyncThroughService(config, folder, state, new Set(["jive"]));
+    expect(Object.fromEntries(deletions)).toEqual({ "jive/deleted-long-ago.md": 1_000, "jive/deleted-just-now.md": 3_000 });
+    expect(existsSync(join(folder, "jive", "deleted-just-now.md"))).toBe(false);
+    expect(state.cursor).toBe(service.head());
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

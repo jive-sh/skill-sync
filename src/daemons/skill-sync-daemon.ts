@@ -7,8 +7,8 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { workflowDirectory, workflowReply } from "../internal/workflows";
 import { name, version } from "../../package.json";
 import {
-  CONFIG_PATH, RETIRED_MACHINE_KEY_PATH, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken, settingsProblem,
-  stateFor, type Config, type Settings,
+  CONFIG_PATH, RETIRED_MACHINE_KEY_PATH, SKILLS_REPOSITORY_CLONES, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken,
+  settingsProblem, stateFor, type Config, type Settings,
 } from "../internal/config";
 import { deleteRetiredMachineKey, readRetiredMachineKey } from "../internal/machine";
 import { jiveMachine, type JiveMachine } from "../internal/jive-daemon";
@@ -16,11 +16,14 @@ import { serve, type ControlRequest, type Reply } from "../internal/control";
 import { runWhileSettingsRefused } from "../internal/settings-refusal";
 import { describe, register } from "../internal/folders";
 import {
-  authHeaders, claimSignInRequest, describeNoSession, fetchServer, isServiceWait, openSignInRequest, refused, ServiceRefused, SessionEnded, signInClaimSignature,
+  authHeaders, claimSignInRequest, describeNoSession, fetchServer, isServiceWait, openSignInRequest, ServiceRefused, SessionEnded, signInClaimSignature,
   SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService, type SessionStartFailure,
 } from "../internal/server";
 import { describeWait, ServiceBackoff } from "../internal/service-backoff";
-import { describeActivity, isQuiet, syncOnce, type Report } from "../internal/sync";
+import { describeActivity, isQuiet, type FileSync, type Report } from "../internal/file-sync";
+import { lastSyncThroughService, serviceFileSync } from "../internal/sync";
+import { checkedAddress, GitSkillsRepository, repositoryRemote, sshCommandFor } from "../internal/git-sync";
+import { readSkillsRepository, reportSkillsRepositoryHead } from "../internal/skills-repository";
 import { watchSyncedFiles } from "../internal/synced-files-watch";
 import { checkSkillToAdd } from "../internal/skill-check";
 import { writeGlobalInstructions } from "../internal/global-instructions";
@@ -47,8 +50,8 @@ import { slackTokenFile } from "../internal/slack/app";
 import { discordBotOf, saveBotToken } from "../internal/discord/bot";
 import { botTokenFile } from "../internal/discord/token-file";
 import {
-  DAEMON_VERSION_HEADER, isMachineId, type AddSkillResponse, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
-  type ListSkillsResponse, type Refinement, type SlackTokens,
+  DAEMON_VERSION_HEADER, isMachineId, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
+  type Refinement, type SlackTokens,
 } from "../internal/wire";
 
 /**
@@ -405,17 +408,11 @@ function setRefinementLimit(change: Extract<HubToDaemon, { type: "setLimit" }>):
   );
 }
 
-/** The synced list, for the workflow's install guard: the same request `skill-sync list` makes, from this process. */
+/** The synced list, for the workflow's install guard: the same answer `skill-sync list` gives, from this process. */
 async function syncedSkills(): Promise<ReadonlyArray<ListedSkill>> {
   const config = session;
   if (config === undefined) throw new Error(signedOutMessage());
-  return await fetchSyncedSkills(config);
-}
-
-async function fetchSyncedSkills(config: Config): Promise<ReadonlyArray<ListedSkill>> {
-  const response = await fetchServer(config, "/skills");
-  if (!response.ok) throw await refused({ route: "GET /skills", response });
-  return (await response.json() as ListSkillsResponse).skills;
+  return await (await currentFileSync(config)).listSkills();
 }
 
 /** Hands a feedback item to the workflow, for `skill-sync feedback`. */
@@ -656,6 +653,57 @@ function changeFlag(input: unknown, reply: Reply): void {
 
 // ── Sync cycles ─────────────────────────────────────────────────────────────────────────────────────
 
+/** The daemon's clone of the skills repository the service names, kept across cycles; replaced if the service names another. */
+let skillsRepository: { readonly key: string; readonly repository: GitSkillsRepository } | undefined;
+
+/**
+ * How files sync now: through the GitHub repository the service names (`GET /skills-repository`), with git over
+ * `jive org <organization> ssh`, or, while it names none, through the service's file routes. Asked once per cycle, so a
+ * service release that names a repository moves every folder to it at its next cycle.
+ */
+async function currentFileSync(config: Config): Promise<FileSync> {
+  const maybeState = await readSkillsRepository(config);
+  if (Option.isNone(maybeState)) return serviceFileSync(config);
+  const state = maybeState.value;
+  const maybeAddress = checkedAddress(state);
+  if (Option.isNone(maybeAddress)) {
+    throw new Error(`the service names ${JSON.stringify(state.repository)} in organization ${JSON.stringify(state.organization)} as the skills repository, which is not a GitHub repository and a Jive organization`);
+  }
+  const address = maybeAddress.value;
+  const key = `${address.organization} ${address.repository}`;
+  if (skillsRepository?.key !== key) {
+    skillsRepository = {
+      key,
+      repository: new GitSkillsRepository({
+        remote: repositoryRemote(address),
+        clone: join(SKILLS_REPOSITORY_CLONES, ...address.repository.split("/")),
+        name: address.repository,
+        git: findCommand({ name: "git", home: homedir() }) ?? "git",
+        sshCommand: sshCommandFor({ jive: findCommand({ name: "jive", home: homedir() }) ?? "jive", organization: address.organization }),
+        exclude: config.exclude,
+        machineId: () => machineId ?? hostname(),
+        now: Date.now,
+      }),
+    };
+  }
+  return skillsRepository.repository.fileSync({
+    tracked: {
+      maybeHead: Option.fromNullOr(state.head?.sha ?? null),
+      // A service that cannot be told only delays the other daemons until their next fetch, so it never fails a sync.
+      report: async ({ from, to }) => {
+        try {
+          const reported = await reportSkillsRepositoryHead(config, { from: Option.getOrNull(from), to });
+          return Option.fromNullOr(reported.head?.sha ?? null);
+        } catch (cause) {
+          console.error(`could not tell the service the skills repository is at ${to}: ${describeError(cause)}`);
+          return from;
+        }
+      },
+    },
+    lastServiceSync: ({ folder, state, serviceList }) => lastSyncThroughService(config, folder, state, serviceList),
+  });
+}
+
 let running = false;
 let cycleQueued = false;
 let serviceWaitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -680,11 +728,13 @@ async function runCycle(): Promise<void> {
   if (waitingForService()) return;
   running = true;
   try {
+    const fileSync = await currentFileSync(current()).catch((cause: unknown) => cause instanceof Error ? cause : new Error(String(cause)));
     // Folders sync one after another against the same server, so a change pushed from one folder is
     // pulled into the others on the follow-up pass this triggers.
     for (const [folder, skills] of [...prefs]) {
       try {
-        const result = await syncOnce(current(), folder, stateFor(states, folder), skills);
+        if (fileSync instanceof Error) throw fileSync;
+        const result = await fileSync.syncFolder({ folder, state: stateFor(states, folder), serviceList: skills });
         saveStates(states);
         log(folder, result);
         if (result.rejected.length > 0) report(folder, "attention", result.rejected.join("; "), describeActivity(result) || undefined);
@@ -995,14 +1045,13 @@ function login(reply: Reply, requestedId: string | null): void {
 
 const describeError = (cause: unknown): string => cause instanceof Error ? cause.message : String(cause);
 
-/** The synced list, from the server: the CLI has no token to ask with, so it asks this daemon. */
+/** The synced list, from the skills repository or the service: the CLI has no token to ask with, so it asks this daemon. */
 function list(reply: Reply): void {
-  const config = session;
-  if (config === undefined) {
+  if (session === undefined) {
     reply.send({ type: "error", message: signedOutMessage() });
     return;
   }
-  fetchSyncedSkills(config)
+  syncedSkills()
     .then((skills) => reply.send({ type: "list", skills }))
     .catch((cause: unknown) => {
       if (endRefusedSession(cause)) {
@@ -1023,10 +1072,10 @@ async function addToSyncedList(skill: string): Promise<{ readonly added: boolean
   if (config === undefined) throw new Error(signedOutMessage());
   const check = checkSkillToAdd({ skill, folders: detectFolders(), exclude: config.exclude });
   if (!check.ok) throw new SkillRefused(check.reason);
-  const response = await fetchServer(config, `/skills/${encodeURIComponent(skill)}`, { method: "PUT" });
-  if (!response.ok) throw await refused({ route: `PUT /skills/${skill}`, response });
-  const { added } = await response.json() as AddSkillResponse;
-  return { added, folders: check.folders, syncingFolders: check.folders.filter((folder) => prefs.has(folder)) };
+  const syncingFolders = check.folders.filter((folder) => prefs.has(folder));
+  // Through the skills repository, the skill's files are committed from a folder that holds it, one that syncs first.
+  const { added } = await (await currentFileSync(config)).addSkill({ skill, folder: syncingFolders[0] ?? check.folders[0]! });
+  return { added, folders: check.folders, syncingFolders };
 }
 
 /** A skill `checkSkillToAdd` refused, with its reason as the message. */
@@ -1114,8 +1163,8 @@ startSkillRefinement({
   claudeCommand: findCommand({ name: "claude", home: homedir(), also: [join(homedir(), ".claude", "local", "claude")] }),
   syncedSkills,
   addToSynced: async (skill) => { await addToSyncedList(skill); },
-  // The names the server last sent for this machine's folders; every folder syncs the same list.
-  syncedNames: () => (prefs.size === 0 ? null : new Set([...prefs.values()].flatMap((skills) => [...skills]))),
+  // The names this machine's folders synced last cycle, through the repository or the service; every folder syncs the same list.
+  syncedNames: () => (prefs.size === 0 ? null : new Set([...prefs.keys()].flatMap((folder) => states[folder]?.skills ?? [...prefs.get(folder) ?? []]))),
   onState: (state) => {
     refinement = state;
     reportWorkflows();

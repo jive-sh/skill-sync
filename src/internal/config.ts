@@ -38,6 +38,12 @@ export const CONTROL_SOCKET = process.platform === "win32"
   ? `\\\\.\\pipe\\jive-skill-sync-${userInfo().username}`
   : join(JIVE_HOME, "skill-sync.sock");
 
+/**
+ * Where the daemon keeps its clone of the skills repository the service names, one folder per `<owner>/<name>`: outside
+ * every skills folder, so the clone is never itself synced.
+ */
+export const SKILLS_REPOSITORY_CLONES = join(JIVE_HOME, "skill-sync-repositories");
+
 /** Managed by Claude's own cloud sync; see `Settings.exclude`. */
 const DEFAULT_EXCLUDE = ["synced"] as const;
 
@@ -84,6 +90,20 @@ export interface State {
   known: Record<string, string>;
   /** The synced list as of last cycle, to notice a skill being added to it. */
   skills?: string[];
+  /**
+   * Set once the folder syncs through a skills repository (`gitFileSync`): which one, and the hash this folder last agreed
+   * with it on, per relative path. Kept apart from `known`, which is what it agreed with the service on: a folder that has
+   * never synced through the repository has agreed nothing with it, so nothing in it reads as deleted there.
+   */
+  repository?: {
+    readonly name: string;
+    known: Record<string, string>;
+    /**
+     * Each synced path the service held as deleted when the folder moved to the repository, with when (milliseconds):
+     * the folder's first sync through the repository settles each as a deletion made then, and forgets them.
+     */
+    deletedOnService?: Record<string, number>;
+  };
 }
 
 /** Every folder's `State`, keyed by the folder's absolute path. */

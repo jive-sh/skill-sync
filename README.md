@@ -8,7 +8,7 @@ A daemon finds each agent home on the machine (Claude's `~/.claude` and every `~
 either `~/.agents` or `~/.codex` exists, and Antigravity's `~/.gemini/config`, counted as soon as `~/.gemini`
 exists; anything named `*.lock` is
 another program's lock and is ignored, as a home and as a file or folder inside a skills folder) and syncs the `skills`
-folder in each through a Cloudflare Worker: file index in D1, contents in R2 addressed by hash. `skill-sync login` asks the daemon to sign in and prints a
+folder in each through one GitHub repository, with git, while the service names one ([Syncing through the skills repository](#syncing-through-the-skills-repository)); otherwise through the service, a Cloudflare Worker: file index in D1, contents in R2 addressed by hash. `skill-sync login` asks the daemon to sign in and prints a
 `skill-sync.jive.sh` page, opening it in your browser when the machine has one. You approve there with your
 jive.sh passkey (from any passkey manager, such as Google Password Manager), on that computer or any other,
 such as your phone, so a server with no browser signs in the same way. The daemon then collects a per-machine
@@ -20,8 +20,8 @@ token.
 skill-sync login     sign this machine in with your passkey; the daemon starts syncing (--id <id>, required the first time, names it)
 skill-sync logout    revoke this machine's token and stop syncing
 skill-sync google-login --account <email> --client-file <path>  sign the Docs watch in separately on this computer
-skill-sync list      list the skills that sync, as the server holds them (needs a sign-in)
-skill-sync add <skill>  put a skill on the synced list, as ticking it on the dashboard does
+skill-sync list      list the skills that sync, as the skills repository (or the server) holds them (needs a sign-in)
+skill-sync add <skill>  put a skill on the synced list: commit it to the skills repository (or tick it, as the dashboard does)
 skill-sync show <skill> print a synced skill's description and where its copies are on this machine
 skill-sync feedback <slug> <file>  hand one feedback item to this machine's skill refinement workflow
 skill-sync retract <item>          retract one feedback item handed over by mistake, by the id feedback printed
@@ -123,7 +123,8 @@ refused, with the reason, unless:
 - the name is lowercase letters and digits in hyphen-joined words, at most 64 characters.
 
 The skill's files upload from the folders holding it that are ticked on the dashboard; if none is, the
-command says so.
+command says so. Through the skills repository, `add` commits the skill's files from a ticked folder holding it (else
+the first folder holding it) and pushes, and every machine then pulls it.
 
 The daemon registers itself to start at login when the package is installed. It also keeps skill-sync up
 to date: every 5 minutes it asks the package manager that installed it (bun, pnpm, yarn or npm, with that
@@ -291,10 +292,15 @@ counts as an edit made when the daemon noticed it.
 Edit times come from each machine's clock, so a machine whose clock is far off can win or lose against
 edits it should not.
 
+Through the skills repository the rule is the same, with two differences. A file's edit time there is the author date
+of the last commit that touched it, which git keeps to the second, so times compare to the second and a tie keeps the
+repository's version. And the losing edit is set aside after all: it is committed, then the winning version is committed
+back over it, so it stays in the repository's history.
+
 ## When a folder syncs
 
 The daemon syncs every ticked folder a second after a file the sync uploads changes in one of them, when the service
-says another machine changed something, and every 5 minutes (every 30 seconds while its connection to the service is
+says another machine changed something (or, through the skills repository, that its latest commit moved), and every 5 minutes (every 30 seconds while its connection to the service is
 down). A change to a path the sync never uploads (a name starting with a dot, such as skill refinement's `.local/`, a
 `*.lock`, or Claude's own `synced/` folder) starts no sync.
 
@@ -311,6 +317,60 @@ gives (at most 300 characters, never the whole page) and how long the next reque
 ```
 /Users/alex/.agents/skills: sync failed: GET /files?since=5427: HTTP 429 (This website has been temporarily rate limited | skill-sync.jive.sh | Cloudflare); refusal 1 in a row, so the next request to the service waits 30 s, until 2026-12-25T16:24:30.000Z
 ```
+
+## Syncing through the skills repository
+
+When the service names a GitHub repository (`GET /skills-repository`; it names `ozyman42/skills`), files sync through
+it with git and never through the service's file routes or its object storage. The daemon asks before every cycle, so
+it moves the moment the service names one, and keeps syncing through the service while it names none. Nothing is
+configured on the machine.
+
+The repository's top-level folders holding a `SKILL.md` are the synced skills, as the skill refinement workflow reads
+and writes them: a skill the workflow creates there arrives in every folder, and one it deletes is deleted from every
+folder. A skill in a folder but not in the repository is that folder's own and is never touched. The dashboard's ticks
+on the synced list no longer change what syncs; `skill-sync add` commits a skill instead.
+
+The daemon keeps one clone in `~/.jive/skill-sync-repositories/<owner>/<name>`, outside every skills folder. Each sync of
+a folder:
+
+1. The folder's first sync through the repository syncs it through the service one last time, reading every row the
+   service holds, so it holds the service's latest copy of every synced file and knows which synced files the service
+   holds as deleted, and when. If that fails (the service at its daily limit), the folder stays on the service and tries
+   again at its next sync.
+2. Fetches, unless the clone already holds the latest commit the service tracks and fetched less than 4 minutes ago, and
+   puts the clone on the repository's default branch.
+3. Commits each file edited in the folder since it last agreed with the repository, as this machine (the author is the
+   machine's ID), with the file's modification time as the author date. A deletion is committed as one made now. When
+   the repository's version of the same file is the later edit, it is committed back on top
+   ([The latest edit wins](#the-latest-edit-wins)). A folder's first sync has agreed nothing yet, so a file the
+   repository holds identically is left as it is, and every other file is settled by the same rule. A file the folder
+   lacks because the service holds it as deleted counts as deleted when the service recorded it: a machine still on the
+   service that deletes a file while the others move over deletes it from the repository too, unless the repository's
+   copy was edited later.
+4. Pushes. A push refused because the repository moved goes back to step 2, up to three times.
+5. Writes the repository's synced files into the folder and deletes the ones it no longer has. A file edited while
+   the sync ran is left for the next sync.
+6. Tells the service the commit it fetched or pushed, when the service tracks an older one. The service then tells every
+   daemon, and each fetches. A commit nobody reported, such as the workflow's, is found within 5 minutes, since every
+   daemon fetches at each 5-minute poll.
+
+The first folder to sync through a repository that holds no skill seeds it: after its last sync through the service,
+it commits every skill on the service's synced list. Two machines seeding at once settle as any two edits do.
+
+Git reaches GitHub over SSH through `jive org <organization> ssh`, with the organization the service names, which the
+clone names as its `core.sshCommand`. The daemon creates and stores no credential: Jive signs for the organization, so
+the machine needs a Jive sign-in that reaches that organization. The daemon's commits are not signed. When a fetch or a
+push fails, the sync fails with one line naming the cause, writes nothing to the folder, and runs again on the next
+trigger:
+
+```
+/Users/alex/.agents/skills: sync failed: git fetch failed: <the line jive printed>
+```
+
+Never committed: `autonomous-skill-refinement/typesafe-api-key`, which holds a credential. It is never listed, committed
+or pushed (a push whose commits carry it is refused, whoever made them), and the repository's copy, if one ever appears,
+is never written into a folder. Nor are names starting with a dot (every `.local/`), `*.lock` and the top-level names in
+`exclude`, the files the service is never sent either. Those files stay each folder's own.
 
 ## Account usage
 
@@ -476,7 +536,8 @@ run history and files on this machine.
 - **The platform's own workflow beside it:** the daemon also runs workflow-platform's Retention every hour, first 5
   minutes after it starts. It deletes a finished run's step records once they are 7 days old and none of their step's
   newest 10,000 runs, so a machine's refinement history is kept whole until it passes 10,000 runs.
-- **Which skills it reads:** only those on the synced list, as the server last sent it to the daemon. A skills folder
+- **Which skills it reads:** only those on the synced list, as the folders last synced it (the skills repository's
+  skills, or the list the server sent). A skills folder
   can also hold skills that never sync (a workplace's own); they are never classified into or changed.
 - **The action judge's verdicts:** a verdict that is not the JSON asked for (a key left out) goes back to the Opus judge
   once, with what was wrong and every key it needs; one still wrong fails Judge as before, never read as a pass.

@@ -519,7 +519,8 @@ test('a fresh skill copy starts its legacy intake when managed proxy is unavaila
     'import { startSkillRefinement } from ' + service + ';',
     'await startSkillRefinement({',
     "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: 'unused', syncedSkills: async () => [],",
-    "  managed: { signal: new AbortController().signal, connect: async () => { throw new Error('no proxy'); },",
+    "  managed: { signal: new AbortController().signal, awaitAnswer: async () => ({ _tag: 'Failed', reason: 'no proxy' }), renewReport: async () => { throw new Error('no proxy'); },",
+    "    connect: async () => { throw new Error('no proxy'); },",
     "    workOnce: async () => { throw new Error('no connection'); } },",
     '  onState: async state => {',
     "    if ('notRunning' in state) throw new Error(state.notRunning);",
@@ -580,6 +581,9 @@ test("each managed turn that takes a step logs one line with its step, run, item
     'await startSkillRefinement({',
     "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: " + JSON.stringify(claude) + ', syncedSkills: async () => [],',
     '  managed: { signal: new AbortController().signal,',
+    // Every wait ends at once with a new task, so the turns follow one another as they did before the live wait.
+    "    awaitAnswer: (() => { let next = 0; return async () => ({ _tag: 'Answer', valueJson: JSON.stringify([{ workflow: 'skillRefinement', step: 'draft', heads: ['f' + next++] }]) }); })(),",
+    "    renewReport: async () => { throw new Error('the fixture renews no report'); },",
     "    connect: async () => ({ deployment: new URL('https://jive-daemon-proxy.invalid/?token=deployment-secret'), request: fetch, sendHttp: async () => new Response('{}') }),",
     '    workOnce: async (input) => {',
     '      const turn = turns.shift();',
@@ -645,6 +649,9 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     'await startSkillRefinement({',
     "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: " + JSON.stringify(claude) + ', syncedSkills: async () => [],',
     '  managed: { signal: new AbortController().signal,',
+    // Every wait ends at once with a new task, so the turns follow one another as they did before the live wait.
+    "    awaitAnswer: (() => { let next = 0; return async () => ({ _tag: 'Answer', valueJson: JSON.stringify([{ workflow: 'skillRefinement', step: 'draft', heads: ['f' + next++] }]) }); })(),",
+    "    renewReport: async () => { throw new Error('the fixture renews no report'); },",
     "    connect: async () => ({ deployment: new URL('https://jive-daemon-proxy.invalid/'), request: fetch, sendHttp: async () => new Response('{}') }),",
     // As the bundled runner's steps call the writer they are handed: twice, the second while the first account's limit holds.
     '    workOnce: async ({ writer }) => {',
@@ -709,3 +716,51 @@ test.each([
     rmSync(home, { recursive: true, force: true });
   }
 }, 20_000);
+
+test.skipIf(process.platform === 'win32')('a waiting machine watches the steps its take asks for, and renews the model report its take sends', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'skill-sync-wait-'));
+  const jive = join(home, '.jive');
+  mkdirSync(jive);
+  const asked: Array<WorkerCall> = [];
+  const { seen, server } = await startProxyingDaemon(jive, (call) => {
+    asked.push(call);
+    const value = call.path === 'workers:budgets' ? [{ workflow: skillRefinement.name, budgets: { agents: 1, cpu: 1 } }]
+      : call.path === 'workers:reportModels' ? { renewInMs: 120_000 } : null;
+    return { status: 200, bodyJson: JSON.stringify({ status: 'success', value, logLines: [] }) };
+  });
+  try {
+    const worker = managedDaemon({ home, machineId: () => 'fixture-machine', serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const connection = await worker.connect();
+    const config = turnConfig(home);
+    const writers = refinementWriters({
+      subscriptions: config.subscriptions, home, scratch: home, claudeCommand: undefined,
+      open: ({ setting, tool }) => ({
+        provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
+        async available() { return { available: true, planCode: 'max', windows: [{ window: 'Weekly', remainingPercent: 40, resetsAt: 1_900_000_000_000 }] }; },
+        *write() { throw new Error('the fixture writes nothing'); },
+      }),
+    });
+    const models = refinementModels(config, writers);
+    await worker.workOnce({
+      deployment: connection.deployment, request: connection.request,
+      filesForRun: () => { throw new Error('the fixture has no claimed run'); },
+      config, modelOffers: models.modelOffers, writer: unusedWriter,
+    });
+    const take = asked.find(call => call.path === 'workers:take');
+    expect(take).toBeDefined();
+    // Renewed while it waits, the report is the one the take sent: the same versions and offers.
+    expect(await worker.renewReport(models.modelOffers)).toEqual(Option.some(120_000));
+    expect(asked.find(call => call.path === 'workers:reportModels')?.args).toEqual({
+      packageVersions: take?.args['packageVersions'], modelOffers: take?.args['modelOffers'],
+    });
+    // This fake jive-daemon holds no live wait, as one older than 0.48.0 doesn't: the worker then asks on a timer.
+    expect(await worker.awaitAnswer({ maybeSkipJson: Option.none(), waitSeconds: 600, signal: new AbortController().signal }))
+      .toEqual({ _tag: 'Unsupported', reason: 'the live wait was refused: unexpected AwaitOrganizationWorkerQuery' });
+    const wait = seen.find(request => request['_tag'] === 'AwaitOrganizationWorkerQuery');
+    expect(wait).toMatchObject({ organization: 'jive-sh', path: 'workers:waiting', waitSeconds: 600 });
+    expect(JSON.parse(String(wait?.['argsJson']))).toEqual({ steps: take?.args['steps'] });
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    rmSync(home, { recursive: true, force: true });
+  }
+});

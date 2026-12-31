@@ -1,6 +1,7 @@
 import { describeFailure } from '@jive-sh/workflow-platform';
 import { Option } from 'effect';
 import type { FeedbackToSend } from './feedback/outbox';
+import type { FinishedTurn } from './managed-wait';
 
 type SendFeedback = (item: FeedbackToSend) => Promise<{ readonly task: string }>;
 
@@ -45,7 +46,11 @@ export const describeManagedFailure = (error: unknown): string => {
 
 export const runManagedWorker = async (input: {
   readonly signal: AbortSignal;
-  readonly wait: (signal: AbortSignal) => Promise<void>;
+  /**
+   * Waits for the next turn, after one that delivered nothing: `turn` says whether a call failed and whether it took a
+   * step, since a live wait sees whether another task waits once a step ends.
+   */
+  readonly wait: (signal: AbortSignal, turn: FinishedTurn) => Promise<void>;
   readonly connect: () => Promise<ManagedConnection>;
   readonly deliverNext: (send: SendFeedback) => Promise<boolean>;
   readonly onUnavailable: (operation: ManagedOperation) => void;
@@ -76,7 +81,7 @@ export const runManagedWorker = async (input: {
       connection = await input.connect();
     } catch (error) {
       failed('connection', error);
-      if (!input.signal.aborted) await input.wait(input.signal);
+      if (!input.signal.aborted) await input.wait(input.signal, { failed: true, worked: false });
       continue;
     }
     succeeded('connection');
@@ -84,11 +89,13 @@ export const runManagedWorker = async (input: {
 
     // Give queued managed work a turn even when an intake item is still waiting for its receipt.
     let sent = false;
+    let turnFailed = false;
     try {
       sent = await input.deliverNext(connection.sendFeedback);
       succeeded('feedback');
     } catch (error) {
       failed('feedback', error);
+      turnFailed = true;
     }
     if (input.signal.aborted) return;
 
@@ -98,7 +105,8 @@ export const runManagedWorker = async (input: {
       succeeded('work');
     } catch (error) {
       failed('work', error);
+      turnFailed = true;
     }
-    if (!input.signal.aborted && !sent && !worked) await input.wait(input.signal);
+    if (!input.signal.aborted && !sent) await input.wait(input.signal, { failed: turnFailed, worked });
   }
 };

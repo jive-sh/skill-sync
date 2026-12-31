@@ -1,6 +1,7 @@
-import { Option } from 'effect';
+import { Option, Schema } from 'effect';
 import { askJiveDaemon, RUN_JIVE_UPGRADE, type JiveDaemonAnswer } from '../jive-daemon';
 import { whyNotAFunctionResult } from './managed-deployment-fetch';
+import type { AwaitLiveAnswer } from './managed-wait';
 
 export class WorkerProxyRefused extends Error {}
 export const refusedStatus = (status: number) => status >= 400 && status < 500 && status !== 408 && status !== 429;
@@ -165,6 +166,74 @@ export const makeJiveDaemonSiteSender = (home: string, organization = ORGANIZATI
  * Verifies local `jive-daemon` is reachable and signed in, then returns proxy transports for Convex worker RPCs and
  * worker HTTP routes.
  */
+/** How much longer than its wait skill-sync gives jive-daemon to answer a live wait. */
+const LIVE_WAIT_GRACE_SECONDS = 30;
+/** The steps of a live wait's answer are few: its size is bounded by the steps a worker serves. */
+const LIVE_WAIT_MAX_CHARACTERS = 1024 * 1024;
+const JIVE_DAEMON_UNREADABLE = 'the daemon could not read that request';
+
+/**
+ * One wait on the organization's live `workers:waiting` query for `steps`, held by jive-daemon
+ * (`AwaitOrganizationWorkerQuery`): skill-sync never sees the session it is watched with. A jive-daemon too old to hold
+ * one, or a refusal (an organization without the query), is `Unsupported`; a daemon that couldn't be asked is `Failed`.
+ */
+export const makeJiveDaemonLiveWait = (
+  home: string,
+  steps: ReadonlyArray<{ readonly workflow: string; readonly step: string }>,
+  organization = ORGANIZATION,
+): AwaitLiveAnswer => async ({ maybeSkipJson, waitSeconds, signal }) => {
+  let answer: Awaited<ReturnType<typeof askJiveDaemon>>;
+  try {
+    answer = await askJiveDaemon({
+      home,
+      request: {
+        _tag: 'AwaitOrganizationWorkerQuery', organization, path: 'workers:waiting', argsJson: JSON.stringify({ steps }),
+        ...(Option.isSome(maybeSkipJson) ? { skipJson: maybeSkipJson.value } : {}), waitSeconds,
+      },
+      what: 'the live wait for managed work',
+      timeoutSeconds: waitSeconds + LIVE_WAIT_GRACE_SECONDS,
+      maxCharacters: LIVE_WAIT_MAX_CHARACTERS,
+      signal,
+    });
+  } catch (error) {
+    return { _tag: 'Failed', reason: error instanceof Error ? error.message : 'jive-daemon could not be asked' };
+  }
+  const response = answer.response;
+  if (answer.requestId === '' || (response?._tag === 'Refused' && response['reason'] === JIVE_DAEMON_UNREADABLE)) {
+    return { _tag: 'Unsupported', reason: `jive-daemon can't wait for tasks live; ${RUN_JIVE_UPGRADE}` };
+  }
+  if (answer.requestId !== answer.sentId) return { _tag: 'Failed', reason: 'jive-daemon answered another request' };
+  if (response?._tag === 'WorkerQueryAnswer' && typeof response['valueJson'] === 'string') return { _tag: 'Answer', valueJson: response['valueJson'] };
+  if (response?._tag === 'WorkerQueryWaitEnded') return { _tag: 'Ended' };
+  if (response?._tag === 'Refused' && typeof response['reason'] === 'string') return { _tag: 'Unsupported', reason: `the live wait was refused: ${response['reason']}` };
+  if (response?._tag === 'Failed' && typeof response['message'] === 'string') return { _tag: 'Failed', reason: response['message'] };
+  return { _tag: 'Failed', reason: 'jive-daemon gave no answer to the live wait' };
+};
+
+const RenewedReport = Schema.fromJsonString(Schema.Struct({
+  status: Schema.Literal('success'), value: Schema.Struct({ renewInMs: Schema.Finite }),
+}));
+const decodeRenewedReport = Schema.decodeUnknownOption(RenewedReport);
+
+/**
+ * Renews this machine's model report while it waits (`workers:reportModels`), through jive-daemon, as `take` would
+ * report it. Answers how soon the organization wants it renewed again, or none when the report was refused, as by an
+ * organization or jive-daemon that doesn't keep reports between takes.
+ */
+export const makeJiveDaemonModelReport = (home: string, organization = ORGANIZATION) => {
+  const request = makeJiveDaemonConvexFetch(home, organization);
+  return async (report: { readonly packageVersions: Readonly<Record<string, string>>; readonly modelOffers: ReadonlyArray<object> }) => {
+    try {
+      const response = await request(new URL('/api/mutation', PROXY_DEPLOYMENT_URL), {
+        method: 'POST', body: JSON.stringify({ path: 'workers:reportModels', args: [report] }),
+      });
+      return Option.map(decodeRenewedReport(await response.text()), ({ value }) => value.renewInMs);
+    } catch {
+      return Option.none<number>();
+    }
+  };
+};
+
 export const managedWorkerProxy = async (home: string, organization = ORGANIZATION) => {
   const sessionAnswer = await askJiveDaemon({
     home,

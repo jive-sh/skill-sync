@@ -1,10 +1,12 @@
-import { Option } from 'effect';
+import { Effect, Option } from 'effect';
 import { join } from 'node:path';
 import { classifierBinding, classifierConnector } from './model-bindings';
-import { managedWorkerProxy } from './managed-worker-credentials';
+import { makeJiveDaemonLiveWait, makeJiveDaemonModelReport, managedWorkerProxy } from './managed-worker-credentials';
+import { servedSteps } from './managed-wait';
 import { ManagedUsageReports } from './managed-usage';
 import type { ServiceBackoff } from '../service-backoff';
-import type { runManagedTurn } from 'skill-sync-managed-runtime';
+import { refinementVersion, workflows, type runManagedTurn } from 'skill-sync-managed-runtime';
+import { computeResourcesOf } from 'skill-sync-managed-runtime/activity';
 import type { startSkillRefinement } from './service';
 
 type Managed = NonNullable<Parameters<typeof startSkillRefinement>[0]['managed']>;
@@ -29,8 +31,21 @@ export const managedDaemon = ({ home, organization, machineId, serviceBackoff, s
 }): Managed => {
   // A literal import lets the executable bundle the managed runtime before it is needed.
   let run: typeof runManagedTurn | undefined;
+  const report = makeJiveDaemonModelReport(home, organization);
+  const steps = servedSteps({ workflows, computeStepsOf: (graph) => computeResourcesOf(graph).flatMap((resource) => resource.steps) });
   return {
     signal,
+    awaitAnswer: makeJiveDaemonLiveWait(home, steps, organization),
+    // Reported as a take reports them: each workflow at the package's version, with this machine's offers for it.
+    renewReport: async (modelOffers) => {
+      try {
+        const offers = await Promise.all(workflows.map(async (workflow) =>
+          (await Effect.runPromise(Effect.gen(() => modelOffers(workflow)))).map((offer) => ({ ...offer, workflow: workflow.name }))));
+        return await report({ packageVersions: Object.fromEntries(workflows.map(({ name }) => [name, refinementVersion])), modelOffers: offers.flat() });
+      } catch {
+        return Option.none();
+      }
+    },
     connect: async () => {
       const proxy = await managedWorkerProxy(home, organization);
       run ??= (await import('skill-sync-managed-runtime')).runManagedTurn;

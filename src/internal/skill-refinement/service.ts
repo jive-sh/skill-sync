@@ -33,6 +33,7 @@ import type { ManagedUsage } from './managed-usage';
 import type { OrganizationSiteSender } from './managed-worker-credentials';
 import { managedWriter, type ManagedWriter } from './managed-writer';
 import { describeManagedFailure, runManagedWorker, type ManagedOperation } from './managed-worker-loop';
+import { FALLBACK_FOR_MS, makeManagedWaiter, SYSTEM_CLOCK, Wakes, type AwaitLiveAnswer } from './managed-wait';
 import { describeManagedStep, type ManagedTurn } from './managed-step-log';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
@@ -244,7 +245,7 @@ const thinnedView = <View extends { readonly queueHistory: ReadonlyArray<{ reado
   ({ ...view, queueHistory: thinQueueHistory(view.queueHistory, { budgetBytes: QUEUE_HISTORY_BUDGET_BYTES, firstSlotSeconds: 60 }) });
 /** A runner whose heartbeat is older than this is gone, whatever its process does now. */
 const RUNNER_HEARTBEAT_STALE_MS = 60_000;
-/** How long the managed worker waits after a failed connect, and after a turn with nothing to send or work on. */
+/** How long the managed worker waits after a call failed, and between its turns where it can't wait for tasks live (`managed-wait.ts`). */
 const MANAGED_WORKER_WAIT_SECONDS = 5;
 /** Each managed worker operation's log wording: what failed, what the worker does next, and what ends the failure. */
 const MANAGED_WORKER_LOG: Record<ManagedOperation, { readonly failed: string; readonly next: string; readonly recovered: string }> = {
@@ -338,6 +339,10 @@ export const startSkillRefinement = async (input: {
       readonly modelOffers: ReturnType<typeof refinementModels>['modelOffers'];
       readonly usage?: ManagedUsage;
     }) => Promise<ManagedTurn>;
+    /** One wait on the organization's live answer for the steps this machine serves (`managed-wait.ts`). */
+    readonly awaitAnswer: AwaitLiveAnswer;
+    /** Renews this machine's model report with what `modelOffers` reads now, answering how soon to renew it again. */
+    readonly renewReport: (modelOffers: ReturnType<typeof refinementModels>['modelOffers']) => Promise<Option.Option<number>>;
   };
 }): Promise<void> => {
   const copy = locateSkillCopy({ home: input.home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
@@ -372,6 +377,8 @@ export const startSkillRefinement = async (input: {
   const cutOver = async () => outbox !== undefined && await Effect.runPromise(outbox.cutOver());
   const service = makeService(config, liveModules(config, input, writers), cutOver, writers);
   let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
+  /** What ends the managed worker's wait at once: a feedback item queued for it, a limit changed. */
+  const managedWakes = new Wakes();
   let reporting = new AbortController();
   console.log(`[skill refinement] Jev ${classifierBinding(config) ? 'configured' : 'unavailable'}, writers: ${service.models.writer}`);
   for (const { entry, reason } of writers.unbound) console.log(`[skill refinement] ${entry} is not bound to a writer: ${reason}`);
@@ -382,9 +389,23 @@ export const startSkillRefinement = async (input: {
   await service.runtime.runPromise(Effect.void);
   if (input.managed !== undefined && outbox !== undefined) {
     const managed = input.managed;
+    // Between turns with nothing to do, the worker waits on the organization's live answer instead of asking every 5 seconds.
+    const waiter = makeManagedWaiter({
+      awaitAnswer: managed.awaitAnswer,
+      // A machine its own limits pause offers nothing, as it takes nothing.
+      renewReport: async () => workerEnabled(await Effect.runPromise(service.platform.storage.budgets.limitsOf(WORKFLOW)))
+        ? managed.renewReport(service.models.modelOffers)
+        : Option.none(),
+      wakes: managedWakes,
+      failedWaitMs: MANAGED_WORKER_WAIT_SECONDS * 1000,
+      clock: SYSTEM_CLOCK,
+      onFallback: (reason) => {
+        console.log(`[skill refinement] the managed worker can't wait for tasks live: ${reason}; it asks for work every ${MANAGED_WORKER_WAIT_SECONDS} seconds and tries waiting live again in ${FALLBACK_FOR_MS / 60_000} minutes`);
+      },
+    });
     void runManagedWorker({
       signal: managed.signal,
-      wait: async () => { await Bun.sleep(MANAGED_WORKER_WAIT_SECONDS * 1000); },
+      wait: (signal, turn) => waiter.wait(signal, turn),
       deliverNext: (send) => Effect.runPromise(outbox.deliverNext(send)),
       connect: async () => {
         const connection = await managed.connect();
@@ -472,6 +493,8 @@ export const startSkillRefinement = async (input: {
     if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
     const item = itemId({ arrived, slug });
     await Effect.runPromise(destination.enqueue({ item, text }));
+    // Sent on the worker's next turn, which starts now rather than when its wait would end.
+    managedWakes.wake();
     return item;
   };
   const retractFeedbackItem: SkillRefinementRunner['retractFeedback'] = ({ item, by }) => Effect.runPromise(Effect.catchTag(retractFeedback({
@@ -512,6 +535,8 @@ export const startSkillRefinement = async (input: {
       }
       // A run past a lower limit stands down at its next agent step; a higher one starts more at once.
       platform.wakes.runPlanChanged({ workflow, source: `its ${limit === 'runs' ? 'run' : 'agents\''} limit set from the dashboard` });
+      // A managed take this machine's limit held back is asked for again now.
+      managedWakes.wake();
       service.kick();
       console.log(`[skill refinement] ${workflow}: ${limit} limit set to ${String(value)} from the dashboard`);
     },

@@ -141,3 +141,29 @@ test('feedback failure keeps the outbox retryable and does not block existing ma
   });
   expect(calls).toEqual(['feedback', 'work']);
 });
+
+test('the wait after each turn is told whether a call failed and whether the turn took a step', async () => {
+  const stop = new AbortController();
+  const turns: Array<{ readonly failed: boolean; readonly worked: boolean }> = [];
+  const outcomes = ['idle', 'worked', 'failed'];
+  await runManagedWorker({
+    ...unlogged,
+    signal: stop.signal,
+    wait: async (_signal, turn) => {
+      turns.push(turn);
+      if (turns.length === 3) stop.abort();
+    },
+    connect: async () => ({
+      sendFeedback: async () => ({ task: 'remote' }),
+      workOnce: async () => {
+        const outcome = outcomes.shift();
+        if (outcome === 'failed') throw new Error('take failed');
+        return outcome === 'worked';
+      },
+    }),
+    deliverNext: async () => false,
+    onUnavailable: () => {},
+  });
+  // A live wait sees whether another task waits once a step ends, so a turn that took one waits too.
+  expect(turns).toEqual([{ failed: false, worked: false }, { failed: false, worked: true }, { failed: true, worked: false }]);
+});

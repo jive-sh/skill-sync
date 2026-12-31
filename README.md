@@ -74,7 +74,8 @@ Each machine has a key and an ID:
 The skill-sync daemon needs jive-daemon 0.42.0 or later. When jive-daemon is not running, or is too old to answer, the
 daemon does not sign in and logs that you should run `jive upgrade`, which installs and starts the current jive-daemon.
 Managed skill-refinement workers reach the organization server only through the local `jive-daemon`
-(`ProxyOrganizationWorkerFunction` and `ProxyOrganizationWorkerHttp` over `~/.jive/jive-daemon.sock`), so `skill-sync`
+(`ProxyOrganizationWorkerFunction`, `ProxyOrganizationWorkerHttp` and, from jive 0.48.0, `AwaitOrganizationWorkerQuery` over
+`~/.jive/jive-daemon.sock`), so `skill-sync`
 never requests or holds a worker token or session credential.
 
 **Signing in.** The first `skill-sync login` on a computer needs `--id <id>`. Without one, or with an invalid ID or one
@@ -488,6 +489,22 @@ run history and files on this machine.
   the service using this machine’s sign-in. Once the worker confirms installation of an item this machine submitted,
   the daemon can drain active local runs and copy the pending intake into the managed outbox in one transaction.
   The original intake files and SQLite history stay on the machine.
+- **Waiting for managed work (0.57.0):** between turns with nothing to do, the managed worker doesn't ask the
+  organization every 5 seconds. It waits on the organization's live answer: which of the steps this machine serves could
+  hand out a task now. `jive-daemon` holds that live query (`AwaitOrganizationWorkerQuery`) with the session skill-sync
+  never sees.
+  - It calls `take` once when that answer shows a task. After a step it waits again, and the answer shows at once whether
+    another task waits.
+  - A take that gives nothing, for a reason the answer doesn't show (no model account free, the spending hold, this
+    machine's own limits), is asked again once a minute while the answer stays the same.
+  - A feedback item queued on this machine, or a limit changed from the dashboard, ends the wait at once.
+  - Each wait lasts 10 minutes at most, so a session that expired is noticed. After sleep, a lost network or a server
+    restart, the first answer shows any task that arrived meanwhile.
+  - While it waits it renews this machine's model offers every 2 minutes (`workers:reportModels`), so the organization's
+    activity view keeps showing them.
+  - An idle hour costs 6 live waits and 30 renewals, instead of 720 turns of `budgets` and `take`.
+  - With a `jive-daemon` older than 0.48.0, or an organization without the live query, the worker asks every 5 seconds as
+    before. It logs why once, and tries waiting live again every 10 minutes.
 - **Moving from Skill refinement 0.8.0 to 0.9.1.** Upgrade the service to read both report formats before
   starting a 0.45.2 daemon. Keep a 0.44.0 worker available for 0.8.0 work until the organization has verified
   the pending tasks and their checkpoints. Before changing registration, check that the issuer accepts grouped

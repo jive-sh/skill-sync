@@ -1,4 +1,5 @@
 import { parseSettings } from "./machine-jsonc";
+import { Option, Record as EffectRecord } from "effect";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
@@ -181,6 +182,19 @@ export function stateFor(states: States, folder: string): State {
   states[folder] ??= { cursor: 0, known: {} };
   return states[folder];
 }
+
+/** A disabled folder has no pointers. Only a folder that has never synced needs the service's list. */
+export const lastSyncedSkills = (input: {
+  readonly enabled: ReadonlyMap<string, ReadonlySet<string>>;
+  readonly states: States;
+}): ReadonlyMap<string, ReadonlySet<string>> =>
+  new Map([...input.enabled].map(([folder, serviceList]) => {
+    const maybeSkills = Option.flatMap(EffectRecord.get(input.states, folder), (state) => Option.fromUndefinedOr(state.skills));
+    return [folder, Option.match(maybeSkills, {
+      onNone: () => serviceList,
+      onSome: (skills) => new Set(skills),
+    })] as const;
+  }));
 
 export function saveStates(states: States): void {
   mkdirSync(JIVE_HOME, { recursive: true });

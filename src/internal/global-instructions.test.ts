@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { lastSyncedSkills } from "./config";
 import { pointerBlock, replaceBlock, writeGlobalInstructions } from "./global-instructions";
 
 /**
@@ -100,6 +101,24 @@ test("when the folder stops syncing, the block goes, the user's text stays and a
   expect(changes.map((change) => change.change)).toEqual(["removed", "removed"]);
   expect(readFileSync(join(home, ".codex", "AGENTS.md"), "utf-8")).toBe("# Mine\n");
   expect(existsSync(join(home, ".codex-work", "AGENTS.md"))).toBe(false);
+});
+
+test("the pointers name what each folder last synced, so an empty list from the service keeps them; a folder that has not synced yet has the service's list", () => {
+  const home = makeHome();
+  mkdirSync(join(home, ".codex"));
+  skill(home, "jive");
+  skill(home, "effect");
+  const folder = join(home, ".agents", "skills");
+  // The service's list is empty once skills sync through the repository; the folder's last sync there kept `jive`.
+  const synced = lastSyncedSkills({ enabled: new Map([[folder, new Set<string>()]]), states: { [folder]: { cursor: 0, known: {}, skills: ["jive"] } } });
+  expect(writeGlobalInstructions({ home, synced }).map((change) => change.change)).toEqual(["written"]);
+  expect(readFileSync(join(home, ".codex", "AGENTS.md"), "utf-8")).toBe(`${pointerBlock({ skillsFolder: folder, skills: ["jive"] })}\n`);
+
+  const neverSynced = lastSyncedSkills({ enabled: new Map([[folder, new Set(["effect"])]]), states: {} });
+  writeGlobalInstructions({ home, synced: neverSynced });
+  expect(readFileSync(join(home, ".codex", "AGENTS.md"), "utf-8")).toBe(`${pointerBlock({ skillsFolder: folder, skills: ["effect"] })}\n`);
+  // A folder no longer enabled is not pointed at, whatever it synced before.
+  expect(lastSyncedSkills({ enabled: new Map(), states: { [folder]: { cursor: 0, known: {}, skills: ["jive"] } } })).toEqual(new Map());
 });
 
 test("a non-empty AGENTS.override.md is reported, since Codex reads it instead", () => {

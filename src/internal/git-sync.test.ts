@@ -3,7 +3,9 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Option } from "effect";
-import type { State } from "./config";
+import type { Config, State } from "./config";
+import { ServiceBackoff } from "./service-backoff";
+import { lastSyncThroughService } from "./sync";
 import { LocalFileConflict, type FileSync, type Report } from "./file-sync";
 import { SyncOutage } from "./sync-outage";
 import { checkedAddress, FETCH_INTERVAL_MS, GitFailed, GitSkillsRepository, NEVER_COMMITTED, repositoryRemote, sshCommandFor } from "./git-sync";
@@ -16,9 +18,22 @@ import { checkedAddress, FETCH_INTERVAL_MS, GitFailed, GitSkillsRepository, NEVE
  */
 
 const roots: string[] = [];
+const servers: Array<{ stop: () => void }> = [];
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const server of servers.splice(0)) server.stop();
 });
+
+/**
+ * A folder's last sync through the service as the daemon runs it (`lastSyncThroughService`), against a service in this
+ * process whose every route answers `status`: 410 once its file routes are retired, 429 under its load.
+ */
+function lastSyncThroughServiceAnswering(status: number): Parameters<GitSkillsRepository["fileSync"]>[0]["lastServiceSync"] {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ error: `answered ${status}` }, { status }) });
+  servers.push(server);
+  const config: Config = { endpoint: `http://127.0.0.1:${server.port}`, exclude: ["synced"], token: "session-token", machineKey: "machine-key", serviceBackoff: new ServiceBackoff() };
+  return ({ folder, state, serviceList }) => lastSyncThroughService(config, folder, state, serviceList);
+}
 
 const CREDENTIAL = [...NEVER_COMMITTED][0]!;
 
@@ -76,7 +91,11 @@ function world() {
   };
   const now = { ms: (T0 + 9_000) * 1000 };
 
-  const machine = (name: string, options: { readonly serviceList?: ReadonlyArray<string>; readonly beforeCommit?: () => void; readonly remote?: string; readonly sshCommand?: string } = {}) => {
+  const machine = (name: string, options: {
+    readonly serviceList?: ReadonlyArray<string>; readonly beforeCommit?: () => void; readonly remote?: string; readonly sshCommand?: string;
+    /** The folder's last sync through the service, in place of `service`'s stand-in. */
+    readonly lastServiceSync?: Parameters<GitSkillsRepository["fileSync"]>[0]["lastServiceSync"];
+  } = {}) => {
     const folder = join(root, name, "skills");
     const clone = join(root, name, "clone");
     const state: State = { cursor: 0, known: {} };
@@ -104,11 +123,11 @@ function world() {
           return service.head;
         },
       },
-      lastServiceSync: async (input) => {
+      lastServiceSync: options.lastServiceSync ?? (async (input) => {
         if (service.refuseLastSync) throw new Error("GET /files?since=0: HTTP 429");
         service.lastSyncs.push(`${name}:${input.folder}`);
         return service.deleted;
-      },
+      }),
     });
     return {
       folder, clone, state, serviceList, repository, cycle,
@@ -568,6 +587,45 @@ test("a folder whose last sync through the service fails stays off the repositor
   expect(a.read("demo/SKILL.md")).toBeNull();
   w.service.refuseLastSync = false;
   expect((await a.run()).pulled).toEqual(["demo/SKILL.md"]);
+}, GIT_TEST_MS);
+
+test("a folder whose last sync through the service finds its file routes retired (410) moves to the repository and commits its own files; a 429 keeps it on the service", async () => {
+  const w = world();
+  w.commit({ "demo/SKILL.md": "demo\n" }, T0 + 10);
+  // After the service's removal: it sends every folder an empty list, and its file routes answer 410.
+  const a = w.machine("alpha", { serviceList: [], lastServiceSync: lastSyncThroughServiceAnswering(410) });
+  a.edit("demo/SKILL.md", "demo\n", T0 + 10);
+  a.edit("demo/only-alpha.md", "alpha's own\n", T0 + 50);
+  a.edit("personal/SKILL.md", "local only\n", T0 + 51);
+  const report = await a.run();
+  expect(w.remoteFile("personal/SKILL.md")).toBeNull();
+  expect(a.read("personal/SKILL.md")).toBe("local only\n");
+  expect(report.pushed).toEqual(["demo/only-alpha.md"]);
+  expect(w.remoteFile("demo/only-alpha.md")).toBe("alpha's own\n");
+  expect(a.state.repository).toEqual({ name: "owner/skills", known: { "demo/SKILL.md": hash("demo\n"), "demo/only-alpha.md": hash("alpha's own\n") } });
+  expect(a.state.skills).toEqual(["demo"]);
+
+  const b = w.machine("bravo", { serviceList: [], lastServiceSync: lastSyncThroughServiceAnswering(429) });
+  b.edit("demo/only-bravo.md", "bravo's own\n", T0 + 60);
+  await expect(b.run()).rejects.toThrow("GET /files?since=0: HTTP 429");
+  expect(b.state.repository).toBeUndefined();
+  expect(w.remoteFile("demo/only-bravo.md")).toBeNull();
+  expect(b.read("demo/only-bravo.md")).toBe("bravo's own\n");
+}, GIT_TEST_MS);
+
+test("after retirement a blocked Git target still reports a local conflict and preserves the previous list", async () => {
+  const w = world();
+  w.commit({ "demo/SKILL.md": "demo\n" }, T0 + 10);
+  const a = w.machine("alpha", { serviceList: [], lastServiceSync: lastSyncThroughServiceAnswering(410) });
+  a.state.skills = ["demo"];
+  a.edit("demo/SKILL.md/notes.md", "private\n", T0 + 50);
+  const original = w.head();
+  const failure = await a.run().catch((cause: unknown) => cause);
+  expect(failure).toBeInstanceOf(LocalFileConflict);
+  expect(new SyncOutage().failed({ folder: a.folder, reason: failure }).recovery).toBe("manual");
+  expect(w.head()).toBe(original);
+  expect(a.read("demo/SKILL.md/notes.md")).toBe("private\n");
+  expect(a.state.skills).toEqual(["demo"]);
 }, GIT_TEST_MS);
 
 test("skill-sync add commits a skill from the folder that holds it; one already in the repository is not added again", async () => {

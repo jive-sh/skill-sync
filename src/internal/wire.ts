@@ -16,6 +16,9 @@ export interface RemoteFile {
   readonly updatedBy: string;
 }
 
+/** Only a repository migration may treat this response to the initial file listing as retirement. */
+export const FILE_ROUTES_RETIRED_STATUS = 410;
+
 export interface ListFilesResponse {
   /** Highest sequence number in this page; the caller sends it back as `since`. */
   readonly cursor: number;

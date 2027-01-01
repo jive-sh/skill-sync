@@ -3,9 +3,9 @@ import { dirname, join } from "node:path";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
 import { checkFileTarget, emptyReport, type FileSync, type Report } from "./file-sync";
 import { invalidPathReason } from "./path";
-import { fetchServer, refused } from "./server";
+import { fetchServer, refused, ServiceRefused } from "./server";
 import {
-  skillOf, type AddSkillResponse, type ListedSkill, type ListFilesResponse, type ListSkillsResponse, type PutFileRequest, type RemoteFile,
+  FILE_ROUTES_RETIRED_STATUS, skillOf, type AddSkillResponse, type ListedSkill, type ListFilesResponse, type ListSkillsResponse, type PutFileRequest, type RemoteFile,
 } from "./wire";
 
 /**
@@ -46,23 +46,35 @@ export async function syncOnce(config: Config, folder: string, state: State, ski
   const report = emptyReport();
   mkdirSync(folder, { recursive: true });
 
-  // A skill added to the list since last cycle may have server files older than the cursor; re-read from the start.
-  if ([...skills].some((skill) => !(state.skills ?? []).includes(skill))) state.cursor = 0;
-  state.skills = [...skills].sort();
-  // A skill removed from the list stops being tracked here. Left in `known`, its files would look deleted
-  // from this folder and the push would delete them on every machine.
+  const present = new Set(listLocalFiles(folder, config.exclude).filter((path) => skills.has(skillOf(path))));
+  const untracked: string[] = [];
+  const deletedHere = new Set<string>();
   for (const path of Object.keys(state.known)) {
-    if (!skills.has(skillOf(path)) || path.split("/").some(isLock)) delete state.known[path];
+    if (!skills.has(skillOf(path)) || path.split("/").some(isLock)) untracked.push(path);
+    else if (!present.has(path)) {
+      checkFileTarget(folder, path);
+      deletedHere.add(path);
+    }
   }
 
-  const present = new Set(listLocalFiles(folder, config.exclude).filter((path) => skills.has(skillOf(path))));
-  // Files deleted here since the last cycle. When they were deleted is not recorded anywhere, so the
-  // deletion counts as an edit made now: the pull leaves these paths alone and the push deletes them.
-  const deletedHere = new Set(Object.keys(state.known).filter((path) => !present.has(path)));
-  for (const path of deletedHere) checkFileTarget(folder, path);
+  // A final sync and a newly added skill both need rows older than the cursor.
+  const added = [...skills].some((skill) => !(state.skills ?? []).includes(skill));
+  const since = deletions !== undefined || added ? 0 : state.cursor;
+  let firstPage: ListFilesResponse;
+  try {
+    firstPage = await listing({ config, since });
+  } catch (cause) {
+    // A later refusal can follow real edits. Only the initial listing can establish retirement.
+    if (deletions !== undefined && cause instanceof ServiceRefused && cause.refusal.status === FILE_ROUTES_RETIRED_STATUS) return report;
+    throw cause;
+  }
 
+  // A refused listing must leave the last agreement intact, even if another folder saves all states.
+  state.cursor = since;
+  state.skills = [...skills].sort();
+  for (const path of untracked) delete state.known[path];
   const ctx: Cycle = { config, folder, state, report, skills, ...(deletions === undefined ? {} : { deletions }) };
-  await pull(ctx, deletedHere, present);
+  await pull(ctx, deletedHere, present, firstPage);
   await push(ctx, present);
   return report;
 }
@@ -81,11 +93,11 @@ interface Cycle {
  * A folder's last sync through the service, before it syncs through the skills repository: every row the service holds,
  * read from the start, so the folder ends up with the service's latest copy of every synced file. Answers each synced
  * path the service holds as deleted, with when it was deleted, so the repository can tell a deletion from a file never
- * there.
+ * there. If the first listing reports retirement, there are no service deletions to apply and the folder keeps
+ * its previous agreement until Git syncs it. All other failures propagate for retry.
  */
 export async function lastSyncThroughService(config: Config, folder: string, state: State, skills: ReadonlySet<string>): Promise<ReadonlyMap<string, number>> {
   const deletions = new Map<string, number>();
-  state.cursor = 0;
   await syncOnce(config, folder, state, skills, deletions);
   return deletions;
 }
@@ -93,18 +105,18 @@ export async function lastSyncThroughService(config: Config, folder: string, sta
 /** When this file was last edited here, to the millisecond the server stores. */
 const editedAt = (file: string): number => Math.floor(statSync(file).mtimeMs);
 
-/**
- * Every edit after the cursor. The server answers a page at a time, so the pull reads pages until one comes back empty:
- * after a skill is added the cursor starts again from 0, and the newest edits are on the last page.
- */
-async function pull(ctx: Cycle, deletedHere: ReadonlySet<string>, present: Set<string>): Promise<void> {
+const listing = async ({ config, since }: { readonly config: Config; readonly since: number }): Promise<ListFilesResponse> =>
+  await (await call(config, `/files?since=${since}`)).json() as ListFilesResponse;
+
+/** The newest edits can be on the last page, so read until a page is empty or the cursor stops moving. */
+async function pull(ctx: Cycle, deletedHere: ReadonlySet<string>, present: Set<string>, firstPage: ListFilesResponse): Promise<void> {
+  let body = firstPage;
   for (;;) {
     const since = ctx.state.cursor;
-    const body = await (await call(ctx.config, `/files?since=${since}`)).json() as ListFilesResponse;
     await pullPage(ctx, body.files, deletedHere, present);
     ctx.state.cursor = body.cursor;
-    // A page that does not move the cursor would be asked for again forever.
     if (body.files.length === 0 || body.cursor <= since) return;
+    body = await listing({ config: ctx.config, since: body.cursor });
   }
 }
 

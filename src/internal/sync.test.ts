@@ -1,11 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
+import { Option } from "effect";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Config, State } from "./config";
+import { hashBytes, type Config, type State } from "./config";
+import { isServiceWait, ServiceRefused, TokenRejected } from "./server";
+import { readSkillsRepository } from "./skills-repository";
 import { ServiceBackoff } from "./service-backoff";
 import { describeActivity, LocalFileConflict } from "./file-sync";
-import { lastSyncThroughService, syncOnce } from "./sync";
+import { lastSyncThroughService, serviceFileSync, syncOnce } from "./sync";
 import type { ListFilesResponse, PutFileRequest } from "./wire";
 
 test("a cycle's activity counts files per skill and direction, never listing paths", () => {
@@ -25,7 +28,8 @@ const SERVICE_PAGE_ROWS = 500;
  * The service's file routes in this process, kept as the service keeps them: one row per path, each write taking the next
  * change number, a listing of the rows after a cursor oldest first and a page at a time, and the latest edit winning.
  */
-function fileService() {
+function fileService(refusals: ReadonlyMap<string, number> = new Map()) {
+  const requests: string[] = [];
   const rows = new Map<string, { readonly hash: string | null; readonly seq: number; readonly editedAt: number }>();
   const contents = new Map<string, Uint8Array>();
   let seq = 0;
@@ -37,6 +41,10 @@ function fileService() {
     hostname: "127.0.0.1", port: 0,
     async fetch(request) {
       const url = new URL(request.url);
+      const route = `${request.method} ${url.pathname}${url.search}`;
+      requests.push(route);
+      const maybeStatus = Option.fromUndefinedOr(refusals.get(route));
+      if (Option.isSome(maybeStatus)) return Response.json({ error: "file request refused" }, { status: maybeStatus.value });
       if (request.method === "GET" && url.pathname === "/files") {
         const since = Number(url.searchParams.get("since") ?? 0);
         const page = [...rows].filter(([, row]) => row.seq > since).sort(([, a], [, b]) => a.seq - b.seq).slice(0, SERVICE_PAGE_ROWS);
@@ -64,8 +72,11 @@ function fileService() {
       return new Response("not found", { status: 404 });
     },
   });
-  return { server, write, head: () => seq, endpoint: `http://127.0.0.1:${server.port}` };
+  return { server, write, requests, head: () => seq, endpoint: `http://127.0.0.1:${server.port}` };
 }
+
+const configFor = (endpoint: string): Config =>
+  ({ endpoint, exclude: ["synced"], token: "session-token", machineKey: "machine-key", serviceBackoff: new ServiceBackoff() });
 
 const running: Array<{ stop: () => void }> = [];
 afterEach(() => {
@@ -148,5 +159,111 @@ test("a folder's last sync through the service reads every row from the start, a
     expect(state.cursor).toBe(service.head());
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a retired first listing preserves the previous agreement, local edits and an unsynced folder's absent list", async () => {
+  const service = fileService(new Map([["GET /files?since=0", 410]]));
+  running.push(service.server);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const path = "jive/SKILL.md";
+    mkdirSync(dirname(join(folder, path)), { recursive: true });
+    writeFileSync(join(folder, path), "local edit\n");
+    const previous = hashBytes(Buffer.from("before\n"));
+    const state: State = { cursor: 7, known: { [path]: previous }, skills: ["jive"] };
+    const config = configFor(service.endpoint);
+    const deletions = await lastSyncThroughService(config, folder, state, new Set());
+    expect(deletions.size).toBe(0);
+    expect(state).toEqual({ cursor: 7, known: { [path]: previous }, skills: ["jive"] });
+    const fresh: State = { cursor: 0, known: {} };
+    expect((await lastSyncThroughService(config, folder, fresh, new Set(["jive"]))).size).toBe(0);
+    expect(fresh.skills).toBeUndefined();
+    expect(readFileSync(join(folder, path), "utf-8")).toBe("local edit\n");
+    expect(service.requests).toEqual(["GET /files?since=0", "GET /files?since=0"]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { status: 429, backoff: true },
+  { status: 503, backoff: true },
+  { status: 404, backoff: false },
+  { status: 401, backoff: false },
+])("HTTP $status on the initial listing still fails the final service sync", async ({ status, backoff }) => {
+  const service = fileService(new Map([["GET /files?since=0", status]]));
+  running.push(service.server);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const state: State = { cursor: 7, known: { "jive/SKILL.md": "previous" }, skills: ["jive"] };
+    const config = configFor(service.endpoint);
+    const failure = await lastSyncThroughService(config, folder, state, new Set()).catch((cause: unknown) => cause);
+    expect(failure).toBeInstanceOf(status === 401 ? TokenRejected : ServiceRefused);
+    expect(isServiceWait(failure)).toBe(backoff);
+    expect(config.serviceBackoff.waitMs() > 0).toBe(backoff);
+    expect(state).toEqual({ cursor: 7, known: { "jive/SKILL.md": "previous" }, skills: ["jive"] });
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { route: "GET /files?since=1" },
+  { route: "GET /content/remote" },
+  { route: "PUT /files" },
+])("HTTP 410 from $route after a successful listing cannot complete a migration", async ({ route }) => {
+  const service = fileService(new Map([[route, 410]]));
+  running.push(service.server);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const path = "jive/SKILL.md";
+    if (route === "PUT /files") {
+      mkdirSync(join(folder, "jive"));
+      writeFileSync(join(folder, path), "new\n");
+    } else {
+      service.write({ path, hash: route === "GET /content/remote" ? "remote" : null, editedAt: 1 });
+    }
+    const sync = lastSyncThroughService(configFor(service.endpoint), folder, { cursor: 0, known: {} }, new Set(["jive"]));
+    await expect(sync).rejects.toThrow("HTTP 410");
+    expect(service.requests).toEqual(["GET /files?since=0", route]);
+    if (route === "PUT /files") expect(readFileSync(join(folder, path), "utf-8")).toBe("new\n");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("an unreachable service cannot complete the migration", async () => {
+  const service = fileService();
+  service.server.stop(true);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    await expect(lastSyncThroughService(configFor(service.endpoint), folder, { cursor: 0, known: {} }, new Set())).rejects.toThrow();
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a 410 during repository discovery cannot authorize a move", async () => {
+  const service = fileService(new Map([["GET /skills-repository", 410]]));
+  running.push(service.server);
+  await expect(readSkillsRepository(configFor(service.endpoint))).rejects.toThrow("GET /skills-repository: HTTP 410");
+  expect(service.requests).toEqual(["GET /skills-repository"]);
+});
+
+test("without a repository, a 410 fails the service sync and leaves the local file and agreement intact", async () => {
+  const service = fileService(new Map([["GET /files?since=0", 410]]));
+  running.push(service.server);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    mkdirSync(join(folder, "jive"));
+    writeFileSync(join(folder, "jive", "SKILL.md"), "local\n");
+    const state: State = { cursor: 0, known: {}, skills: ["jive"] };
+    const sync = serviceFileSync(configFor(service.endpoint)).syncFolder({ folder, state, serviceList: new Set() });
+    await expect(sync).rejects.toThrow("GET /files?since=0: HTTP 410 (file request refused)");
+    expect(readFileSync(join(folder, "jive", "SKILL.md"), "utf-8")).toBe("local\n");
+    expect(state.skills).toEqual(["jive"]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
 });

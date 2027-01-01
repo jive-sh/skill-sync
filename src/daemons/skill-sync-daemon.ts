@@ -7,8 +7,8 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import { workflowDirectory, workflowReply } from "../internal/workflows";
 import { name, version } from "../../package.json";
 import {
-  CONFIG_PATH, RETIRED_MACHINE_KEY_PATH, SKILLS_REPOSITORY_CLONES, TOKEN_PATH, deleteToken, loadSettings, loadStates, loadToken, saveStates, saveToken,
-  settingsProblem, stateFor, type Config, type Settings,
+  CONFIG_PATH, RETIRED_MACHINE_KEY_PATH, SKILLS_REPOSITORY_CLONES, TOKEN_PATH, deleteToken, lastSyncedSkills, loadSettings, loadStates, loadToken, saveStates,
+  saveToken, settingsProblem, stateFor, type Config, type Settings,
 } from "../internal/config";
 import { deleteRetiredMachineKey, readRetiredMachineKey } from "../internal/machine";
 import { jiveMachine, type JiveMachine } from "../internal/jive-daemon";
@@ -61,9 +61,8 @@ import {
 /**
  * Keeps every enabled skills folder on this machine identical to every other machine's.
  *
- * Folders are detected: the skills folders each agent reads (`AGENT_SKILLS`, `detectFolders`). Which of them sync, and the one list of skills that syncs in all of them, are
- * held by the server and changed from the dashboard, so they survive a reinstall and apply the moment
- * they change. A skill not on the list is never pushed or pulled.
+ * The dashboard selects which detected folders sync. Once the service names a repository, its skills determine
+ * what syncs. Until then, the service supplies the list.
  *
  * The daemon holds a WebSocket to the service's hub. That connection is how the dashboard knows this
  * machine is running, how a preference change arrives, and how a write from another machine triggers a
@@ -838,7 +837,7 @@ async function runCycle(): Promise<void> {
 /** Points each Codex account's global instructions at the skills now synced, and says when Codex would not read them. */
 function keepGlobalInstructions(): void {
   try {
-    for (const { file, change, overriddenBy } of writeGlobalInstructions({ synced: prefs })) {
+    for (const { file, change, overriddenBy } of writeGlobalInstructions({ synced: lastSyncedSkills({ enabled: prefs, states }) })) {
       if (change === "unchanged") continue;
       console.log(`${file}: ${change === "written" ? "pointed at the synced skills" : "took out the pointers to the synced skills"}`);
       for (const override of overriddenBy) console.error(`${file}: Codex does not read it while ${override} is not empty`);
@@ -1233,7 +1232,7 @@ startSkillRefinement({
   syncedSkills,
   addToSynced: async (skill) => { await addToSyncedList(skill); },
   // The names this machine's folders synced last cycle, through the repository or the service; every folder syncs the same list.
-  syncedNames: () => (prefs.size === 0 ? null : new Set([...prefs.keys()].flatMap((folder) => states[folder]?.skills ?? [...prefs.get(folder) ?? []]))),
+  syncedNames: () => (prefs.size === 0 ? null : new Set([...lastSyncedSkills({ enabled: prefs, states }).values()].flatMap((skills) => [...skills]))),
   onState: (state) => {
     refinement = state;
     reportWorkflows();

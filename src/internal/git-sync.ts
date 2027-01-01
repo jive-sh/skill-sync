@@ -17,7 +17,8 @@ import { skillOf, type ListedSkill } from "./wire";
  *
  * 0. The folder's first sync through this repository syncs it through the service one last time (`lastServiceSync`), so
  *    it holds the service's latest copy of every synced file, and starts a record of what it agreed with the repository
- *    from nothing (`State.repository`), keeping each synced path the service holds as deleted, with when.
+ *    from nothing (`State.repository`), keeping each synced path the service holds as deleted, with when. When the
+ *    initial listing reports retirement, the folder brings only its own files and no service deletion records.
  * 1. Fetches, unless the clone already has the commit the service tracks and fetched less than `FETCH_INTERVAL_MS` ago,
  *    and puts the clone exactly on the default branch. A fetch that fails ends the sync there, so nothing is written.
  * 2. The synced list: the repository's skills, the skills the folder already synced (so a skill deleted there is deleted

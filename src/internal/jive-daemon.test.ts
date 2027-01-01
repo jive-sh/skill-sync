@@ -1,10 +1,9 @@
 import { expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { programSignedMessage } from '@jive-sh/jive';
+import { PUBLIC_KEY, startJiveDaemon, startSigningDaemon } from './fakes/jive-daemon.test';
 import { jiveMachine } from './jive-daemon';
 import { jiveSignedMessage } from './wire';
 
@@ -12,29 +11,6 @@ test("the text skill-sync expects a machine signature over is the one jive-daemo
   const message = 'skill-sync-session\nchallenge';
   expect(jiveSignedMessage(message)).toBe(programSignedMessage({ program: 'skill-sync', message }));
 });
-
-const PUBLIC_KEY = 'B' + 'a'.repeat(86);
-
-/**
- * A jive-daemon on the socket under `home` that answers each request line with `answer`; `requests` holds each one.
- * Its answers to a request it can't read are jive-daemon's own (`@jive-sh/jive`'s `answerLine`).
- */
-const startJiveDaemon = async (home: string, answer: (envelope: { requestId: string; request: { _tag: string } }) => string) => {
-  mkdirSync(join(home, '.jive'), { recursive: true });
-  const requests: unknown[] = [];
-  const server = createServer(socket => {
-    createInterface({ input: socket }).once('line', line => {
-      const envelope = JSON.parse(line);
-      requests.push(envelope.request);
-      socket.end(answer(envelope) + '\n');
-    });
-  });
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(join(home, '.jive', 'jive-daemon.sock'), resolve);
-  });
-  return { requests, close: () => new Promise<void>(resolve => server.close(() => resolve())) };
-};
 
 const withHome = async (run: (home: string) => Promise<void>) => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-jive-'));
@@ -46,12 +22,7 @@ const withHome = async (run: (home: string) => Promise<void>) => {
 };
 
 test.skipIf(process.platform === 'win32')('the machine key comes from jive-daemon, and each signature is asked for as skill-sync', () => withHome(async home => {
-  const daemon = await startJiveDaemon(home, ({ requestId, request }) => JSON.stringify({
-    requestId,
-    response: request._tag === 'DescribeMachine'
-      ? { _tag: 'MachineDescribed', publicKey: PUBLIC_KEY, keyStorage: 'secure-enclave', osName: 'macOS' }
-      : { _tag: 'MachineSigned', signature: 'fixture-signature' },
-  }));
+  const daemon = await startSigningDaemon(home);
   try {
     const machine = await jiveMachine(home);
     expect(machine.publicKey).toBe(PUBLIC_KEY);

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Option } from "effect";
-import type { State } from "./config";
+import { stateFor, type States } from "./config";
 import { GitSkillsRepository } from "./git-sync";
 import { RUN_JIVE_UPGRADE } from "./jive-daemon";
 import { SyncOutage, syncFailureCause } from "./sync-outage";
@@ -162,7 +162,7 @@ function git(cwd: string, args: ReadonlyArray<string>): void {
 /** Each test runs git dozens of times, in processes of its own. */
 const GIT_TEST_MS = 30_000;
 
-test.skipIf(process.platform === "win32")("a cycle that fails because Jive's server is failing logs once and loses no edit; the next that succeeds says so and sends the edit", async () => {
+test.skipIf(process.platform === "win32")("a Jive outage makes one SSH request per cycle, reports every folder and sends edits on the first good cycle", async () => {
   const root = mkdtempSync(join(tmpdir(), "sync-outage-"));
   roots.push(root);
   // GitHub's `example/skills`, here a bare repository with one skill.
@@ -180,11 +180,13 @@ test.skipIf(process.platform === "win32")("a cycle that fails because Jive's ser
   // Stands in for `jive org ozyman42 ssh`: while `jive-down` exists it prints jive's line, with a request ID of its own, and
   // exits as ssh does; otherwise it runs git's command against the bare repository above, as GitHub would.
   const down = join(root, "jive-down");
+  const failures = join(root, "failed-requests");
   const ssh = join(root, "jive-org-ssh");
   writeFileSync(ssh, [
     "#!/bin/sh",
     "if [ \"$1\" = \"-G\" ]; then exit 0; fi",
     `if [ -e '${down}' ]; then`,
+    `  echo failed >> '${failures}'`,
     "  echo \"jive org ozyman42 ssh: jive's daemon could not check your session: Jive's server could not check this machine's session: [Request ID: $$] Server Error; run the command again\" >&2",
     "  exit 255",
     "fi",
@@ -195,46 +197,66 @@ test.skipIf(process.platform === "win32")("a cycle that fails because Jive's ser
   writeFileSync(down, "");
 
   let clock = START;
-  const folder = join(root, "alpha", "skills");
-  const state: State = { cursor: 0, known: {} };
+  const folders = FOLDERS.map((path) => join(root, path));
+  const states: States = {};
   const repository = new GitSkillsRepository({
-    remote: "git@github.com:example/skills.git", clone: join(root, "alpha", "clone"), name: "example/skills", git: "git", sshCommand: `'${ssh}'`,
+    remote: "git@github.invalid:example/skills.git", clone: join(root, "alpha", "clone"), name: "example/skills", git: "git", sshCommand: `'${ssh}'`,
     exclude: [], machineId: () => "alpha", now: () => clock,
   });
   const outage = new SyncOutage(() => clock);
-  /** One folder's part of the daemon's cycle (`runCycle`): answers the lines it logs and the detail the dashboard gets. */
-  const runCycle = async (): Promise<{ readonly lines: ReadonlyArray<string>; readonly maybeDetail: Option.Option<string> }> => {
+  /** The daemon makes one FileSync per cycle and reports every folder through the same outage record. */
+  const runCycle = async () => {
     const fileSync = repository.fileSync({
       tracked: { maybeHead: Option.none(), report: async ({ to }) => Option.some(to) },
       lastServiceSync: async () => new Map(),
     });
-    try {
-      await fileSync.syncFolder({ folder, state, serviceList: new Set() });
-      return { lines: Option.toArray(outage.synced(folder)), maybeDetail: Option.none() };
-    } catch (cause) {
-      const failure = outage.failed({ folder, reason: cause instanceof Error ? cause.message : String(cause) });
-      return { lines: Option.toArray(failure.maybeLogLine), maybeDetail: Option.some(failure.detail) };
+    const lines: string[] = [];
+    for (const folder of folders) {
+      try {
+        await fileSync.syncFolder({ folder, state: stateFor(states, folder), serviceList: new Set() });
+        lines.push(...Option.toArray(outage.synced(folder)));
+      } catch (cause) {
+        const failure = outage.failed({ folder, reason: cause instanceof Error ? cause.message : String(cause) });
+        lines.push(...Option.toArray(failure.maybeLogLine));
+      }
     }
+    return { lines, details: folders.map((folder) => outage.detailFor(folder)) };
   };
 
-  mkdirSync(join(folder, "demo"), { recursive: true });
-  writeFileSync(join(folder, "demo", "notes.md"), "written while Jive was down\n");
+  const notes = join(folders[0]!, "demo", "notes.md");
+  mkdirSync(join(folders[0]!, "demo"), { recursive: true });
+  writeFileSync(notes, "written while Jive was down\n");
   const failed = await runCycle();
+  expect(readFileSync(failures, "utf-8")).toBe("failed\n");
   expect(failed.lines).toHaveLength(1);
   expect(failed.lines[0]).toStartWith(`Skills are not syncing between your computers since 2027-01-01 00:43:00 UTC: ${SERVER_FAILING_BODY} Cause: git clone failed: `
     + "jive org ozyman42 ssh: jive's daemon could not check your session: Jive's server could not check this machine's session: [Request ID: ");
-  expect(failed.maybeDetail).toEqual(Option.some(`Not syncing since 2027-01-01 00:43:00 UTC: ${SERVER_FAILING_BODY}`));
+  expect(failed.details).toEqual(folders.map(() => Option.some(`Not syncing since 2027-01-01 00:43:00 UTC: ${SERVER_FAILING_BODY}`)));
   clock += FIVE_MINUTES;
-  expect(await runCycle()).toEqual({ lines: [], maybeDetail: failed.maybeDetail });
-  expect(readFileSync(join(folder, "demo", "notes.md"), "utf-8")).toBe("written while Jive was down\n");
+  expect(await runCycle()).toEqual({ lines: [], details: failed.details });
+  expect(readFileSync(failures, "utf-8")).toBe("failed\nfailed\n");
+  expect(readFileSync(notes, "utf-8")).toBe("written while Jive was down\n");
 
   rmSync(down);
   clock += FIVE_MINUTES;
   expect(await runCycle()).toEqual({
     lines: ["Skills are syncing between your computers again; they had not synced for 10m. Edits made meanwhile have been sent."],
-    maybeDetail: Option.none(),
+    details: folders.map(() => Option.none()),
   });
+  for (const folder of folders) {
+    expect(readFileSync(join(folder, "demo", "SKILL.md"), "utf-8")).toBe("demo\n");
+    expect(readFileSync(join(folder, "demo", "notes.md"), "utf-8")).toBe("written while Jive was down\n");
+  }
   git(seed, ["pull", "--quiet", "--ff-only", "origin", "main"]);
   expect(existsSync(join(seed, "demo", "notes.md"))).toBe(true);
   expect(readFileSync(join(seed, "demo", "notes.md"), "utf-8")).toBe("written while Jive was down\n");
+
+  // Once the clone exists, the next outage starts at fetch.
+  writeFileSync(down, "");
+  clock += FIVE_MINUTES;
+  const fetchFailed = await runCycle();
+  expect(fetchFailed.lines).toHaveLength(1);
+  expect(fetchFailed.lines[0]).toContain("Cause: git fetch failed:");
+  expect(fetchFailed.details).toEqual(folders.map(() => Option.some(`Not syncing since 2027-01-01 00:58:00 UTC: ${SERVER_FAILING_BODY}`)));
+  expect(readFileSync(failures, "utf-8")).toBe("failed\nfailed\nfailed\n");
 }, GIT_TEST_MS);

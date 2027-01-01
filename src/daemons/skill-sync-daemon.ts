@@ -20,10 +20,10 @@ import {
   SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService, type SessionStartFailure,
 } from "../internal/server";
 import { describeWait, ServiceBackoff } from "../internal/service-backoff";
-import { SyncOutage } from "../internal/sync-outage";
+import { describeListFailure, SyncOutage } from "../internal/sync-outage";
 import { describeActivity, isQuiet, type FileSync, type Report } from "../internal/file-sync";
 import { lastSyncThroughService, serviceFileSync } from "../internal/sync";
-import { checkedAddress, GitSkillsRepository, repositoryRemote, sshCommandFor } from "../internal/git-sync";
+import { checkedAddress, GitSkillsRepository, RemoteGitFailed, repositoryRemote, sshCommandFor } from "../internal/git-sync";
 import { readSkillsRepository, reportSkillsRepositoryHead } from "../internal/skills-repository";
 import { watchSyncedFiles } from "../internal/synced-files-watch";
 import { settingsReload, watchSettingsFile } from "../internal/settings-file-watch";
@@ -1137,7 +1137,10 @@ function list(reply: Reply): void {
         reply.send({ type: "error", message: signedOutMessage() });
         return;
       }
-      reply.send({ type: "error", message: `could not reach the server: ${cause instanceof Error ? cause.message : String(cause)}` });
+      const message = cause instanceof RemoteGitFailed
+        ? describeListFailure(cause.message)
+        : `could not reach the server: ${describeError(cause)}`;
+      reply.send({ type: "error", message });
     });
 }
 

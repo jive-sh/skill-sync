@@ -5,6 +5,7 @@ import { runCommand, type CommandResult } from "./agents/command";
 import { hashBytes, isNeverUploaded, listLocalFiles, type State } from "./config";
 import { emptyReport, type FileSync, type Report } from "./file-sync";
 import { invalidPathReason } from "./path";
+import { syncFailureCause } from "./sync-outage";
 import { skillOf, type ListedSkill } from "./wire";
 
 /**
@@ -86,6 +87,9 @@ export const sshCommandFor = (input: { readonly jive: string; readonly organizat
 /** A git command that failed, with its one cause. */
 export class GitFailed extends Error {}
 
+/** Only failures talking to the remote can establish an outage for the other folders. */
+export class RemoteGitFailed extends GitFailed {}
+
 /** git's own lines around an SSH failure, which never say why: the line from the SSH command says that. */
 const GIT_BOILERPLATE = [/^fatal: Could not read from remote repository\.?$/, /^Please make sure you have the correct access rights$/, /^and the repository exists\.?$/];
 
@@ -160,6 +164,7 @@ export class GitSkillsRepository {
     readonly lastServiceSync: (input: Parameters<FileSync["syncFolder"]>[0]) => Promise<ReadonlyMap<string, number>>;
   }): FileSync {
     let maybeServiceHead = cycle.tracked.maybeHead;
+    let maybeOutage = Option.none<RemoteGitFailed>();
     /** Tells the service this daemon saw `head`, unless it tracks that already or a later one this clone knows of. */
     const reportHead = async (head: string): Promise<void> => {
       if (Option.isSome(maybeServiceHead) && maybeServiceHead.value === head) return;
@@ -168,11 +173,18 @@ export class GitSkillsRepository {
     };
     return {
       syncFolder: (input) => this.exclusive(async () => {
+        // Each folder still gets its own status, but only the next cycle tries the repository again.
+        if (Option.isSome(maybeOutage)) throw maybeOutage.value;
         if (input.state.repository?.name !== this.input.name) {
           const deletedOnService = await cycle.lastServiceSync(input);
           input.state.repository = { name: this.input.name, known: {}, deletedOnService: Object.fromEntries(deletedOnService) };
         }
-        return await this.syncFolder({ ...input, agreed: input.state.repository, maybeServiceHead, reportHead });
+        try {
+          return await this.syncFolder({ ...input, agreed: input.state.repository, maybeServiceHead, reportHead });
+        } catch (cause) {
+          if (cause instanceof RemoteGitFailed && syncFailureCause(cause.message).kind === "known") maybeOutage = Option.some(cause);
+          throw cause;
+        }
       }),
       listSkills: () => this.exclusive(async () => {
         await this.refresh({ maybeServiceHead, force: false });
@@ -213,7 +225,10 @@ export class GitSkillsRepository {
 
   private async must(what: string, args: ReadonlyArray<string>, options: Parameters<GitSkillsRepository["run"]>[1] = {}): Promise<string> {
     const result = await this.run(args, options);
-    if (result.status !== 0) throw new GitFailed(`git ${what} failed: ${causeOf(result)}`);
+    if (result.status !== 0) {
+      const Failure = what === "clone" || what === "fetch" ? RemoteGitFailed : GitFailed;
+      throw new Failure(`git ${what} failed: ${causeOf(result)}`);
+    }
     return result.stdout;
   }
 
@@ -360,7 +375,7 @@ export class GitSkillsRepository {
         this.lastFetchedAt = this.input.now();
         return Option.some((await this.must("rev-parse", ["rev-parse", "HEAD"])).trim());
       }
-      if (!isRefusedBecauseMoved(push.stdout)) throw new GitFailed(`git push failed: ${causeOf(push)}`);
+      if (!isRefusedBecauseMoved(push.stdout)) throw new RemoteGitFailed(`git push failed: ${causeOf(push)}`);
       if (attempt === PUSH_ATTEMPTS) {
         throw new GitFailed(`git push was refused ${PUSH_ATTEMPTS} times because ${this.input.remote} kept moving; the next sync tries again`);
       }

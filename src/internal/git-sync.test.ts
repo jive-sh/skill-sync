@@ -469,17 +469,61 @@ test("a failed fetch writes nothing to the folder and loses no edit; the next sy
   expect((await a.run()).pushed).toEqual(["demo/SKILL.md"]);
 }, GIT_TEST_MS);
 
+test("a Jive refusal on push affects only the remaining folders, and the next cycle sends the edit", async () => {
+  const w = world();
+  w.commit({ "demo/SKILL.md": "demo\n" }, T0 + 10);
+  const a = w.machine("alpha", { sshCommand: "printf 'not signed in to Jive\\n' >&2; exit 255; :" });
+  const cycle = a.cycle();
+  expect((await cycle.syncFolder(a)).pulled).toEqual(["demo/SKILL.md"]);
+  // Reads still use the bare repository, but a push needs Jive.
+  git({ cwd: a.clone, args: ["remote", "set-url", "--push", "origin", "git@github.invalid:example/skills.git"] });
+  const edited = { folder: join(w.root, "edited"), state: { cursor: 0, known: {} }, serviceList: a.serviceList };
+  mkdirSync(join(edited.folder, "demo"), { recursive: true });
+  writeFileSync(join(edited.folder, "demo", "notes.md"), "local edit\n");
+  const reason = "git push failed: not signed in to Jive";
+  await expect(cycle.syncFolder(edited)).rejects.toThrow(reason);
+  const other = { folder: join(w.root, "other"), state: { cursor: 0, known: {} }, serviceList: a.serviceList };
+  await expect(cycle.syncFolder(other)).rejects.toThrow(reason);
+  expect(w.service.lastSyncs).toEqual([`alpha:${a.folder}`, `alpha:${edited.folder}`]);
+  expect(a.read("demo/SKILL.md")).toBe("demo\n");
+  expect(w.remoteFile("demo/notes.md")).toBeNull();
+  git({ cwd: a.clone, args: ["remote", "set-url", "--push", "origin", w.remote] });
+  const recovered = a.cycle();
+  expect((await recovered.syncFolder(edited)).pushed).toEqual(["demo/notes.md"]);
+  await recovered.syncFolder(other);
+  expect(readFileSync(join(other.folder, "demo", "notes.md"), "utf-8")).toBe("local edit\n");
+}, GIT_TEST_MS);
+
+test("a folder that cannot accept a file leaves the next folder free to sync in the same cycle", async () => {
+  const w = world();
+  w.commit({ "demo/SKILL.md": "demo\n" }, T0 + 10);
+  const a = w.machine("alpha");
+  const cycle = a.cycle();
+  // A directory at the target path prevents writing the pulled file after the fetch succeeds.
+  mkdirSync(join(a.folder, "demo", "SKILL.md"), { recursive: true });
+  await expect(cycle.syncFolder(a)).rejects.toThrow("SKILL.md");
+  const folder = join(w.root, "other");
+  const report = await cycle.syncFolder({ folder, state: { cursor: 0, known: {} }, serviceList: a.serviceList });
+  expect(report.pulled).toEqual(["demo/SKILL.md"]);
+  expect(readFileSync(join(folder, "demo", "SKILL.md"), "utf-8")).toBe("demo\n");
+}, GIT_TEST_MS);
+
 test("when Jive cannot sign, the sync fails with the SSH command's own line, not git's boilerplate, and writes nothing", async () => {
   const w = world();
   const a = w.machine("alpha", {
-    remote: "git@github.com:example/skills.git",
+    remote: "git@github.invalid:example/skills.git",
     // Stands in for `jive org <organization> ssh` refusing: it prints its one-line cause and exits as ssh does.
     sshCommand: "printf 'jive: this machine is not signed in to ozyman42\\n' >&2; exit 255; :",
   });
   a.edit("demo/SKILL.md", "local only\n", T0 + 100);
-  const failure = await a.run().catch((cause: unknown) => cause);
+  const cycle = a.cycle();
+  const failure = await cycle.syncFolder(a).catch((cause: unknown) => cause);
   expect((failure as GitFailed).message).toBe("git clone failed: jive: this machine is not signed in to ozyman42");
   expect(a.read("demo/SKILL.md")).toBe("local only\n");
+  // An unrecognized SSH line is not enough to skip another folder.
+  const folder = join(w.root, "other");
+  await expect(cycle.syncFolder({ folder, state: { cursor: 0, known: {} }, serviceList: a.serviceList })).rejects.toThrow("git clone failed");
+  expect(w.service.lastSyncs).toEqual([`alpha:${a.folder}`, `alpha:${folder}`]);
 }, GIT_TEST_MS);
 
 test("a folder whose last sync through the service fails stays off the repository and is tried again", async () => {

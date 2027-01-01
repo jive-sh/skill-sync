@@ -373,8 +373,15 @@ Skills are syncing between your computers again; they had not synced for 2h 14m.
 
 Jive's server failing or out of reach, and GitHub out of reach, end by themselves. Being signed out of Jive (`jive user
 login`), jive-daemon not answering (`jive upgrade`), GitHub refusing the organization's Jive key, and a skills
-repository GitHub cannot find each need a person, and the line says what to do. Any other cause is logged once per
-folder, in the failure's own words.
+repository GitHub cannot find each need a person, and the line says what to do.
+
+All folders share one clone. If a folder fails to sync for any of these reasons, the daemon reports the same problem
+for the remaining folders and tries the repository again on the next cycle. For other failures, it logs the error once
+per folder in the failure's own words and continues with the next folder.
+
+If `skill-sync list` cannot reach the repository, it gives the same explanation and recovery steps as the daemon,
+followed by the line Git printed. It omits the start time because the command only checks the repository when you run
+it. For an unrecognized failure, it prints Git's reason.
 
 Never committed: `autonomous-skill-refinement/typesafe-api-key`, which holds a credential. It is never listed, committed
 or pushed (a push whose commits carry it is refused, whoever made them), and the repository's copy, if one ever appears,

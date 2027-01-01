@@ -86,6 +86,21 @@ export const syncFailureCause = (reason: string): SyncFailureCause => {
     : { kind: "known", key: known.key, why: known.why, resume: known.resume };
 };
 
+const explanation = (cause: SyncFailureCause): string => cause.kind === "known"
+  ? `${cause.why}. Nothing is lost: edits stay on this computer. ${cause.resume}`
+  : `${cause.text}. The daemon tries again by itself.`;
+
+const outageLine = (input: { readonly maybeSince: Option.Option<string>; readonly body: string; readonly reason: string }): string => {
+  const since = Option.isSome(input.maybeSince) ? ` since ${input.maybeSince.value}` : "";
+  return `Skills are not syncing between your computers${since}: ${input.body} Cause: ${input.reason}`;
+};
+
+/** A list request observes a failure independently of the daemon's cycles, so it cannot date the outage. */
+export const describeListFailure = (reason: string): string => {
+  const cause = syncFailureCause(reason);
+  return cause.kind === "known" ? outageLine({ maybeSince: Option.none(), body: explanation(cause), reason }) : cause.text;
+};
+
 /** A time as the daemon's other lines say one (`describeNoSession`). Pure. */
 const utcTime = (ms: number): string => `${new Date(ms).toISOString().replace("T", " ").slice(0, 19)} UTC`;
 
@@ -117,16 +132,14 @@ export class SyncOutage {
     const since = this.failing.get(input.folder)?.since ?? now;
     if (Option.isNone(this.maybePausedSince)) this.maybePausedSince = Option.some(since);
     const at = utcTime(since);
-    const body = cause.kind === "known"
-      ? `${cause.why}. Nothing is lost: edits stay on this computer. ${cause.resume}`
-      : `${cause.text}. The daemon tries again by itself.`;
+    const body = explanation(cause);
     const detail = `Not syncing since ${at}: ${body}`;
     const told = [...this.failing.values()].some((failure) => failure.key === key);
     this.failing.set(input.folder, { key, detail, since });
     if (told) return { maybeLogLine: Option.none(), detail };
     return {
       maybeLogLine: Option.some(cause.kind === "known"
-        ? `Skills are not syncing between your computers since ${at}: ${body} Cause: ${input.reason}`
+        ? outageLine({ maybeSince: Option.some(at), body, reason: input.reason })
         : `${input.folder}: not syncing since ${at}: ${body}`),
       detail,
     };

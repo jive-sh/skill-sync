@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { Option } from "effect";
 import { runCommand, type CommandResult } from "./agents/command";
 import { hashBytes, isNeverUploaded, listLocalFiles, type State } from "./config";
-import { emptyReport, type FileSync, type Report } from "./file-sync";
+import { checkFileTarget, emptyReport, type FileSync, type Report } from "./file-sync";
 import { invalidPathReason } from "./path";
 import { syncFailureCause } from "./sync-outage";
 import { skillOf, type ListedSkill } from "./wire";
@@ -192,7 +192,7 @@ export class GitSkillsRepository {
       }),
       addSkill: ({ skill, folder }) => this.exclusive(async () => {
         await this.refresh({ maybeServiceHead, force: false });
-        if ((await this.repositorySkills()).has(skill)) return { added: false };
+        if (this.repositorySkills(await this.trackedFiles()).has(skill)) return { added: false };
         const pushed = await this.commitAndPush(async () => {
           const paths = this.localFiles(folder).filter((path) => skillOf(path) === skill);
           if (paths.length === 0) throw new GitFailed(`${folder} holds no file of ${skill} that can sync`);
@@ -293,8 +293,8 @@ export class GitSkillsRepository {
   }
 
   /** The repository's skills at HEAD: its top-level folders that hold a `SKILL.md`, as the workflow reads them. */
-  private async repositorySkills(): Promise<ReadonlySet<string>> {
-    return new Set((await this.trackedFiles()).filter((path) => path === `${skillOf(path)}/SKILL.md`).map(skillOf)
+  private repositorySkills(paths: ReadonlyArray<string>): ReadonlySet<string> {
+    return new Set(paths.filter((path) => path === `${skillOf(path)}/SKILL.md`).map(skillOf)
       .filter((skill) => !isNeverUploaded({ relativePath: skill, exclude: this.input.exclude })));
   }
 
@@ -400,7 +400,8 @@ export class GitSkillsRepository {
     const pushed: string[] = [];
     const maybePushed = await this.commitAndPush(async () => {
       // Step 2.
-      const inRepository = await this.repositorySkills();
+      const tracked = await this.trackedFiles();
+      const inRepository = this.repositorySkills(tracked);
       skills = new Set([...inRepository, ...Object.keys(agreed.known).map(skillOf), ...(inRepository.size === 0 ? input.serviceList : [])]);
       for (const path of Object.keys(agreed.known)) {
         if (!skills.has(skillOf(path)) || isNeverUploaded({ relativePath: path, exclude: this.input.exclude })) delete agreed.known[path];
@@ -414,8 +415,12 @@ export class GitSkillsRepository {
         snapshot.set(path, hash);
         if (agreed.known[path] !== hash) edits.set(path, edit);
       }
-      for (const path of Object.keys(agreed.known)) {
-        if (!snapshot.has(path)) edits.set(path, { bytes: null, editedAt: this.input.now() });
+      // Detect a directory before staging its contents or treating a previously synced file as deleted.
+      for (const path of new Set([...tracked, ...Object.keys(agreed.known)])) {
+        if (snapshot.has(path) || !skills.has(skillOf(path)) || NEVER_COMMITTED.has(path) || invalidPathReason(path)
+          || isNeverUploaded({ relativePath: path, exclude: this.input.exclude })) continue;
+        checkFileTarget(folder, path);
+        if (Object.hasOwn(agreed.known, path)) edits.set(path, { bytes: null, editedAt: this.input.now() });
       }
       // The folder's first sync: a synced file the service held as deleted and the folder lacks is a deletion made when
       // the service recorded it, not a file never there; the repository keeps it only when its own copy is later.
@@ -434,9 +439,10 @@ export class GitSkillsRepository {
     if (Option.isSome(maybePushed)) report.pushed.push(...pushed);
 
     // Step 6: the clone now holds exactly what the repository keeps. Its skill list is read again: a skill the folder seeded is in it now.
-    skills = new Set([...skills, ...await this.repositorySkills()]);
+    const tracked = await this.trackedFiles();
+    skills = new Set([...skills, ...this.repositorySkills(tracked)]);
     const inRepository = new Set<string>();
-    for (const path of await this.trackedFiles()) {
+    for (const path of tracked) {
       if (NEVER_COMMITTED.has(path) || !skills.has(skillOf(path)) || isNeverUploaded({ relativePath: path, exclude: this.input.exclude })) continue;
       const badPath = invalidPathReason(path);
       if (badPath !== undefined) {
@@ -491,7 +497,7 @@ export class GitSkillsRepository {
   private async listedSkills(): Promise<ReadonlyArray<ListedSkill>> {
     const paths = (await this.trackedFiles()).filter((path) => !NEVER_COMMITTED.has(path));
     const lastEdits = await this.lastEdits();
-    return [...await this.repositorySkills()].sort().map((name): ListedSkill => {
+    return [...this.repositorySkills(paths)].sort().map((name): ListedSkill => {
       const files = paths.filter((path) => skillOf(path) === name);
       const newest = files.map((path) => lastEdits.get(path)).filter((edit) => edit !== undefined)
         .reduce<Author | undefined>((a, b) => (a === undefined || b.at > a.at ? b : a), undefined);

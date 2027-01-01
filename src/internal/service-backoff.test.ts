@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Option } from "effect";
 import type { Config } from "./config";
+import { FolderReports, serviceWait } from "./folder-reports";
+import { register } from "./folders";
 import { describeNoSession, fetchServer, refusalReason, ServiceRefused, startMachineSession, WaitingForService } from "./server";
 import { FIRST_WAIT_MS, LONGEST_WAIT_MS, retryAfterMs, ServiceBackoff } from "./service-backoff";
 import { syncOnce } from "./sync";
@@ -99,6 +101,34 @@ test.each([
   { name: "a long answer", text: "x".repeat(5_000), reason: `${"x".repeat(300)}…` },
 ])("a refusal's reason is one line of at most 300 characters: $name", ({ text, reason }) => {
   expect(refusalReason(text)).toBe(reason);
+});
+
+test.each([{ status: 429 }, { status: 503 }])("a registration refusal ($status) pauses idle folders without hiding manual warnings", async ({ status }) => {
+  const service = scriptedService([{ status, body: "retry later" }]);
+  running.push(service.server);
+  let clock = NOW;
+  const backoff = new ServiceBackoff(() => clock);
+  const config = configFor({ endpoint: service.endpoint, serviceBackoff: backoff });
+  const reports = new FolderReports();
+  const folders = ["/idle", "/manual", "/new"];
+  const manual = { folder: "/manual", state: "attention", recovery: "manual", detail: "A folder occupies demo/SKILL.md" } as const;
+  reports.changed(manual);
+  reports.current("/idle");
+  const sent: ReturnType<FolderReports["current"]>[] = [];
+  const wait = () => reports.serviceWaitMs({ backoff, folders, send: (status) => sent.push(status) });
+  expect(wait()).toBe(0);
+  expect(sent).toEqual([]);
+  await expect(register(config, { folders: folders.map((path) => ({ path, skills: [] })) })).rejects.toBeInstanceOf(ServiceRefused);
+  expect(wait()).toBe(FIRST_WAIT_MS);
+  expect(wait()).toBe(FIRST_WAIT_MS);
+  expect(sent).toEqual(["/idle", "/new"].map((folder) => ({ type: "status" as const, folder, ...serviceWait })));
+  expect(reports.current("/manual")).toEqual({ type: "status", ...manual });
+  expect(reports.current("/idle")).toEqual({ type: "status", folder: "/idle", ...serviceWait });
+  expect(service.received).toEqual(["POST /folders"]);
+  clock += FIRST_WAIT_MS;
+  expect(wait()).toBe(0);
+  expect(sent).toHaveLength(2);
+  expect(reports.changed({ folder: "/idle", state: "idle" })).toEqual(Option.some({ type: "status", folder: "/idle", state: "idle" }));
 });
 
 test("a 429 is one line naming status, route and reason, and nothing is sent until its wait ends", async () => {

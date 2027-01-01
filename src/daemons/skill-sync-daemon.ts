@@ -20,7 +20,7 @@ import {
   SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService, type SessionStartFailure,
 } from "../internal/server";
 import { describeWait, ServiceBackoff } from "../internal/service-backoff";
-import { completedSync, FolderReports, serviceWait, type FolderReport } from "../internal/folder-reports";
+import { completedSync, FolderReports, type FolderReport } from "../internal/folder-reports";
 import { describeListFailure, SyncOutage } from "../internal/sync-outage";
 import type { FileSync, Report } from "../internal/file-sync";
 import { lastSyncThroughService, serviceFileSync } from "../internal/sync";
@@ -769,7 +769,9 @@ let serviceWaitTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** True while the wait after a refusal (`serviceBackoff`) runs; one cycle is then due when it ends, whatever asked for this one. */
 function waitingForService(): boolean {
-  const waitMs = serviceBackoff.waitMs();
+  const waitMs = reports.serviceWaitMs({
+    backoff: serviceBackoff, folders: prefs.keys(), send: (status) => socket?.send(JSON.stringify(status)),
+  });
   if (waitMs === 0) return false;
   serviceWaitTimer ??= setTimeout(() => {
     serviceWaitTimer = undefined;
@@ -803,18 +805,16 @@ async function runCycle(): Promise<void> {
         if (result.pushed.length > 0) cycleQueued = true;
       } catch (cause) {
         if (endRefusedSession(cause)) return;
-        const reason = cause instanceof Error ? cause.message : String(cause);
         if (isServiceWait(cause)) {
           // The service is refusing for its load or its fault: no folder asks it again until the wait ends. Only a request
           // actually refused is logged, once.
-          if (cause instanceof ServiceRefused) console.error(`${folder}: sync failed: ${reason}`);
-          for (const waiting of prefs.keys()) report({ folder: waiting, ...serviceWait });
+          if (cause instanceof ServiceRefused) console.error(`${folder}: sync failed: ${cause.message}`);
           waitingForService();
           break;
         }
         // One failed folder must not end the daemon or the other folders: the usual cause is the network. A cause is logged
         // once, when it starts, not on every folder every cycle (`SyncOutage`).
-        const failure = syncOutage.failed({ folder, reason });
+        const failure = syncOutage.failed({ folder, reason: cause });
         if (Option.isSome(failure.maybeLogLine)) console.error(failure.maybeLogLine.value);
         report({ folder, state: "attention", recovery: failure.recovery, detail: failure.detail });
       }
@@ -823,7 +823,7 @@ async function runCycle(): Promise<void> {
     // A skill created or removed locally changes what the dashboard should list.
     if (registrationStale()) {
       await registerFolders().catch((cause: unknown) => {
-        endRefusedSession(cause);
+        if (!endRefusedSession(cause) && isServiceWait(cause)) waitingForService();
       });
     }
   } finally {

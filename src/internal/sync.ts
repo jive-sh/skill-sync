@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
-import { emptyReport, type FileSync, type Report } from "./file-sync";
+import { checkFileTarget, emptyReport, type FileSync, type Report } from "./file-sync";
 import { invalidPathReason } from "./path";
 import { fetchServer, refused } from "./server";
 import {
@@ -59,6 +59,7 @@ export async function syncOnce(config: Config, folder: string, state: State, ski
   // Files deleted here since the last cycle. When they were deleted is not recorded anywhere, so the
   // deletion counts as an edit made now: the pull leaves these paths alone and the push deletes them.
   const deletedHere = new Set(Object.keys(state.known).filter((path) => !present.has(path)));
+  for (const path of deletedHere) checkFileTarget(folder, path);
 
   const ctx: Cycle = { config, folder, state, report, skills, ...(deletions === undefined ? {} : { deletions }) };
   await pull(ctx, deletedHere, present);
@@ -125,6 +126,7 @@ async function pullPage(ctx: Cycle, files: ReadonlyArray<RemoteFile>, deletedHer
     if (deletedHere.has(file.path)) continue;
 
     const local = join(folder, file.path);
+    if (!present.has(file.path) && file.hash !== null) checkFileTarget(folder, file.path);
     const exists = existsSync(local);
     const localHash = exists ? hashBytes(readFileSync(local)) : undefined;
     if (localHash === (file.hash ?? undefined)) {

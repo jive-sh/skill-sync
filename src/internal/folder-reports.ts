@@ -1,5 +1,6 @@
 import { Option } from "effect";
 import { describeActivity, isQuiet, type Report } from "./file-sync";
+import type { ServiceBackoff } from "./service-backoff";
 import type { DaemonMessage } from "./wire";
 
 type Status = Extract<DaemonMessage, { type: "status" }>;
@@ -22,6 +23,22 @@ export const serviceWait = {
 /** A reconnect must replay the latest status even if it changed offline. Replaying activity would date a past edit as new. */
 export class FolderReports {
   private readonly latest = new Map<string, Status>();
+
+  /** A poll can start the shared wait before a cycle reaches any folder. Keep actionable failures visible. */
+  serviceWaitMs(input: {
+    readonly backoff: ServiceBackoff;
+    readonly folders: Iterable<string>;
+    readonly send: (status: Status) => void;
+  }): number {
+    const waitMs = input.backoff.waitMs();
+    if (waitMs === 0) return 0;
+    for (const folder of input.folders) {
+      if (this.latest.get(folder)?.recovery === "manual") continue;
+      const maybeStatus = this.changed({ folder, ...serviceWait });
+      if (Option.isSome(maybeStatus)) input.send(maybeStatus.value);
+    }
+    return waitMs;
+  }
 
   current(folder: string): Status {
     const previous = Option.fromUndefinedOr(this.latest.get(folder));

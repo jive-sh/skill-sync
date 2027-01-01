@@ -13,6 +13,7 @@
  */
 import { Option } from "effect";
 import { compactDuration } from "./comment-watch/workflow/reply-timing";
+import { LocalFileConflict } from "./file-sync";
 import { RUN_JIVE_UPGRADE } from "./jive-daemon";
 import type { FolderRecovery } from "./wire";
 
@@ -134,25 +135,28 @@ export class SyncOutage {
   constructor(private readonly clock: () => number = Date.now) {}
 
   /** A sync of `folder` failed for `reason`. Only the first failure with a cause no failing folder already has is logged. */
-  failed(input: { readonly folder: string; readonly reason: string }): FailureReport {
+  failed(input: { readonly folder: string; readonly reason: unknown }): FailureReport {
     const now = this.clock();
-    const cause = syncFailureCause(input.reason);
+    const reason = input.reason instanceof Error ? input.reason.message : String(input.reason);
+    // A local path can itself contain words from an SSH diagnostic. Only the typed conflict is safe to show.
+    const conflict = input.reason instanceof LocalFileConflict;
+    const cause: SyncFailureCause = conflict ? { kind: "other", text: reason } : syncFailureCause(reason);
     // A cause of its own is told per folder: nothing says it is the same on the others.
     const key = cause.kind === "known" ? cause.key : `${input.folder}\0${cause.text}`;
     const since = this.failing.get(input.folder)?.since ?? now;
     if (Option.isNone(this.maybePausedSince)) this.maybePausedSince = Option.some(since);
     const at = utcTime(since);
-    const body = explanation(cause);
-    const detail = cause.kind === "known"
+    const body = conflict ? reason : explanation(cause);
+    const detail = conflict || cause.kind === "known"
       ? `Not syncing since ${at}: ${body}`
       : `Not syncing since ${at}. The cause is unknown. This computer will try again automatically.`;
     const told = [...this.failing.values()].some((failure) => failure.key === key);
     this.failing.set(input.folder, { key, since });
-    const recovery = cause.kind === "known" ? cause.recovery : "unknown";
+    const recovery = conflict ? "manual" : cause.kind === "known" ? cause.recovery : "unknown";
     if (told) return { maybeLogLine: Option.none(), detail, recovery };
     return {
       maybeLogLine: Option.some(cause.kind === "known"
-        ? outageLine({ maybeSince: Option.some(at), body, reason: input.reason })
+        ? outageLine({ maybeSince: Option.some(at), body, reason })
         : `${input.folder}: not syncing since ${at}: ${body}`),
       detail,
       recovery,

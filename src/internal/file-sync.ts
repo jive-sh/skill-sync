@@ -1,5 +1,18 @@
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import type { State } from "./config";
 import { skillOf, type ListedSkill } from "./wire";
+
+/** A directory in place of an agreed file is not a deletion to propagate to other computers. */
+export class LocalFileConflict extends Error {
+  constructor(path: string) {
+    super(`A folder occupies the file path ${path}. Back up its contents, then replace the folder with the file you want to sync.`);
+  }
+}
+
+export function checkFileTarget(folder: string, path: string): void {
+  if (statSync(join(folder, path), { throwIfNoEntry: false })?.isDirectory()) throw new LocalFileConflict(path);
+}
 
 /**
  * How the enabled skills folders are kept identical across machines: through the GitHub repository the service names

@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Option } from "effect";
 import type { State } from "./config";
-import type { FileSync, Report } from "./file-sync";
+import { LocalFileConflict, type FileSync, type Report } from "./file-sync";
+import { SyncOutage } from "./sync-outage";
 import { checkedAddress, FETCH_INTERVAL_MS, GitFailed, GitSkillsRepository, NEVER_COMMITTED, repositoryRemote, sshCommandFor } from "./git-sync";
 
 /**
@@ -501,11 +502,42 @@ test("a folder that cannot accept a file leaves the next folder free to sync in 
   const cycle = a.cycle();
   // A directory at the target path prevents writing the pulled file after the fetch succeeds.
   mkdirSync(join(a.folder, "demo", "SKILL.md"), { recursive: true });
-  await expect(cycle.syncFolder(a)).rejects.toThrow("SKILL.md");
+  const conflict = await cycle.syncFolder(a).catch((cause: unknown) => cause);
+  expect(conflict).toBeInstanceOf(LocalFileConflict);
+  const outage = new SyncOutage();
+  const failed = outage.failed({ folder: a.folder, reason: conflict });
+  expect(failed.recovery).toBe("manual");
+  expect(failed.detail).toContain("A folder occupies the file path demo/SKILL.md.");
+  expect(failed.detail).toContain("Back up its contents");
+  expect(failed.detail).not.toContain(a.folder);
+  expect(outage.failed({ folder: a.folder, reason: conflict }).maybeLogLine).toEqual(Option.none());
   const folder = join(w.root, "other");
   const report = await cycle.syncFolder({ folder, state: { cursor: 0, known: {} }, serviceList: a.serviceList });
   expect(report.pulled).toEqual(["demo/SKILL.md"]);
   expect(readFileSync(join(folder, "demo", "SKILL.md"), "utf-8")).toBe("demo\n");
+  rmSync(join(a.folder, "demo", "SKILL.md"), { recursive: true });
+  expect((await a.run()).pulled).toEqual(["demo/SKILL.md"]);
+  expect(Option.isSome(outage.synced(a.folder))).toBe(true);
+}, GIT_TEST_MS);
+
+test("a directory replacing an agreed file neither deletes the repository file nor publishes the directory's contents", async () => {
+  const w = world();
+  w.commit({ "demo/SKILL.md": "demo\n" }, T0 + 10);
+  const a = w.machine("alpha");
+  await a.run();
+  const original = w.head();
+  const target = join(a.folder, "demo", "SKILL.md");
+  rmSync(target);
+  mkdirSync(target);
+  writeFileSync(join(target, "notes.md"), "keep local\n");
+  await expect(a.run()).rejects.toThrow(LocalFileConflict);
+  expect(w.head()).toBe(original);
+  expect(w.remoteFile("demo/SKILL.md")).toBe("demo\n");
+  expect(readFileSync(join(target, "notes.md"), "utf-8")).toBe("keep local\n");
+  renameSync(target, join(w.root, "backup"));
+  writeFileSync(target, "demo\n");
+  expect((await a.run()).pushed).toEqual([]);
+  expect(w.head()).toBe(original);
 }, GIT_TEST_MS);
 
 test("when Jive cannot sign, the sync fails with the SSH command's own line, not git's boilerplate, and writes nothing", async () => {

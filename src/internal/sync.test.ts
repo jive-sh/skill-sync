@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Config, State } from "./config";
 import { ServiceBackoff } from "./service-backoff";
-import { describeActivity } from "./file-sync";
+import { describeActivity, LocalFileConflict } from "./file-sync";
 import { lastSyncThroughService, syncOnce } from "./sync";
 import type { ListFilesResponse, PutFileRequest } from "./wire";
 
@@ -70,6 +70,28 @@ function fileService() {
 const running: Array<{ stop: () => void }> = [];
 afterEach(() => {
   for (const server of running.splice(0)) server.stop();
+});
+
+test("a directory blocking a service file stops the pull and cannot be sent as a deletion on the last service sync", async () => {
+  const service = fileService();
+  running.push(service.server);
+  const config: Config = { endpoint: service.endpoint, exclude: [], token: "session-token", machineKey: "machine-key", serviceBackoff: new ServiceBackoff() };
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-conflict-"));
+  try {
+    const path = "demo/SKILL.md";
+    const skills = new Set(["demo"]);
+    service.write({ path, hash: "first", editedAt: 1 });
+    mkdirSync(join(folder, path), { recursive: true });
+    const fresh: State = { cursor: 0, known: {} };
+    await expect(syncOnce(config, folder, fresh, skills)).rejects.toThrow(LocalFileConflict);
+    expect(fresh.cursor).toBe(0);
+    const agreed: State = { cursor: 1, known: { [path]: "first" }, skills: ["demo"] };
+    await expect(lastSyncThroughService(config, folder, agreed, skills)).rejects.toThrow(LocalFileConflict);
+    expect(service.head()).toBe(1);
+    expect(agreed.known[path]).toBe("first");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test("a skill added to the list in one folder is in every folder of the machine after the add's cycle and its follow-up pass, however many rows the service holds", async () => {

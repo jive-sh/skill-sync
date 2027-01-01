@@ -68,7 +68,7 @@ function fixture() {
 
   const start = async (threads: ReadonlyArray<string> = []) => {
     const host = await hostCommands({
-      home, channels: [{ channel: CHANNEL, botUsers: ['UCLAUDE'], threads }], workflows: () => Option.getOrUndefined(session.maybeWorkflows),
+      home, channels: [{ channel: CHANNEL, botUsers: ['UCLAUDE'], threads }], workflows: () => session.maybeWorkflows,
       // Every call finds its method's pace kept.
       api: new SlackApi({ client: slack.client(), tokens, now: () => clock.now += 1200 }),
     });
@@ -268,6 +268,24 @@ test('a machine that is signed out reads nothing, and answers once it is signed 
   session.maybeWorkflows = Option.some(signedIn);
   await host.turn();
   expect(slack.posts).toHaveLength(1);
+});
+
+test('signing out during a turn leaves the next command unanswered until sign-in', async () => {
+  const { slack, clock, session, signedIn, event, submissions, started, ask } = fixture();
+  const host = await started();
+  event.submit = async () => {
+    session.maybeWorkflows = Option.none();
+    return { queued: true };
+  };
+  const first = ask(SUBMIT);
+  const second = ask('workflows_list');
+  await host.turn();
+  expect(slack.posts.map(({ thread_ts }) => thread_ts)).toEqual([first]);
+  session.maybeWorkflows = Option.some(signedIn);
+  clock.now += REST_MS;
+  await host.turn();
+  expect(slack.posts.map(({ thread_ts }) => thread_ts)).toEqual([first, second]);
+  expect(submissions).toHaveLength(1);
 });
 
 test.each([

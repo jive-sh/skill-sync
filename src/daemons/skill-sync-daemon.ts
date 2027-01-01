@@ -44,6 +44,7 @@ import { FlagChange } from "../internal/comment-watch/flags/interface";
 import { readWatchSettings, type WatchChange } from "../internal/comment-watch/settings";
 import { changeWatchSettings, readPrSettings } from "../internal/watch-settings";
 import { startHarnessCommands, type HarnessCommands } from "../internal/harness-commands/host";
+import type { MachineWorkflows } from "../internal/harness-commands/run";
 import { startPrWatch, type PrWatch } from "../internal/pr-watch/host";
 import { CommentNotice } from "../internal/comment-watch/notice";
 import { Schema as WireSchema } from "effect";
@@ -497,9 +498,13 @@ let currentPrWatch = mayStart.then(runPrWatch);
 const runHarnessCommands = (): Promise<HarnessCommands> => startHarnessCommands({
   home: watchOptions.home, settingsFile: CONFIG_PATH,
   workflows: () => {
-    const config = session;
-    return config === undefined || machineId === undefined ? undefined
-      : { machineId, use: (work) => useWatch(async (watch) => work(await directoryFor(config, watch))) };
+    const maybeConfig = Option.fromUndefinedOr(session);
+    const maybeMachineId = Option.fromUndefinedOr(machineId);
+    if (Option.isNone(maybeConfig) || Option.isNone(maybeMachineId)) return Option.none();
+    return Option.some<MachineWorkflows>({
+      machineId: maybeMachineId.value,
+      use: (work) => useWatch(async (watch) => work(await directoryFor(maybeConfig.value, watch))),
+    });
   },
 });
 let currentHarnessCommands = mayStart.then(runHarnessCommands);

@@ -29,7 +29,7 @@ export const defineCommandWorkflow = (deps: {
   readonly platform: WorkflowPlatform<never>;
   readonly api: SlackApi;
   /** None while this machine is signed out. */
-  readonly workflows: () => MachineWorkflows | undefined;
+  readonly workflows: () => Option.Option<MachineWorkflows>;
   /** Done once the commands are to stop. A stop waits for the step in progress, and a workflow may never answer. */
   readonly stopping: Deferred.Deferred<never, string>;
 }) => {
@@ -64,7 +64,7 @@ export const defineCommandWorkflow = (deps: {
     const text = yield* run.run(Effect.gen(function* () {
       const maybeCommand = commandIn(command.text);
       if (Option.isNone(maybeCommand)) return yield* Effect.fail('the message holds no command');
-      const maybeWorkflows = Option.fromUndefinedOr(deps.workflows());
+      const maybeWorkflows = deps.workflows();
       if (Option.isNone(maybeWorkflows)) return yield* Effect.fail('this machine is signed out');
       const answer = Effect.tryPromise({
         try: (signal) => runCommand({

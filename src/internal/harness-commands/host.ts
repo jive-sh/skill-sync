@@ -35,7 +35,7 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
   readonly home: string;
   readonly channels: ReadonlyArray<HarnessChannel>;
   readonly api: SlackApi;
-  readonly workflows: () => MachineWorkflows | undefined;
+  readonly workflows: () => Option.Option<MachineWorkflows>;
 }) => {
   const folder = commandsFolder(home);
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
@@ -78,7 +78,7 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
   });
 
   const turn = Effect.gen(function* () {
-    if (Option.isNone(Option.fromUndefinedOr(workflows()))) return;
+    if (Option.isNone(workflows())) return;
     // A run cut off by a restart posts its own result. Its command would look unanswered until then.
     if ((yield* platform.storage.engine.runningRuns(COMMAND_WORKFLOW)) > 0) return;
     for (const one of polled) {
@@ -117,7 +117,7 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
 
 /** Starts reading the harness channels. A start that fails reads none, and the daemon's log says why; nothing is made where no Slack harness is defined. */
 export const startHarnessCommands = async (input: {
-  readonly home: string; readonly settingsFile: string; readonly workflows: () => MachineWorkflows | undefined;
+  readonly home: string; readonly settingsFile: string; readonly workflows: () => Option.Option<MachineWorkflows>;
 }): Promise<HarnessCommands> => {
   const { home, settingsFile, workflows } = input;
   const said = (what: string) => (e: unknown) => console.error(`[harness commands] ${what}: ${describeFailure(e)}`);

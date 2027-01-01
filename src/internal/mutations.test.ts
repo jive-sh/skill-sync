@@ -434,6 +434,11 @@ test('a break must change exactly one occurrence, treating the replacement liter
   expect(applyBreak({ source: 'abc', before: 'b', after: '$&' })).toEqual(Option.some('a$&c'));
 });
 
+test('a clean baseline must identify every assertion by a distinct test name', () => {
+  const xml = '<testsuites tests="2" skipped="0" failures="0"><testsuite><testcase name="same"/><testcase name="same"/></testsuite></testsuites>';
+  expect(checkedTests({ xml, exitCode: 0, mustFail: [] })).toEqual(Option.none());
+});
+
 test('only the declared assertion failures count, even when Bun exits unsuccessfully', () => {
   const report = (body: string) => `<testsuites tests="1" skipped="0" failures="1"><testsuite><testcase name="rule">${body}</testcase></testsuite></testsuites>`;
   const xml = report('<failure type="AssertionError" message="expect(received).toBe(expected)"/>');

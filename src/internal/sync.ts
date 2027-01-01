@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
@@ -73,7 +74,7 @@ export async function syncOnce(config: Config, folder: string, state: State, ski
   state.cursor = since;
   state.skills = [...skills].sort();
   for (const path of untracked) delete state.known[path];
-  const ctx: Cycle = { config, folder, state, report, skills, ...(deletions === undefined ? {} : { deletions }) };
+  const ctx: Cycle = { config, folder, state, report, skills, maybeDeletions: Option.fromUndefinedOr(deletions) };
   await pull(ctx, deletedHere, present, firstPage);
   await push(ctx, present);
   return report;
@@ -86,7 +87,7 @@ interface Cycle {
   readonly report: Report;
   readonly skills: ReadonlySet<string>;
   /** Filled with each synced path the service holds as deleted, and when it was deleted (`lastSyncThroughService`). */
-  readonly deletions?: Map<string, number>;
+  readonly maybeDeletions: Option.Option<Map<string, number>>;
 }
 
 /**
@@ -131,7 +132,10 @@ async function pullPage(ctx: Cycle, files: ReadonlyArray<RemoteFile>, deletedHer
       continue;
     }
     if (!ctx.skills.has(skillOf(file.path))) continue;
-    if (file.hash === null) ctx.deletions?.set(file.path, file.editedAt);
+    if (Option.isSome(ctx.maybeDeletions)) {
+      if (file.hash === null) ctx.maybeDeletions.value.set(file.path, file.editedAt);
+      else ctx.maybeDeletions.value.delete(file.path);
+    }
     // Never written here: the file listing skips lock names, so a pulled one would read as deleted next cycle.
     if (file.path.split("/").some(isLock)) continue;
     // Deleted here, which is newer than anything the server has; the push sends the deletion.
@@ -164,6 +168,7 @@ async function push(ctx: Cycle, present: Set<string>): Promise<void> {
     const later = await put(config, { path, hash, content: Buffer.from(bytes).toString("base64"), editedAt: editedAt(file) });
     if (later === undefined) {
       state.known[path] = hash;
+      if (Option.isSome(ctx.maybeDeletions)) ctx.maybeDeletions.value.delete(path);
       report.pushed.push(path);
     } else {
       await apply(ctx, { path, ...later }, present);
@@ -172,14 +177,55 @@ async function push(ctx: Cycle, present: Set<string>): Promise<void> {
 
   // A path this folder agreed on that is no longer on disk was deleted here. The server keeps the
   // deletion, or the next machine to sync would upload the file again.
+  const acknowledged = new Set<string>();
   for (const path of Object.keys(state.known)) {
     if (present.has(path)) continue;
+    if (Option.isSome(ctx.maybeDeletions) && existsSync(join(folder, path))) {
+      throw new Error(`The local file ${path} reappeared before deletion. Retry the sync.`);
+    }
     const later = await put(config, { path, hash: null, content: null, editedAt: Date.now() });
     if (later === undefined) {
       delete state.known[path];
+      if (Option.isSome(ctx.maybeDeletions)) acknowledged.add(path);
       report.pushed.push(`${path} (deleted)`);
     } else {
+      // A later service edit supersedes the local deletion even if its download fails.
+      if (Option.isSome(ctx.maybeDeletions)) delete state.known[path];
       await apply(ctx, { path, ...later }, present);
+    }
+  }
+  if (Option.isSome(ctx.maybeDeletions) && acknowledged.size > 0) {
+    await confirmDeletions({ config, folder, since: state.cursor, acknowledged, deletions: ctx.maybeDeletions.value });
+  }
+}
+
+/** A repeated deletion leaves the original edit time intact. Read subsequent changes without advancing the applied cursor. */
+async function confirmDeletions(input: {
+  readonly config: Config;
+  readonly folder: string;
+  readonly since: number;
+  readonly acknowledged: ReadonlySet<string>;
+  readonly deletions: Map<string, number>;
+}): Promise<void> {
+  const { config, folder, acknowledged, deletions } = input;
+  let since = input.since;
+  for (;;) {
+    const page = await listing({ config, since });
+    if (page.files.length === 0 && page.cursor === since) break;
+    if (page.files.length === 0 || !Number.isSafeInteger(page.cursor) || page.cursor <= since) {
+      throw new Error("Could not confirm deletions because the service returned an inconsistent file list. Retry the sync.");
+    }
+    for (const file of page.files) {
+      if (!acknowledged.has(file.path) && !deletions.has(file.path)) continue;
+      if (file.hash !== null) throw new Error(`The service has a new version of ${file.path}. Retry the sync to get it.`);
+      if (!Number.isSafeInteger(file.editedAt)) throw new Error(`The deletion time of ${file.path} is invalid. Retry the sync.`);
+      deletions.set(file.path, file.editedAt);
+    }
+    since = page.cursor;
+  }
+  for (const path of acknowledged) {
+    if (!Number.isSafeInteger(deletions.get(path)) || existsSync(join(folder, path))) {
+      throw new Error(`Could not confirm the deletion of ${path}. Retry the sync.`);
     }
   }
 }
@@ -199,6 +245,7 @@ async function apply(ctx: Cycle, file: ServerVersion & { readonly path: string }
   const { config, folder, state, report } = ctx;
   const local = join(folder, file.path);
   if (file.hash === null) {
+    if (Option.isSome(ctx.maybeDeletions)) ctx.maybeDeletions.value.set(file.path, file.editedAt);
     rmSync(local, { force: true });
     removeEmptyParents(folder, local);
     present.delete(file.path);
@@ -211,6 +258,10 @@ async function apply(ctx: Cycle, file: ServerVersion & { readonly path: string }
     throw new Error(`Could not verify ${file.path}. The download did not match the listed version. Retry the sync.`);
   }
   mkdirSync(dirname(local), { recursive: true });
+  if (Option.isSome(ctx.maybeDeletions) && !present.has(file.path) && existsSync(local)) {
+    throw new Error(`The local file ${file.path} reappeared during the download. Retry the sync.`);
+  }
+  if (Option.isSome(ctx.maybeDeletions)) ctx.maybeDeletions.value.delete(file.path);
   writeFileSync(local, content);
   utimesSync(local, new Date(), new Date(file.editedAt));
   state.known[file.path] = file.hash;

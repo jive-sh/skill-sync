@@ -28,7 +28,10 @@ const SERVICE_PAGE_ROWS = 500;
  * The service's file routes in this process, kept as the service keeps them: one row per path, each write taking the next
  * change number, a listing of the rows after a cursor oldest first and a page at a time, and the latest edit winning.
  */
-function fileService(refusals: ReadonlyMap<string, number> = new Map()) {
+function fileService(
+  refusals: ReadonlyMap<string, number> = new Map(),
+  afterWrite: (put: PutFileRequest, hideRow: () => void) => void = () => {},
+) {
   const requests: string[] = [];
   const rows = new Map<string, { readonly hash: string | null; readonly seq: number; readonly editedAt: number }>();
   const contents = new Map<string, Uint8Array>();
@@ -63,6 +66,7 @@ function fileService(refusals: ReadonlyMap<string, number> = new Map()) {
         }
         if (put.hash !== null && put.content !== null) contents.set(put.hash, Buffer.from(put.content, "base64"));
         write({ path: put.path, hash: put.hash, editedAt: put.editedAt });
+        afterWrite(put, () => rows.delete(put.path));
         return Response.json({ ok: true });
       }
       if (request.method === "GET" && url.pathname.startsWith("/content/")) {
@@ -159,6 +163,102 @@ test("a folder's last sync through the service reads every row from the start, a
     expect(state.cursor).toBe(service.head());
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("a final upload returns the service's deletion times, including repeated deletions and later pages", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const repeated = "jive/repeated.md";
+    const changed = "jive/changed.md";
+    const fresh = "jive/fresh.md";
+    const later = Date.now() + 60_000;
+    let accepted = 0;
+    const service = fileService(new Map(), (put): void => {
+      if (put.path === fresh) {
+        accepted = put.editedAt;
+        return;
+      }
+      for (let i = 0; i < SERVICE_PAGE_ROWS; i++) service.write({ path: `other/${i}`, hash: null, editedAt: 1 });
+      service.write({ path: put.path, hash: null, editedAt: later });
+    });
+    running.push(service.server);
+    service.write({ path: repeated, hash: null, editedAt: 1_000 });
+    service.write({ path: changed, hash: "previous", editedAt: 2_000 });
+    const state: State = { cursor: 2, known: { [repeated]: "old", [changed]: "previous", [fresh]: "old" }, skills: ["jive"] };
+    const deletions = await lastSyncThroughService(configFor(service.endpoint), folder, state, new Set(["jive"]));
+    expect(accepted).toBeGreaterThan(0);
+    expect(Object.fromEntries(deletions)).toEqual({ [repeated]: 1_000, [changed]: later, [fresh]: accepted });
+    expect(state.known).toEqual({});
+    expect(state.cursor).toBe(2);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { event: "service edit", failure: "new version" },
+  { event: "local edit", failure: "Could not confirm" },
+  { event: "retirement", failure: "HTTP 410" },
+  { event: "missing row", failure: "Could not confirm" },
+])("a $event after a deletion prevents an unverified migration", async ({ event, failure }) => {
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const path = "jive/example.md";
+    const local = join(folder, path);
+    const restored = Buffer.from("restored\n");
+    const refusals = new Map<string, number>();
+    const service = fileService(refusals, (put, hideRow): void => {
+      if (event === "service edit") {
+        const hash = hashBytes(restored);
+        service.contents.set(hash, restored);
+        service.write({ path, hash, editedAt: put.editedAt + 1_000 });
+      }
+      if (event === "local edit") writeFileSync(local, restored);
+      if (event === "retirement") refusals.set("GET /files?since=1", 410);
+      if (event === "missing row") hideRow();
+    });
+    running.push(service.server);
+    mkdirSync(dirname(local));
+    service.write({ path, hash: "previous", editedAt: 1_000 });
+    const state: State = { cursor: 1, known: { [path]: "previous" }, skills: ["jive"] };
+    const config = configFor(service.endpoint);
+    const skills = new Set(["jive"]);
+    await expect(lastSyncThroughService(config, folder, state, skills)).rejects.toThrow(failure);
+    expect(state.known).toEqual({});
+    if (event === "local edit") expect(readFileSync(local)).toEqual(restored);
+    if (event === "service edit") {
+      expect((await lastSyncThroughService(config, folder, state, skills)).size).toBe(0);
+      expect(readFileSync(local)).toEqual(restored);
+      expect(service.requests.filter((route) => route === "PUT /files")).toHaveLength(1);
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("a newer service edit survives a refused deletion, failed download and retry", async () => {
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const path = "jive/example.md";
+    const bytes = Buffer.from("later\n");
+    const hash = hashBytes(bytes);
+    const refusals = new Map([[`GET /content/${hash}`, 410]]);
+    const service = fileService(refusals);
+    running.push(service.server);
+    service.contents.set(hash, bytes);
+    service.write({ path, hash, editedAt: Date.now() + 60_000 });
+    const state: State = { cursor: 1, known: { [path]: "previous" }, skills: ["jive"] };
+    const config = configFor(service.endpoint);
+    const skills = new Set(["jive"]);
+    await expect(lastSyncThroughService(config, folder, state, skills)).rejects.toThrow("HTTP 410");
+    expect(state.known).toEqual({});
+    refusals.clear();
+    expect((await lastSyncThroughService(config, folder, state, skills)).size).toBe(0);
+    expect(readFileSync(join(folder, path))).toEqual(bytes);
+    expect(service.requests.filter((route) => route === "PUT /files")).toHaveLength(1);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
   }
 });
 

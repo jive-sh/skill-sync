@@ -207,6 +207,9 @@ async function apply(ctx: Cycle, file: ServerVersion & { readonly path: string }
     return;
   }
   const content = new Uint8Array(await (await call(config, `/content/${file.hash}`)).arrayBuffer());
+  if (hashBytes(content) !== file.hash) {
+    throw new Error(`Could not verify ${file.path}. The download did not match the listed version. Retry the sync.`);
+  }
   mkdirSync(dirname(local), { recursive: true });
   writeFileSync(local, content);
   utimesSync(local, new Date(), new Date(file.editedAt));

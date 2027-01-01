@@ -72,7 +72,7 @@ function fileService(refusals: ReadonlyMap<string, number> = new Map()) {
       return new Response("not found", { status: 404 });
     },
   });
-  return { server, write, requests, head: () => seq, endpoint: `http://127.0.0.1:${server.port}` };
+  return { server, write, contents, requests, head: () => seq, endpoint: `http://127.0.0.1:${server.port}` };
 }
 
 const configFor = (endpoint: string): Config =>
@@ -228,6 +228,41 @@ test.each([
     await expect(sync).rejects.toThrow("HTTP 410");
     expect(service.requests).toEqual(["GET /files?since=0", route]);
     if (route === "PUT /files") expect(readFileSync(join(folder, path), "utf-8")).toBe("new\n");
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test("the final service sync preserves the local file after a truncated download and retries the same version", async () => {
+  const service = fileService();
+  running.push(service.server);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const path = "jive/SKILL.md";
+    const local = join(folder, path);
+    const previous = Buffer.from("before\n");
+    const complete = Buffer.from("after\n");
+    const hash = hashBytes(complete);
+    mkdirSync(dirname(local), { recursive: true });
+    writeFileSync(local, previous);
+    service.write({ path, hash, editedAt: 1_000 });
+    service.contents.set(hash, complete.subarray(0, 2));
+    const state: State = { cursor: 0, known: { [path]: hashBytes(previous) }, skills: ["jive"] };
+    const config = configFor(service.endpoint);
+    const skills = new Set(["jive"]);
+
+    await expect(lastSyncThroughService(config, folder, state, skills)).rejects.toThrow("Could not verify jive/SKILL.md");
+    expect(service.requests).toEqual(["GET /files?since=0", `GET /content/${hash}`]);
+    expect(readFileSync(local)).toEqual(previous);
+    expect(state.known[path]).toBe(hashBytes(previous));
+    expect(state.cursor).toBe(0);
+
+    service.contents.set(hash, complete);
+    await lastSyncThroughService(config, folder, state, skills);
+    expect(readFileSync(local)).toEqual(complete);
+    expect(state.known[path]).toBe(hash);
+    expect(state.cursor).toBe(service.head());
+    expect(service.head()).toBe(1);
   } finally {
     rmSync(folder, { recursive: true, force: true });
   }

@@ -87,8 +87,12 @@ function fixture() {
 }
 const readsOfThreads = (slack: FakeSlack) => slack.requests.filter(({ url }) => url.includes('/api/conversations.replies')).length;
 const decodeResult = Schema.decodeSync(Schema.fromJsonString(Schema.Unknown));
-const decodeActivity = Schema.decodeSync(Schema.fromJsonString(Schema.Struct({
-  runtime: Schema.Struct({ workflow: Schema.Struct({ windows: Schema.Array(Schema.Unknown) }) }),
+const decodeActivity = Schema.decodeEffect(Schema.fromJsonString(Schema.Struct({
+  runtime: Schema.Struct({
+    workflow: Schema.Struct({
+      windows: Schema.Struct({ '1': Schema.Struct({ completed: Schema.NullOr(Schema.Number) }) }),
+    }),
+  }),
   workflow: Schema.Struct({ steps: Schema.Array(Schema.Unknown) }),
 })));
 /** The JSON under the first line of a result. */
@@ -125,8 +129,8 @@ test('each command of the configured agent in the configured channel is answered
   const frame = Option.getOrThrow(Option.fromUndefinedOr(await directory.activityMessage(request, host.platform)));
   expect(frame).not.toContain('UCLAUDE');
   expect(frame).not.toContain('A change');
-  const snapshot = decodeActivity(frame);
-  expect(Option.getOrThrow(Array.get(snapshot.runtime.workflow.windows, 1))).toMatchObject({ completed: 5 });
+  const snapshot = await Effect.runPromise(decodeActivity(frame));
+  expect(snapshot.runtime.workflow.windows['1'].completed).toBe(5);
   expect(snapshot.workflow.steps).toMatchObject([
     { kind: 'code', effects: [{ op: 'event', resource: 'workflow', name: 'submitted event' }] },
     { kind: 'code', effects: [{ op: 'action', resource: 'Slack thread', name: 'post result' }] },

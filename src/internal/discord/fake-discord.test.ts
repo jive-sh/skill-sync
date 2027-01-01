@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Option, Schema } from 'effect';
 import { FakeService } from '../fakes/fake-fetch.test';
+import { MESSAGE_CONTENT } from './api';
 import { BOT_PERMISSIONS, DISCORD_PERMISSION } from './permissions';
 
 const documented = (file: string): { readonly path: string; readonly json: any; readonly status?: number; readonly headers?: Record<string, string> } =>
@@ -48,8 +49,14 @@ export class FakeDiscord extends FakeService {
   limited = 0;
   /** What the bot's role allows in the server, as Discord's permission field. */
   permissions = String(BOT_PERMISSIONS);
-  /** Whether the bot may read every message's words: the Message Content intent. */
-  readsEveryMessage = false;
+  applicationFlags = 0;
+  get readsEveryMessage(): boolean {
+    return (this.applicationFlags & (MESSAGE_CONTENT.everywhere | MESSAGE_CONTENT.limited)) !== 0;
+  }
+  set readsEveryMessage(enabled: boolean) {
+    this.applicationFlags = enabled ? this.applicationFlags | MESSAGE_CONTENT.limited
+      : this.applicationFlags & ~(MESSAGE_CONTENT.everywhere | MESSAGE_CONTENT.limited);
+  }
   /** Discord can return microseconds on archive and truncate the same instant to milliseconds on subsequent reads. */
   archiveTimes = { patch: '2026-12-15T10:00:03.000134+00:00', get: '2026-12-15T10:00:03.000000+00:00' };
   private next = 1582300000000000100n;
@@ -125,7 +132,7 @@ export class FakeDiscord extends FakeService {
     const notFound = json({ message: 'Unknown Channel', code: 10003 }, 404);
     let m: RegExpExecArray | null;
     if (request.method === 'GET' && p === '/api/v10/users/@me') return json(documented('users-me.json').json);
-    if (request.method === 'GET' && p === '/api/v10/oauth2/applications/@me') return json({ ...documented('application-me.json').json, flags: this.readsEveryMessage ? 1 << 19 : 0 });
+    if (request.method === 'GET' && p === '/api/v10/oauth2/applications/@me') return json({ ...documented('application-me.json').json, flags: this.applicationFlags });
     if ((m = /^\/api\/v10\/guilds\/(\d+)\/(.+)$/.exec(p)) !== null && request.method === 'GET') {
       if (m[1] !== GUILD) return json({ message: 'Unknown Guild', code: 10004 }, 404);
       if (m[2] === `members/${BOT.id}`) return json({ user: BOT_USER, nick: null, roles: [BOT_ROLE], joined_at: '2026-12-15T09:00:00.000000+00:00', deaf: false, mute: false, flags: 0 });

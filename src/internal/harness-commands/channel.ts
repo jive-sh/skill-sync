@@ -1,5 +1,5 @@
 /** ONE HARNESS CHANNEL AS IT IS POLLED: which commands in it still wait for their results. */
-import { Effect, Option } from 'effect';
+import { Array, Effect, Option } from 'effect';
 import type { Harnesses } from '../harnesses';
 import type { SourceFailure } from '../service-failures';
 import { authoredBy, type Message, type SlackApi } from '../slack/api';
@@ -28,7 +28,7 @@ export const harnessChannels = (harnesses: Harnesses): ReadonlyArray<HarnessChan
     return {
       channel,
       botUsers: [...new Set(here.map(({ botUser }) => botUser))],
-      threads: [...new Set(here.flatMap(({ threadTs }) => threadTs ?? []))],
+      threads: [...new Set(here.flatMap(({ threadTs }) => Option.toArray(Option.fromUndefinedOr(threadTs))))],
     };
   });
 };
@@ -36,8 +36,9 @@ export const harnessChannels = (harnesses: Harnesses): ReadonlyArray<HarnessChan
 /** Before every message, as Slack writes a time. */
 const START = '0.000000';
 const newest = (times: ReadonlyArray<string>): string => times.reduce((latest, time) => (time > latest ? time : latest), START);
-const isRoot = ({ ts, thread_ts }: Message) => thread_ts === undefined || thread_ts === ts;
-const lastActive = ({ ts, latest_reply }: Message) => latest_reply ?? ts;
+const isRoot = ({ ts, thread_ts }: Message) => Option.getOrElse(Option.fromUndefinedOr(thread_ts), () => ts) === ts;
+const lastActive = ({ ts, latest_reply }: Message) => Option.getOrElse(Option.fromUndefinedOr(latest_reply), () => ts);
+const hasReplies = ({ latest_reply }: Message) => Option.isSome(Option.fromUndefinedOr(latest_reply));
 const timesIn = (threads: ReadonlyArray<{ readonly messages: ReadonlyArray<Message> }>) => threads.flatMap(({ messages }) => messages.map(({ ts }) => ts));
 
 export class PolledChannel {
@@ -45,9 +46,9 @@ export class PolledChannel {
   private threads = new Map<string, { readonly latest: string; readonly since: number }>();
 
   /** What the record holds now, so a poll that found nothing new writes nothing. */
-  private recorded: string | undefined;
+  private maybeRecorded = Option.none<string>();
 
-  private agents: ReadonlyArray<{ readonly id: string; readonly botId?: string }> | undefined;
+  private maybeAgents = Option.none<ReadonlyArray<Parameters<typeof authoredBy>[1]>>();
 
   constructor(private readonly deps: { readonly api: SlackApi; readonly channels: Channels; readonly at: HarnessChannel }) {}
 
@@ -67,23 +68,25 @@ export class PolledChannel {
       return { commands: [], answeredTo: newest([listedTo, ...timesIn(yield* threadsAfter(unlisted, listedTo))]) };
     }
     const after = maybeAnsweredTo.value;
-    this.recorded = after;
+    this.maybeRecorded = maybeAnsweredTo;
     const active = roots.filter((root) => lastActive(root) > after);
     const toRead = active.filter((root) => !this.isQuiet(root));
     const read = [
-      ...toRead.filter(({ latest_reply }) => latest_reply === undefined).map((root) => ({ root: root.ts, messages: [root] })),
-      ...yield* threadsAfter([...unlisted, ...toRead.filter(({ latest_reply }) => latest_reply !== undefined).map(({ ts }) => ts)], after),
+      ...toRead.filter((root) => !hasReplies(root)).map((root) => ({ root: root.ts, messages: [root] })),
+      ...yield* threadsAfter([...unlisted, ...toRead.filter(hasReplies).map(({ ts }) => ts)], after),
     ];
     this.threads = new Map(active.map((root) => [root.ts, this.seen(root)]));
 
-    this.agents ??= yield* Effect.forEach(botUsers, (user) => Effect.gen(() => api.botUser(user)));
-    const { agents } = this;
+    const agents = Option.isSome(this.maybeAgents) ? this.maybeAgents.value
+      : yield* Effect.forEach(botUsers, (user) => Effect.gen(() => api.botUser(user)));
+    this.maybeAgents = Option.some(agents);
     const commands: CommandPost[] = [];
     for (const { root, messages } of read) {
       for (const message of messages) {
-        const agent = agents.find((bot) => authoredBy(message, bot));
-        if (message.ts <= after || agent === undefined) continue;
-        const command = { channel, root, ts: message.ts, botUser: agent.id, text: commandText(message) };
+        if (message.ts <= after) continue;
+        const maybeAgent = Array.findFirst(agents, (bot) => authoredBy(message, bot));
+        if (Option.isNone(maybeAgent)) continue;
+        const command = { channel, root, ts: message.ts, botUser: maybeAgent.value.id, text: commandText(message) };
         if (Option.isSome(commandIn(command.text)) && !(yield* api.hasPost({ messages, ...resultOf(command) }))) commands.push(command);
       }
     }
@@ -97,7 +100,7 @@ export class PolledChannel {
   /** Every command up to a time has its result. */
   answered(to: string): Effect.Effect<unknown, string> {
     const { channels, at: { channel } } = this.deps;
-    return to === this.recorded ? Effect.void : channels.recordAnswered({ channel, to });
+    return Option.exists(this.maybeRecorded, (recorded) => recorded === to) ? Effect.void : channels.recordAnswered({ channel, to });
   }
 
   /** Has every active thread read again, as after a command that could not be answered. */
@@ -105,14 +108,16 @@ export class PolledChannel {
     this.threads.clear();
   }
 
+  private unchanged(root: Message) {
+    return Option.filter(Option.fromUndefinedOr(this.threads.get(root.ts)), (last) => last.latest === lastActive(root));
+  }
+
   private seen(root: Message) {
-    const last = this.threads.get(root.ts);
-    return last?.latest === lastActive(root) ? last : { latest: lastActive(root), since: this.deps.api.now() };
+    return Option.getOrElse(this.unchanged(root), () => ({ latest: lastActive(root), since: this.deps.api.now() }));
   }
 
   /** Whether nothing was said in a thread for so long that another read of it finds nothing new. */
   private isQuiet(root: Message): boolean {
-    const last = this.threads.get(root.ts);
-    return last?.latest === lastActive(root) && this.deps.api.now() - last.since >= REREAD_SECONDS * 1000;
+    return Option.exists(this.unchanged(root), (last) => this.deps.api.now() - last.since >= REREAD_SECONDS * 1000);
   }
 }

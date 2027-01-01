@@ -64,11 +64,11 @@ export const defineCommandWorkflow = (deps: {
     const text = yield* run.run(Effect.gen(function* () {
       const maybeCommand = commandIn(command.text);
       if (Option.isNone(maybeCommand)) return yield* Effect.fail('the message holds no command');
-      const workflows = deps.workflows();
-      if (workflows === undefined) return yield* Effect.fail('this machine is signed out');
+      const maybeWorkflows = Option.fromUndefinedOr(deps.workflows());
+      if (Option.isNone(maybeWorkflows)) return yield* Effect.fail('this machine is signed out');
       const answer = Effect.tryPromise({
         try: (signal) => runCommand({
-          command: maybeCommand.value, workflows, signal,
+          command: maybeCommand.value, workflows: maybeWorkflows.value, signal,
           // A command tried again submits the event it submitted before.
           request: { id: ts, clientId: `slack:${channel}:${root}` },
         }),

@@ -2,7 +2,7 @@
  * THE COMMANDS A SLACK HARNESS CAN POST: how the agent in the harness's channel reads this machine's workflows and submits
  * an event to one. A message holds one command, and its first line is the command.
  */
-import { Option, Schema } from 'effect';
+import { Array, Option, Predicate, Schema, String } from 'effect';
 import { answerText, type Message } from '../slack/api';
 import { parseWorkflowId, type WorkflowAddress } from '../wire';
 import type { WorkflowRequest } from '../workflows';
@@ -24,15 +24,8 @@ export type Command =
 interface Written { readonly words: ReadonlyArray<string>; readonly below: string }
 type Read = Pick<WorkflowRequest, 'operation' | 'args'> | { readonly malformed: string };
 
-const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
-const fieldsIn = (json: string): Record<string, unknown> | undefined => {
-  try {
-    const fields: unknown = JSON.parse(json);
-    return isRecord(fields) && !Array.isArray(fields) ? fields : undefined;
-  } catch {
-    return undefined;
-  }
-};
+const fieldsIn = Schema.decodeOption(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
+const workflowIn = Option.liftNullishOr(parseWorkflowId);
 
 /** The commands that name a workflow. Each reads the words after the workflow ID. */
 const WORKFLOW_COMMANDS: Record<Exclude<CommandName, 'workflows_list'>, { readonly usage: string; readonly read: (written: Written) => Read }> = {
@@ -42,24 +35,29 @@ const WORKFLOW_COMMANDS: Record<Exclude<CommandName, 'workflows_list'>, { readon
   },
   workflows_list_tasks: {
     usage: 'workflows_list_tasks <workflow ID> [how many, from 1 to 100]',
-    read: ({ words: [limit, ...more] }) => {
-      if (limit === undefined) return { operation: 'listTasks', args: {} };
-      return more.length === 0 && /^\d+$/.test(limit) ? { operation: 'listTasks', args: { limit: Number(limit) } }
+    read: ({ words }) => {
+      const maybeLimit = Array.head(words);
+      if (Option.isNone(maybeLimit)) return { operation: 'listTasks', args: {} };
+      return words.length === 1 && /^\d+$/.test(maybeLimit.value) ? { operation: 'listTasks', args: { limit: Number(maybeLimit.value) } }
         : { malformed: 'After the workflow ID it takes only how many tasks to list.' };
     },
   },
   workflows_get_task: {
     usage: 'workflows_get_task <workflow ID> <task ID>',
-    read: ({ words: [task, ...more] }) => (task !== undefined && more.length === 0 ? { operation: 'getTask', args: { task } }
-      : { malformed: 'It takes a workflow ID and one task ID.' }),
+    read: ({ words }) => {
+      if (!Predicate.isTupleOf(words, 1)) return { malformed: 'It takes a workflow ID and one task ID.' };
+      const [task] = words;
+      return { operation: 'getTask', args: { task } };
+    },
   },
   workflows_submit_event: {
     usage: 'workflows_submit_event <workflow ID> <event> <request ID>\n{"field": "value"}',
-    read: ({ words: [event, requestId, ...more], below }) => {
-      if (event === undefined || requestId === undefined || more.length > 0) return { malformed: 'It takes a workflow ID, an event and a request ID.' };
-      const fields = fieldsIn(below);
-      return fields === undefined ? { malformed: 'The lines under it must be one JSON object holding the fields of the event, and nothing else.' }
-        : { operation: 'submitEvent', args: { event, requestId, fields } };
+    read: ({ words, below }) => {
+      if (!Predicate.isTupleOf(words, 2)) return { malformed: 'It takes a workflow ID, an event and a request ID.' };
+      const [event, requestId] = words;
+      const maybeFields = fieldsIn(below);
+      return Option.isNone(maybeFields) ? { malformed: 'The lines under it must be one JSON object holding the fields of the event, and nothing else.' }
+        : { operation: 'submitEvent', args: { event, requestId, fields: maybeFields.value } };
     },
   },
 };
@@ -82,15 +80,15 @@ export const commandText = (message: Message): string => answerText(message, { l
 /** The command a text holds; none for any other text. A malformed one says why, so the agent that waits for it hears. */
 export const commandIn = (text: string): Option.Option<Command> => {
   const lines = text.split(/\r?\n/).filter((line) => !/^\s*```\w*\s*$/.test(line));
-  const start = lines.findIndex((line) => line.trim() !== '');
-  if (start === -1) return Option.none();
+  const content = Array.dropWhile(lines, (line) => line.trim() === '');
+  if (!Array.isArrayNonEmpty(content)) return Option.none();
+  const [first, ...below] = content;
   // The agent may mention the bot it answers, or write the command as code.
-  const [name = '', ...words] = lines[start]!.replace(/^(?:\s*<?@[UW][A-Z0-9]+>?)+/, '').replace(/^[\s`]+|[\s`]+$/g, '').split(/\s+/);
+  const [name, ...words] = String.split(first.replace(/^(?:\s*<?@[UW][A-Z0-9]+>?)+/, '').replace(/^[\s`]+|[\s`]+$/g, ''), /\s+/);
   if (name === 'workflows_list') return Option.some(words.length === 0 ? { name } : { name, malformed: 'It takes nothing after its name.' });
   if (!isWorkflowCommand(name)) return Option.none();
-  const [id = '', ...rest] = words;
-  const workflow = parseWorkflowId(id);
-  if (workflow === undefined) return Option.some({ name, malformed: 'A workflow ID comes first, as workflows_list gives it.' });
-  const read = WORKFLOW_COMMANDS[name].read({ words: rest, below: lines.slice(start + 1).join('\n').replace(/`+\s*$/, '') });
-  return Option.some('malformed' in read ? { name, malformed: read.malformed } : { name, workflow, ...read });
+  const maybeWorkflow = Option.flatMap(Array.head(words), workflowIn);
+  if (Option.isNone(maybeWorkflow)) return Option.some({ name, malformed: 'A workflow ID comes first, as workflows_list gives it.' });
+  const read = WORKFLOW_COMMANDS[name].read({ words: words.slice(1), below: below.join('\n').replace(/`+\s*$/, '') });
+  return Option.some('malformed' in read ? { name, malformed: read.malformed } : { name, workflow: maybeWorkflow.value, ...read });
 };

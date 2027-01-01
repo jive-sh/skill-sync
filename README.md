@@ -362,12 +362,19 @@ it commits every skill on the service's synced list. Two machines seeding at onc
 Git reaches GitHub over SSH through `jive org <organization> ssh`, with the organization the service names, which the
 clone names as its `core.sshCommand`. The daemon creates and stores no credential: Jive signs for the organization, so
 the machine needs a Jive sign-in that reaches that organization. The daemon's commits are not signed. When a fetch or a
-push fails, the sync fails with one line naming the cause, writes nothing to the folder, and runs again on the next
-trigger:
+push fails, the sync writes nothing to the folder, keeps every edit in it, and runs again on the next trigger. Each cause
+is logged once, when it starts, in plain words followed by the line git printed, and once more when every folder syncs
+again; the dashboard shows each failing folder with the same words. While Jive's server fails:
 
 ```
-/Users/alex/.agents/skills: sync failed: git fetch failed: <the line jive printed>
+Skills are not syncing between your computers since 2027-01-01 00:43:00 UTC: Jive's server is failing, so this computer cannot reach the skills repository on GitHub. Nothing is lost: edits stay on this computer. They sync by themselves once Jive's server is back. Cause: git fetch failed: jive org ozyman42 ssh: jive's daemon could not check your session: Jive's server could not check this machine's session: [Request ID: c819698de83e08a4] Server Error; run the command again
+Skills are syncing between your computers again; they had not synced for 2h 14m. Edits made meanwhile have been sent.
 ```
+
+Jive's server failing or out of reach, and GitHub out of reach, end by themselves. Being signed out of Jive (`jive user
+login`), jive-daemon not answering (`jive upgrade`), GitHub refusing the organization's Jive key, and a skills
+repository GitHub cannot find each need a person, and the line says what to do. Any other cause is logged once per
+folder, in the failure's own words.
 
 Never committed: `autonomous-skill-refinement/typesafe-api-key`, which holds a credential. It is never listed, committed
 or pushed (a push whose commits carry it is refused, whoever made them), and the repository's copy, if one ever appears,
@@ -608,6 +615,10 @@ run history and files on this machine.
   with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
   tries; any other failure of either is one. Classify first checks that a writer is available, and fails the same way
   when none is, so an item no writer can draft spends no Jev call.
+  A subscription that refuses for billing (Claude's "Credit balance is too low", Codex's "Your workspace is out of
+  credits") fails the same way, and the task records at most that its provider refused the request for billing, never
+  the provider's words (`src/internal/writer/limit.ts`). Codex's "Quota exceeded" stays a failure of the call: Codex
+  gives it for an organization's usage limit too.
 - **Edits made while a run works:** a run takes minutes, and the skills it changes can be edited meanwhile, by hand or
   by another machine's install pulled here. Install applies the winner's exact replacements to each skill's text as it
   is then, so every edit outside the lines the winner replaces is kept, and runs the rule-deletion check again on that

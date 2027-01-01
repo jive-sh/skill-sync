@@ -4,7 +4,11 @@
  * could, until when, in its own terms.
  */
 import { expect, test } from 'bun:test';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Effect, Option } from 'effect';
+import { claudeWriter } from '../writer/claude';
 import { WriterError, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../writer/selection';
 import { managedWriter } from './managed-writer';
@@ -101,6 +105,35 @@ test("a comparison's own writer failure tells the step only that the writer fail
   const failure = await Effect.runPromise(Effect.flip(compare));
   expect(failure).toMatchObject({ _tag: 'WriterError', reason: 'the writer failed to write' });
   expect(withheld).toEqual(['claude:.claude-alex failed: the request was malformed']);
+});
+
+test.skipIf(process.platform === 'win32')("a Claude that refuses for billing leaves the item waiting, told only that Claude refused for billing, and logs none of Claude's words", async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'managed-billing-'));
+  try {
+    const command = join(folder, 'claude');
+    writeFileSync(command, `#!/bin/sh
+printf '%s\\n' '${JSON.stringify({ is_error: true, result: 'Credit balance too low · Add funds: https://platform.claude.com/settings/billing', total_cost_usd: 0, usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } })}'
+`);
+    chmodSync(command, 0o700);
+    const claude = claudeWriter({ claudeCommand: command, claudeConfigDir: folder, model: 'fixture-model', scratch: join(folder, 'scratch'), tool: 'claude:.claude-alex' });
+    // Signed in and under its limits: only the call itself refuses.
+    const signedIn: InferenceSubscription = {
+      tool: claude.tool, provider: claude.provider, model: claude.model, acpAgent: () => Option.none(),
+      async available() { return { available: true }; },
+      write: (input) => claude.write(input),
+    };
+    const { writer, withheld } = managed([signedIn]);
+    expect(await writer.write(request)).toEqual({ unavailable: {
+      service: 'writer', reason: 'writers unavailable: claude:.claude-alex claude refused the request for billing', maybeRetryAt: Option.none(),
+    } });
+    const compare = Option.getOrThrow(writer.maybeSelection).run((backend) => Effect.gen(() => backend.write(request)));
+    expect(await Effect.runPromise(Effect.flip(compare))).toMatchObject({
+      _tag: 'OutsideServiceUnavailable', service: 'writer', reason: 'writers unavailable: claude:.claude-alex claude refused the request for billing',
+    });
+    expect(withheld).toEqual([]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
 });
 
 test('a refusal for a usage limit is no failure of the writer, so nothing is kept back for the log', async () => {

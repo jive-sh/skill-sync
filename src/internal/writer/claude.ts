@@ -3,7 +3,7 @@ import { Effect, Option, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WriterError, type AcpLaunch, type InferenceSubscription, type UsageObservation, type Written } from './interface';
-import { isUsageLimit } from './limit';
+import { billingRefusal, isBillingRefusal, isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 import { accountReading } from '../agents';
 import { claude, claudeConfigDirEnv } from '../agents/claude';
@@ -17,8 +17,11 @@ import { ACP_ADAPTERS, acpAdapterLaunch } from './acp-adapter';
  */
 const CLAUDE_CANNOT = /overloaded|not logged in/i;
 /** Claude's failure `text`: an outside one where its words say it could not do the work, else `WriterError` with `reason`. */
-export const claudeFailure = (input: { readonly text: string; readonly reason: string }): WriterError | OutsideServiceUnavailable =>
-  isUsageLimit(input.text) || CLAUDE_CANNOT.test(input.text) ? new OutsideServiceUnavailable({ service: 'claude', reason: input.text.slice(0, 600) }) : new WriterError({ reason: input.reason });
+export const claudeFailure = (input: { readonly text: string; readonly reason: string }): WriterError | OutsideServiceUnavailable => {
+  if (isUsageLimit(input.text) || CLAUDE_CANNOT.test(input.text)) return new OutsideServiceUnavailable({ service: 'claude', reason: input.text.slice(0, 600) });
+  if (isBillingRefusal(input.text)) return new OutsideServiceUnavailable({ service: 'claude', reason: billingRefusal('claude') });
+  return new WriterError({ reason: input.reason });
+};
 
 /** Which Claude account and model the calls run on, and where each call's system prompt file is written. */
 export interface WriterConfig {

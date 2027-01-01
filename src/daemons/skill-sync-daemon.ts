@@ -20,6 +20,7 @@ import {
   SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService, type SessionStartFailure,
 } from "../internal/server";
 import { describeWait, ServiceBackoff } from "../internal/service-backoff";
+import { SyncOutage } from "../internal/sync-outage";
 import { describeActivity, isQuiet, type FileSync, type Report } from "../internal/file-sync";
 import { lastSyncThroughService, serviceFileSync } from "../internal/sync";
 import { checkedAddress, GitSkillsRepository, repositoryRemote, sshCommandFor } from "../internal/git-sync";
@@ -158,6 +159,9 @@ function renamed(id: string): void {
 /** Every request to the service, from any session, waits on this after the service refused one for its load or its fault. */
 const serviceBackoff = new ServiceBackoff();
 
+/** The folders whose syncs fail, so a cause is logged once when it starts and once when every folder syncs again. */
+const syncOutage = new SyncOutage();
+
 /** The device token a sign-in gave, while signed in: it only starts sessions (`MachineSessionRequest`). */
 let deviceToken: string | undefined;
 /** Set while a session runs: its token, never the device token. Everything that talks to the server reads it; signing out clears it. */
@@ -210,6 +214,7 @@ function applyPrefs(folders: ReadonlyArray<FolderPrefs>): void {
   const stopped = [...new Set([...prefs.keys(), ...Object.keys(states)])].filter((folder) => !next.has(folder));
   for (const folder of stopped) {
     delete states[folder];
+    syncOutage.stopped(folder);
     console.log(`stopped syncing ${folder}`);
   }
   if (stopped.length > 0) saveStates(states);
@@ -254,7 +259,12 @@ function connect(): void {
     console.log("connected to the hub");
     // Whatever the hub last heard from a previous connection is stale until re-sent.
     reported.clear();
-    for (const folder of prefs.keys()) report(folder, "idle");
+    // A folder whose syncs are failing stays so on the dashboard until one succeeds.
+    for (const folder of prefs.keys()) {
+      const maybeDetail = syncOutage.detailFor(folder);
+      if (Option.isSome(maybeDetail)) report(folder, "attention", maybeDetail.value);
+      else report(folder, "idle");
+    }
     reportedUsage = "";
     reportUsage();
     reportedRefinement = "";
@@ -801,6 +811,8 @@ async function runCycle(): Promise<void> {
         const result = await fileSync.syncFolder({ folder, state: stateFor(states, folder), serviceList: skills });
         saveStates(states);
         log(folder, result);
+        const maybeSyncingAgain = syncOutage.synced(folder);
+        if (Option.isSome(maybeSyncingAgain)) console.log(maybeSyncingAgain.value);
         if (result.rejected.length > 0) report(folder, "attention", result.rejected.join("; "), describeActivity(result) || undefined);
         else report(folder, "idle", undefined, isQuiet(result) ? undefined : describeActivity(result));
         // What this folder pushed is pulled into the machine's other folders on the follow-up pass.
@@ -816,9 +828,11 @@ async function runCycle(): Promise<void> {
           waitingForService();
           break;
         }
-        // One failed folder must not end the daemon or the other folders: the usual cause is the network.
-        console.error(`${folder}: sync failed: ${reason}`);
-        report(folder, "attention", `sync failed: ${reason}`);
+        // One failed folder must not end the daemon or the other folders: the usual cause is the network. A cause is logged
+        // once, when it starts, not on every folder every cycle (`SyncOutage`).
+        const failure = syncOutage.failed({ folder, reason });
+        if (Option.isSome(failure.maybeLogLine)) console.error(failure.maybeLogLine.value);
+        report(folder, "attention", failure.detail);
       }
     }
     keepGlobalInstructions();

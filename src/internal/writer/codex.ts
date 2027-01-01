@@ -7,7 +7,7 @@ import { codex, extensionBinaries } from '../agents/codex';
 import { findCommand, runCommand } from '../agents/command';
 import { ACP_ADAPTERS, acpAdapterLaunch } from './acp-adapter';
 import { WriterError, type AcpLaunch, type InferenceSubscription, type WriterAvailability, type WriterInput } from './interface';
-import { isUsageLimit } from './limit';
+import { billingRefusal, isBillingRefusal, isUsageLimit } from './limit';
 import { accountAvailability, unavailable } from './selection';
 
 const argsFor = (model: string) => [
@@ -107,9 +107,9 @@ export const codexWriter = ({ home, scratch, account, model, tool, command = fin
       };
       if (reply.code !== 0 || error !== undefined) {
         const reason = (error ?? reply.stderr).slice(0, 600);
-        return yield* Effect.fail(isUsageLimit(reason) || CODEX_CANNOT.test(reason)
-          ? unavailable(tool, reason, spend)
-          : new WriterError({ reason: 'codex exec failed: ' + reason }));
+        if (isUsageLimit(reason) || CODEX_CANNOT.test(reason)) return yield* Effect.fail(unavailable(tool, reason, spend));
+        if (isBillingRefusal(reason)) return yield* Effect.fail(unavailable(tool, billingRefusal('codex'), spend));
+        return yield* Effect.fail(new WriterError({ reason: 'codex exec failed: ' + reason }));
       }
       if (usedTool || text === undefined || spend === undefined) return yield* new WriterError({ reason: 'codex did not return a tool-free reply with usage' });
       return { text, spend };

@@ -1,3 +1,5 @@
+import type { InferenceSubscription } from './interface';
+
 /**
  * A USAGE LIMIT, AS AN INFERENCE SUBSCRIPTION REFUSES FOR ONE: the one definition every provider's refusal, every selection
  * and every recorded outcome is read by. Claude says "You've hit your weekly limit · resets 6am (UTC)" or "Claude usage limit
@@ -7,6 +9,21 @@ const USAGE_LIMIT = /hit your .*limit|usage limit|rate limit|too many requests/i
 
 /** Whether words say a subscription hit a usage limit. Pure. */
 export const isUsageLimit = (text: string): boolean => USAGE_LIMIT.test(text);
+
+/**
+ * A BILLING REFUSAL: the provider would not do the work because the account it bills has no credit left, which no item
+ * caused. Claude says "Credit balance is too low" or "Credit balance too low · Add funds: …"
+ * (https://code.claude.com/docs/en/errors#credit-balance-is-too-low), Codex "Your workspace is out of credits. …"
+ * (`UsageLimitReachedError` in https://github.com/openai/codex/blob/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/protocol/src/error.rs).
+ * Codex's "Quota exceeded. Check your plan and billing details." is not one: it also stands for an organization's usage limit.
+ */
+const BILLING = /credit balance (?:is )?too low|workspace is out of credits/i;
+
+/** Whether words say a subscription refused for billing. Read only where they say no usage limit (`isUsageLimit`). Pure. */
+export const isBillingRefusal = (text: string): boolean => BILLING.test(text);
+
+/** The reason a billing refusal is recorded with: the task, which others read, gets that fact and never the provider's words. */
+export const billingRefusal = (provider: InferenceSubscription['provider']): string => `${provider} refused the request for billing`;
 
 const HOUR = 60 * 60;
 const DAY = 24 * HOUR;

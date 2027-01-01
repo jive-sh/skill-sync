@@ -97,8 +97,10 @@ const pressTab = Effect.fn(function* ({ shell, cwd, env, typed }: Session) {
     }),
     (term) => Effect.sync(() => term.close()),
   );
+  // On Linux Bun attaches the PTY to stdio without making it the shell's controlling terminal.
+  const launcher = process.platform === "linux" ? ["/usr/bin/setsid", "--ctty", "--wait"] : [];
   const code = yield* Effect.tryPromise({
-    try: (signal) => Bun.spawn([shell.executable, ...shell.args], {
+    try: (signal) => Bun.spawn([...launcher, shell.executable, ...shell.args], {
       cwd, env, terminal, signal, timeout: 20_000, killSignal: "SIGKILL",
     }).exited,
     catch: (cause) => `could not run ${shell.name}: ${String(cause)}`,
@@ -183,9 +185,10 @@ const audit = Effect.gen(function* () {
   yield* fs.copyFile(resolve("dist", target, "multi-call-binary"), binary);
   yield* fs.chmod(binary, 0o755);
 
+  const bashStartup = join(root, "bash", process.platform === "darwin" ? ".bash_profile" : ".bashrc");
   const shells: Shell[] = [{
     name: "bash", executable: "/bin/bash",
-    args: ["--noprofile", "--rcfile", join(root, "bash", process.platform === "darwin" ? ".bash_profile" : ".bashrc"), "-i"],
+    args: ["--noprofile", "--rcfile", bashStartup, "-i"],
   }];
   if (process.platform === "darwin") shells.push({ name: "zsh", executable: "/bin/zsh", args: ["-i"] });
   if (target === "linux-x64") {
@@ -200,7 +203,7 @@ const audit = Effect.gen(function* () {
     const home = join(root, shell.name);
     const env = {
       HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: join(home, ".config"), SHELL: shell.executable,
-      PATH: `${root}:/usr/bin:/bin`, TERM: "xterm-256color", PS1: prompt, CI: "1",
+      PATH: `${root}:/usr/bin:/bin`, TERM: "xterm-256color", CI: "1",
     };
     yield* Effect.log(`${target}: testing ${binary} with ${shell.executable}`);
     if (Option.isNone(Option.fromNullOr(Bun.which(shell.executable)))) {
@@ -220,6 +223,13 @@ const audit = Effect.gen(function* () {
       catch: (cause) => `could not start ${binary}: ${String(cause)}`,
     });
     if (!setup.success) return yield* Effect.fail(`${shell.name} completion setup exited ${setup.exitCode}: ${setup.stderr.toString()}`);
+    // System startup files can replace an inherited PS1. Set it after the installed hook loads.
+    if (shell.name !== "fish") {
+      const startup = shell.name === "bash" ? bashStartup : join(home, ".zshrc");
+      const installed = yield* fs.readFileString(startup);
+      const editing = shell.name === "bash" ? "set -o emacs" : "bindkey -e";
+      yield* fs.writeFileString(startup, `${installed}\n${editing}\nPS1='${prompt}'\n`);
+    }
 
     for (const example of cases) {
       const label = `${target} ${shell.name}: skill-sync ${example.typed}<Tab> (daemon ${example.daemon})`;

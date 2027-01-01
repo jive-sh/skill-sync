@@ -5,10 +5,11 @@
  * fallback. The daemon starts it (`startSkillRefinement`), reports what the platform's dashboard shows (`pageData`) and
  * passes on the dashboard's limit changes (`setLimit`).
  *
- * Configuration, read once at the start: `TYPESAFE_API_KEY` (or the skill folder's `typesafe-api-key` file) for Jev, the
- * inference subscriptions every generative call runs on, in their order (`inferenceSubscriptions` in the settings file,
- * `writer/subscriptions.ts`), and `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR`, the Claude Code config folder whose copy of the
- * skill the runner works from (by default the account folder holding it, `locateSkillCopy`). Nothing here names a machine.
+ * Configuration, read once at the start: the inference subscriptions every generative call runs on, in their order
+ * (`inferenceSubscriptions` in the settings file, `writer/subscriptions.ts`), and `SKILL_REFINEMENT_CLAUDE_CONFIG_DIR`,
+ * the Claude Code config folder whose copy of the skill the runner works from (by default the account folder holding it,
+ * `locateSkillCopy`). Jev is asked through Jive, as the person signed in on the machine (`jev/organization.ts`). Nothing
+ * here names a machine.
  */
 import { runner } from '../local-platform';
 import { z } from 'zod';
@@ -35,8 +36,9 @@ import { managedWriter, type ManagedWriter } from './managed-writer';
 import { describeManagedFailure, runManagedWorker, type ManagedOperation } from './managed-worker-loop';
 import { FALLBACK_FOR_MS, makeManagedWaiter, SYSTEM_CLOCK, Wakes, type AwaitLiveAnswer } from './managed-wait';
 import { describeManagedStep, type ManagedTurn } from './managed-step-log';
-import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
-import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
+import { JEV_MODEL, JEV_ORGANIZATION, JevLive } from '../jev/impl';
+import { OrganizationClassifier } from '../jev/organization';
+import { draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
@@ -54,8 +56,6 @@ import type { LimitChange, RefinementPageData } from '../wire';
 
 export interface ServiceConfig {
   readonly folders: WorkflowFolders;
-  /** Jev's API key, read when used; empty while none is set, so its steps fail with that reason. */
-  readonly typesafeApiKey: () => string;
   readonly jevModel: string;
   /** The machine accounts available to bind to the workflow's declared resources. */
   readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>;
@@ -82,12 +82,12 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   const platform = skillRefinementPlatform(folders);
   const intake = makeIntake({ intake: intakeFolder(folders), intakes: config.intakes, installed: installedFolder(folders) });
   // Everything a run reads beyond the item: an item that ended without an install runs again once any of it changes.
-  // A key put in place queues the items its absence stopped; a change to Draft or the judge queues every item that
-  // ended under the old one; an edit to a skill (an install, another machine's edit pulled) queues those that would draft on it.
+  // A change to Draft or the judge queues every item that ended under the old one; an edit to a skill (an install,
+  // another machine's edit pulled) queues those that would draft on it.
   const now = config.now ?? (() => Date.now() / 1000);
   const configFingerprint = () => JSON.stringify({
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
-    jev: config.jevModel, jevKeySet: classifierBinding(config) !== undefined, subscriptions: describeSubscriptions(config.subscriptions),
+    jev: config.jevModel, subscriptions: describeSubscriptions(config.subscriptions),
     bindings: config.subscriptions.map(({ resource, connector }) => [resource, connector]),
   });
   const models = refinementModels(config, writers);
@@ -216,8 +216,10 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   return { platform, intake, runtime, turn, kick, wakeDueRetries, copyDrainedQueue, models, pageData };
 };
 
-/** What the live modules need beyond the service's configuration: skill-sync's synced list. */
+/** What the live modules need beyond the service's configuration: skill-sync's synced list, and the home jive-daemon serves. */
 export interface LiveInputs {
+  /** The home whose jive-daemon carries Jev's questions to the organization, signed in as this machine's person. */
+  readonly home: string;
   readonly syncedSkills: SyncedSkills;
   /** The synced skills' names as the daemon last heard them, with no request to the server. */
   readonly syncedNames: SyncedNames;
@@ -226,8 +228,8 @@ export interface LiveInputs {
 }
 
 /** The live modules the workflow's steps call: the declared Jev classifier, the generative model and the synced skills. */
-export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills' | 'syncedNames' | 'addToSynced'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
-  JevLive({ apiKey: () => classifierBinding(config)?.key ?? '', model: config.jevModel }),
+export const liveModules = (config: ServiceConfig, live: LiveInputs, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
+  JevLive({ classifier: new OrganizationClassifier({ home: live.home, organization: JEV_ORGANIZATION }), model: config.jevModel }),
   Layer.succeed(Writer, writers.writer),
   SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills, syncedNames: live.syncedNames, addToSynced: live.addToSynced }),
 );
@@ -359,7 +361,6 @@ export const startSkillRefinement = async (input: {
   if (subscriptions._tag === 'Failure') return input.onState({ notRunning: subscriptions.failure });
   const config: ServiceConfig = {
     folders: copy.folders,
-    typesafeApiKey: typesafeApiKeyFrom(copy.jevKeyFile),
     jevModel: JEV_MODEL,
     subscriptions: subscriptions.success,
     opusJudgeGrades: OPUS_JUDGE_ORIGINAL.grades,
@@ -380,7 +381,7 @@ export const startSkillRefinement = async (input: {
   /** What ends the managed worker's wait at once: a feedback item queued for it, a limit changed. */
   const managedWakes = new Wakes();
   let reporting = new AbortController();
-  console.log(`[skill refinement] Jev ${classifierBinding(config) ? 'configured' : 'unavailable'}, writers: ${service.models.writer}`);
+  console.log(`[skill refinement] Jev through Jive organization ${JEV_ORGANIZATION}, writers: ${service.models.writer}`);
   for (const { entry, reason } of writers.unbound) console.log(`[skill refinement] ${entry} is not bound to a writer: ${reason}`);
   // Admission, history and the managed worker keep running; only local drafting stops, and the dashboard says why.
   const stoppedDrafting = draftingNotRunning(writers);
@@ -466,9 +467,8 @@ export const startSkillRefinement = async (input: {
     });
   }
   for (const folder of config.intakes) fs.watch(folder, () => service.kick());
-  // The key's arrival changes every task's inputs (`configFingerprint`), which no note or listing announces: the waiting Pick is woken to read them.
-  fs.watch(copy.skillFolder, (_, file) => { if (file === path.basename(copy.jevKeyFile)) service.platform.wakes.wakePicksOf(WORKFLOW, 'the Jev key was set'); });
-  // Likewise a skill's text (`configFingerprint`): one pulled from another machine arrives with no run or item to wake the Pick.
+  // A skill's text is one of every task's inputs (`configFingerprint`), and one pulled from another machine arrives with no
+  // run or item to announce it: the waiting Pick is woken to read it.
   for (const skill of fs.readdirSync(copy.folders.skills).filter((d) => fs.existsSync(path.join(copy.folders.skills, d, 'SKILL.md')))) {
     fs.watch(path.join(copy.folders.skills, skill), (_, file) => { if (file === 'SKILL.md') service.platform.wakes.wakePicksOf(WORKFLOW, `skill ${skill} changed`); });
   }

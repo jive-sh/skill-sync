@@ -3,8 +3,7 @@
  * other such failure, and once per failure.
  */
 import { expect, test } from 'bun:test';
-import { describeFailure, isOutsideFailure } from '@jive-sh/workflow-platform';
-import { jevRefused } from '../../jev/impl';
+import { describeFailure, isOutsideFailure, OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { claudeFailure } from '../writer/impl';
 import { RETRY_AFTER_SECONDS, retryAt, retryInput } from './retry';
 
@@ -54,7 +53,7 @@ test('a failure the workflow platform counts as no try is retried as the error a
   const limit = `failed: ${describeFailure(claudeFailure({ text: WEEKLY.replace(/^.*?You/, 'You'), reason: 'claude failed' }))}`;
   expect(isOutsideFailure(limit)).toBe(true);
   expect(retryAt({ why: limit, at })).toBe(utc('2026-11-28T06:00:00Z'));
-  const jev = `failed: ${describeFailure(jevRefused({ status: 400, text: '{"detail":{"error_type":"api_usage_error","message":"Unknown model: jev-latest"}}' }))}`;
+  const jev = `failed: ${describeFailure(new OutsideServiceUnavailable({ service: 'jev', reason: "this machine is not signed in to Jive, so it can't ask acme's classifier: run `jive user login`" }))}`;
   expect(isOutsideFailure(jev)).toBe(true);
   expect(retryAt({ why: jev, at })).toBe(at + RETRY_AFTER_SECONDS);
   // A signed-out account is the account's, never the item's.
@@ -65,8 +64,4 @@ test('a failure the workflow platform counts as no try is retried as the error a
 
 test('a failure of the call itself stays a try', () => {
   expect(claudeFailure({ text: 'the prompt is too long', reason: 'claude failed: the prompt is too long' })._tag).toBe('WriterError');
-  expect(jevRefused({ status: 422, text: 'questions: too many' })._tag).toBe('JevError');
-  // No credit left is Jev's account, never the item: no try.
-  expect(jevRefused({ status: 402, text: '{"detail":{"error_type":"billing_error"}}' })._tag).toBe('OutsideServiceUnavailable');
-  expect(jevRefused({ status: 503, text: '' })._tag).toBe('OutsideServiceUnavailable');
 });

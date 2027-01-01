@@ -1,4 +1,4 @@
-import { Effect, Option, Result } from 'effect';
+import { Effect, Option } from 'effect';
 import { refinement, skillRefinement, type runManagedTurn } from 'skill-sync-managed-runtime';
 import {
   activityModelGroups, activityOfGraph, jev, MODEL_BINDING_DEFAULTS, selectModel,
@@ -17,12 +17,17 @@ const pair = ({ resource, model }: ModelChoice) => JSON.stringify([resource, mod
 const uniqueChoices = (groups: Groups) => [...new Map(Object.values(groups).flatMap(group =>
   group.choices.map(choice => [pair(choice), choice] as const))).values()];
 const agentGroups = (groups: Groups) => Object.fromEntries(Object.entries(groups).filter(([, group]) => group.kind === 'agent'));
-const declared = uniqueChoices(refinement.modelGroups);
-const declaredWriters = new Set(uniqueChoices(agentGroups(refinement.modelGroups)).map(pair));
+/**
+ * The choices this machine offers the organization's managed steps: its writers only. The managed worker's Jev
+ * (`jive-agentic-workflow-skill-refinement`'s `jev`) asks TypeSafe with a key of the machine's own, which no machine
+ * holds now, so the organization is offered no classifier and gives this machine no step that asks one.
+ */
+const declaredWriterChoices = uniqueChoices(agentGroups(refinement.modelGroups));
+const declaredWriters = new Set(declaredWriterChoices.map(pair));
 const checking = refinement.modelGroups[refinement.steps.CLASSIFY.modelGroup];
 export const classifierConnector = 'TypeSafe';
 
-type Config = Pick<ServiceConfig, 'jevModel' | 'typesafeApiKey'>;
+type Config = Pick<ServiceConfig, 'jevModel'>;
 type Offers = NonNullable<Parameters<typeof runManagedTurn>[0]['modelOffers']>;
 type Subscription = Pick<ActivityModelBinding, 'available' | 'maybePlan' | 'maybeWindows'>;
 
@@ -136,16 +141,17 @@ export function boundWriter(writers: WriterSelection, choice: SelectedModel) {
   });
 }
 
-/** Check the key at the point of use. A missing classifier cannot be replaced with an unrelated writer. */
+/**
+ * The local runner's classifier: Jev, asked through the organization's TypeSafe connector, bound whenever the
+ * configured model is the one the checking group declares. A missing classifier cannot be replaced with an unrelated writer.
+ */
 export function classifierBinding(config: Config) {
-  const key = Result.getOrElse(Result.try(() => config.typesafeApiKey().trim()), () => '');
-  const maybeSelected = selectModel({
+  return Option.getOrUndefined(selectModel({
     group: checking,
-    resolve: ({ resource, model }) => resource === 'jev' && model === config.jevModel && key.length > 0
+    resolve: ({ resource, model }) => resource === 'jev' && model === config.jevModel
       ? Option.some({ ...MODEL_BINDING_DEFAULTS, icon: jev.icon, connector: classifierConnector, available: true, maybeWindows: Option.some([]) })
       : Option.none(),
-  });
-  return Option.getOrUndefined(Option.map(maybeSelected, (selected) => ({ selected, key })));
+  }));
 }
 
 export function refinementModels(config: Config, writers?: WriterSelection) {
@@ -174,8 +180,8 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
   const snapshot = async (observation?: UsageObservation) => {
     const entries = new Map<string, ActivityModelBinding>();
     const classifier = classifierBinding(config);
-    if (classifier) entries.set(pair(classifier.selected), {
-      ...MODEL_BINDING_DEFAULTS, connector: classifier.selected.connector, icon: jev.icon, available: true, maybeWindows: Option.some([]),
+    if (classifier) entries.set(pair(classifier), {
+      ...MODEL_BINDING_DEFAULTS, connector: classifier.connector, icon: jev.icon, available: true, maybeWindows: Option.some([]),
     });
     await Promise.all(bound.map(async ({ choice, backend }) => {
       const subscription = await findSubscription(choice, observation);
@@ -191,7 +197,7 @@ export function refinementModels(config: Config, writers?: WriterSelection) {
     };
   };
   const offersFrom = (resolve: Awaited<ReturnType<typeof snapshot>>) =>
-    declared.flatMap(choice => {
+    declaredWriterChoices.flatMap(choice => {
       const binding = Option.getOrUndefined(resolve(choice));
       if (!binding) return [];
       const { connector, available, maybeWindows } = binding;

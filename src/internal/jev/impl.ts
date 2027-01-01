@@ -1,109 +1,63 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Layer, pipe, Schema } from 'effect';
-import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
-import fs from 'node:fs';
+import { Effect, Layer, Option, pipe } from 'effect';
+import { classifierClient, Resources } from 'skill-sync-managed-runtime';
 import { Jev, JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
-
-/**
- * A response of Jev's that is not an answer: an outside failure where Jev could not answer at all (a 408, 429 or 5xx, or
- * the model asked for unknown to it: `HTTP 400 … "Unknown model: jev-latest"` for 15 hours on 2026-11-26), else `JevError`.
- */
-export const jevRefused = (input: { readonly status: number; readonly text: string }): JevError | OutsideServiceUnavailable => {
-  const reason = `HTTP ${input.status}: ${input.text.slice(0, 600)}`;
-  // 402: the organization has no TypeSafe credit left, which no item caused; counted as tries, it blocked 15 items on 2026-12-02.
-  return input.status === 402 || input.status === 408 || input.status === 429 || input.status >= 500 || /unknown model/i.test(input.text)
-    ? new OutsideServiceUnavailable({ service: 'jev', reason })
-    : new JevError({ reason });
-};
-
-const SYSTEM_ONE_URL = 'https://api.typesafe.ai/v1/systemone';
-
-/** The answer shapes this workflow asks for, as TypeSafe's API returns them. */
-const Answer = Schema.Union([
-  Schema.Struct({ type: Schema.Literal('noul'), noul: Schema.Finite }),
-  Schema.Struct({ type: Schema.Literal('choice'), choice: Schema.String, confidence: Schema.Finite, probabilities: Schema.Record(Schema.String, Schema.Finite) }),
-]);
-const SystemOneResponse = Schema.Struct({
-  model: Schema.String,
-  answers: Schema.Record(Schema.String, Answer),
-  usage: Schema.Struct({ input_tokens: Schema.Finite, output_tokens: Schema.Finite }),
-});
 
 /** The model alias every workflow here asks. */
 export const JEV_MODEL = 'jev-latest';
 
-/** TypeSafe's API key, read at each call: `TYPESAFE_API_KEY`, else the file the console's key was saved in; empty while neither holds one. */
-export const typesafeApiKeyFrom = (keyFile: string | null) => (): string =>
-  process.env['TYPESAFE_API_KEY'] ?? (keyFile !== null && fs.existsSync(keyFile) ? fs.readFileSync(keyFile, 'utf8').trim() : '');
+/** The Jive organization whose TypeSafe connector answers Jev's questions (`OrganizationClassifier`), the only place its key is kept. */
+export const JEV_ORGANIZATION = 'ozyman42';
 
-/** Where Jev is reached and as whom: the API key the TypeSafe console issued, and the model alias to ask. */
+/** Where Jev is asked: a classifier's resources (`OrganizationClassifier`), and the model to ask for. */
 export interface JevConfig {
-  /** Read at each request, so a key put in place reaches a running service. */
-  readonly apiKey: () => string;
+  readonly classifier: Resources.IResources;
   readonly model: string;
 }
 
+/** A question as the classifier's client takes it: a label that needs no explaining has `Option.none()`, not null. */
+const clientQuestion = (question: JevQuestion) => question.type === 'noul'
+  ? question
+  : { ...question, criteria: Object.fromEntries(Object.entries(question.criteria).map(([label, criterion]) => [label, Option.fromNullOr(criterion)])) };
+
 class JevImpl implements IJev {
-  constructor(private readonly client: HttpClient.HttpClient, private readonly config: JevConfig) {}
+  constructor(private readonly config: JevConfig) {}
 
   *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable> {
-    const apiKey = this.config.apiKey();
-    if (!apiKey.trim()) return yield* Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason: 'no authorized classifier binding' }));
-    const body = { model: this.config.model, state: input.state, questions: input.questions };
-    const request = pipe(
-      HttpClientRequest.post(SYSTEM_ONE_URL),
-      HttpClientRequest.bearerToken(apiKey),
-      // Long context costs the same and lifts the 32k-per-question limit to 262k: a skill's sections fill a question.
-      HttpClientRequest.setHeader('TypeSafe-Danger-Zone-Long-Context', 'true'),
-      HttpClientRequest.bodyJsonUnsafe(body),
+    const questions = Object.fromEntries(Object.entries(input.questions).map(([key, question]) => [key, clientQuestion(question)]));
+    const reply = yield* pipe(
+      classifierClient({ resource: this.config.model }).ask({ state: input.state, questions }),
+      Effect.provideService(Resources.Resources, this.config.classifier),
+      Effect.catchTags({
+        // The classifier's resources give why no answer came as the cause; any other cause is an answer that isn't one.
+        ResourceCallFailed: (failed) => Effect.fail(failed.cause instanceof OutsideServiceUnavailable || failed.cause instanceof JevError ? failed.cause : new JevError({ reason: failed.message })),
+        ClassifierUnavailable: ({ reason }) => Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason })),
+        ClassificationFailed: ({ reason }) => Effect.fail(new JevError({ reason })),
+      }),
     );
-    const failed = (reason: string) => new JevError({ reason });
-    // Unreachable is an outside failure: no answer came.
-    const response = yield* Effect.mapError(this.client.execute(request), (e) => new OutsideServiceUnavailable({ service: 'jev', reason: e.message }));
-    if (response.status < 200 || response.status >= 300) {
-      const text = yield* Effect.orElseSucceed(response.text, () => '');
-      return yield* Effect.fail(jevRefused({ status: response.status, text }));
-    }
-    const decoded = yield* Effect.mapError(HttpClientResponse.schemaJson(Schema.Struct({ body: SystemOneResponse }))(response), (e) => failed(`unexpected response: ${e.message}`));
-    const reply = decoded.body;
-    const answers: Record<string, unknown> = {};
-    for (const key of Object.keys(input.questions)) {
-      const a = reply.answers[key];
-      if (a === undefined) return yield* Effect.fail(new JevError({ reason: `no answer for question ${key}` }));
-      answers[key] = a.type === 'noul' ? a.noul : { choice: a.choice, confidence: a.confidence, probabilities: a.probabilities };
-    }
-    return {
-      answers: answers as JevAnswers<Q>['answers'],
-      model: reply.model,
-      inputTokens: reply.usage.input_tokens,
-      outputTokens: reply.usage.output_tokens,
-    };
+    const answers: Readonly<Record<string, unknown>> = reply.answers;
+    return { ...reply, answers: answers as JevAnswers<Q>['answers'] };
   }
 }
 
 /**
- * TypeSafe first; where it cannot answer at all (`OutsideServiceUnavailable`: no credit, as from 2026-12-14, a 408, 429
- * or 5xx, unreachable, an unknown model), the same questions go to `fallback`. Any other failure of TypeSafe's stands.
+ * The organization's classifier first; where it cannot answer at all (`OutsideServiceUnavailable`: refused, signed out,
+ * unreachable, TypeSafe out of credit), the same questions go to `fallback`. Any other failure of the classifier's stands.
  * Where the fallback cannot answer either, the failure names both reasons.
  */
 class JevWithFallback implements IJev {
-  constructor(private readonly typesafe: IJev, private readonly fallback: IJev) {}
+  constructor(private readonly classifier: IJev, private readonly fallback: IJev) {}
 
   *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable> {
     const { fallback } = this;
-    return yield* Effect.catchTag(Effect.gen(() => this.typesafe.ask(input)), 'OutsideServiceUnavailable', (refused) => Effect.catchTag(
+    return yield* Effect.catchTag(Effect.gen(() => this.classifier.ask(input)), 'OutsideServiceUnavailable', (refused) => Effect.catchTag(
       Effect.gen(() => fallback.ask(input)),
       'OutsideServiceUnavailable',
-      (alsoRefused) => Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason: `TypeSafe: ${refused.reason} / then ${alsoRefused.reason}` })),
+      (alsoRefused) => Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason: `Jev: ${refused.reason} / then ${alsoRefused.reason}` })),
     ));
   }
 }
 
-/** Jev on TypeSafe, with `fallback` answering where TypeSafe cannot (`JevWithFallback`); TypeSafe alone without one. */
-export const JevLive = (config: JevConfig, fallback?: IJev) => pipe(
-  Layer.effect(Jev, Effect.gen(function* () {
-    const typesafe = new JevImpl(yield* HttpClient.HttpClient, config);
-    return fallback === undefined ? typesafe : new JevWithFallback(typesafe, fallback);
-  })),
-  Layer.provide(FetchHttpClient.layer),
-);
+/** Jev on the organization's classifier, with `fallback` answering where it cannot (`JevWithFallback`); the classifier alone without one. */
+export const JevLive = (config: JevConfig, fallback?: IJev) =>
+  Layer.succeed(Jev, fallback === undefined ? new JevImpl(config) : new JevWithFallback(new JevImpl(config), fallback));

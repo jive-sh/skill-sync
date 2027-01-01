@@ -2,7 +2,7 @@
   "$schema": "./package.schema.json",
   "license": "MIT",
   "name": "@jive-sh/skill-sync",
-  "version": "0.61.0",
+  "version": "0.62.0",
   "type": "module",
   "description": "Keeps one skills directory identical across every machine you work on.",
   "dependencies": {
@@ -25,6 +25,7 @@
     "effect": "^4.2.1",
     "effect-qb": "0.26.1",
     "jive-abstract-library": "0.36.1",
+    "jive-abstract-organization": "0.107.1",
     "jsonc-parser": "3.3.1",
     "oauth4webapi": "3.8.9",
     "skill-sync-managed-runtime": "workspace:*",

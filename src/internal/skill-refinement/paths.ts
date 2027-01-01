@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { detectFolders } from '../agents';
 
-/** The skill this workflow serves, whose folder holds its rules, its Jev key and this machine's data. */
+/** The skill this workflow serves, whose folder holds its rules and this machine's data. */
 export const OWNING_SKILL_FOLDER = 'autonomous-skill-refinement';
 /** The workflow's code, which step records link their definitions to. */
 export const CODE_ROOT = import.meta.dir;
@@ -27,8 +27,6 @@ export interface WorkflowFolders {
 export interface SkillCopy {
   readonly skillFolder: string;
   readonly folders: WorkflowFolders;
-  /** Jev's API key, where Alex puts it: the skill folder, synced with everything else in it. */
-  readonly jevKeyFile: string;
   /** The Claude Code config folder holding the copy: the account the generative calls run on unless one is set. */
   readonly accountFolder: string;
 }
@@ -36,7 +34,6 @@ export interface SkillCopy {
 const copyAt = (skillFolder: string): SkillCopy => ({
   skillFolder,
   folders: { local: path.join(skillFolder, '.local'), skills: path.dirname(skillFolder) },
-  jevKeyFile: path.join(skillFolder, 'typesafe-api-key'),
   accountFolder: path.dirname(path.dirname(skillFolder)),
 });
 

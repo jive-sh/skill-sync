@@ -1,5 +1,5 @@
 import { Option, Schema } from 'effect';
-import { askJiveDaemon, RUN_JIVE_UPGRADE, type JiveDaemonAnswer } from '../jive-daemon';
+import { askJiveDaemon, JIVE_DAEMON_UNREADABLE, RUN_JIVE_UPGRADE, type JiveDaemonAnswer } from '../jive-daemon';
 import { whyNotAFunctionResult } from './managed-deployment-fetch';
 import type { AwaitLiveAnswer } from './managed-wait';
 
@@ -25,7 +25,7 @@ const requireProxiedResponse = (
 ): Record<string, unknown> => {
   const response = envelope.response;
   if ((response?._tag === 'Failed' && envelope.requestId === '')
-    || (response?._tag === 'Refused' && response['reason'] === 'the daemon could not read that request')) {
+    || (response?._tag === 'Refused' && response['reason'] === JIVE_DAEMON_UNREADABLE)) {
     throw new WorkerProxyRefused(`jive-daemon could not read ${what}. To enable worker requests, ${RUN_JIVE_UPGRADE}.`);
   }
   if (response?._tag === 'Refused' && typeof response['reason'] === 'string') {
@@ -170,7 +170,6 @@ export const makeJiveDaemonSiteSender = (home: string, organization = ORGANIZATI
 const LIVE_WAIT_GRACE_SECONDS = 30;
 /** The steps of a live wait's answer are few: its size is bounded by the steps a worker serves. */
 const LIVE_WAIT_MAX_CHARACTERS = 1024 * 1024;
-const JIVE_DAEMON_UNREADABLE = 'the daemon could not read that request';
 
 /**
  * One wait on the organization's live `workers:waiting` query for `steps`, held by jive-daemon

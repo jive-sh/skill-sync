@@ -5,7 +5,7 @@ import { spendsOnFailure, type WriterSelection } from '../writer/selection';
 import { JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
 
 /**
- * JEV'S QUESTIONS ANSWERED BY A GENERATIVE WRITER, for when TypeSafe cannot answer (`JevWithFallback`). The writer is
+ * JEV'S QUESTIONS ANSWERED BY A GENERATIVE WRITER, for when Jev cannot answer (`JevWithFallback`). The writer is
  * given the same state and questions and returns the answers as JSON; each probability is the model's own estimate, not a
  * classifier's measured one. The writers are tried in their order (`selectWriter`): one that refuses passes the questions
  * to the next. A reply that is not the JSON asked for goes back to the same writer once with what was wrong, then fails.

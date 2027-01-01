@@ -15,6 +15,9 @@ const DEFAULT_ANSWER_MAX_CHARACTERS = 16_384;
 /** What to run when jive-daemon is missing, stopped or too old to answer. */
 export const RUN_JIVE_UPGRADE = 'run `jive upgrade`, which installs and starts the current jive-daemon';
 
+/** What a jive-daemon answers a request it is too old to read. */
+export const JIVE_DAEMON_UNREADABLE = 'the daemon could not read that request';
+
 /** jive-daemon's answer: `requestId` is empty when it could not read the request, as a jive-daemon too old for it answers. */
 export interface JiveDaemonAnswer {
   readonly requestId: unknown;

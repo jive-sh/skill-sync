@@ -298,9 +298,15 @@ test.each([
   { name: 'no Model line', text: '- It is fixed.', words: '- It is fixed.' },
   { name: 'a Model line that is not the last', text: 'Model: claude-opus-5-5\n- It is fixed.', words: 'Model: claude-opus-5-5\n- It is fixed.' },
   { name: 'two Model lines', text: '- It is fixed.\n  Model: bad1\nModel: good2', words: '- It is fixed.' },
-  ...['[gpt1](https://example.com)', '@agent1', '`model1`', 'm\u0000x1', 'm\u202ex1', 'https://test1', 'a1'.repeat(51)].map(model => ({
-    name: 'an unsafe or overlong ID', text: `- It is fixed.\nModel: ${model}`, words: '- It is fixed.',
-  })),
+  ...[
+    { name: 'a Markdown link as the model ID', model: '[gpt1](https://example.com)' },
+    { name: 'a mention as the model ID', model: '@agent1' },
+    { name: 'an inline code span as the model ID', model: '`model1`' },
+    { name: 'a null character in the model ID', model: 'm\u0000x1' },
+    { name: 'a right-to-left override in the model ID', model: 'm\u202ex1' },
+    { name: 'a URL as the model ID', model: 'https://test1' },
+    { name: 'an overlong model ID', model: 'a1'.repeat(51) },
+  ].map(({ name, model }) => ({ name, text: `- It is fixed.\nModel: ${model}`, words: '- It is fixed.' })),
   { name: 'an empty Model line', text: '- It is fixed.\nModel: ', words: '- It is fixed.' },
   { name: '"unknown"', text: '- It is fixed.\nModel: unknown', words: '- It is fixed.' },
   { name: 'a placeholder', text: '- It is fixed.\nModel: <model id>', words: '- It is fixed.' },

@@ -34,10 +34,11 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-library's deploy code (the `jive:cicd:deploy` hook), after the base publish.
 
 ## First upgrade to a self-updating skill-sync
+- **Ticket:** [jive-sh/skill-sync#17](https://github.com/jive-sh/skill-sync/issues/17) tracks the check of each machine’s running version.
 - **By hand:** machines on skill-sync 0.4.4 or older must run `skill-sync upgrade` once; only 0.4.5 and later
   upgrade themselves.
-- **Should be:** nothing further once every machine is on 0.4.5. No workflow can reach the older versions.
-- **Belongs in:** this list until each machine has upgraded.
+- **Should be:** remove this entry once the service records show that every machine runs 0.4.5 or later.
+- **Belongs in:** Skill Sync’s migration checks. A machine with no reported version still needs confirmation.
 
 ## Laptop upgrades for Jive and agenticloud-connect
 - **Ticket:** [jive-sh/jive#37](https://github.com/jive-sh/jive/issues/37) (open) covers this entry.
@@ -179,18 +180,6 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** the domain host connector (`jive-abstract-connector-domain-host`, implemented by
   `jive-connector-domain-host-cloudflare`),
   installed in @jive-sh/server and called by both abstracts' deploys.
-
-## Testing skill-sync's Tab completion in a real shell
-- **Ticket:** [jive-sh/skill-sync#33](https://github.com/jive-sh/skill-sync/issues/33) (open) covers this entry.
-- **By hand:** for the move onto jive-abstract-library's `Cli` (2026-11-01) an agent drove an interactive zsh
-  with `expect`, its `.zshrc` holding the line `skill-sync --setup-completion` writes and `skill-sync` on PATH
-  pointing at the compiled binary, and pressed Tab after `skill-sync `, `show ` and `add ` against the live
-  daemon, against no daemon, and against a socket that accepts and never answers. `src/internal/cli.test.ts`
-  covers the same cases through `--compgen` with a fake daemon, not a shell.
-- **Should be:** a step in the package's audit that runs the compiled binary's Tab in zsh, bash and fish
-  against a fake daemon on a short socket path (macOS caps a Unix socket path at 104 bytes).
-- **Belongs in:** skill-sync's `jive:cicd:audit`, once jive-abstract-library's pipeline installs those shells
-  (the entry above).
 
 ## Firebase project and FCM key for an Expo app's Android push
 - **Ticket:** [jive-sh/jive-abstract-app-expo#8](https://github.com/jive-sh/jive-abstract-app-expo/issues/8) (open) covers this entry.

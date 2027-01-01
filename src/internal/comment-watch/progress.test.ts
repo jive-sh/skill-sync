@@ -34,7 +34,9 @@ test.each([
   { name: 'a plan', words: '**Plan**\n- I will change the date.', why: 'an update is no plan' },
   { name: 'a Done', words: `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I changed it.`, why: 'never starts "- Done in"' },
 ])('a check-in of $name is refused', ({ words, why }) => {
-  expect(progressRefusal(words)).toContain(why);
+  const refusal = progressRefusal(words);
+  expect(refusal).not.toBeNull();
+  expect(refusal).toContain(why);
 });
 
 const QUESTION = '- Which date format should the footer use?\n  - Keep ISO dates as they are now (recommended).\n  - Switch to the reader’s local format.';
@@ -62,7 +64,9 @@ test.each([
   { name: 'options nested two deep', words: `${BLOCKED}\n    - In every place.`, why: 'nest bullets one level deep at most' },
   { name: 'a plan', words: `**Plan**\n${BLOCKED}`, why: 'an update is no plan' },
 ])('a Blocked report with $name is refused', ({ words, why }) => {
-  expect(blockedRefusal(words)).toContain(why);
+  const refusal = blockedRefusal(words);
+  expect(refusal).not.toBeNull();
+  expect(refusal).toContain(why);
 });
 
 test.each([

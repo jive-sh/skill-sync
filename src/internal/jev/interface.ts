@@ -3,8 +3,8 @@
  * writes no text. Every classify, rank, route and judge step of this workflow asks Jev; only steps that must write text
  * call a generative model (`writer/`).
  *
- * The HTTP contract is TypeSafe's (https://docs.typesafe.ai/api/system-one.md): `POST /v1/systemone` with `model`, `state`
- * and `questions` keyed by our own names; each answer comes back under its question's key.
+ * Jev is asked through Jive (`organization.ts`): the organization's TypeSafe connector takes `state` and `questions`
+ * keyed by our own names, and each answer comes back under its question's key.
  */
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Context, Data, type Effect } from 'effect';
@@ -47,8 +47,9 @@ export class JevError extends Data.TaggedError('JevError')<{ readonly reason: st
 export interface IJev {
   /**
    * Asks every question about one `state` in one request; Jev evaluates them in parallel. Fails with
-   * `OutsideServiceUnavailable` where Jev could not answer at all (unreachable, a 408, 429 or 5xx, or the model asked for
-   * unknown to it, as on 2026-11-26), which the workflow platform counts as no try; with `JevError` for any other failure.
+   * `OutsideServiceUnavailable` where Jev could not answer at all (the organization refused or could not be reached, this
+   * machine is signed out of Jive, jive-daemon is too old, or TypeSafe could not answer), which the workflow platform
+   * counts as no try; with `JevError` for any other failure.
    */
   readonly ask: <Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }) => Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable>;
 }

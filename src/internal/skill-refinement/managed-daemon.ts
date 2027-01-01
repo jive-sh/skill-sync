@@ -1,6 +1,5 @@
 import { Effect, Option } from 'effect';
 import { join } from 'node:path';
-import { classifierBinding, classifierConnector } from './model-bindings';
 import { makeJiveDaemonLiveWait, makeJiveDaemonModelReport, managedWorkerProxy } from './managed-worker-credentials';
 import { servedSteps } from './managed-wait';
 import { ManagedUsageReports } from './managed-usage';
@@ -79,10 +78,8 @@ export const managedDaemon = ({ home, organization, machineId, serviceBackoff, s
         request: reports?.request ?? request,
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
-        jev: {
-          apiKey: () => classifierBinding(config)?.key ?? '', model: config.jevModel,
-          maybeConnector: Option.map(Option.fromUndefinedOr(classifierBinding(config)), () => classifierConnector),
-        },
+        // The pinned runtime asks TypeSafe with a key of the machine's own, which no machine holds: it brings no Jev, and offers none (`model-bindings.ts`).
+        jev: { apiKey: () => '', model: config.jevModel, maybeConnector: Option.none() },
         modelOffers,
         writer,
       }).finally(() => reports?.close());

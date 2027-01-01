@@ -5,7 +5,8 @@
   "dependencies": {
     "effect": "4.2.1",
     "@jive-sh/workflow-platform": "^5.10.0",
-    "jive-agentic-workflow-skill-refinement": "0.11.0"
+    "jive-agentic-workflow-skill-refinement": "0.11.0",
+    "jive-resource-provider-classifier": "0.3.0"
   },
   "exports": {
     "./activity": "./activity.ts",

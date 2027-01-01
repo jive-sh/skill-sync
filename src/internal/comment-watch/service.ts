@@ -16,7 +16,8 @@ import { Effect, Exit, Layer, ManagedRuntime, Option, pipe, Result, Scope } from
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
-import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
+import { JEV_MODEL, JEV_ORGANIZATION, JevLive } from '../jev/impl';
+import { OrganizationClassifier } from '../jev/organization';
 import { writerJev } from '../jev/writer';
 import type { IWriter } from '../writer/interface';
 import { liveWriters } from '../writer/live';
@@ -363,8 +364,9 @@ export const startCommentWatch = async (input: {
   const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, subscriptions: subscriptions.success });
   const transport = new CommentRouterWebhooks({ settings: t3._tag === 'Success' ? t3.success : { commentRouters: {} }, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) });
   const told = new T3({ transport, project: t3Project });
-  // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
-  const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
+  // Jev through the organization's classifier, with the agents answering its questions where it cannot.
+  const classifier = new OrganizationClassifier({ home, organization: JEV_ORGANIZATION });
+  const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ classifier, model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
   const watch = await makeCommentWatch({
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.

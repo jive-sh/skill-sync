@@ -484,8 +484,11 @@ run history and files on this machine.
   syncs a name starting with a dot, so they stay on the machine, and writing them starts no sync. The intakes of every copy on the machine are read.
 - **Model selection.** Both runners use the model groups in `jive-agentic-workflow-skill-refinement`.
   The writing group lists three Claude accounts using `claude-opus-5-5` followed by one Codex account using
-  `gpt-6.2-sol`. The classifier group uses `jev-latest` on TypeSafe. Set `TYPESAFE_API_KEY` or supply the key
-  in the skill folder's `typesafe-api-key` file. If Jev is unavailable, the step waits for a retry.
+  `gpt-6.2-sol`. The classifier group uses `jev-latest` on TypeSafe, asked through Jive as the person signed in on
+  the machine: the `classify` action of the `ozyman42` organization's TypeSafe connector, the only place the key is
+  kept (`jive org ozyman42 on classifier.classifier classify`). A machine needs only `jive user login` and a
+  jive-daemon that carries connector actions (`jive upgrade`). If Jev is unavailable, the step waits for a retry. The
+  managed worker brings no classifier, so it offers the organization none.
   The local runner uses the first eligible writer in the declared order. After an outside failure during an
   A/B comparison, the next eligible writer repeats the entire comparison. Both runners share the reset time
   for a limited account. See [Configuration](#configuration) for account bindings.
@@ -620,7 +623,8 @@ run history and files on this machine.
   time passes, once per failure (`src/internal/skill-refinement/workflow/retry.ts`). An item no writer could take (a usage
   limit, or every writer unavailable) stays held until that time while still no writer is free, even when a skill it
   runs on changes; once a writer is free it runs on the change at once. A run Claude or Jev could not do at
-  all (a usage or rate limit, an overload, Claude signed out, Jev unreachable, a 402, 408, 429 or 5xx from it, or the model unknown to it) fails
+  all (a usage or rate limit, an overload, Claude signed out, the machine signed out of Jive, jive-daemon too old or
+  not running, the organization refusing or unreachable, or TypeSafe unable to answer) fails
   with the workflow platform's `OutsideServiceUnavailable`, so it is no try toward the platform's block after 10 failed
   tries; any other failure of either is one. Classify first checks that a writer is available, and fails the same way
   when none is, so an item no writer can draft spends no Jev call.
@@ -1569,7 +1573,7 @@ A bullet with bullets nested beneath it is a category label when no full stop, q
 a sentence in it and it is all bold or at most eight words. Check style checks a category label's links but doesn't
 judge it as a sentence.
 Jev, TypeSafe's classifier, judges the English and links, with a generative
-agent answering the same questions if TypeSafe is unavailable. The watch sends every distinct failing draft back to its author
+agent answering the same questions if Jev can't answer. The watch sends every distinct failing draft back to its author
 with the reasons. The same draft stays refused. For a title length error, or a missing model line, you can keep
 the reply text unchanged and fix only that. To submit a correction, edit the file and run
 `skill-sync reply <comment> <file>` again. The correction must pass the full style guide before it can be posted.

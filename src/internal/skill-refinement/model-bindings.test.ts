@@ -1,6 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Effect, Layer, Option } from 'effect';
-import { FetchHttpClient } from 'effect/http';
+import { Effect, Option } from 'effect';
 import { Jev } from '../jev/interface';
 import { liveModules } from './service';
 import { refinement, skillRefinement } from 'skill-sync-managed-runtime';
@@ -10,7 +9,7 @@ import type { InferenceSubscriptionSetting } from '../writer/subscriptions';
 import { managedWriter } from './managed-writer';
 import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
 
-const config = { jevModel: 'jev-latest', typesafeApiKey: () => 'private-token' };
+const config = { jevModel: 'jev-latest' };
 const claude = { provider: 'claude', model: 'claude-opus-5-5', account: '/private/first' } as const;
 const codex = { provider: 'codex', model: 'gpt-6.2-sol', account: '/private/last' } as const;
 const call = { prompt: 'fixture', system: 'fixture' };
@@ -87,7 +86,7 @@ test('a locally bound pair outside the packaged writer declarations is never pro
   });
   expect(writers.tools).toEqual(['Claude-4']);
   expect(await models.findSubscription(choice)).toEqual(Option.none());
-  expect((await offers()).map(offer => offer.resource)).toEqual(['jev']);
+  expect(await offers()).toEqual([]);
   expect(reads).toBe(0);
 });
 
@@ -104,7 +103,7 @@ test('a writer with unknown usage differs from one with no windows, and revocati
   }));
   status = { available: false, unauthorized: true, reason: '/private/revoked', planCode: 'max', windows: [] };
   expect(await models.findSubscription(choice)).toEqual(Option.none());
-  expect((await offers()).map(offer => offer.resource)).toEqual(['jev']);
+  expect(await offers()).toEqual([]);
   expect((await models.report())['drafting']?.active).toBeNull();
 });
 
@@ -123,7 +122,7 @@ test('local execution and worker offers follow the declared order, even with ide
   const second = { ...claude, resource: 'writer2', account: '/private/second' };
   const { calls, writers, models, offers, managed } = fixture([codex, second, claude]);
   const offered = await offers();
-  expect(offered.map(entry => entry.resource)).toEqual(['writer1', 'writer2', 'writer4', 'jev']);
+  expect(offered.map(entry => entry.resource)).toEqual(['writer1', 'writer2', 'writer4']);
   expect(offered[0]?.model).toBe(offered[1]?.model);
   expect(offered[0]?.connector).not.toBe(offered[1]?.connector);
   const report = await models.report();
@@ -149,7 +148,7 @@ test('a missing CLI, signed-out account or mismatched binding cannot take anothe
     status: account => account === codex.account
       ? { available: false, unauthorized: true, reason: '/private/reason' } : { available: true },
   });
-  expect((await offers()).map(entry => entry.resource)).toEqual(['writer2', 'jev']);
+  expect((await offers()).map(entry => entry.resource)).toEqual(['writer2']);
   expect((await models.report())['drafting']?.active).toBe(1);
   const exact = { resource: 'writer2', model: claude.model, connector: 'Claude-2' };
   expect(Option.isSome(managed.selectionFor(exact))).toBe(true);
@@ -283,41 +282,26 @@ test.each([0, -1, Number.NaN, Infinity, 300.5, Number.MAX_SAFE_INTEGER])(
   },
 );
 
-test('the local classifier never sends an unbound request or passes a refusal to a writer', async () => {
+test('the local classifier asks through this home\'s jive-daemon and never passes its failure to a writer', async () => {
   const { writers, calls } = fixture([claude]);
-  const requests: Request[] = [];
-  const fetch = Object.assign(async (...[input, init]: Parameters<typeof globalThis.fetch>) => {
-    requests.push(input instanceof Request ? input : new Request(String(input), init));
-    return new Response('no credit', { status: 402 });
-  }, { preconnect: () => { throw new Error('no connection in a fixture'); } });
-  for (const settings of [{ ...config, typesafeApiKey: () => '' }, { ...config, jevModel: 'other' }, config]) {
-    const modules = liveModules({
-      ...settings, folders: { local: '/private/local', skills: '/private/skills' },
-      subscriptions: [claude], opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
-    }, { syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} }, writers);
-    const ask = Effect.gen(function* () {
-      return yield* (yield* Jev).ask({ state: {}, questions: { kept: { type: 'noul', instructions: 'Is it kept?' } } });
-    });
-    const layer = Layer.provide(modules, Layer.succeed(FetchHttpClient.Fetch, fetch));
-    const failure = await Effect.runPromise(Effect.flip(Effect.provide(ask, layer)));
-    expect(failure).toMatchObject({ _tag: 'OutsideServiceUnavailable', service: 'jev' });
-  }
-  expect(requests).toHaveLength(1);
-  expect(requests[0]?.url).toBe('https://api.typesafe.ai/v1/systemone');
-  expect(requests[0]?.headers.get('authorization')).toBe('Bearer private-token');
+  const modules = liveModules({
+    ...config, folders: { local: '/private/local', skills: '/private/skills' },
+    subscriptions: [claude], opusJudgeGrades: [], opusActionJudgeGrades: [], intakes: [],
+  }, { home: '/private/no-such-home', syncedSkills: async () => [], syncedNames: () => null, addToSynced: async () => {} }, writers);
+  const ask = Effect.gen(function* () {
+    return yield* (yield* Jev).ask({ state: {}, questions: { kept: { type: 'noul', instructions: 'Is it kept?' } } });
+  });
+  const failure = await Effect.runPromise(Effect.flip(Effect.provide(ask, modules)));
+  expect(failure).toMatchObject({ _tag: 'OutsideServiceUnavailable', service: 'jev', reason: expect.stringContaining('jive-daemon is not running on this computer') });
   expect(calls).toEqual([]);
 });
 
-test('revoking the key or changing the classifier model removes its offer and leaves no active choice', async () => {
-  let key = 'private';
-  const local = { ...config, typesafeApiKey: () => key };
-  const models = refinementModels(local);
+test('the classifier is bound locally to the declared model only, and is never offered to the organization', async () => {
+  const models = refinementModels(config);
+  expect(classifierBinding(config)).toMatchObject({ resource: 'jev', model: config.jevModel, connector: 'TypeSafe' });
   expect((await models.report())['checking']?.active).toBe(0);
-  key = ' ';
-  expect(classifierBinding(local)).toBeUndefined();
-  expect(classifierBinding({ ...config, typesafeApiKey: () => { throw new Error('private'); } })).toBeUndefined();
-  expect(classifierBinding({ ...config, jevModel: 'other' })).toBeUndefined();
-  expect((await models.report())['checking']?.active).toBeNull();
+  expect(classifierBinding({ jevModel: 'other' })).toBeUndefined();
+  expect((await refinementModels({ jevModel: 'other' }).report())['checking']?.active).toBeNull();
   expect(await Effect.runPromise(Effect.gen(() => models.modelOffers(skillRefinement)))).toEqual([]);
 });
 
@@ -335,7 +319,7 @@ test('each group orders the same bound accounts independently, including resourc
   const pick = (group: string) => Effect.runPromise(Effect.provideService(
     writers.run(backend => Effect.succeed(backend.tool)), WriterGroup, group));
   expect(await Promise.all(['drafting', 'judging', 'reviewing'].map(pick))).toEqual(['Claude-2', 'Codex-4', 'Studio North']);
-  expect((await offers()).map(choice => choice.connector)).toEqual(['Studio North', 'Claude-2', 'Codex-4', 'TypeSafe']);
+  expect((await offers()).map(choice => choice.connector)).toEqual(['Studio North', 'Claude-2', 'Codex-4']);
   expect((await models.report())['drafting']?.choices[0]?.connector).toBe('Studio North');
   expect(Option.isSome(managed.selectionFor({ ...first, connector: 'Studio North' }))).toBe(true);
   expect(Option.isNone(managed.selectionFor({ ...second, connector: 'Studio North' }))).toBe(true);
@@ -348,7 +332,7 @@ test('ambiguous names and invalid public labels cannot be offered, even with no 
   const { offers, writers } = fixture([{ ...claude, connector: 'studio' }, second, { ...codex, connector: 'local@example.org' }],
     { missing: claude.account });
   expect(writers.backends).toEqual([]);
-  expect((await offers()).map(choice => choice.resource)).toEqual(['jev']);
+  expect(await offers()).toEqual([]);
   expect(fixture([claude, { ...claude, account: '/private/./first' }]).writers.tools).toEqual(['Claude-1']);
 });
 
@@ -368,7 +352,7 @@ test('an expired eligibility reading is checked between writes even within one m
   }));
   expect(await Effect.runPromise(Effect.flip(result))).toMatchObject({ service: choice.connector });
   expect(calls).toEqual([claude.account]);
-  expect((await offers()).map(offer => offer.resource)).toEqual(['writer4', 'jev']);
+  expect((await offers()).map(offer => offer.resource)).toEqual(['writer4']);
 });
 
 test.each<{

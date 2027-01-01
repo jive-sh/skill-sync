@@ -12,7 +12,7 @@ import { refinementModels, refinementWriters } from './model-bindings';
 
 const start = Date.parse('2026-12-30T12:00:00Z');
 const lease = { workflow: skillRefinement.name, run: 'claimed-run', leaseMs: 120_000 };
-const settings = { jevModel: 'jev-latest', typesafeApiKey: () => '' };
+const settings = { jevModel: 'jev-latest' };
 const model = 'claude-opus-5-5';
 const binding = { connection: 'worker', provider: 'agentic', type: 'generative-inference', instance: model };
 const claim = {

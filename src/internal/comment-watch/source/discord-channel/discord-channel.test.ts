@@ -84,6 +84,70 @@ test("the documented page: only someone's message that mentions the bot is a com
   expect(JSON.parse(listing.cursor).after).toEqual({ [CHANNEL.id]: '1582300000000000004' });
 });
 
+test.each([
+  { name: 'limited', intent: 1 << 19 },
+  { name: 'approved', intent: 1 << 18 },
+])('a channel watch respects a manual $name Message Content grant and its withdrawal', async ({ intent }) => {
+  const { discord, source } = make();
+  const otherFlags = (1 << 13) | (1 << 15) | (1 << 23);
+  discord.applicationFlags = otherFlags;
+  const first = await list(source, null);
+  const settings = `https://discord.com/developers/applications/${BOT.id}/bot`;
+  expect(first.watched[0]!.entries[0]!.missing).toContain(settings);
+  discord.say({ text: '@clanker hidden tag' });
+  const mentioned = discord.say({ text: `<@${BOT.id}> direct mention` });
+  const mentionsOnly = await list(source, first.cursor);
+  expect(mentionsOnly.events.map(({ event }) => event.post)).toEqual([mentioned]);
+  expect(mentionsOnly.watched[0]!.entries[0]!.missing).toContain(settings);
+  expect(JSON.stringify(mentionsOnly)).not.toContain(TOKEN);
+
+  discord.applicationFlags = otherFlags | intent;
+  const tagged = discord.say({ text: '@clanker visible tag' });
+  discord.say({ text: 'just talking' });
+  const enabled = await list(source, mentionsOnly.cursor);
+  expect(enabled.events.map(({ event }) => event.post)).toEqual([tagged]);
+  expect(enabled.watched[0]!.entries[0]!.missing).toBeNull();
+  const repeated = await list(source, enabled.cursor);
+  expect(repeated.events).toEqual([]);
+  expect(repeated.watched[0]!.entries[0]!.missing).toBeNull();
+  expect(discord.applicationFlags).toBe(otherFlags | intent);
+
+  discord.applicationFlags = otherFlags;
+  discord.say({ text: '@clanker hidden again' });
+  const withdrawn = await list(source, repeated.cursor);
+  expect(withdrawn.events).toEqual([]);
+  expect(withdrawn.watched[0]!.entries[0]!.missing).toContain(settings);
+  const restarted = await list(make({ discord }).source, withdrawn.cursor);
+  expect(restarted.watched[0]!.entries[0]!.missing).toContain(settings);
+  expect(discord.applicationFlags).toBe(otherFlags);
+  expect(discord.requests.filter(request => request.method !== 'GET')).toEqual([]);
+  expect(discord.requests.every(request => request.headers.get('authorization') === `Bot ${TOKEN}`)).toBe(true);
+});
+
+test('an application with no flags reported keeps the manual Message Content instructions', async () => {
+  const { discord, source } = make();
+  discord.faults.push({
+    on: request => request.method === 'GET' && request.url.endsWith('/applications/@me'),
+    does: { answer: () => Response.json({ id: BOT.id, name: BOT.username }) },
+  });
+  const listing = await list(source, null);
+  expect(listing.watched[0]!.entries[0]!.missing).toContain(`https://discord.com/developers/applications/${BOT.id}/bot`);
+  expect(discord.requests.filter(request => request.method !== 'GET')).toEqual([]);
+});
+
+test('the dashboard omits the bot credential and response body when Discord refuses the application lookup', async () => {
+  const { discord, file } = make();
+  discord.faults.push({
+    on: request => request.method === 'GET' && request.url.endsWith('/applications/@me'),
+    does: { answer: () => Response.json({ code: 50013, message: `private details for Bot ${TOKEN}` }, { status: 403 }) },
+  });
+  const bot = await run(() => discordBotOf({ client: discord.client(), tokenFile: file }));
+  expect(bot.state).toBe('invalid');
+  expect(JSON.stringify(bot)).not.toContain(TOKEN);
+  expect(JSON.stringify(bot)).not.toContain('private details');
+  expect(discord.requests.filter(request => request.method !== 'GET')).toEqual([]);
+});
+
 test('what is in a channel when it is first watched is not new, and the next read gives only what came after', async () => {
   const { discord, source } = make({ discord: FakeDiscord.documented() });
   const first = await list(source, null);

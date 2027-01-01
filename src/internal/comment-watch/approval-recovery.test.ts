@@ -1,10 +1,12 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { APPROVAL_REMINDERS, approvalReminderMessage } from './approval-reminders';
 import type { IHeld } from './held';
 import { keyOf } from './key';
 import { withModel } from './fakes/model-line.test';
 import { beforeMigrations, emptyDatabase, openedAsWatch, openStore } from './fakes/opened-store.test';
+import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from './progress';
+import { WatchStoreError } from './store/interface';
 import { workerReport, type WorkerReport, type WorkerSource } from './worker';
 
 const KEY = '048cc4d09d9b0952ac330e34';
@@ -65,6 +67,30 @@ const approved = (source: WorkerSource) => {
   const send = (report: WorkerReport, at: number) => run(() => store.reportWorker({ key: KEY, report, tag: 'clanker', at }));
   return { db, store, held, pending, send };
 };
+
+test('a Blocked turn keeps both updates timed and cancels the pending check-in and the next request', () => {
+  const { store } = approved('discord');
+  const keep = (report: WorkerReport, at: number) => run(function* () {
+    const result = yield* store.reportWorker({ key: KEY, report, tag: 'clanker', at });
+    if (!('id' in result)) return yield* Effect.fail(new WatchStoreError({ reason: JSON.stringify(result) }));
+    return result.id;
+  });
+  const ended = decode('discord', { blocked: BLOCKED });
+  const claim: WorkerReport = { worker: { ...ended.worker, state: 'running' }, firstRun: ended.firstRun };
+  const start = keep(claim, 5);
+  run(() => store.recordPosted({ id: start, post: 'start', url: 'https://example.invalid/start', at: 5 }));
+
+  const hour = 5 + PROGRESS_EVERY_SECONDS;
+  expect(Option.isSome(run(() => store.askForProgress({ key: KEY, now: hour })))).toBeTrue();
+  const checkIn = keep({ ...claim, progress: '- Done: I added the footer.\n- Remaining: I need to format the dates.' }, hour + 1);
+  expect(run(() => store.post({ id: checkIn, now: hour + 1 }))).toMatchObject({ timed: true, refused: null });
+  const next = hour + 1 + PROGRESS_EVERY_SECONDS;
+  expect(Option.isSome(run(() => store.askForProgress({ key: KEY, now: next })))).toBeTrue();
+  const blocked = keep(ended, next + 1);
+  expect(run(() => store.post({ id: blocked, now: next + 1 }))).toMatchObject({ timed: true, refused: null });
+  expect(run(() => store.toPost(next + 1))).toEqual([blocked]);
+  expect(run(() => store.progress.pending(next + PROGRESS_REPORT_WITHIN_SECONDS))).toEqual([]);
+});
 
 test('Discord keeps one start from launch through a Blocked turn, a provider switch and verified completion', () => {
   const { db, send } = approved('discord');

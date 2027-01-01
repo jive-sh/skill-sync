@@ -4,7 +4,7 @@
  * machine's workflows.
  */
 import { describeFailure, type WorkflowDeclaration } from '@jive-sh/workflow-platform';
-import { Deferred, Effect, Exit, Layer, ManagedRuntime, pipe, Scope } from 'effect';
+import { Array, Deferred, Effect, Exit, Layer, ManagedRuntime, Option, pipe, Scope } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import fs from 'node:fs';
 import { readWatchSettings } from '../comment-watch/settings';
@@ -28,7 +28,7 @@ export interface HarnessCommands {
   readonly platform?: ReturnType<typeof commandsPlatform>;
   readonly stop: () => Promise<void>;
 }
-const NOTHING_TO_READ: HarnessCommands = { declaredWorkflows: () => [], stop: async () => undefined };
+const NOTHING_TO_READ: HarnessCommands = { declaredWorkflows: () => [], stop: async () => {} };
 
 /** The workflow on an engine of its own, and one turn over the channels; a test runs it over a fake Slack. */
 export const hostCommands = async ({ home, channels, api, workflows }: {
@@ -52,8 +52,17 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
     Layer.mergeAll(layer, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(runner('harness-commands', commandsEngineDatabase(folder))),
   ));
-  const start = (command: CommandPost) => runtime.runPromise(platform.steps.declaredWorkflows().find((d) => d.name === COMMAND_WORKFLOW)!
-    .startOn({ run: crypto.randomUUID(), command }, { wait: true }));
+  const start = (command: CommandPost) => Effect.gen(function* () {
+    const maybeWorkflow = yield* Effect.try({
+      try: () => Array.findFirst(platform.steps.declaredWorkflows(), (d) => d.name === COMMAND_WORKFLOW),
+      catch: (cause) => describeFailure(cause),
+    });
+    if (Option.isNone(maybeWorkflow)) return yield* Effect.fail(`the workflow "${COMMAND_WORKFLOW}" is not registered`);
+    return yield* Effect.tryPromise({
+      try: () => runtime.runPromise(maybeWorkflow.value.startOn({ run: crypto.randomUUID(), command }, { wait: true })),
+      catch: (cause) => describeFailure(cause),
+    });
+  });
 
   const polled = channels.map((at) => ({ at, channel: new PolledChannel({ api, channels: record, at }), restsUntil: 0, problem: '' }));
   const answer = (channel: PolledChannel) => Effect.gen(function* () {
@@ -61,7 +70,7 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
     const failures: string[] = [];
     // One at a time: an agent can post the next before it reads what the last one gave.
     for (const command of commands) {
-      const ran = yield* Effect.result(Effect.tryPromise({ try: () => start(command), catch: (cause) => describeFailure(cause) }));
+      const ran = yield* Effect.result(start(command));
       if (ran._tag === 'Failure') failures.push(`the command at ${command.ts} was not answered: ${ran.failure}`);
     }
     if (failures.length > 0) return yield* Effect.fail(failures.join('; '));
@@ -69,7 +78,7 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
   });
 
   const turn = Effect.gen(function* () {
-    if (workflows() === undefined) return;
+    if (Option.isNone(Option.fromUndefinedOr(workflows()))) return;
     // A run cut off by a restart posts its own result. Its command would look unanswered until then.
     if ((yield* platform.storage.engine.runningRuns(COMMAND_WORKFLOW)) > 0) return;
     for (const one of polled) {
@@ -86,18 +95,20 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
     }
   });
 
-  let going: Promise<void> | undefined;
+  let maybeGoing = Option.none<Promise<void>>();
   return {
     platform, runtime,
     /** One turn at a time: a call during one shares it. */
     turn: (): Promise<void> => {
-      going ??= Effect.runPromise(Effect.raceFirst(Deferred.await(stopping), turn)).finally(() => { going = undefined; });
+      if (Option.isSome(maybeGoing)) return maybeGoing.value;
+      const going = Effect.runPromise(Effect.raceFirst(Deferred.await(stopping), turn)).finally(() => { maybeGoing = Option.none(); });
+      maybeGoing = Option.some(going);
       return going;
     },
     /** Waits for no command: one cut off here is run again after the next start, as the same request. */
     async stop() {
       Deferred.doneUnsafe(stopping, Exit.fail('this computer stopped reading commands'));
-      await Promise.allSettled([going]);
+      await Promise.allSettled(Option.toArray(maybeGoing));
       await runtime.dispose();
       await Effect.runPromise(Scope.close(databaseScope, Exit.void));
     },

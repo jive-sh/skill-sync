@@ -34,10 +34,11 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 - **Belongs in:** jive-abstract-library's deploy code (the `jive:cicd:deploy` hook), after the base publish.
 
 ## First upgrade to a self-updating skill-sync
+- **Ticket:** [jive-sh/skill-sync#17](https://github.com/jive-sh/skill-sync/issues/17) tracks the check of each machine’s running version.
 - **By hand:** machines on skill-sync 0.4.4 or older must run `skill-sync upgrade` once; only 0.4.5 and later
   upgrade themselves.
-- **Should be:** nothing further once every machine is on 0.4.5. No workflow can reach the older versions.
-- **Belongs in:** this list until each machine has upgraded.
+- **Should be:** remove this entry once the service records show that every machine runs 0.4.5 or later.
+- **Belongs in:** Skill Sync’s migration checks. A machine with no reported version still needs confirmation.
 
 ## Laptop upgrades for Jive and agenticloud-connect
 - **Ticket:** [jive-sh/jive#37](https://github.com/jive-sh/jive/issues/37) (open) covers this entry.

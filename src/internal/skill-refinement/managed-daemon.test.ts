@@ -172,7 +172,10 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
   }
 });
 
-test.skipIf(process.platform === 'win32')('a managed draft renews its own lease and sends only fresh public usage through the organization proxy', async () => {
+test.skipIf(process.platform === 'win32')('a managed draft cannot use a classifier this machine did not offer', () => checkManagedClaim('draft'));
+test.skipIf(process.platform === 'win32')('managed A/B renews its own lease and sends only fresh public usage through the organization proxy', () => checkManagedClaim('ab'));
+
+async function checkManagedClaim(step: 'draft' | 'ab') {
   const home = mkdtempSync(join(tmpdir(), 'usage-proxy-'));
   const jive = join(home, '.jive');
   mkdirSync(jive);
@@ -189,7 +192,19 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
   const text = '## Reports\nReport usage.\n';
   const hash = refinement.skillText.shaOf(text);
   const classified = { skill, section: skill + ' § Reports', sectionConfidence: 1, kind: 'new', kindConfidence: 1, jevModel };
-  // Draft replays the two completed activities and verifies the saved progress against the task.
+  const candidate = { summary: 'Keep account names private.', edits: [{ find: 'Report usage.', replace: 'Report usage without account names.' }] };
+  const draft = JSON.stringify({
+    candidates: [candidate], history: candidate.summary, example: { name: 'usage.md', text: 'Usage' },
+    eval_case: {
+      his_question: 'Usage?', original_reply: 'Account name', his_reaction: 'Keep it private.',
+      state_before: ['A reading is available.'], wanted: 'Usage only', went_wrong: 'Named the account',
+    },
+  });
+  // A/B replays the earlier activities and compares the current skill with one applicable edit.
+  const drafted = {
+    skill, draftedOn: hash, file: 'draft.json',
+    candidates: [{ summary: candidate.summary, applies: true, why: '' }],
+  };
   const progress = JSON.stringify({ entries: [
     { key: 'CALIBRATE', value: {
       fingerprint: 'fixture', file: 'judge-calibration/fixture.json', usable: true,
@@ -197,17 +212,26 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
       actionAgreed: 0, actionGraded: 0, actionBaselineAgreed: 1, actionBaselineGraded: 1,
     } },
     { key: 'CLASSIFY', value: classified },
+    ...(step === 'ab' ? [
+      { key: 'DRAFT', value: { ...drafted, costUsd: 0.01 } },
+      { key: 'CHOOSE', value: { cases: [], considered: 0 } },
+      { key: 'RETIRE', value: { retired: [], kept: [], quote: '' } },
+    ] : []),
   ] });
   const files = new Map([['item.md', 'Keep the account name private.'], ['progress.json', progress]]);
+  if (step === 'ab') files.set(drafted.file, draft);
   const claim = {
-    workflow, run, step: 'draft', modelChoice, modelResource: modelChoice.resource,
+    workflow, run, step, modelChoice, modelResource: modelChoice.resource,
     task: {
-      id: 'fixture-task', fields: { item, machine, classified, progressSha: refinement.skillText.shaOf(progress) },
+      id: 'fixture-task', fields: {
+        item, machine, classified, progressSha: refinement.skillText.shaOf(progress),
+        ...(step === 'ab' ? { draft: { ...drafted, sha: refinement.skillText.shaOf(draft) }, chosenCases: [] } : {}),
+      },
       files: [...files.keys()].map(name => ({ name, ref: name })), notes: [],
     },
     resources: {
-      writer1: { connection: 'worker', provider: 'agentic', type: 'generative-inference', instance: model },
-      jev: { connection: 'worker', provider: 'classifier', type: 'classifier', instance: jevModel },
+      [modelChoice.resource]: { connection: 'worker', provider: 'agentic', type: 'generative-inference', instance: model },
+      ...(step === 'draft' ? { jev: { connection: 'worker', provider: 'classifier', type: 'classifier', instance: jevModel } } : {}),
     },
   };
   const received = Promise.withResolvers<void>();
@@ -267,16 +291,10 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
         *write() {
           writes.push(tool);
           // Let the pinned worker issue its first heartbeat while the writer is still busy.
-          jest.advanceTimersByTime(leaseMs / 3);
+          if (writes.length === 1) jest.advanceTimersByTime(leaseMs / 3);
           yield* Effect.promise(() => received.promise);
           return {
-            text: JSON.stringify({
-              candidates: [], history: 'Keep account names private.', example: { name: 'usage.md', text: 'Usage' },
-              eval_case: {
-                his_question: 'Usage?', original_reply: 'Account name', his_reaction: 'Keep it private.',
-                state_before: ['A reading is available.'], wanted: 'Usage only', went_wrong: 'Named the account',
-              },
-            }),
+            text: 'Your weekly usage is 13%.',
             spend: { model, inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 },
           };
         },
@@ -299,15 +317,25 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
         };
       },
     });
-    expect(Option.getOrThrow(turn.maybeStep)).toEqual({
-      workflow, run, step: 'draft', maybeItem: Option.some(item), end: { _tag: 'Completed', endState: 'draftAgain' },
-    });
-    expect(writes).toEqual([modelChoice.connector]);
-    expect(calls.map(call => call.path)).toEqual(['workers:budgets', 'workers:take', 'workers:heartbeat', 'workers:take', 'workers:complete']);
-    expect(calls[1]?.args['steps']).toContainEqual({ workflow, step: 'draft' });
+    expect(calls[1]?.args['steps']).toContainEqual({ workflow, step });
     expect(calls[1]?.args['modelOffers']).toContainEqual({
       ...modelChoice, workflow, available: true, windows: [{ window: 'weekly', remainingPercent: 87 }],
     });
+    if (step === 'draft') {
+      expect(Option.getOrThrow(turn.maybeStep)).toEqual({
+        workflow, run, step, maybeItem: Option.some(item),
+        end: { _tag: 'Failed', reason: 'the organization and worker do not agree on a bound inference resource for this step' },
+      });
+      expect(writes).toEqual([]);
+      expect(calls.map(call => call.path)).toEqual(['workers:budgets', 'workers:take', 'workers:fail']);
+      return;
+    }
+    expect(Option.getOrThrow(turn.maybeStep)).toEqual({
+      workflow, run, step, maybeItem: Option.some(item), end: { _tag: 'Completed', endState: 'written' },
+    });
+    const requests = 2 * refinement.SAMPLES;
+    expect(writes).toEqual(Array.from({ length: requests }, () => modelChoice.connector));
+    expect(calls.map(call => call.path)).toEqual(['workers:budgets', 'workers:take', 'workers:heartbeat', 'workers:take', 'workers:complete']);
     expect(calls[2]?.args).toEqual({ workflow, run, leaseMs });
     const observedAt = started + leaseMs / 3;
     expect(Object.fromEntries(observations)).toEqual({ 'Claude-1': observedAt, 'Claude-2': observedAt, 'Claude-3': observedAt });
@@ -322,8 +350,8 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
       },
     });
     expect(calls[4]?.args).toMatchObject({
-      workflow, run, endState: 'draftAgain',
-      measurements: { spend: { requests: 1, fresh: 3, cacheRead: 1, cacheWrite: 0, output: 2, costUsd: 0.01 } },
+      workflow, run, endState: 'written',
+      measurements: { spend: { requests, fresh: 3 * requests, cacheRead: requests, cacheWrite: 0, output: 2 * requests, costUsd: 0.01 * requests } },
     });
     expect(seen.map(entry => entry['_tag'])).toEqual(['GetSession', ...calls.map(() => 'ProxyOrganizationWorkerFunction')]);
   } finally {
@@ -333,7 +361,7 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });
   }
-});
+}
 
 test.skipIf(process.platform === 'win32')('an unsupported worker turn reports how to upgrade jive-daemon and stops at the proxy', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-managed-'));

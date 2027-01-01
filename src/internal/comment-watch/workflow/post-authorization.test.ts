@@ -6,13 +6,15 @@ import { join } from 'node:path';
 import { FakeJev } from '../fakes/fake-jev.test';
 import { FakeT3 } from '../fakes/fake-t3.test';
 import { FakeWriter, refinementIntake } from '../fakes/fake-writer.test';
-import { withModel } from '../fakes/model-line.test';
+import { TEST_MODEL, withModel } from '../fakes/model-line.test';
 import { watchHeld } from '../paths';
+import { PROGRESS_EVERY_SECONDS } from '../progress';
 import { handOver } from '../replies';
 import { makeCommentWatch } from '../service';
 import type { ICommentSource } from '../source/interface';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
-import { THREAD_SHOWS_A_POST_AFTER_SECONDS } from '../store/interface';
+import { THREAD_SHOWS_A_POST_AFTER_SECONDS, WatchStoreError } from '../store/interface';
+import type { Worker, WorkerReport } from '../worker';
 import { POST_WORKFLOW } from './post';
 import { postOnce } from './post-once';
 
@@ -21,7 +23,9 @@ afterEach(async () => { for (const close of cleanup.splice(0)) await close(); })
 
 const result = '- I renamed the tab.';
 
-async function approvedReply(harness = 'reviewer') {
+type Update = 'check-in' | 'Blocked post';
+
+async function approvedReply(harness = 'reviewer', update?: Update) {
   const folder = mkdtempSync(join(tmpdir(), 'post-authorization-'));
   const slack = new FakeSlack();
   const channels = [{ kind: 'slack-channel', channel: CHANNEL }] as const;
@@ -50,6 +54,25 @@ async function approvedReply(harness = 'reviewer') {
     const [queue] = yield* store.toDeliver();
     const delivery = yield* store.prepare({ queue: queue!, target, events: [key], sentBack: [], message: '', at: now() });
     yield* store.recordDispatch({ id: delivery.id, at: now(), exclusive: true });
+    if (update !== undefined) {
+      yield* store.recordTold({ id: delivery.id, at: now() });
+      const worker: Worker = { attempt: 1, owner: 'owner', task: 'task', node: 'node', provider: 'provider', thread: 'child', run: 'first', state: 'running' };
+      const report = { worker, firstRun: worker.run };
+      const start = yield* store.reportWorker({ key, tag: 'clanker', report, at: now() });
+      if (!('id' in start)) return yield* Effect.fail(new WatchStoreError({ reason: JSON.stringify(start) }));
+      yield* store.recordPosted({ id: start.id, post: 'start', url: 'https://example.invalid/start', at: now() });
+      if (update === 'check-in') {
+        time += PROGRESS_EVERY_SECONDS;
+        const request = yield* store.askForProgress({ key, now: now() });
+        if (Option.isNone(request)) return yield* Effect.fail(new WatchStoreError({ reason: 'No check-in requested at the hour' }));
+      }
+      const words = '- Done: Tab renamed.\n- Remaining: I need a date format.';
+      const draft: WorkerReport = update === 'check-in' ? { ...report, progress: words }
+        : { ...report, worker: { ...worker, state: 'completed' }, blocked: words + '\n- Which format should I use?\n  - Keep ISO dates (recommended).\n  - Use local dates.' };
+      const kept = yield* store.reportWorker({ key, tag: 'clanker', report: { ...draft, statedModel: Option.some(TEST_MODEL) }, at: now() });
+      if (!('id' in kept)) return yield* Effect.fail(new WatchStoreError({ reason: JSON.stringify(kept) }));
+      return kept.id;
+    }
     if (harness === 't3') {
       // A worker can submit images, while a named harness only submits Markdown.
       const directory = join(watchHeld(folder), 'images', key, 'draft');
@@ -79,6 +102,15 @@ async function approvedReply(harness = 'reviewer') {
     read: () => Effect.runPromise(Effect.gen(() => store.post({ id, now: now() }))),
   };
 }
+
+test.each<{ update: Update }>([{ update: 'check-in' }, { update: 'Blocked post' }])('Check style sends back a failed $update before publication', async ({ update }) => {
+  const { slack, jev, publish, read } = await approvedReply('t3', update);
+  jev.fragmentsIn.add('Tab renamed.');
+  await publish();
+  expect(jev.asked).toHaveLength(1);
+  expect((await read()).style).toEqual({ verdict: 'sent back', reasons: ['Bullet 1 ("Tab renamed."): rewrite this fragment as a complete sentence'] });
+  expect(slack.posts).toHaveLength(1);
+});
 
 test('editing the approved Slack request while the style judge runs prevents publication', async () => {
   const { slack, jev, publish, edit, read } = await approvedReply();

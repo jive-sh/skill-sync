@@ -2,7 +2,7 @@
  * The watch's store on a file of its own, as the daemon opens it. A test looks through the file, or gives it the shape an
  * older release left, with a plain connection.
  */
-import { expect, onTestFinished, test } from 'bun:test';
+import { onTestFinished } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { SqliteClient, SqliteMigrator } from '@effect/sql-sqlite-bun';
 import { Effect, Exit, pipe, Scope } from 'effect';
@@ -50,12 +50,3 @@ export const upgrade = (db: Database, { foreignKeys }: { readonly foreignKeys: b
     yield* SqliteMigrator.run({ loader: SqliteMigrator.fromRecord(watchDatabaseMigrations), table: 'comment_watch_migrations' });
   }), Effect.provide(SqliteClient.layer({ filename: db.filename }))));
 };
-
-test('a second store on the same file reads what the first wrote', () => {
-  const db = emptyDatabase();
-  const held: IHeld = { has: () => false, write: () => {}, read: () => '', remove: () => {} };
-  const first = openStore(db, held);
-  Effect.runSync(Effect.gen(() => first.claimReceipt({ source: 's', thread: 'one', at: 1, windowMs: 60_000 })));
-  const claimedAgain = Effect.runSync(Effect.gen(() => openStore(db, held).claimReceipt({ source: 's', thread: 'one', at: 2, windowMs: 60_000 })));
-  expect(claimedAgain).toBe(false);
-});

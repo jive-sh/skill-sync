@@ -1669,6 +1669,51 @@ test('a title suggested with a Slack reply is taken, posted without it, and chan
 /** The recorded Confluence thread whose first post asks the agent for a change. */
 const CONFLUENCE_THREAD = '5748031525';
 
+test('a Confluence draft gets one delivery, answer and settlement notice across a restart, and stays open', async () => {
+  const site = FakeSite.recorded();
+  const folder = folderFor();
+  const told = new FakeT3();
+  const start = () => watchOn({ folder, told, sources: [
+    new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [DRAFT], tag: TAG }, { session: site }),
+  ] });
+  const root = site.post({ page: DRAFT, text: 'Review this sentence.', selection: 'quick brown fox' });
+  const replies = () => [...site.pages.values()].flatMap(page => page.inline.filter(c => c.parent === root).map(c => c.storage));
+  const eyes = () => [...site.reactions].filter(([, emoji]) => emoji.has('1f440')).map(([id]) => id);
+  const watch = await start();
+  await find(folder, watch);
+  expect(told.posts).toEqual([]);
+
+  const question = `@${TAG} can you read this comment?`;
+  const asked = site.post({ page: DRAFT, parent: root, text: question });
+  const key = keyOf({ of: `confluence:${SITE}`, id: `${DRAFT}/${asked}` });
+  await find(folder, watch);
+  expect(told.keys()).toEqual([key]);
+  expect(eyes()).toEqual([asked]);
+  expect(await give(watch, key, ANSWER)).toMatchObject({ posted: expect.any(String) });
+  await find(folder, watch);
+  expect(eyes()).toEqual([]);
+  const answer = expect.stringContaining(`🤖: ${ANSWER}`);
+  expect(replies()).toEqual([`<p>${question}</p>`, answer]);
+
+  const complete = `${TAG} COMPLETE`;
+  site.post({ page: DRAFT, parent: root, text: complete });
+  await find(folder, watch);
+  await settleAll(folder, watch);
+  await stop(watch);
+  const next = await start();
+  await find(folder, next);
+  await post(next);
+  await settleAll(folder, next);
+  expect(told.posts).toHaveLength(1);
+  expect(eyes()).toEqual([]);
+  expect(replies()).toEqual([`<p>${question}</p>`, answer, `<p>${complete}</p>`, `<p>🤖: ${RESOLVING}</p>`]);
+  expect(rows(folder, 'SELECT discussion, said, settled FROM comment_settle_signals')).toEqual([
+    { discussion: `${DRAFT}/inline/${root}`, said: complete, settled: 1 },
+  ]);
+  expect(site.comment(root)).toMatchObject({ resolution: 'open' });
+  expect(site.requests.some(r => r.method === 'PUT')).toBe(false);
+}, 60_000);
+
 test('a title suggested with a Confluence reply is taken, posted without it, and changes nothing', async () => {
   const site = FakeSite.recorded();
   const folder = folderFor();

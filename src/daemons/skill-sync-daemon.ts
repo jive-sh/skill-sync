@@ -20,8 +20,9 @@ import {
   SessionRefused, startMachineSession, TokenOfAnotherMachine, TokenRejected, WaitingForService, type SessionStartFailure,
 } from "../internal/server";
 import { describeWait, ServiceBackoff } from "../internal/service-backoff";
+import { completedSync, FolderReports, serviceWait, type FolderReport } from "../internal/folder-reports";
 import { describeListFailure, SyncOutage } from "../internal/sync-outage";
-import { describeActivity, isQuiet, type FileSync, type Report } from "../internal/file-sync";
+import type { FileSync, Report } from "../internal/file-sync";
 import { lastSyncThroughService, serviceFileSync } from "../internal/sync";
 import { checkedAddress, GitSkillsRepository, RemoteGitFailed, repositoryRemote, sshCommandFor } from "../internal/git-sync";
 import { readSkillsRepository, reportSkillsRepositoryHead } from "../internal/skills-repository";
@@ -53,7 +54,7 @@ import { discordBotOf, saveBotToken } from "../internal/discord/bot";
 import { botTokenFile } from "../internal/discord/token-file";
 import { FigmaSignIns, figmaGrantFile } from "../internal/comment-watch/source/figma-file/oauth";
 import {
-  DAEMON_VERSION_HEADER, isMachineId, type DaemonMessage, type FolderPrefs, type FolderState, type HubToDaemon, type ListedSkill,
+  DAEMON_VERSION_HEADER, isMachineId, type DaemonMessage, type FolderPrefs, type HubToDaemon, type ListedSkill,
   type Refinement, type SlackTokens,
 } from "../internal/wire";
 
@@ -215,6 +216,7 @@ function applyPrefs(folders: ReadonlyArray<FolderPrefs>): void {
   for (const folder of stopped) {
     delete states[folder];
     syncOutage.stopped(folder);
+    reports.stopped(folder);
     console.log(`stopped syncing ${folder}`);
   }
   if (stopped.length > 0) saveStates(states);
@@ -239,8 +241,7 @@ let reportingSession = new AbortController();
 reportingSession.abort();
 let lastPong = 0;
 let reconnectDelay = RECONNECT_MIN_MS;
-/** What the hub was last told about each folder (state and detail), so only changes are sent. */
-const reported = new Map<string, string>();
+const reports = new FolderReports();
 
 function connect(): void {
   if (session === undefined) return;
@@ -257,14 +258,7 @@ function connect(): void {
     lastPong = Date.now();
     reconnectDelay = RECONNECT_MIN_MS;
     console.log("connected to the hub");
-    // Whatever the hub last heard from a previous connection is stale until re-sent.
-    reported.clear();
-    // A folder whose syncs are failing stays so on the dashboard until one succeeds.
-    for (const folder of prefs.keys()) {
-      const maybeDetail = syncOutage.detailFor(folder);
-      if (Option.isSome(maybeDetail)) report(folder, "attention", maybeDetail.value);
-      else report(folder, "idle");
-    }
+    for (const folder of prefs.keys()) ws.send(JSON.stringify(reports.current(folder)));
     reportedUsage = "";
     reportUsage();
     reportedRefinement = "";
@@ -344,19 +338,10 @@ setInterval(() => {
   socket.send("ping");
 }, PING_MS);
 
-function report(folder: string, state: FolderState, detail?: string, activity?: string): void {
-  const key = `${state}|${detail ?? ""}`;
-  if (reported.get(folder) === key && activity === undefined) return;
-  if (socket === undefined) return;
-  const message: DaemonMessage = {
-    type: "status",
-    folder,
-    state,
-    ...(detail === undefined ? {} : { detail }),
-    ...(activity === undefined ? {} : { activity }),
-  };
-  socket.send(JSON.stringify(message));
-  reported.set(folder, key);
+function report(input: FolderReport): void {
+  if (!prefs.has(input.folder)) return;
+  const maybeStatus = reports.changed(input);
+  if (Option.isSome(maybeStatus)) socket?.send(JSON.stringify(maybeStatus.value));
 }
 
 /** The usage the hub last heard, so it is sent again only when a number changes. */
@@ -813,8 +798,7 @@ async function runCycle(): Promise<void> {
         log(folder, result);
         const maybeSyncingAgain = syncOutage.synced(folder);
         if (Option.isSome(maybeSyncingAgain)) console.log(maybeSyncingAgain.value);
-        if (result.rejected.length > 0) report(folder, "attention", result.rejected.join("; "), describeActivity(result) || undefined);
-        else report(folder, "idle", undefined, isQuiet(result) ? undefined : describeActivity(result));
+        report(completedSync({ folder, result }));
         // What this folder pushed is pulled into the machine's other folders on the follow-up pass.
         if (result.pushed.length > 0) cycleQueued = true;
       } catch (cause) {
@@ -824,7 +808,7 @@ async function runCycle(): Promise<void> {
           // The service is refusing for its load or its fault: no folder asks it again until the wait ends. Only a request
           // actually refused is logged, once.
           if (cause instanceof ServiceRefused) console.error(`${folder}: sync failed: ${reason}`);
-          for (const waiting of prefs.keys()) report(waiting, "attention", `sync failed: ${reason}`);
+          for (const waiting of prefs.keys()) report({ folder: waiting, ...serviceWait });
           waitingForService();
           break;
         }
@@ -832,7 +816,7 @@ async function runCycle(): Promise<void> {
         // once, when it starts, not on every folder every cycle (`SyncOutage`).
         const failure = syncOutage.failed({ folder, reason });
         if (Option.isSome(failure.maybeLogLine)) console.error(failure.maybeLogLine.value);
-        report(folder, "attention", failure.detail);
+        report({ folder, state: "attention", recovery: failure.recovery, detail: failure.detail });
       }
     }
     keepGlobalInstructions();
@@ -986,6 +970,10 @@ function stopSession(): Config | undefined {
   socket = undefined;
   for (const watcher of watchers.values()) watcher.close();
   watchers.clear();
+  for (const folder of prefs.keys()) {
+    reports.stopped(folder);
+    syncOutage.stopped(folder);
+  }
   prefs = new Map();
   registered = "";
   return config;

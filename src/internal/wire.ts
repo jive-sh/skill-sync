@@ -188,6 +188,8 @@ export const MACHINE_MISMATCH_STATUS = 403;
 
 /** Where a folder's sync stands, as the dashboard shows it. `attention` means a cycle failed; `detail` says why. */
 export type FolderState = "idle" | "attention";
+/** Older hubs and dashboards still see a failed cycle as attention. Only a known cause can promise recovery. */
+export type FolderRecovery = "automatic" | "manual" | "unknown";
 
 /**
  * A skill is a top-level entry of a skills folder — usually a directory like `jive/` holding `SKILL.md`
@@ -465,6 +467,7 @@ export type DaemonMessage =
     readonly type: "status";
     readonly folder: string;
     readonly state: FolderState;
+    readonly recovery?: FolderRecovery;
     readonly detail?: string;
     /** A one-line summary of what the last cycle changed, when it changed anything. */
     readonly activity?: string;
@@ -623,6 +626,7 @@ export interface FolderView {
   readonly path: string;
   readonly enabled: boolean;
   readonly state: FolderState;
+  readonly recovery?: FolderRecovery;
   readonly detail: string | null;
   readonly lastActivityAt: number | null;
   readonly lastActivity: string | null;

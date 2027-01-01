@@ -14,6 +14,7 @@
 import { Option } from "effect";
 import { compactDuration } from "./comment-watch/workflow/reply-timing";
 import { RUN_JIVE_UPGRADE } from "./jive-daemon";
+import type { FolderRecovery } from "./wire";
 
 /** Why syncs fail: a cause known here, in plain words, or another, with the words the failure gave. */
 export type SyncFailureCause =
@@ -21,6 +22,7 @@ export type SyncFailureCause =
     readonly kind: "known";
     /** The same for every failure with this cause, whatever the folder or the request. */
     readonly key: string;
+    readonly recovery: Exclude<FolderRecovery, "unknown">;
     /** Why nothing syncs, to follow "not syncing:". */
     readonly why: string;
     /** What ends it, as a sentence: the daemon by itself, or what the person runs. */
@@ -29,9 +31,11 @@ export type SyncFailureCause =
   | { readonly kind: "other"; readonly text: string };
 
 /** Each known cause, first match wins: Jive's own lines before ssh's and GitHub's. */
-const KNOWN_CAUSES: ReadonlyArray<{ readonly key: string; readonly pattern: RegExp; readonly why: string; readonly resume: string }> = [
+type KnownCause = Omit<Extract<SyncFailureCause, { kind: "known" }>, "kind">;
+const KNOWN_CAUSES: ReadonlyArray<KnownCause & { readonly pattern: RegExp }> = [
   {
     key: "jive-server-failing",
+    recovery: "automatic",
     // jive-daemon's refusal when Jive's server answered its session check with an error (its `GetSession`).
     pattern: /Jive's server could not check this machine's session/,
     why: "Jive's server is failing, so this computer cannot reach the skills repository on GitHub",
@@ -39,36 +43,42 @@ const KNOWN_CAUSES: ReadonlyArray<{ readonly key: string; readonly pattern: RegE
   },
   {
     key: "jive-server-unreachable",
+    recovery: "automatic",
     pattern: /can't reach Jive's server/,
     why: "this computer cannot reach Jive's server, so it cannot reach the skills repository on GitHub",
     resume: "They sync by themselves once it can reach Jive's server again.",
   },
   {
     key: "signed-out-of-jive",
+    recovery: "manual",
     pattern: /not signed in to Jive/,
     why: "this computer is signed out of Jive",
     resume: "To resume, run `jive user login` on it.",
   },
   {
     key: "jive-daemon-down",
+    recovery: "manual",
     pattern: /jive's daemon is not running|jive's daemon did not answer/,
     why: "jive-daemon is not answering on this computer, so it cannot reach the skills repository on GitHub",
     resume: `To resume, ${RUN_JIVE_UPGRADE}.`,
   },
   {
     key: "github-refused-key",
+    recovery: "manual",
     pattern: /Permission denied \(publickey\)/,
     why: "GitHub refused the organization's Jive key for the skills repository",
     resume: "To resume, the organization's Jive key must be on a GitHub account that can write to the skills repository.",
   },
   {
     key: "repository-not-found",
+    recovery: "manual",
     pattern: /Repository not found/i,
     why: "GitHub says the skills repository does not exist, or the organization's Jive key cannot open it",
     resume: "To resume, give the organization's Jive key access to the skills repository the Skill Sync service names.",
   },
   {
     key: "github-unreachable",
+    recovery: "automatic",
     pattern: /Could not resolve hostname|Connection timed out|Connection refused|Network is unreachable|Operation timed out/,
     why: "this computer cannot reach GitHub",
     resume: "They sync by themselves once it can reach GitHub again.",
@@ -83,7 +93,7 @@ export const syncFailureCause = (reason: string): SyncFailureCause => {
   const known = KNOWN_CAUSES.find(({ pattern }) => pattern.test(reason));
   return known === undefined
     ? { kind: "other", text: reason.replace(REQUEST_ID, "") }
-    : { kind: "known", key: known.key, why: known.why, resume: known.resume };
+    : { kind: "known", key: known.key, recovery: known.recovery, why: known.why, resume: known.resume };
 };
 
 const explanation = (cause: SyncFailureCause): string => cause.kind === "known"
@@ -110,14 +120,14 @@ const describeDuration = (ms: number): string => compactDuration(ms < 60_000 ? m
 /** What one failed sync tells the person: the line to log when it starts a report, and the folder's state for the dashboard. */
 export interface FailureReport {
   readonly maybeLogLine: Option.Option<string>;
+  readonly recovery: FolderRecovery;
   /** The same on every failure with the same cause in a row, so the hub is told once (`report` sends only changes). */
   readonly detail: string;
 }
 
 /** The daemon's one record of the folders whose last sync failed, kept for its life. */
 export class SyncOutage {
-  /** Each folder whose last sync failed: the cause's key, its dashboard detail, and since when it has not synced. */
-  private readonly failing = new Map<string, { readonly key: string; readonly detail: string; readonly since: number }>();
+  private readonly failing = new Map<string, { readonly key: string; readonly since: number }>();
   /** Since when some folder has not synced; none while every folder syncs. */
   private maybePausedSince = Option.none<number>();
 
@@ -133,15 +143,19 @@ export class SyncOutage {
     if (Option.isNone(this.maybePausedSince)) this.maybePausedSince = Option.some(since);
     const at = utcTime(since);
     const body = explanation(cause);
-    const detail = `Not syncing since ${at}: ${body}`;
+    const detail = cause.kind === "known"
+      ? `Not syncing since ${at}: ${body}`
+      : `Not syncing since ${at}. The cause is unknown. This computer will try again automatically.`;
     const told = [...this.failing.values()].some((failure) => failure.key === key);
-    this.failing.set(input.folder, { key, detail, since });
-    if (told) return { maybeLogLine: Option.none(), detail };
+    this.failing.set(input.folder, { key, since });
+    const recovery = cause.kind === "known" ? cause.recovery : "unknown";
+    if (told) return { maybeLogLine: Option.none(), detail, recovery };
     return {
       maybeLogLine: Option.some(cause.kind === "known"
         ? outageLine({ maybeSince: Option.some(at), body, reason: input.reason })
         : `${input.folder}: not syncing since ${at}: ${body}`),
       detail,
+      recovery,
     };
   }
 
@@ -157,10 +171,5 @@ export class SyncOutage {
   stopped(folder: string): void {
     this.failing.delete(folder);
     if (this.failing.size === 0) this.maybePausedSince = Option.none();
-  }
-
-  /** The dashboard detail of `folder` while its syncs fail, to tell a hub connection that opens meanwhile. */
-  detailFor(folder: string): Option.Option<string> {
-    return Option.map(Option.fromUndefinedOr(this.failing.get(folder)), ({ detail }) => detail);
   }
 }

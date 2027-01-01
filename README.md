@@ -147,6 +147,8 @@ with `#accounts`, `#computers`, `#refinement` or `#workflows`.
   each with its checkbox, state and counts (synced, not synced, and how many synced skills differ here). Opening a
   folder lists its skills and their files. A daemon older than the published version is marked "update pending"; it
   upgrades itself within 5 minutes.
+  If a folder stops syncing, its row says when syncing will resume automatically or what you need to fix.
+  If the cause is unknown, the daemon keeps trying. Older daemons show “needs attention” for every failure.
 - **Skill refinement**: each machine's skill refinement workflow (below), drawn by
   [`@jive-sh/workflow-platform`](https://www.npmjs.com/package/@jive-sh/workflow-platform)'s own dashboard: its queue,
   where each run is and every step's tokens, spend and time over the last day, with − / + for its run and agent limits,

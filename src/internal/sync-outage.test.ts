@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Option } from "effect";
 import { stateFor, type States } from "./config";
+import { emptyReport } from "./file-sync";
+import { completedSync, FolderReports, serviceWait } from "./folder-reports";
 import { GitSkillsRepository } from "./git-sync";
 import { RUN_JIVE_UPGRADE } from "./jive-daemon";
 import { SyncOutage, syncFailureCause } from "./sync-outage";
@@ -62,7 +64,6 @@ test("Jive's server failing for hours: one line when it starts, one when every f
   expect(cycle(outage, () => null).lines).toEqual([
     "Skills are syncing between your computers again; they had not synced for 2h 14m. Edits made meanwhile have been sent.",
   ]);
-  expect(outage.detailFor(FOLDERS[0]!)).toEqual(Option.none());
   // Syncing on, nothing more is said.
   clock += FIVE_MINUTES;
   expect(cycle(outage, () => null).lines).toEqual([]);
@@ -79,8 +80,9 @@ test("a different cause starts a new report, with what to do; the same cause aga
       + `this computer. To resume, run \`jive user login\` on it. Cause: ${SIGNED_OUT}`,
   ]);
   clock += FIVE_MINUTES;
-  expect(cycle(outage, () => SIGNED_OUT).lines).toEqual([]);
-  expect(outage.detailFor(FOLDERS[3]!)).toEqual(Option.some("Not syncing since 2027-01-01 00:43:00 UTC: this computer is signed out of Jive. Nothing is lost: "
+  const again = cycle(outage, () => SIGNED_OUT);
+  expect(again.lines).toEqual([]);
+  expect(again.details).toEqual(FOLDERS.map(() => "Not syncing since 2027-01-01 00:43:00 UTC: this computer is signed out of Jive. Nothing is lost: "
     + "edits stay on this computer. To resume, run `jive user login` on it."));
 });
 
@@ -128,6 +130,41 @@ test.each([
   { name: "GitHub out of reach", reason: "git fetch failed: ssh: Could not resolve hostname github.com: nodename nor servname provided, or not known", key: "github-unreachable" },
 ])("a sync failing with $name is that cause", ({ reason, key }) => {
   expect(syncFailureCause(reason)).toMatchObject({ kind: "known", key });
+  const recovery = ["jive-server-failing", "jive-server-unreachable", "github-unreachable"].includes(key) ? "automatic" : "manual";
+  const outage = new SyncOutage(() => START);
+  for (const folder of FOLDERS) expect(outage.failed({ folder, reason }).recovery).toBe(recovery);
+});
+
+test("a recovery change reaches the hub even with identical detail, and reconnects never replay activity", () => {
+  const reports = new FolderReports();
+  const folder = "/skills";
+  const idle = { type: "status", folder, state: "idle" } as const;
+  const retry = { folder, ...serviceWait };
+  expect(reports.current(folder)).toEqual(idle);
+  expect(reports.changed(retry)).toEqual(Option.some({ type: "status", ...retry }));
+  expect(reports.changed(retry)).toEqual(Option.none());
+  expect(reports.current(folder)).toEqual({ type: "status", ...retry });
+  const manual = { ...retry, recovery: "manual" } as const;
+  expect(reports.changed(manual)).toEqual(Option.some({ type: "status", ...manual }));
+  const result = emptyReport();
+  result.rejected.push("demo/bad (not a regular file)");
+  result.pulled.push("demo/SKILL.md");
+  const rejection = completedSync({ folder, result });
+  const status = { type: "status", folder, state: "attention", recovery: "manual", detail: "demo/bad (not a regular file)" } as const;
+  expect(reports.changed(rejection)).toEqual(Option.some({ ...status, activity: "pulled 1 file: demo 1" }));
+  expect(reports.current(folder)).toEqual(status);
+  expect(reports.changed(rejection)).toEqual(Option.some({ ...status, activity: "pulled 1 file: demo 1" }));
+  expect(reports.changed(completedSync({ folder, result: emptyReport() }))).toEqual(Option.some(idle));
+  expect(reports.current(folder)).toEqual(idle);
+  reports.changed(retry);
+  reports.stopped(folder);
+  expect(reports.current(folder)).toEqual(idle);
+});
+
+test("an unfamiliar cause says the daemon retries without promising recovery", () => {
+  const failure = new SyncOutage(() => START).failed({ folder: "/skills", reason: "unexpected disconnect" });
+  expect(failure.recovery).toBe("unknown");
+  expect(failure.detail).toBe("Not syncing since 2027-01-01 00:43:00 UTC. The cause is unknown. This computer will try again automatically.");
 });
 
 test("jive-daemon down says to run what starts it, as the daemon's sign-in does", () => {
@@ -204,6 +241,7 @@ test.skipIf(process.platform === "win32")("a Jive outage makes one SSH request p
     exclude: [], machineId: () => "alpha", now: () => clock,
   });
   const outage = new SyncOutage(() => clock);
+  const reports = new FolderReports();
   /** The daemon makes one FileSync per cycle and reports every folder through the same outage record. */
   const runCycle = async () => {
     const fileSync = repository.fileSync({
@@ -213,14 +251,16 @@ test.skipIf(process.platform === "win32")("a Jive outage makes one SSH request p
     const lines: string[] = [];
     for (const folder of folders) {
       try {
-        await fileSync.syncFolder({ folder, state: stateFor(states, folder), serviceList: new Set() });
+        const result = await fileSync.syncFolder({ folder, state: stateFor(states, folder), serviceList: new Set() });
+        reports.changed(completedSync({ folder, result }));
         lines.push(...Option.toArray(outage.synced(folder)));
       } catch (cause) {
         const failure = outage.failed({ folder, reason: cause instanceof Error ? cause.message : String(cause) });
         lines.push(...Option.toArray(failure.maybeLogLine));
+        reports.changed({ folder, state: "attention", recovery: failure.recovery, detail: failure.detail });
       }
     }
-    return { lines, details: folders.map((folder) => outage.detailFor(folder)) };
+    return { lines, details: folders.map((folder) => Option.fromUndefinedOr(reports.current(folder).detail)) };
   };
 
   const notes = join(folders[0]!, "demo", "notes.md");
@@ -229,6 +269,7 @@ test.skipIf(process.platform === "win32")("a Jive outage makes one SSH request p
   const failed = await runCycle();
   expect(readFileSync(failures, "utf-8")).toBe("failed\n");
   expect(failed.lines).toHaveLength(1);
+  for (const folder of folders) expect(reports.current(folder)).toMatchObject({ type: "status", folder, state: "attention", recovery: "automatic" });
   expect(failed.lines[0]).toStartWith(`Skills are not syncing between your computers since 2027-01-01 00:43:00 UTC: ${SERVER_FAILING_BODY} Cause: git clone failed: `
     + "jive org ozyman42 ssh: jive's daemon could not check your session: Jive's server could not check this machine's session: [Request ID: ");
   expect(failed.details).toEqual(folders.map(() => Option.some(`Not syncing since 2027-01-01 00:43:00 UTC: ${SERVER_FAILING_BODY}`)));
@@ -247,6 +288,7 @@ test.skipIf(process.platform === "win32")("a Jive outage makes one SSH request p
     expect(readFileSync(join(folder, "demo", "SKILL.md"), "utf-8")).toBe("demo\n");
     expect(readFileSync(join(folder, "demo", "notes.md"), "utf-8")).toBe("written while Jive was down\n");
   }
+  for (const folder of folders) expect(reports.current(folder)).toEqual({ type: "status", folder, state: "idle" });
   git(seed, ["pull", "--quiet", "--ff-only", "origin", "main"]);
   expect(existsSync(join(seed, "demo", "notes.md"))).toBe(true);
   expect(readFileSync(join(seed, "demo", "notes.md"), "utf-8")).toBe("written while Jive was down\n");

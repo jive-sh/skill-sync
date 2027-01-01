@@ -34,7 +34,7 @@
   "scripts": {
     "jive:cicd:build:plan": "jive-library cicd build-plan",
     "jive:cicd:build": "jive-library cicd build",
-    "jive:cicd:audit": "bun -e 'const target = (process.env.JIVE_BUILD_TARGET || \"\").trim(); const steps = target === \"\" || target === \"base\" ? [[process.execPath, \"run\", \"tsc\", \"--noEmit\", \"-p\", \"tsconfig.service.json\"], [process.execPath, \"run\", \"tsc\", \"--noEmit\", \"-p\", \"tsconfig.json\"], [process.execPath, \"test\"]] : [[process.execPath, \"run\", \"jive-library\", \"cicd\", \"audit\"]]; for (const cmd of steps) { const r = Bun.spawnSync(cmd, { stdio: [\"inherit\", \"inherit\", \"inherit\"] }); if (r.exitCode !== 0) process.exit(r.exitCode !== null ? r.exitCode : 1); }'",
+    "jive:cicd:audit": "bun -e 'const target = (process.env.JIVE_BUILD_TARGET || \"\").trim(); const steps = target === \"\" || target === \"base\" ? [[process.execPath, \"run\", \"tsc\", \"--noEmit\", \"-p\", \"tsconfig.service.json\"], [process.execPath, \"run\", \"tsc\", \"--noEmit\", \"-p\", \"tsconfig.json\"], [process.execPath, \"test\"]] : [[process.execPath, \"run\", \"jive-library\", \"cicd\", \"audit\"], [process.execPath, \"src/internal/cli-completion.audit.ts\"]]; for (const cmd of steps) { const r = Bun.spawnSync(cmd, { stdio: [\"inherit\", \"inherit\", \"inherit\"] }); if (r.exitCode !== 0) process.exit(r.exitCode !== null ? r.exitCode : 1); }'",
     "jive:cicd:deploy:plan": "jive-library cicd deploy-plan",
     "jive:cicd:upload-artifacts": "jive-library cicd upload-artifacts",
     "jive:cicd:deploy": "jive-library cicd deploy",

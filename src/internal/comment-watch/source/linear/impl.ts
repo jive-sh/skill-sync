@@ -2,7 +2,7 @@
  * A Linear project's issues, as one source. Each top-level comment with its replies is one discussion, as Linear resolves
  * them: settling one resolves its comment thread. A resolved thread takes no requests.
  */
-import { Effect, Option, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { markdownImage, unavailableImages, type ImageProvider } from '../../images';
 import { missingWhereForbidden } from '../forbidden';
 import type { HttpApi } from '../http-api';
@@ -49,10 +49,27 @@ const Moves = Schema.Struct({ issue: Schema.Struct({ history: Schema.Struct({
   pageInfo: PageInfo, nodes: Schema.Array(Schema.Struct({ createdAt: Schema.String, toProjectId: Schema.NullOr(Schema.String) })),
 }) }) });
 const Made = Schema.Struct({ commentCreate: Schema.Struct({ success: Schema.Boolean, comment: Posted }) });
-const comment = (c: typeof Posted.Type, viewer: string): Comment => ({
-  id: c.id, post: c.id, author: c.user?.displayName ?? 'Linear', mine: c.user?.id === viewer,
-  url: c.url, kind: 'comment', text: c.body, created: c.createdAt, thread: c.parent?.id ?? c.id, audience: 'issue',
-});
+const noneString = Option.getOrNull(Option.none<string>());
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+const isUnresolved = (root: Option.Option<typeof Thread.Type>): boolean =>
+  Option.exists(root, (thread) => Option.isNone(Option.fromNullOr(thread.resolvedAt)));
+const hasSyncedTargets = (thread: typeof Thread.Type): boolean =>
+  Option.exists(Option.fromNullOr(thread.syncedWith), (synced) => synced.length > 0);
+const comment = (c: typeof Posted.Type, viewer: string): Comment => {
+  const maybeUser = Option.fromNullOr(c.user);
+  return {
+    id: c.id,
+    post: c.id,
+    author: Option.match(maybeUser, { onNone: () => 'Linear', onSome: (user) => user.displayName }),
+    mine: Option.exists(maybeUser, (user) => user.id === viewer),
+    url: c.url,
+    kind: 'comment',
+    text: c.body,
+    created: c.createdAt,
+    thread: Option.match(Option.fromNullOr(c.parent), { onNone: () => c.id, onSome: (parent) => parent.id }),
+    audience: 'issue',
+  };
+};
 
 /** ✅, by the name Linear gives it. */
 const SETTLES = 'white_check_mark';
@@ -63,8 +80,10 @@ const States = Schema.Struct({ comments: Schema.Struct({ nodes: Schema.Array(Sch
   reactions: Schema.Array(Schema.Struct({ id: Schema.String, emoji: Schema.String, createdAt: Schema.String, user: Schema.NullOr(Schema.Struct({ id: Schema.String })) })),
 })) }) });
 const Resolved = Schema.Struct({ commentResolve: Schema.Struct({ success: Schema.Boolean }) });
+const GraphQLError = Schema.Struct({ extensions: Schema.optionalKey(Schema.Struct({ type: Schema.optionalKey(Schema.String) })) });
+const EMPTY_ERRORS: ReadonlyArray<typeof GraphQLError.Type> = [];
 const GraphQL = Schema.Struct({
-  errors: Schema.optionalKey(Schema.Array(Schema.Struct({ extensions: Schema.optionalKey(Schema.Struct({ type: Schema.optionalKey(Schema.String) })) }))),
+  errors: Schema.optionalKey(Schema.Array(GraphQLError)),
   data: Schema.optionalKey(Schema.Unknown),
 });
 
@@ -88,14 +107,14 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
   readonly applyTitle = untitled.applyTitle;
   private readonly link: URL;
   private readonly api: HttpApi;
-  private readonly assets: HttpApi | undefined;
+  private readonly maybeAssets: Option.Option<HttpApi>;
   private readonly comments: TicketComments<LinearTicket>;
 
   constructor(input: { readonly watch: TicketSettings; readonly tag: string; readonly api: HttpApi; readonly assets?: HttpApi }) {
     const { watch, tag, api, assets } = input;
     this.link = new URL(watch.link);
     this.api = api;
-    this.assets = assets;
+    this.maybeAssets = Option.fromUndefinedOr(assets);
     this.comments = new TicketComments({ watch, tag, platform: this });
     this.id = this.comments.id;
     this.settings = this.comments.settings;
@@ -122,7 +141,7 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
     const maybeFound = yield* this.comments.discussionNow(signal);
     if (Option.isNone(maybeFound)) return { settled: 'the comment thread is gone already' };
     const { ticket, post } = maybeFound.value;
-    if (ticket.roots.get(post.thread)?.resolvedAt !== null) return { settled: 'the comment thread was resolved already' };
+    if (!isUnresolved(mapGet(ticket.roots, post.thread))) return { settled: 'the comment thread was resolved already' };
     const source = this;
     const maybeMissing = yield* missingWhereForbidden(function* () {
       const { commentResolve } = yield* source.request('mutation ResolveThread($id:String!) { commentResolve(id:$id) { success } }', { id: post.thread }, Resolved);
@@ -136,7 +155,7 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
 
   *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
     return Option.flatMap(yield* this.comments.discussionNow(signal), ({ ticket, post }) =>
-      (ticket.roots.get(post.thread)?.resolvedAt === null ? Option.some({ ref: signal.ref, opening: null }) : Option.none()));
+      (isUnresolved(mapGet(ticket.roots, post.thread)) ? Option.some({ ref: signal.ref, opening: noneString }) : Option.none()));
   }
 
   *showReceived() { return { changed: 0, failed: [] }; }
@@ -151,72 +170,97 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
       }`, { ids: ids.slice(at, at + COMMENTS_A_QUERY) }, States);
       for (const node of comments.nodes) now.set(node.id, node);
     }
-    const checksOn = (post: Comment): ReadonlyArray<Check> => (now.get(post.id)?.reactions ?? [])
-      .filter((r) => r.emoji === SETTLES).map((r) => ({ person: r.user?.id ?? r.id, created: r.createdAt }));
-    return new Map(discussions.map(({ id, original, maybeDone }) => [id, {
-      closed: now.get(original.thread)?.resolvedAt !== null,
-      resolved: typeof now.get(original.thread)?.resolvedAt === 'string',
-      checks: Option.some({ emoji: '✅', original: checksOn(original), done: Option.match(maybeDone, { onNone: () => [], onSome: checksOn }) }),
-    }]));
+    const checksOn = (post: Comment): ReadonlyArray<Check> =>
+      Option.match(mapGet(now, post.id), {
+        onNone: () => [],
+        onSome: (node) => node.reactions
+          .filter((r) => r.emoji === SETTLES)
+          .map((r) => ({
+            person: Option.match(Option.fromNullOr(r.user), { onNone: () => r.id, onSome: (user) => user.id }),
+            created: r.createdAt,
+          })),
+      });
+    return new Map(discussions.map(({ id, original, maybeDone }) => {
+      const maybeThread = mapGet(now, original.thread);
+      const unresolved = Option.exists(maybeThread, (node) => Option.isNone(Option.fromNullOr(node.resolvedAt)));
+      const resolved = Option.exists(maybeThread, (node) => Option.isSome(Option.fromNullOr(node.resolvedAt)));
+      return [id, {
+        closed: !unresolved,
+        resolved,
+        checks: Option.some({ emoji: '✅', original: checksOn(original), done: Option.match(maybeDone, { onNone: () => [], onSome: checksOn }) }),
+      }];
+    }));
   }
 
   private *request<A>(query: string, variables: object, schema: Schema.Codec<A, unknown>): Effect.fn.Return<A, SourceFailure> {
     const { body } = yield* this.api.send({ method: 'POST', url: 'https://api.linear.app/graphql', body: { query, variables }, retry: false }, GraphQL);
-    if (body.errors?.some((e) => e.extensions?.type === 'forbidden')) {
+    const errors = Option.getOrElse(Option.fromUndefinedOr(body.errors), () => EMPTY_ERRORS);
+    if (errors.some((e) => Option.exists(Option.fromUndefinedOr(e.extensions), (ext) => Option.contains(Option.fromUndefinedOr(ext.type), 'forbidden')))) {
       return yield* Effect.fail(new Refused({ service, status: 403, reason: 'Linear answered with an error of type forbidden', plain: "the signed-in account isn't allowed to" }));
     }
-    if (body.errors?.length) return yield* Effect.fail(incomplete(service));
+    if (errors.length > 0) return yield* Effect.fail(incomplete(service));
     return yield* Effect.mapError(Schema.decodeUnknownEffect(schema)(body.data), () => incomplete(service));
   }
 
   *members(): Effect.fn.Return<Membership, SourceFailure> {
-    const [, workspace, , id] = this.link.pathname.split('/');
+    const segments = this.link.pathname.split('/');
+    const maybeWorkspace = EffectArray.get(segments, 1);
+    const maybeId = EffectArray.get(segments, 3);
+    if (Option.isNone(maybeWorkspace) || Option.isNone(maybeId)) return yield* Effect.fail(denied(service));
+    const workspace = maybeWorkspace.value;
+    const id = maybeId.value;
     const members: Member[] = [];
     const seen = new Set<string>();
-    let after: string | null = null;
+    let maybeAfter = Option.none<string>();
     let account = '';
     for (;;) {
       const page: typeof Members.Type = yield* this.request(`query WatchProject($id:String!, $after:String) {
         ${identity} project(id:$id) { id name slugId issues(first:50,after:$after) {
           pageInfo { hasNextPage endCursor } nodes { ${issueFields} comments(first:1) { nodes { createdAt } } }
         } }
-      }`, { id, after }, Members);
+      }`, { id, after: Option.getOrNull(maybeAfter) }, Members);
       const { organization, viewer, project } = page;
       const current = JSON.stringify([organization.id, viewer.id, project.id]);
       if (organization.urlKey.toLowerCase() !== workspace || project.slugId.toLowerCase() !== id || (account && account !== current)) return yield* Effect.fail(denied(service));
       account = current;
       for (const issue of project.issues.nodes) {
-        members.push({ id: issue.id, item: issue.id, scope: scope(issue), created: issue.createdAt, changed: issue.comments.nodes[0]?.createdAt ?? issue.createdAt });
+        const changed = Option.match(EffectArray.head(issue.comments.nodes), {
+          onNone: () => issue.createdAt,
+          onSome: (first) => first.createdAt,
+        });
+        members.push({ id: issue.id, item: issue.id, scope: scope(issue), created: issue.createdAt, changed });
       }
       const { hasNextPage, endCursor } = project.issues.pageInfo;
       if (!hasNextPage) return { members, project: project.id, viewer: viewer.id, name: project.name };
-      if (!endCursor || seen.has(endCursor)) return yield* Effect.fail(incomplete(service));
-      seen.add(endCursor);
-      after = endCursor;
+      const maybeNext = Option.fromNullOr(endCursor).pipe(Option.filter((value) => value.length > 0));
+      if (Option.isNone(maybeNext) || seen.has(maybeNext.value)) return yield* Effect.fail(incomplete(service));
+      seen.add(maybeNext.value);
+      maybeAfter = maybeNext;
     }
   }
 
-  private *latestMove(id: string, project: string): Effect.fn.Return<number | undefined, SourceFailure> {
+  private *latestMove(id: string, project: string): Effect.fn.Return<Option.Option<number>, SourceFailure> {
     const seen = new Set<string>();
-    let after: string | null = null;
+    let maybeAfter = Option.none<string>();
     for (;;) {
       const page: typeof Moves.Type = yield* this.request(`query ProjectMoves($id:String!, $after:String) {
         issue(id:$id) { history(first:100,after:$after) { pageInfo { hasNextPage endCursor } nodes { createdAt toProjectId } } }
-      }`, { id, after }, Moves);
+      }`, { id, after: Option.getOrNull(maybeAfter) }, Moves);
       const { nodes, pageInfo } = page.issue.history;
-      const move = nodes.find((entry) => entry.toProjectId === project);
-      if (move) return Date.parse(move.createdAt);
-      if (!pageInfo.hasNextPage) return undefined;
-      if (!pageInfo.endCursor || seen.has(pageInfo.endCursor)) return yield* Effect.fail(incomplete(service));
-      seen.add(pageInfo.endCursor);
-      after = pageInfo.endCursor;
+      const maybeMove = EffectArray.findFirst(nodes, (entry) => Option.contains(Option.fromNullOr(entry.toProjectId), project));
+      if (Option.isSome(maybeMove)) return Option.some(Date.parse(maybeMove.value.createdAt));
+      if (!pageInfo.hasNextPage) return Option.none();
+      const maybeNext = Option.fromNullOr(pageInfo.endCursor).pipe(Option.filter((value) => value.length > 0));
+      if (Option.isNone(maybeNext) || seen.has(maybeNext.value)) return yield* Effect.fail(incomplete(service));
+      seen.add(maybeNext.value);
+      maybeAfter = maybeNext;
     }
   }
 
   *ticket(member: Member, membership: Membership): Effect.fn.Return<LinearTicket, SourceFailure> {
     const rows: Array<typeof Thread.Type> = [];
     const seen = new Set<string>();
-    let after: string | null = null;
+    let maybeAfter = Option.none<string>();
     for (;;) {
       const page: typeof Details.Type = yield* this.request(`query WatchIssue($id:String!, $after:String) {
         ${identity} issue(id:$id) { ${issueFields} identifier title description project { id }
@@ -224,41 +268,67 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
             nodes { ${postedFields} resolvedAt botActor { __typename } externalThread { isConnected } syncedWith { id } }
           }
         }
-      }`, { id: member.id, after }, Details);
+      }`, { id: member.id, after: Option.getOrNull(maybeAfter) }, Details);
       const { issue, viewer } = page;
-      if (issue.id !== member.id || viewer.id !== membership.viewer || issue.project?.id !== membership.project || scope(issue) !== member.scope) return yield* Effect.fail(denied(service));
+      if (issue.id !== member.id || viewer.id !== membership.viewer || !Option.exists(Option.fromNullOr(issue.project), (project) => project.id === membership.project) || scope(issue) !== member.scope) return yield* Effect.fail(denied(service));
       rows.push(...issue.comments.nodes);
       const { hasNextPage, endCursor } = issue.comments.pageInfo;
       if (!hasNextPage) {
         // An external sync can forward a reply beyond the Linear issue. Never fall back to an unthreaded comment.
-        const roots = new Map(rows.filter((c) => !c.parent && !c.externalThread && !c.syncedWith?.length).map((c) => [c.id, c]));
+        const roots = new Map(rows
+          .filter((c) => Option.isNone(Option.fromNullOr(c.parent)) && Option.isNone(Option.fromNullOr(c.externalThread)) && !hasSyncedTargets(c))
+          .map((c) => [c.id, c] as const));
         const comments = rows.flatMap((row): Comment[] => {
-          const root = roots.get(row.parent?.id ?? row.id);
-          if (!root || row.externalThread || row.syncedWith?.length || row.documentContentId !== root.documentContentId ||
-            (row.issueId !== member.id && !(row.issueId === null && row.documentContentId))) return [];
-          return [{ ...comment(row, viewer.id), bot: !!row.botActor }];
+          const rootId = Option.match(Option.fromNullOr(row.parent), { onNone: () => row.id, onSome: (parent) => parent.id });
+          const maybeRoot = mapGet(roots, rootId);
+          if (Option.isNone(maybeRoot)) return [];
+          const root = maybeRoot.value;
+          const maybeDoc = Option.fromNullOr(row.documentContentId);
+          const maybeRootDoc = Option.fromNullOr(root.documentContentId);
+          const sameDoc = Option.match(maybeDoc, {
+            onNone: () => Option.isNone(maybeRootDoc),
+            onSome: (docId) => Option.contains(maybeRootDoc, docId),
+          });
+          const maybeIssueId = Option.fromNullOr(row.issueId);
+          if (Option.isSome(Option.fromNullOr(row.externalThread)) || hasSyncedTargets(row) || !sameDoc ||
+            (!Option.contains(maybeIssueId, member.id) && !(Option.isNone(maybeIssueId) && Option.exists(maybeDoc, (docId) => docId.length > 0)))) return [];
+          return [{ ...comment(row, viewer.id), bot: Option.exists(Option.fromNullishOr(row.botActor), Boolean) }];
         });
-        const joinedAt = yield* this.latestMove(member.id, membership.project);
-        return { ...(joinedAt === undefined ? {} : { joinedAt }), title: `${issue.identifier} ${issue.title}`, description: issue.description ?? '', comments,
-          takesRequests: (c) => roots.get(c.thread)?.resolvedAt === null,
-          issue: issue.id, viewer: viewer.id, shared: issue.sharedAccess.isShared, roots };
+        const maybeJoinedAt = yield* this.latestMove(member.id, membership.project);
+        return {
+          ...Option.match(maybeJoinedAt, { onNone: () => ({}), onSome: (joinedAt) => ({ joinedAt }) }),
+          title: `${issue.identifier} ${issue.title}`,
+          description: Option.getOrElse(Option.fromNullOr(issue.description), () => ''),
+          comments,
+          takesRequests: (c) => isUnresolved(mapGet(roots, c.thread)),
+          issue: issue.id,
+          viewer: viewer.id,
+          shared: issue.sharedAccess.isShared,
+          roots,
+        };
       }
-      if (!endCursor || seen.has(endCursor)) return yield* Effect.fail(incomplete(service));
-      seen.add(endCursor);
-      after = endCursor;
+      const maybeNext = Option.fromNullOr(endCursor).pipe(Option.filter((value) => value.length > 0));
+      if (Option.isNone(maybeNext) || seen.has(maybeNext.value)) return yield* Effect.fail(incomplete(service));
+      seen.add(maybeNext.value);
+      maybeAfter = maybeNext;
     }
   }
 
   *images(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
     const { ticket: { shared, roots }, post } = yield* this.comments.current(event);
     const project = this;
-    const assets = this.assets;
-    if (!assets || shared || post.location || roots.get(post.thread)?.documentContentId) return yield* Effect.fail(unavailableImages('Linear images need an unshared issue and private Linear storage.'));
+    const maybeAssets = this.maybeAssets;
+    if (Option.isNone(maybeAssets) || shared || post.location ||
+      Option.exists(mapGet(roots, post.thread), (root) => Option.exists(Option.fromNullOr(root.documentContentId), (docId) => docId.length > 0))) {
+      return yield* Effect.fail(unavailableImages('Linear images need an unshared issue and private Linear storage.'));
+    }
+    const assets = maybeAssets.value;
     return {
       *upload(image, receipt) {
-        if (receipt.previous) {
-          if (!receipt.previous.startsWith('pending:')) return receipt.previous;
-          const remote = receipt.previous.slice('pending:'.length);
+        const maybePrevious = Option.fromNullOr(receipt.previous).pipe(Option.filter((value) => value.length > 0));
+        if (Option.isSome(maybePrevious)) {
+          if (!maybePrevious.value.startsWith('pending:')) return maybePrevious.value;
+          const remote = maybePrevious.value.slice('pending:'.length);
           const found = yield* Effect.result(Effect.gen(() => assets.verifyFile(remote, image.bytes)));
           if (found._tag === 'Success') return remote;
           if (found.failure._tag !== 'Refused' || found.failure.status !== 404) return yield* Effect.fail(found.failure);
@@ -270,16 +340,19 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
             assetUrl: Schema.String, uploadUrl: Schema.String, headers: Schema.Array(Schema.Struct({ key: Schema.String, value: Schema.String })),
           }) }) }));
         const { assetUrl, uploadUrl, headers } = fileUpload.uploadFile;
-        const url = URL.parse(uploadUrl);
+        const maybeUrl = Option.fromNullOr(URL.parse(uploadUrl));
+        const validDestination = Option.exists(maybeUrl, (url) =>
+          url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+          (url.hostname === 'storage.googleapis.com' || url.hostname.endsWith('.storage.googleapis.com') || url.hostname === 'uploads.linear.app'),
+        );
         if (!fileUpload.success || !/^https:\/\/uploads\.linear\.app\/[\w./%-]+$/.test(assetUrl) ||
-          !url || url.protocol !== 'https:' || url.username || url.password || url.port ||
-          !(url.hostname === 'storage.googleapis.com' || url.hostname.endsWith('.storage.googleapis.com') || url.hostname === 'uploads.linear.app') ||
-          headers.some(h => !/^(?:content-type|x-goog-[\w-]+)$/i.test(h.key) || /acl/i.test(h.key) && h.value !== 'private')) {
+          !validDestination ||
+          headers.some((h) => !/^(?:content-type|x-goog-[\w-]+)$/i.test(h.key) || (/acl/i.test(h.key) && h.value !== 'private'))) {
           return yield* Effect.fail(unavailableImages('Linear returned an unsafe image upload destination.'));
         }
         yield* receipt.save('pending:' + assetUrl);
         yield* project.api.sendFile({ method: 'PUT', url: uploadUrl, bytes: image.bytes, mime: image.mime,
-          headers: Object.fromEntries(headers.map(h => [h.key, h.value])) });
+          headers: Object.fromEntries(headers.map((h) => [h.key, h.value])) });
         return assetUrl;
       },
       reference: markdownImage,
@@ -289,14 +362,25 @@ export class LinearSource implements ICommentSource, ITicketPlatform<LinearTicke
 
   *reply(event: Pick<SourceEvent, 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
     const { ticket: { issue, viewer, roots }, post } = yield* this.comments.current(event);
-    const document = roots.get(post.thread)!.documentContentId;
-    const parent = document ? { documentContentId: document } : { issueId: issue };
+    const maybeRoot = mapGet(roots, post.thread);
+    if (Option.isNone(maybeRoot)) return yield* Effect.fail(denied(service));
+    const maybeDocument = Option.fromNullOr(maybeRoot.value.documentContentId).pipe(Option.filter((docId) => docId.length > 0));
+    const parent = Option.match(maybeDocument, {
+      onNone: () => ({ issueId: issue }),
+      onSome: (documentContentId) => ({ documentContentId }),
+    });
     const { commentCreate } = yield* this.request(`mutation WatchReply($input:CommentCreateInput!) {
       commentCreate(input:$input) { success comment { ${postedFields} } }
     }`, { input: { ...parent, parentId: post.thread, body: text } }, Made);
     const made = commentCreate.comment;
-    if (!commentCreate.success || made.parent?.id !== post.thread || made.user?.id !== viewer ||
-      (document ? made.documentContentId !== document : made.issueId !== issue)) return yield* Effect.fail(incomplete(service));
+    const matchesParent = Option.match(maybeDocument, {
+      onNone: () => Option.contains(Option.fromNullOr(made.issueId), issue),
+      onSome: (documentContentId) => Option.contains(Option.fromNullOr(made.documentContentId), documentContentId),
+    });
+    if (!commentCreate.success ||
+      !Option.exists(Option.fromNullOr(made.parent), (p) => p.id === post.thread) ||
+      !Option.exists(Option.fromNullOr(made.user), (u) => u.id === viewer) ||
+      !matchesParent) return yield* Effect.fail(incomplete(service));
     return comment(made, viewer);
   }
 }

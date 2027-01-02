@@ -226,9 +226,14 @@ test('a new request on a settled Jira ticket opens it again and is answered, and
 test('Atlassian document paragraphs preserve multiline replies and ignore quoted and code mentions', () => {
   expect(jiraText({ type: 'doc', content: [
     { type: 'blockquote', content: [text('@clanker')] }, { type: 'codeBlock', content: [text('@clanker')] },
-    { type: 'paragraph', content: [{ ...text('@clanker'), marks: [{ type: 'code' }] }] },
+    { type: 'paragraph', content: [{ ...text('@clanker'), marks: [null, { type: 'code' }] }] },
   ] }).trim()).toBe('');
   expect(jiraText({ type: 'paragraph', content: [{ type: 'mention', attrs: { text: '@Clanker' } }, text(' hello')] })).toBe('@Clanker hello');
+  expect(jiraText(null)).toBe('');
+  expect(jiraText(undefined)).toBe('');
+  expect(jiraText('plain')).toBe('');
+  expect(jiraText({ type: 'mention', attrs: null })).toBe('');
+  expect(jiraText({ type: 'paragraph', content: [text('a'), { type: 'hardBreak' }, text('b')] })).toBe('a\nb');
 });
 
 test('a request on a Jira ticket is answered through a Slack harness, and so is the approval of its plan', async () => {

@@ -66,6 +66,8 @@ test('checks repository, account, state and current commit of linked PRs', async
   expect(await lookup({ ...node(1), state: 'MERGED' })).toBeNull();
   expect(await lookup({ ...node(1), repository: { ...node(1).repository, isArchived: true } })).toBeNull();
   expect(await lookup(null)).toBeNull();
+  expect(await queries(async () => ({ viewer, repository: null })).lookup({ repository: 'Acme/service', number: 1 }, 'alice', signal)).toBeNull();
+  await expect(queries(async () => ({ viewer, repository: null })).lookup({ repository: 'Acme', number: 1 }, 'alice', signal)).rejects.toThrow('Missing GitHub repository');
   await expect(lookup(node(2))).rejects.toThrow();
   await expect(lookup(node(1), 'mallory')).rejects.toThrow();
 });

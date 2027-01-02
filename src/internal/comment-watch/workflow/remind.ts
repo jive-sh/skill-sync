@@ -2,7 +2,7 @@
 import { DELIVER_WORKFLOW, REMIND_WORKFLOW } from './names';
 import { activity, enqueue, onEvent, timer } from '../../workflow-activity';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { REMINDER_INTERVAL_SECONDS } from '../store/reminders';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
@@ -52,7 +52,10 @@ export const defineRemind = (deps: {
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'missing replies', items: yield* store.remindersDue(now(), sources) }], waits: [] };
     }), () => ({ lines: [], waits: [] })),
-    outcomes: (o) => o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: true }],
+    outcomes: (o) => Option.match(Option.fromNullOr(o.item), {
+      onNone: () => [],
+      onSome: (subject) => [{ subject, outcome: o.outcome, finished: true }],
+    }),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'a reply is overdue' },
       { from: PICK.name, to: RUN_ENDS, when: 'nothing due' },
@@ -64,8 +67,11 @@ export const defineRemind = (deps: {
 
   const layer = workflow.toLayer((payload) => Effect.gen(function* () {
     const { run } = payload as { readonly run: string };
-    const picked = yield* PICK.run(Effect.map(queueNow({ workflow: REMIND_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item)));
-    if (Option.isNone(picked)) return { item: null, outcome: 'nothing due' };
+    const picked = yield* PICK.run(Effect.map(
+      queueNow({ workflow: REMIND_WORKFLOW, run }),
+      (queue) => Option.flatMap(EffectArray.head(queue), (entry) => Option.fromNullishOr(entry.ref.item)),
+    ));
+    if (Option.isNone(picked)) return { item: Option.getOrNull(Option.none<string>()), outcome: 'nothing due' };
     const key = picked.value;
     const outcome = yield* Effect.tapCause(ASK.run(ask(key)), () => Effect.sync(() => deps.rests(key)));
     return { item: key, outcome };

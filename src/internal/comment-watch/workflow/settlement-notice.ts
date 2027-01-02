@@ -4,7 +4,7 @@
  * a try are noted, and one that was not there then is that try's.
  */
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { asAgents, sameWords } from '../protocol';
 import type { ICommentSource } from '../source/interface';
 import { THREAD_SHOWS_A_POST_AFTER_SECONDS, type ISettlements, type KeptSignal, type SettlementNotice, type WatchStoreError } from '../store/interface';
@@ -20,7 +20,10 @@ export const postSettlementNotice = (deps: { readonly settlements: ISettlements;
       const kept = yield* settlements.noticeOf({ key, notice });
       if (Option.isSome(kept.maybePosted)) return `posted already: ${kept.maybePosted.value.url}`;
       if (Option.isSome(kept.maybeRefused)) return `not posted: ${kept.maybeRefused.value}`;
-      const maybePlace = source.noticePlace === undefined ? Option.some({ ref: signal.ref, opening: null }) : yield* source.noticePlace(signal);
+      const maybeNoticePlace = Option.fromUndefinedOr(source.noticePlace);
+      const maybePlace = Option.isNone(maybeNoticePlace)
+        ? Option.some({ ref: signal.ref, opening: Option.getOrNull(Option.none<string>()) })
+        : yield* maybeNoticePlace.value.call(source, signal);
       if (Option.isNone(maybePlace)) return 'not posted: the discussion takes no more posts';
       const { ref, opening } = maybePlace.value;
       const text = asAgents({ text: input.text, opening, tag });
@@ -29,10 +32,11 @@ export const postSettlementNotice = (deps: { readonly settlements: ISettlements;
         return yield* Effect.fail(new OutsideServiceUnavailable({ service: source.id, reason: 'the notice was sent a moment ago, and the discussion may not show it yet' }));
       }
       const same = (yield* source.thread({ key, ref })).filter((p) => p.mine && sameWords(p.text, text));
-      const landed = Option.isSome(maybeTried) ? same.find((p) => !maybeTried.value.thereBefore.includes(p.post)) : undefined;
-      if (landed !== undefined) {
-        yield* settlements.recordNoticePosted({ key, notice, post: landed.post, url: landed.url });
-        return `an earlier try posted it: ${landed.url}`;
+      const maybeLanded = Option.flatMap(maybeTried, (tried) =>
+        EffectArray.findFirst(same, (p) => !tried.thereBefore.includes(p.post)));
+      if (Option.isSome(maybeLanded)) {
+        yield* settlements.recordNoticePosted({ key, notice, post: maybeLanded.value.post, url: maybeLanded.value.url });
+        return `an earlier try posted it: ${maybeLanded.value.url}`;
       }
       yield* settlements.recordNoticeTried({ key, notice, thereBefore: same.map((p) => p.post), at: now() });
       const made = yield* pipe(

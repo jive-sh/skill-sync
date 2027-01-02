@@ -54,6 +54,7 @@ test.each<{ name: string; posts: ReadonlyArray<ThreadPost>; request: ThreadReque
   { name: 'an approval withdrawn before it was sent', posts: [plan], request: request(approval, { handedOver: 'never sent' }), tasks: ['delivery'] },
   { name: 'an approval withdrawn after it was sent', posts: [plan], request: request(approval, { handedOver: 'withdrawn' }), tasks: ['report'] },
   { name: 'an approval of a plan another approval stands for now', posts: [{ ...plan, approvalKey: 'another' }], request: request(approval), tasks: [] },
+  { name: 'an approval of a plan without an approval key', posts: [bots('plan', '**Plan**\n- Fix it.')], request: request(approval), tasks: [] },
 ])('$name still needs: $tasks', ({ posts, request, settled = false, closed = false, tasks }) => {
   expect<ReadonlyArray<MissingTask['task']>>(missingTasks({ thread: thread(posts, closed), settled, requests: [request] }).map(({ task }) => task)).toEqual(tasks);
 });
@@ -197,4 +198,29 @@ test('a thread that says work is underway whose worker turn was cut off has its 
   expect(dueReports()).toEqual(['approval']);
   expect(poll(thread([plan, started]))).toEqual([]);
   expect(dueReports()).toEqual(['approval']);
+});
+
+test('reconcile preserves the source receiver when calling authorize', () => {
+  const { store, prepare, source } = setUp({ event: approval });
+  class BoundSource {
+    readonly id = source.id;
+    readonly settings = source.settings;
+    readonly maxPostBytes = source.maxPostBytes;
+    readonly allow = true;
+    *authorize() {
+      if (!this.allow) return yield* Effect.fail(new Refused({ service: 'example', status: 403, plain: 'no', reason: 'no' }));
+    }
+    titleContext = source.titleContext;
+    applyTitle = source.applyTitle;
+    settle = source.settle;
+    newSince = source.newSince;
+    showReceived = source.showReceived;
+    removeNotices = source.removeNotices;
+    thread = source.thread;
+    reply = source.reply;
+  }
+  const bound: ICommentSource = new BoundSource();
+  const id = prepare();
+  run(() => store.withdraw({ id, keys: ['approval'], whole: true, at: 3 }));
+  expect(Effect.runSync(reconcile({ store, source: bound, threads: [thread([plan])], tag: 'clanker', now: () => NOW }))).toEqual(['1 missing delivery queued']);
 });

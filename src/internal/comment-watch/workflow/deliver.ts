@@ -10,7 +10,7 @@
 import { DELIVER_WORKFLOW, FIND_WORKFLOW, POST_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW } from './names';
 import { action, activity, enqueue, enqueued } from '../../workflow-activity';
 import { describeFailure, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, pipe, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe, Result, Schema } from 'effect';
 import { deliveryMessage, type DeliveryEvent } from '../message';
 import { isWorkerSource } from '../worker';
 import { ACKNOWLEDGEMENT, acknowledgementText } from '../protocol';
@@ -39,7 +39,10 @@ export const defineDeliver = (deps: DispatchServices & {
   const PREPARE = defineStep({ name: 'Prepare', runs: 'deterministic', at, description: 'Acknowledges each approval before delivery, and puts what the target has not been told, drafts sent back included, in one delivery.', success: Prepared, reason: (p) => [`${p.events} in the delivery`, ...(p.sentBack === 0 ? [] : [`${p.sentBack} sent back`]), ...p.waiting].join('; ') });
   const TELL = defineStep({ name: 'Tell', runs: 'deterministic', at, description: 'Answers each comment whose discussion was settled since it was found with the fixed reply instead of telling it, then dispatches once to the assigned agent or checks the original run.', success: Schema.String, reason: (id) => id === 'waiting' ? 'waiting for the original run' : `delivered ${id}` });
 
-  const pick = (run: string) => Effect.map(queueNow({ workflow: DELIVER_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
+  const pick = (run: string) => Effect.map(
+    queueNow({ workflow: DELIVER_WORKFLOW, run }),
+    (queue) => Option.flatMap(EffectArray.head(queue), (entry) => Option.fromNullishOr(entry.ref.item)),
+  );
 
   const acknowledged = (event: SourceEvent) => Effect.gen(function* () {
     const id = yield* store.addPost({ key: event.key, purpose: 'acknowledgement', text: acknowledgementText({ event, text: ACKNOWLEDGEMENT, tag }), at: now() });
@@ -55,7 +58,7 @@ export const defineDeliver = (deps: DispatchServices & {
     for (const { event, source } of yield* store.undelivered(target)) {
       // Settled since it was found: the watch answers it itself, before an approval's start message could be posted.
       if (answeredWhenSettled(event.kind) && (yield* store.settlements.isInSettledDiscussion(event.key)) &&
-          (yield* store.answerSettled({ event, delivery: null, tag, at: now() }))) { waiting.push('answered by the watch: its discussion is settled'); continue; }
+          (yield* store.answerSettled({ event, delivery: Option.getOrNull(Option.none<string>()), tag, at: now() }))) { waiting.push('answered by the watch: its discussion is settled'); continue; }
       if (event.kind !== 'plan approved') { ready.push(event); continue; }
       const result = yield* Effect.result(acknowledged(event));
       if (Result.isSuccess(result) && (result.success.outcome === 'posted' || result.success.outcome === 'already there')) { ready.push(isWorkerSource(source) ? { ...event, workerSource: source } : event); continue; }
@@ -64,16 +67,24 @@ export const defineDeliver = (deps: DispatchServices & {
       else waiting.push(`an approval waits for its acknowledgement: ${Result.isSuccess(result) ? result.success.why : describeFailure(result.failure)}`);
     }
     let sentBack = yield* store.sentBack(target);
-    const first = ready[0]?.target ?? sentBack[0]?.event.target;
-    if (first === undefined) return { delivery: null, events: 0, sentBack: 0, waiting };
+    const maybeFirst = Option.orElse(
+      Option.map(EffectArray.head(ready), (e) => e.target),
+      () => Option.map(EffectArray.head(sentBack), (s) => s.event.target),
+    );
+    if (Option.isNone(maybeFirst)) return { delivery: Option.getOrNull(Option.none<string>()), events: 0, sentBack: 0, waiting };
+    const first = maybeFirst.value;
     if (target !== targetKey(first)) {
       // A dedicated turn always belongs to exactly one comment or one explicitly requested redraft.
-      if (sentBack.length) { sentBack = sentBack.slice(0, 1); ready.length = 0; }
+      if (sentBack.length > 0) { sentBack = sentBack.slice(0, 1); ready.length = 0; }
       else ready.splice(1);
     }
     // Tell builds a named verdict's prompt from the held plan or returned draft after authorization.
-    const event = ready[0] ?? sentBack[0]!.event;
-    const namedVerdict = !isOrderKind(event.kind) && (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:');
+    const maybeEvent = Option.orElse(
+      Option.map(EffectArray.head(ready), ({ kind, key }) => ({ kind, key })),
+      () => Option.map(EffectArray.head(sentBack), ({ event: { kind, key } }) => ({ kind, key })),
+    );
+    const namedVerdict = Option.isSome(maybeEvent) && !isOrderKind(maybeEvent.value.kind) &&
+      Option.exists(Option.fromUndefinedOr(yield* store.dispatch.assignmentFor(maybeEvent.value.key)), (assignment) => assignment.startsWith('slack:'));
     const message = namedVerdict ? '' : deliveryMessage({ events: ready, sentBack, tag });
     const delivery = yield* store.prepare({ queue: target, target: first, events: ready.map((e) => e.key), sentBack: sentBack.map((s) => s.post), message, at: now() });
     return { delivery: delivery.id, events: ready.length, sentBack: sentBack.length, waiting };
@@ -95,14 +106,20 @@ export const defineDeliver = (deps: DispatchServices & {
         yield* store.answerSettled({ event, delivery: id, tag, at: now() });
         continue;
       }
-      const source = deps.sources.find((s) => s.id === event.source);
+      const maybeSource = EffectArray.findFirst(deps.sources, (s) => s.id === event.source);
       // A restart can precede the first listing that shows the approval's place is still watched.
-      if (event.kind === 'plan approved' && source?.awaitsListing?.(event) && (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:')) {
+      if (event.kind === 'plan approved' &&
+          Option.exists(maybeSource, (boundSource) =>
+            Option.exists(Option.fromUndefinedOr(boundSource.awaitsListing), (fn) => fn.call(boundSource, event))) &&
+          Option.exists(Option.fromUndefinedOr(yield* store.dispatch.assignmentFor(event.key)), (assignment) => assignment.startsWith('slack:'))) {
         return yield* Effect.fail(new OutsideServiceUnavailable({ service: event.source, reason: 'no read since the watch started shows that it still covers this approval' }));
       }
       if (event.source !== 'slack' && !event.source.startsWith('project:')) continue;
-      if (event.withdrawn || !source?.authorize) { stale.add(event.key); continue; }
-      const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));
+      const maybeAuthorize = Option.flatMap(maybeSource, (boundSource) =>
+        Option.map(Option.fromUndefinedOr(boundSource.authorize), (authorize) => ({ boundSource, authorize })));
+      if (event.withdrawn || Option.isNone(maybeAuthorize)) { stale.add(event.key); continue; }
+      const { boundSource, authorize } = maybeAuthorize.value;
+      const allowed = yield* Effect.result(Effect.gen(() => authorize.call(boundSource, event)));
       if (Result.isFailure(allowed)) {
         const error = allowed.failure;
         if (error._tag !== 'Refused') return yield* Effect.fail(new OutsideServiceUnavailable({ service: error.service, reason: error.reason }));
@@ -141,7 +158,10 @@ export const defineDeliver = (deps: DispatchServices & {
     fedBy: [FIND_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'targets to tell', items: yield* store.toDeliver() }], waits: [] }; }), () => ({ lines: [], waits: [] })),
-    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
+    outcomes: (o) => Option.match(Option.fromNullOr(o.item), {
+      onNone: () => [],
+      onSome: (subject) => [{ subject, outcome: o.outcome, finished: o.finished }],
+    }),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'something was found' },
       { from: PICK.name, to: PREPARE.name, when: 'a target picked' },
@@ -156,13 +176,16 @@ export const defineDeliver = (deps: DispatchServices & {
   const layer = workflow.toLayer((payload) => Effect.gen(function* () {
     const { run } = payload as { readonly run: string };
     const picked = yield* PICK.run(pick(run));
-    if (Option.isNone(picked)) return { item: null, outcome: 'nothing to deliver', finished: false };
+    if (Option.isNone(picked)) return { item: Option.getOrNull(Option.none<string>()), outcome: 'nothing to deliver', finished: false };
     const orRest = <A, R>(step: Effect.Effect<A, string, R>) => Effect.tapCause(step, () => Effect.sync(() => deps.rests(picked.value)));
     const prepared = yield* orRest(PREPARE.run(prepare(picked.value)));
-    if (prepared.delivery === null) deps.rests(picked.value);
-    // Not a failed try: what it waits for is tried again by the next run.
-    if (prepared.delivery === null) return { item: picked.value, outcome: prepared.waiting.join('; '), finished: true };
-    const id = yield* orRest(TELL.run(tell(picked.value, prepared.delivery)));
+    const maybeDelivery = Option.fromNullOr(prepared.delivery);
+    if (Option.isNone(maybeDelivery)) {
+      deps.rests(picked.value);
+      // Not a failed try: what it waits for is tried again by the next run.
+      return { item: picked.value, outcome: prepared.waiting.join('; '), finished: true };
+    }
+    const id = yield* orRest(TELL.run(tell(picked.value, maybeDelivery.value)));
     if (id === 'waiting') return { item: picked.value, outcome: 'waiting for the original run', finished: false };
     return { item: picked.value, outcome: `delivered ${id}`, finished: true };
   }));

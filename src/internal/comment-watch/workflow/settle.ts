@@ -14,7 +14,7 @@
 import { FIND_WORKFLOW, SETTLE_WORKFLOW } from './names';
 import { action, activity, enqueued } from '../../workflow-activity';
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Result, Schema } from 'effect';
 import { missingPermissionNotice, RESOLVING } from '../protocol';
 import { resolveSignalKey } from '../settlement';
 import type { ICommentSource } from '../source/interface';
@@ -65,7 +65,7 @@ export const defineSettle = (deps: {
     success: Schema.String, reason: (result) => result,
   });
   const postNotice = postSettlementNotice({ settlements, tag: deps.tag, now: deps.now });
-  const sourceOf = (signal: KeptSignal) => Option.fromNullishOr(deps.sources.find((s) => s.id === signal.source));
+  const sourceOf = (signal: KeptSignal) => EffectArray.findFirst(deps.sources, (s) => s.id === signal.source);
 
   /** Why a signal settles nothing: its discussion was settled by another; none where it settles it. */
   const keptOpen = (signal: KeptSignal) => Effect.gen(function* () {
@@ -98,12 +98,13 @@ export const defineSettle = (deps: {
     return yield* postNotice({ source: maybeSource.value, signal, notice: 'resolving', text: RESOLVING });
   });
 
+  const noMissing = Option.getOrNull(Option.none<typeof Missing.Type>());
   const apply = (key: string) => Effect.gen(function* () {
     const ended = (input: { readonly outcome: string; readonly settled: boolean }) =>
-      Effect.map(finished({ key, ...input }), (outcome) => ({ outcome, missing: null }));
+      Effect.map(finished({ key, ...input }), (outcome) => ({ outcome, missing: noMissing }));
     for (;;) {
       const maybeSignal = yield* settlements.get(key, deps.now());
-      if (Option.isNone(maybeSignal)) return { outcome: ACTED_ON, missing: null };
+      if (Option.isNone(maybeSignal)) return { outcome: ACTED_ON, missing: noMissing };
       const signal = maybeSignal.value;
       const why = yield* keptOpen(signal);
       if (Option.isSome(why)) return yield* ended({ outcome: why.value, settled: false });
@@ -122,11 +123,16 @@ export const defineSettle = (deps: {
         const { permission, grant } = result.success.missing;
         return { outcome: `left open: I need ${permission}`, missing: { permission, grant } };
       }
-      const { settled: outcome, resumeWith, resumeAfterSeconds } = result.success;
-      if (resumeWith === undefined) return yield* ended({ outcome, settled: true });
-      const delay = resumeAfterSeconds === undefined ? {} : { resumeAt: deps.now() + resumeAfterSeconds };
-      if (!(yield* settlements.advance({ signal, ref: resumeWith, outcome, ...delay }))) return { outcome: 'the signal changed while settling', missing: null };
-      if (resumeAfterSeconds !== undefined) return { outcome, missing: null };
+      const { settled: outcome } = result.success;
+      const maybeResumeWith = Option.fromUndefinedOr(result.success.resumeWith);
+      const maybeResumeAfterSeconds = Option.fromUndefinedOr(result.success.resumeAfterSeconds);
+      if (Option.isNone(maybeResumeWith)) return yield* ended({ outcome, settled: true });
+      const delay = Option.match(maybeResumeAfterSeconds, {
+        onNone: () => ({}),
+        onSome: (seconds) => ({ resumeAt: deps.now() + seconds }),
+      });
+      if (!(yield* settlements.advance({ signal, ref: maybeResumeWith.value, outcome, ...delay }))) return { outcome: 'the signal changed while settling', missing: noMissing };
+      if (Option.isSome(maybeResumeAfterSeconds)) return { outcome, missing: noMissing };
     }
   });
 
@@ -154,7 +160,10 @@ export const defineSettle = (deps: {
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'settle signals', items: yield* settlements.pending(deps.now()) }], waits: [] };
     }), () => ({ lines: [], waits: [] })),
-    outcomes: (o) => o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: true }],
+    outcomes: (o) => Option.match(Option.fromNullOr(o.item), {
+      onNone: () => [],
+      onSome: (subject) => [{ subject, outcome: o.outcome, finished: true }],
+    }),
     graph: () => [
       { from: RUN_STARTS, to: pick.name, when: 'a settle signal was found' },
       { from: pick.name, to: RUN_ENDS, when: 'nothing pending' },
@@ -171,15 +180,19 @@ export const defineSettle = (deps: {
 
   const layer = workflow.toLayer((payload) => Effect.gen(function* () {
     const { run } = payload as { readonly run: string };
-    const picked = yield* pick.run(Effect.map(queueNow({ workflow: SETTLE_WORKFLOW, run }), (q) => Option.fromNullishOr(q[0]?.ref.item)));
-    if (Option.isNone(picked)) return { item: null, outcome: 'nothing pending' };
+    const picked = yield* pick.run(Effect.map(
+      queueNow({ workflow: SETTLE_WORKFLOW, run }),
+      (q) => Option.flatMap(EffectArray.head(q), (entry) => Option.fromNullishOr(entry.ref.item)),
+    ));
+    if (Option.isNone(picked)) return { item: Option.getOrNull(Option.none<string>()), outcome: 'nothing pending' };
     const item = picked.value;
     const rest = () => Effect.sync(() => deps.rests(item));
     const checked = yield* Effect.tapCause(check.run(checkWork(item)), rest);
     if (!checked.ready) return { item, outcome: checked.why };
     yield* Effect.tapCause(announce.run(announceResolving(item)), rest);
     const { outcome, missing } = yield* Effect.tapCause(settle.run(apply(item)), rest);
-    if (missing !== null) yield* Effect.tapCause(explain.run(explainMissing({ key: item, outcome, missing })), rest);
+    const maybeMissing = Option.fromNullOr(missing);
+    if (Option.isSome(maybeMissing)) yield* Effect.tapCause(explain.run(explainMissing({ key: item, outcome, missing: maybeMissing.value })), rest);
     return { item, outcome };
   }));
   return { workflow, layer };

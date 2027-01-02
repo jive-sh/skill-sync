@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import type { UploadedImage } from '../images';
 import { ServiceUnavailable, type PreparedReply, type SourceFailure, type ThreadPost, type ReplyPart } from '../source/interface';
 import type { ICommentStore, PartReceipt, Post, WatchStoreError } from '../store/interface';
@@ -17,60 +17,81 @@ export function* postParts(input: {
   readonly now: () => number;
 }): Effect.fn.Return<{ readonly first: PartReceipt; readonly sent: boolean }, WatchStoreError | SourceFailure> {
   const { store, post, posts, prepared, parts, now } = input;
-  const { id, thereBefore } = post;
+  const { id } = post;
+  const maybeThereBefore = Option.fromNullOr(post.thereBefore);
+  const maybeFiles = Option.fromUndefinedOr(input.files);
+  const maybeFilesThread = Option.fromUndefinedOr(input.filesThread);
   const confirmed = [...(yield* store.confirmedParts(id))];
-  const messagesOf = (thread: ReadonlyArray<ThreadPost>) => thread.flatMap(p => p.mine ? p.parts ?? [p] : []);
+  const messagesOf = (thread: ReadonlyArray<ThreadPost>) => thread.flatMap((p) => p.mine ? Option.getOrElse(Option.fromUndefinedOr(p.parts), () => [p]) : []);
   const messages = messagesOf(posts);
   const matches = (message: ReplyPart, index: number) => {
-    const normalize = (text: string) => input.files ? text.trim().replace(/\r?\n+/g, '\n') : text.trim();
-    if (normalize(message.text) !== normalize(parts[index] ?? '')) return false;
-    if (!input.files) return true;
-    const files = input.files[index] ?? [];
-    return files.length === (message.files?.length ?? 0) && files.every((file, i) => {
-      const visible = message.files?.[i];
-      if (!visible || file.remote !== visible.remote || file.alt !== visible.alt) return false;
-      return visible.after === undefined || post.text.split('\n').slice(0, file.after).filter(Boolean).length === visible.after;
+    const normalize = (text: string) => Option.isSome(maybeFiles) ? text.trim().replace(/\r?\n+/g, '\n') : text.trim();
+    const expectedText = Option.getOrElse(EffectArray.get(parts, index), () => '');
+    if (normalize(message.text) !== normalize(expectedText)) return false;
+    if (Option.isNone(maybeFiles)) return true;
+    const files = Option.getOrElse(EffectArray.get(maybeFiles.value, index), () => []);
+    const messageFiles = Option.getOrElse(Option.fromUndefinedOr(message.files), () => []);
+    return files.length === messageFiles.length && files.every((file, i) => {
+      const maybeVisible = EffectArray.get(messageFiles, i);
+      if (Option.isNone(maybeVisible)) return false;
+      const visible = maybeVisible.value;
+      if (file.remote !== visible.remote || file.alt !== visible.alt) return false;
+      const maybeAfter = Option.fromUndefinedOr(visible.after);
+      return Option.isNone(maybeAfter) || post.text.split('\n').slice(0, file.after).filter(Boolean).length === maybeAfter.value;
     });
   };
-  const prior = new Set(thereBefore ?? []);
-  const last = confirmed.at(-1);
-  const next = parts[confirmed.length];
-  if (thereBefore !== null && next !== undefined) {
+  const prior = new Set(Option.getOrElse(maybeThereBefore, () => []));
+  const maybeLast = EffectArray.last(confirmed);
+  const maybeNext = EffectArray.get(parts, confirmed.length);
+  if (Option.isSome(maybeThereBefore) && Option.isSome(maybeNext)) {
+    const next = maybeNext.value;
     // A lost response can be recovered only from a new, unclaimed message after the confirmed prefix.
-    const start = last === undefined ? 0 : messages.findIndex((m) => m.post === last.post) + 1;
+    const start = Option.match(maybeLast, {
+      onNone: () => 0,
+      onSome: (last) => Option.match(EffectArray.findFirstIndex(messages, (m) => m.post === last.post), {
+        onNone: () => 0,
+        onSome: (idx) => idx + 1,
+      }),
+    });
     const unclaimed: ReplyPart[] = [];
     for (const m of messages.slice(start)) {
       if (!prior.has(m.post) && !(yield* store.postedHere({ source: post.event.source, post: m.post }))) unclaimed.push(m);
     }
-    const found = unclaimed.find((m) => matches(m, confirmed.length));
-    if (input.files && !found && unclaimed.some((m) => m.text.trim() === next.trim())) {
+    const maybeFound = EffectArray.findFirst(unclaimed, (m) => matches(m, confirmed.length));
+    if (Option.isSome(maybeFiles) && Option.isNone(maybeFound) && unclaimed.some((m) => m.text.trim() === next.trim())) {
       return yield* Effect.fail(unverified());
     }
-    if (found !== undefined) {
-      yield* store.recordPart({ id, part: confirmed.length, receipt: found });
-      confirmed.push(found);
+    if (Option.isSome(maybeFound)) {
+      yield* store.recordPart({ id, part: confirmed.length, receipt: maybeFound.value });
+      confirmed.push(maybeFound.value);
     }
   }
   const sent = confirmed.length < parts.length;
   if (sent) {
     const expected = new Set(parts.map((part) => part.trim()));
-    const before = thereBefore ?? messages.filter((m) => input.files || expected.has(m.text.trim())).map((m) => m.post);
+    const before = Option.getOrElse(maybeThereBefore, () => messages.filter((m) => Option.isSome(maybeFiles) || expected.has(m.text.trim())).map((m) => m.post));
     yield* store.recordPosting({ id, thereBefore: before, at: now() });
     for (const content of parts.slice(confirmed.length)) {
-      const receipt = yield* prepared.send(content, input.files?.[confirmed.length]);
+      const maybePartFiles = Option.flatMap(maybeFiles, (allFiles) => EffectArray.get(allFiles, confirmed.length));
+      const receipt = yield* (Option.isSome(maybePartFiles) ? prepared.send(content, maybePartFiles.value) : prepared.send(content));
       yield* store.recordPart({ id, part: confirmed.length, receipt });
       confirmed.push(receipt);
     }
   }
-  if (input.files) {
-    const visible = messagesOf(yield* input.filesThread!());
+  if (Option.isSome(maybeFiles)) {
+    if (Option.isNone(maybeFilesThread)) return yield* Effect.fail(unverified());
+    const visible = messagesOf(yield* maybeFilesThread.value());
     let after = -1;
     for (const [index, receipt] of confirmed.entries()) {
-      const at = visible.findIndex(m => m.post === receipt.post);
-      if (at <= after || !matches(visible[at]!, index)) return yield* Effect.fail(unverified());
-      after = at;
+      const maybeAt = EffectArray.findFirstIndex(visible, (m) => m.post === receipt.post);
+      if (Option.isNone(maybeAt)) return yield* Effect.fail(unverified());
+      const maybeMatched = EffectArray.get(visible, maybeAt.value);
+      if (maybeAt.value <= after || Option.isNone(maybeMatched) || !matches(maybeMatched.value, index)) return yield* Effect.fail(unverified());
+      after = maybeAt.value;
     }
   }
   // Every retry points at the original first message.
-  return { first: confirmed[0]!, sent };
+  const maybeFirst = EffectArray.head(confirmed);
+  if (Option.isNone(maybeFirst)) return yield* Effect.fail(unverified());
+  return { first: maybeFirst.value, sent };
 }

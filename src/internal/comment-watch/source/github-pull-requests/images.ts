@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Effect, Schema } from 'effect';
+import { Effect, Option, Schema } from 'effect';
 import { markdownImage, unavailableImages, type ImageProvider, type ReplyImage } from '../../images';
 import type { HttpApi } from '../http-api';
 
@@ -19,7 +19,7 @@ export function repositoryImages(api: HttpApi, repo: string): ImageProvider {
   };
   return {
     *upload(image, receipt) {
-      if (receipt.previous) return receipt.previous;
+      if (Option.isSome(receipt.previous)) return receipt.previous.value;
       const { body: head } = yield* api.get(base + '/commits/HEAD', Commit);
       const { body } = yield* api.get(base + '/git/trees/' + head.commit.tree.sha + '?recursive=1', Tree);
       const oid = sha(image);
@@ -29,7 +29,7 @@ export function repositoryImages(api: HttpApi, repo: string): ImageProvider {
       const path = found.path.split('/').map(s => encodeURIComponent(s).replaceAll('(', '%28').replaceAll(')', '%29')).join('/');
       return 'https://github.com/' + repo + '/blob/' + head.sha + '/' + path + '?raw=true';
     },
-    reference: markdownImage,
+    reference: Option.some(markdownImage),
     verify,
   };
 }

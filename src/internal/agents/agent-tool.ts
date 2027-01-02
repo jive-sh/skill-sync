@@ -1,8 +1,20 @@
 import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { SchemaIssue } from "effect";
+import { Array as EffectArray, Option, SchemaIssue } from "effect";
 import { isLock } from "../config";
-import type { AccountIdentity, AccountLimits, AccountUsage, LocalUse, SessionUse } from "../wire";
+import type { AccountIdentity, AccountLimits, AccountUsage, LocalUse, SessionUse, UsageWindow } from "../wire";
+
+export const noneIdentity: AccountUsage["identity"] = Option.getOrNull(Option.none<AccountIdentity>());
+export const noneString: AccountIdentity["plan"] = Option.getOrNull(Option.none<string>());
+
+export const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> =>
+  Option.fromUndefinedOr(map.get(key));
+
+export const recordGet = <V>(record: Readonly<Record<string, V>>, key: string): Option.Option<V> =>
+  Option.fromUndefinedOr(record[key]);
+
+export const captureAt = (match: RegExpExecArray, index: number): Option.Option<string> =>
+  Option.flatMap(EffectArray.get(match, index), Option.fromUndefinedOr);
 
 /**
  * Where one coding agent skill-sync syncs skills for (Claude Code, Codex, Grok, Antigravity) reads a user's skills.
@@ -62,7 +74,7 @@ export interface AccountContext {
 
 /** What a tool's CLI says about one account. */
 export interface AccountReading {
-  readonly identity: AccountIdentity | null;
+  readonly identity: AccountUsage["identity"];
   readonly limits: AccountLimits;
 }
 
@@ -92,13 +104,16 @@ export const unknownShape = (what: string, issue: SchemaIssue.Issue): { readonly
   ({ state: "unknown", reason: `${what} changed shape: ${formatIssue(issue).replace(/\s+/g, " ").slice(0, 160)}` });
 
 /** A limit's name from its length, the same for every tool: `5-hour`, `weekly`. */
-export const windowName = (minutes: number | null): string =>
-  minutes === null ? "limit"
-    : minutes === 7 * 24 * 60 ? "weekly"
-    : minutes === 24 * 60 ? "daily"
-    : minutes % (24 * 60) === 0 ? `${minutes / (24 * 60)}-day`
-    : minutes % 60 === 0 ? `${minutes / 60}-hour`
-    : `${minutes}-minute`;
+export const windowName = (minutes: UsageWindow["minutes"]): string =>
+  Option.match(Option.fromNullOr(minutes), {
+    onNone: () => "limit",
+    onSome: (value) =>
+      value === 7 * 24 * 60 ? "weekly"
+        : value === 24 * 60 ? "daily"
+        : value % (24 * 60) === 0 ? `${value / (24 * 60)}-day`
+        : value % 60 === 0 ? `${value / 60}-hour`
+        : `${value}-minute`,
+  });
 
 export function isDirectory(path: string): boolean {
   try {
@@ -108,11 +123,11 @@ export function isDirectory(path: string): boolean {
   }
 }
 
-export const parseJson = (line: string): unknown => {
+export const parseJson = (line: string): Option.Option<unknown> => {
   try {
-    return JSON.parse(line);
+    return Option.some(JSON.parse(line));
   } catch {
-    return undefined;
+    return Option.none();
   }
 };
 
@@ -141,7 +156,7 @@ export function* linesFromEnd(path: string, limit: number, maxLine = 1024 * 1024
       // Splitting on the newline byte is safe in UTF-8: it never occurs inside a multi-byte character.
       let end = buffer.length;
       for (let index = buffer.length - 1; index >= 0; index--) {
-        if (buffer[index] !== 0x0a) continue;
+        if (buffer.readUInt8(index) !== 0x0a) continue;
         const line = buffer.subarray(index + 1, end).toString("utf-8").trim();
         if (!oversized && line !== "") yield line;
         oversized = false;

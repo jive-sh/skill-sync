@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +19,7 @@ const rule: Rule = {
 const settings = prSettings({ pullRequestWatch: { pollSeconds: 60, rules: [rule] } }, {
   channels: [{ id: 'reviews', kind: 'slack-channel', channel: CHANNEL }], harnesses: { t3: { kind: 't3', project: 'project' } },
 });
+const NONE = Option.getOrNull(Option.none());
 const dirs: string[] = [];
 afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
@@ -49,19 +51,20 @@ test('direct review → one Slack root → T3 receipt survives restart → one f
     watch = await start();
     await poll();
     expect(fake.posts).toHaveLength(1);
-    expect(fake.posts[0]?.text).toBe('<@UREADER> PR <https://github.com/acme/repo/pull/42|acme/repo#42 hello>');
+    expect(Option.getOrThrow(EffectArray.head(fake.posts)).text).toBe('<@UREADER> PR <https://github.com/acme/repo/pull/42|acme/repo#42 hello>');
     expect(requests).toHaveLength(1);
-    const { delivery, route } = requests[0]!;
+    const { delivery, route } = Option.getOrThrow(EffectArray.head(requests));
     expect(route).toEqual({ project: 'project', thread: { kind: 'pull request', url: pull.url } });
     expect(delivery.message).toContain(pull.head);
-    const output = delivery.message.match(/renaming it to (.+\.md) with permissions/)![1]!;
+    const output = Option.getOrThrow(Option.flatMap(Option.fromNullOr(delivery.message.match(/renaming it to (.+\.md) with permissions/)), m => EffectArray.get(m, 1)));
     writeFileSync(output, '• The change fixes a concrete issue.', { mode: 0o600 });
     await poll();
     await poll();
     expect(fake.posts).toHaveLength(2);
-    const root = fake.messages[0]!.ts;
-    expect(fake.posts[1]!.thread_ts).toBe(root);
-    expect(fake.posts[1]!.text).toStartWith('• The change');
+    const root = Option.getOrThrow(EffectArray.head(fake.messages)).ts;
+    const reply = Option.getOrThrow(EffectArray.get(fake.posts, 1));
+    expect(reply.thread_ts).toBe(root);
+    expect(reply.text).toStartWith('• The change');
     fake.say({ thread_ts: root, text: '<@UAGENT> What happens on a retry?' });
     await poll();
     expect(fake.posts).toHaveLength(2);
@@ -71,21 +74,21 @@ test('direct review → one Slack root → T3 receipt survives restart → one f
 
 test('Slack intake skips old roots, bot output and ordinary replies and reads past one page', async () => {
   const { io, fake } = fixture();
-  const read = (after: string | null) => io.readIntake({ channel: CHANNEL, after, rule, signal: new AbortController().signal });
+  const read = (after: Option.Option<string>) => io.readIntake({ channel: CHANNEL, after: Option.getOrNull(after), rule, signal: new AbortController().signal });
   const first = fake.say({ text: 'old' });
-  expect(await read(null)).toEqual({ texts: [], cursor: first });
+  expect(await read(Option.none())).toEqual({ texts: [], cursor: first });
   fake.say({ text: 'one' });
   fake.say({ text: 'skip', bot_id: 'BAGENT' });
   fake.say({ text: 'skip', thread_ts: first });
   const last = fake.say({ text: 'two' });
-  expect(await read(first)).toEqual({ texts: ['two', 'one'], cursor: last });
+  expect(await read(Option.some(first))).toEqual({ texts: ['two', 'one'], cursor: last });
 });
 
 test('what PR Watch is watching is a line for each rule, or for why none runs', () => {
   const at = (time: string) => time;
   expect(prWatchingLines({ state: 'watching', rules: [
-    { id: 'work', organization: 'acme', destination: CHANNEL, harness: 't3', inputs: ['direct'], login: 'me', matches: 2, lastRead: '2', failing: null },
-    { id: 'team', organization: 'acme', destination: CHANNEL, harness: 't3', inputs: ['team'], login: null, matches: null, lastRead: null,
+    { id: 'work', organization: 'acme', destination: CHANNEL, harness: 't3', inputs: ['direct'], login: 'me', matches: 2, lastRead: '2', failing: NONE },
+    { id: 'team', organization: 'acme', destination: CHANNEL, harness: 't3', inputs: ['team'], login: NONE, matches: NONE, lastRead: NONE,
       failing: { since: '1', reason: 'GitHub denied access' } },
   ] }, at)).toEqual([
     expect.stringMatching(/^PR Watch work .*2 matched  read 2$/), expect.stringMatching(/^PR Watch team .*GitHub denied access/),
@@ -116,7 +119,7 @@ test('Slack briefs keep headings, nested bullets and linked evidence after a los
   await expect(publish()).rejects.toBeDefined();
   await publish();
   expect(fake.posts).toHaveLength(1);
-  const post = fake.posts[0]!;
+  const post = Option.getOrThrow(EffectArray.head(fake.posts));
   expect(post.text).toContain('Current behavior\n• The grid flag was introduced by #42.\n• The panel changed (panel.tsx:10–23).');
   expect(post.text).toContain('&lt;!here&gt; &lt;@UOTHER&gt; &amp;');
   expect(post.blocks).toEqual([{
@@ -167,13 +170,13 @@ test('Slack drafting sees only the destination’s current requests and delivery
     lookup: async () => fresh,
   });
   try {
-    expect(await context('COTHER')).toBeUndefined();
+    expect(Option.isNone(Option.fromUndefinedOr(await context('COTHER')))).toBe(true);
     expect(await context(CHANNEL)).toContain('First scan pending');
     await watch.poll();
     matches = [existing, fresh];
     await watch.poll();
     await drafting.promise;
-    const before = (await context(CHANNEL))!;
+    const before = Option.getOrThrow(Option.fromUndefinedOr(await context(CHANNEL)));
     expect(before).toContain('Rule work in acme');
     expect(before).toContain('direct requests');
     expect(before).toContain('account alice');
@@ -185,7 +188,7 @@ test('Slack drafting sees only the destination’s current requests and delivery
     await watch.idle();
     expect(await context(CHANNEL)).toContain(fresh.url + ' (review requested, brief published)');
     expect(reads).toBe(3);
-    expect(await context('COTHER')).toBeUndefined();
+    expect(Option.isNone(Option.fromUndefinedOr(await context('COTHER')))).toBe(true);
     expect(status()[0]).not.toHaveProperty('sample');
     matches = [fresh];
     await watch.poll();
@@ -213,7 +216,7 @@ test('review context labels partial results and caps large queues without leakin
   const watch = await makePrWatch({
     home, ...io, ...config.watch, rules: [intake], onScan, report: () => {},
     readIntake: async () => ({ texts: Array.from({ length: 15 }, (_, i) => url + (i + 1)), cursor: '1.0' }),
-    draft: async () => null,
+    draft: async () => NONE,
   }, {
     viewer: async () => 'alice',
     reviews: async () => [],
@@ -225,8 +228,8 @@ test('review context labels partial results and caps large queues without leakin
   try {
     await watch.poll();
     await watch.idle();
-    const text = (await context(CHANNEL))!;
-    expect(await context('123')).toBeUndefined();
+    const text = Option.getOrThrow(Option.fromUndefinedOr(await context(CHANNEL)));
+    expect(Option.isNone(Option.fromUndefinedOr(await context('123')))).toBe(true);
     expect(text).not.toContain('unrelated');
     expect(text).toContain('intake link');
     expect(text).toContain('14 matches');
@@ -238,4 +241,19 @@ test('review context labels partial results and caps large queues without leakin
     await watch.stop();
     expect(await context(CHANNEL)).toContain('delivery status unknown');
   } finally { await watch.stop(); }
+});
+
+test('threadLink validates Slack workspace URLs and timestamps, and empty intake falls back to prior cursor or 0', async () => {
+  const { io } = fixture();
+  const scans = reviewScans(settings);
+  expect(scans.threadLink('https://acme.slack.com/archives/C1/p1', CHANNEL, '1700000000.000100'))
+    .toBe(`https://acme.slack.com/archives/${CHANNEL}/p1700000000000100`);
+  expect(Option.isNone(Option.fromUndefinedOr(scans.threadLink('http://acme.slack.com/archives/C1/p1', CHANNEL, '1700000000.000100')))).toBe(true);
+  expect(Option.isNone(Option.fromUndefinedOr(scans.threadLink('https://example.com/archives/C1/p1', CHANNEL, '1700000000.000100')))).toBe(true);
+  expect(Option.isNone(Option.fromUndefinedOr(scans.threadLink('not-a-url', CHANNEL, '1700000000.000100')))).toBe(true);
+  expect(Option.isNone(Option.fromUndefinedOr(scans.threadLink('https://acme.slack.com/archives/C1/p1', CHANNEL, 'not-a-ts')))).toBe(true);
+
+  const signal = new AbortController().signal;
+  expect(await io.readIntake({ channel: CHANNEL, after: NONE, rule, signal })).toEqual({ texts: [], cursor: '0' });
+  expect(await io.readIntake({ channel: CHANNEL, after: '123.456', rule, signal })).toEqual({ texts: [], cursor: '123.456' });
 });

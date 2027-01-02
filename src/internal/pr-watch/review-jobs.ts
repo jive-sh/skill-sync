@@ -2,7 +2,7 @@
  * What PR Watch keeps itself: how far each rule's scan has read, the intake links still to look up, one job for each pull
  * request and destination, and the reviews an approval selected.
  */
-import { Data, Effect, Option, pipe, Schema } from 'effect';
+import { Array as EffectArray, Data, Effect, Option, pipe, Schema } from 'effect';
 import { Column, PrimaryKey, Query, Table, Type } from 'effect-qb';
 import { databaseFailure, openDatabase, type Database } from '../database';
 import type { Ref } from './github';
@@ -21,9 +21,9 @@ export type Intake = Ref & { readonly channel: string };
 export interface Selection {
   readonly job: string;
   readonly owner: string;
-  readonly outcome: typeof Outcome.Type | null;
-  readonly thread: string | null;
-  readonly task?: string | null;
+  readonly outcome: Option.Option<typeof Outcome.Type>;
+  readonly thread: Option.Option<string>;
+  readonly task: Option.Option<string>;
 }
 
 const scans = Table.make('scans', {
@@ -61,7 +61,11 @@ export const openReviewJobs = (filename: string) => attempt('the review jobs cou
 ));
 
 const makeReviewJobs = ({ execute, transaction }: Database) => {
-  const reviewedFor = (owner: string | null) => (owner === null ? Query.isNull(jobs.review_owner) : Query.eq(jobs.review_owner, owner));
+  const sqlNull = Option.getOrNull(Option.none<string>());
+  const reviewedFor = (owner: Option.Option<string>) => Option.match(owner, {
+    onNone: () => Query.isNull(jobs.review_owner),
+    onSome: (value) => Query.eq(jobs.review_owner, value),
+  });
   const sameIntake = (scope: string, { channel, repository, number }: Intake) => Query.and(
     Query.eq(intake.scope, scope), Query.eq(intake.channel, channel), Query.eq(intake.repository, repository), Query.eq(intake.number, number),
   );
@@ -71,7 +75,7 @@ const makeReviewJobs = ({ execute, transaction }: Database) => {
 
     scanned: (scope: string) => attempt('the last scan could not be read', Effect.map(
       execute(pipe(Query.select({ login: scans.login, cursors: scans.cursors }), Query.from(scans), Query.where(Query.eq(scans.scope, scope)))),
-      ([scan]) => Option.fromNullishOr(scan),
+      (rows) => EffectArray.head(rows),
     )),
     recordScan: ({ scope, login, cursors }: { readonly scope: string; readonly login: string; readonly cursors: ReadonlyMap<string, string> }) =>
       attempt('the scan could not be recorded', execute(pipe(
@@ -97,7 +101,14 @@ const makeReviewJobs = ({ execute, transaction }: Database) => {
         }),
         Query.from(jobs), Query.where(Query.eq(jobs.id, job)),
       )),
-      ([state]) => Option.fromNullishOr(state),
+      (rows) => Option.map(EffectArray.head(rows), (row): Progress => ({
+        thread: Option.fromNullOr(row.thread),
+        revision: Option.fromNullOr(row.revision),
+        brief: Option.fromNullOr(row.brief),
+        done: row.done,
+        reviewOwner: Option.fromNullOr(row.reviewOwner),
+        publishOwner: Option.fromNullOr(row.publishOwner),
+      })),
     )),
     register: ({ job, done }: { readonly job: string; readonly done: boolean }) => attempt('a review job could not be added', execute(pipe(
       Query.insert(jobs, { id: job, done }), Query.onConflict('id', {}),
@@ -109,7 +120,7 @@ const makeReviewJobs = ({ execute, transaction }: Database) => {
     enqueue: ({ job, owner }: { readonly job: string; readonly owner: string }) => attempt('a review job could not be queued', transaction(Effect.gen(function* () {
       yield* execute(pipe(Query.insert(jobs, { id: job, done: false, review_owner: owner }), Query.onConflict('id', {})));
       yield* execute(pipe(
-        Query.update(jobs, { done: false, review_owner: owner, brief: null, revision: null }),
+        Query.update(jobs, { done: false, review_owner: owner, brief: sqlNull, revision: sqlNull }),
         Query.where(Query.and(Query.eq(jobs.id, job), Query.isNull(jobs.publish_owner), Query.or(
           Query.and(Query.eq(jobs.done, false), Query.isNull(jobs.review_owner)),
           Query.and(Query.eq(jobs.done, true), Query.isNull(jobs.thread)),
@@ -135,7 +146,7 @@ const makeReviewJobs = ({ execute, transaction }: Database) => {
     )),
     recordPublication: ({ job, owner, reviewOwner, revision }: Publication) => attempt('a published brief could not be recorded', Effect.map(
       execute(pipe(
-        Query.update(jobs, { done: true, brief: null }),
+        Query.update(jobs, { done: true, brief: sqlNull }),
         Query.where(Query.and(Query.eq(jobs.id, job), Query.eq(jobs.publish_owner, owner), reviewedFor(reviewOwner), Query.eq(jobs.revision, revision))),
         Query.returning({ id: jobs.id }),
       )),
@@ -149,15 +160,29 @@ const makeReviewJobs = ({ execute, transaction }: Database) => {
       ))),
 
     /** What an approval selected, in its order. */
-    selected: (approval: string): Effect.Effect<ReadonlyArray<Selection>, ReviewJobsError> => attempt('a selection could not be read', execute(pipe(
-      Query.select({ job: selections.job, owner: selections.owner, outcome: selections.outcome, task: selections.task, thread: jobs.thread }),
-      Query.from(selections), Query.leftJoin(jobs, Query.eq(jobs.id, selections.job)),
-      Query.where(Query.eq(selections.approval, approval)), Query.orderBy(selections.position),
-    ))),
+    selected: (approval: string): Effect.Effect<ReadonlyArray<Selection>, ReviewJobsError> => attempt('a selection could not be read', Effect.map(
+      execute(pipe(
+        Query.select({ job: selections.job, owner: selections.owner, outcome: selections.outcome, task: selections.task, thread: jobs.thread }),
+        Query.from(selections), Query.leftJoin(jobs, Query.eq(jobs.id, selections.job)),
+        Query.where(Query.eq(selections.approval, approval)), Query.orderBy(selections.position),
+      )),
+      (rows) => rows.map((row): Selection => ({
+        job: row.job,
+        owner: row.owner,
+        outcome: Option.fromNullishOr(row.outcome),
+        task: Option.fromNullishOr(row.task),
+        thread: Option.fromNullishOr(row.thread),
+      })),
+    )),
     recordSelection: ({ approval, position, selection, task }: {
-      readonly approval: string; readonly position: number; readonly selection: Selection; readonly task: string | null;
+      readonly approval: string; readonly position: number; readonly selection: Selection; readonly task: Option.Option<string>;
     }) => attempt('a selection could not be recorded', execute(Query.insert(selections, {
-      approval, position, job: selection.job, owner: selection.owner, outcome: selection.outcome, task,
+      approval,
+      position,
+      job: selection.job,
+      owner: selection.owner,
+      outcome: Option.getOrNull(selection.outcome),
+      task: Option.getOrNull(task),
     }))),
     /** Names the run of a selection recorded before the platform ran it. */
     recordTask: ({ approval, task }: { readonly approval: string; readonly task: string }) => attempt('a selection\'s run could not be recorded', execute(pipe(
@@ -181,20 +206,20 @@ const makeReviewJobs = ({ execute, transaction }: Database) => {
 
 /** How far a job has got. */
 export interface Progress {
-  readonly thread: string | null;
-  readonly revision: string | null;
-  readonly brief: string | null;
+  readonly thread: Option.Option<string>;
+  readonly revision: Option.Option<string>;
+  readonly brief: Option.Option<string>;
   readonly done: boolean;
   /** The rule a person selected the review through, if one did. */
-  readonly reviewOwner: string | null;
+  readonly reviewOwner: Option.Option<string>;
   /** The rule whose brief is being sent, or was. */
-  readonly publishOwner: string | null;
+  readonly publishOwner: Option.Option<string>;
 }
 
 /** One rule's publication of a job's draft: `reviewOwner` is the rule a person selected the review through, if one did. */
 interface Publication {
   readonly job: string;
   readonly owner: string;
-  readonly reviewOwner: string | null;
+  readonly reviewOwner: Option.Option<string>;
   readonly revision: string;
 }

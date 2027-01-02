@@ -1,15 +1,17 @@
 import { afterEach, expect, setSystemTime, test } from 'bun:test';
-import { Effect, Option, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { refinementVersion, skillRefinement } from 'skill-sync-managed-runtime';
 import { accountReading, ACCOUNT_READ_MS } from '../agents';
 import type { AccountReading, AgentTool } from '../agents/agent-tool';
 import { claude } from '../agents/claude';
-import type { UsageObservation, WriterAvailability } from '../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, type UsageObservation, type WriterAvailability } from '../writer/interface';
 import { accountAvailability } from '../writer/selection';
 import { ManagedUsageReports } from './managed-usage';
 import { decodeProxiedFunction, PROXY_DEPLOYMENT_URL } from './managed-worker-credentials';
 import { refinementModels, refinementWriters } from './model-bindings';
 
+const NONE = Option.getOrNull(Option.none());
+const UNSET = Option.getOrUndefined(Option.none());
 const start = Date.parse('2026-12-30T12:00:00Z');
 const lease = { workflow: skillRefinement.name, run: 'claimed-run', leaseMs: 120_000 };
 const settings = { jevModel: 'jev-latest', typesafeApiKey: () => '' };
@@ -20,7 +22,7 @@ const claim = {
   modelChoice: { resource: 'writer1', model, connector: 'Claude-1' }, resources: { writer1: binding },
 };
 const usage = (observedAt: number): WriterAvailability => ({
-  available: true, planCode: 'max', observedAt, windows: [{ window: 'weekly', remainingPercent: 63 }],
+  ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('max'), observedAt: Option.some(observedAt), windows: Option.some([{ window: 'weekly', remainingPercent: 63 }]),
 });
 const rpc = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ path: Schema.String, args: Schema.Array(Schema.Unknown) })));
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -41,11 +43,12 @@ function turn(options: {
   const state = { enabled: true, withdrawn: false };
   const writers = refinementWriters({
     subscriptions: [{ provider: 'claude', account: '.claude-private', model }],
-    home: '/private', scratch: '/private/scratch', claudeCommand: undefined,
-    open: ({ setting, tool }) => ({
+    home: '/private', scratch: '/private/scratch', claudeCommand: UNSET,
+    open: ({ setting, tool }) => Option.some({
       provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
-      async available(observation) {
-        if (!observation) return options.ordinary ? options.ordinary() : usage(start - 300_000);
+      async available(maybeObservation) {
+        if (Option.isNone(maybeObservation)) return options.ordinary ? options.ordinary() : usage(start - 300_000);
+        const observation = maybeObservation.value;
         observations.push(observation);
         return options.read ? options.read(observation) : usage(observation.observedAt);
       },
@@ -54,23 +57,25 @@ function turn(options: {
   });
   let polled = false;
   const request = Object.assign(async (...args: Parameters<typeof fetch>) => {
-    const { path, args: inputs } = rpc(args[1]?.body);
+    const init = Option.fromUndefinedOr(args[1]);
+    const { path, args: inputs } = rpc(Option.getOrUndefined(Option.map(init, (entry) => entry.body)));
     if (!polled && path === 'workers:take') {
       polled = true;
-      const value = options.claim === undefined ? claim : options.claim;
+      const value = Option.getOrElse(Option.fromUndefinedOr(options.claim), () => claim);
       return Response.json({ status: 'success', value, logLines: [] });
     }
     if (options.offline) throw new Error('socket closed');
     if (path === 'workers:heartbeat' && options.heartbeat) return options.heartbeat();
     if (path === 'workers:take') {
       sent.push(...inputs);
-      if (options.report && args[1]?.signal) return options.report(args[1].signal);
+      const maybeSignal = Option.flatMap(init, (entry) => Option.fromNullishOr(entry.signal));
+      if (options.report && Option.isSome(maybeSignal)) return options.report(maybeSignal.value);
     }
     if (path === options.reject) return Response.json({ status: 'error', errorMessage: 'refused' }, { status: 560 });
     if (state.withdrawn && path === 'workers:heartbeat') {
       return Response.json({ status: 'success', value: { withdrawn: { endState: 'withdrawn' } }, logLines: [] });
     }
-    return Response.json({ status: 'success', value: null, logLines: [] });
+    return Response.json({ status: 'success', value: NONE, logLines: [] });
   }, { preconnect: fetch.preconnect });
   const models = refinementModels(settings, writers);
   const reports = new ManagedUsageReports({
@@ -104,8 +109,8 @@ function turn(options: {
 
 test('only the renewed worker model claim authorizes a provider read', async () => {
   for (const value of [
-    null, {}, { ...claim, step: 'requeueDue' }, { ...claim, step: 'classify' }, { ...claim, run: 'different-run' },
-    { ...claim, workflow: 'other' }, { ...claim, modelChoice: undefined }, { ...claim, resources: {} },
+    NONE, {}, { ...claim, step: 'requeueDue' }, { ...claim, step: 'classify' }, { ...claim, run: 'different-run' },
+    { ...claim, workflow: 'other' }, { ...claim, modelChoice: UNSET }, { ...claim, resources: {} },
     { ...claim, resources: { writer1: { ...binding, connection: 'installed' } } },
     { ...claim, resources: { writer1: { ...binding, instance: 'another-model' } } },
     { ...claim, modelChoice: { ...claim.modelChoice, connector: 'another-connector' } },
@@ -124,7 +129,7 @@ test('only long steps refresh, before a reused poll expires and then once per th
   expect(short.observations).toEqual([]);
   const active = turn();
   for (const elapsed of [40_000, 80_000, 120_000, 160_000, 200_000, 240_000, 280_000]) {
-    expect(await active.send(elapsed)).toEqual({ status: 'success', value: null, logLines: [] });
+    expect(await active.send(elapsed)).toEqual({ status: 'success', value: NONE, logLines: [] });
   }
   expect(active.observations.map(read => read.observedAt)).toEqual([start + 40_000, start + 160_000, start + 280_000]);
   expect(active.sent).toEqual(active.observations.map(({ observedAt }) => ({
@@ -159,7 +164,7 @@ test.each(['pause', 'disconnect', 'complete', 'fail', 'withdrawal', 'turn ended'
   await tick();
   expect(active.sent).toEqual([]);
   if (reason !== 'expired') {
-    expect(active.observations[0]?.signal.aborted).toBe(true);
+    expect(Option.getOrThrow(EffectArray.head(active.observations)).signal.aborted).toBe(true);
     active.state.enabled = true;
     active.state.withdrawn = false;
     await active.send(200_000);
@@ -186,7 +191,7 @@ test('offline, refused, unrelated and paused turns cannot read a provider', asyn
   for (const active of [offline, revoked, withdrawn, other, paused]) expect(active.observations).toEqual([]);
 });
 
-const renewed = () => Response.json({ status: 'success', value: null });
+const renewed = () => Response.json({ status: 'success', value: NONE });
 
 test('a failed heartbeat cancels the pending read and a same-run retry can report immediately', async () => {
   const pending = Promise.withResolvers<WriterAvailability>();
@@ -197,7 +202,7 @@ test('a failed heartbeat cancels the pending read and a same-run retry can repor
   });
   await active.send(40_000);
   await expect(active.send(80_000)).rejects.toThrow('socket closed');
-  expect(active.observations[0]?.signal.aborted).toBe(true);
+  expect(Option.getOrThrow(EffectArray.head(active.observations)).signal.aborted).toBe(true);
   expect(active.sent).toEqual([]);
   await active.send(80_250);
   pending.resolve(usage(start + 40_000));
@@ -222,13 +227,13 @@ test('an interrupted report cannot close the retry or publish on its signal', as
   });
   await active.send(40_000);
   await active.send(80_000);
-  expect(signals[0]?.aborted).toBe(true);
+  expect(Option.getOrThrow(EffectArray.get(signals, 0)).aborted).toBe(true);
   publishing.reject(new Error('cancelled'));
   await tick();
   expect(signals).toHaveLength(1);
   await active.send(80_250);
   expect(signals).toHaveLength(2);
-  expect(signals[1]?.aborted).toBe(false);
+  expect(Option.getOrThrow(EffectArray.get(signals, 1)).aborted).toBe(false);
   active.reports.close();
 });
 
@@ -310,7 +315,12 @@ test('missing provenance, cached and saved readings, and revoked bindings never 
       state: 'reading', source: 'saved', asOf: start + 40_000, windows: [],
     } },
   });
-  for (const status of [saved, usage(start - 300_000), { available: true }, { available: false, unauthorized: true, reason: 'signed out' }] satisfies WriterAvailability[]) {
+  for (const status of [
+    saved,
+    usage(start - 300_000),
+    { ...WRITER_AVAILABILITY_DEFAULTS, available: true },
+    { ...WRITER_AVAILABILITY_DEFAULTS, available: false, retryAt: Option.none(), unauthorized: true, reason: 'signed out' },
+  ] satisfies WriterAvailability[]) {
     const active = turn({ read: async () => status });
     await active.send(40_000);
     expect(active.sent).toEqual([]);
@@ -336,7 +346,7 @@ test('the ordinary poll after completion retains newly exhausted usage until the
   };
   const read = async (liveOnly?: UsageObservation) => {
     const now = liveOnly ? liveOnly.observedAt : Date.now();
-    const reading = await accountReading({ tool, account, context: { home: '/fixture', now, findCommand: () => undefined, ...(liveOnly && { liveOnly }) } });
+    const reading = await accountReading({ tool, account, context: { home: '/fixture', now, findCommand: () => UNSET, ...(liveOnly && { liveOnly }) } });
     return accountAvailability({ account: reading, model, now });
   };
   setSystemTime(new Date(start));
@@ -365,13 +375,13 @@ test('a fresh probe coalesces, leaves ordinary reads independent, and backs off 
     async readAccount(_, { now }) {
       calls.push(now);
       if (calls.length === 2) return pending.promise;
-      if (calls.length === 3) return { identity: null, limits: { state: 'unknown', reason: 'rate limited' } };
+      if (calls.length === 3) return { identity: NONE, limits: { state: 'unknown', reason: 'rate limited' } };
       return live(now);
     },
   };
   const liveOnly = { signal: new AbortController().signal };
   const read = (elapsed: number, refresh = false) => accountReading({
-    tool, account, context: { now: start + elapsed, home: '/fixture', findCommand: () => undefined, ...(refresh && { liveOnly }) },
+    tool, account, context: { now: start + elapsed, home: '/fixture', findCommand: () => UNSET, ...(refresh && { liveOnly }) },
   });
   expect(await read(0)).toEqual(live(start));
   const first = read(40_000, true);

@@ -18,8 +18,11 @@
  * only to bot threads on Discord and Slack, where the bare tag pings no one, and a post starting 🤖: is never an order. All of
  * it is pure.
  */
-import { Option } from 'effect';
+import { Array as EffectArray, Option } from 'effect';
 import { AGENT_PREFIX } from '../agent-prefix';
+
+const captureAt = (match: RegExpExecArray, index: number): Option.Option<string> =>
+  Option.fromUndefinedOr(match[index]);
 
 export { AGENT_PREFIX };
 
@@ -57,15 +60,23 @@ export const isAcknowledgement = (text: string): boolean =>
 export const isAgents = (text: string): boolean => text.trimStart().startsWith(AGENT_PREFIX) || text.trim() === SEEN_ELSEWHERE;
 
 /** The link an agent's post opens with, to what it answers, where it opens with one: on a place that doesn't thread replies. */
-export const openingOf = (text: string): string | null => {
-  const words = text.trimStart().slice(AGENT_PREFIX.length).trimStart();
-  return text.trimStart().startsWith(AGENT_PREFIX) && words.startsWith('https://') ? /^\S+/.exec(words)![0] : null;
+export const openingOfOption = (text: string): Option.Option<string> => {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(AGENT_PREFIX)) return Option.none();
+  const words = trimmed.slice(AGENT_PREFIX.length).trimStart();
+  if (!words.startsWith('https://')) return Option.none();
+  return Option.flatMap(Option.fromNullOr(/^\S+/.exec(words)), (match) => captureAt(match, 0));
 };
+
+/** The link an agent's post opens with, to what it answers, where it opens with one: on a place that doesn't thread replies. */
+export const openingOf = (text: string): string | null => Option.getOrNull(openingOfOption(text));
 
 /** An agent's words, without the 🤖: and, where it opens with one, the link to what it answers. */
 export const afterOpening = (text: string): string => {
-  const words = text.trimStart().slice(AGENT_PREFIX.length).trimStart();
-  return text.trimStart().startsWith(AGENT_PREFIX) ? (openingOf(text) !== null ? words.replace(/^\S+\s*/, '') : words) : '';
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith(AGENT_PREFIX)) return '';
+  const words = trimmed.slice(AGENT_PREFIX.length).trimStart();
+  return Option.isSome(openingOfOption(text)) ? words.replace(/^\S+\s*/, '') : words;
 };
 
 /** Whether a post is this watch's 👀 reply: one only it posts, and deletes. */
@@ -117,10 +128,9 @@ export const isDone = (text: string): boolean => isAgents(text) && afterOpening(
 const DONE_OPENING = new RegExp(`^${DONE_WORDS}(?:\\[[^\\]]*\\]\\([^)\\s]+\\)|<?https?:\\/\\/\\S+?>?)[.:,](?:\\s+|$)`, 'u');
 
 /** The words a Done bullet adds after "Done in <link>.", which must be a complete sentence; none for a bullet that doesn't open so. Pure. */
-export const afterDoneLink = (bullet: string): Option.Option<string> => {
-  const opening = DONE_OPENING.exec(bullet);
-  return opening === null ? Option.none() : Option.some(bullet.slice(opening[0].length).trim());
-};
+export const afterDoneLink = (bullet: string): Option.Option<string> =>
+  Option.flatMap(Option.fromNullOr(DONE_OPENING.exec(bullet)), (opening) =>
+    Option.map(captureAt(opening, 0), (matched) => bullet.slice(matched.length).trim()));
 
 const escaped = (s: string) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&');
 
@@ -131,11 +141,25 @@ export type Command = 'APPROVED' | 'COMPLETE';
  * The command a post starts with, in its own words: the agent's tag in any case, with or without its @, then APPROVED or
  * COMPLETE in capitals, as a word of its own. None for any other post, an agent's included.
  */
-export const commandOf = (input: { readonly text: string; readonly tag: string }): Command | null => {
-  if (isAgents(input.text)) return null;
-  const match = /^\s*@?(\S+?)[\s,:]+(APPROVED|COMPLETE)(?![\p{L}\p{N}_])/u.exec(ownWords(input.text));
-  return match !== null && match[1]!.toLowerCase() === input.tag.toLowerCase() ? match[2] as Command : null;
+export const commandOfOption = (input: { readonly text: string; readonly tag: string }): Option.Option<Command> => {
+  if (isAgents(input.text)) return Option.none();
+  return Option.flatMap(
+    Option.fromNullOr(/^\s*@?(\S+?)[\s,:]+(APPROVED|COMPLETE)(?![\p{L}\p{N}_])/u.exec(ownWords(input.text))),
+    (match) => Option.flatMap(
+      Option.all({ tag: captureAt(match, 1), command: captureAt(match, 2) }),
+      ({ tag, command }) => (tag.toLowerCase() === input.tag.toLowerCase() && (command === 'APPROVED' || command === 'COMPLETE')
+        ? Option.some<Command>(command)
+        : Option.none()),
+    ),
+  );
 };
+
+/**
+ * The command a post starts with, in its own words: the agent's tag in any case, with or without its @, then APPROVED or
+ * COMPLETE in capitals, as a word of its own. None for any other post, an agent's included.
+ */
+export const commandOf = (input: { readonly text: string; readonly tag: string }): Command | null =>
+  Option.getOrNull(commandOfOption(input));
 
 /**
  * A comment's own words as Markdown shows them: no quoted line, no code (fenced, indented, in backticks, in `<code>` or
@@ -143,19 +167,25 @@ export const commandOf = (input: { readonly text: string; readonly tag: string }
  */
 export const ownWords = (text: string): string => {
   const kept: string[] = [];
-  let fence: string | null = null;
+  let fence: Option.Option<string> = Option.none();
   let previous = '';
   let inCode = false;
   for (const line of text.replace(/\r\n?/g, '\n').replace(/<!--[\s\S]*?(?:-->|$)/g, ' ').replace(/<(pre|code)\b[^>]*>[\s\S]*?(?:<\/\1>|$)/gi, ' ').split('\n')) {
-    const mark = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence !== null) {
-      if (mark !== null && mark[1]!.startsWith(fence) && mark[2]!.trim() === '') fence = null;
+    const mark = Option.flatMap(
+      Option.fromNullOr(/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)),
+      (match) => Option.all({ marker: captureAt(match, 1), rest: captureAt(match, 2) }),
+    );
+    if (Option.isSome(fence)) {
+      const currentFence = fence.value;
+      if (Option.exists(mark, ({ marker, rest }) => marker.startsWith(currentFence) && rest.trim() === '')) {
+        fence = Option.none();
+      }
       kept.push('');
       continue;
     }
     // A backtick fence's first line holds no other backtick: with one it is a code span in a sentence.
-    if (mark !== null && !(mark[1]!.startsWith('`') && mark[2]!.includes('`'))) {
-      fence = mark[1]!;
+    if (Option.isSome(mark) && !(mark.value.marker.startsWith('`') && mark.value.rest.includes('`'))) {
+      fence = Option.some(mark.value.marker);
       kept.push('');
       continue;
     }
@@ -172,7 +202,9 @@ export const ownWords = (text: string): string => {
 
 const lastWordsAreAList = (lines: ReadonlyArray<string>): boolean => {
   for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const line = lines[i]!;
+    const maybeLine = EffectArray.get(lines, i);
+    if (Option.isNone(maybeLine)) continue;
+    const line = maybeLine.value;
     if (line.trim() === '') continue;
     if (/^ {0,3}(?:[-*+]|\d{1,9}[.)])\s/.test(line)) return true;
     // A line of an item's own text: the item is further up.
@@ -190,7 +222,7 @@ export const isTagged = (input: { readonly text: string; readonly tag: string })
  * the agent has a bot of its own also counts that place's mention of the bot, which only its source can read.
  */
 export const isForTheAgent = (input: { readonly text: string; readonly tag: string }): boolean =>
-  isTagged(input) || commandOf(input) !== null;
+  isTagged(input) || Option.isSome(commandOfOption(input));
 
 /** What follows the agent's tag in a comment that gives feedback explicitly: capitals, a colon, then the feedback. */
 export const FEEDBACK_MARKER = 'FEEDBACK:';
@@ -205,8 +237,13 @@ export const explicitFeedbackOf = (input: { readonly text: string; readonly tag:
   const lines = input.text.replace(/\r\n?/g, '\n').split('\n');
   const opening = lines.findIndex((line) => line.trim() !== '' && !/^ {0,3}>/.test(line));
   const words = opening === -1 ? '' : lines.slice(opening).join('\n').trimStart();
-  const marked = new RegExp(`^@([\\p{L}\\p{N}_-]+) ${FEEDBACK_MARKER} (\\S[\\s\\S]*)$`, 'u').exec(words);
-  return marked !== null && marked[1]!.toLowerCase() === input.tag.toLowerCase() ? Option.some(marked[2]!.trimEnd()) : Option.none();
+  return Option.flatMap(
+    Option.fromNullOr(new RegExp(`^@([\\p{L}\\p{N}_-]+) ${FEEDBACK_MARKER} (\\S[\\s\\S]*)$`, 'u').exec(words)),
+    (marked) => Option.flatMap(
+      Option.all({ tag: captureAt(marked, 1), feedback: captureAt(marked, 2) }),
+      ({ tag, feedback }) => (tag.toLowerCase() === input.tag.toLowerCase() ? Option.some(feedback.trimEnd()) : Option.none()),
+    ),
+  );
 };
 
 /** Whether a post is for the agent by its words (`isForTheAgent`). An agent's post never is. */
@@ -223,14 +260,15 @@ export const withoutAgentPrefix = (text: string): string => text.trim().replace(
 /** An agent's words as they are posted: 🤖:, the link to what they answer where the place doesn't thread replies, the words. */
 export const asAgents = (input: { readonly text: string; readonly opening: string | null; readonly tag: string }): string => {
   const words = withoutAgentPrefix(input.text);
-  return withoutTag({ text: [AGENT_PREFIX, ...(input.opening === null || words.startsWith(input.opening) ? [] : [input.opening]), words].join(' '), tag: input.tag });
+  const maybeOpening = Option.filter(Option.fromNullOr(input.opening), (opening) => !words.startsWith(opening));
+  return withoutTag({ text: [AGENT_PREFIX, ...Option.toArray(maybeOpening), words].join(' '), tag: input.tag });
 };
 
 /** What an acknowledgement says: its words, and where the place can hide one, the line it is known by. */
 export const acknowledgementText = (input: {
   readonly event: { readonly opening: string | null; readonly acknowledgementLine: string | null }; readonly text: string; readonly tag: string;
 }): string =>
-  [asAgents({ text: input.text, opening: input.event.opening, tag: input.tag }), ...(input.event.acknowledgementLine === null ? [] : [input.event.acknowledgementLine])].join('\n\n');
+  [asAgents({ text: input.text, opening: input.event.opening, tag: input.tag }), ...Option.toArray(Option.fromNullOr(input.event.acknowledgementLine))].join('\n\n');
 
 export const SENTENCES_PER_BULLET = 2;
 
@@ -247,19 +285,30 @@ export interface ReplyPart {
 /** A nested bullet starts a new part. Only an indented continuation belongs to the preceding bullet. */
 export const partsOf = (text: string): ReadonlyArray<ReplyPart> => {
   const parts: Array<{ readonly lines: string[]; readonly bullet: boolean; readonly indent: number }> = [];
-  let current: typeof parts[number] | null = null;
+  let current: Option.Option<typeof parts[number]> = Option.none();
   for (const line of text.split(/\r\n?|\n/)) {
-    if (BULLET.test(line)) parts.push((current = { lines: [line.replace(BULLET, '')], bullet: true, indent: line.length - line.trimStart().length }));
-    else if (line.trim() === '') current = null;
-    else if (line.trimStart().startsWith(PLAN)) {
+    if (BULLET.test(line)) {
+      const entry = { lines: [line.replace(BULLET, '')], bullet: true, indent: line.length - line.trimStart().length };
+      parts.push(entry);
+      current = Option.some(entry);
+    } else if (line.trim() === '') {
+      current = Option.none();
+    } else if (line.trimStart().startsWith(PLAN)) {
       parts.push({ lines: [line.trim()], bullet: false, indent: 0 });
-      current = null;
-    } else if (current !== null && (!current.bullet || /^\s/.test(line))) current.lines.push(line.trim());
-    else parts.push((current = { lines: [line.trim()], bullet: false, indent: 0 }));
+      current = Option.none();
+    } else if (Option.isSome(current) && (!current.value.bullet || /^\s/.test(line))) {
+      current.value.lines.push(line.trim());
+    } else {
+      const entry = { lines: [line.trim()], bullet: false, indent: 0 };
+      parts.push(entry);
+      current = Option.some(entry);
+    }
   }
   return parts.map((part, i) => {
-    const next = parts[i + 1];
-    const hasNestedBullets = part.bullet && next !== undefined && next.bullet && next.indent > part.indent && next.lines.some(Boolean);
+    const hasNestedBullets = part.bullet && Option.exists(
+      EffectArray.get(parts, i + 1),
+      (next) => next.bullet && next.indent > part.indent && next.lines.some(Boolean),
+    );
     return { text: part.lines.join(' ').trim(), bullet: part.bullet, hasNestedBullets };
   });
 };
@@ -279,19 +328,28 @@ export const sentencesIn = (bullet: string): number => {
 };
 
 /** Why a reply is not one the protocol lets an agent post; none where it is. */
-export const replyRefusal = (text: string): string | null => {
+export const replyRefusalOption = (text: string): Option.Option<string> => {
   const words = withoutAgentPrefix(text);
-  if (words === '') return 'it is empty';
+  if (words === '') return Option.some('it is empty');
   const parts = partsOf(words);
-  const body = parts[0]?.text === PLAN && !parts[0].bullet ? parts.slice(1) : parts;
-  if (body.some((part) => !part.bullet && part.text.startsWith(PLAN))) return `post a plan separately, with ${PLAN} alone on the first line and bullets below it`;
-  if (body.length === 0 || body.some((part) => !part.bullet || part.text === '')) return 'write the reply as one or more nonempty bullets, starting each with "- "';
+  const body = Option.exists(EffectArray.head(parts), (first) => first.text === PLAN && !first.bullet) ? parts.slice(1) : parts;
+  if (body.some((part) => !part.bullet && part.text.startsWith(PLAN))) {
+    return Option.some(`post a plan separately, with ${PLAN} alone on the first line and bullets below it`);
+  }
+  if (body.length === 0 || body.some((part) => !part.bullet || part.text === '')) {
+    return Option.some('write the reply as one or more nonempty bullets, starting each with "- "');
+  }
   for (const { text: bullet } of body) {
     const count = sentencesIn(bullet);
-    if (count > SENTENCES_PER_BULLET) return `a bullet holds at most ${SENTENCES_PER_BULLET} sentences. This one holds ${count}: "${bullet.slice(0, 80)}${bullet.length > 80 ? '…' : ''}"`;
+    if (count > SENTENCES_PER_BULLET) {
+      return Option.some(`a bullet holds at most ${SENTENCES_PER_BULLET} sentences. This one holds ${count}: "${bullet.slice(0, 80)}${bullet.length > 80 ? '…' : ''}"`);
+    }
   }
-  return null;
+  return Option.none();
 };
+
+/** Why a reply is not one the protocol lets an agent post; none where it is. */
+export const replyRefusal = (text: string): string | null => Option.getOrNull(replyRefusalOption(text));
 
 /** What the last line of an agent's words starts with where it names the model writing them, which the footer shows. */
 export const MODEL_LINE = 'Model: ';
@@ -301,12 +359,12 @@ export const withStatedModel = (text: string): { readonly words: string; readonl
   const lines = text.trimEnd().split(/\r\n?|\n/);
   const label = MODEL_LINE.trimEnd();
   const metadata = (line: string) => line.trimStart().startsWith(label);
-  const last = lines.at(-1)!;
-  if (!metadata(last)) return { words: text, maybeModel: Option.none() };
-  const model = last.trimStart().slice(label.length).trim();
+  const maybeLast = EffectArray.last(lines);
+  if (Option.isNone(maybeLast) || !metadata(maybeLast.value)) return { words: text, maybeModel: Option.none() };
+  const model = maybeLast.value.trimStart().slice(label.length).trim();
   const body = lines.slice(0, -1);
   const named = !body.some(metadata) && model.length <= 100 && /^[a-z0-9]+(?:[._:/-][a-z0-9]+)*$/i.test(model) && /[a-z]/i.test(model) && /\d/.test(model);
-  return { words: body.filter(line => !metadata(line)).join('\n').trimEnd(), maybeModel: named ? Option.some(model) : Option.none() };
+  return { words: body.filter((line) => !metadata(line)).join('\n').trimEnd(), maybeModel: named ? Option.some(model) : Option.none() };
 };
 
 /** Two posts' words as a service may have given them back: formatting marks and spacing apart. */

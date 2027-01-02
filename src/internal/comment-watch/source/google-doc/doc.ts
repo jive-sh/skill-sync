@@ -5,7 +5,11 @@
  * A comment's tab is in no field of the comment. Its thread names an `anchorId`, and each tab's `commentAnchors` is keyed by
  * the anchors in that tab, so the tab holding the anchor is the comment's.
  */
-import { Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
+
+const EMPTY_STRINGS: ReadonlyArray<string> = [];
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+const recordGet = <V>(record: Readonly<Record<string, V>>, key: string): Option.Option<V> => Option.fromUndefinedOr(record[key]);
 
 const Post = Schema.Struct({
   postId: Schema.String,
@@ -50,14 +54,19 @@ export const Doc = Schema.Struct({
 });
 export type Doc = typeof Doc.Type;
 
+const EMPTY_TABS: ReadonlyArray<Tab> = [];
+const EMPTY_THREADS: ReadonlyArray<CommentThread> = [];
+const EMPTY_POSTS: ReadonlyArray<Post> = [];
+
 /** Every tab, whatever it is nested under. Pure. */
-const everyTab = (tabs: ReadonlyArray<Tab>): ReadonlyArray<Tab> => tabs.flatMap((t) => [t, ...everyTab(t.childTabs ?? [])]);
+const everyTab = (tabs: ReadonlyArray<Tab>): ReadonlyArray<Tab> =>
+  tabs.flatMap((t) => [t, ...everyTab(Option.getOrElse(Option.fromUndefinedOr(t.childTabs), () => EMPTY_TABS))]);
 
 /** Each tab's path as a reader sees it: the titles of the tabs it is under, and its own. Pure. */
 export const tabPaths = (doc: Doc): ReadonlyMap<string, string> => {
   const paths = (tabs: ReadonlyArray<Tab>, above: ReadonlyArray<string>): ReadonlyArray<readonly [string, string]> => tabs.flatMap((t) => {
-    const path = [...above, t.tabProperties.title ?? 'Untitled'];
-    return [[t.tabProperties.tabId, path.join(' › ')] as const, ...paths(t.childTabs ?? [], path)];
+    const path = [...above, Option.getOrElse(Option.fromUndefinedOr(t.tabProperties.title), () => 'Untitled')];
+    return [[t.tabProperties.tabId, path.join(' › ')] as const, ...paths(Option.getOrElse(Option.fromUndefinedOr(t.childTabs), () => EMPTY_TABS), path)];
   });
   return new Map(paths(doc.tabs, []));
 };
@@ -73,19 +82,37 @@ export const coveringTabs = (input: { readonly doc: Doc; readonly listed: Readon
     .flatMap((top) => everyTab([top]).map((t) => [t.tabProperties.tabId, top.tabProperties.tabId] as const)));
 
 /** The id of the top-level tab a tab is under, or is; none for a tab the Doc doesn't have. Pure. */
-export const topLevelTabOf = (input: { readonly doc: Doc; readonly tab: string }): string | undefined =>
-  input.doc.tabs.find((top) => everyTab([top]).some((t) => t.tabProperties.tabId === input.tab))?.tabProperties.tabId;
+export const topLevelTabOf = (input: { readonly doc: Doc; readonly tab: string }): Option.Option<string> =>
+  Option.map(
+    EffectArray.findFirst(input.doc.tabs, (top) => everyTab([top]).some((t) => t.tabProperties.tabId === input.tab)),
+    (top) => top.tabProperties.tabId,
+  );
 
 /** Each thread's tab: the one holding its anchor now, else the one it was last known on; none for a thread on no tab. Pure. */
 export const threadTabs = (input: { readonly doc: Doc; readonly known: Readonly<Record<string, string>> }): ReadonlyMap<string, string> => {
-  const tabOfAnchor = new Map(everyTab(input.doc.tabs).flatMap((t) => Object.keys(t.documentTab?.commentAnchors ?? {}).map((anchor) => [anchor, t.tabProperties.tabId] as const)));
-  return new Map((input.doc.comments ?? []).flatMap((c) => {
-    const tab = (c.anchorId === undefined ? undefined : tabOfAnchor.get(c.anchorId)) ?? input.known[c.commentId];
-    return tab === undefined ? [] : [[c.commentId, tab] as const];
+  const tabOfAnchor = new Map(everyTab(input.doc.tabs).flatMap((t) => {
+    const anchors = Option.fromUndefinedOr(t.documentTab).pipe(
+      Option.flatMap((documentTab) => Option.fromUndefinedOr(documentTab.commentAnchors)),
+      Option.map((commentAnchors) => Object.keys(commentAnchors)),
+      Option.getOrElse(() => EMPTY_STRINGS),
+    );
+    return anchors.map((anchor) => [anchor, t.tabProperties.tabId] as const);
+  }));
+  const comments = Option.getOrElse(Option.fromUndefinedOr(input.doc.comments), () => EMPTY_THREADS);
+  return new Map(comments.flatMap((c) => {
+    const maybeTab = Option.orElse(
+      Option.flatMap(Option.fromUndefinedOr(c.anchorId), (anchorId) => mapGet(tabOfAnchor, anchorId)),
+      () => recordGet(input.known, c.commentId),
+    );
+    return Option.match(maybeTab, {
+      onNone: () => [],
+      onSome: (tab) => [[c.commentId, tab] as const],
+    });
   }));
 };
 
 /** A thread's posts that hold words, oldest first: a deleted post holds none, nor does a bare resolve or reopen. Pure. */
 export const postsOf = (thread: CommentThread): ReadonlyArray<Post> =>
-  [thread.headPost, ...(thread.replies ?? [])].filter((p) => p.deleted !== true && (p.content ?? '').trim() !== '');
+  [thread.headPost, ...Option.getOrElse(Option.fromUndefinedOr(thread.replies), () => EMPTY_POSTS)]
+    .filter((p) => p.deleted !== true && Option.getOrElse(Option.fromUndefinedOr(p.content), () => '').trim() !== '');
 

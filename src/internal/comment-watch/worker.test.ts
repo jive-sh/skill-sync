@@ -5,7 +5,7 @@
  */
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
-import { workerReport, type Worker, type WorkerSource } from './worker';
+import { confirmsAssignment, runOrdinal, runOrdinalOption, workerReport, type Worker, type WorkerSource } from './worker';
 
 const KEY = '048cc4d09d9b0952ac330e34';
 const PROJECT = 'a-project';
@@ -160,4 +160,37 @@ test.each(SOURCES.flatMap((source) => [
   { source, name: 'more than one Discord message', status: 'completed', fields: { blocked: BLOCKED.replace('the new footer', `[the new footer](https://example.invalid/${'a'.repeat(1700)})`) }, why: 'a Blocked report holds at most 1700 characters' },
 ]))('$source: a Blocked report from $name is refused', ({ source, status, fields, why }) => {
   expect(reported({ source, state: firstRun({ source, status }), fields })).toEqual({ refused: expect.stringContaining(why) });
+});
+
+test('runOrdinalOption, confirmsAssignment, and verified/starting edge cases handle missing or malformed fields', () => {
+  const ids = child('discord');
+  expect(runOrdinalOption(ids.thread, ids.run(3))).toEqual(Option.some(3));
+  expect(runOrdinal(ids.thread, ids.run(3))).toBe(3);
+  expect(runOrdinalOption(ids.thread, ids.run(0))).toEqual(Option.none());
+  expect(runOrdinalOption(ids.thread, 'run:other:ordinal:1')).toEqual(Option.none());
+  expect(Number.isNaN(runOrdinal(ids.thread, 'bad'))).toBe(true);
+
+  const completed = { worker: workerOf({ source: 'discord', run: 2, state: 'completed' }), firstRun: ids.run(1) };
+  expect(confirmsAssignment({ source: 'discord', key: KEY, report: completed })).toBe(true);
+  expect(confirmsAssignment({ source: 'discord', key: KEY, report: { ...completed, firstRun: ids.run(3) } })).toBe(false);
+  const recoveryTask = ids.task.replace(/%3Adelegate-task%3A.+$/, '%3Athread-send%3Arec-1');
+  const recovered = { worker: { ...completed.worker, attempt: 2, task: recoveryTask, node: recoveryTask }, firstRun: ids.run(1) };
+  expect(confirmsAssignment({ source: 'discord', key: KEY, report: recovered, recovery: 'rec-1' })).toBe(true);
+  expect(confirmsAssignment({ source: 'discord', key: KEY, report: recovered, recovery: '' })).toBe(false);
+  expect(confirmsAssignment({ source: 'discord', key: KEY, report: recovered, recovery: null })).toBe(false);
+  expect(confirmsAssignment({ source: 'discord', key: KEY, report: recovered })).toBe(false);
+
+  // Starting receipt with omitted latestTerminalStatus must still be refused.
+  const startingState = report({ source: 'discord', status: 'starting', ended: null, latest: 1, active: 1, threadStatus: 'running' });
+  const { latestTerminalStatus: _, ...taskWithoutTerminalStatus } = startingState.task;
+  expect(workerReport({
+    key: KEY, source: 'discord', project: PROJECT,
+    text: JSON.stringify({ ...startingState, task: taskWithoutTerminalStatus }),
+  })).toEqual({ refused: 'the launch receipt needs its active running child before a Claim' });
+
+  // Verified completion with root-only evidence URL or null verified field is refused.
+  const ended = report({ source: 'discord', status: 'completed', ended: 1, latest: 1, active: null });
+  const rootOnly = `- Done in https://github.com/owner/repo/commit/${'a'.repeat(40)}. I added it.\n- The [checks](https://example.org/) passed.`;
+  expect(workerReport({ key: KEY, source: 'discord', project: PROJECT, text: JSON.stringify({ ...ended, verified: rootOnly }) })).toHaveProperty('refused');
+  expect(workerReport({ key: KEY, source: 'discord', project: PROJECT, text: JSON.stringify({ ...ended, verified: null }) })).toHaveProperty('refused');
 });

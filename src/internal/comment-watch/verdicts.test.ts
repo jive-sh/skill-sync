@@ -4,7 +4,7 @@
  */
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
-import { newestPlan, readConversation, verdictOfEmoji, verdictOfText, type Reaction, type Reading, type Role, type Said } from './verdicts';
+import { newestPlan, newestPlanOption, readConversation, verdictOfEmoji, verdictOfEmojiOption, verdictOfText, verdictOfTextOption, type Reaction, type Reading, type Role, type Said } from './verdicts';
 
 const TAG = 'clanker';
 const PLAN = '🤖: **Plan**\nDo it.';
@@ -302,4 +302,14 @@ test.each([
 ])('explicit feedback of $name is never a verdict, so it approves no plan', ({ text }) => {
   expect(verdictOfText({ text, tag: TAG })).toBeNull();
   expect(read([agent({ post: 'plan', text: PLAN }), person({ post: 'feedback', text })])).toEqual([comment({ post: 'feedback', pendingPlan: 'plan' })]);
+});
+
+test('Option verdict helpers handle matches, non-matches, and prototype keys safely', () => {
+  expect(verdictOfEmojiOption('👍🏽')).toEqual(Option.some('approved'));
+  expect(verdictOfEmojiOption('👎')).toEqual(Option.some('rejected'));
+  expect(verdictOfEmojiOption('toString')).toEqual(Option.none());
+  expect(verdictOfTextOption({ text: 'clanker APPROVED', tag: TAG })).toEqual(Option.some('approved'));
+  expect(verdictOfTextOption({ text: '@clanker toString', tag: TAG })).toEqual(Option.none());
+  expect(newestPlanOption([agent({ post: 'plan', text: PLAN })])).toEqual(Option.some('plan'));
+  expect(newestPlanOption([])).toEqual(Option.none());
 });

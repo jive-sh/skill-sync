@@ -10,8 +10,8 @@ import { DELIVER_WORKFLOW, FEEDBACK_WORKFLOW, FIND_WORKFLOW, SETTLE_WORKFLOW } f
 import { action, activity, enqueue, onEvent, timer } from '../../workflow-activity';
 import { describeFailure, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { watches, type CommentNotice, type Pickup } from '../notice';
-import { Cause, Effect, Exit, Option, Schema, Semaphore } from 'effect';
-import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type EventKind, type ICommentSource, type Listed } from '../source/interface';
+import { Array as EffectArray, Cause, Effect, Exit, Option, Result, Schema, Semaphore } from 'effect';
+import { isOrderKind, Refused, ServiceUnavailable, SignInExpired, type EventKind, type HistoryWindow, type ICommentSource, type Listed } from '../source/interface';
 import type { Found, ICommentStore, WatchStoreError } from '../store/interface';
 import { reconcile } from './reconcile';
 
@@ -37,7 +37,7 @@ export const classify = (input: { readonly source: ICommentSource; readonly stor
   if (isOrderKind(event.kind) && (yield* store.postedHere({ source, post: event.post }))) return 'agent';
   if (before) return 'before';
   if (!answeredWhenSettled(event.kind) || !(yield* store.settlements.isSettled({ source, discussion: conversation }))) return 'queued';
-  if (reopens !== true) return 'settled';
+  if (!reopens) return 'settled';
   yield* store.settlements.reopen({ source, discussion: conversation, request: event.key, at });
   return 'queued';
 };
@@ -57,48 +57,67 @@ export const defineFind = (deps: {
   const at = import.meta.path;
 
   /** One source read and taken, and 👀 shown for what it holds. */
-  const locks = new Map(deps.sources.map(source => [source, Semaphore.makeUnsafe(1)]));
-  const readSource = (source: ICommentSource, notice?: CommentNotice) => locks.get(source)!.withPermit(Effect.gen(function* () {
+  const locks = new Map(deps.sources.map((source) => [source, Semaphore.makeUnsafe(1)]));
+  const lockFor = (source: ICommentSource) => Option.getOrElse(Option.fromUndefinedOr(locks.get(source)), () => {
+    const lock = Semaphore.makeUnsafe(1);
+    locks.set(source, lock);
+    return lock;
+  });
+  const readSource = (source: ICommentSource, maybeNotice: Option.Option<CommentNotice>) => lockFor(source).withPermit(Effect.gen(function* () {
     const empty = { queued: 0, notes: [] as string[] };
-    if (notice && (yield* deps.store.processed(notice.id))) return empty;
+    if (Option.isSome(maybeNotice) && (yield* deps.store.processed(maybeNotice.value.id))) return empty;
     const cursor = yield* deps.store.cursorOf(source.id);
     // A push cannot establish a first-watch boundary or replace the initial listing.
-    if (notice && Option.isNone(cursor)) return yield* Effect.fail(new ServiceUnavailable({
+    if (Option.isSome(maybeNotice) && Option.isNone(cursor)) return yield* Effect.fail(new ServiceUnavailable({
       service: source.id, reason: 'the first watch scan has not completed', plain: 'waiting for the first watch scan',
     }));
     const claimReply = (thread: string, atMs: number, windowMs: number) =>
       deps.store.claimReceipt({ source: source.id, thread, at: atMs / 1000, windowMs });
     const releaseReply = (thread: string) => deps.store.releaseReceipt(source.id, thread);
-    let matched: string | undefined;
-    const pickup: Pickup | undefined = notice && {
+    let maybeMatched = Option.none<string>();
+    const maybePickup: Option.Option<Pickup> = Option.map(maybeNotice, (notice): Pickup => ({
       notice, claimReply, releaseReply,
       *eligible(key, post) {
         if ((yield* deps.store.known(key)) || (yield* deps.store.postedHere({ source: source.id, post }))) return false;
-        matched = key;
+        maybeMatched = Option.some(key);
         return true;
       },
       requested: (key, messageAt) => {
         const eyesAt = deps.now();
         return () => deps.store.earlyRead({ key, messageAt, eyesAt });
       },
-    };
+    }));
     // The history pass shares the listing's cursor and verdicts. A failed transaction advances neither clock.
     const now = deps.now();
-    const listing = yield* source.newSince(cursor, () => deps.store.unansweredComments(source.id), notice && notice.platform !== 'discord' ? undefined : {
-      now, since: now - 7 * 24 * 3600, dueBefore: now - 3600, *known(key) { return (yield* deps.store.isQueued(key)) || (yield* deps.store.isOnSettledThread(key)); },
-    }, pickup);
+    const maybeHistory: Option.Option<HistoryWindow> = Option.exists(maybeNotice, (notice) => notice.platform !== 'discord')
+      ? Option.none()
+      : Option.some<HistoryWindow>({
+        now, since: now - 7 * 24 * 3600, dueBefore: now - 3600,
+        *known(key: string) { return (yield* deps.store.isQueued(key)) || (yield* deps.store.isOnSettledThread(key)); },
+      });
+    const listing = yield* source.newSince(cursor, {
+      unanswered: Option.some(() => deps.store.unansweredComments(source.id)),
+      history: maybeHistory,
+      pickup: maybePickup,
+    });
     // A candidate verified directly can precede a provider's list response. Do not acknowledge it
     // until the normal intake has either committed it or identified it as an existing event.
-    if (matched && !(yield* deps.store.known(matched)) && !listing.events.some(l => l.event.key === matched && !l.before)) {
+    const maybeMatchedKey = Option.filter(maybeMatched, (key) => key !== '');
+    if (Option.isSome(maybeMatchedKey) && !(yield* deps.store.known(maybeMatchedKey.value)) && !listing.events.some((l) => l.event.key === maybeMatchedKey.value && !l.before)) {
       return yield* Effect.fail(new ServiceUnavailable({
         service: source.id, reason: 'the notified post is missing from the conversation', plain: 'waiting for a consistent conversation',
       }));
     }
-    const platform = source.id.split(':')[0]!;
+    const platform = Option.getOrElse(EffectArray.head(source.id.split(':')), () => source.id);
     const at = deps.now();
     const taken = yield* deps.store.take({ source: source.id, listing,
-      pickup: { platform, fallback: notice?.fallback ?? true, ...(notice ? { id: notice.id } : {}), ...(matched ? { key: matched } : {}) },
-      classify: classify({ source, store: deps.store, at }), tag: deps.tag, at });
+      pickup: Option.some({
+        platform,
+        fallback: Option.match(maybeNotice, { onNone: () => true, onSome: (notice) => notice.fallback }),
+        id: Option.map(maybeNotice, (notice) => notice.id),
+        key: maybeMatchedKey,
+      }),
+      classify: classify({ source, store: deps.store, at }), tag: Option.some(deps.tag), at });
     // 👀 is asked for first, and the delivery starts without its answer: a service that gives none holds nothing up.
     const { shown } = yield* Effect.all({
       shown: Effect.gen(() => source.showReceived({
@@ -115,28 +134,29 @@ export const defineFind = (deps: {
       delivering: Effect.sync(() => { if (taken.length > 0) deps.onQueued(); }),
     }, { concurrency: 'unbounded' });
     const cleanup: string[] = [];
-    if (!notice) {
+    if (Option.isNone(maybeNotice)) {
       const missing = yield* reconcile({ store: deps.store, source, threads: listing.threads, tag: deps.tag, now: deps.now });
       cleanup.push(`${listing.threads.length} threads checked`, ...missing);
-    }
-    if (source.removeDeletedImage && !notice) {
-      for (const image of yield* deps.store.images.tracked(source.id)) {
-        const result = yield* Effect.result(Effect.gen(() => source.removeDeletedImage!(image)));
-        if (result._tag === 'Failure') cleanup.push(result.failure.plain);
-        else if (result.success) yield* deps.store.images.forget(image);
+      const maybeRemoveDeletedImage = source.removeDeletedImage;
+      if (Option.isSome(maybeRemoveDeletedImage)) {
+        for (const image of yield* deps.store.images.tracked(source.id)) {
+          const result = yield* Effect.result(Effect.gen(() => maybeRemoveDeletedImage.value.call(source, image)));
+          if (Result.isFailure(result)) cleanup.push(result.failure.plain);
+          else if (result.success) yield* deps.store.images.forget(image);
+        }
       }
     }
     return { queued: taken.length, notes: [...listing.notes, ...cleanup, ...(shown.changed === 0 ? [] : [`${shown.changed} 👀 changed`]), ...shown.failed].map((n) => `${source.id}: ${n}`) };
   }));
 
   const receive = (notice: CommentNotice) => Effect.gen(function* () {
-    const source = deps.sources.find(s => watches(s, notice));
-    if (source) yield* readSource(source, notice);
+    const maybeSource = EffectArray.findFirst(deps.sources, (s) => watches(s, notice));
+    if (Option.isSome(maybeSource)) yield* readSource(maybeSource.value, Option.some(notice));
   });
 
   /** Every source, each whatever becomes of the others; the step fails, once they are all done, naming the ones that did. */
   const find = Effect.gen(function* () {
-    const read = yield* Effect.forEach(deps.sources, (source) => Effect.map(Effect.exit(readSource(source)), (exit) => ({ source, exit })), { concurrency: 4 });
+    const read = yield* Effect.forEach(deps.sources, (source) => Effect.map(Effect.exit(readSource(source, Option.none())), (exit) => ({ source, exit })), { concurrency: 4 });
     const failed: string[] = [];
     for (const { source, exit } of read) {
       if (Exit.isSuccess(exit)) continue;
@@ -157,7 +177,7 @@ export const defineFind = (deps: {
 
   const FIND = defineStep({ name: 'Find', runs: 'deterministic', shared: true, at, description: 'Reads each source, queues new requests and whatever its threads still need, and keeps 👀 on unanswered comments.', success: Read, reason: (r) => [`${r.queued} queued`, ...r.notes].join('; ') });
   const workflow = defineWorkflow({
-    at, item: null, description: 'Reads every place this machine watches and queues each new comment for an agent.', steps: () => [
+    at, item: Option.getOrNull(Option.none<never>()), description: 'Reads every place this machine watches and queues each new comment for an agent.', steps: () => [
       activity({ step: FIND, inputs: [timer(`On startup and every ${FIND_EVERY_SECONDS} seconds`), onEvent('workflow', 'scan')],
         effects: [action('discussion', 'update reaction'), action('attachment', 'delete expired image'), enqueue(DELIVER_WORKFLOW), enqueue(SETTLE_WORKFLOW), enqueue(FEEDBACK_WORKFLOW)] }),
     ],

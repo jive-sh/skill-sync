@@ -1,25 +1,27 @@
 import { expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { Effect, Metric, Option, Result } from 'effect';
-import type { IHeld } from '../held';
+import { heldFolderOption, heldIn, type IHeld } from '../held';
+import { unansweredOrders } from '../intake';
 import { keyOf, targetKey } from '../key';
 import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
-import type { Listing, ReminderEvent, SettleSignal, SourceEvent, Target } from '../source/interface';
+import { defaultAcceptsReminder, type Listing, type ReminderEvent, type SettleSignal, type SourceEvent, type Target } from '../source/interface';
 import { timingFooter } from '../workflow/reply-timing';
 import type { Worker, WorkerReport } from '../worker';
 import { titleKey } from '../title';
 import type { NamedPlace } from '../watching';
 import { beforeMigrations, emptyDatabase, openStore, upgrade } from '../fakes/opened-store.test';
+import { decidedPlan } from './decided-plan';
 import type { SqliteCommentStore } from './impl';
-import { WatchStoreError } from './interface';
+import { ADD_POST_DEFAULTS, WatchStoreError } from './interface';
 
 const A: Target = { kind: 'pull request', url: 'https://example.invalid/pull/1' };
 const B: Target = { kind: 'project', id: 'https://example.invalid/pull/1' };
 const event = (key: string, target: Target = A): SourceEvent => ({ key, kind: 'comment', post: `post ${key}`, target, ref: '{}', url: 'https://example.invalid', title: 'A title', text: `the words of ${key}`, where: null, conversation: null, opening: null, acknowledgementLine: null });
 const place: NamedPlace = { id: 'd', kind: 'google-doc', name: 'A Doc', link: 'https://example.invalid/d', missing: null, entries: [{ id: 't.1', name: 'A tab', link: 'https://example.invalid/d/t.1', missing: null, pulls: null, coveredBy: null }] };
 const settings: ReadonlyArray<NamedPlace> = [{ ...place, name: null, entries: place.entries.map((e) => ({ ...e, name: null })) }];
-const source = { id: 's', settings };
-const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false, conversation: 'one' })), settles: [], threads: [], watched: [place], notes: [] });
+const source = { id: 's', settings, acceptsReminder: defaultAcceptsReminder };
+const listing = (cursor: string, ...events: ReadonlyArray<SourceEvent | string>): Listing => ({ cursor, events: events.map((e) => ({ event: typeof e === 'string' ? event(e) : e, before: false, reopens: false, conversation: 'one' })), settles: [], threads: [], watched: [place], notes: [] });
 const setUp = () => {
   const files = new Map<string, string>();
   const held: IHeld = { has: (name) => files.has(name), write: ({ name, text }) => { files.set(name, text); }, read: (name) => { const t = files.get(name); if (t === undefined) throw new Error(`no ${name}`); return t; }, remove: (name) => { files.delete(name); } };
@@ -28,7 +30,7 @@ const setUp = () => {
 };
 const run = <A, E>(f: () => Effect.fn.Return<A, E>): A => Effect.runSync(Effect.gen(f));
 const fails = <A, E>(f: () => Effect.fn.Return<A, E>): boolean => Result.isFailure(Effect.runSync(Effect.result(Effect.gen(f))));
-const take = (store: SqliteCommentStore, l: Listing, at = 1) => run(() => store.take({ source: 's', listing: l, classify: queued, at }));
+const take = (store: SqliteCommentStore, l: Listing, at = 1) => run(() => store.take({ source: 's', listing: l, pickup: Option.none(), classify: queued, tag: Option.none(), at }));
 const queued = function* () { return 'queued' as const; };
 const keysOf = (store: SqliteCommentStore) => run(() => store.toDeliver()).flatMap((t) => run(() => store.undelivered(t)).map((u) => u.event.key));
 
@@ -36,7 +38,7 @@ test('upgrading timed receipts retains the confirmed prefix and admits replies w
   const { db, held, store } = setUp();
   try {
     take(store, listing('received', 'old', 'new'));
-    const add = (key: string) => run(() => store.addPost({ key, purpose: 'reply', text: '🤖: - An answer.', at: 2 }));
+    const add = (key: string) => run(() => store.addPost({ ...ADD_POST_DEFAULTS, key, purpose: 'reply', text: '🤖: - An answer.', at: 2 }));
     const timed = add('old');
     const untimed = add('new');
     db.run("INSERT INTO comment_deliveries (id, target_key, target, prepared_at, told_at) VALUES ('d', 'key', '{}', 1, 1)");
@@ -60,12 +62,12 @@ test('an existing typed Discord verdict excludes an opposite reaction even after
     ...event(key, B), kind, post: key, ref: JSON.stringify({ channel: 'channel', message, watchId: key }),
   });
   const earlier = verdict('typed', 'plan', 'plan rejected');
-  run(() => store.take({ source: 'discord', listing: listing('scan', earlier), classify: queued, at: 1 }));
+  run(() => store.take({ source: 'discord', listing: listing('scan', earlier), pickup: Option.none(), classify: queued, tag: Option.none(), at: 1 }));
   const again = openStore(db, held);
   const later = listing('focus', verdict('opposite', 'plan', 'plan approved'),
     verdict('second', 'different', 'plan approved'), verdict('third', 'different', 'plan rejected'));
   const receive = () => run(() => again.take({ source: 'discord', listing: later,
-    pickup: { id: 'delivery', platform: 'discord', fallback: false }, classify: queued, at: 2 }));
+    pickup: Option.some({ id: Option.some('delivery'), key: Option.none(), platform: 'discord', fallback: false }), classify: queued, tag: Option.none(), at: 2 }));
   db.run("CREATE TRIGGER fail_ack BEFORE INSERT ON comment_notices BEGIN SELECT RAISE(ABORT, 'interrupted'); END");
   expect(receive).toThrow();
   expect(run(() => again.known('second'))).toBe(false);
@@ -99,8 +101,8 @@ test('a confirmed receipt survives restart, records fallback separately, and mea
   for (const sample of samples) {
     const { key, seconds, fallback } = sample;
     run(() => store.earlyRead({ key, messageAt: 0, eyesAt: seconds }));
-    run(() => store.take({ source: 's', listing: listing(key, key), at: 10, classify: queued,
-      pickup: { id: key, key, platform: 'discord', fallback } }));
+    run(() => store.take({ source: 's', listing: listing(key, key), at: 10, classify: queued, tag: Option.none(),
+      pickup: Option.some({ id: Option.some(key), key: Option.some(key), platform: 'discord', fallback }) }));
     run(() => store.recordRead({ key, messageAt: 0, eyesAt: 20 }));
   }
   const restarted = openStore(db, held);
@@ -121,11 +123,11 @@ test('a confirmed receipt survives restart, records fallback separately, and mea
 test('a replay keeps the first dispatch and each reply keeps the times available at its first send', () => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a', 'b'), 3);
-  const delivery = run(() => store.prepare({ target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 4 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 9 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5, exclusive: false }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 9, exclusive: false }));
   run(() => store.recordTold({ id: delivery.id, at: 10 }));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'first', at: 17 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'first', at: 17 }));
   // No 👀 time: the clock starts when the comment was found, at 3 s, and Read is unknown.
   const expected = Option.some({ maybeAssignment: Option.some('t3' as const), maybeModel: Option.none(), durations: { maybeRead: Option.none(), waiting: 2, agentic: 12, posting: 4, total: 18 } });
   expect(run(() => store.replyTiming({ id, at: 21 }))).toEqual(expected);
@@ -133,7 +135,7 @@ test('a replay keeps the first dispatch and each reply keeps the times available
   run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));
   const restarted = openStore(db, held);
   expect(run(() => restarted.replyTiming({ id, at: 120 }))).toEqual(expected);
-  const second = run(() => restarted.addPost({ key: 'b', purpose: 'reply', text: 'second', at: 121 }));
+  const second = run(() => restarted.addPost({ ...ADD_POST_DEFAULTS, key: 'b', purpose: 'reply', text: 'second', at: 121 }));
   const read = { key: 'b', messageAt: 1, eyesAt: 4 };
   run(() => restarted.recordRead(read));
   run(() => restarted.recordRead({ ...read, eyesAt: 122 }));
@@ -146,13 +148,13 @@ test('a replay keeps the first dispatch and each reply keeps the times available
 test('a reply keeps the model its words named, shows it under the harness on every retry and after a restart, and one naming none is its own post', () => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a'), 3);
-  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
-  const unnamed = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - It is fixed.', statedModel: Option.none(), at: 8 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5, exclusive: false }));
+  const unnamed = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: - It is fixed.', statedModel: Option.some(Option.none()), at: 8 }));
   expect(run(() => store.post({ id: unnamed, now: 8 })).missingModel).toBeTrue();
   run(() => store.recordStyle({ id: unnamed, style: { verdict: 'sent back', reasons: ['no model'] }, at: 8 }));
   // The same words, now naming their model, are a post of their own and not the one sent back.
-  const named = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - It is fixed.', statedModel: Option.some('claude-opus-5-5'), at: 9 }));
+  const named = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: - It is fixed.', statedModel: Option.some(Option.some('claude-opus-5-5')), at: 9 }));
   expect(named).not.toBe(unnamed);
   expect(run(() => store.post({ id: named, now: 9 })).missingModel).toBeFalse();
   const footer = (on: SqliteCommentStore, at: number) => timingFooter(Option.getOrThrow(run(() => on.replyTiming({ id: named, at }))), 'plain');
@@ -165,15 +167,15 @@ test('Agentic counts every draft, the ones sent back included, and Read, Waiting
   const { store } = setUp();
   take(store, listing('1', 'a'), 1);
   run(() => store.recordRead({ key: 'a', messageAt: 0, eyesAt: 3 }));
-  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5, exclusive: false }));
   run(() => store.recordTold({ id: delivery.id, at: 5 }));
-  const draft = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - A draft.', at: 8 }));
+  const draft = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: - A draft.', at: 8 }));
   run(() => store.recordStyle({ id: draft, style: { verdict: 'sent back', reasons: ['x'] }, at: 9 }));
-  const redraft = run(() => store.prepare({ target: A, events: [], sentBack: [draft], message: 'redraft', at: 11 }));
-  run(() => store.recordDispatch({ id: redraft.id, at: 12 }));
+  const redraft = run(() => store.prepare({ queue: Option.none(), target: A, events: [], sentBack: [draft], message: 'redraft', at: 11 }));
+  run(() => store.recordDispatch({ id: redraft.id, at: 12, exclusive: false }));
   run(() => store.recordTold({ id: redraft.id, at: 12 }));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 20 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 20 }));
   const timing = run(() => store.replyTiming({ id, at: 23 }));
   // Read 3; Waiting 2 to the request and 4 from the draft sent back to the redraft's; Agentic 3 and 8, one a draft; posting 3.
   expect(timing).toEqual(Option.some({ maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.some(3), waiting: 6, agentic: 11, posting: 3, total: 23 } }));
@@ -186,13 +188,13 @@ test('Agentic counts every draft, the ones sent back included, and Read, Waiting
 test('a reminder cancelled after its request was sent is no request the reply answers, so its times leave it out', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'));
-  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'a', at: 1 }));
-  run(() => store.recordDispatch({ id: original.id, at: 2 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'a', at: 1 }));
+  run(() => store.recordDispatch({ id: original.id, at: 2, exclusive: false }));
   run(() => store.recordTold({ id: original.id, at: 2 }));
-  const reminder = Option.getOrThrow(run(() => store.remind({ key: 'a', sources: [source], now: 602 })));
-  run(() => store.recordDispatch({ id: reminder.delivery, at: 603 }));
+  const reminder = Option.getOrThrow(run(() => store.remind({ key: 'a', tag: Option.none(), sources: [source], now: 602 })));
+  run(() => store.recordDispatch({ id: reminder.delivery, at: 603, exclusive: false }));
   expect(run(() => store.cancelObsoleteReminder({ id: reminder.delivery, now: 604, sources: [] }))).toBeTrue();
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 610 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 610 }));
   // From the one request at 2 s to the draft at 610 s. Counting the cancelled one would make it 601 s of Waiting.
   expect(run(() => store.replyTiming({ id, at: 612 }))).toEqual(Option.some({
     maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.none(), waiting: 1, agentic: 608, posting: 2, total: 611 },
@@ -202,20 +204,20 @@ test('a reminder cancelled after its request was sent is no request the reply an
 test('after an approval, Read runs from reading it to requesting its work, and is never unknown', () => {
   const { store } = setUp();
   take(store, listing('1', { ...event('approval'), kind: 'plan approved' }), 10);
-  const delivery = run(() => store.prepare({ target: A, events: ['approval'], sentBack: [], message: 'approved', at: 12 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 14 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['approval'], sentBack: [], message: 'approved', at: 12 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 14, exclusive: false }));
   run(() => store.recordTold({ id: delivery.id, at: 14 }));
-  const id = run(() => store.addPost({ key: 'approval', purpose: 'reply', text: '🤖: - Done in https://example.invalid/commit. It is done.', at: 30 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'approval', purpose: 'reply', text: '🤖: - Done in https://example.invalid/commit. It is done.', at: 30 }));
   expect(run(() => store.replyTiming({ id, at: 31 }))).toEqual(Option.some({ maybeAssignment: Option.some('t3'), maybeModel: Option.none(), durations: { maybeRead: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 } }));
 });
 
 test('a reaction counts the delay before the first dispatch as Read exactly once, even on retry', () => {
   const { store, db, held } = setUp();
   take(store, listing('1', { ...event('like', B), kind: 'reaction' }), 10);
-  const delivery = run(() => store.prepare({ target: B, events: ['like'], sentBack: [], message: '👍', at: 12 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 16 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: B, events: ['like'], sentBack: [], message: '👍', at: 12 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 16, exclusive: false }));
   run(() => store.recordTold({ id: delivery.id, at: 16 }));
-  const id = run(() => store.addPost({ key: 'like', purpose: 'reply', text: '🤖: - I saw your 👍.', at: 30 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'like', purpose: 'reply', text: '🤖: - I saw your 👍.', at: 30 }));
   const expected = '**Harness:** t3\n**Read**: 6s\n**Waiting**: 0s\n**Agentic**: 14s\n**Total**: 22s';
   expect(timingFooter(Option.getOrThrow(run(() => store.replyTiming({ id, at: 32 }))))).toBe(expected);
   const restarted = openStore(db, held);
@@ -225,10 +227,10 @@ test('a reaction counts the delay before the first dispatch as Read exactly once
 test('a reply first tried before 0.31.10 keeps the three lines it was tried with, so a retry posts the same words', () => {
   const { store, db } = setUp();
   take(store, listing('1', 'a'), 3);
-  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 5 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'a', at: 4 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 5, exclusive: false }));
   run(() => store.recordTold({ id: delivery.id, at: 5 }));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 17 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: - The reply.', at: 17 }));
   // As 0.31.9 froze it: the reply's dispatch and send time, and no parts.
   db.query('INSERT INTO comment_reply_times (id, delivery, read_key, sending_at) VALUES (?, ?, NULL, 21)').run(id, delivery.id);
   expect(run(() => store.replyTiming({ id, at: 99 }))).toEqual(Option.some({ threeLines: { maybeRead: Option.none(), maybeAgentic: Option.some(12), maybeTotal: Option.some(18) } }));
@@ -245,7 +247,7 @@ test('a settle signal is taken once with its listing, and its discussion is sett
   const first = Option.getOrThrow(run(() => store.settlements.get('first')));
   expect(first).toEqual({ ...signal('first'), source: 's', begun: false });
   expect(run(() => store.settlements.settledBy(first))).toEqual(Option.none());
-  const progress = { signal: first, ref: 'confirmed archive', outcome: 'archived' };
+  const progress = { signal: first, ref: 'confirmed archive', outcome: 'archived', resumeAt: Option.none() };
   expect(run(() => store.settlements.advance(progress))).toBe(true);
   expect(run(() => store.settlements.advance({ ...progress, ref: 'stale retry' }))).toBe(false);
   take(store, signalled('3', 'first', 'second'));
@@ -310,7 +312,7 @@ test('a comment in a settled discussion gets the watch’s fixed reply once and 
   take(store, { ...listing('1'), settles: [settling] });
   run(() => store.settlements.finish({ key: 'complete', outcome: 'resolved the comment', settled: true, at: 2 }));
   const late: Listing = listing('2', { ...event('late'), opening: 'https://example.invalid/late' });
-  const taken = run(() => store.take({ source: 's', listing: late, tag: 'clanker', at: 3,
+  const taken = run(() => store.take({ source: 's', listing: late, pickup: Option.none(), tag: Option.some('clanker'), at: 3,
     *classify({ conversation }) { return (yield* store.settlements.isSettled({ source: 's', discussion: conversation })) ? 'settled' : 'queued'; } }));
   expect(taken).toEqual([]);
   expect([run(() => store.isQueued('late')), run(() => store.isOnSettledThread('late')), run(() => store.known('late'))]).toEqual([false, true, true]);
@@ -319,10 +321,10 @@ test('a comment in a settled discussion gets the watch’s fixed reply once and 
   const post = run(() => store.post({ id: id!, now: 10 }));
   expect({ purpose: post.purpose, text: post.text, fixed: post.fixed, timed: post.timed }).toEqual({
     purpose: 'settled', text: '🤖: https://example.invalid/late This thread is already settled. Start a new comment thread for anything new.',
-    fixed: 'fixed reply in a settled discussion', timed: false,
+    fixed: Option.some('fixed reply in a settled discussion'), timed: false,
   });
   // Read again, the comment adds nothing.
-  run(() => store.take({ source: 's', listing: late, tag: 'clanker', at: 4, *classify() { return 'settled'; } }));
+  run(() => store.take({ source: 's', listing: late, pickup: Option.none(), tag: Option.some('clanker'), at: 4, *classify() { return 'settled'; } }));
   expect(run(() => store.toPost(10))).toEqual([id!]);
   expect(run(() => store.settlements.pending())).toEqual([]);
   run(() => store.recordPosted({ id: id!, post: 'reply', url: 'https://example.invalid/reply', at: 5 }));
@@ -398,7 +400,7 @@ test('a database from 0.31.36 to 0.33.0 loses only the signals that settled a di
 test('a comment in an unsettled discussion, or a settled one of another source, is queued as ever', () => {
   const { store } = setUp();
   const settled: SettleSignal = { key: 'complete', discussion: 'two', conversation: 'two', ref: '{}', target: A, url: 'https://example.invalid/two', said: 'clanker COMPLETE' };
-  run(() => store.take({ source: 'other', listing: { ...listing('1'), settles: [settled] }, classify: queued, at: 1 }));
+  run(() => store.take({ source: 'other', listing: { ...listing('1'), settles: [settled] }, pickup: Option.none(), classify: queued, tag: Option.none(), at: 1 }));
   run(() => store.settlements.finish({ key: 'complete', outcome: 'resolved the comment', settled: true, at: 2 }));
   expect([run(() => store.settlements.isSettled({ source: 's', discussion: 'two' })), run(() => store.settlements.isSettled({ source: 'other', discussion: 'one' }))]).toEqual([false, false]);
   expect(take(store, listing('2', 'a'))).toEqual(['a']);
@@ -408,12 +410,12 @@ test('a comment in an unsettled discussion, or a settled one of another source, 
 test('legacy delivery and posting records cannot supply missing timestamps', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'), 1);
-  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'old', at: 2 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'old', at: 2 }));
   run(() => store.recordTold({ id: delivery.id, at: 3 }));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'original', at: 4 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'original', at: 4 }));
   expect(run(() => store.replyTiming({ id, at: 5 }))).toEqual(Option.none());
   run(() => store.recordPosting({ id, thereBefore: [], at: 5 }));
-  run(() => store.recordDispatch({ id: delivery.id, at: 2 }));
+  run(() => store.recordDispatch({ id: delivery.id, at: 2, exclusive: false }));
   expect(run(() => store.replyTiming({ id, at: 100 }))).toEqual(Option.none());
 });
 
@@ -428,7 +430,7 @@ test('an event listed again is taken once, and the cursor moves', () => {
 test('a listing is taken whole or not at all: one that fails part way keeps nothing and moves no cursor', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'));
-  expect(fails(() => store.take({ source: 's', listing: listing('2', 'b', 'c'), *classify({ event: e }) { return e.key === 'c' ? yield* Effect.fail(new WatchStoreError({ reason: 'cut off' })) : 'queued'; }, at: 2 }))).toBe(true);
+  expect(fails(() => store.take({ source: 's', listing: listing('2', 'b', 'c'), pickup: Option.none(), tag: Option.none(), *classify({ event: e }) { return e.key === 'c' ? yield* Effect.fail(new WatchStoreError({ reason: 'cut off', imageRefusal: Option.none() })) : 'queued'; }, at: 2 }))).toBe(true);
   expect(keysOf(store)).toEqual(['a']);
   expect(run(() => store.cursorOf('s'))).toEqual(Option.some('1'));
 });
@@ -436,7 +438,7 @@ test('a listing is taken whole or not at all: one that fails part way keeps noth
 test('why something was first found stands, whatever a later listing says', () => {
   const { store } = setUp();
   for (const found of ['before', 'agent'] as const) {
-    run(() => store.take({ source: 's', listing: listing('1', found), *classify() { return found; }, at: 1 }));
+    run(() => store.take({ source: 's', listing: listing('1', found), pickup: Option.none(), tag: Option.none(), *classify() { return found; }, at: 1 }));
     expect(take(store, listing('2', found), 2)).toEqual([]);
     expect(run(() => store.isQueued(found))).toBe(false);
   }
@@ -445,7 +447,7 @@ test('why something was first found stands, whatever a later listing says', () =
 
 test('what is delivered to a target is only what is queued there', () => {
   const { store } = setUp();
-  run(() => store.take({ source: 's', listing: listing('1', 'a', 'was there before', 'an agent wrote it'), *classify({ event: e }) { return e.key === 'a' ? 'queued' : e.key === 'an agent wrote it' ? 'agent' : 'before'; }, at: 1 }));
+  run(() => store.take({ source: 's', listing: listing('1', 'a', 'was there before', 'an agent wrote it'), pickup: Option.none(), tag: Option.none(), *classify({ event: e }) { return e.key === 'a' ? 'queued' : e.key === 'an agent wrote it' ? 'agent' : 'before'; }, at: 1 }));
   expect(keysOf(store)).toEqual(['a']);
 });
 
@@ -480,7 +482,7 @@ test('each target has its own, and one delivery of what it has not been told', (
   const [a, b] = run(() => store.toDeliver());
   expect(run(() => store.undelivered(a!)).map((u) => u.event.key)).toEqual(['a', 'c']);
   expect(run(() => store.undelivered(b!)).map((u) => u.event.key)).toEqual(['b']);
-  const delivery = run(() => store.prepare({ target: A, events: ['a', 'c'], sentBack: [], message: 'words', at: 2 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a', 'c'], sentBack: [], message: 'words', at: 2 }));
   expect(run(() => store.undelivered(a!))).toEqual([]);
   expect(run(() => store.untold(a!))).toEqual(Option.some(delivery));
   take(store, listing('2', event('d')), 3);
@@ -493,30 +495,30 @@ test('each target has its own, and one delivery of what it has not been told', (
 test('an event is in one delivery: preparing it again is refused, with nothing else in it taken', () => {
   const { store } = setUp();
   take(store, listing('1', 'a', 'b'));
-  run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'x', at: 2 }));
-  expect(fails(() => store.prepare({ target: A, events: ['b', 'a'], sentBack: [], message: 'y', at: 3 }))).toBe(true);
+  run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'x', at: 2 }));
+  expect(fails(() => store.prepare({ queue: Option.none(), target: A, events: ['b', 'a'], sentBack: [], message: 'y', at: 3 }))).toBe(true);
   expect(run(() => store.undelivered(run(() => store.toDeliver())[0]!)).map((u) => u.event.key)).toEqual(['b']);
 });
 
 test('a prepare that loses its race leaves no words of its own behind; the delivery it lost to keeps its own', () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a', 'b'));
-  run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'x', at: 2 }));
-  expect(fails(() => store.prepare({ target: A, events: ['b', 'a'], sentBack: [], message: 'y', at: 3 }))).toBe(true);
+  run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'x', at: 2 }));
+  expect(fails(() => store.prepare({ queue: Option.none(), target: A, events: ['b', 'a'], sentBack: [], message: 'y', at: 3 }))).toBe(true);
   expect([...files.keys()].filter((name) => name.startsWith('delivery-')).map((name) => files.get(name))).toEqual(['x']);
   // The same again loses too, and the words of the one it is keep.
-  expect(fails(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'x', at: 4 }))).toBe(true);
+  expect(fails(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'x', at: 4 }))).toBe(true);
   expect([...files.keys()].filter((name) => name.startsWith('delivery-')).map((name) => files.get(name))).toEqual(['x']);
 });
 
 test('an approval whose acknowledgement was refused is not delivered, and its target has nothing waiting', () => {
   const { store } = setUp();
   take(store, listing('1', { ...event('approved'), kind: 'plan approved' }, { ...event('approved too'), kind: 'plan approved' }));
-  const refused = run(() => store.addPost({ key: 'approved', purpose: 'acknowledgement', text: 'ack', at: 2 }));
-  run(() => store.addPost({ key: 'approved too', purpose: 'acknowledgement', text: 'ack', at: 2 }));
+  const refused = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'approved', purpose: 'acknowledgement', text: 'ack', at: 2 }));
+  run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'approved too', purpose: 'acknowledgement', text: 'ack', at: 2 }));
   run(() => store.recordRefused({ id: refused, why: 'the plan is gone' }));
   expect(keysOf(store)).toEqual(['approved too']);
-  run(() => store.prepare({ target: A, events: ['approved too'], sentBack: [], message: 'x', at: 3 }));
+  run(() => store.prepare({ queue: Option.none(), target: A, events: ['approved too'], sentBack: [], message: 'x', at: 3 }));
   run(() => store.recordTold({ id: Option.getOrThrow(run(() => store.untold(run(() => store.toDeliver())[0]!))).id, at: 4 }));
   expect(run(() => store.toDeliver())).toEqual([]);
 });
@@ -524,13 +526,13 @@ test('an approval whose acknowledgement was refused is not delivered, and its ta
 test("an event is answered once a reply to it is posted: another's reply or an acknowledgement is not", () => {
   const { store } = setUp();
   take(store, listing('1', 'a', 'b', { ...event('c'), kind: 'plan approved' }));
-  const reply = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'words', at: 2 }));
+  const reply = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'words', at: 2 }));
   expect(run(() => store.isAnswered('a'))).toBe(false);
   run(() => store.recordPosted({ id: reply, post: 'p1', url: 'u', at: 3 }));
-  const ack = run(() => store.addPost({ key: 'c', purpose: 'acknowledgement', text: 'ack', at: 3 }));
+  const ack = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'c', purpose: 'acknowledgement', text: 'ack', at: 3 }));
   run(() => store.recordPosted({ id: ack, post: 'p2', url: 'u', at: 3 }));
   expect(['a', 'b', 'c'].map((key) => run(() => store.isAnswered(key)))).toEqual([true, false, false]);
-  const done = run(() => store.addPost({ key: 'c', purpose: 'reply', text: 'done', at: 4 }));
+  const done = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'c', purpose: 'reply', text: 'done', at: 4 }));
   run(() => store.recordPosted({ id: done, post: 'p3', url: 'u', at: 4 }));
   expect(run(() => store.isAnswered('c'))).toBe(true);
 });
@@ -546,18 +548,18 @@ test('a conversation stands rejected from a 👎 until they write there again; a
 
 test('only what is queued takes a post: what was there before, or an agent wrote, has none to give', () => {
   const { store } = setUp();
-  run(() => store.take({ source: 's', listing: listing('1', 'a', 'b'), *classify({ event: e }) { return e.key === 'a' ? 'before' : 'agent'; }, at: 1 }));
-  for (const key of ['a', 'b', 'nothing']) expect(fails(() => store.addPost({ key, purpose: 'reply', text: 'x', at: 2 }))).toBe(true);
+  run(() => store.take({ source: 's', listing: listing('1', 'a', 'b'), pickup: Option.none(), tag: Option.none(), *classify({ event: e }) { return e.key === 'a' ? 'before' : 'agent'; }, at: 1 }));
+  for (const key of ['a', 'b', 'nothing']) expect(fails(() => store.addPost({ ...ADD_POST_DEFAULTS, key, purpose: 'reply', text: 'x', at: 2 }))).toBe(true);
 });
 
 test('the same words are one post however often they are handed over; a message gets one answer, one plan and one addendum', () => {
   const { store } = setUp();
   const pending = 'https://example.invalid/plan';
   take(store, listing('1', { ...event('a'), discordPlan: pending }, 'b', { ...event('liked'), kind: 'reaction' }));
-  const add = (key: string, text: string, purpose: 'reply' | 'acknowledgement' = 'reply') => run(() => store.addPost({ key, purpose, text, at: 2 }));
+  const add = (key: string, text: string, purpose: 'reply' | 'acknowledgement' = 'reply') => run(() => store.addPost({ ...ADD_POST_DEFAULTS, key, purpose, text, at: 2 }));
   /** Why other words of a kind the message has are not kept; none where they are. */
   const refusal = (key: string, text: string) => {
-    const kept = Effect.runSync(Effect.result(Effect.gen(() => store.addPost({ key, purpose: 'reply', text, at: 2 }))));
+    const kept = Effect.runSync(Effect.result(Effect.gen(() => store.addPost({ ...ADD_POST_DEFAULTS, key, purpose: 'reply', text, at: 2 }))));
     return Result.isFailure(kept) && kept.failure._tag === 'ReplyKindTaken' ? kept.failure.plain : null;
   };
   const answer = add('a', 'x');
@@ -586,8 +588,8 @@ test('reply kinds kept by 0.31.3 to 0.31.8 move whole into a table that allows a
   const { store, db, held } = setUp();
   const pending = 'https://example.invalid/plan';
   take(store, listing('1', { ...event('a'), discordPlan: pending }));
-  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
-  const plan = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will rename it.', at: 2 }));
+  const answer = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
+  const plan = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will rename it.', at: 2 }));
   // As 0.31.8 left it: a kind is an answer or a plan.
   db.run('DROP TABLE comment_reply_kinds');
   db.run(`CREATE TABLE comment_reply_kinds (
@@ -601,7 +603,7 @@ test('reply kinds kept by 0.31.3 to 0.31.8 move whole into a table that allows a
   beforeMigrations(db);
   const reopened = openStore(db, held);
   expect(kinds()).toEqual([{ id: answer, kind: 'answer' }, { id: plan, kind: 'plan' }]);
-  const addendum = run(() => reopened.addPost({ key: 'a', purpose: 'reply', text: `🤖: - For [this plan](${pending}), I propose seconds.`, at: 3 }));
+  const addendum = run(() => reopened.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: `🤖: - For [this plan](${pending}), I propose seconds.`, at: 3 }));
   expect(kinds()).toEqual([{ id: answer, kind: 'answer' }, { id: plan, kind: 'plan' }, { id: addendum, kind: 'addendum' }]);
   // Opening it again changes nothing.
   openStore(db, held);
@@ -611,31 +613,31 @@ test('reply kinds kept by 0.31.3 to 0.31.8 move whole into a table that allows a
 test('a post tried a moment ago is not one to make, until its conversation is sure to show it or the service said it would not', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'x', at: 100 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'x', at: 100 }));
   expect(run(() => store.toPost(100))).toEqual([id]);
   run(() => store.recordPosting({ id, thereBefore: ['p0'], at: 100 }));
   expect([run(() => store.toPost(159)), run(() => store.post({ id, now: 159 })).mayHaveJustLanded]).toEqual([[], true]);
   expect([run(() => store.toPost(160)), run(() => store.post({ id, now: 160 })).mayHaveJustLanded]).toEqual([[id], false]);
   // What was there before its first try stands through every other.
   run(() => store.recordPosting({ id, thereBefore: ['p0', 'p1'], at: 200 }));
-  expect(run(() => store.post({ id, now: 300 })).thereBefore).toEqual(['p0']);
+  expect(run(() => store.post({ id, now: 300 })).thereBefore).toEqual(Option.some(['p0']));
   run(() => store.recordNotPosted(id));
   expect(run(() => store.toPost(201))).toEqual([id]);
-  expect(run(() => store.post({ id, now: 201 })).thereBefore).toBeNull();
+  expect(run(() => store.post({ id, now: 201 })).thereBefore).toEqual(Option.none());
 });
 
 test('a post is recorded once, a refused one is not made, and an acknowledgement is never one to make', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'x', at: 2 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'x', at: 2 }));
   run(() => store.recordPosted({ id, post: 'p1', url: 'u', at: 3 }));
   run(() => store.recordPosted({ id, post: 'p2', url: 'u', at: 4 }));
   expect(run(() => store.post({ id, now: 5 })).posted).toEqual(Option.some({ post: 'p1', url: 'u' }));
   expect([run(() => store.postedHere({ source: 's', post: 'p1' })), run(() => store.postedHere({ source: 's', post: 'p2' })), run(() => store.postedHere({ source: 'another', post: 'p1' }))]).toEqual([true, false, false]);
-  const refused = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- y', at: 6 }));
+  const refused = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- y', at: 6 }));
   run(() => store.recordRefused({ id: refused, why: 'no' }));
-  expect([run(() => store.post({ id: refused, now: 7 })).refused, run(() => store.toPost(1000))]).toEqual(['no', []]);
-  run(() => store.addPost({ key: 'a', purpose: 'acknowledgement', text: 'z', at: 8 }));
+  expect([run(() => store.post({ id: refused, now: 7 })).refused, run(() => store.toPost(1000))]).toEqual([Option.some('no'), []]);
+  run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'acknowledgement', text: 'z', at: 8 }));
   expect(run(() => store.toPost(1000))).toEqual([]);
 });
 
@@ -643,8 +645,8 @@ test('words are kept only while they wait: none in the database, and none in a f
   const { store, db, files } = setUp();
   take(store, listing('1', 'a'));
   const [target] = run(() => store.toDeliver());
-  const delivery = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'the words of a message', at: 2 }));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'the words of a reply', at: 3 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'the words of a message', at: 2 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'the words of a reply', at: 3 }));
   expect(files.size).toBe(3);
   for (const { name } of db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as ReadonlyArray<{ name: string }>) expect(JSON.stringify(db.query(`SELECT * FROM ${name}`).all())).not.toContain('the words of');
   run(() => store.recordTold({ id: delivery.id, at: 4 }));
@@ -652,26 +654,26 @@ test('words are kept only while they wait: none in the database, and none in a f
   expect([...files.keys()]).toEqual([]);
   expect(run(() => store.untold(target!))).toEqual(Option.none());
   // The same words handed over again find what was posted, with nothing kept of them.
-  expect(run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'the words of a reply', at: 6 }))).toBe(id);
+  expect(run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'the words of a reply', at: 6 }))).toBe(id);
   expect([...files.keys()]).toEqual([]);
 });
 
 test("a reply sent back leaves the posts to make, waits for its target's next delivery with its words and why, and its words go once that is told", () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a'));
-  const told = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'm', at: 2 }));
+  const told = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'm', at: 2 }));
   run(() => store.recordTold({ id: told.id, at: 3 }));
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: a draft', at: 4 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: a draft', at: 4 }));
   run(() => store.recordStyle({ id, style: { verdict: 'sent back', reasons: ['too long'] }, at: 5 }));
   expect(run(() => store.toPost(1000))).toEqual([]);
-  expect(run(() => store.post({ id, now: 6 }))).toMatchObject({ text: '', style: { verdict: 'sent back', reasons: ['too long'] }, refused: null });
+  expect(run(() => store.post({ id, now: 6 }))).toMatchObject({ text: '', style: Option.some({ verdict: 'sent back', reasons: ['too long'] }), refused: Option.none() });
   expect(run(() => store.sentBackCount(id))).toBe(1);
   const [target] = run(() => store.toDeliver());
   expect(run(() => store.sentBack(target!))).toMatchObject([{ post: id, event: { key: 'a' }, draft: '🤖: a draft', reasons: ['too long'] }]);
-  const delivery = run(() => store.prepare({ target: A, events: [], sentBack: [id], message: 'sent back', at: 6 }));
+  const delivery = run(() => store.prepare({ queue: Option.none(), target: A, events: [], sentBack: [id], message: 'sent back', at: 6 }));
   expect(run(() => store.sentBack(target!))).toEqual([]);
   // In one delivery, it is in no other.
-  expect(fails(() => store.prepare({ target: A, events: [], sentBack: [id], message: 'again', at: 7 }))).toBe(true);
+  expect(fails(() => store.prepare({ queue: Option.none(), target: A, events: [], sentBack: [id], message: 'again', at: 7 }))).toBe(true);
   run(() => store.recordTold({ id: delivery.id, at: 8 }));
   expect([...files.keys()]).toEqual(['event-a.json']);
   expect(run(() => store.toDeliver())).toEqual([]);
@@ -680,20 +682,20 @@ test("a reply sent back leaves the posts to make, waits for its target's next de
 test('a style refusal leaves the comment unanswered until a reply is posted', () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a'));
-  const passes = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'passes', at: 2 }));
+  const passes = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'passes', at: 2 }));
   run(() => store.recordStyle({ id: passes, style: { verdict: 'passes', reasons: [] }, at: 3 }));
   expect(run(() => store.toPost(1000))).toEqual([passes]);
-  expect(run(() => store.post({ id: passes, now: 4 }))).toMatchObject({ text: 'passes', style: { verdict: 'passes', reasons: [] } });
+  expect(run(() => store.post({ id: passes, now: 4 }))).toMatchObject({ text: 'passes', style: Option.some({ verdict: 'passes', reasons: [] }) });
   expect(run(() => store.isAnswered('a'))).toBe(false);
-  const fails3 = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- fails', at: 5 }));
+  const fails3 = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- fails', at: 5 }));
   run(() => store.recordStyle({ id: fails3, style: { verdict: 'not posted', reasons: ['sent back twice', 'too long'] }, at: 6 }));
-  expect(run(() => store.post({ id: fails3, now: 7 }))).toMatchObject({ refused: 'sent back twice; too long', style: { verdict: 'not posted' } });
+  expect(run(() => store.post({ id: fails3, now: 7 }))).toMatchObject({ refused: Option.some('sent back twice; too long'), style: Option.some({ verdict: 'not posted' }) });
   expect(run(() => store.isAnswered('a'))).toBe(false);
   expect(run(() => store.sentBackCount(fails3))).toBe(0);
   expect([...files.keys()].filter((name) => name.startsWith('post-'))).toEqual([`post-${passes}.md`]);
   // A verdict, once recorded, stands.
   run(() => store.recordStyle({ id: passes, style: { verdict: 'sent back', reasons: ['x'] }, at: 8 }));
-  expect(run(() => store.post({ id: passes, now: 9 })).style).toEqual({ verdict: 'passes', reasons: [] });
+  expect(run(() => store.post({ id: passes, now: 9 })).style).toEqual(Option.some({ verdict: 'passes', reasons: [] }));
   run(() => store.recordPosted({ id: passes, post: 'reply', url: 'u', at: 10 }));
   expect(run(() => store.isAnswered('a'))).toBe(true);
 });
@@ -701,15 +703,15 @@ test('a style refusal leaves the comment unanswered until a reply is posted', ()
 test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the tables every source shares, once', () => {
   const { store, db, held } = setUp();
   const discord = (key: string, post: string, thread: string): SourceEvent => ({ ...event(key, B), post, ref: JSON.stringify({ channel: 'C', message: post, thread }) });
-  run(() => store.take({ source: 'discord', listing: { cursor: '1', events: [discord('starter', 'T1', 'T1'), discord('later', 'M2', 'T1'), discord('older', 'T2', 'T2')].map((e) => ({ event: e, before: false, conversation: e.post })), settles: [], threads: [], watched: [], notes: [] }, classify: queued, at: 1 }));
+  run(() => store.take({ source: 'discord', listing: { cursor: '1', events: [discord('starter', 'T1', 'T1'), discord('later', 'M2', 'T1'), discord('older', 'T2', 'T2')].map((e) => ({ event: e, before: false, reopens: false, conversation: e.post })), settles: [], threads: [], watched: [], notes: [] }, pickup: Option.none(), classify: queued, tag: Option.none(), at: 1 }));
   const posted = (key: string, text: string, post: string) => {
-    const id = run(() => store.addPost({ key, purpose: 'reply', text, at: 2 }));
+    const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key, purpose: 'reply', text, at: 2 }));
     run(() => store.recordPosted({ id, post, url: `https://example.invalid/${post}`, at: 3 }));
     return id;
   };
   const first = posted('starter', '🤖: - The starter answer.', 'R1');
   const second = posted('later', '🤖: - The later answer.', 'R2');
-  const draft = run(() => store.addPost({ key: 'older', purpose: 'reply', text: '🤖: - A draft with a long title.', at: 2 }));
+  const draft = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'older', purpose: 'reply', text: '🤖: - A draft with a long title.', at: 2 }));
   // As 0.31.3 left them: the bot renamed T1 once, T2 still has its starter name, one title is pending and one was too long.
   const legacy = (thread: string, name: string) => keyOf({ of: thread, id: name });
   for (const table of ['comment_title_overflows', 'comment_conversation_titles', 'comment_title_suggestions', 'comment_titles_given']) db.run(`DROP TABLE ${table}`);
@@ -752,7 +754,7 @@ test('titles kept in the Discord tables of 0.29.2 to 0.31.3 move whole into the 
     source: 'discord', ref: JSON.stringify({ channel: 'C', message: 'M2', thread: 'T1' }), target: B, post: 'R2', claim: false, suggestion: 'Read time',
     maybeFound: Option.some({ conversation: 'T1', titleKey: titleKey({ conversation: 'T1', title: 'Reply timing' }) }),
   }));
-  expect(run(() => reopened.post({ id: draft, now: 5 }))).toMatchObject({ overlongTitleWords: 5 });
+  expect(run(() => reopened.post({ id: draft, now: 5 }))).toMatchObject({ overlongTitleWords: Option.some(5) });
   // Opening it again changes nothing.
   openStore(db, held);
   expect(all('SELECT id FROM comment_title_suggestions ORDER BY rowid')).toEqual([{ id: 'renamed-once' }, { id: 'still-pending' }]);
@@ -784,8 +786,8 @@ const VERIFIED = {
 const approvedPlan = () => {
   const up = setUp();
   const approval: SourceEvent = { ...event('p', PROJECT), kind: 'plan approved' };
-  run(() => up.store.take({ source: 'discord', listing: listing('1', approval), classify: queued, at: APPROVED_AT }));
-  const delivery = run(() => up.store.prepare({ target: PROJECT, events: ['p'], sentBack: [], message: 'the approval', at: APPROVED_AT }));
+  run(() => up.store.take({ source: 'discord', listing: listing('1', approval), pickup: Option.none(), classify: queued, tag: Option.none(), at: APPROVED_AT }));
+  const delivery = run(() => up.store.prepare({ queue: Option.none(), target: PROJECT, events: ['p'], sentBack: [], message: 'the approval', at: APPROVED_AT }));
   run(() => up.store.recordTold({ id: delivery.id, at: APPROVED_AT }));
   return up;
 };
@@ -824,11 +826,11 @@ test.each([
   const at = CLAIM_AT + HOUR;
   if (draft.progress) Option.getOrThrow(run(() => store.askForProgress({ key: 'p', now: at })));
   const first = idOf(report(store, { ...draft, statedModel: Option.none() }, at + 1));
-  expect(run(() => store.post({ id: first, now: at + 1 }))).toMatchObject({ missingModel: true, fixed: null });
+  expect(run(() => store.post({ id: first, now: at + 1 }))).toMatchObject({ missingModel: true, fixed: Option.none() });
   run(() => store.recordStyle({ id: first, style: { verdict: 'sent back', reasons: ['no model'] }, at: at + 2 }));
   const corrected = idOf(report(store, { ...draft, statedModel: Option.some('gpt-6.3-astra') }, at + 3));
   expect(corrected).not.toBe(first);
-  expect(run(() => store.post({ id: corrected, now: at + 3 }))).toMatchObject({ missingModel: false, fixed: null });
+  expect(run(() => store.post({ id: corrected, now: at + 3 }))).toMatchObject({ missingModel: false, fixed: Option.none() });
   expect(run(() => store.toPost(at + 3))).toEqual([corrected]);
 });
 
@@ -852,7 +854,7 @@ test("a plan's check-in is asked for an hour after its worker turn starts, then 
   // The parent's bullets are the hour's check-in, under its line, and a request answered is no delivery to tell any more.
   const reportedAt = CLAIM_AT + HOUR + 100;
   const update = idOf(report(store, workerIs('running', { progress: UPDATE }), reportedAt));
-  expect(run(() => store.post({ id: update, now: reportedAt }))).toMatchObject({ purpose: 'progress', text: `🤖: 1 hour check-in:\n${UPDATE}`, refused: null, fixed: null, timed: true });
+  expect(run(() => store.post({ id: update, now: reportedAt }))).toMatchObject({ purpose: 'progress', text: `🤖: 1 hour check-in:\n${UPDATE}`, refused: Option.none(), fixed: Option.none(), timed: true });
   expect([run(() => store.toDeliver()), files.has(`delivery-${asked.delivery}.md`)]).toEqual([[], false]);
   // Sent again, the same words give the same check-in, and other words none.
   expect(report(store, workerIs('running', { progress: UPDATE }), reportedAt + 1)).toEqual({ id: update });
@@ -909,8 +911,8 @@ test('the Done ends the check-ins: none is asked for, kept or posted after it, o
   expect(report(store, workerIs('running', { run: 'run-2' }), ended + 1)).toEqual({ refused: 'this attempt already ended' });
   expect(report(store, workerIs('completed', { blocked: BLOCKED }), ended + 1)).toEqual({ refused: 'this plan has its Done already' });
   // The check-in not posted when the work ended never is; the one posted before it stays posted.
-  expect(run(() => store.post({ id: fallback, now: ended + 1 })).refused).toBe('the worker turn ended before this check-in was posted');
-  expect(run(() => store.post({ id: posted, now: ended + 1 }))).toMatchObject({ refused: null, posted: Option.some({ post: 'update', url: 'https://example.invalid/update' }) });
+  expect(run(() => store.post({ id: fallback, now: ended + 1 })).refused).toEqual(Option.some('the worker turn ended before this check-in was posted'));
+  expect(run(() => store.post({ id: posted, now: ended + 1 }))).toMatchObject({ refused: Option.none(), posted: Option.some({ post: 'update', url: 'https://example.invalid/update' }) });
   expect(run(() => store.toPost(ended + 10 * HOUR))).toEqual([done]);
   expect(run(() => store.toDeliver())).toEqual([]);
 });
@@ -926,10 +928,10 @@ test("a Blocked post ends the worker's turn and is no Done; a later run in the s
   const blockedAt = askedAt + 1 + HOUR + 10;
   const blocked = idOf(report(store, workerIs('completed', { blocked: BLOCKED }), blockedAt));
   expect(run(() => store.post({ id: blocked, now: blockedAt }))).toMatchObject({
-    purpose: 'progress', text: `🤖: **Blocked**\n${BLOCKED}\n${ANSWER_LINE}`, refused: null, fixed: null, timed: true,
+    purpose: 'progress', text: `🤖: **Blocked**\n${BLOCKED}\n${ANSWER_LINE}`, refused: Option.none(), fixed: Option.none(), timed: true,
   });
   // The check-in not posted when the turn ended never is; the Blocked post is, and the request open then is closed.
-  expect(run(() => store.post({ id: unposted, now: blockedAt })).refused).toBe('the worker turn ended before this check-in was posted');
+  expect(run(() => store.post({ id: unposted, now: blockedAt })).refused).toEqual(Option.some('the worker turn ended before this check-in was posted'));
   expect(run(() => store.toPost(blockedAt))).toEqual([blocked]);
   expect(run(() => store.toDeliver())).toEqual([]);
   expect(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: blockedAt + WINDOW }))).toEqual(Option.none());
@@ -968,7 +970,7 @@ test('a Blocked report needs the Claim, and each Blocked post, as each check-in,
   run(() => store.recordStyle({ id: draft, style: { verdict: 'sent back', reasons: ['Bullet 2: rewrite this fragment as a complete sentence'] }, at: CLAIM_AT + 11 }));
   expect(run(() => store.sentBackCount(draft))).toBe(1);
   const [target] = run(() => store.toDeliver());
-  expect(run(() => store.sentBack(target!))).toMatchObject([{ post: draft, update: 'blocked', reasons: ['Bullet 2: rewrite this fragment as a complete sentence'] }]);
+  expect(run(() => store.sentBack(target!))).toMatchObject([{ post: draft, update: Option.some('blocked'), reasons: ['Bullet 2: rewrite this fragment as a complete sentence'] }]);
   // The same words again are that draft; a redraft stands for the same turn in its place, and counts its send back.
   expect(report(store, workerIs('completed', { blocked: BLOCKED }), CLAIM_AT + 12)).toEqual({ id: draft });
   const words = BLOCKED.replace('The date format is yours to choose', 'You choose the date format');
@@ -1013,12 +1015,12 @@ test('a check-in Check style sends back is redrafted for its hour, and the next 
   run(() => store.recordStyle({ id: draft, style: { verdict: 'sent back', reasons: ['Bullet 1: rewrite this fragment as a complete sentence'] }, at: CLAIM_AT + HOUR + 13 }));
   expect(run(() => store.sentBackCount(draft))).toBe(1);
   const [target] = run(() => store.toDeliver());
-  expect(run(() => store.sentBack(target!))).toMatchObject([{ post: draft, update: 'check-in', reasons: ['Bullet 1: rewrite this fragment as a complete sentence'] }]);
+  expect(run(() => store.sentBack(target!))).toMatchObject([{ post: draft, update: Option.some('check-in'), reasons: ['Bullet 1: rewrite this fragment as a complete sentence'] }]);
   // The parent answered in time, so no check-in says it gave no update; its redraft stands for the same hour.
   expect(dueAt(store, CLAIM_AT + HOUR + WINDOW)).toEqual([]);
   const words = '- Done: I added the progress table, and its tests pass.\n- Remaining: CI is running on the branch now.';
   const redraft = idOf(report(store, workerIs('running', { progress: words }), CLAIM_AT + HOUR + 20));
-  expect(run(() => store.post({ id: redraft, now: CLAIM_AT + HOUR + 20 }))).toMatchObject({ text: `🤖: 1 hour check-in:\n${words}`, refused: null });
+  expect(run(() => store.post({ id: redraft, now: CLAIM_AT + HOUR + 20 }))).toMatchObject({ text: `🤖: 1 hour check-in:\n${words}`, refused: Option.none() });
   expect(report(store, workerIs('running', { progress: words }), CLAIM_AT + HOUR + 21)).toEqual({ id: redraft });
   expect(run(() => store.sentBackCount(redraft))).toBe(1);
   run(() => store.recordStyle({ id: redraft, style: { verdict: 'passes', reasons: [] }, at: CLAIM_AT + HOUR + 22 }));
@@ -1032,10 +1034,10 @@ test('a check-in Check style sends back is redrafted for its hour, and the next 
 test('the start message and a check-in for a parent that gave no update are the watch’s own words: neither judged nor timed', () => {
   const { store } = approvedPlan();
   const start = idOf(report(store, workerIs('running'), CLAIM_AT));
-  expect(run(() => store.post({ id: start, now: CLAIM_AT }))).toMatchObject({ fixed: 'fixed start message', timed: false });
+  expect(run(() => store.post({ id: start, now: CLAIM_AT }))).toMatchObject({ fixed: Option.some('fixed start message'), timed: false });
   run(() => store.askForProgress({ key: 'p', now: CLAIM_AT + HOUR }));
   const none = Option.getOrThrow(run(() => store.fallBackProgress({ key: 'p', tag: 'clanker', now: CLAIM_AT + HOUR + WINDOW })));
-  expect(run(() => store.post({ id: none, now: CLAIM_AT + HOUR + WINDOW }))).toMatchObject({ fixed: 'fixed check-in for a parent that gave no update', timed: false });
+  expect(run(() => store.post({ id: none, now: CLAIM_AT + HOUR + WINDOW }))).toMatchObject({ fixed: Option.some('fixed check-in for a parent that gave no update'), timed: false });
   expect(run(() => store.replyTiming({ id: none, at: CLAIM_AT + HOUR + WINDOW + 1 }))).toEqual(Option.none());
 });
 
@@ -1071,9 +1073,9 @@ const postsAsBefore = (db: Database) => {
 test.each([{ enforced: false }, { enforced: true }])('posts kept by 0.31.14 move whole into a table that allows an update on a plan’s work, with its index, view and trigger, once (foreign keys enforced: $enforced)', ({ enforced }) => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a'));
-  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
+  const answer = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
   run(() => store.recordStyle({ id: answer, style: { verdict: 'passes', reasons: [] }, at: 3 }));
-  const start = run(() => store.addPost({ key: 'a', purpose: 'acknowledgement', text: 'started', at: 4 }));
+  const start = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'acknowledgement', text: 'started', at: 4 }));
   postsAsBefore(db);
   const keepUpdate = () => db.query("INSERT INTO comment_posts (id, key, purpose, added_at) VALUES ('u', 'a', 'progress', 5)").run();
   expect(keepUpdate).toThrow('CHECK constraint failed');
@@ -1107,7 +1109,7 @@ const commentsAsBefore = (db: Database) => {
 test.each([{ enforced: false }, { enforced: true }])('comments kept by 0.31.35 move whole into a table that allows a comment in a settled discussion, with its indexes and view, once (foreign keys enforced: $enforced)', ({ enforced }) => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a', 'b'));
-  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
+  const answer = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'an answer', at: 2 }));
   commentsAsBefore(db);
   const keepSettled = () => db.query("INSERT INTO comments (key, source, found, kind, post, target_key, target, ref, url, found_at) VALUES ('c', 's', 'settled', 'comment', 'p', 't', '{}', '{}', 'u', 3)").run();
   expect(keepSettled).toThrow('CHECK constraint failed');
@@ -1127,19 +1129,19 @@ test.each([{ enforced: false }, { enforced: true }])('comments kept by 0.31.35 m
 test('a delivered comment stays due through silence and restart, and a late answer cancels a prepared reminder', () => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a'));
-  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'original', at: 1 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'original', at: 1 }));
   run(() => store.recordTold({ id: original.id, at: 2 }));
   const pending = (now: number) => run(() => store.remindersDue(now, [source]));
   expect(pending(601)).toEqual([]);
-  expect(run(() => store.remindersDue(602, [{ id: 'other' }]))).toEqual([]);
+  expect(run(() => store.remindersDue(602, [{ id: 'other', acceptsReminder: defaultAcceptsReminder }]))).toEqual([]);
   const ids = new Set([original.id]);
   for (let index = 1; index <= 5; index++) {
     const now = 2 + index * 600;
     expect(pending(now)).toEqual(['a']);
-    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', sources: [source], now })));
+    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', tag: Option.none(), sources: [source], now })));
     expect(ids.has(prompt.delivery)).toBeFalse();
     ids.add(prompt.delivery);
-    expect(run(() => store.remind({ key: 'a', sources: [source], now }))).toEqual(Option.none());
+    expect(run(() => store.remind({ key: 'a', tag: Option.none(), sources: [source], now }))).toEqual(Option.none());
     expect(pending(now + 1200)).toEqual([]);
     const reopened = openStore(db, held);
     const before = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
@@ -1150,7 +1152,7 @@ test('a delivered comment stays due through silence and restart, and a late answ
     expect(notices).toHaveLength(index === 4 ? 1 : 0);
     if (index === 4) {
       const id = notices[0]!;
-      expect(run(() => reopened.post({ id, now }))).toMatchObject({ purpose: 'delay', timed: false, fixed: 'missing reply notice' });
+      expect(run(() => reopened.post({ id, now }))).toMatchObject({ purpose: 'delay', timed: false, fixed: Option.some('missing reply notice') });
       run(() => reopened.recordPosted({ id, post: 'notice', url: 'link', at: now }));
       expect(run(() => reopened.isAnswered('a'))).toBeFalse();
       expect(run(() => reopened.unansweredComments('s'))).toHaveLength(1);
@@ -1161,7 +1163,7 @@ test('a delivered comment stays due through silence and restart, and a late answ
       run(() => reopened.recordTold({ id: before.id, at: now }));
       continue;
     }
-    const id = run(() => reopened.addPost({ key: 'a', purpose: 'reply', text: 'Here it is.', at: now + 1 }));
+    const id = run(() => reopened.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'Here it is.', at: now + 1 }));
     expect(run(() => reopened.cancelObsoleteReminder({ id: before.id, now, sources: [source] }))).toBeTrue();
     expect(run(() => reopened.untold(prompt.target))).toEqual(Option.none());
     run(() => reopened.recordPosted({ id, post: 'answer', url: 'link', at: now + 2 }));
@@ -1172,12 +1174,12 @@ test('a delivered comment stays due through silence and restart, and a late answ
 test('a legacy receipt with no retained request keeps retrying privately across restarts', () => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a'));
-  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'question', at: 1 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'question', at: 1 }));
   run(() => store.recordTold({ id: original.id, at: 2 }));
   held.remove('event-a.json');
   for (const now of [602, 1202, 1802, 2402, 3002]) {
     const reopened = openStore(db, held);
-    const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', sources: [source], now })));
+    const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', tag: Option.none(), sources: [source], now })));
     expect(Option.getOrThrow(run(() => reopened.untold(prompt.target))).message).toContain(original.id);
     run(() => reopened.recordTold({ id: prompt.delivery, at: now }));
     expect(run(() => reopened.toPost(now))).toEqual([]);
@@ -1188,9 +1190,9 @@ test('a legacy receipt with no retained request keeps retrying privately across 
 test('cancelled prompts do not count towards a notice and an answer overtaking the notice cancels it', () => {
   const { store, files } = setUp();
   take(store, listing('1', 'a', 'b'));
-  const original = run(() => store.prepare({ target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 1 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 1 }));
   run(() => store.recordTold({ id: original.id, at: 2 }));
-  const ask = (now: number) => Option.getOrThrow(run(() => store.remind({ key: 'a', sources: [source], now })));
+  const ask = (now: number) => Option.getOrThrow(run(() => store.remind({ key: 'a', tag: Option.none(), sources: [source], now })));
   const stale = ask(602);
   expect(run(() => store.cancelObsoleteReminder({ id: stale.delivery, now: 603, sources: [] }))).toBeTrue();
   for (const now of [604, 1204, 1804]) {
@@ -1202,7 +1204,7 @@ test('cancelled prompts do not count towards a notice and an answer overtaking t
   ask(2404);
   const [notice] = run(() => store.toPost(2404));
   expect(notice).toBeDefined();
-  const reply = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'answered', at: 2405 }));
+  const reply = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'answered', at: 2405 }));
   run(() => store.recordPosted({ id: reply, post: 'answer', url: 'link', at: 2406 }));
   expect(run(() => store.toPost(2407))).toEqual([]);
   expect(files.has('event-a.json')).toBeFalse();
@@ -1211,9 +1213,9 @@ test('cancelled prompts do not count towards a notice and an answer overtaking t
 
 test('a fresh worker report resets unanswered reminders without repeating the start or completing the plan', () => {
   const { store, db } = approvedPlan();
-  const sources = [{ id: 'discord' }];
+  const sources = [{ id: 'discord', acceptsReminder: defaultAcceptsReminder }];
   const remind = (now: number) => {
-    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'p', now, sources })));
+    const prompt = Option.getOrThrow(run(() => store.remind({ key: 'p', tag: Option.none(), now, sources })));
     const pending = Option.getOrThrow(run(() => store.untold(prompt.target)));
     expect(pending.message).toContain('> the words of p');
     run(() => store.recordTold({ id: pending.id, at: now }));
@@ -1238,20 +1240,20 @@ test('a fresh worker report resets unanswered reminders without repeating the st
 test('a live answer can stop a legacy reminder until a draft for that key needs correction', () => {
   const { store } = setUp();
   take(store, listing('1', 'a', 'b', 'c'));
-  const original = run(() => store.prepare({ target: A, events: ['a', 'b', 'c'], sentBack: [], message: 'questions', at: 1 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a', 'b', 'c'], sentBack: [], message: 'questions', at: 1 }));
   const sources = [{ id: source.id, acceptsReminder: (event: ReminderEvent) => !event.legacyComment }];
   expect(run(() => store.cancelObsoleteReminder({ id: original.id, now: 2, sources }))).toBeFalse();
   run(() => store.recordTold({ id: original.id, at: 3 }));
   expect(run(() => store.remindersDue(603, sources))).toEqual([]);
-  expect(run(() => store.remind({ key: 'a', now: 603, sources }))).toEqual(Option.none());
-  const queued = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 603, sources: [source] })));
+  expect(run(() => store.remind({ key: 'a', tag: Option.none(), now: 603, sources }))).toEqual(Option.none());
+  const queued = Option.getOrThrow(run(() => store.remind({ key: 'a', tag: Option.none(), now: 603, sources: [source] })));
   expect(run(() => store.cancelObsoleteReminder({ id: queued.delivery, now: 604, sources }))).toBeTrue();
 
-  const draft = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fragment', at: 605 }));
+  const draft = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'fragment', at: 605 }));
   run(() => store.recordStyle({ id: draft, style: { verdict: 'not posted', reasons: ['rewrite'] }, at: 606 }));
   run(() => store.dispatch.refuseDraft({ key: 'b', delivery: original.id, reason: 'empty', at: 607 }));
   expect(run(() => store.remindersDue(1206, sources))).toEqual(['b', 'a']);
-  const redraft = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 1206, sources })));
+  const redraft = Option.getOrThrow(run(() => store.remind({ key: 'a', tag: Option.none(), now: 1206, sources })));
   expect(run(() => store.cancelObsoleteReminder({ id: redraft.delivery, now: 1207, sources }))).toBeFalse();
 });
 
@@ -1268,12 +1270,12 @@ test.each([
   const { store } = setUp();
   const together = newer === 'together' ? ['a', 'b'] : ['a'];
   take(store, listing('1', ...together));
-  const original = run(() => store.prepare({ target: A, events: together, sentBack: [], message: 'question', at: 1 }));
-  if (tracked) run(() => store.recordDispatch({ id: original.id, at: 2 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: together, sentBack: [], message: 'question', at: 1 }));
+  if (tracked) run(() => store.recordDispatch({ id: original.id, at: 2, exclusive: false }));
   run(() => store.recordTold({ id: original.id, at: 2 }));
   if (newer === 'prepared' || newer === 'told') {
     take(store, listing('2', 'b'), 3);
-    const later = run(() => store.prepare({ target: A, events: ['b'], sentBack: [], message: 'answer', at: 3 }));
+    const later = run(() => store.prepare({ queue: Option.none(), target: A, events: ['b'], sentBack: [], message: 'answer', at: 3 }));
     if (newer === 'told') run(() => store.recordTold({ id: later.id, at: 4 }));
   }
   expect(run(() => store.remindersDue(1000, answeredIn('b')))).toEqual([...due]);
@@ -1282,11 +1284,11 @@ test.each([
 test('a reminder of a legacy comment is cancelled once a newer request in its conversation is told', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'));
-  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'question', at: 1 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'question', at: 1 }));
   run(() => store.recordTold({ id: original.id, at: 2 }));
   take(store, listing('2', 'b'), 3);
-  const reminder = Option.getOrThrow(run(() => store.remind({ key: 'a', now: 602, sources: answeredIn('b') })));
-  const later = run(() => store.prepare({ target: A, events: ['b'], sentBack: [], message: 'answer', at: 603 }));
+  const reminder = Option.getOrThrow(run(() => store.remind({ key: 'a', tag: Option.none(), now: 602, sources: answeredIn('b') })));
+  const later = run(() => store.prepare({ queue: Option.none(), target: A, events: ['b'], sentBack: [], message: 'answer', at: 603 }));
   run(() => store.recordTold({ id: later.id, at: 604 }));
   expect(run(() => store.cancelObsoleteReminder({ id: reminder.delivery, now: 605, sources: answeredIn('b') }))).toBeTrue();
 });
@@ -1294,17 +1296,17 @@ test('a reminder of a legacy comment is cancelled once a newer request in its co
 test('old final style refusals recover with reasons and no held files, but withdrawn work stays closed', () => {
   const { store, db, held } = setUp();
   take(store, listing('1', 'a', 'b'));
-  const original = run(() => store.prepare({ target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 2 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a', 'b'], sentBack: [], message: 'both', at: 2 }));
   run(() => store.withdraw({ id: original.id, keys: ['b'], whole: false, at: 3 }));
   run(() => store.recordTold({ id: original.id, at: 4 }));
   expect(held.has('event-b.json')).toBeFalse();
   held.remove('event-a.json'); // Simulate a request delivered by a version that discarded its text.
-  const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'fragment', at: 5 }));
+  const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'fragment', at: 5 }));
   run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['write a full sentence'] }, at: 8 }));
   const reopened = openStore(db, held);
   expect(run(() => reopened.remindersDue(607, [source]))).toEqual([]);
   expect(run(() => reopened.remindersDue(608, [source]))).toEqual(['a']);
-  const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', sources: [source], now: 608 })));
+  const prompt = Option.getOrThrow(run(() => reopened.remind({ key: 'a', tag: Option.none(), sources: [source], now: 608 })));
   const delivery = Option.getOrThrow(run(() => reopened.untold(prompt.target)));
   expect(delivery.message).toContain('write a full sentence');
   expect(delivery.message).toContain(event('a').url);
@@ -1313,11 +1315,11 @@ test('old final style refusals recover with reasons and no held files, but withd
 test('style returns follow the newest draft of each reply kind, even when corrections race preparation', () => {
   const { store, files, db, held } = setUp();
   take(store, listing('1', 'a'));
-  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'ask', at: 2 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'ask', at: 2 }));
   run(() => store.recordTold({ id: original.id, at: 3 }));
   const target = targetKey(A);
   const fail = (text: string) => {
-    const id = run(() => store.addPost({ key: 'a', purpose: 'reply', text, at: 4 }));
+    const id = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text, at: 4 }));
     run(() => store.recordStyle({ id, style: { verdict: 'sent back', reasons: ['rewrite'] }, at: 5 }));
     return id;
   };
@@ -1325,14 +1327,14 @@ test('style returns follow the newest draft of each reply kind, even when correc
   const plan = fail('🤖: **Plan**\n- Rename it.');
   const next = fail('🤖: - Second draft.');
   expect(run(() => store.sentBack(target)).map((s) => s.post)).toEqual([plan, next]);
-  expect(fails(() => store.prepare({ target: A, events: [], sentBack: [first], message: 'obsolete', at: 6 }))).toBe(true);
-  const prepared = run(() => store.prepare({ target: A, events: [], sentBack: [plan], message: 'redraft the plan', at: 7 }));
-  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: - It works.', at: 8 }));
+  expect(fails(() => store.prepare({ queue: Option.none(), target: A, events: [], sentBack: [first], message: 'obsolete', at: 6 }))).toBe(true);
+  const prepared = run(() => store.prepare({ queue: Option.none(), target: A, events: [], sentBack: [plan], message: 'redraft the plan', at: 7 }));
+  const answer = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: - It works.', at: 8 }));
   expect(run(() => store.sentBack(target))).toEqual([]);
   run(() => store.recordPosted({ id: answer, post: 'answer', url: 'url', at: 9 }));
   const restarted = openStore(db, held);
   expect(Option.getOrThrow(run(() => restarted.untold(target)))).toEqual(prepared);
-  expect(run(() => restarted.sentBack(target, prepared.id))).toMatchObject([{ post: plan, draft: '🤖: **Plan**\n- Rename it.' }]);
+  expect(run(() => restarted.sentBack(target, Option.some(prepared.id)))).toMatchObject([{ post: plan, draft: '🤖: **Plan**\n- Rename it.' }]);
   run(() => restarted.recordTold({ id: prepared.id, at: 10 }));
   expect(run(() => restarted.toDeliver())).toEqual([]);
   expect([...files.keys()]).toEqual([]);
@@ -1365,17 +1367,50 @@ test('superseded check-ins and a Blocked draft from a previous worker turn never
 test('a posted answer does not hide a separate plan still awaiting correction', () => {
   const { store } = setUp();
   take(store, listing('1', 'a'));
-  const original = run(() => store.prepare({ target: A, events: ['a'], sentBack: [], message: 'both', at: 2 }));
+  const original = run(() => store.prepare({ queue: Option.none(), target: A, events: ['a'], sentBack: [], message: 'both', at: 2 }));
   run(() => store.recordTold({ id: original.id, at: 3 }));
-  const answer = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '- I checked it.', at: 4 }));
+  const answer = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '- I checked it.', at: 4 }));
   run(() => store.recordPosted({ id: answer, post: 'answer', url: 'link', at: 5 }));
-  const plan = run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change it.', at: 6 }));
+  const plan = run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change it.', at: 6 }));
   run(() => store.recordStyle({ id: plan, style: { verdict: 'sent back', reasons: ['include a link'] }, at: 7 }));
   expect(run(() => store.remindersDue(900, [source]))).toEqual([]);
-  const back = run(() => store.prepare({ target: A, events: [], sentBack: [plan], message: 'redraft', at: 901 }));
+  const back = run(() => store.prepare({ queue: Option.none(), target: A, events: [], sentBack: [plan], message: 'redraft', at: 901 }));
   run(() => store.recordTold({ id: back.id, at: 902 }));
-  const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', sources: [source], now: 1502 })));
+  const prompt = Option.getOrThrow(run(() => store.remind({ key: 'a', tag: Option.none(), sources: [source], now: 1502 })));
   expect(Option.getOrThrow(run(() => store.untold(prompt.target))).message).toContain('Correct the plan');
-  run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change the title.', at: 1503 }));
+  run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change the title.', at: 1503 }));
   expect(run(() => store.cancelObsoleteReminder({ id: prompt.delivery, now: 1504, sources: [source] }))).toBeTrue();
+});
+
+test('heldFolderOption, unansweredOrders, and decidedPlan handle present and absent values cleanly', () => {
+  const { held, store } = setUp();
+  expect(heldFolderOption(held)).toEqual(Option.none());
+  expect(heldFolderOption(heldIn('/tmp/comment-watch-held'))).toEqual(Option.some('/tmp/comment-watch-held'));
+
+  const posts = [
+    { post: 'p1', role: 'order' as const, text: '@clanker old request', reactions: [] },
+    { post: 'p2', role: 'agent' as const, text: '🤖: - Answered.', reactions: [] },
+    { post: 'p3', role: 'order' as const, text: '@clanker follow-up question', reactions: [] },
+    { post: 'p4', role: 'agent' as const, text: '🤖: 👀', reactions: [] },
+    { post: 'p5', role: 'order' as const, text: '@clanker APPROVED', reactions: [] },
+    { post: 'p6', role: 'order' as const, text: '@clanker second follow-up', reactions: [] },
+  ];
+  expect([...unansweredOrders(posts, 'clanker')].sort()).toEqual(['p3', 'p6']);
+  expect(posts.map((p) => p.post)).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+
+  expect(decidedPlan({ source: 'discord', ref: JSON.stringify({ channel: 'c', message: 'm' }) }))
+    .toEqual(Option.some(JSON.stringify({ channel: 'c', message: 'm' })));
+  expect(decidedPlan({ source: 'slack', ref: JSON.stringify({ team: 't', channel: 'c', message: 'm' }) }))
+    .toEqual(Option.some(JSON.stringify({ team: 't', channel: 'c', plan: 'm' })));
+  expect(decidedPlan({ source: 'slack', ref: JSON.stringify({ team: 't', channel: 'c', message: 'm', plan: 'p' }) }))
+    .toEqual(Option.some(JSON.stringify({ team: 't', channel: 'c', plan: 'p' })));
+  expect(decidedPlan({ source: 'slack', ref: JSON.stringify({ team: 't', channel: 'c' }) })).toEqual(Option.none());
+  expect(decidedPlan({ source: 'github', ref: JSON.stringify({ channel: 'c', message: 'm' }) })).toEqual(Option.none());
+
+  expect(run(() => store.settlements.isResolvedSince('missing'))).toBe(false);
+  expect(run(() => store.settlements.nextResume(0))).toEqual(Option.none());
+  expect(run(() => store.settlements.noticeOf({ key: 'missing', notice: 'resolving' }))).toEqual({
+    maybeTried: Option.none(), maybePosted: Option.none(), maybeRefused: Option.none(),
+  });
+  expect(Result.isFailure(Effect.runSync(Effect.result(Effect.gen(() => store.images.reserve('post-id', '0123456789abcdef01234567', [])))))).toBe(true);
 });

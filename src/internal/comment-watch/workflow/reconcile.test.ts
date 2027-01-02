@@ -6,7 +6,7 @@ import type { IHeld } from '../held';
 import { targetKey } from '../key';
 import { PROGRESS_EVERY_SECONDS } from '../progress';
 import { ACKNOWLEDGEMENT, EYES_REPLY } from '../protocol';
-import { Refused, type ICommentSource, type SettleSignal, type SourceEvent, type ThreadPost, type ThreadSnapshot } from '../source/interface';
+import { Refused, SOURCE_DEFAULTS, THREAD_POST_DEFAULTS, type ICommentSource, type SettleSignal, type SourceEvent, type ThreadPost, type ThreadSnapshot } from '../source/interface';
 import { keptOpen } from '../source/kept-open';
 import { untitled } from '../source/untitled';
 import { emptyDatabase, openStore } from '../fakes/opened-store.test';
@@ -22,10 +22,10 @@ const comment: SourceEvent = {
 const approval: SourceEvent = { ...comment, key: 'approval', kind: 'plan approved', post: 'vote', text: '**Plan**\n- Fix it.' };
 const complete: SettleSignal = { key: 'complete', discussion: 'thread', conversation: 'thread', ref: '{"read":1}', target, url: 'https://example.invalid', said: 'clanker COMPLETE' };
 
-const post = (id: string, text: string, more: Partial<ThreadPost> = {}): ThreadPost => ({ post: id, text, url: `https://example.invalid/${id}`, author: 'someone', mine: false, ...more });
+const post = (id: string, text: string, more: Partial<ThreadPost> = {}): ThreadPost => ({ ...THREAD_POST_DEFAULTS, post: id, text, url: `https://example.invalid/${id}`, author: 'someone', mine: false, ...more });
 const bots = (id: string, words: string): ThreadPost => post(id, `🤖: ${words}`, { mine: true, author: 'the bot' });
 const asked = post('asked', 'clanker why?');
-const plan: ThreadPost = { ...bots('plan', '**Plan**\n- Fix it.'), approvalKey: 'approval' };
+const plan: ThreadPost = { ...bots('plan', '**Plan**\n- Fix it.'), approvalKey: Option.some('approval') };
 const started = bots('started', ACKNOWLEDGEMENT);
 const checkIn = bots('hour', '1 hour check-in:\n- Done: a part.\n- Remaining: the rest.');
 const thread = (posts: ReadonlyArray<ThreadPost>, closed = false): ThreadSnapshot => ({ discussion: 'thread', conversation: 'thread', ref: '{"read":2}', posts, closed });
@@ -53,7 +53,8 @@ test.each<{ name: string; posts: ReadonlyArray<ThreadPost>; request: ThreadReque
   { name: 'an approved plan that is done', posts: [plan, started, checkIn, bots('done', '- Done in a commit.')], request: request(approval, { checkInsStopped: true }), tasks: [] },
   { name: 'an approval withdrawn before it was sent', posts: [plan], request: request(approval, { handedOver: 'never sent' }), tasks: ['delivery'] },
   { name: 'an approval withdrawn after it was sent', posts: [plan], request: request(approval, { handedOver: 'withdrawn' }), tasks: ['report'] },
-  { name: 'an approval of a plan another approval stands for now', posts: [{ ...plan, approvalKey: 'another' }], request: request(approval), tasks: [] },
+  { name: 'an approval of a plan another approval stands for now', posts: [{ ...plan, approvalKey: Option.some('another') }], request: request(approval), tasks: [] },
+  { name: 'an approval of a plan without an approval key', posts: [bots('plan', '**Plan**\n- Fix it.')], request: request(approval), tasks: [] },
 ])('$name still needs: $tasks', ({ posts, request, settled = false, closed = false, tasks }) => {
   expect<ReadonlyArray<MissingTask['task']>>(missingTasks({ thread: thread(posts, closed), settled, requests: [request] }).map(({ task }) => task)).toEqual(tasks);
 });
@@ -63,7 +64,7 @@ const TOLD_AT = 3;
 const NOW = 100;
 
 /** A store with `event` found in the thread, and polls of that thread as `posts` have it. */
-const setUp = ({ event, authorize, harness = 't3' }: { readonly event: SourceEvent; readonly authorize?: ICommentSource['authorize']; readonly harness?: 't3' | 'custom' }) => {
+const setUp = ({ event, authorize = Option.none(), harness = 't3' }: { readonly event: SourceEvent; readonly authorize?: ICommentSource['authorize']; readonly harness?: 't3' | 'custom' }) => {
   const files = new Map<string, string>();
   const held: IHeld = {
     has: (name) => files.has(name),
@@ -72,24 +73,24 @@ const setUp = ({ event, authorize, harness = 't3' }: { readonly event: SourceEve
   const experiment = harness === 't3' ? t3Only : new DispatchExperiment({ flags: { *variant() { return harness; } }, variants: new Set(['t3', harness]) });
   const store = openStore(emptyDatabase(), held, experiment);
   const source: ICommentSource = {
-    ...untitled, ...keptOpen, settings: [], id: 'slack', maxPostBytes: Option.none(),
-    ...(authorize === undefined ? {} : { authorize }),
+    ...SOURCE_DEFAULTS, ...untitled, ...keptOpen, settings: [], id: 'slack', maxPostBytes: Option.none(),
+    authorize,
     *newSince() { return { events: [], cursor: '', notes: [], watched: [], settles: [], threads: [] }; },
     *showReceived() { return { changed: 0, failed: [] }; },
     *removeNotices() { return { removed: 0, failed: [] }; },
     *thread() { return []; },
-    *reply() { return yield* Effect.fail(new Refused({ service: 'example', status: 403, plain: 'no', reason: 'no' })); },
+    *reply() { return yield* Effect.fail(new Refused({ service: 'example', status: Option.some(403), plain: 'no', reason: 'no' })); },
   };
-  const listing = { cursor: '1', events: [{ event, before: false, conversation: 'thread' }], settles: [], threads: [], watched: [], notes: [] };
-  run(() => store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: 1 }));
+  const listing = { cursor: '1', events: [{ event, before: false, reopens: false, conversation: 'thread' }], settles: [], threads: [], watched: [], notes: [] };
+  run(() => store.take({ source: source.id, listing, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: 1 }));
   return {
     store, source,
-    prepare: () => run(() => store.prepare({ target, events: [event.key], sentBack: [], message: 'the request', at: 2 })).id,
+    prepare: () => run(() => store.prepare({ queue: Option.none(), target, events: [event.key], sentBack: [], message: 'the request', at: 2 })).id,
     tell(id: string) {
-      run(() => store.recordDispatch({ id, at: TOLD_AT }));
+      run(() => store.recordDispatch({ id, at: TOLD_AT, exclusive: false }));
       run(() => store.recordTold({ id, at: TOLD_AT }));
     },
-    signal: () => run(() => store.take({ source: source.id, listing: { ...listing, events: [], settles: [complete] }, *classify() { return 'queued'; }, at: 4 })),
+    signal: () => run(() => store.take({ source: source.id, listing: { ...listing, events: [], settles: [complete] }, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: 4 })),
     poll: (snapshot: ThreadSnapshot, now = NOW) => Effect.runSync(reconcile({ store, source, threads: [snapshot], tag: 'clanker', now: () => now })),
     dueReports: (now = NOW) => run(() => store.remindersDue(now, [source])),
   };
@@ -113,12 +114,12 @@ test('a settled discussion whose thread is not closed is queued to settle once, 
   const { store, signal, poll } = setUp({ event: comment });
   signal();
   run(() => store.settlements.finish({ key: complete.key, outcome: 'resolved', settled: true, at: 5 }));
-  const pending = () => run(() => store.settlements.pending(NOW));
+  const pending = () => run(() => store.settlements.pending(Option.some(NOW)));
   expect(poll(thread([], true))).toEqual([]);
   expect(pending()).toEqual([]);
   expect(poll(thread([]))).toEqual(['1 missing settle queued']);
   expect(pending()).toEqual(['complete']);
-  expect(Option.getOrThrow(run(() => store.settlements.get('complete'))).ref).toBe('{"read":2}');
+  expect(Option.getOrThrow(run(() => store.settlements.get('complete', Option.none()))).ref).toBe('{"read":2}');
   expect(poll(thread([]))).toEqual([]);
   expect(pending()).toEqual(['complete']);
 });
@@ -131,7 +132,7 @@ test('an approved plan handed over with nothing saying so gets one start message
   expect(poll(thread([plan]))).toEqual(['1 missing start message queued']);
   const queued = toPost();
   expect(queued).toHaveLength(1);
-  expect(run(() => store.post({ id: queued[0]!, now: NOW }))).toMatchObject({ fixed: 'fixed start message', text: `🤖: ${ACKNOWLEDGEMENT}` });
+  expect(run(() => store.post({ id: queued[0]!, now: NOW }))).toMatchObject({ fixed: Option.some('fixed start message'), text: `🤖: ${ACKNOWLEDGEMENT}` });
   expect(poll(thread([plan]))).toEqual([]);
   expect(toPost()).toEqual(queued);
 });
@@ -143,7 +144,7 @@ test('a comment handed to an agent before its discussion was settled, with no an
   expect(poll(thread([asked]))).toEqual(['1 missing fixed reply queued']);
   const queued = run(() => store.toPost(NOW));
   expect(queued).toHaveLength(1);
-  expect(run(() => store.post({ id: queued[0]!, now: NOW }))).toMatchObject({ fixed: 'fixed reply in a settled discussion' });
+  expect(run(() => store.post({ id: queued[0]!, now: NOW }))).toMatchObject({ fixed: Option.some('fixed reply in a settled discussion') });
   expect(poll(thread([asked]))).toEqual([]);
   expect(run(() => store.toPost(NOW))).toEqual(queued);
 });
@@ -168,7 +169,7 @@ test('an approved plan whose handoff was withdrawn before it was sent is deliver
   let allowed = false;
   const { store, prepare, poll } = setUp({
     event: approval,
-    *authorize() { if (!allowed) return yield* Effect.fail(new Refused({ service: 'example', status: 403, plain: 'no', reason: 'no' })); },
+    authorize: Option.some(function* () { if (!allowed) return yield* Effect.fail(new Refused({ service: 'example', status: Option.some(403), plain: 'no', reason: 'no' })); }),
   });
   const id = prepare();
   run(() => store.withdraw({ id, keys: ['approval'], whole: true, at: 3 }));
@@ -179,7 +180,7 @@ test('an approved plan whose handoff was withdrawn before it was sent is deliver
   allowed = true;
   expect(poll(thread([plan]))).toEqual(['1 missing delivery queued']);
   expect(deliverable()).toEqual([targetKey(target)]);
-  expect(run(() => store.undelivered(targetKey(target))).map(({ event }) => event)).toMatchObject([{ key: 'approval', text: plan.text }]);
+  expect(run(() => store.undelivered(targetKey(target), Option.none())).map(({ event }) => event)).toMatchObject([{ key: 'approval', text: plan.text }]);
   expect(poll(thread([plan]))).toEqual([]);
   expect(deliverable()).toEqual([targetKey(target)]);
 });
@@ -197,4 +198,37 @@ test('a thread that says work is underway whose worker turn was cut off has its 
   expect(dueReports()).toEqual(['approval']);
   expect(poll(thread([plan, started]))).toEqual([]);
   expect(dueReports()).toEqual(['approval']);
+});
+
+test('reconcile preserves the source receiver when calling authorize', () => {
+  const { store, prepare, source } = setUp({ event: approval });
+  class BoundSource implements ICommentSource {
+    readonly id = source.id;
+    readonly settings = source.settings;
+    readonly maxPostBytes = source.maxPostBytes;
+    readonly replyFormat = source.replyFormat;
+    readonly acceptsReminder = source.acceptsReminder;
+    readonly awaitsListing = source.awaitsListing;
+    readonly clearReceived = source.clearReceived;
+    readonly images = source.images;
+    readonly removeDeletedImage = source.removeDeletedImage;
+    readonly prepareReply = source.prepareReply;
+    readonly allow = true;
+    readonly authorize = Option.some(function* (this: BoundSource) {
+      if (!this.allow) return yield* Effect.fail(new Refused({ service: 'example', status: Option.some(403), plain: 'no', reason: 'no' }));
+    });
+    titleContext = source.titleContext;
+    applyTitle = source.applyTitle;
+    settle = source.settle;
+    noticePlace = source.noticePlace;
+    newSince = source.newSince;
+    showReceived = source.showReceived;
+    removeNotices = source.removeNotices;
+    thread = source.thread;
+    reply = source.reply;
+  }
+  const bound: ICommentSource = new BoundSource();
+  const id = prepare();
+  run(() => store.withdraw({ id, keys: ['approval'], whole: true, at: 3 }));
+  expect(Effect.runSync(reconcile({ store, source: bound, threads: [thread([plan])], tag: 'clanker', now: () => NOW }))).toEqual(['1 missing delivery queued']);
 });

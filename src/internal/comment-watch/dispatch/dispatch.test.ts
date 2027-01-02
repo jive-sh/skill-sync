@@ -14,6 +14,7 @@ import { heldIn } from '../held';
 import { keyOf } from '../key';
 import type { SourceEvent } from '../source/interface';
 import type { SqliteCommentStore } from '../store/impl';
+import { ADD_POST_DEFAULTS } from '../store/interface';
 import { conversationKey } from './conversation';
 import { DraftingDispatcher, type IDraftingSession } from './drafting';
 import { DISPATCH_FLAG, DISPATCH_VARIANTS as VARIANTS, DispatchExperiment, startingRule, type Assignment, type IDispatchExperiment } from './experiment';
@@ -47,12 +48,12 @@ const open = (folder: string, experiment: IDispatchExperiment = t3Only) => {
   connections.push(db);
   const store = openStore(db, heldIn(path.join(folder, 'held')), experiment);
   const take = (...events: SourceEvent[]) => run(() => store.take({
-    source: source.id, at: 10, *classify() { return 'queued'; },
-    listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false, conversation: event.ref })), settles: [], threads: [] },
+    source: source.id, at: 10, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+    listing: { cursor: '1', notes: [], watched: [], events: events.map((event) => ({ event, before: false, reopens: false, conversation: event.ref })), settles: [], threads: [] },
   }));
   const prepare = async (key: string) => {
     const queue = (await run(() => store.toDeliver()))[0]!;
-    return run(() => store.prepare({ target, queue, events: [key], sentBack: [], message: 'untrusted $(touch injected)', at: 11 }));
+    return run(() => store.prepare({ target, queue: Option.some(queue), events: [key], sentBack: [], message: 'untrusted $(touch injected)', at: 11 }));
   };
   return { store, db, take, prepare };
 };
@@ -73,6 +74,25 @@ test('Discord threads and Slack roots share an assignment across messages but ne
     expect(key(start)).toBe(key(follow));
     expect(key(start)).not.toBe(key(follow, 'another'));
   }
+  const discordKey = (ref: string) => conversationKey('discord', { ref, target });
+  // Discord conversation keys prefer thread over root over message, and fall back to the raw ref on invalid JSON.
+  expect(discordKey(JSON.stringify({ message: '3', root: '2', thread: '1' }))).toBe(discordKey(JSON.stringify({ message: '9', thread: '1' })));
+  expect(discordKey(JSON.stringify({ message: '3', root: '2' }))).toBe(discordKey(JSON.stringify({ message: '9', root: '2' })));
+  expect(discordKey(JSON.stringify({ message: '3' }))).toBe(discordKey(JSON.stringify({ message: '3' })));
+  expect(discordKey('not-json')).toBe(keyOf({ of: JSON.stringify(['discord', target.id]), id: 'not-json' }));
+});
+
+test('DispatchExperiment falls back to t3 when a flag returns an unavailable or unknown variant', async () => {
+  const unavailable = new DispatchExperiment({
+    flags: { *variant() { return 'custom'; } },
+    variants: new Set(['t3', 'native']),
+  });
+  expect(await run(() => unavailable.assignmentOf('conv-1'))).toBe('t3');
+  const unknown = new DispatchExperiment({
+    flags: { *variant() { return 'unknown-variant'; } },
+    variants: new Set(VARIANTS),
+  });
+  expect(await run(() => unknown.assignmentOf('conv-1'))).toBe('t3');
 });
 
 test('a new conversation starts on t3 and keeps its assignment through changes to the split', async () => {
@@ -132,14 +152,14 @@ test.each([
   const first = open(folder, fixed(assignment));
   await first.take(comment('a'));
   const delivery = await first.prepare('a');
-  await run(() => first.store.recordDispatch({ id: delivery.id, at: 12 }));
+  await run(() => first.store.recordDispatch({ id: delivery.id, at: 12, exclusive: false }));
   const original = Option.getOrThrow(await run(() => first.store.dispatch.original(delivery.id)));
   first.db.run('UPDATE comment_conversations SET assignment = ?', [saved]);
   beforeMigrations(first.db);
   const next = open(folder, fixed('native'));
   expect(Option.getOrThrow(await run(() => next.store.dispatch.original(delivery.id)))).toEqual(original);
   expect(await run(() => next.store.untold(original.queue))).toEqual(Option.some(delivery));
-  const id = await run(() => next.store.addPost({ key: 'a', purpose: 'reply', text: 'draft', at: 74.25 }));
+  const id = await run(() => next.store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'draft', at: 74.25 }));
   const footer = timingFooter(Option.getOrThrow(await run(() => next.store.replyTiming({ id, at: 75 }))));
   expect(footer).toBe(`**Harness:** ${assignment}\n**Read**: unknown\n**Waiting**: 2s\n**Agentic**: 1m 2s\n**Total**: 1m 5s`);
   expect(metrics(next.store).find((s) => s.id === 'skill_sync.comment.agentic')?.state).toMatchObject({ sum: 62.25, count: 1 });
@@ -189,7 +209,7 @@ test('a lost T3 acceptance on an existing dedicated queue holds the original cla
   expect(await Effect.runPromise(await attempt(next.store))).toBe('waiting');
   await next.take(comment('follow', 'a'));
   expect(await run(() => next.store.toDeliver())).toEqual([dedicated]);
-  await run(() => next.store.addPost({ key: 'a', purpose: 'reply', text: 'draft', at: 15 }));
+  await run(() => next.store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'draft', at: 15 }));
   expect(await Effect.runPromise(await attempt(next.store))).toBe('accepted');
   expect(told.posts).toHaveLength(1);
 });
@@ -300,9 +320,9 @@ test.each(['native', 'custom', 'slack:reviewer'] as const)('a confirmed %s refus
   expect(await attempt(store, original, 13)).toBe('accepted');
   expect(await run(() => store.toPost(14))).toEqual([]);
   await run(() => store.recordTold({ id: original.id, at: 15 }));
-  const sources = [{ id: source.id }];
+  const sources = [{ id: source.id, acceptsReminder: () => true }];
   expect(await run(() => store.remindersDue(15, sources))).toEqual(['a']);
-  const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 15, sources })));
+  const reminder = Option.getOrThrow(await run(() => store.remind({ key: 'a', now: 15, tag: Option.none(), sources })));
   expect(await run(() => store.remindersDue(15, sources))).toEqual([]);
   expect(await run(() => store.cancelObsoleteReminder({ id: reminder.delivery, now: 15, sources }))).toBeFalse();
   const next = open(folder, fixed('t3')).store;
@@ -329,9 +349,9 @@ test.each(VARIANTS)('frozen %s durations emit once, tagged with the experiment a
   await take(comment('private-comment-id'));
   const delivery = await prepare('private-comment-id');
   const key = 'private-comment-id';
-  await run(() => store.recordDispatch({ id: delivery.id, at: 15 }));
+  await run(() => store.recordDispatch({ id: delivery.id, at: 15, exclusive: false }));
   await run(() => store.recordRead({ key, messageAt: 9, eyesAt: 12 }));
-  const id = await run(() => store.addPost({ key, purpose: 'reply', text: 'draft', at: 27 }));
+  const id = await run(() => store.addPost({ ...ADD_POST_DEFAULTS, key, purpose: 'reply', text: 'draft', at: 27 }));
   for (const at of [28, 100]) {
     await Effect.runPromise(Effect.provideService(Effect.gen(() => store.replyTiming({ id, at })), Metric.CurrentMetricAttributes, { session: 'sensitive' }));
   }
@@ -372,12 +392,12 @@ test('every assignment gets its own run gauges on each sample, including zero fo
   const { store, take, prepare } = open(folder, fixed('custom'));
   await take(comment('a'));
   const inExperiment = await prepare('a');
-  await run(() => store.recordDispatch({ id: inExperiment.id, at: 15 }));
+  await run(() => store.recordDispatch({ id: inExperiment.id, at: 15, exclusive: false }));
   await run(() => store.recordTold({ id: inExperiment.id, at: 16 }));
   const t3 = open(folder, fixed('t3'));
   await t3.take(comment('b'));
   const t3Delivery = await t3.prepare('b');
-  await run(() => store.recordDispatch({ id: t3Delivery.id, at: 15 }));
+  await run(() => store.recordDispatch({ id: t3Delivery.id, at: 15, exclusive: false }));
   await run(function* () { yield* store.metrics.observeRuns(yield* store.dispatch.sample(20)); });
   const unfinished = metrics(store).filter((s) => s.id === 'skill_sync.comment.unfinished').map((s) => ({ attributes: s.attributes, state: s.state }));
   expect(unfinished).toEqual(expect.arrayContaining([
@@ -393,7 +413,7 @@ test('unfinished runs count one stall across restart, then report elapsed second
   const first = open(folder, fixed('native'));
   await first.take(comment('a'));
   const delivery = await first.prepare('a');
-  await run(() => first.store.recordDispatch({ id: delivery.id, at: 15 }));
+  await run(() => first.store.recordDispatch({ id: delivery.id, at: 15, exclusive: false }));
   const sample = (store: SqliteCommentStore, at: number) => run(function* () {
     const events = yield* store.dispatch.sample(at);
     yield* store.metrics.observeRuns(events);
@@ -410,7 +430,7 @@ test('unfinished runs count one stall across restart, then report elapsed second
   expect(state(first.store, 'elapsed')).toBeUndefined();
   const { store } = open(folder);
   expect(await sample(store, 200)).toEqual([{ assignment: 'native', started: false, stalled: false, finished: false, elapsed: 185 }]);
-  const id = await run(() => store.addPost({ key: 'a', purpose: 'reply', text: 'late draft', at: 212 }));
+  const id = await run(() => store.addPost({ ...ADD_POST_DEFAULTS, key: 'a', purpose: 'reply', text: 'late draft', at: 212 }));
   await run(() => store.replyTiming({ id, at: 220 }));
   expect(state(store, 'read')).toBeUndefined();
   expect(await sample(store, 230)).toEqual([{ assignment: 'native', started: false, stalled: false, finished: true, elapsed: 197 }]);

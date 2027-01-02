@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { Option, String as EffectString } from "effect";
 import { AGENT_SKILLS } from "./agents";
 import type { GlobalInstructions } from "./agents/agent-tool";
 
@@ -38,15 +39,15 @@ export function replaceBlock(input: { readonly text: string; readonly block: str
   const start = input.text.indexOf(START);
   const end = start === -1 ? -1 : input.text.indexOf(END, start);
   if (start === -1 || end === -1) {
-    if (input.block === "") return input.text;
-    if (input.text.trim() === "") return `${input.block}\n`;
+    if (EffectString.isEmpty(input.block)) return input.text;
+    if (EffectString.isEmpty(EffectString.trim(input.text))) return `${input.block}\n`;
     return `${input.text.replace(/\n*$/, "")}\n\n${input.block}\n`;
   }
   const before = input.text.slice(0, start);
   const after = input.text.slice(end + END.length);
-  if (input.block !== "") return `${before}${input.block}${after}`;
+  if (!EffectString.isEmpty(input.block)) return `${before}${input.block}${after}`;
   // Taking the block out also takes out the blank lines that set it apart from the user's text.
-  const kept = [before.replace(/\s+$/, ""), after.replace(/^\s+/, "")].filter((part) => part !== "");
+  const kept = [before.replace(/\s+$/, ""), after.replace(/^\s+/, "")].filter((part) => !EffectString.isEmpty(part));
   return kept.length === 0 ? "" : `${kept.join("\n\n").replace(/\n*$/, "")}\n`;
 }
 
@@ -67,25 +68,26 @@ export function writeGlobalInstructions(input: {
   readonly synced: ReadonlyMap<string, ReadonlySet<string>>;
   readonly home?: string;
 }): ReadonlyArray<InstructionsChange> {
-  const home = input.home ?? homedir();
+  const home = Option.getOrElse(Option.fromUndefinedOr(input.home), homedir);
   return AGENT_SKILLS.flatMap((agent) => agent.globalInstructions(home)).map((target) => writeOne(target, input.synced));
 }
 
 function writeOne(target: GlobalInstructions, synced: ReadonlyMap<string, ReadonlySet<string>>): InstructionsChange {
   // A skill on the list that has not been pulled yet is named once it is there, on a later cycle.
-  const skills = [...(synced.get(target.skillsFolder) ?? [])]
+  const folderSkills = Option.getOrElse(Option.fromUndefinedOr(synced.get(target.skillsFolder)), (): ReadonlySet<string> => new Set());
+  const skills = [...folderSkills]
     .filter((skill) => existsSync(join(target.skillsFolder, skill, "SKILL.md")));
   const block = skills.length === 0 ? "" : pointerBlock({ skillsFolder: target.skillsFolder, skills });
   const present = existsSync(target.file);
   const text = present ? readFileSync(target.file, "utf-8") : "";
   const next = replaceBlock({ text, block });
-  const overriddenBy = target.overriddenBy.filter((file) => existsSync(file) && readFileSync(file, "utf-8").trim() !== "");
+  const overriddenBy = target.overriddenBy.filter((file) => existsSync(file) && !EffectString.isEmpty(EffectString.trim(readFileSync(file, "utf-8"))));
   if (next === text) return { file: target.file, change: "unchanged", overriddenBy };
-  if (next.trim() === "") {
+  if (EffectString.isEmpty(EffectString.trim(next))) {
     rmSync(target.file, { force: true });
     return { file: target.file, change: "removed", overriddenBy };
   }
   mkdirSync(dirname(target.file), { recursive: true });
   writeFileSync(target.file, next);
-  return { file: target.file, change: block === "" ? "removed" : "written", overriddenBy };
+  return { file: target.file, change: EffectString.isEmpty(block) ? "removed" : "written", overriddenBy };
 }

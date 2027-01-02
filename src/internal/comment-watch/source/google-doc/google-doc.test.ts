@@ -8,16 +8,16 @@ import { FakeSignIn } from '../../../fakes/fake-fetch.test';
 import type { FakeGoogleDoc } from '../../fakes/fake-docs.test';
 import { docPlace, TAG } from '../../fakes/places.test';
 import { keyOf } from '../../key';
-import type { ICommentSource, Listing, SourceEvent } from '../interface';
+import { NO_NEW_SINCE_OPTIONS, type ICommentSource, type Listing, type SourceEvent } from '../interface';
 import { GoogleDocSource } from './impl';
 
-const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor))));
+const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor), NO_NEW_SINCE_OPTIONS)));
 /** The events a reply was recorded for, as the store keeps them: what `showReceived` is told is answered. */
 const answered = new WeakMap<FakeGoogleDoc, Set<string>>();
 const answeredIn = (doc: FakeGoogleDoc) => { const keys = answered.get(doc) ?? new Set<string>(); answered.set(doc, keys); return keys; };
 const sourceDoc = new WeakMap<ICommentSource, FakeGoogleDoc>();
 const reply = async (source: ICommentSource, e: SourceEvent, text: string) => {
-  const made = await Effect.runPromise(Effect.gen(() => source.reply(e, text)));
+  const made = await Effect.runPromise(Effect.gen(() => source.reply(e, text, [])));
   answeredIn(sourceDoc.get(source)!).add(e.key);
   return made;
 };
@@ -43,10 +43,13 @@ test('a Doc notification leaves the receipts in every other thread alone', async
   const other = doc.comment({ tab: 't.1', text: '@clanker another request' });
   doc.replyTo(other, { text: '🤖: 👀' });
   const changed = doc.comment({ tab: 't.1', text: '@clanker check my edit' });
-  const listing = await Effect.runPromise(Effect.gen(() => source.newSince(cursor, undefined, undefined, {
-    notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'google-doc', resource: doc.document, tenant: 'org',
-      conversation: changed.commentId, post: changed.commentId, kind: 'comment', fallback: false },
-    *eligible() { return true; }, requested: () => function* () {},
+  const listing = await Effect.runPromise(Effect.gen(() => source.newSince(cursor, {
+    ...NO_NEW_SINCE_OPTIONS,
+    pickup: Option.some({
+      notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'google-doc', resource: doc.document, tenant: 'org',
+        conversation: changed.commentId, post: changed.commentId, kind: 'comment', fallback: false },
+      *eligible() { return true; }, requested: () => function* () {},
+    }),
   })));
   await show(source, key => key === listing.events[0]!.event.key);
   expect(texts(listing)).toEqual(['@clanker check my edit']);
@@ -338,7 +341,7 @@ test('a tab under no listed top-level tab is not watched, nor any tab under it',
 test('a Doc that comes back without its comments fails the listing', async () => {
   const { doc, source } = docPlace();
   doc.faults.push({ on: () => true, does: { answer: () => Response.json({ tabs: [], commentsViewMode: 'COMMENTS_VIEW_MODE_OMITTED' }) } });
-  const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none()))));
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none(), NO_NEW_SINCE_OPTIONS))));
   expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable');
 });
 
@@ -350,7 +353,7 @@ test('a reply Google did not say it saved is not known to be posted', async () =
   doc.comment({ tab: 't.1', text: '@clanker a question' });
   const [c] = (await read()).events;
   doc.faults.push({ on: (r) => r.method === 'POST', does: { answer: () => Response.json({ commentUpdateState: 'ALL_FAILED_UNKNOWN_REASON', replies: [{ addCommentReply: { post: { postId: 'p9' } } }] }) } });
-  const got = await Effect.runPromise(Effect.result(Effect.gen(() => s.reply(c!.event, '🤖: - The test passed.'))));
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => s.reply(c!.event, '🤖: - The test passed.', []))));
   expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable');
 });
 
@@ -546,13 +549,13 @@ test('each comment is given whole on every read, open until it is resolved, and 
     discussion: thread.commentId, conversation: thread.commentId, ref: JSON.stringify({ commentId: thread.commentId }), closed: false,
     posts: [
       { post: `${thread.commentId}/${thread.headPost.postId}`, mine: false, text: '@clanker rename it' },
-      { post: `${thread.commentId}/${plan.postId}`, mine: true, text: '🤖: **Plan**\n- I will rename it.', approvalKey: events.find((e) => e.event.kind === 'plan approved')!.event.key },
+      { post: `${thread.commentId}/${plan.postId}`, mine: true, text: '🤖: **Plan**\n- I will rename it.', approvalKey: Option.some(events.find((e) => e.event.kind === 'plan approved')!.event.key) },
       { post: `${thread.commentId}/${approved.postId}`, mine: false, text: 'clanker APPROVED' },
     ],
   };
   expect(threads).toHaveLength(1);
   expect(threads[0]).toMatchObject(snapshot);
-  expect(threads[0]!.posts.filter((p) => p.approvalKey !== undefined)).toHaveLength(1);
+  expect(threads[0]!.posts.filter((p) => Option.isSome(p.approvalKey))).toHaveLength(1);
   expect((await read()).threads).toEqual(threads);
   thread.status = 'RESOLVED';
   expect((await read()).threads).toEqual([{ ...threads[0]!, closed: true }]);
@@ -593,8 +596,8 @@ test('a comment this account may not resolve stays open, naming the access it ne
   const thread = doc.comment({ tab: 't.1', text: '@clanker rename it' });
   doc.replyTo(thread, { text: 'clanker COMPLETE' });
   const [signal] = (await read()).settles;
-  const place = () => Effect.runPromise(Effect.gen(() => source.noticePlace!(signal!)));
-  expect(await place()).toEqual(Option.some({ ref: signal!.ref, opening: null }));
+  const place = () => Effect.runPromise(Effect.gen(() => source.noticePlace(signal!)));
+  expect(await place()).toEqual(Option.some({ ref: signal!.ref, opening: Option.none() }));
   doc.faults.push({ on: (r) => r.method === 'POST', does: { answer: () => Response.json({ error: { code: 403, status: 'PERMISSION_DENIED', message: 'The caller does not have permission' } }, { status: 403 }) } });
   expect(await settle(source, signal!)).toEqual({ missing: {
     permission: 'Editor access to this Doc for the account posting this', grant: 'have the Doc’s owner click Share and set that account to Editor',
@@ -660,23 +663,23 @@ test('a reminder follows the exact tagged post only while its discussion is open
   const thread = doc.comment({ tab: 't.1', text: 'A question for a colleague.' });
   const post = doc.replyTo(thread, { text: '@clanker can you check this?' });
   const event = (await read()).events[0]!.event;
-  expect(source.acceptsReminder(event)).toBe(true);
-  expect(on(doc, 't.1').acceptsReminder(event)).toBe(false);
-  expect(source.acceptsReminder({ ...event, ref: '{' })).toBe(false);
+  expect(source.acceptsReminder({ ...event, legacyComment: false })).toBe(true);
+  expect(on(doc, 't.1').acceptsReminder({ ...event, legacyComment: false })).toBe(false);
+  expect(source.acceptsReminder({ ...event, ref: '{', legacyComment: false })).toBe(false);
   post.content = 'A question for someone else.';
   await read();
-  expect(source.acceptsReminder(event)).toBe(false);
+  expect(source.acceptsReminder({ ...event, legacyComment: false })).toBe(false);
   post.content = '@clanker can you check this?';
   thread.status = 'RESOLVED';
   await read();
-  expect(source.acceptsReminder(event)).toBe(false);
+  expect(source.acceptsReminder({ ...event, legacyComment: false })).toBe(false);
   thread.status = 'OPEN';
   doc.find('t.1')!.anchors.delete(thread.anchorId!);
   doc.find('t.2')!.anchors.add(thread.anchorId!);
   await read();
-  expect(source.acceptsReminder(event)).toBe(true);
+  expect(source.acceptsReminder({ ...event, legacyComment: false })).toBe(true);
   doc.find('t.2')!.anchors.delete(thread.anchorId!);
   doc.tab('t.3').anchors.add(thread.anchorId!);
   await read();
-  expect(source.acceptsReminder(event)).toBe(false);
+  expect(source.acceptsReminder({ ...event, legacyComment: false })).toBe(false);
 });

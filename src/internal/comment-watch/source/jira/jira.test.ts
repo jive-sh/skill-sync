@@ -87,7 +87,7 @@ test('Jira reads only the original audience and preserves its group identifier, 
     expect(request.conversation?.map((p) => p.text)).toEqual(['PRJ-7 Summary\nDescription', 'A private detail', '@clanker check']);
     expect(JSON.stringify(other)).not.toContain('private detail');
     expect(other.target).not.toEqual(request.target);
-    const restricted = yield* Effect.result(Effect.gen(() => source.images(request)));
+    const restricted = yield* Effect.result(Effect.gen(() => Option.getOrThrow(source.images)(request)));
     expect(restricted._tag === 'Failure' && restricted.failure._tag).toBe('Refused');
     expect(site.writes).toEqual([]);
     yield* source.reply(request, '🤖: answer');
@@ -96,11 +96,11 @@ test('Jira reads only the original audience and preserves its group identifier, 
     expect((yield* Effect.result(Effect.gen(() => source.reply(request, 'no'))))._tag).toBe('Failure');
     site.original.visibility = visibility;
     site.currentProject = 'different';
-    expect((yield* Effect.result(Effect.gen(() => source.authorize(request))))._tag).toBe('Failure');
+    expect((yield* Effect.result(Effect.gen(() => Option.getOrThrow(source.authorize)(request))))._tag).toBe('Failure');
     site.currentProject = '22';
     site.changes.push({ created: Date.now() + 30_000, items: [{ to: '22' }] });
     expect((yield* source.newSince(Option.some(baseline.cursor))).events).toHaveLength(0);
-    expect((yield* Effect.result(Effect.gen(() => source.authorize(request))))._tag).toBe('Failure');
+    expect((yield* Effect.result(Effect.gen(() => Option.getOrThrow(source.authorize)(request))))._tag).toBe('Failure');
     site.changes.length = 0;
     site.lost = true;
     const result = yield* Effect.result(Effect.gen(() => source.reply(request, 'no')));
@@ -145,7 +145,7 @@ test('a Jira ticket is one thread, closed from the start, which `clanker COMPLET
     const signal = settles[0]!;
     expect(yield* source.settle(signal)).toEqual({ settled: KEPT_OPEN });
     expect(site.writes).toEqual([]);
-    expect(yield* source.noticePlace(signal)).toEqual(Option.some({ ref: signal.ref, opening: signal.url }));
+    expect(yield* source.noticePlace(signal)).toEqual(Option.some({ ref: signal.ref, opening: Option.some(signal.url) }));
     yield* source.reply({ ref: signal.ref }, '🤖: notice');
     expect(site.writes).toEqual([{ path: '/rest/api/3/issue/42/comment', body: { body: { ...doc('🤖: notice'), version: 1 } } }]);
   }));
@@ -226,9 +226,14 @@ test('a new request on a settled Jira ticket opens it again and is answered, and
 test('Atlassian document paragraphs preserve multiline replies and ignore quoted and code mentions', () => {
   expect(jiraText({ type: 'doc', content: [
     { type: 'blockquote', content: [text('@clanker')] }, { type: 'codeBlock', content: [text('@clanker')] },
-    { type: 'paragraph', content: [{ ...text('@clanker'), marks: [{ type: 'code' }] }] },
+    { type: 'paragraph', content: [{ ...text('@clanker'), marks: [null, { type: 'code' }] }] },
   ] }).trim()).toBe('');
   expect(jiraText({ type: 'paragraph', content: [{ type: 'mention', attrs: { text: '@Clanker' } }, text(' hello')] })).toBe('@Clanker hello');
+  expect(jiraText(null)).toBe('');
+  expect(jiraText(undefined)).toBe('');
+  expect(jiraText('plain')).toBe('');
+  expect(jiraText({ type: 'mention', attrs: null })).toBe('');
+  expect(jiraText({ type: 'paragraph', content: [text('a'), { type: 'hardBreak' }, text('b')] })).toBe('a\nb');
 });
 
 test('a request on a Jira ticket is answered through a Slack harness, and so is the approval of its plan', async () => {

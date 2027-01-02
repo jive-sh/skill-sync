@@ -1,3 +1,4 @@
+import { Option, String as EffectString } from "effect";
 import { parseSettings } from "./machine-jsonc";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
@@ -82,6 +83,17 @@ export class RetiredMachineSetting extends Error {
   }
 }
 
+/** What a folder last agreed on with a skills repository (`gitFileSync`). */
+export interface RepositoryState {
+  readonly name: string;
+  known: Record<string, string>;
+  /**
+   * Each synced path the service held as deleted when the folder moved to the repository, with when (milliseconds):
+   * the folder's first sync through the repository settles each as a deletion made then, and forgets them.
+   */
+  deletedOnService?: Record<string, number>;
+}
+
 /** Sync progress for one folder. Each folder syncs with the server on its own, so each has its own. */
 export interface State {
   /** Highest server sequence number already applied. */
@@ -95,45 +107,54 @@ export interface State {
    * with it on, per relative path. Kept apart from `known`, which is what it agreed with the service on: a folder that has
    * never synced through the repository has agreed nothing with it, so nothing in it reads as deleted there.
    */
-  repository?: {
-    readonly name: string;
-    known: Record<string, string>;
-    /**
-     * Each synced path the service held as deleted when the folder moved to the repository, with when (milliseconds):
-     * the folder's first sync through the repository settles each as a deletion made then, and forgets them.
-     */
-    deletedOnService?: Record<string, number>;
-  };
+  repository?: RepositoryState;
 }
 
 /** Every folder's `State`, keyed by the folder's absolute path. */
 export type States = Record<string, State>;
 
 /**
- * The settings, writing a template on first run. Undefined when the file lacks an endpoint, which only happens if
+ * The settings, writing a template on first run. None when the file lacks an endpoint, which only happens if
  * someone edited it. Throws `RetiredMachineSetting` while it still has the `machine` field.
  */
-export function loadSettings(): Settings | undefined {
+export function loadSettingsOption(): Option.Option<Settings> {
   if (!existsSync(CONFIG_PATH)) {
     mkdirSync(JIVE_HOME, { recursive: true });
     writeFileSync(CONFIG_PATH, `${JSON.stringify({
       endpoint: "https://skill-sync.jive.sh",
       exclude: DEFAULT_EXCLUDE,
-    }, null, 2)}\n`);
+    }, Option.getOrNull(Option.none<never>()), 2)}\n`);
   }
   const settings = readJson<Partial<Settings> & { readonly machine?: unknown }>(CONFIG_PATH);
-  if (settings.machine !== undefined) throw new RetiredMachineSetting(CONFIG_PATH, settings.machine);
-  if (!settings.endpoint) return undefined;
-  return { endpoint: settings.endpoint, exclude: settings.exclude ?? DEFAULT_EXCLUDE };
+  const maybeMachine = Option.fromUndefinedOr(settings.machine);
+  if (Option.isSome(maybeMachine)) throw new RetiredMachineSetting(CONFIG_PATH, maybeMachine.value);
+  const maybeEndpoint = Option.filter(Option.fromUndefinedOr(settings.endpoint), (endpoint) => !EffectString.isEmpty(endpoint));
+  return Option.map(maybeEndpoint, (endpoint) => ({
+    endpoint,
+    exclude: Option.getOrElse(Option.fromUndefinedOr(settings.exclude), () => DEFAULT_EXCLUDE),
+  }));
+}
+
+/**
+ * The settings, writing a template on first run. Undefined when the file lacks an endpoint, which only happens if
+ * someone edited it. Throws `RetiredMachineSetting` while it still has the `machine` field.
+ */
+export function loadSettings(): Settings | undefined {
+  return Option.getOrUndefined(loadSettingsOption());
+}
+
+/** Why the daemon cannot use the settings file (`loadSettingsOption` refused it or found no endpoint), or none when it can. */
+export function settingsProblemOption(): Option.Option<string> {
+  try {
+    return Option.isNone(loadSettingsOption()) ? Option.some(`${CONFIG_PATH} needs an endpoint`) : Option.none();
+  } catch (cause) {
+    return Option.some(cause instanceof Error ? cause.message : String(cause));
+  }
 }
 
 /** Why the daemon cannot use the settings file (`loadSettings` refused it or found no endpoint), or undefined when it can. */
 export function settingsProblem(): string | undefined {
-  try {
-    return loadSettings() === undefined ? `${CONFIG_PATH} needs an endpoint` : undefined;
-  } catch (cause) {
-    return cause instanceof Error ? cause.message : String(cause);
-  }
+  return Option.getOrUndefined(settingsProblemOption());
 }
 
 function readJson<T>(path: string): T {
@@ -155,22 +176,32 @@ function readJson<T>(path: string): T {
  */
 export function loadStates(): States {
   const stored = readJson<Partial<State> & { folders?: States }>(STATE_PATH);
-  if (stored.folders !== undefined) return stored.folders;
-  const legacyFolder = readJson<{ skillsDir?: string }>(CONFIG_PATH).skillsDir;
-  if (legacyFolder !== undefined && stored.cursor !== undefined && stored.known !== undefined) {
-    return { [legacyFolder]: { cursor: stored.cursor, known: stored.known } };
-  }
-  return {};
+  const maybeFolders = Option.fromUndefinedOr(stored.folders);
+  if (Option.isSome(maybeFolders)) return maybeFolders.value;
+  const maybeLegacy = Option.all({
+    folder: Option.fromUndefinedOr(readJson<{ skillsDir?: string }>(CONFIG_PATH).skillsDir),
+    cursor: Option.fromUndefinedOr(stored.cursor),
+    known: Option.fromUndefinedOr(stored.known),
+  });
+  return Option.match(maybeLegacy, {
+    onNone: () => ({}),
+    onSome: ({ folder, cursor, known }) => ({ [folder]: { cursor, known } }),
+  });
+}
+
+/** The saved token, or none when this machine is signed out. */
+export function loadTokenOption(): Option.Option<string> {
+  return Option.fromUndefinedOr(readJson<{ token?: string }>(TOKEN_PATH).token);
 }
 
 /** The saved token, or undefined when this machine is signed out. */
 export function loadToken(): string | undefined {
-  return readJson<{ token?: string }>(TOKEN_PATH).token;
+  return Option.getOrUndefined(loadTokenOption());
 }
 
 export function saveToken(token: string): void {
   mkdirSync(JIVE_HOME, { recursive: true });
-  writeFileSync(TOKEN_PATH, `${JSON.stringify({ token }, null, 2)}\n`);
+  writeFileSync(TOKEN_PATH, `${JSON.stringify({ token }, Option.getOrNull(Option.none<never>()), 2)}\n`);
 }
 
 export function deleteToken(): void {
@@ -178,13 +209,16 @@ export function deleteToken(): void {
 }
 
 export function stateFor(states: States, folder: string): State {
-  states[folder] ??= { cursor: 0, known: {} };
-  return states[folder];
+  return Option.getOrElse(Option.fromUndefinedOr(states[folder]), () => {
+    const created: State = { cursor: 0, known: {} };
+    states[folder] = created;
+    return created;
+  });
 }
 
 export function saveStates(states: States): void {
   mkdirSync(JIVE_HOME, { recursive: true });
-  writeFileSync(STATE_PATH, `${JSON.stringify({ folders: states }, null, 2)}\n`);
+  writeFileSync(STATE_PATH, `${JSON.stringify({ folders: states }, Option.getOrNull(Option.none<never>()), 2)}\n`);
 }
 
 /**
@@ -208,7 +242,7 @@ const neverUploadedEntry = (input: { readonly entry: string; readonly top: boole
  * workflow's database under a skill's `.local`, starts no cycle. Pure.
  */
 export const isNeverUploaded = (input: { readonly relativePath: string; readonly exclude: ReadonlyArray<string> }): boolean =>
-  input.relativePath.split(/[\\/]/).filter((entry) => entry !== "")
+  input.relativePath.split(/[\\/]/).filter((entry) => !EffectString.isEmpty(entry))
     .some((entry, depth) => neverUploadedEntry({ entry, top: depth === 0, exclude: input.exclude }));
 
 /**

@@ -8,7 +8,7 @@ import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pullsPlace, docPlace } from '../fakes/places.test';
-import type { ICommentSource, Listing } from './interface';
+import { NO_NEW_SINCE_OPTIONS, type ICommentSource, type Listing } from './interface';
 import { DRAFT, FakeSite, SITE } from './confluence-page/fake-site.test';
 import { ConfluencePageSource } from './confluence-page/impl';
 import { DiscordApi } from '../../discord/api';
@@ -18,7 +18,7 @@ import { DiscordChannelSource } from './discord-channel/impl';
 const PLAN = '🤖: **Plan**\n- Do it.';
 const OTHER_PLAN = '🤖: **Plan**\n- Do that.';
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
-const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
+const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor), NO_NEW_SINCE_OPTIONS));
 /** Reads a place again and again, as Find does. */
 const reader = (source: ICommentSource) => { let cursor: string | null = null; return async () => { const l = await list(source, cursor); cursor = l.cursor; return l; }; };
 const verdicts = (l: Listing) => l.events.map((e) => e.event).filter((e) => e.kind !== 'comment' && e.kind !== 'line comment').map((e) => ({ kind: e.kind, text: e.text }));

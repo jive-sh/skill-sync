@@ -1,6 +1,6 @@
 /** The Slack harness commands from the message an agent posts to the result it reads, over a fake Slack and a real workflow directory. */
 import { afterEach, expect, test } from 'bun:test';
-import { Effect, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -49,7 +49,7 @@ function fixture() {
   slack.agents.set('UCLAUDE', 'BCLAUDE');
   const clock = { now: 0 };
   const platform = commentWatchPlatform(home);
-  platform.steps.defineWorkflow({ at: import.meta.path, item: null, description: 'Publishes a change.', steps: () => [], graph: () => [] })(
+  platform.steps.defineWorkflow({ at: import.meta.path, item: Option.getOrNull(Option.none<never>()), description: 'Publishes a change.', steps: () => [], graph: () => [] })(
     NAME, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
   const submissions: string[] = [];
   const event: { submit: WorkflowEvent['submit'] } = { submit: async () => ({ queued: true }) };
@@ -63,11 +63,11 @@ function fixture() {
     },
   }] }]);
   const signedIn: MachineWorkflows = { machineId: 'test-mac', use: (work) => work(directory) };
-  const session: { workflows: MachineWorkflows | undefined } = { workflows: signedIn };
+  const session: { workflows: Option.Option<MachineWorkflows> } = { workflows: Option.some(signedIn) };
 
   const start = async (threads: ReadonlyArray<string> = []) => {
     const host = await hostCommands({
-      home, channels: [{ channel: CHANNEL, botUsers: ['UCLAUDE'], threads }], workflows: () => session.workflows,
+      home, channels: [{ channel: CHANNEL, botUsers: ['UCLAUDE'], threads }], workflows: () => Option.getOrUndefined(session.workflows),
       // Every call finds its method's pace kept.
       api: new SlackApi({ client: slack.client(), tokens, now: () => clock.now += 1200 }),
     });
@@ -91,7 +91,7 @@ const valueIn = (text: string): unknown => JSON.parse(text.slice(text.indexOf('\
 test('each command of the configured agent in the configured channel is answered in its thread with a mention', async () => {
   const { slack, platform, submissions, started, ask } = fixture();
   await Effect.runPromise(platform.tasks.recordListing({ workflow: NAME, work: { lines: [{ label: 'queue', items: ['a change'] }], waits: [] }, everyItem: false }));
-  const [task] = await Effect.runPromise(platform.tasks.taskSummaries({ workflow: NAME }));
+  const task = Option.getOrThrow(EffectArray.head(await Effect.runPromise(platform.tasks.taskSummaries({ workflow: NAME }))));
   const host = await started();
   const root = slack.say({ user: 'UAGENT', bot_id: 'BAGENT', text: 'A request' });
   const answerTo = async (text: string) => {
@@ -99,15 +99,15 @@ test('each command of the configured agent in the configured channel is answered
     const before = slack.posts.length;
     await host.turn();
     expect(slack.posts).toHaveLength(before + 1);
-    const post = slack.posts.at(-1)!;
+    const post = Option.getOrThrow(EffectArray.last(slack.posts));
     expect(post).toMatchObject({ channel: CHANNEL, thread_ts: root, reply_broadcast: false });
     expect(post.text).toStartWith(`<@UCLAUDE> ${text.split(' ')[0]} succeeded.\n`);
     return valueIn(post.text);
   };
   expect(await answerTo('workflows_list')).toEqual([{ workflow: ID, name: NAME, description: 'Publishes a change.' }]);
   expect(await answerTo(`workflows_describe ${ID}`)).toMatchObject({ name: NAME, events: [{ event: 'submit', description: 'Submits a change.' }] });
-  expect(await answerTo(`workflows_list_tasks ${ID} 5`)).toMatchObject([{ task: String(task!.id) }]);
-  expect(await answerTo(`workflows_get_task ${ID} ${task!.id}`)).toMatchObject({ task: String(task!.id) });
+  expect(await answerTo(`workflows_list_tasks ${ID} 5`)).toMatchObject([{ task: String(task.id) }]);
+  expect(await answerTo(`workflows_get_task ${ID} ${task.id}`)).toMatchObject({ task: String(task.id) });
   expect(submissions).toEqual([]);
   expect(await answerTo(SUBMIT)).toEqual({ queued: true });
   expect(submissions).toHaveLength(1);
@@ -115,7 +115,7 @@ test('each command of the configured agent in the configured channel is answered
   expect(slack.posts).toHaveLength(5);
   const directory = workflowDirectory('test', []);
   const request = { type: 'workflowActivityRequest', workflow: 'Answer harness command', id: 'read' };
-  const frame = (await directory.activityMessage(request, host.platform))!;
+  const frame = Option.getOrThrow(Option.fromUndefinedOr(await directory.activityMessage(request, host.platform)));
   expect(frame).not.toContain('UCLAUDE');
   expect(frame).not.toContain('A change');
   const snapshot = JSON.parse(frame);
@@ -158,7 +158,7 @@ test('no channel but the configured one is read', async () => {
   const root = slack.say({ text: 'A request' });
   ask('workflows_list', { thread_ts: root });
   await host.turn();
-  const asked = slack.requests.map(({ url }) => new URL(url).searchParams.get('channel')).filter((channel) => channel !== null);
+  const asked = slack.requests.flatMap(({ url }) => Option.toArray(Option.fromNullOr(new URL(url).searchParams.get('channel'))));
   expect(asked.length).toBeGreaterThan(0);
   expect(new Set(asked)).toEqual(new Set([CHANNEL]));
 });
@@ -199,16 +199,16 @@ test('a result that could not be posted is tried again after a rest, as the same
   clock.now += REST_MS;
   await host.turn();
   expect(slack.posts).toHaveLength(1);
-  expect(slack.posts[0]!.text).toStartWith('<@UCLAUDE> workflows_submit_event succeeded.');
+  expect(Option.getOrThrow(EffectArray.head(slack.posts)).text).toStartWith('<@UCLAUDE> workflows_submit_event succeeded.');
   expect(new Set(submissions).size).toBe(1);
 });
 
 test('a stop waits for no command, and the next start runs it again as the same request, with one post', async () => {
   const { slack, submissions, event, started, start, ask } = fixture();
   const host = await started();
-  event.submit = () => new Promise(() => undefined);
+  event.submit = () => new Promise(() => {});
   ask(SUBMIT);
-  const turn = host.turn().catch(() => undefined);
+  const turn = host.turn().catch(() => {});
   await until(() => submissions.length === 1);
   await stop(host);
   await turn;
@@ -238,12 +238,12 @@ test('a restart answers nothing again', async () => {
 test('a machine that is signed out reads nothing, and answers once it is signed in', async () => {
   const { slack, session, signedIn, started, ask } = fixture();
   const host = await started();
-  session.workflows = undefined;
+  session.workflows = Option.none();
   ask('workflows_list');
   const before = slack.requests.length;
   await host.turn();
   expect(slack.requests).toHaveLength(before);
-  session.workflows = signedIn;
+  session.workflows = Option.some(signedIn);
   await host.turn();
   expect(slack.posts).toHaveLength(1);
 });
@@ -270,7 +270,7 @@ test('a request ID takes one set of fields', async () => {
   ask(SUBMIT.replace('A change', 'Another change'), { thread_ts: root });
   await host.turn();
   expect(submissions).toHaveLength(1);
-  expect(slack.posts[1]!.text).toContain('workflows_submit_event failed. Request ID already bound to a different submission.');
+  expect(Option.getOrThrow(EffectArray.get(slack.posts, 1)).text).toContain('workflows_submit_event failed. Request ID already bound to a different submission.');
 });
 
 test.each([
@@ -284,7 +284,7 @@ test.each([
   ask(SUBMIT);
   await host.turn();
   expect(slack.posts).toHaveLength(1);
-  expect(slack.posts[0]!.text).toStartWith('<@UCLAUDE> ' + says);
+  expect(Option.getOrThrow(EffectArray.head(slack.posts)).text).toStartWith('<@UCLAUDE> ' + says);
 });
 
 test('a fixed thread is read when the channel no longer lists it', async () => {
@@ -299,7 +299,7 @@ test('a fixed thread is read when the channel no longer lists it', async () => {
   ask('workflows_list', { thread_ts: root });
   await host.turn();
   expect(slack.posts).toHaveLength(1);
-  expect(slack.posts[0]!.thread_ts).toBe(root);
+  expect(Option.getOrThrow(EffectArray.head(slack.posts)).thread_ts).toBe(root);
 });
 
 test('a message edited into a command is answered', async () => {
@@ -309,7 +309,8 @@ test('a message edited into a command is answered', async () => {
   await host.turn();
   expect(slack.posts).toEqual([]);
   const at = slack.messages.findIndex((message) => message.ts === ts);
-  slack.messages[at] = { ...slack.messages[at]!, text: 'workflows_list' };
+  const existing = Option.getOrThrow(EffectArray.get(slack.messages, at));
+  slack.messages[at] = { ...existing, text: 'workflows_list' };
   await host.turn();
   expect(slack.posts).toHaveLength(1);
 });
@@ -347,6 +348,6 @@ test('a machine whose settings define no Slack harness makes nothing', async () 
   const home = temporary();
   const settingsFile = join(home, 'skill-sync.jsonc');
   writeFileSync(settingsFile, JSON.stringify({ harnesses: { t3: { kind: 't3', project: 'project' } } }));
-  await (await startHarnessCommands({ home, settingsFile, workflows: () => undefined })).stop();
+  await (await startHarnessCommands({ home, settingsFile, workflows: () => Option.getOrUndefined(Option.none()) })).stop();
   expect(existsSync(commandsFolder(home))).toBeFalse();
 });

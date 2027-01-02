@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { APPROVAL_REMINDERS, approvalReminderMessage } from './approval-reminders';
 import type { IHeld } from './held';
 import { keyOf } from './key';
@@ -54,10 +54,10 @@ const approved = (source: WorkerSource) => {
     key: KEY, kind: 'plan approved' as const, post: 'plan', target, ref: '{}', url: 'https://example.invalid', title: 'A plan',
     text: 'Implement it.', where: null, conversation: null, opening: null, acknowledgementLine: null,
   };
-  const listing = { cursor: '1', events: [{ event, before: false, conversation: 'one' }], settles: [], threads: [], watched: [], notes: [] };
-  run(() => store.take({ source, listing, *classify() { return 'queued'; }, at: 1 }));
-  const { id } = run(() => store.prepare({ target, events: [KEY], sentBack: [], message: 'the approval', at: 2 }));
-  run(() => store.recordDispatch({ id, at: 3 }));
+  const listing = { cursor: '1', events: [{ event, before: false, reopens: false, conversation: 'one' }], settles: [], threads: [], watched: [], notes: [] };
+  run(() => store.take({ source, listing, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: 1 }));
+  const { id } = run(() => store.prepare({ queue: Option.none(), target, events: [KEY], sentBack: [], message: 'the approval', at: 2 }));
+  run(() => store.recordDispatch({ id, at: 3, exclusive: false }));
   const reminders = openedAsWatch(db);
   const pending = () => Effect.runSync(reminders.execute(APPROVAL_REMINDERS));
   expect(pending()).toEqual([]);

@@ -1,5 +1,5 @@
 /** The inference subscriptions as one writer, and skill refinement's intake, as the watch's agent step and hand-over reach them. */
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import path from 'node:path';
 import { makeIntake } from '../../skill-refinement/feedback/intake';
 import type { IWriter } from '../../writer/interface';
@@ -13,7 +13,7 @@ export class FakeWriter implements IWriter {
   *write(input: { readonly system: string; readonly prompt: string }) {
     this.requests.push(input);
     const text = this.answer(input);
-    return yield* Effect.succeed({ text, spend: { tool: 'fake:.fake', model: 'fake-model', inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, costUsd: 0 } });
+    return yield* Effect.succeed({ text, spend: { tool: Option.some('fake:.fake'), model: 'fake-model', inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, costUsd: 0 }, earlierAttempts: [] });
   }
 }
 

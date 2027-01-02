@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, mock, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -40,7 +40,7 @@ async function fixture(home = folder()) {
     home, ...settings.watch, onScan: scans.onScan, startBrief, openThread: open, draft: async () => 'Brief',
     readIntake: async () => ({ texts: [], cursor: '0' }), publish: async () => { sent.resolve(); },
   }, github)));
-  const event = reviews.events[0]!;
+  const event = Option.getOrThrow(EffectArray.head(reviews.events));
   const submit = (fields: Record<string, unknown>) => event.submit({ fields, requestId: 'user-request', arrived: Date.now() });
   return { submit, github, event, reviews, platform, open, sent, stop };
 }
@@ -81,7 +81,7 @@ test('a retry after failed verification yields a real platform task and one publ
     expect(f.open).toHaveBeenCalledTimes(1);
     const directory = workflowDirectory('test', [{ platform: f.platform, events: f.reviews.events }]);
     for (const workflow of ['PR Watch', 'Publish PR brief']) {
-      const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'read', workflow }))!;
+      const frame = Option.getOrThrow(Option.fromUndefinedOr(await directory.activityMessage({ type: 'workflowActivityRequest', id: 'read', workflow })));
       expect(frame).not.toContain('CDEST');
       expect(frame).not.toContain(first);
       expect(frame).not.toContain('private diagnostic');
@@ -93,7 +93,7 @@ test('a retry after failed verification yields a real platform task and one publ
         expect(snapshot.runtime.steps['Queue selected reviews'].windows[1].completed).toBeGreaterThanOrEqual(1);
       } else {
         expect(snapshot.workflow.steps[0]).toMatchObject({ kind: 'agent', effects: [{ op: 'action' }, { op: 'action' }] });
-        expect(snapshot.workflow.steps[0].models).toBeUndefined();
+        expect(Option.isNone(Option.fromUndefinedOr(snapshot.workflow.steps[0].models))).toBe(true);
       }
     }
   } finally { await f.stop(); }
@@ -177,7 +177,7 @@ test('only the original approval recovers its links when a PR URL now identifies
   const open = mock(async ({ pr }: Job) => pr === original ? '2.000003' : '3.000004');
   const start = async () => {
     const watch = await makePrWatch({
-      home, rules: [settings.watch.rules[0]!], pollSeconds: 60,
+      home, rules: [Option.getOrThrow(EffectArray.head(settings.watch.rules))], pollSeconds: 60,
       openThread: open, draft: async () => 'Brief', publish: async () => {},
       readIntake: async () => ({ texts: [], cursor: '0' }),
     }, { viewer: async () => 'alice', reviews: async () => [current], lookup: async () => current });
@@ -212,7 +212,7 @@ test('a withdrawal closes every approval waiting for the same missing thread and
     return '2.000003';
   });
   const watch = await makePrWatch({
-    home: folder(), rules: [settings.watch.rules[0]!], pollSeconds: 60,
+    home: folder(), rules: [Option.getOrThrow(EffectArray.head(settings.watch.rules))], pollSeconds: 60,
     openThread: open, draft: async () => 'Brief', publish: async () => {},
     readIntake: async () => ({ texts: [], cursor: '0' }),
   }, { viewer: async () => 'alice', reviews: async () => eligible ? [pull] : [], lookup: async () => pull });
@@ -220,12 +220,12 @@ test('a withdrawal closes every approval waiting for the same missing thread and
   const other = { ...input, url: input.url + '1' };
   try {
     for (const plan of [input, other]) {
-      expect(await select(plan)).toEqual([{ url: first, thread: null }]);
+      expect(await select(plan)).toEqual([{ url: first, thread: Option.getOrNull(Option.none()) }]);
       await watch.idle();
     }
     eligible = false;
     const reply = await select(input);
-    expect(reply).toEqual([{ url: first, thread: null, unavailable: 'revoked' }]);
+    expect(reply).toEqual([{ url: first, thread: Option.getOrNull(Option.none()), unavailable: 'revoked' }]);
     available = eligible = true;
     await watch.poll();
     await watch.idle();

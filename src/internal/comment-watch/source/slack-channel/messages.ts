@@ -1,13 +1,24 @@
-import { Option, Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
 import { keyOf } from '../../key';
 import { isAgents, isForTheAgent, isPlan, isReceipt, ownWords } from '../../protocol';
 import { verdictOfEmoji, verdictOfText, type Said, type Verdict } from '../../verdicts';
 import { Timestamp, firstBlockId, mine, postedText, type Bot, type Message } from '../../../slack/api';
 import type { SlackChannelSettings } from './settings';
 
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+const nonEmpty = (value: string): boolean => value.length > 0;
+const ALLOWED_SUBTYPES: ReadonlyArray<string> = ['thread_broadcast', 'file_share', 'me_message'];
+
 /** A join, edit, deletion, webhook or bot post never starts a conversation. */
-export const humanMessage = (m: Message) => !!m.user && m.user !== 'USLACKBOT' && !m.bot_id && !m.app_id &&
-  (!m.subtype || ['thread_broadcast', 'file_share', 'me_message'].includes(m.subtype)) && !!m.text?.trim() && !isAgents(m.text.replace(/^:robot(?:_face)?:/, '🤖'));
+export const humanMessage = (m: Message): boolean =>
+  Option.exists(Option.fromUndefinedOr(m.user), (user) => nonEmpty(user) && user !== 'USLACKBOT') &&
+  !Option.exists(Option.fromUndefinedOr(m.bot_id), nonEmpty) &&
+  !Option.exists(Option.fromUndefinedOr(m.app_id), nonEmpty) &&
+  Option.match(Option.filter(Option.fromUndefinedOr(m.subtype), nonEmpty), {
+    onNone: () => true,
+    onSome: (subtype) => ALLOWED_SUBTYPES.includes(subtype),
+  }) &&
+  Option.exists(Option.fromUndefinedOr(m.text), (text) => text.trim().length > 0 && !isAgents(text.replace(/^:robot(?:_face)?:/, '🤖')));
 
 const mention = (bot: Bot) => new RegExp(`<@${bot.id}(?:\\|[^>]+)?>`, 'g');
 
@@ -16,51 +27,62 @@ const mention = (bot: Bot) => new RegExp(`<@${bot.id}(?:\\|[^>]+)?>`, 'g');
  * bot's mention shown as the tag (`protocol.ts`). The same for a thread's first message and every reply in it: any other
  * message is people talking to each other.
  */
-export const isForTheBot = (input: { message: Message; bot: Bot; tag: string }) =>
+export const isForTheBot = (input: { message: Message; bot: Bot; tag: string }): boolean =>
   humanMessage(input.message) && !mine(input) &&
-  (mention(input.bot).test(ownWords(input.message.text ?? '')) || isForTheAgent({ text: wordsOf(input), tag: input.tag }));
+  (mention(input.bot).test(ownWords(Option.getOrElse(Option.fromUndefinedOr(input.message.text), () => ''))) || isForTheAgent({ text: wordsOf(input), tag: input.tag }));
 
 /** Slack returns emoji as names, including a double colon before skin-tone modifiers in reactions. */
-export const emojiOf = (name: string) => {
+export const emojiOf = (name: string): string => {
   const base = name.replace(/::skin-tone-[2-6]$/, '');
   if (base === '+1' || base === 'thumbsup') return '👍';
   if (base === '-1' || base === 'thumbsdown') return '👎';
-  return verdictOfEmoji(name) === null ? '' : name;
+  return Option.isNone(Option.fromNullOr(verdictOfEmoji(name))) ? '' : name;
 };
 
-export const wordsOf = (input: { message: Message; bot: Bot; tag: string }) =>
-  (input.message.text ?? '').replace(mention(input.bot), '@' + input.tag)
+export const wordsOf = (input: { message: Message; bot: Bot; tag: string }): string =>
+  Option.getOrElse(Option.fromUndefinedOr(input.message.text), () => '').replace(mention(input.bot), '@' + input.tag)
     .replace(/:(\+1|-1|thumbsup|thumbsdown):(?::skin-tone-[2-6]:)?/g, (_, name: string) => emojiOf(name))
     .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
 
 // Slack threads identify only the root. Bind the plan to the exact request it answers.
 type Watch = Pick<SlackChannelSettings, 'watchId' | 'generation'>;
-export const planBlockId = ({ watchId, generation, request, text }: Watch & { request: string; text: string }) =>
+export const planBlockId = ({ watchId, generation, request, text }: Watch & { request: string; text: string }): string =>
   `${request}/${keyOf({ of: JSON.stringify({ watchId, generation, request }), id: text })}`;
 
 /** An edit can retain the old block ID and fallback text. Only the original post can carry the binding. */
-export const planRequest = (message: Message, watch: Watch): string | undefined => {
-  const id = firstBlockId(message);
-  if (message.edited !== undefined || Option.isNone(id)) return;
-  const request = id.value.split('/')[0]!;
-  return request < message.ts && id.value === planBlockId({ ...watch, request, text: postedText(message) }) ? request : undefined;
+export const planRequest = (message: Message, watch: Watch): Option.Option<string> => {
+  if (Option.isSome(Option.fromUndefinedOr(message.edited))) return Option.none();
+  return Option.flatMap(firstBlockId(message), (id) =>
+    Option.filter(
+      EffectArray.head(id.split('/')),
+      (request) => request < message.ts && id === planBlockId({ ...watch, request, text: postedText(message) }),
+    ),
+  );
 };
 
+const EditedTimestamp = Schema.Struct({ ts: Timestamp });
+const isEditedTimestamp = Schema.is(EditedTimestamp);
+
 /** Slack reuses a message timestamp on edit. A new plan can answer the revised request. */
-export const requestPredatesPlan = (request: Message, plan: Message) => {
-  const edit = request.edited;
-  return edit === undefined || (typeof edit === 'object' && edit !== null && 'ts' in edit &&
-    Schema.is(Timestamp)(edit.ts) && edit.ts < plan.ts);
-};
+export const requestPredatesPlan = (request: Message, plan: Message): boolean =>
+  Option.match(Option.fromUndefinedOr(request.edited), {
+    onNone: () => true,
+    onSome: (edit) => isEditedTimestamp(edit) && edit.ts < plan.ts,
+  });
 
 /** Include earlier posts for context, but only a message for the bot, from the thread's first one onward, gives an order. */
 export const conversation = (input: {
   messages: ReadonlyArray<Message>; bot: Bot; watch: Watch; tag: string; start: Option.Option<string>; after: string;
-  previous?: { readonly decided?: string; readonly reaction?: Verdict; readonly latestPlan?: string } | undefined;
+  maybePrevious: Option.Option<{ readonly decided?: string; readonly reaction?: Verdict; readonly latestPlan?: string }>;
 }) => {
-  const { bot, tag, after, watch, previous } = input;
-  let latestPlan = previous?.latestPlan ?? previous?.decided;
-  const decidedByReaction = previous?.reaction ? previous.decided : undefined;
+  const { bot, tag, after, watch, maybePrevious } = input;
+  let maybeLatestPlan = Option.flatMap(maybePrevious, (prev) =>
+    Option.orElse(Option.fromUndefinedOr(prev.latestPlan), () => Option.fromUndefinedOr(prev.decided)),
+  );
+  const maybeReaction = Option.flatMap(maybePrevious, (prev) => Option.fromUndefinedOr(prev.reaction));
+  const maybeDecidedByReaction = Option.isSome(maybeReaction)
+    ? Option.flatMap(maybePrevious, (prev) => Option.fromUndefinedOr(prev.decided))
+    : Option.none<string>();
   let start = input.start;
   const posts: Said<Message>[] = [];
   const requests = new Map<string, Message>();
@@ -77,26 +99,33 @@ export const conversation = (input: {
       pending = Option.none();
       if (isPlan(text)) {
         pending = Option.some(message);
-        if (!latestPlan || message.ts >= latestPlan) {
-          latestPlan = message.ts;
-          const id = planRequest(message, watch);
-          const request = id && requests.get(id);
-          if (request && requestPredatesPlan(request, message)) requesters.set(message, request.user!);
+        if (!Option.exists(maybeLatestPlan, (latest) => message.ts < latest)) {
+          maybeLatestPlan = Option.some(message.ts);
+          const maybeRequester = Option.flatMap(planRequest(message, watch), (id) =>
+            Option.flatMap(mapGet(requests, id), (request) =>
+              requestPredatesPlan(request, message) ? Option.fromUndefinedOr(request.user) : Option.none(),
+            ),
+          );
+          if (Option.isSome(maybeRequester)) requesters.set(message, maybeRequester.value);
         }
       }
     } else if (role === 'order') {
       // A later typed vote cannot change a recorded reaction. Ignore edited or unauthorized approvals before
       // the shared reader chooses the first typed verdict.
-      const verdict = verdictOfText({ text, tag });
-      if (Option.isSome(pending) && verdict !== null) {
-        const unauthorized = message.edited !== undefined || requesters.get(pending.value) !== message.user;
-        if (pending.value.ts === decidedByReaction || (verdict === 'approved' && unauthorized)) role = 'other';
+      const maybeVerdict = Option.fromNullOr(verdictOfText({ text, tag }));
+      if (Option.isSome(pending) && Option.isSome(maybeVerdict)) {
+        const pendingMessage = pending.value;
+        const maybeMessageUser = Option.fromUndefinedOr(message.user);
+        const unauthorized =
+          Option.isSome(Option.fromUndefinedOr(message.edited)) ||
+          !Option.exists(maybeMessageUser, (user) => Option.contains(mapGet(requesters, pendingMessage), user));
+        if (Option.contains(maybeDecidedByReaction, pendingMessage.ts) || (maybeVerdict.value === 'approved' && unauthorized)) role = 'other';
       }
       if (role === 'order') requests.set(message.ts, message);
     }
-    const reactions = message.ts === decidedByReaction && requesters.has(message)
-      ? [{ emoji: previous?.reaction === 'approved' ? '👍' : '👎', byBot: false }] : [];
+    const reactions = Option.contains(maybeDecidedByReaction, message.ts) && requesters.has(message)
+      ? [{ emoji: Option.contains(maybeReaction, 'approved') ? '👍' : '👎', byBot: false }] : [];
     posts.push({ post: message, reactions, role, text });
   }
-  return { start, posts, requesters, latestPlan };
+  return { start, posts, requesters, maybeLatestPlan };
 };

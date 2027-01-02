@@ -39,9 +39,9 @@ export class SqliteFlagProvider implements Provider {
     if (Option.isNone(maybeRule)) return { value: defaultValue, reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.FLAG_NOT_FOUND, errorMessage: `no rule of ${flagKey} is kept` };
     const rule = maybeRule.value;
     if (!rule.on) return { value: defaultValue, reason: StandardResolutionReasons.DISABLED };
-    const subject = context.targetingKey;
-    if (subject === undefined || subject === '') return { value: defaultValue, reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.TARGETING_KEY_MISSING };
-    const maybeVariant = variantAt({ rule, bucket: bucketOf({ flag: flagKey, subject }) });
+    const maybeSubject = Option.filter(Option.fromUndefinedOr(context.targetingKey), (value) => value !== '');
+    if (Option.isNone(maybeSubject)) return { value: defaultValue, reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.TARGETING_KEY_MISSING };
+    const maybeVariant = variantAt({ rule, bucket: bucketOf({ flag: flagKey, subject: maybeSubject.value }) });
     if (Option.isNone(maybeVariant)) return { value: defaultValue, reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.PARSE_ERROR, errorMessage: `the shares of ${flagKey} do not add up to 100%` };
     return { value: maybeVariant.value, variant: maybeVariant.value, reason: StandardResolutionReasons.SPLIT };
   }

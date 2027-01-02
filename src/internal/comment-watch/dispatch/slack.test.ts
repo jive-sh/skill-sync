@@ -56,11 +56,11 @@ test('every new conversation goes to the harness the workflow names, and by the 
     const store = openStore(db, heldIn(input.folder), experiment);
     const events = [item, { ...item, key: 'decision', kind: 'plan approved' as const, ref: slackRef(CHANNEL, '124') }];
     await run(() => store.take({
-      source: 'slack', at: 10, *classify() { return 'queued'; },
-      listing: { cursor: '1', notes: [], watched: [], events: events.map(event => ({ event, before: false, conversation: event.ref })), settles: [], threads: [] },
+      source: 'slack', at: 10, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+      listing: { cursor: '1', notes: [], watched: [], events: events.map(event => ({ event, before: false, reopens: false, conversation: event.ref })), settles: [], threads: [] },
     }));
-    expect(await run(() => store.dispatch.assignmentFor(item.key))).toBe('slack:reviewer');
-    expect(await run(() => store.dispatch.assignmentFor('decision'))).toBe('slack:reviewer');
+    expect(await run(() => store.dispatch.assignmentFor(item.key))).toEqual(Option.some('slack:reviewer'));
+    expect(await run(() => store.dispatch.assignmentFor('decision'))).toEqual(Option.some('slack:reviewer'));
     expect(await run(() => store.toDeliver())).toHaveLength(1);
   } finally { db.close(); }
 });
@@ -76,11 +76,11 @@ test('a named Slack planning turn can inspect workflows but cannot submit or req
   try {
     const store = openStore(db, heldIn(input.folder), { *assignmentOf() { return 'slack:reviewer' as const; } });
     await run(() => store.take({
-      source: 'slack', at: 10, *classify() { return 'queued'; },
-      listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, conversation: item.ref }], settles: [], threads: [] },
+      source: 'slack', at: 10, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+      listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, reopens: false, conversation: item.ref }], settles: [], threads: [] },
     }));
     const queue = (await run(() => store.toDeliver()))[0]!;
-    const delivery = await run(() => store.prepare({ target, queue, events: [item.key], sentBack: [], message: 'Which two?', at: 11 }));
+    const delivery = await run(() => store.prepare({ target, queue: Option.some(queue), events: [item.key], sentBack: [], message: 'Which two?', at: 11 }));
     const items = await run(() => store.deliveryEvents(delivery.id));
     let wake!: () => void;
     const ready = new Promise<void>(resolve => { wake = resolve; });
@@ -198,21 +198,25 @@ test('a native Plan list containing the proposed steps becomes an approvable pla
 
 test('a Plan label without an enclosing list of steps stays an ordinary answer', () => {
   for (const answer of [
+    '',
     '- Plan ahead.\n  - I will check.',
     '- Plan\n- Budget',
     '- Plan\n  - First option.\n- Price\n  - No charge.',
     '- Details\n  - Plan\n    - First option.',
     '- Plan',
+    '- Plan\nModel: gpt-6.3-astra',
   ]) {
     expect(slackCommentDraft(answer)).toBe(answer);
     expect(isPlan('🤖: ' + slackCommentDraft(answer))).toBeFalse();
   }
+  expect(slackCommentDraft('- *Plan*\n\n  1. First step.\n  2. Second step.\nModel: gpt-6.3-astra'))
+    .toBe('**Plan**\n\n1. First step.\n2. Second step.\nModel: gpt-6.3-astra');
 });
 
 const reviewPlan = '**Plan**\n- Open review threads for rule team: https://github.com/acme/repo/pull/41';
 async function verdict(kind: 'plan approved' | 'plan rejected', experiment = experimentOf('slack:reviewer'), text = reviewPlan, response = '• I checked the open requests.') {
   const input = fixture();
-  input.activeSources[0].authorize = function* () {};
+  Object.assign(input.activeSources[0], { authorize: Option.some(function* () {}) });
   const prompts: string[] = [];
   const channels = channelDispatch(input, async request => {
     prompts.push(request.prompt);
@@ -222,12 +226,12 @@ async function verdict(kind: 'plan approved' | 'plan rejected', experiment = exp
   const store = openStore(db, heldIn(input.folder), experiment);
   const event = { ...item, kind, text, conversation: [{ author: 'Ana', text: 'Which requests?' }] };
   await run(() => store.take({
-    source: 'slack', at: 10, *classify() { return 'queued'; },
-    listing: { cursor: '1', notes: [], watched: [], events: [{ event, before: false, conversation: event.ref }], settles: [], threads: [] },
+    source: 'slack', at: 10, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+    listing: { cursor: '1', notes: [], watched: [], events: [{ event, before: false, reopens: false, conversation: event.ref }], settles: [], threads: [] },
   }));
   const queue = (await run(() => store.toDeliver()))[0]!;
   const prepare = (post?: string) => run(() => store.prepare({
-    target, queue, events: post ? [] : [item.key], sentBack: post ? [post] : [], message: 'delegate_task with T3', at: 11,
+    target, queue: Option.some(queue), events: post ? [] : [item.key], sentBack: post ? [post] : [], message: 'delegate_task with T3', at: 11,
   }));
   const delivery = await prepare();
   const items = await run(() => store.deliveryEvents(delivery.id));
@@ -255,7 +259,7 @@ async function verdict(kind: 'plan approved' | 'plan rejected', experiment = exp
 test.each(['plan approved', 'plan rejected'] as const)('%s goes to the router where T3 is the harness of the workflow', async kind => {
   const f = await verdict(kind, experimentOf());
   try {
-    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toBeUndefined();
+    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toEqual(Option.none());
     expect(await f.attempt()).toBe('accepted');
     expect(f.routed).toHaveBeenCalledTimes(1);
     expect(f.told.posts).toEqual([f.delivery]);
@@ -308,7 +312,7 @@ test('a refused approval result retries only the report on the original Slack ha
     await f.collect();
     expect(await run(() => f.store.toPost(13))).toEqual([]);
     await run(() => f.store.recordTold({ id: f.delivery.id, at: 13 }));
-    const reminder = Option.getOrThrow(await run(() => f.store.remind({ key: item.key, now: 13, sources: [{ id: 'slack' }] })));
+    const reminder = Option.getOrThrow(await run(() => f.store.remind({ key: item.key, now: 13, tag: Option.none(), sources: [{ id: 'slack', acceptsReminder: () => true }] })));
     const request = Option.getOrThrow(await run(() => f.store.untold(reminder.target)));
     const route = f.variants.get('slack:reviewer')!;
     f.variants.delete('slack:reviewer');
@@ -329,7 +333,7 @@ test('a refused approval result retries only the report on the original Slack ha
 test('a rejected plan stays local even when the named harness is unavailable', async () => {
   const f = await verdict('plan rejected');
   try {
-    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toBe('slack:reviewer');
+    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toEqual(Option.some('slack:reviewer'));
     expect(await f.attempt()).toBe('accepted');
     f.variants.delete('slack:reviewer');
     expect(await f.attempt()).toBe('accepted');
@@ -337,7 +341,7 @@ test('a rejected plan stays local even when the named harness is unavailable', a
     expect(f.routed).not.toHaveBeenCalled();
     expect(await run(() => f.store.toPost(13))).toEqual([]);
     await run(() => f.store.recordTold({ id: f.delivery.id, at: 13 }));
-    expect(await run(() => f.store.remindersDue(3600, [{ id: 'slack' }]))).toEqual([]);
+    expect(await run(() => f.store.remindersDue(3600, [{ id: 'slack', acceptsReminder: () => true }]))).toEqual([]);
   } finally { f.close(); }
 });
 
@@ -380,7 +384,7 @@ test.each(['pending', 'unconfirmed', 'finished'])('upgrade recovers a legacy %s 
 test('a posting failure recovers the saved result without calling the harness again', async () => {
   const f = await verdict('plan approved');
   const post = spyOn(f.store, 'addPost').mockImplementationOnce(function* () {
-    return yield* Effect.fail(new WatchStoreError({ reason: 'temporarily unable to save the reply' }));
+    return yield* Effect.fail(new WatchStoreError({ reason: 'temporarily unable to save the reply', imageRefusal: Option.none() }));
   });
   try {
     await expect(f.collect()).rejects.toBeDefined();
@@ -397,7 +401,7 @@ test.each(['before', 'after', 'changed session'])('a crash around a claim restor
   const record = f.store.recordDispatch.bind(f.store);
   const claim = spyOn(f.store, 'recordDispatch').mockImplementationOnce(function* (input) {
     if (phase !== 'before') yield* record(input);
-    return yield* Effect.fail(new WatchStoreError({ reason: 'simulated crash' }));
+    return yield* Effect.fail(new WatchStoreError({ reason: 'simulated crash', imageRefusal: Option.none() }));
   });
   try {
     await expect(f.attempt()).rejects.toBeDefined();

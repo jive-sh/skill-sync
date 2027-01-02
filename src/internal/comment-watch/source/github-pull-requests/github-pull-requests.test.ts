@@ -5,12 +5,12 @@ import { FakeSignIn } from '../../../fakes/fake-fetch.test';
 import { ACCOUNT, REPO, type FakeGitHub } from '../../fakes/fake-pulls.test';
 import { pullsPlace, TAG } from '../../fakes/places.test';
 import { acknowledgementLine } from '../../protocol';
-import type { ICommentSource, Listing } from '../interface';
+import { NO_NEW_SINCE_OPTIONS, type ICommentSource, type Listing } from '../interface';
 import { GitHubPullRequestsSource, nextPage } from './impl';
 import { PLANS_A_QUERY } from './queries';
 import { KEPT_OPEN } from '../kept-open';
 
-const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor))));
+const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => Effect.runPromise(Effect.gen(() => source.newSince(Option.fromNullishOr(cursor), NO_NEW_SINCE_OPTIONS)));
 /** Shows 👀, with the events in `answered` taken as having a reply recorded, as the store keeps them. */
 const show = (source: ICommentSource, answered: ReadonlySet<string> = new Set()) => Effect.runPromise(Effect.gen(() => source.showReceived({ *desired(key) { return answered.has(key) ? 'clear' : 'show'; }, requested: () => function* () {} })));
 const texts = (l: Listing) => l.events.map((e) => e.event.text).sort();
@@ -35,10 +35,13 @@ test('the signed repository and watched author must match before GitHub gets an 
   github.now += 60;
   const post = github.note({ on: pull, text: '@clanker please review' });
   const seen: number[] = [];
-  const receive = (tenant: string, candidate = post) => Effect.runPromise(Effect.gen(() => source.newSince(cursor, undefined, undefined, {
-    notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'github', tenant, resource: REPO,
-      conversation: String(pull), post: github.nodeId(candidate), kind: 'comment', fallback: false },
-    *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
+  const receive = (tenant: string, candidate = post) => Effect.runPromise(Effect.gen(() => source.newSince(cursor, {
+    ...NO_NEW_SINCE_OPTIONS,
+    pickup: Option.some({
+      notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'github', tenant, resource: REPO,
+        conversation: String(pull), post: github.nodeId(candidate), kind: 'comment', fallback: false },
+      *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
+    }),
   })));
   github.asked.length = 0;
   expect((await receive('43')).events).toHaveLength(0);
@@ -509,7 +512,7 @@ test.each([
 ])('$name fails the listing, rather than reading as nothing there', async ({ answer, tag }) => {
   const { github, source } = pullsPlace();
   for (let i = 0; i < 2; i++) github.faults.push({ on: () => true, does: { answer } });
-  const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none()))));
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none(), NO_NEW_SINCE_OPTIONS))));
   expect(Result.isFailure(got) && got.failure._tag).toBe(tag as never);
 });
 
@@ -520,7 +523,7 @@ test.each([
 ])('a limit reached is said to be one: $name', async ({ answer }) => {
   const { github, source } = pullsPlace();
   github.faults.push({ on: () => true, does: { answer } });
-  const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none()))));
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => source().newSince(Option.none(), NO_NEW_SINCE_OPTIONS))));
   expect(Result.isFailure(got) && 'plain' in got.failure && got.failure.plain).toBe("GitHub's limit on requests is reached");
 });
 
@@ -528,7 +531,7 @@ test("GitHub's clock decides what was before: an answer without it fails the lis
   const { github, source } = pullsPlace();
   const s = source();
   github.faults.push({ on: () => true, does: { answer: () => Response.json({ data: { rateLimit: { cost: 1, remaining: 1 }, viewer: { login: ACCOUNT }, plans: [] } }) } });
-  const got = await Effect.runPromise(Effect.result(Effect.gen(() => s.newSince(Option.none()))));
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => s.newSince(Option.none(), NO_NEW_SINCE_OPTIONS))));
   expect(Result.isFailure(got) && got.failure._tag).toBe('ServiceUnavailable');
 });
 
@@ -547,7 +550,7 @@ test('a reply in a line thread goes to its first comment, and in the conversatio
   github.note({ on: pull, text: '@clanker in its thread', kind: 'line', thread: top.id });
   github.note({ on: pull, text: '@clanker in the conversation' });
   const { events } = await read();
-  for (const { event } of events) await Effect.runPromise(Effect.gen(() => source.reply(event, `🤖: - I answered the ${event.kind}.`)));
+  for (const { event } of events) await Effect.runPromise(Effect.gen(() => source.reply(event, `🤖: - I answered the ${event.kind}.`, [])));
   expect(github.notes.filter((n) => n.body.startsWith('🤖: - I answered')).map((n) => ({ body: n.body, thread: n.thread })).sort((a, b) => a.body.localeCompare(b.body))).toEqual([{ body: '🤖: - I answered the comment.', thread: undefined }, { body: '🤖: - I answered the line comment.', thread: top.id }]);
   for (const { event } of events) expect((await Effect.runPromise(Effect.gen(() => source.thread(event)))).some((p) => p.text === `🤖: - I answered the ${event.kind}.` && p.mine)).toBe(true);
 });
@@ -566,9 +569,9 @@ test("each discussion is given whole: a review thread is open until it is resolv
   const thread = threads.find((t) => t.discussion === inReview)!;
   expect(thread).toMatchObject({ conversation: inReview, closed: false });
   expect(thread.posts.map(({ post, mine, text, approvalKey }) => ({ post, mine, text, approvalKey }))).toEqual([
-    { post: `line:${top.id}`, mine: false, text: '@clanker rename this', approvalKey: undefined },
-    { post: `line:${plan.id}`, mine: true, text: PLAN, approvalKey: events.find((e) => e.event.kind === 'plan approved')!.event.key },
-    { post: `line:${approved.id}`, mine: true, text: 'clanker APPROVED', approvalKey: undefined },
+    { post: `line:${top.id}`, mine: false, text: '@clanker rename this', approvalKey: Option.none() },
+    { post: `line:${plan.id}`, mine: true, text: PLAN, approvalKey: Option.some(events.find((e) => e.event.kind === 'plan approved')!.event.key) },
+    { post: `line:${approved.id}`, mine: true, text: 'clanker APPROVED', approvalKey: Option.none() },
   ]);
   const own = threads.filter((t) => t.conversation === `${REPO}#${pull}`);
   expect(own.map(({ discussion, closed, posts }) => ({ discussion, closed, posts: posts.map((p) => p.post) }))).toEqual([
@@ -630,8 +633,8 @@ test('a review thread this account may not resolve stays open, naming the role i
   const top = github.note({ on: pull, text: '@clanker rename this', kind: 'line' });
   github.note({ on: pull, text: 'clanker COMPLETE', kind: 'line', thread: top.id, by: 'a-reader' });
   const [signal] = (await read()).settles;
-  const place = () => Effect.runPromise(Effect.gen(() => source.noticePlace!(signal!)));
-  expect(await place()).toEqual(Option.some({ ref: signal!.ref, opening: null }));
+  const place = () => Effect.runPromise(Effect.gen(() => source.noticePlace(signal!)));
+  expect(await place()).toEqual(Option.some({ ref: signal!.ref, opening: Option.none() }));
   github.faults.push({ on: async (r) => (await r.text()).includes('resolveReviewThread'), does: { answer: () => Response.json({
     data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', path: ['resolveReviewThread'], message: 'Resource not accessible by personal access token' }],
   }) } });
@@ -663,7 +666,7 @@ test("in a pull request's own conversation, a COMPLETE marks the comment the Don
   expect(await settle(source, listing.settles[0]!)).toEqual({ settled: KEPT_OPEN });
   expect(github.asked.length).toBe(asking);
   // One conversation holds every discussion, so a notice there links the one it is about.
-  expect(await Effect.runPromise(Effect.gen(() => source.noticePlace!(listing.settles[0]!)))).toEqual(Option.some({ ref: listing.settles[0]!.ref, opening: listing.settles[0]!.url }));
+  expect(await Effect.runPromise(Effect.gen(() => source.noticePlace(listing.settles[0]!)))).toEqual(Option.some({ ref: listing.settles[0]!.ref, opening: Option.some(listing.settles[0]!.url) }));
 });
 
 test('a comment opening with the tag in any case and FEEDBACK: gives explicit feedback, and one under a plan nothing decided names that plan', async () => {

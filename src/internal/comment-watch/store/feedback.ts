@@ -1,4 +1,4 @@
-import { Effect, Option, pipe, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe, Schema } from 'effect';
 import { Query } from 'effect-qb';
 import type { Database } from '../../database';
 import type { IHeld } from '../held';
@@ -32,10 +32,14 @@ export class SqliteFeedback implements IFeedback {
    */
   *capture({ event, at, explicitOnly = false }: { readonly event: SourceEvent; readonly at: number; readonly explicitOnly?: boolean }): Effect.fn.Return<void, WatchStoreError> {
     if (!isOrderKind(event.kind)) return;
-    const given = event.explicitFeedback !== undefined ? { kind: 'explicit' as const, feedback: event.explicitFeedback }
-      : event.pendingPlan !== undefined && !explicitOnly ? { kind: 'plan refinement' as const, comment: event.text, plan: event.pendingPlan }
-      : null;
-    if (given === null) return;
+    const maybeGiven = Option.orElse(
+      Option.map(Option.fromUndefinedOr(event.explicitFeedback), (feedbackText) => ({ kind: 'explicit' as const, feedback: feedbackText })),
+      () => (explicitOnly
+        ? Option.none()
+        : Option.map(Option.fromUndefinedOr(event.pendingPlan), (plan) => ({ kind: 'plan refinement' as const, comment: event.text, plan }))),
+    );
+    if (Option.isNone(maybeGiven)) return;
+    const given = maybeGiven.value;
     // Written before its row is committed: a row without its words could not be handed over.
     yield* attempt('keep the feedback found', onDisk(() => this.held.write({ name: heldGiven(event.key), text: encodeGiven(given) })));
     yield* attempt('keep the feedback found', this.database.execute(pipe(
@@ -51,16 +55,21 @@ export class SqliteFeedback implements IFeedback {
   }
 
   *get(key: string): Effect.fn.Return<Option.Option<FeedbackToHandOver>, WatchStoreError> {
-    const [row] = yield* attempt('read feedback to hand over', this.database.execute(pipe(
+    const rows = yield* attempt('read feedback to hand over', this.database.execute(pipe(
       Query.select({ foundAt: feedback.found_at, lesson: feedback.lesson }), Query.from(feedback),
       Query.where(Query.and(Query.eq(feedback.key, key), Query.isNull(feedback.finished_at))),
     )));
-    if (row === undefined) return Option.none();
+    const maybeRow = EffectArray.head(rows);
+    if (Option.isNone(maybeRow)) return Option.none();
+    const row = maybeRow.value;
     const given = yield* attempt('read feedback to hand over', onDisk((): FeedbackGiven => {
       const kept = decodeGiven(this.held.read(heldGiven(key)));
       return kept.kind === 'explicit' ? kept : {
         ...kept,
-        lesson: row.lesson === null ? { state: 'not looked for' } : row.lesson === 'none' ? { state: 'none' } : { state: 'found', text: this.held.read(heldLesson(key)) },
+        lesson: Option.match(Option.fromNullOr(row.lesson), {
+          onNone: () => ({ state: 'not looked for' as const }),
+          onSome: (state) => (state === 'none' ? { state: 'none' as const } : { state: 'found' as const, text: this.held.read(heldLesson(key)) }),
+        }),
       };
     }));
     return Option.some({ key, foundAt: row.foundAt, given });

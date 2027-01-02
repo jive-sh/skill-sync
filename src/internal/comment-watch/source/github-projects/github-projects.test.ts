@@ -6,9 +6,10 @@ import { keyOf } from '../../key';
 import { afterRead } from '../../watching';
 import { watchedPlace, watchingLines } from '../../watched';
 import { sourcesOf } from '../sources';
-import type { ThreadSnapshot } from '../interface';
+import { NO_NEW_SINCE_OPTIONS, type ThreadSnapshot } from '../interface';
 import { KEPT_OPEN } from '../kept-open';
 import type { TicketSettings } from '../ticket-watch';
+import { gitHubProjectLink } from './settings';
 
 const date = (offset: number) => new Date(Date.now() + offset * 1000).toISOString();
 const user = { node_id: 'visitor', login: 'anyone', type: 'User' };
@@ -93,27 +94,27 @@ test('GitHub maps issue, review and inline IDs to the existing PR keys and repli
   const fixture = new FakeProject(true);
   const source = fixture.source();
   await Effect.runPromise(Effect.gen(function* () {
-    const first = yield* source.newSince(Option.none());
+    const first = yield* source.newSince(Option.none(), NO_NEW_SINCE_OPTIONS);
     expect(first.events).toEqual([]);
     const place = watchedPlace(afterRead({ kept: null, read: first.watched[0]!, at: 100 }));
     expect(watchingLines({ state: 'watching', places: [place] }, () => 'now')).toEqual([
       'Roadmap  read now  https://github.com/orgs/org/projects/1',
     ]);
     fixture.changed = date(10);
-    const next = yield* source.newSince(Option.some(first.cursor));
+    const next = yield* source.newSince(Option.some(first.cursor), NO_NEW_SINCE_OPTIONS);
     expect(next.events.map((e) => e.event.key)).toEqual([2, 3, 6].map((id) => keyOf({ of: 'github', id: 'node-' + id })));
     const line = next.events[2]!.event;
     expect(line.target).toMatchObject({ kind: 'project' });
     expect(line.conversation?.map((p) => p.text)).toEqual(['o/r#1 A ticket\nticket context', 'line context', 'reply @clanker']);
     expect(line.where).toBe('file.ts line 8');
-    yield* source.reply(line, '🤖: answer');
+    yield* source.reply(line, '🤖: answer', []);
     expect(fixture.written).toEqual(['/repos/o/r/pulls/1/comments/5/replies']);
     fixture.error = true;
-    expect((yield* Effect.result(Effect.gen(() => source.reply(line, 'no'))))._tag).toBe('Failure');
+    expect((yield* Effect.result(Effect.gen(() => source.reply(line, 'no', []))))._tag).toBe('Failure');
     fixture.error = false;
     fixture.active = false;
-    expect((yield* source.newSince(Option.some(next.cursor))).events).toEqual([]);
-    expect((yield* Effect.result(Effect.gen(() => source.reply(line, 'no'))))._tag).toBe('Failure');
+    expect((yield* source.newSince(Option.some(next.cursor), NO_NEW_SINCE_OPTIONS)).events).toEqual([]);
+    expect((yield* Effect.result(Effect.gen(() => source.reply(line, 'no', []))))._tag).toBe('Failure');
     expect(fixture.written).toHaveLength(1);
   }));
 });
@@ -122,10 +123,10 @@ test('GitHub refuses a next page belonging to another repository before requesti
   const fixture = new FakeProject();
   const source = fixture.source();
   await Effect.runPromise(Effect.gen(function* () {
-    const first = yield* source.newSince(Option.none());
+    const first = yield* source.newSince(Option.none(), NO_NEW_SINCE_OPTIONS);
     fixture.changed = date(10);
     fixture.nextRepository = '41881901';
-    const result = yield* Effect.result(Effect.gen(() => source.newSince(Option.some(first.cursor))));
+    const result = yield* Effect.result(Effect.gen(() => source.newSince(Option.some(first.cursor), NO_NEW_SINCE_OPTIONS)));
     expect(result._tag).toBe('Failure');
     expect(fixture.service.requests.some((request) => request.url.includes('41881901'))).toBe(false);
   }));
@@ -133,9 +134,9 @@ test('GitHub refuses a next page belonging to another repository before requesti
 
 const polled = function* (fixture: FakeProject) {
   const source = fixture.source();
-  const baseline = yield* source.newSince(Option.none());
+  const baseline = yield* source.newSince(Option.none(), NO_NEW_SINCE_OPTIONS);
   fixture.changed = date(-10);
-  return { source, listing: yield* source.newSince(Option.some(baseline.cursor)) };
+  return { source, listing: yield* source.newSince(Option.some(baseline.cursor), NO_NEW_SINCE_OPTIONS) };
 };
 const shown = (threads: ReadonlyArray<ThreadSnapshot>) => threads.map(({ posts, closed }) => ({ posts: posts.map(({ text }) => text), closed }));
 
@@ -149,7 +150,7 @@ test("an issue's comments are one thread, closed from the start, which 🎉 on i
     expect(settles.map(({ said, discussion }) => ({ said, discussion }))).toEqual(['🎉 on the first post', 'clanker COMPLETE'].map((said) => ({ said, discussion: threads[0]!.discussion })));
     const signal = settles[0]!;
     expect(yield* source.settle(signal)).toEqual({ settled: KEPT_OPEN });
-    expect(yield* source.noticePlace!(signal)).toEqual(Option.some({ ref: signal.ref, opening: signal.url }));
+    expect(yield* source.noticePlace(signal)).toEqual(Option.some({ ref: signal.ref, opening: Option.some(signal.url) }));
     expect({ written: fixture.written, resolves: fixture.resolves }).toEqual({ written: [], resolves: [] });
   }));
 });
@@ -166,7 +167,7 @@ test("a request opens a pull request's own conversation again where it was writt
     ]);
     // A 🎉 taken back and given again settles the conversation anew. A review thread is settled for good.
     fixture.hoorays.splice(0, 2, { on: 'node-1', createdAt: date(40) }, { on: 'node-5', createdAt: date(40) });
-    const later = yield* source.newSince(Option.some(listing.cursor));
+    const later = yield* source.newSince(Option.some(listing.cursor), NO_NEW_SINCE_OPTIONS);
     expect(later.settles.map(({ key }, i) => key === listing.settles[i]!.key)).toEqual([false, true]);
   }));
 });
@@ -197,10 +198,10 @@ test("a pull request's line comments are a thread to each reply chain, and a pol
     expect(new Set(listing.events.map((e) => e.conversation))).toEqual(new Set(listing.threads.map((t) => t.conversation)));
     const { ticketReads } = fixture;
     fixture.resolved = true;
-    const later = yield* source.newSince(Option.some(listing.cursor));
+    const later = yield* source.newSince(Option.some(listing.cursor), NO_NEW_SINCE_OPTIONS);
     expect(shown(later.threads)).toEqual([conversation, { ...line, closed: true }]);
     expect(fixture.ticketReads).toBe(ticketReads);
-    const restarted = yield* fixture.source().newSince(Option.some(later.cursor));
+    const restarted = yield* fixture.source().newSince(Option.some(later.cursor), NO_NEW_SINCE_OPTIONS);
     expect(shown(restarted.threads)).toEqual([conversation, { ...line, closed: true }]);
     expect(fixture.ticketReads).toBe(ticketReads + 1);
   }));
@@ -214,17 +215,39 @@ test("settling a pull request's line comments resolves that review thread, once,
     // A 🎉 from before the ticket was watched settles nothing.
     expect(listing.settles.map(({ discussion }) => discussion)).toEqual([listing.threads[1]!.discussion]);
     const signal = listing.settles[0]!;
-    expect(yield* source.noticePlace!(signal)).toEqual(Option.some({ ref: signal.ref, opening: null }));
+    expect(yield* source.noticePlace(signal)).toEqual(Option.some({ ref: signal.ref, opening: Option.none() }));
     fixture.mayResolve = false;
     const refused = yield* source.settle(signal);
     expect('missing' in refused && refused.missing.permission).toContain('the Write role in o/r');
     fixture.mayResolve = true;
     expect(yield* source.settle(signal)).toEqual({ settled: 'resolved the review thread' });
     expect(yield* source.settle(signal)).toEqual({ settled: 'the review thread was resolved already' });
-    expect(yield* source.noticePlace!(signal)).toEqual(Option.none());
+    expect(yield* source.noticePlace(signal)).toEqual(Option.none());
     fixture.threadGone = true;
-    expect((yield* source.newSince(Option.some(listing.cursor))).threads.map(({ closed }) => closed)).toEqual([true, true]);
+    expect((yield* source.newSince(Option.some(listing.cursor), NO_NEW_SINCE_OPTIONS)).threads.map(({ closed }) => closed)).toEqual([true, true]);
     expect(yield* source.settle(signal)).toEqual({ settled: 'the review thread is gone already' });
     expect(fixture.resolves).toEqual(['thread']);
+  }));
+});
+
+test('gitHubProjectLink normalizes org/user links and rejects out-of-range numbers, userinfo, or wrong origins', () => {
+  expect(gitHubProjectLink('https://github.com/orgs/Acme/projects/2147483647/views/3')).toEqual(Option.some('https://github.com/orgs/acme/projects/2147483647'));
+  expect(gitHubProjectLink('https://github.com/users/Alex/projects/4/')).toEqual(Option.some('https://github.com/users/alex/projects/4'));
+  expect(gitHubProjectLink('https://github.com/orgs/Acme/projects/2147483648')).toEqual(Option.none());
+  expect(gitHubProjectLink('https://user:pass@github.com/orgs/Acme/projects/1')).toEqual(Option.none());
+  expect(gitHubProjectLink('https://example.com/orgs/Acme/projects/1')).toEqual(Option.none());
+  expect(gitHubProjectLink('not a url')).toEqual(Option.none());
+});
+
+test('deleted GitHub users and null comment bodies render safely as deleted user and empty text', async () => {
+  const fixture = new FakeProject();
+  fixture.comments.push({ ...note(9, '@clanker from ghost'), created_at: date(6), user: null as never, body: null as never });
+  fixture.comments.push({ ...note(10, '@clanker deleted author'), created_at: date(7), user: null as never });
+  await Effect.runPromise(Effect.gen(function* () {
+    const { listing } = yield* polled(fixture);
+    const deleted = listing.events.find((e) => e.event.text === '@clanker deleted author');
+    expect(deleted).toBeDefined();
+    expect(deleted?.event.conversation?.map((p) => [p.author, p.text])).toContainEqual(['deleted user', '']);
+    expect(deleted?.event.conversation?.map((p) => [p.author, p.text])).toContainEqual(['deleted user', '@clanker deleted author']);
   }));
 });

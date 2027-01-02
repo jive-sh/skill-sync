@@ -5,25 +5,27 @@ import type { IHeld } from '../held';
 import { pullsPlace } from '../fakes/places.test';
 import { t3Only } from '../fakes/fake-t3.test';
 import { emptyDatabase, openStore } from '../fakes/opened-store.test';
-import { THREAD_SHOWS_A_POST_AFTER_SECONDS } from '../store/interface';
+import { NO_NEW_SINCE_OPTIONS, THREAD_POST_DEFAULTS } from '../source/interface';
+import { ADD_POST_DEFAULTS, THREAD_SHOWS_A_POST_AFTER_SECONDS } from '../store/interface';
 import { postOnce } from './post-once';
+import { postParts } from './post-parts';
 
 const setUp = async () => {
   const place = pullsPlace();
   const source = place.source();
-  await Effect.runPromise(Effect.gen(() => source.newSince(Option.none())));
+  await Effect.runPromise(Effect.gen(() => source.newSince(Option.none(), NO_NEW_SINCE_OPTIONS)));
   place.later();
   place.comment('a question');
-  const listing = await Effect.runPromise(Effect.gen(() => source.newSince(Option.none())));
+  const listing = await Effect.runPromise(Effect.gen(() => source.newSince(Option.none(), NO_NEW_SINCE_OPTIONS)));
   const files = new Map<string, string>();
   const held: IHeld = { has: (name) => files.has(name), write: ({ name, text }) => { files.set(name, text); }, read: (name) => files.get(name)!, remove: (name) => { files.delete(name); } };
   const store = openStore(emptyDatabase(), held, t3Only);
   const event = { key: 'a'.repeat(24), kind: 'line comment' as const, post: 'line:102', target: { kind: 'pull request' as const, url: 'u' }, ref: JSON.stringify({ repository: 'some-owner/some-repo', pull: 1, thread: String(place.github.notes.find((n) => n.body.includes('a question'))!.id) }), url: 'u', title: 't', text: 'x', where: null, conversation: null, opening: null, acknowledgementLine: null };
-  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { ...listing, events: [{ event, before: false, conversation: event.ref }] }, *classify() { return 'queued'; }, at: 0 })));
+  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { ...listing, events: [{ event, before: false, reopens: false, conversation: event.ref }] }, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: 0 })));
   let now = 1000;
-  const id = Effect.runSync(Effect.gen(() => store.addPost({ key: event.key, purpose: 'acknowledgement', text: '🤖: an answer', at: now })));
+  const id = Effect.runSync(Effect.gen(() => store.addPost({ ...ADD_POST_DEFAULTS, key: event.key, purpose: 'acknowledgement', text: '🤖: an answer', at: now })));
   const make = () => Effect.runPromise(Effect.result(postOnce({ sources: [source], store, now: () => now })(id)));
-  return { ...place, make, pass: (seconds: number) => { now += seconds; }, thread: Number(JSON.parse(event.ref).thread) };
+  return { ...place, store, id, now: () => now, make, pass: (seconds: number) => { now += seconds; }, thread: Number(JSON.parse(event.ref).thread) };
 };
 const outcome = (r: Awaited<ReturnType<Awaited<ReturnType<typeof setUp>>['make']>>) => (Result.isSuccess(r) ? r.success.outcome : r.failure._tag);
 
@@ -62,4 +64,23 @@ test('a try whose answer was lost is held until the conversation is sure to show
   pass(2);
   expect(outcome(await make())).toBe('already there');
   expect(holding('🤖: an answer').length).toBe(1);
+});
+
+test('a post whose source is no longer watched is refused', async () => {
+  const { store, id, now } = await setUp();
+  const result = await Effect.runPromise(Effect.result(postOnce({ sources: [], store, now })(id)));
+  expect(Result.isSuccess(result) && result.success).toMatchObject({ outcome: 'refused', why: expect.stringContaining('no longer watches') });
+});
+
+test('postParts fails with ServiceUnavailable when given no parts or image files without a verification thread', async () => {
+  const { store, id, now } = await setUp();
+  const post = Effect.runSync(Effect.gen(() => store.post({ id, now: now() })));
+  const prepared = {
+    parts: () => [],
+    *send(text: string) { return { ...THREAD_POST_DEFAULTS, post: 'p-1', text, url: 'https://example.invalid/p-1', author: 'the-account', mine: true }; },
+  };
+  const emptyParts = Effect.runSync(Effect.result(Effect.gen(() => postParts({ store, post, posts: [], prepared, parts: [], now }))));
+  expect(Result.isFailure(emptyParts) && emptyParts.failure._tag).toBe('ServiceUnavailable');
+  const missingThread = Effect.runSync(Effect.result(Effect.gen(() => postParts({ store, post, posts: [], prepared, parts: ['hello'], files: [[]], now }))));
+  expect(Result.isFailure(missingThread) && missingThread.failure._tag).toBe('ServiceUnavailable');
 });

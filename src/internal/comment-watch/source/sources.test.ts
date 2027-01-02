@@ -3,6 +3,7 @@ import { Effect, Option } from 'effect';
 import { FakeSignIn, noSkillSyncService } from '../../fakes/fake-fetch.test';
 import { pullsPlace } from '../fakes/places.test';
 import { decodeSettings } from '../settings';
+import { NO_NEW_SINCE_OPTIONS } from './interface';
 import { sourcesOf } from './sources';
 
 const doc = (document: string) => ({ kind: 'google-doc', document, tabs: ['t.1'], tokenCommand: ['print-token', document] });
@@ -16,7 +17,7 @@ test("each Doc is a source signed in by its own command, and every repository an
   expect(sources.map((s) => s.id)).toEqual(['google-doc:a', 'google-doc:b', 'github']);
   expect(signedIn).toEqual([{ service: 'Google Docs', command: ['print-token', 'a'] }, { service: 'Google Docs', command: ['print-token', 'b'] }, { service: 'GitHub', command: ['gh', 'auth', 'token'] }]);
   // Both authors, and the tag the settings name.
-  const list = (cursor: string | null) => Effect.runPromise(Effect.gen(() => sources[2]!.newSince(Option.fromNullishOr(cursor))));
+  const list = (cursor: string | null) => Effect.runPromise(Effect.gen(() => sources[2]!.newSince(Option.fromNullishOr(cursor), NO_NEW_SINCE_OPTIONS)));
   const { cursor } = await list(null);
   github.now += 60;
   github.note({ on: 1, text: '@robin one' });

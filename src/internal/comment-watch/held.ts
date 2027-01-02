@@ -1,4 +1,5 @@
 /** Texts kept only until they are done with, one file each by name: the words of what is waiting to be delivered or posted. */
+import { Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -9,6 +10,8 @@ export interface IHeld {
   readonly read: (name: string) => string;
   readonly remove: (name: string) => void;
 }
+
+export const heldFolderOption = (held: IHeld): Option.Option<string> => Option.fromUndefinedOr(held.folder);
 
 export const heldIn = (folder: string): IHeld => ({
   folder,

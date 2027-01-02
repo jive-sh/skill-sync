@@ -1,3 +1,4 @@
+import * as acp from '@agentclientprotocol/sdk';
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { Effect, Option, Result } from 'effect';
@@ -6,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ACP_ADAPTERS } from '../../writer/acp-adapter';
-import { WriterError, type AcpLaunch, type InferenceSubscription } from '../../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, WriterError, type AcpLaunch, type InferenceSubscription } from '../../writer/interface';
 import { selectWriter } from '../../writer/selection';
 import { DraftingDispatcher, DRAFTING_INSTRUCTIONS } from '../dispatch/drafting';
 import type { IDispatchExperiment } from '../dispatch/experiment';
@@ -19,10 +20,10 @@ import { heldIn } from '../held';
 import { harnessFolder, harnessLog, watchDatabase, watchHeld } from '../paths';
 import type { SourceEvent } from '../source/interface';
 import { openStore } from '../fakes/opened-store.test';
-import { SubprocessAcpClient } from './acp';
+import { modelOptionFor, refused, resetsAtOf, SubprocessAcpClient } from './acp';
 import { FAKE_AGENT, FAKE_MODEL } from './fake-acp-agent.test';
 import { AgentHarness } from './impl';
-import { SqliteHarnessLog } from './log';
+import { SqliteHarnessLog, wordsOf } from './log';
 
 const folders: string[] = [];
 const connections: Database[] = [];
@@ -48,7 +49,7 @@ const harnessOnly: IDispatchExperiment = { *assignmentOf() { return 'custom'; } 
 const subscription = (tool: string, env: Readonly<Record<string, string>> = {}, launch?: { readonly command: string; readonly args: ReadonlyArray<string> }): InferenceSubscription => ({
   tool, provider: 'claude', model: FAKE_MODEL,
   acpAgent: () => Option.some({ command: launch?.command ?? process.execPath, args: launch?.args ?? [FAKE_AGENT], env: { PATH: process.env['PATH'] ?? '', ...env } }),
-  async available() { return { available: true }; },
+  async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
   *write() { return yield* Effect.fail(new WriterError({ reason: 'the harness never asks a subscription to write' })); },
 });
 
@@ -72,11 +73,11 @@ const setUp = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
   /** A new comment, delivered: its first Tell starts the harness turn, and the Tell it wakes hands the draft over. */
   const draft = async (key: string, text?: string) => {
     await run(() => store.take({
-      source: source.id, at: clock, *classify() { return 'queued'; },
-      listing: { cursor: String(++taken), notes: [], watched: [], events: [{ event: comment(key, text), before: false, conversation: key }], settles: [], threads: [] },
+      source: source.id, at: clock, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+      listing: { cursor: String(++taken), notes: [], watched: [], events: [{ event: comment(key, text), before: false, reopens: false, conversation: key }], settles: [], threads: [] },
     }));
     const queue = (await run(() => store.toDeliver()))[0]!;
-    const delivery = await run(() => store.prepare({ target, queue, events: [key], sentBack: [], message: `New comment ${key}: ${text ?? comment(key).text}`, at: clock }));
+    const delivery = await run(() => store.prepare({ target, queue: Option.some(queue), events: [key], sentBack: [], message: `New comment ${key}: ${text ?? comment(key).text}`, at: clock }));
     let woken!: () => void;
     const ended = new Promise<void>((resolve) => { woken = resolve; });
     const tell = async () => Effect.runPromise(Effect.result(send({ store, routes, sources: [source], tag: 'tag', now })(
@@ -264,3 +265,26 @@ test('deleting the harness log leaves the watch database untouched, and the next
   expect(logRows('SELECT session FROM sessions')).toHaveLength(1);
   expect(await drafts()).toEqual(['🤖: - Sepals guard the bud.', '🤖: - Sepals guard the bud.']);
 }, 30_000);
+
+test('ACP helpers handle missing/invalid quota resets, model selection, permission refusals, and nested log words', () => {
+  expect(resetsAtOf({ resetsAt: '2026-12-17T18:00:00.000Z' })).toEqual(Option.some(Date.parse('2026-12-17T18:00:00.000Z') / 1000));
+  expect(resetsAtOf(null)).toEqual(Option.none());
+  expect(resetsAtOf('2026-12-17T18:00:00.000Z')).toEqual(Option.none());
+  expect(resetsAtOf({ resetsAt: 'not-a-date' })).toEqual(Option.none());
+  expect(resetsAtOf({})).toEqual(Option.none());
+
+  const selectModel: acp.SessionConfigOption = {
+    id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'default',
+    options: [{ value: 'default', name: 'Default' }, { value: FAKE_MODEL, name: 'Fake' }],
+  };
+  expect(modelOptionFor(Option.none(), FAKE_MODEL)).toEqual(Option.none());
+  expect(modelOptionFor(Option.some([selectModel]), FAKE_MODEL)).toEqual(Option.some('model'));
+  expect(modelOptionFor(Option.some([selectModel]), 'default')).toEqual(Option.none());
+  expect(modelOptionFor(Option.some([selectModel]), 'unknown')).toEqual(Option.none());
+
+  const baseReq = { sessionId: 's', toolCall: { toolCallId: 'call-1', title: 'Write' } };
+  expect(refused({ ...baseReq, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }] })).toEqual({ outcome: { outcome: 'cancelled' } });
+  expect(refused({ ...baseReq, options: [{ optionId: 'no', name: 'Never', kind: 'reject_always' }] })).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } });
+
+  expect(wordsOf({ a: 'first', b: [null, 42, true, { c: 'second' }], d: 'third' })).toBe('first\nsecond\nthird');
+});

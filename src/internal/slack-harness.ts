@@ -1,11 +1,16 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { Effect, Option, Schema, Semaphore } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema, Semaphore } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import { COMMAND_GUIDE } from './harness-commands/syntax';
 import { SlackApi, Timestamp, answerText, authoredBy, firstBlockId, type Message } from './slack/api';
 import { ChannelId, slackTokenFile, type SlackApp } from './slack/app';
+
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+
+const isRootMessage = (message: Message): boolean =>
+  Option.match(Option.fromUndefinedOr(message.thread_ts), { onNone: () => true, onSome: (threadTs) => threadTs === message.ts });
 
 export interface SlackHarnessSettings {
   readonly kind: 'slack';
@@ -35,24 +40,36 @@ const digest = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(
 // A retry after an ambiguous write is read-only. Slack may still omit the post from
 // history, so an empty search cannot authorize another chat.postMessage.
 function* recover(api: SlackApi, settings: SlackHarnessSettings, requestId: string) {
-  const { channel, threadTs } = settings;
+  const { channel } = settings;
+  const maybeThreadTs = Option.fromUndefinedOr(settings.threadTs);
   const me = yield* api.identity();
   yield* api.channel(channel);
   // Match SlackApi.postOnce's first block, including requests sent before local receipts.
-  const blockId = 'skill-sync-' + digest([me.team, channel, threadTs, requestId]);
+  const blockId = 'skill-sync-' + digest([me.team, channel, Option.getOrUndefined(maybeThreadTs), requestId]);
   const matches = (m: Message) => authoredBy(m, me) && Option.contains(firstBlockId(m), blockId);
-  if (threadTs) {
+  if (Option.isSome(maybeThreadTs)) {
+    const threadTs = maybeThreadTs.value;
     const messages = yield* api.thread({ channel, root: threadTs });
-    return messages.find(m => m.thread_ts === threadTs && m.ts !== threadTs && matches(m))?.ts;
+    return Option.map(
+      EffectArray.findFirst(messages, (m) => Option.contains(Option.fromUndefinedOr(m.thread_ts), threadTs) && m.ts !== threadTs && matches(m)),
+      (m) => m.ts,
+    );
   }
   let page = yield* api.history({ channel });
   for (;;) {
-    const found = page.messages.find(m => (!m.thread_ts || m.thread_ts === m.ts) && matches(m));
-    if (found) return found.ts;
-    if (!page.has_more && !page.response_metadata?.next_cursor) return undefined;
-    const latest = page.messages.at(-1)!.ts;
+    const found = EffectArray.findFirst(page.messages, (m) => isRootMessage(m) && matches(m));
+    if (Option.isSome(found)) return Option.some(found.value.ts);
+    const hasMore = Option.contains(Option.fromUndefinedOr(page.has_more), true);
+    const hasNextCursor = Option.exists(
+      Option.flatMap(Option.fromUndefinedOr(page.response_metadata), (meta) => Option.fromUndefinedOr(meta.next_cursor)),
+      (cursor) => cursor.length > 0,
+    );
+    if (!hasMore && !hasNextCursor) return Option.none<string>();
+    const maybeLatest = Option.map(EffectArray.last(page.messages), (m) => m.ts);
+    if (Option.isNone(maybeLatest)) return Option.none<string>();
+    const latest = maybeLatest.value;
     page = yield* api.history({ channel, latest });
-    if (page.messages.length && page.messages[0]!.ts >= latest) throw new Error('Slack history did not advance');
+    if (Option.exists(EffectArray.head(page.messages), (first) => first.ts >= latest)) throw new Error('Slack history did not advance');
   }
 }
 
@@ -61,13 +78,17 @@ export async function runSlackHarness(
   input: Request,
   options: { api?: SlackApi; client?: HttpClient.HttpClient; pollMs?: number; timeoutMs?: number } = {},
 ): Promise<string> {
-  const { channel, threadTs, botUser } = input.settings;
+  const { channel, botUser } = input.settings;
+  const maybeThreadTs = Option.fromUndefinedOr(input.settings.threadTs);
   if (!Schema.is(ChannelId)(channel) || !/^[UW][A-Z0-9]+$/.test(botUser)
-    || (threadTs !== undefined && !Schema.is(Timestamp)(threadTs))
+    || Option.exists(maybeThreadTs, (ts) => !Schema.is(Timestamp)(ts))
     || !input.requestId.trim() || !input.prompt.trim()) throw new Error('Invalid Slack harness channel, bot, thread or request');
   input.signal.throwIfAborted();
-  const key = JSON.stringify(threadTs ? [channel, 'thread', threadTs] : [channel, 'request', input.requestId]);
-  const gate = locks.get(key) ?? { lock: Semaphore.makeUnsafe(1), users: 0 };
+  const key = JSON.stringify(Option.match(maybeThreadTs, {
+    onNone: () => [channel, 'request', input.requestId],
+    onSome: (threadTs) => [channel, 'thread', threadTs],
+  }));
+  const gate = Option.getOrElse(mapGet(locks, key), () => ({ lock: Semaphore.makeUnsafe(1), users: 0 }));
   gate.users++;
   locks.set(key, gate);
   const task = Effect.gen(function* () {
@@ -79,14 +100,21 @@ export async function runSlackHarness(
       writeFileSync(file, id, { flag: 'wx', mode: 0o600 });
       claimed = true;
     };
-    const api = options.api ?? new SlackApi({
-      client: HttpClient.tapRequest(options.client ?? (yield* HttpClient.HttpClient), request =>
-        request.url.endsWith('/api/chat.postMessage') ? Effect.sync(claim) : Effect.void),
-      tokenFile: slackTokenFile(input.home, input.slack), slack: input.slack,
-    });
+    const maybeOptionsApi = Option.fromUndefinedOr(options.api);
+    const maybeOptionsClient = Option.fromUndefinedOr(options.client);
+    const api = Option.isSome(maybeOptionsApi)
+      ? maybeOptionsApi.value
+      : new SlackApi({
+        client: HttpClient.tapRequest(
+          Option.isSome(maybeOptionsClient) ? maybeOptionsClient.value : (yield* HttpClient.HttpClient),
+          (request) => (request.url.endsWith('/api/chat.postMessage') ? Effect.sync(claim) : Effect.void),
+        ),
+        tokenFile: slackTokenFile(input.home, input.slack),
+        slack: input.slack,
+      });
     const target = yield* api.botUser(botUser);
     const me = yield* api.identity();
-    const id = digest([channel, threadTs, botUser, input.requestId, input.prompt]);
+    const id = digest([channel, Option.getOrUndefined(maybeThreadTs), botUser, input.requestId, input.prompt]);
     const marker = 'FINAL-' + id.slice(0, 24);
     const requestId = 'harness:' + id;
     // Bind each logical ID to its original destination and prompt before sending. Store
@@ -96,15 +124,15 @@ export async function runSlackHarness(
     let request: string;
     if (existsSync(file)) {
       if (readFileSync(file, 'utf8') !== id) throw new Error('Conflicting Slack harness request ID');
-      const found = yield* recover(api, input.settings, requestId);
-      if (!found) throw new Error('Slack has not confirmed the previous harness request');
-      request = found;
+      const maybeFound = yield* recover(api, input.settings, requestId);
+      if (Option.isNone(maybeFound)) throw new Error('Slack has not confirmed the previous harness request');
+      request = maybeFound.value;
     } else {
       // With an injected API, postOnce is the last observable boundary before a write.
-      if (options.api) claim();
+      if (Option.isSome(maybeOptionsApi)) claim();
       request = yield* Effect.gen(() => api.postOnce({
         channel,
-        ...(threadTs ? { root: threadTs } : {}),
+        ...(Option.isSome(maybeThreadTs) ? { root: maybeThreadTs.value } : {}),
         mention: target.id,
         requestId,
         text: [
@@ -119,28 +147,28 @@ export async function runSlackHarness(
       // postOnce can also discover an existing request made before local receipts.
       if (!claimed) claim();
     }
-    const root = threadTs ?? request;
+    const root = Option.getOrElse(maybeThreadTs, () => request);
     const started = Date.now();
     for (;;) {
       const messages = yield* api.thread({ channel, root });
       for (const reply of messages) {
-        if (reply.thread_ts !== root || reply.ts <= request) continue;
+        if (!Option.contains(Option.fromUndefinedOr(reply.thread_ts), root) || reply.ts <= request) continue;
         // A bot_message may have no user. Never trust an app's editable display name.
         if (!authoredBy(reply, target)) continue;
-        const [first, ...rest] = answerText(reply, { markdown: input.markdown }).split(/\r?\n/);
-        if (first !== marker) continue;
-        const body = rest.join('\n').trim();
+        const lines = answerText(reply, { markdown: input.markdown }).split(/\r?\n/);
+        if (!Option.contains(EffectArray.head(lines), marker)) continue;
+        const body = lines.slice(1).join('\n').trim();
         if (body) return body;
       }
       // Short drafts often finish within seconds. Slow down only for long-running reviews.
-      yield* Effect.sleep(options.pollMs ?? (Date.now() - started < 30_000 ? 2_000 : 5_000));
+      yield* Effect.sleep(Option.getOrElse(Option.fromUndefinedOr(options.pollMs), () => (Date.now() - started < 30_000 ? 2_000 : 5_000)));
     }
   });
   try {
     // On timeout or loss of the post response a retry re-reads the same marked Slack request.
     // There is intentionally no fallback to local model inference.
     return await Effect.runPromise(
-      Effect.timeout(gate.lock.withPermit(task), options.timeoutMs ?? 15 * 60_000).pipe(Effect.provide(FetchHttpClient.layer)),
+      Effect.timeout(gate.lock.withPermit(task), Option.getOrElse(Option.fromUndefinedOr(options.timeoutMs), () => 15 * 60_000)).pipe(Effect.provide(FetchHttpClient.layer)),
       { signal: input.signal },
     );
   } finally {

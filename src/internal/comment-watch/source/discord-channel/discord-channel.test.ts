@@ -4,11 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { keyOf } from '../../key';
 import { sameWords } from '../../protocol';
-import type { Listing } from '../interface';
+import { afterRead } from '../../watching';
+import { NO_NEW_SINCE_OPTIONS, type Listing } from '../interface';
 import { DiscordApi } from '../../../discord/api';
 import { discordBotOf, saveBotToken } from '../../../discord/bot';
 import { ALEX, BOT, CHANNEL, FakeDiscord, GUILD, OTHER_BOT, SAM } from '../../../discord/fake-discord.test';
 import { DiscordChannelSource } from './impl';
+import { discordChannelKind } from './kind';
+import { botReplies, nameOf, postsOf, textOf } from './messages';
+import { replyParts } from './reply-parts';
+import { channelOfLink, discordLink } from './settings';
 import { MAX_MESSAGE_LENGTH, splitForDiscord } from '../../../discord/text';
 
 const TOKEN = 'bot-token';
@@ -41,10 +46,13 @@ test('a Gateway wake validates the guild, bot, cursor and explicit mention befor
   const chatter = discord.say({ text: 'just talking' });
   const post = discord.say({ text: '<@' + BOT.id + '> please check' });
   const seen: number[] = [];
-  const wake = (message: string, tenant = GUILD, bot = BOT.id) => run(() => source.newSince(cursor, undefined, undefined, {
-    notice: { type: 'commentEvent', platform: 'discord', bot, tenant, resource: CHANNEL.id, conversation: CHANNEL.id,
-      post: message, id: '1'.repeat(64), kind: 'comment', fallback: false },
-    *eligible() { return true; }, requested: (_, messageAt) => function* () { seen.push(messageAt); },
+  const wake = (message: string, tenant = GUILD, bot = BOT.id) => run(() => source.newSince(cursor, {
+    ...NO_NEW_SINCE_OPTIONS,
+    pickup: Option.some({
+      notice: { type: 'commentEvent', platform: 'discord', bot, tenant, resource: CHANNEL.id, conversation: CHANNEL.id,
+        post: message, id: '1'.repeat(64), kind: 'comment', fallback: false },
+      *eligible() { return true; }, requested: (_, messageAt) => function* () { seen.push(messageAt); },
+    }),
   }));
   await wake(post, 'other');
   await wake(post, GUILD, 'other');
@@ -339,4 +347,59 @@ test('reminders stay in a currently watched channel or active bot-owned thread',
   discord.forbidden.add(CHANNEL.id);
   await list(source, third.cursor);
   expect(source.acceptsReminder(channelEvent)).toBe(false);
+});
+
+test('Discord settings, kind, message, and reply-part helpers handle absent and boundary values', () => {
+  expect(channelOfLink(' 1582289554248048710 ')).toEqual(Option.some('1582289554248048710'));
+  expect(channelOfLink('https://discord.com/channels/@me/1582289554248048710')).toEqual(Option.some('1582289554248048710'));
+  expect(channelOfLink('https://ptb.discord.com/channels/123/456/789')).toEqual(Option.some('456'));
+  expect(channelOfLink('https://canary.discordapp.com/channels/123/456/')).toEqual(Option.some('456'));
+  expect(channelOfLink('http://discord.com/channels/123/456')).toEqual(Option.none());
+  expect(channelOfLink('https://example.com/channels/123/456')).toEqual(Option.none());
+
+  expect(discordLink({ guild: Option.none(), channel: '456' })).toBe('https://discord.com/channels/@me/456');
+  expect(discordLink({ guild: Option.some('123'), channel: '456', message: '789' })).toBe('https://discord.com/channels/123/456/789');
+
+  expect(nameOf({ id: '1', username: 'sam', global_name: null })).toBe('sam');
+  expect(nameOf({ id: '1', username: 'sam', global_name: 'Sam' })).toBe('Sam');
+  const msg = {
+    id: '10', channel_id: '456', author: ALEX, content: `<@${BOT.id}> ping <@${SAM.id}> and <@999>`,
+    type: 0, mentions: [SAM],
+  };
+  expect(textOf({ message: msg, bot: BOT.id, tag: 'clanker' })).toBe('@clanker ping @Sam and <@999>');
+
+  const grouped = postsOf({
+    bot: BOT.id,
+    messages: [
+      { id: '1', channel_id: '456', author: BOT, content: '🤖: part 1', type: 0, mentions: [] },
+      { id: '2', channel_id: '456', author: BOT, content: 'part 2', type: 0, mentions: [] },
+      { id: '3', channel_id: '456', author: BOT, content: '🤖: next reply', type: 0, mentions: [], message_reference: { message_id: '9' } },
+    ],
+  });
+  expect(grouped.map((p) => p.parts.map((m) => m.id))).toEqual([['1', '2'], ['3']]);
+  expect(botReplies({
+    bot: BOT.id,
+    to: '9',
+    messages: [
+      { id: '3', channel_id: '456', author: BOT, content: '🤖: matched', type: 19, mentions: [], message_reference: { message_id: '9' } },
+      { id: '4', channel_id: '456', author: BOT, content: '🤖: other', type: 19, mentions: [] },
+    ],
+  }).map((r) => r.first)).toEqual(['3']);
+
+  expect(replyParts({ text: 'hello', footer: '' })).toEqual(['hello']);
+  expect(replyParts({ text: 'hello', footer: '\n-- footer' })).toEqual(['hello\n-- footer']);
+  const full = 'a'.repeat(MAX_MESSAGE_LENGTH - 2);
+  expect(replyParts({ text: full, footer: '\n-- footer' })).toEqual([full, '-- footer']);
+
+  const unnamed = discordChannelKind.watched(afterRead({
+    kept: null,
+    read: { id: '456', kind: 'discord-channel', name: null, missing: null, link: 'https://discord.com/channels/@me/456', entries: [] },
+    at: 1,
+  }));
+  expect(unnamed).toMatchObject({ kind: 'discord-channel', channel: '456', threads: null });
+  const rendered = discordChannelKind.lines({
+    place: unnamed,
+    line: ({ depth, name }) => `${depth}:${name}`,
+  });
+  expect(rendered).toEqual(['0:Discord channel 456']);
 });

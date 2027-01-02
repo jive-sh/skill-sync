@@ -1,10 +1,10 @@
 import { readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { Result, Schema } from "effect";
+import { Option, Result, Schema } from "effect";
 import type { AccountLimits, LocalUse, UsageWindow } from "../wire";
 import {
-  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, homesNamed, inSessionOrder, isDirectory, linesFromEnd, parseJson, unknownShape, windowName,
+  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, homesNamed, inSessionOrder, isDirectory, linesFromEnd, mapGet, noneIdentity, noneString, parseJson, recordGet, unknownShape, windowName,
   type AccountContext, type AccountReading, type AgentTool,
 } from "./agent-tool";
 import { askJsonRpc, isFile, type RpcResponse } from "./command";
@@ -75,29 +75,37 @@ export function extensionBinaries(home: string): string[] {
 }
 
 async function readCodexAccount(account: string, { home, now, findCommand, liveOnly }: AccountContext): Promise<AccountReading> {
+  const maybeLiveOnly = Option.fromUndefinedOr(liveOnly);
   const fallback = (reason: string): AccountReading => ({
-    identity: null, limits: liveOnly ? { state: "unknown", reason } : savedLimits(account, reason),
+    identity: noneIdentity, limits: Option.isSome(maybeLiveOnly) ? { state: "unknown", reason } : savedLimits(account, reason),
   });
-  const command = findCommand({ name: "codex", also: [...appBundles(home), ...extensionBinaries(home)] });
-  if (command === undefined) return fallback("`codex` was not found");
+  const maybeCommand = Option.fromUndefinedOr(findCommand({ name: "codex", also: [...appBundles(home), ...extensionBinaries(home)] }));
+  if (Option.isNone(maybeCommand)) return fallback("`codex` was not found");
   // `account/rateLimits/read` is sent without params: older versions refuse any (`invalid type: map, expected unit`).
   const asked = await askJsonRpc({
     name: "codex app-server",
-    command,
+    command: maybeCommand.value,
     args: ["app-server"],
     env: { ...process.env, CODEX_HOME: account },
     cwd: tmpdir(),
     timeoutMs: CLI_TIMEOUT_MS,
-    ...(liveOnly && { signal: liveOnly.signal }),
+    ...(Option.isSome(maybeLiveOnly) ? { signal: maybeLiveOnly.value.signal } : {}),
     messages: [
-      { id: 1, method: "initialize", params: { clientInfo: { name: "skill-sync", title: null, version: "1" }, capabilities: null } },
+      { id: 1, method: "initialize", params: { clientInfo: { name: "skill-sync", title: noneString, version: "1" }, capabilities: Option.getOrNull(Option.none<never>()) } },
       { method: "initialized" },
       { id: REQUEST_ACCOUNT, method: "account/read", params: {} },
       { id: REQUEST_RATE_LIMITS, method: "account/rateLimits/read" },
     ],
   });
   if (asked.kind === "failed") return fallback(asked.reason);
-  return parseAppServerAnswers({ account: asked.answers.get(REQUEST_ACCOUNT)!, rateLimits: asked.answers.get(REQUEST_RATE_LIMITS)!, now });
+  const maybeAnswers = Option.all({
+    account: mapGet(asked.answers, REQUEST_ACCOUNT),
+    rateLimits: mapGet(asked.answers, REQUEST_RATE_LIMITS),
+  });
+  return Option.match(maybeAnswers, {
+    onNone: () => fallback("`codex app-server` answer was missing"),
+    onSome: (answers) => parseAppServerAnswers({ account: answers.account, rateLimits: answers.rateLimits, now }),
+  });
 }
 
 const REQUEST_ACCOUNT = 2;
@@ -125,37 +133,47 @@ const RateLimitsResponse = Schema.Struct({
 
 /** The account and its limits from the two answers `codex app-server` gave. */
 export function parseAppServerAnswers(input: { readonly account: RpcResponse; readonly rateLimits: RpcResponse; readonly now: number }): AccountReading {
-  if (input.account.error !== undefined) {
-    return { identity: null, limits: { state: "unknown", reason: `\`account/read\` failed: ${input.account.error.message.slice(0, 160)}` } };
+  const maybeAccountError = Option.fromUndefinedOr(input.account.error);
+  if (Option.isSome(maybeAccountError)) {
+    return { identity: noneIdentity, limits: { state: "unknown", reason: `\`account/read\` failed: ${maybeAccountError.value.message.slice(0, 160)}` } };
   }
   const decodedAccount = Schema.decodeUnknownResult(AccountResponse)(input.account.result);
-  if (Result.isFailure(decodedAccount)) return { identity: null, limits: unknownShape("Codex's `account/read` answer", decodedAccount.failure.issue) };
-  const signedIn = decodedAccount.success.account;
-  if (signedIn === null) return { identity: null, limits: { state: "none", reason: "signed out" } };
-  if (signedIn.type !== "chatgpt" || typeof signedIn.email !== "string") {
-    return { identity: null, limits: { state: "none", reason: `signed in with ${signedIn.type}: no plan limits` } };
+  if (Result.isFailure(decodedAccount)) return { identity: noneIdentity, limits: unknownShape("Codex's `account/read` answer", decodedAccount.failure.issue) };
+  const maybeSignedIn = Option.fromNullOr(decodedAccount.success.account);
+  if (Option.isNone(maybeSignedIn)) return { identity: noneIdentity, limits: { state: "none", reason: "signed out" } };
+  const signedIn = maybeSignedIn.value;
+  const maybeEmail = Option.fromNullishOr(signedIn.email);
+  if (signedIn.type !== "chatgpt" || Option.isNone(maybeEmail)) {
+    return { identity: noneIdentity, limits: { state: "none", reason: `signed in with ${signedIn.type}: no plan limits` } };
   }
-  const plan = signedIn.planType;
-  const identity = { id: signedIn.email, email: signedIn.email, plan: typeof plan === "string" && plan !== "unknown" ? plan : null };
+  const plan = Option.getOrNull(Option.filter(Option.fromNullishOr(signedIn.planType), (value) => value !== "unknown"));
+  const identity = { id: maybeEmail.value, email: maybeEmail.value, plan };
 
-  if (input.rateLimits.error !== undefined) {
-    return { identity, limits: { state: "unknown", reason: `\`account/rateLimits/read\` failed: ${input.rateLimits.error.message.slice(0, 160)}` } };
+  const maybeLimitsError = Option.fromUndefinedOr(input.rateLimits.error);
+  if (Option.isSome(maybeLimitsError)) {
+    return { identity, limits: { state: "unknown", reason: `\`account/rateLimits/read\` failed: ${maybeLimitsError.value.message.slice(0, 160)}` } };
   }
   const decodedLimits = Schema.decodeUnknownResult(RateLimitsResponse)(input.rateLimits.result);
   if (Result.isFailure(decodedLimits)) return { identity, limits: unknownShape("Codex's `account/rateLimits/read` answer", decodedLimits.failure.issue) };
-  const snapshot = decodedLimits.success.rateLimitsByLimitId?.["codex"] ?? decodedLimits.success.rateLimits;
+  const maybeCodexSnapshot = Option.flatMap(
+    Option.fromNullishOr(decodedLimits.success.rateLimitsByLimitId),
+    (byId) => recordGet(byId, "codex"),
+  );
+  const snapshot = Option.getOrElse(maybeCodexSnapshot, () => decodedLimits.success.rateLimits);
   return {
     identity,
     limits: {
       state: "reading",
       asOf: input.now,
       source: "account",
-      windows: [snapshot.primary, snapshot.secondary].flatMap((window) => window === null ? [] : [{
-        name: windowName(window.windowDurationMins),
-        minutes: window.windowDurationMins,
-        usedPercent: window.usedPercent,
-        resetsAt: window.resetsAt === null ? null : window.resetsAt * 1000,
-      }]),
+      windows: [snapshot.primary, snapshot.secondary].flatMap((window) =>
+        Option.toArray(Option.map(Option.fromNullOr(window), (item): UsageWindow => ({
+          name: windowName(item.windowDurationMins),
+          minutes: item.windowDurationMins,
+          usedPercent: item.usedPercent,
+          resetsAt: Option.getOrNull(Option.map(Option.fromNullOr(item.resetsAt), (seconds) => seconds * 1000)),
+        }))),
+      ),
     },
   };
 }
@@ -195,8 +213,13 @@ export interface SessionRecord {
   readonly tokens: number | undefined;
 }
 
+interface ParsedSessionRecord {
+  readonly maybeLimits: Option.Option<AccountLimits>;
+  readonly maybeTokens: Option.Option<number>;
+}
+
 /** Session files keep growing while a session runs; one unchanged since it was last read is not read again. */
-const sessionCache = new Map<string, { readonly modifiedAt: number; readonly record: SessionRecord }>();
+const sessionCache = new Map<string, { readonly modifiedAt: number; readonly record: ParsedSessionRecord }>();
 
 /** The account's session files, newest first; files Codex deleted leave the cache. */
 function sessionFilesNewestFirst(account: string): { readonly path: string; readonly modifiedAt: number }[] {
@@ -216,7 +239,11 @@ function savedLimits(account: string, why: string): AccountLimits {
   // ones hold none.
   for (const file of sessionFilesNewestFirst(account).slice(0, CODEX_FILES_SEARCHED)) {
     const record = sessionRecord(file);
-    if (record.limits !== undefined) return record.limits.state === "reading" ? { ...record.limits, cliFailure: why } : record.limits;
+    if (Option.isSome(record.maybeLimits)) {
+      return record.maybeLimits.value.state === "reading"
+        ? { ...record.maybeLimits.value, cliFailure: why }
+        : record.maybeLimits.value;
+    }
   }
   return { state: "unknown", reason: why };
 }
@@ -225,20 +252,23 @@ function localTokens(account: string, now: number): LocalUse {
   const since = now - PERIOD_DAYS * DAY_MS;
   const sessions = sessionFilesNewestFirst(account)
     .filter((file) => file.modifiedAt >= since)
-    .flatMap((file) => {
-      const tokens = sessionRecord(file).tokens;
-      return tokens === undefined ? [] : [{ id: codexSessionId(file.path), amount: tokens, lastActiveAt: file.modifiedAt }];
-    });
+    .flatMap((file) =>
+      Option.toArray(Option.map(sessionRecord(file).maybeTokens, (tokens) => ({
+        id: codexSessionId(file.path),
+        amount: tokens,
+        lastActiveAt: file.modifiedAt,
+      }))),
+    );
   return { state: "tokens", periodDays: PERIOD_DAYS, sessions: inSessionOrder(sessions) };
 }
 
 /** A session file's name (`rollout-<start time>-<session id>`) names its session, and stays the same when the file is copied to another machine. */
 const codexSessionId = (path: string): string => basename(path, ".jsonl");
 
-function sessionRecord(file: { readonly path: string; readonly modifiedAt: number }): SessionRecord {
-  const cached = sessionCache.get(file.path);
-  if (cached !== undefined && cached.modifiedAt === file.modifiedAt) return cached.record;
-  const record = latestSessionRecord(file.path);
+function sessionRecord(file: { readonly path: string; readonly modifiedAt: number }): ParsedSessionRecord {
+  const maybeCached = Option.filter(mapGet(sessionCache, file.path), (entry) => entry.modifiedAt === file.modifiedAt);
+  if (Option.isSome(maybeCached)) return maybeCached.value.record;
+  const record = latestParsedSessionRecord(file.path);
   sessionCache.set(file.path, { modifiedAt: file.modifiedAt, record });
   return record;
 }
@@ -251,18 +281,65 @@ function sessionFiles(dir: string): string[] {
     .map((path) => join(dir, path));
 }
 
+function latestParsedSessionRecord(path: string): ParsedSessionRecord {
+  let maybeLimits: Option.Option<AccountLimits> = Option.none();
+  let maybeTokens: Option.Option<number> = Option.none();
+  for (const line of linesFromEnd(path, CODEX_TAIL_BYTES)) {
+    const maybeEvent = parseCodexLineOption(line);
+    if (Option.isNone(maybeEvent)) continue;
+    if (Option.isNone(maybeLimits)) maybeLimits = maybeEvent.value.maybeLimits;
+    if (Option.isNone(maybeTokens)) maybeTokens = maybeEvent.value.maybeTokens;
+    if (Option.isSome(maybeLimits) && Option.isSome(maybeTokens)) break;
+  }
+  return { maybeLimits, maybeTokens };
+}
+
 /** The newest rate-limit reading and token total in one session file, searched from the end, since files reach hundreds of MB. */
 export function latestSessionRecord(path: string): SessionRecord {
-  let limits: AccountLimits | undefined;
-  let tokens: number | undefined;
-  for (const line of linesFromEnd(path, CODEX_TAIL_BYTES)) {
-    const event = parseCodexLine(line);
-    if (event === undefined) continue;
-    if (limits === undefined) limits = event.limits;
-    if (tokens === undefined) tokens = event.tokens;
-    if (limits !== undefined && tokens !== undefined) break;
+  const record = latestParsedSessionRecord(path);
+  return { limits: Option.getOrUndefined(record.maybeLimits), tokens: Option.getOrUndefined(record.maybeTokens) };
+}
+
+const isTokenCount = Schema.is(Schema.Struct({
+  payload: Schema.Struct({ type: Schema.Literal("token_count") }),
+}));
+
+function parseCodexLineOption(line: string): Option.Option<ParsedSessionRecord> {
+  // Cheap test first: only these lines are worth parsing, and the others can be megabytes.
+  if (!line.includes("\"token_count\"")) return Option.none();
+  const maybeEvent = Option.filter(parseJson(line), isTokenCount); // None for the last line of a file Codex is still writing.
+  if (Option.isNone(maybeEvent)) return Option.none();
+  const decoded = Schema.decodeUnknownResult(CodexTokenCount)(maybeEvent.value);
+  if (Result.isFailure(decoded)) {
+    return Option.some({
+      maybeLimits: Option.some(unknownShape("Codex's rate-limit record", decoded.failure.issue)),
+      maybeTokens: Option.none(),
+    });
   }
-  return { limits, tokens };
+  const { payload, timestamp } = decoded.success;
+  const maybeTokens = Option.map(Option.fromNullishOr(payload.info), (info) => info.total_token_usage.total_tokens);
+  const maybeLimits = Option.fromNullOr(payload.rate_limits);
+  // Another metered bucket than the main one; the main one is `codex`, or unnamed in older versions.
+  if (Option.isNone(maybeLimits) || Option.exists(Option.fromNullishOr(maybeLimits.value.limit_id), (id) => id !== "codex")) {
+    return Option.some({ maybeLimits: Option.none(), maybeTokens });
+  }
+  const asOf = Date.parse(timestamp);
+  if (!Number.isFinite(asOf)) {
+    return Option.some({
+      maybeLimits: Option.some({ state: "unknown", reason: "Codex's rate-limit record changed shape: timestamp is not a time" }),
+      maybeTokens,
+    });
+  }
+  const limits = maybeLimits.value;
+  const windows: UsageWindow[] = [limits.primary, limits.secondary].flatMap((window) =>
+    Option.toArray(Option.map(Option.fromNullOr(window), (item): UsageWindow => ({
+      name: windowName(item.window_minutes),
+      minutes: item.window_minutes,
+      usedPercent: item.used_percent,
+      resetsAt: Option.getOrNull(Option.map(Option.fromNullOr(item.resets_at), (seconds) => seconds * 1000)),
+    }))),
+  );
+  return Option.some({ maybeLimits: Option.some({ state: "reading", asOf, source: "saved", windows }), maybeTokens });
 }
 
 /**
@@ -270,33 +347,10 @@ export function latestSessionRecord(path: string): SessionRecord {
  * other events. A `token_count` from a session without plan limits has `rate_limits: null`.
  */
 export function parseCodexLine(line: string): SessionRecord | undefined {
-  // Cheap test first: only these lines are worth parsing, and the others can be megabytes.
-  if (!line.includes("\"token_count\"")) return undefined;
-  const event = parseJson(line); // Undefined for the last line of a file Codex is still writing.
-  if (!isTokenCount(event)) return undefined;
-  const decoded = Schema.decodeUnknownResult(CodexTokenCount)(event);
-  if (Result.isFailure(decoded)) return { limits: unknownShape("Codex's rate-limit record", decoded.failure.issue), tokens: undefined };
-  const { payload, timestamp } = decoded.success;
-  const tokens = payload.info?.total_token_usage.total_tokens;
-  const limits = payload.rate_limits;
-  // Another metered bucket than the main one; the main one is `codex`, or unnamed in older versions.
-  if (limits === null || (limits.limit_id !== undefined && limits.limit_id !== null && limits.limit_id !== "codex")) {
-    return { limits: undefined, tokens };
-  }
-  const asOf = Date.parse(timestamp);
-  if (!Number.isFinite(asOf)) {
-    return { limits: { state: "unknown", reason: "Codex's rate-limit record changed shape: timestamp is not a time" }, tokens };
-  }
-  const windows: UsageWindow[] = [limits.primary, limits.secondary].flatMap((window) => window === null ? [] : [{
-    name: windowName(window.window_minutes),
-    minutes: window.window_minutes,
-    usedPercent: window.used_percent,
-    resetsAt: window.resets_at === null ? null : window.resets_at * 1000,
-  }]);
-  return { limits: { state: "reading", asOf, source: "saved", windows }, tokens };
+  return Option.getOrUndefined(
+    Option.map(parseCodexLineOption(line), (record): SessionRecord => ({
+      limits: Option.getOrUndefined(record.maybeLimits),
+      tokens: Option.getOrUndefined(record.maybeTokens),
+    })),
+  );
 }
-
-const isTokenCount = (event: unknown): boolean =>
-  typeof event === "object" && event !== null && "payload" in event
-  && typeof event.payload === "object" && event.payload !== null
-  && "type" in event.payload && event.payload.type === "token_count";

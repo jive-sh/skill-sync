@@ -146,10 +146,10 @@ test.each(['edit', 'delete', 'remove request'])('an approval is rechecked before
   const { slack, source, read, vote } = await proposed();
   vote().add('UPERSON');
   const approval = (await read())[0]!;
-  await run(() => source.authorize(approval));
+  await run(() => Option.getOrThrow(source.authorize)(approval));
   if (change === 'delete') slack.messages.pop();
   else if (change === 'remove request') slack.messages.shift();
   else slack.messages[1] = { ...slack.messages[1]!, edited: { user: 'UAGENT' } };
-  const result = await Effect.runPromise(Effect.result(Effect.gen(() => source.authorize(approval))));
+  const result = await Effect.runPromise(Effect.result(Effect.gen(() => Option.getOrThrow(source.authorize)(approval))));
   expect(Result.isFailure(result) && result.failure._tag).toBe('Refused');
 });

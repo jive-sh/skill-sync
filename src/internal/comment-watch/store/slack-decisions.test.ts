@@ -34,10 +34,15 @@ test.each([
     const read = async (pickup?: Pickup) => {
       const from = await cursor();
       const history = { now: 1, since: 0, dueBefore: 0, known: (key: string) => store.isQueued(key) };
-      return run(() => source.newSince(from, () => store.unansweredComments(source.id), pickup ? undefined : history, pickup));
+      return run(() => source.newSince(from, {
+        unanswered: Option.some(() => store.unansweredComments(source.id)),
+        history: pickup ? Option.none() : Option.some(history),
+        pickup: Option.fromUndefinedOr(pickup),
+      }));
     };
     const take = (listing: Listing, pickup?: Pickup) => run(() => store.take({
-      source: source.id, at: 1, listing, *classify() { return 'queued'; }, ...(pickup && { pickup: pickup.notice }),
+      source: source.id, at: 1, listing, *classify() { return 'queued'; }, tag: Option.none(),
+      pickup: pickup ? Option.some({ platform: pickup.notice.platform, fallback: pickup.notice.fallback, id: Option.some(pickup.notice.id), key: Option.none() }) : Option.none(),
     }));
     await take(await read());
     const root = slack.say({ text: MENTION + ' rename the tab' });
@@ -111,10 +116,10 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
       url: 'https://example.invalid', title: '', text: plan, where: null, conversation: null, opening: null, acknowledgementLine: null,
     });
     const listing = (events: SourceEvent[]): Listing => ({
-      cursor: '1', notes: [], watched: [], settles: [], threads: [], events: events.map(event => ({ event, before: false, conversation: 'thread' })),
+      cursor: '1', notes: [], watched: [], settles: [], threads: [], events: events.map(event => ({ event, before: false, reopens: false, conversation: 'thread' })),
     });
     const polled = verdict('polled', 'plan approved', { message: '3' });
-    await run(() => store.take({ source: 'slack', at: 1, *classify() { return 'queued'; }, listing: listing([polled]) }));
+    await run(() => store.take({ source: 'slack', at: 1, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), listing: listing([polled]) }));
     const pushed = listing([
       verdict('late veto', 'plan rejected', { message: '3' }),
       verdict('veto', 'plan rejected'), verdict('late', 'plan approved'),
@@ -124,7 +129,7 @@ test('Slack decisions are scoped to the watch and committed with the notice', as
       verdict('bot', 'plan approved', { bot: 'UBOT' }),
     ]);
     const take = () => run(() => store.take({
-      source: 'slack', at: 1, pickup: { platform: 'slack', id: 'notice', fallback: false }, *classify() { return 'queued'; },
+      source: 'slack', at: 1, pickup: Option.some({ platform: 'slack', id: Option.some('notice'), key: Option.none(), fallback: false }), *classify() { return 'queued'; }, tag: Option.none(),
       listing: pushed,
     }));
     db.run("CREATE TRIGGER interrupt BEFORE INSERT ON comment_notices BEGIN SELECT RAISE(ABORT, 'interrupted'); END");

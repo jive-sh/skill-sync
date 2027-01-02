@@ -1,6 +1,6 @@
 import { Database as Connection } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
-import { Data, Effect, Fiber, pipe, type Scope } from 'effect';
+import { Data, Effect, Fiber, Option, pipe, type Scope } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import { SqlClient } from 'effect/sql';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -99,6 +99,11 @@ test('a failure is told in SQLite\'s own words, which say what a retry can fix',
     },
   }));
   expect(databaseFailure(broken)).toBe('table notes already exists');
+  expect(databaseFailure(Option.getOrNull(Option.none()))).toBe('null');
+  expect(databaseFailure('plain text')).toBe('plain text');
+  expect(databaseFailure({ reason: { cause: { message: 'database is locked' } } })).toBe('database is locked');
+  expect(databaseFailure({ cause: { message: 'disk I/O error' } })).toBe('disk I/O error');
+  expect(databaseFailure({ message: 'direct message' })).toBe('direct message');
 }));
 
 const SQL_BY_HAND = [

@@ -11,8 +11,9 @@ import { CHANNEL, FakeSlack, MENTION, tokens } from './fake-slack.test';
 import { slackChannelKind } from './kind';
 import { slackTokenFile } from '../../../slack/app';
 import { isSlackChannel, slackChannelOfLink } from './settings';
+import { emojiOf, humanMessage, planRequest, requestPredatesPlan } from './messages';
 import { KEPT_OPEN } from '../kept-open';
-import type { SettleSignal } from '../interface';
+import { NO_NEW_SINCE_OPTIONS, type SettleSignal } from '../interface';
 import { RESOLVING } from '../../protocol';
 import type { SlackChannelSource } from './impl';
 
@@ -39,9 +40,12 @@ test('Slack checks the workspace and acknowledges the tagged reply before readin
   const cursor = Option.some((await list()).cursor);
   const post = slack.say({ text: MENTION + ' help please', thread_ts: root });
   const seen: number[] = [];
-  const receive = (tenant: string) => run(() => source.newSince(cursor, undefined, undefined, {
-    notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'slack', tenant, resource: CHANNEL, conversation: root, post, kind: 'comment', fallback: false },
-    *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
+  const receive = (tenant: string) => run(() => source.newSince(cursor, {
+    ...NO_NEW_SINCE_OPTIONS,
+    pickup: Option.some({
+      notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'slack', tenant, resource: CHANNEL, conversation: root, post, kind: 'comment', fallback: false },
+      *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
+    }),
   }));
   slack.requests.length = 0;
   expect((await receive('TOTHER')).cursor).toBe(Option.getOrThrow(cursor));
@@ -144,12 +148,12 @@ test('unwatching even the last Slack channel invalidates its cursor, pending rep
   slack.say({ text: MENTION + ' while unwatched' });
   Effect.runSync(changeSettings(settings, watch));
   const again = start();
-  const resumed = await run(() => again.newSince(Option.some(old.cursor), function* () { return [event]; }));
+  const resumed = await run(() => again.newSince(Option.some(old.cursor), { ...NO_NEW_SINCE_OPTIONS, unanswered: Option.some(function* () { return [event]; }) }));
   expect(resumed.events).toEqual([]);
   expect(Result.isFailure(await Effect.runPromise(Effect.result(Effect.gen(() => again.thread(event)))))).toBe(true);
   slack.say({ text: 'A follow-up to the old request', thread_ts: rootTs });
   slack.say({ text: MENTION + ' after rewatch' });
-  const next = await run(() => start().newSince(Option.some(resumed.cursor), function* () { return [event]; }));
+  const next = await run(() => start().newSince(Option.some(resumed.cursor), { ...NO_NEW_SINCE_OPTIONS, unanswered: Option.some(function* () { return [event]; }) }));
   expect(next.events.map((e) => e.event.text)).toEqual(['@clanker after rewatch']);
 });
 
@@ -463,12 +467,12 @@ test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('an
   expect((await read()).map((e) => e.text)).toEqual(['@clanker And the next tab?']);
 });
 
-const CAN_BE_DELETED = { settled: 'the thread can be deleted', resumeWith: expect.any(String), resumeAfterSeconds: 5 };
+const CAN_BE_DELETED = { settled: 'the thread can be deleted', resumeWith: expect.any(String), resumeAfterSeconds: Option.some(5) };
 const settle = (source: SlackChannelSource, signal: SettleSignal) => run(() => source.settle(signal));
 /** The signal as the workflow keeps it once its source has said how to go on. */
 const onward = async (source: SlackChannelSource, signal: SettleSignal): Promise<SettleSignal> => {
   const settled = await settle(source, signal);
-  if (!('settled' in settled) || settled.resumeWith === undefined) throw new Error('it does not go on: ' + JSON.stringify(settled));
+  if (!('settled' in settled) || !('resumeWith' in settled)) throw new Error('it does not go on: ' + JSON.stringify(settled));
   return { ...signal, ref: settled.resumeWith };
 };
 /** Each chat.delete so far: whose token made it, and of which message. */
@@ -500,7 +504,7 @@ test('a settled thread is deleted for good, five seconds after its notice: the b
   const { command, signal, notice } = await complete();
   expect(await settle(source, signal)).toEqual(CAN_BE_DELETED);
   const announced = await onward(source, signal);
-  expect(await settle(source, announced)).toEqual({ settled: 'deleting the thread', resumeWith: expect.any(String) });
+  expect(await settle(source, announced)).toEqual({ settled: 'deleting the thread', resumeWith: expect.any(String), resumeAfterSeconds: Option.none() });
   expect(await deletions(slack)).toEqual([]);
   const deleting = await onward(source, announced);
   expect(await settle(source, deleting)).toEqual({ settled: 'deleted the thread' });
@@ -695,9 +699,9 @@ test('Comment Watch and dashboard verify the same Slack installation, with no ex
     },
   })[0]!;
   slack.requests.length = 0;
-  await expect(run(() => source('AOTHER').newSince(Option.none()))).rejects.toBeDefined();
+  await expect(run(() => source('AOTHER').newSince(Option.none(), NO_NEW_SINCE_OPTIONS))).rejects.toBeDefined();
   expect(slack.requests.some(r => r.url.includes('conversations.'))).toBe(false);
-  await run(() => source('AAPP').newSince(Option.none()));
+  await run(() => source('AAPP').newSince(Option.none(), NO_NEW_SINCE_OPTIONS));
   expect(slack.requests.some(r => r.url.includes('conversations.history'))).toBe(true);
 });
 
@@ -742,4 +746,38 @@ test('ordinary Slack answers keep their first bullet, nested list and links with
   expect((await run(() => source.thread(request))).at(-1)?.text).toBe(words);
   slack.reactors({ ts: sent.ts, name: '+1' }).add('UPERSON');
   expect(await read()).toEqual([]);
+});
+
+test('Slack link parsing, message helpers, and kind rendering handle absent and edge-case fields', () => {
+  expect(slackChannelOfLink('  https://slack.com/app_redirect?channel=C123ABC  ')).toEqual(Option.some('C123ABC'));
+  expect(slackChannelOfLink('https://slack.com/app_redirect')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://slack.com/app_redirect?channel=D123')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://workspace.slack.com:8443/archives/C123ABC')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://user@workspace.slack.com/archives/C123ABC')).toEqual(Option.none());
+
+  expect(emojiOf('+1::skin-tone-4')).toBe('👍');
+  expect(emojiOf('thumbsdown::skin-tone-2')).toBe('👎');
+  expect(emojiOf('eyes')).toBe('');
+
+  expect(humanMessage({ ts: '1.0', user: 'U1', text: 'hello' })).toBe(true);
+  expect(humanMessage({ ts: '1.0', user: 'USLACKBOT', text: 'hello' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', bot_id: 'B1', text: 'hello' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', subtype: 'channel_join', text: 'joined' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', subtype: 'file_share', text: 'shared' })).toBe(true);
+  expect(humanMessage({ ts: '1.0', user: 'U1' })).toBe(false);
+
+  expect(planRequest({ ts: '2.0', edited: { ts: '2.1' } }, {})).toEqual(Option.none());
+  expect(requestPredatesPlan({ ts: '1.0' }, { ts: '2.0' })).toBe(true);
+  expect(requestPredatesPlan({ ts: '1.0', edited: { ts: '1.5' } }, { ts: '2.0' })).toBe(true);
+  expect(requestPredatesPlan({ ts: '1.0', edited: { ts: '2.5' } }, { ts: '2.0' })).toBe(false);
+  expect(requestPredatesPlan({ ts: '1.0', edited: null }, { ts: '2.0' })).toBe(false);
+
+  const unnamed = watchedPlace(afterRead({
+    kept: null,
+    read: { id: CHANNEL, kind: 'slack-channel', name: null, missing: null, link: 'https://slack.com/app_redirect?channel=' + CHANNEL, entries: [] },
+    at: 1,
+  }));
+  expect(watchingLines({ state: 'watching', places: [unnamed] }, () => 'now')).toEqual([
+    'Slack channel ' + CHANNEL + '  read now  https://slack.com/app_redirect?channel=' + CHANNEL,
+  ]);
 });

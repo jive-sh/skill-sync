@@ -3,7 +3,7 @@ import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { CHANNEL, FakeSlack, MENTION } from './fake-slack.test';
-import type { HistoryWindow } from '../interface';
+import { NO_NEW_SINCE_OPTIONS, type HistoryWindow } from '../interface';
 
 const folder = path.join(import.meta.dir, '../../../../../.synctest', 'slack-sweep-' + crypto.randomUUID());
 afterAll(() => fs.rmSync(folder, { recursive: true, force: true }));
@@ -15,7 +15,10 @@ const fixture = () => {
   let source = slack.source(file);
   let cursor = Option.none<string>();
   const scan = async (known?: HistoryWindow['known']) => {
-    const current = await run(() => source.newSince(cursor, undefined, known && { known, since: 0, dueBefore: 0, now: 0 }));
+    const current = await run(() => source.newSince(cursor, {
+      ...NO_NEW_SINCE_OPTIONS,
+      history: known ? Option.some({ known, since: 0, dueBefore: 0, now: 0 }) : Option.none(),
+    }));
     cursor = Option.some(current.cursor);
     return current;
   };
@@ -74,12 +77,12 @@ test('a scheduled scan observes every page and unchanged thread, including a lat
     .toEqual(new Set([old, ...roots]));
   const saved = voted.threads.find(t => t.conversation === conversation(target))!;
   const expected = await run(() => source.thread(request));
-  expect(saved.posts).toEqual(expected.map(p => p.post === reply.post ? { ...p, approvalKey } : p));
+  expect(saved.posts).toEqual(expected.map(p => p.post === reply.post ? { ...p, approvalKey: Option.some(approvalKey) } : p));
   const repeated = await scan();
   expect(repeated.events).toEqual([]);
   expect(repeated.threads.find(t => t.conversation === conversation(target))).toEqual(saved);
   slack.reactors({ ts, name: '+1' }).clear();
-  expect((await scan()).threads.flatMap(t => t.posts.filter(p => p.approvalKey))).toEqual([]);
+  expect((await scan()).threads.flatMap(t => t.posts.filter(p => Option.isSome(p.approvalKey)))).toEqual([]);
   slack.say({ thread_ts: old, text: MENTION + ' new mention' });
   expect((await scan()).events.map(e => e.event.text)).toEqual(['@clanker new mention']);
 });
@@ -109,7 +112,7 @@ test('typed approval stays attached to its plan only until superseded, edited, o
   await run(() => source.reply(request, plan));
   slack.say({ thread_ts: root, text: 'clanker APPROVED' });
   const approved = await scan();
-  const keys = async () => (await scan()).threads.flatMap(t => t.posts.flatMap(p => p.approvalKey ?? []));
+  const keys = async () => (await scan()).threads.flatMap(t => t.posts.flatMap(p => Option.isSome(p.approvalKey) ? [p.approvalKey.value] : []));
   expect(await keys()).toEqual([approved.events[0]!.event.key]);
   await run(() => source.reply(request, plan + ' I will also check CI.'));
   expect(await keys()).toEqual([]);

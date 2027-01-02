@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
-import { Effect, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Result, Schema } from 'effect';
 import { FakeService, FakeSignIn } from './fakes/fake-fetch.test';
-import { failureOf, HttpApi, limitWaitSeconds } from './http-api';
+import { failureOf, HttpApi, limitWaitSeconds, limitWaitSecondsOption } from './http-api';
 
 const ORIGIN = 'https://api.example.invalid';
 const Body = Schema.Struct({ ok: Schema.Boolean });
@@ -68,12 +68,55 @@ test('a limit reached whose answer says to wait a moment is waited out and asked
 });
 
 test.each([
-  { name: 'seconds', status: 429, headers: { 'retry-after': '2' }, wait: 2 },
-  { name: 'a fraction', status: 429, headers: { 'retry-after': '0.5' }, wait: 0.5 },
-  { name: 'longer than is waited', status: 429, headers: { 'retry-after': '31' }, wait: undefined },
-  { name: 'a date', status: 429, headers: { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }, wait: undefined },
-  { name: 'no header', status: 429, headers: {}, wait: undefined },
-  { name: 'no limit', status: 503, headers: { 'retry-after': '2' }, wait: undefined },
+  { name: 'seconds', status: 429, headers: { 'retry-after': '2' }, wait: Option.some(2) },
+  { name: 'a fraction', status: 429, headers: { 'retry-after': '0.5' }, wait: Option.some(0.5) },
+  { name: 'longer than is waited', status: 429, headers: { 'retry-after': '31' }, wait: Option.none<number>() },
+  { name: 'a date', status: 429, headers: { 'retry-after': 'Wed, 21 Oct 2026 07:28:00 GMT' }, wait: Option.none<number>() },
+  { name: 'no header', status: 429, headers: {}, wait: Option.none<number>() },
+  { name: 'no limit', status: 503, headers: { 'retry-after': '2' }, wait: Option.none<number>() },
 ])('the wait a 429 names: $name', ({ status, headers, wait }) => {
-  expect(limitWaitSeconds({ status, headers })).toBe(wait);
+  expect(Option.fromUndefinedOr(limitWaitSeconds({ status, headers }))).toEqual(wait);
+  expect(limitWaitSecondsOption({ status, headers })).toEqual(wait);
+});
+
+test('HttpApi caches ETag responses for 304, reports limitedUntil on 429, and retries refusesTokenWith when token changes', async () => {
+  const limited: Array<{ readonly url: string; readonly until: number }> = [];
+  const service = new FakeService(
+    ORIGIN,
+    async (req) => {
+      if (req.headers.get('if-none-match') === '"v1"') return new Response(Option.getOrNull(Option.none()), { status: 304 });
+      return Response.json({ ok: true }, { headers: { etag: '"v1"' } });
+    },
+    { refused: () => Response.json({ error: 'forbidden' }, { status: 403 }) },
+  );
+  const signIn = new FakeSignIn();
+  const api = new HttpApi({
+    service: 'a service',
+    origin: ORIGIN,
+    scheme: 'Bearer',
+    headers: {},
+    client: service.client(),
+    signIn,
+    refusesTokenWith: [403],
+    limitedUntil: (entry) => limited.push(entry),
+  });
+
+  const first = await get(api);
+  const cached = await get(api);
+  expect(Result.isSuccess(first) && first.success.body.ok).toBe(true);
+  expect(Result.isSuccess(cached) && cached.success.body.ok).toBe(true);
+  expect(Option.getOrThrow(EffectArray.get(service.requests, 1)).headers.get('if-none-match')).toBe('"v1"');
+
+  service.tokens.clear();
+  service.tokens.add('token-2');
+  signIn.newest = 'token-2';
+  const refreshed = await get(api, `${ORIGIN}/other`);
+  expect(Result.isSuccess(refreshed)).toBe(true);
+  expect(signIn.asked).toBe(4);
+
+  service.faults.push({ on: () => true, does: { answer: () => new Response('slow down', { status: 429, headers: { 'retry-after': '120' } }) } });
+  const rateLimited = await get(api, `${ORIGIN}/limited`);
+  expect(Result.isFailure(rateLimited) && rateLimited.failure._tag).toBe('ServiceUnavailable');
+  expect(limited).toHaveLength(1);
+  expect(Option.getOrThrow(EffectArray.head(limited)).url).toBe(`${ORIGIN}/limited`);
 });

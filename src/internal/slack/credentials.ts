@@ -1,4 +1,4 @@
-import { Effect, pipe } from 'effect';
+import { Effect, Option, pipe } from 'effect';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -26,18 +26,20 @@ export const saveSlackTokens = (input: { readonly file: string; readonly tokens:
 }), Effect.flatMap((saved) => saved ? Effect.void : Effect.fail(INVALID_TOKENS)));
 
 export const readSlackTokens = (file: string) => pipe(Effect.try({
-  try: () => {
+  try: (): Option.Option<SlackTokens> => {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       const stat = fs.fstatSync(fd);
-      if (!stat.isFile() || (stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid())) return undefined;
+      const wrongOwner = Option.exists(Option.fromUndefinedOr(process.getuid), (getuid) => stat.uid !== getuid());
+      if (!stat.isFile() || (stat.mode & 0o077) !== 0 || wrongOwner) return Option.none();
       const tokens: unknown = JSON.parse(fs.readFileSync(fd, 'utf8'));
-      return isSlackTokens(tokens) ? tokens : undefined;
+      return isSlackTokens(tokens) ? Option.some(tokens) : Option.none();
     } finally {
       fs.closeSync(fd);
     }
   },
   catch: () => new SignInExpired({ service: 'Slack', reason: 'cannot read the Slack tokens', plain: 'set both Slack tokens on the skill-sync dashboard' }),
-}), Effect.flatMap((tokens) => tokens === undefined
-  ? Effect.fail(new SignInExpired({ service: 'Slack', reason: INVALID_TOKENS, plain: 'set both Slack tokens on the dashboard or check the token file is private (0600)' }))
-  : Effect.succeed(tokens)));
+}), Effect.flatMap((maybeTokens) => Option.match(maybeTokens, {
+  onNone: () => Effect.fail(new SignInExpired({ service: 'Slack', reason: INVALID_TOKENS, plain: 'set both Slack tokens on the dashboard or check the token file is private (0600)' })),
+  onSome: (tokens) => Effect.succeed(tokens),
+})));

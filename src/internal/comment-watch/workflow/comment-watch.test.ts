@@ -21,12 +21,12 @@ import { withModel } from '../fakes/model-line.test';
 import { workflowDirectory } from '../../workflows';
 import { watchDatabase, watchHeld } from '../paths';
 import { experimentVariants, FIND_EVERY_SECONDS, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
-import { WriterError, type InferenceSubscription } from '../../writer/interface';
-import { liveWriters } from '../../writer/live';
+import { WRITER_AVAILABILITY_DEFAULTS, WriterError, type InferenceSubscription } from '../../writer/interface';
+import { liveWritersOption } from '../../writer/live';
 import { selectWriter, type WriterSelection } from '../../writer/selection';
 import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
-import type { ICommentSource } from '../source/interface';
+import { NO_NEW_SINCE_OPTIONS, type ICommentSource } from '../source/interface';
 import { KEPT_OPEN } from '../source/kept-open';
 import { postedFiles, postedText } from '../../slack/api';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
@@ -318,11 +318,11 @@ test('Docs reminders skip answered legacy comments and closed discussions before
   const { store } = watch;
   const thread = place.doc.comment({ tab: 't.1', text: '@clanker first question' });
   const key = await Effect.runPromise(Effect.gen(function* () {
-    const listing = yield* source.newSince(Option.none());
+    const listing = yield* source.newSince(Option.none(), NO_NEW_SINCE_OPTIONS);
     const event = listing.events[0]!.event;
-    const events = yield* store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: 1 });
+    const events = yield* store.take({ source: source.id, listing, pickup: Option.none(), tag: Option.none(), *classify() { return 'queued'; }, at: 1 });
     // Before dispatch tracking the delivery receipt was the only record of sending the request.
-    const original = yield* store.prepare({ target: event.target, events, sentBack: [], message: 'first question', at: 2 });
+    const original = yield* store.prepare({ queue: Option.none(), target: event.target, events, sentBack: [], message: 'first question', at: 2 });
     yield* store.recordTold({ id: original.id, at: 3 });
     return event.key;
   }));
@@ -1291,16 +1291,19 @@ test('Slack retries a lost image reply with the same footer after its last image
   const told = new FakeT3();
   const source = slack.source(path.join(folder, 'tokens'));
   const uploads: string[] = [];
-  source.images = function* () {
-    return {
-      *upload(image, receipt) {
-        if (receipt.previous) return receipt.previous;
-        uploads.push(image.alt);
-        return 'F' + uploads.length;
-      },
-      *verify() {},
-    };
-  };
+  Object.defineProperty(source, 'images', {
+    value: Option.some(function* () {
+      return {
+        reference: Option.none(),
+        *upload(image: { readonly alt: string }, receipt: { readonly previous: Option.Option<string> }) {
+          if (Option.isSome(receipt.previous)) return receipt.previous.value;
+          uploads.push(image.alt);
+          return 'F' + uploads.length;
+        },
+        *verify() {},
+      };
+    }),
+  });
   const watch = await watchOn({ folder, told, sources: [source] });
   await find(folder, watch);
   slack.say({ text: MENTION + ' show the images' });
@@ -1367,8 +1370,8 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   const { task, thread, run } = slackTask(key);
   const other = { ...event, key: keyOf({ of: 'another', id: key }), kind: 'comment' as const, text: 'Keep this request.' };
   const takeOther = () => Effect.runPromise(Effect.gen(() => first.store.take({ source: 'other',
-    listing: { ...listing, events: [{ event: other, before: false, conversation: other.ref }] }, *classify() { return 'queued'; }, at: 2 })));
-  await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, *classify() { return 'queued'; }, at: 1 })));
+    listing: { ...listing, events: [{ event: other, before: false, reopens: false, conversation: other.ref }] }, pickup: Option.none(), tag: Option.none(), *classify() { return 'queued'; }, at: 2 })));
+  await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, pickup: Option.none(), tag: Option.none(), *classify() { return 'queued'; }, at: 1 })));
   if (stage === 'recovery') {
     await deliver(first);
     expect(told.woken).toHaveLength(1);
@@ -1800,7 +1803,7 @@ test.each([
   const cli = path.join(home, '.local', 'bin', provider);
   fs.mkdirSync(path.dirname(cli), { recursive: true });
   fs.writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 });
-  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: provider === 'claude' ? cli : undefined, subscriptions: [{ provider, account, model: 'm' }] });
+  const agents = Option.getOrUndefined(liveWritersOption({ home, scratch: path.join(folder, 'agents'), claudeCommand: provider === 'claude' ? cli : undefined, subscriptions: [{ provider, account, model: 'm' }] }));
   expect(await cannotRun({ folder, agents })).toEqual([{ variant: 'native', reason: 'no claude CLI was found on this machine' }]);
 });
 
@@ -1808,7 +1811,7 @@ test('flag show says why custom cannot run: no subscription can run here, or non
   expect((await cannotRun({ folder: folderFor(), agents: undefined })).find((u) => u.variant === 'custom')).toEqual({ variant: 'custom', reason: NO_SUBSCRIPTION });
   const withoutAdapter: InferenceSubscription = {
     tool: 'claude:.claude', provider: 'claude', model: 'm', acpAgent: () => Option.none(),
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write() { return yield* Effect.fail(new WriterError({ reason: 'never asked to write' })); },
   };
   expect((await cannotRun({ folder: folderFor(), agents: selectWriter([withoutAdapter]) })).find((u) => u.variant === 'custom')).toEqual({

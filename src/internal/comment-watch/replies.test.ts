@@ -61,7 +61,7 @@ test('an approval says to leave the acknowledgement, make the change and reply; 
 });
 
 test('a draft sent back says why under its own item, quotes it, and says how to reply again; a delivery of only that says so', () => {
-  const sent = { post: 'p', event: { ...event({}), source: 'pulls' }, draft: '🤖: https://example.invalid/1 - Rename it.\n- Test successful.', reasons: ['Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence'] };
+  const sent = { original: Option.none(), owner: Option.none(), update: Option.none(), post: 'p', event: { ...event({}), source: 'pulls' }, draft: '🤖: https://example.invalid/1 - Rename it.\n- Test successful.', reasons: ['Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence'] };
   const text = deliveryMessage({ events: [], sentBack: [sent], tag: 'clanker' });
   expect(text).toStartWith('Replies of yours sent back by skill-sync\'s comment watch on https://github.com/some-owner/some-repo/pull/1.');
   expect(text).toContain(`1. sent back: your reply to https://example.invalid/1 fails the style guide:\n- Bullet 2 ("Test successful."): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - Test successful.\nAs with any reply, the redraft can suggest a title again with "threadTitle".\nRedraft it and reply with: skill-sync reply ${'a'.repeat(24)} <file holding your words>`);
@@ -229,7 +229,7 @@ const setUp = (over: Partial<SourceEvent>) => {
   const doc = docPlace().source();
   const e = event(over);
   const source = e.target.kind === 'project' ? doc : pulls;
-  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: '1', watched: [], notes: [] }, *classify() { return 'queued'; }, at: 1 })));
+  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ event: e, before: false, reopens: false, conversation: e.ref }], settles: [], threads: [], cursor: '1', watched: [], notes: [] }, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: 1 })));
   const give = (text: string, key = e.key) => Effect.runSync(handOver({ store, sources: [pulls, doc], tag: 'clanker', now: () => 2 })({ key, text }));
   const kept = (id: string) => Effect.runSync(Effect.gen(() => store.post({ id, now: 3 })));
   return { db, store, give, kept, source: source.id };
@@ -304,7 +304,7 @@ test.each([
 test("after a 👎 no words go into that conversation until they write there again, but the approved plan's Done in still does", () => {
   const { store, give, source } = setUp({});
   const there = (key: string, kind: SourceEvent['kind']) => event({ key, kind, ref: event({}).ref });
-  const take = (e: SourceEvent, at: number) => Effect.runSync(Effect.gen(() => store.take({ source, listing: { events: [{ event: e, before: false, conversation: e.ref }], settles: [], threads: [], cursor: String(at), watched: [], notes: [] }, *classify() { return 'queued'; }, at })));
+  const take = (e: SourceEvent, at: number) => Effect.runSync(Effect.gen(() => store.take({ source, listing: { events: [{ event: e, before: false, reopens: false, conversation: e.ref }], settles: [], threads: [], cursor: String(at), watched: [], notes: [] }, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at })));
   take(there('d'.repeat(24), 'plan approved'), 2);
   take(there('b'.repeat(24), 'plan rejected'), 3);
   const rejected = give('- It failed.');
@@ -337,7 +337,7 @@ test('a final style refusal stands for the same words and leaves a correction to
   expect(give('- One. Two. Three.')).toEqual({ refused: expect.stringContaining('a bullet holds at most 2 sentences') });
   const correction = give('- The build failed.');
   if (!('id' in correction)) throw new Error('the corrected draft was not queued');
-  expect(kept(correction.id)).toMatchObject({ text: '🤖: - The build failed.', style: null, refused: null });
+  expect(kept(correction.id)).toMatchObject({ text: '🤖: - The build failed.', style: Option.none(), refused: Option.none() });
   expect(Effect.runSync(Effect.gen(() => store.toPost(Number.MAX_SAFE_INTEGER)))).toEqual([correction.id]);
 });
 

@@ -1,4 +1,4 @@
-import type { Effect } from 'effect';
+import { Option, type Effect } from 'effect';
 import type { CommentNotice } from './notice-schema';
 import { commandOf } from './protocol';
 import { verdictOfText } from './verdicts';
@@ -26,7 +26,14 @@ export interface Pickup {
 }
 
 /** Commands and votes must reach the source's full plan and settlement checks first. */
-export const ordinaryRequest = (words: { text: string; tag: string }) => commandOf(words) === null && verdictOfText(words) === null;
+export const ordinaryRequest = (words: { text: string; tag: string }) =>
+  Option.isNone(Option.fromNullOr(commandOf(words))) && Option.isNone(Option.fromNullOr(verdictOfText(words)));
 
-export const created = (value?: string | null) => typeof value === 'string' &&
-  /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(value) ? Date.parse(value) / 1000 : NaN;
+export const created = (value?: string | null) =>
+  Option.match(
+    Option.filter(
+      Option.fromNullishOr(value),
+      (text) => typeof text === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/.test(text),
+    ),
+    { onNone: () => NaN, onSome: (text) => Date.parse(text) / 1000 },
+  );

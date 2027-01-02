@@ -9,6 +9,7 @@ import { FakeWriter, refinementIntake } from './fakes/fake-writer.test';
 import { withModel } from './fakes/model-line.test';
 import { authorizeHarnessResult, handOver } from './replies';
 import { makeCommentWatch } from './service';
+import { ADD_POST_DEFAULTS } from './store/interface';
 import { CHANNEL, FakeSlack, MENTION } from './source/slack-channel/fake-slack.test';
 import { POST_WORKFLOW } from './workflow/post';
 
@@ -43,10 +44,10 @@ async function fixture(harness = 'reviewer', vote = '+1', t3Project?: string) {
   const event = listing.events[0]!.event;
   expect(event.kind).toBe(vote === '+1' ? 'plan approved' : 'plan rejected');
   const { key, target } = event;
-  await run(() => store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: now() }));
+  await run(() => store.take({ source: source.id, listing, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: now() }));
   const [queue] = await run(() => store.toDeliver());
   const prepare = (post?: string) => run(() => store.prepare({
-    queue: queue!, target, events: post ? [] : [key], sentBack: post ? [post] : [], message: '', at: now(),
+    queue: Option.some(queue!), target, events: post ? [] : [key], sentBack: post ? [post] : [], message: '', at: now(),
   }));
   const { id } = await prepare();
   const claim = (delivery = id) => run(() => store.recordDispatch({ id: delivery, at: now(), exclusive: true }));
@@ -85,11 +86,11 @@ test('a source whose listing confirms what it covers accepts a named result only
   const { store, key } = await fixture();
   const slack = Option.getOrThrow(await run(() => store.event(key)));
   const discord = { ...slack, source: 'discord' };
-  const source = { id: 'discord', awaitsListing: () => false };
-  await expect(Effect.runPromise(authorizeHarnessResult(source, discord))).resolves.toBeUndefined();
-  await expect(Effect.runPromise(authorizeHarnessResult({ ...source, awaitsListing: () => true }, discord)))
+  const source = { id: 'discord', authorize: Option.none(), awaitsListing: () => false };
+  await expect(Effect.runPromise(authorizeHarnessResult(Option.some(source), discord))).resolves.toBeUndefined();
+  await expect(Effect.runPromise(authorizeHarnessResult(Option.some({ ...source, awaitsListing: () => true }), discord)))
     .rejects.toMatchObject({ _tag: 'ServiceUnavailable' });
-  await expect(Effect.runPromise(authorizeHarnessResult({ ...source, id: 'slack' }, discord)))
+  await expect(Effect.runPromise(authorizeHarnessResult(Option.some({ ...source, id: 'slack' }), discord)))
     .rejects.toMatchObject({ _tag: 'Refused' });
 });
 
@@ -141,7 +142,7 @@ test('an approval revoked after handover never reaches the style judge or posts'
   if (!('id' in draft)) throw new Error(JSON.stringify(draft));
   slack.messages[0] = { ...slack.messages[0]!, text: 'Unrelated request' };
   await post();
-  expect((await run(() => store.post({ id: draft.id, now: now() }))).refused).toBeTruthy();
+  expect(Option.isSome((await run(() => store.post({ id: draft.id, now: now() }))).refused)).toBe(true);
   expect(jev.asked).toEqual([]);
   expect(slack.posts).toHaveLength(1);
 }, 30_000);
@@ -152,10 +153,10 @@ test('a named rejection never accepts a reply, even with a dispatch claim', asyn
   expect(await give()).toEqual({ refused: expect.stringContaining('plan was rejected') });
   expect(await run(() => store.toPost(now()))).toEqual([]);
   // A previously queued draft cannot turn a rejection into a post or a request to rewrite it.
-  const stale = await run(() => store.addPost({ key, text: '🤖: - Stale.', purpose: 'reply', at: now() }));
+  const stale = await run(() => store.addPost({ ...ADD_POST_DEFAULTS, key, text: '🤖: - Stale.', purpose: 'reply', at: now() }));
   await run(() => store.recordStyle({ id: stale, style: { verdict: 'sent back', reasons: ['unclear'] }, at: now() }));
   expect(await run(() => store.sentBack(queue))).toEqual([]);
-  await run(() => store.addPost({ key, text: '🤖: - Another draft.', purpose: 'reply', at: now() }));
+  await run(() => store.addPost({ ...ADD_POST_DEFAULTS, key, text: '🤖: - Another draft.', purpose: 'reply', at: now() }));
   await post();
   expect(jev.asked).toEqual([]);
   expect(slack.posts).toHaveLength(1);

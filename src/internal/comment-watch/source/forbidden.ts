@@ -6,6 +6,6 @@ import type { SourceFailure } from './interface';
 export function* missingWhereForbidden(change: () => Effect.fn.Return<unknown, SourceFailure>, missing: MissingPermission): Effect.fn.Return<Option.Option<MissingPermission>, SourceFailure> {
   const made = yield* Effect.result(Effect.gen(change));
   if (Result.isSuccess(made)) return Option.none();
-  if (made.failure._tag === 'Refused' && made.failure.status === 403) return Option.some(missing);
+  if (made.failure._tag === 'Refused' && Option.contains(made.failure.status, 403)) return Option.some(missing);
   return yield* Effect.fail(made.failure);
 }

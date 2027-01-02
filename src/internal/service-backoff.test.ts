@@ -5,10 +5,12 @@ import { join } from "node:path";
 import { Option } from "effect";
 import type { Config } from "./config";
 import { describeNoSession, fetchServer, refusalReason, ServiceRefused, startMachineSession, WaitingForService } from "./server";
-import { FIRST_WAIT_MS, LONGEST_WAIT_MS, retryAfterMs, ServiceBackoff } from "./service-backoff";
+import { FIRST_WAIT_MS, LONGEST_WAIT_MS, retryAfterMs, retryAfterMsOption, ServiceBackoff } from "./service-backoff";
 import { syncOnce } from "./sync";
 
 const NOW = Date.parse("2026-12-25T16:24:00Z");
+const NONE = Option.getOrNull(Option.none());
+const UNSET = Option.getOrUndefined(Option.none());
 
 /** Cloudflare's answer to a request over the Workers Free plan's daily limit (Error 1027), as the daemon logged it: about 1,400 lines. */
 const RATE_LIMITED_PAGE = [
@@ -33,8 +35,14 @@ function scriptedService(answers: Array<{ readonly status: number; readonly body
     hostname: "127.0.0.1", port: 0,
     fetch(request) {
       received.push(`${request.method} ${new URL(request.url).pathname}${new URL(request.url).search}`);
-      const answer = answers.shift() ?? { status: 200, body: JSON.stringify({ files: [], cursor: 0 }) };
-      return new Response(answer.body, { status: answer.status, ...(answer.headers === undefined ? {} : { headers: answer.headers }) });
+      const answer: { readonly status: number; readonly body: string; readonly headers?: Record<string, string> } = Option.getOrElse(
+        Option.fromUndefinedOr(answers.shift()),
+        () => ({ status: 200, body: JSON.stringify({ files: [], cursor: 0 }) }),
+      );
+      return new Response(answer.body, {
+        status: answer.status,
+        ...Option.match(Option.fromUndefinedOr(answer.headers), { onNone: () => ({}), onSome: (headers) => ({ headers }) }),
+      });
     },
   });
   return { server, received, endpoint: `http://127.0.0.1:${server.port}` };
@@ -51,26 +59,26 @@ const configFor = (input: { readonly endpoint: string; readonly serviceBackoff: 
 test("each refusal in a row doubles the wait from 30 s up to 30 min, and the first other answer ends it", () => {
   let clock = NOW;
   const backoff = new ServiceBackoff(() => clock);
-  const waits = Array.from({ length: 9 }, () => backoff.refused({ retryAfter: null }).waitMs);
+  const waits = Array.from({ length: 9 }, () => backoff.refused({ retryAfter: NONE }).waitMs);
   expect(waits).toEqual([30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_800_000, 1_800_000, 1_800_000]);
   expect(backoff.waitMs()).toBe(LONGEST_WAIT_MS);
   clock += 60_000;
   expect(backoff.waitMs()).toBe(LONGEST_WAIT_MS - 60_000);
   backoff.answered();
   expect(backoff.waitMs()).toBe(0);
-  expect(backoff.refused({ retryAfter: null }).waitMs).toBe(FIRST_WAIT_MS);
+  expect(backoff.refused({ retryAfter: NONE }).waitMs).toBe(FIRST_WAIT_MS);
 });
 
 test("a wait ends at the time its refusal set, and none holds once that passes or the service answers", () => {
   let clock = NOW;
   const backoff = new ServiceBackoff(() => clock);
   expect(backoff.waitEndsAt()).toEqual(Option.none());
-  const { until } = backoff.refused({ retryAfter: null });
+  const { until } = backoff.refused({ retryAfter: NONE });
   clock += FIRST_WAIT_MS - 1;
   expect(backoff.waitEndsAt()).toEqual(Option.some(until));
   clock += 1;
   expect(backoff.waitEndsAt()).toEqual(Option.none());
-  backoff.refused({ retryAfter: null });
+  backoff.refused({ retryAfter: NONE });
   backoff.answered();
   expect(backoff.waitEndsAt()).toEqual(Option.none());
 });
@@ -86,8 +94,11 @@ test.each([
   expect(new ServiceBackoff(() => NOW).refused({ retryAfter: header }).waitMs).toBe(waitMs);
 });
 
-test("a Retry-After is read as seconds or an HTTP date, and none is undefined", () => {
-  expect(retryAfterMs({ header: null, now: NOW })).toBeUndefined();
+test("a Retry-After is read as seconds or an HTTP date, and none is absent", () => {
+  expect(retryAfterMsOption({ header: NONE, now: NOW })).toEqual(Option.none());
+  expect(retryAfterMsOption({ header: " 120 ", now: NOW })).toEqual(Option.some(120_000));
+  expect(retryAfterMsOption({ header: "Fri, 25 Dec 2026 16:25:00 GMT", now: NOW })).toEqual(Option.some(60_000));
+  expect(Option.isNone(Option.fromUndefinedOr(retryAfterMs({ header: NONE, now: NOW })))).toBe(true);
   expect(retryAfterMs({ header: " 120 ", now: NOW })).toBe(120_000);
   expect(retryAfterMs({ header: "Fri, 25 Dec 2026 16:25:00 GMT", now: NOW })).toBe(60_000);
 });
@@ -165,16 +176,16 @@ test("a saved sign-in whose session the service refuses with HTTP 500 is still s
   running.push(service.server);
   const config = configFor({ endpoint: service.endpoint, serviceBackoff: new ServiceBackoff(() => NOW) });
   const answer = (cause: unknown): string => describeNoSession({
-    tokenOfAnotherMachine: undefined, sessionRefusal: undefined, holdsSignIn: true, sessionStartFailure: { cause, nextTryAt: NOW + FIRST_WAIT_MS }, now: NOW,
+    tokenOfAnotherMachine: UNSET, sessionRefusal: UNSET, holdsSignIn: true, sessionStartFailure: { cause, nextTryAt: NOW + FIRST_WAIT_MS }, now: NOW,
   });
 
-  const refusal = await startMachineSession({ config, machine: NOT_SIGNING, retiredKey: undefined }).catch((cause: unknown) => cause);
+  const refusal = await startMachineSession({ config, machine: NOT_SIGNING, retiredKey: UNSET }).catch((cause: unknown) => cause);
   expect(refusal).toBeInstanceOf(ServiceRefused);
   expect(answer(refusal)).toBe(`this machine is still signed in, but the Skill Sync service refused to start a session: ${D1_REASON.slice(0, -1)}. `
     + "The daemon tries again by itself at 2026-12-25 16:24:30 UTC, in 30 s; nothing needs to be run.");
 
   // Inside the wait the next start sends nothing; on its own it can only say an earlier request was refused.
-  const held = await startMachineSession({ config, machine: NOT_SIGNING, retiredKey: undefined }).catch((cause: unknown) => cause);
+  const held = await startMachineSession({ config, machine: NOT_SIGNING, retiredKey: UNSET }).catch((cause: unknown) => cause);
   expect(held).toBeInstanceOf(WaitingForService);
   expect(answer(held)).toBe("this machine is still signed in, but the Skill Sync service refused an earlier request from this machine. "
     + "The daemon tries again by itself at 2026-12-25 16:24:30 UTC, in 30 s; nothing needs to be run.");
@@ -188,9 +199,9 @@ const ANOTHER_MACHINE = "The token in ~/.jive/skill-sync-token.json was issued t
 const NO_ID = "could not start a session: this machine has no ID; give it one on the dashboard";
 
 test.each([
-  { name: "no sign-in", holdsSignIn: false, tokenOfAnotherMachine: undefined, sessionRefusal: undefined, sessionStartFailure: undefined, answer: SIGNED_OUT },
+  { name: "no sign-in", holdsSignIn: false, tokenOfAnotherMachine: UNSET, sessionRefusal: UNSET, sessionStartFailure: UNSET, answer: SIGNED_OUT },
   {
-    name: "no sign-in after a failed start", holdsSignIn: false, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    name: "no sign-in after a failed start", holdsSignIn: false, tokenOfAnotherMachine: UNSET, sessionRefusal: UNSET,
     sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 }, answer: SIGNED_OUT,
   },
   {
@@ -198,27 +209,27 @@ test.each([
     sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 }, answer: ANOTHER_MACHINE,
   },
   {
-    name: "a refusal the service states", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: NO_ID,
+    name: "a refusal the service states", holdsSignIn: true, tokenOfAnotherMachine: UNSET, sessionRefusal: NO_ID,
     sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 }, answer: NO_ID,
   },
   {
-    name: "a first start still under way", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined, sessionStartFailure: undefined,
+    name: "a first start still under way", holdsSignIn: true, tokenOfAnotherMachine: UNSET, sessionRefusal: UNSET, sessionStartFailure: UNSET,
     answer: "this machine is signed in, and the daemon is starting a session with the Skill Sync service; try again in a few seconds",
   },
   {
-    name: "the service's refusal 12 in a row", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    name: "the service's refusal 12 in a row", holdsSignIn: true, tokenOfAnotherMachine: UNSET, sessionRefusal: UNSET,
     sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW + 1_800_000 },
     answer: `this machine is still signed in, but the Skill Sync service refused to start a session: ${D1_REASON.slice(0, -1)}. `
       + "The daemon tries again by itself at 2026-12-25 16:54:00 UTC, in 30 min; nothing needs to be run.",
   },
   {
-    name: "a next try already under way", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    name: "a next try already under way", holdsSignIn: true, tokenOfAnotherMachine: UNSET, sessionRefusal: UNSET,
     sessionStartFailure: { cause: D1_REFUSAL, nextTryAt: NOW - 1 },
     answer: `this machine is still signed in, but the Skill Sync service refused to start a session: ${D1_REASON.slice(0, -1)}. `
       + "The daemon is trying again now, by itself; nothing needs to be run.",
   },
   {
-    name: "jive-daemon not running", holdsSignIn: true, tokenOfAnotherMachine: undefined, sessionRefusal: undefined,
+    name: "jive-daemon not running", holdsSignIn: true, tokenOfAnotherMachine: UNSET, sessionRefusal: UNSET,
     sessionStartFailure: { cause: new Error("jive-daemon is not running on this computer: run `jive upgrade`, which installs and starts the current jive-daemon"), nextTryAt: NOW + FIRST_WAIT_MS },
     answer: "this machine is still signed in, but no session is running: jive-daemon is not running on this computer: run `jive upgrade`, which installs "
       + "and starts the current jive-daemon. The daemon tries again by itself at 2026-12-25 16:24:30 UTC, in 30 s.",

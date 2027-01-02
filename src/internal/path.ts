@@ -9,24 +9,30 @@
  * written wherever the daemon's user can write.
  */
 
+import { Option } from "effect";
+
 /** Long enough for any real nesting, short enough that nothing can be used to exhaust anything. */
 const MAX_LENGTH = 512;
 
-export function invalidPathReason(path: string): string | undefined {
-  if (path.length === 0 || path.length > MAX_LENGTH) return "path is empty or too long";
-  if (path.includes("\0")) return "path contains a null byte";
-  if (path.includes("\\")) return "path must use forward slashes";
-  if (path.startsWith("/")) return "path must be relative";
+export function invalidPathReasonOption(path: string): Option.Option<string> {
+  if (path.length === 0 || path.length > MAX_LENGTH) return Option.some("path is empty or too long");
+  if (path.includes("\0")) return Option.some("path contains a null byte");
+  if (path.includes("\\")) return Option.some("path must use forward slashes");
+  if (path.startsWith("/")) return Option.some("path must be relative");
   // A Windows drive letter is absolute on the machine that matters even though it has no leading slash.
-  if (/^[A-Za-z]:/.test(path)) return "path must be relative";
+  if (/^[A-Za-z]:/.test(path)) return Option.some("path must be relative");
 
   for (const segment of path.split("/")) {
-    if (segment === "") return "path has an empty segment";
-    if (segment === "." || segment === "..") return "path must not contain . or .. segments";
+    if (segment === "") return Option.some("path has an empty segment");
+    if (segment === "." || segment === "..") return Option.some("path must not contain . or .. segments");
   }
-  return undefined;
+  return Option.none();
+}
+
+export function invalidPathReason(path: string): string | undefined {
+  return Option.getOrUndefined(invalidPathReasonOption(path));
 }
 
 export function isValidPath(path: string): boolean {
-  return invalidPathReason(path) === undefined;
+  return Option.isNone(invalidPathReasonOption(path));
 }

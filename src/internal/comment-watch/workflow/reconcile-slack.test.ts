@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -85,12 +85,12 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     const { source, watch: { store } } = active;
     const { key, id, queue } = await Effect.runPromise(Effect.gen(function* () {
       const listing = yield* source.newSince(yield* store.cursorOf(source.id));
-      const [key] = yield* store.take({ source: source.id, listing, at: now, *classify() { return 'queued'; } });
+      const [key] = yield* store.take({ source: source.id, listing, pickup: Option.none(), tag: Option.none(), at: now, *classify() { return 'queued'; } });
       const approval = listing.events.find(item => item.event.key === key)!.event;
       expect(approval.kind).toBe('plan approved');
       const queue = targetKey(approval.target);
-      const { id } = yield* store.prepare({ target: approval.target, queue, events: [approval.key], sentBack: [], message: 'Legacy handoff', at: now });
-      yield* store.recordDispatch({ id, at: now });
+      const { id } = yield* store.prepare({ target: approval.target, queue: Option.some(queue), events: [approval.key], sentBack: [], message: 'Legacy handoff', at: now });
+      yield* store.recordDispatch({ id, at: now, exclusive: false });
       yield* store.recordTold({ id, at: now + 1 });
       if (state !== 'told' && !state.startsWith('told and ')) yield* store.withdraw({ id, keys: [approval.key], whole: true, at: now + 2 });
       return { key: approval.key, id, queue };

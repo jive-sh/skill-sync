@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import type { ChoiceAnswer } from '../jev/interface';
 import { FakeJev } from './fakes/fake-jev.test';
 import { deliveryMessage } from './message';
@@ -29,6 +29,7 @@ test('the writer gets the same rules for initial drafts and revisions', () => {
   };
   const initial = deliveryMessage({ events: [event], sentBack: [], tag: 'clanker' });
   const revision = deliveryMessage({ events: [], sentBack: [{
+    original: Option.none(), owner: Option.none(), update: Option.none(),
     post: '2', event: { ...event, source: 'discord' }, draft: '🤖: - Test successful.', reasons: ['rewrite this fragment as a complete sentence'],
   }], tag: 'clanker' });
   expect(initial).toContain('> clanker test');
@@ -76,11 +77,11 @@ test.each([
   const questions = styleQuestions(words);
   expect(Object.keys(questions)).toEqual(['plain_1', 'links_1']);
   expect(Object.keys(questions['plain_1']!.criteria)).toEqual(['plain', 'fragments', 'unnatural']);
-  expect(questions['plain_1']!.criteria['plain']).toContain('subject and a finite verb');
-  expect(questions['plain_1']!.criteria['plain']).toContain('complete imperative');
-  expect(questions['plain_1']!.criteria['plain']).not.toContain('Done in');
-  expect(questions['links_1']!.criteria['linked']).toContain('Product names and ordinary confirmations do not need links.');
-  expect(questions['links_1']!.criteria['linked']).toContain('no specific artifact');
+  expect(Option.getOrThrow(questions['plain_1']!.criteria['plain']!)).toContain('subject and a finite verb');
+  expect(Option.getOrThrow(questions['plain_1']!.criteria['plain']!)).toContain('complete imperative');
+  expect(Option.getOrThrow(questions['plain_1']!.criteria['plain']!)).not.toContain('Done in');
+  expect(Option.getOrThrow(questions['links_1']!.criteria['linked']!)).toContain('Product names and ordinary confirmations do not need links.');
+  expect(Option.getOrThrow(questions['links_1']!.criteria['linked']!)).toContain('no specific artifact');
   expect(JSON.stringify(questions)).not.toMatch(/jargon|mechanics|unchanged|restat|shorter|repeat|relevance/i);
   expect(JSON.stringify(Object.values(questions).map((q) => q.criteria))).not.toMatch(/Discord|I can read messages/i);
   expect(judged.failures).toEqual([]);
@@ -96,14 +97,14 @@ test('only a bullet with bullets nested beneath it can be a category label', () 
   for (const words of ['- Test received.', '- All good.', '- **Status**']) {
     const question = styleQuestions(words)['plain_1']!;
     expect(question.instructions).toContain('no nested bullets');
-    expect(question.criteria['plain']).not.toContain('category label');
-    expect(question.criteria['fragments']).toContain('shorthand confirmations');
-    expect(question.criteria['fragments']).toContain('verbless phrases');
-    expect(question.criteria['fragments']).toContain('standalone headings');
+    expect(Option.getOrThrow(question.criteria['plain']!)).not.toContain('category label');
+    expect(Option.getOrThrow(question.criteria['fragments']!)).toContain('shorthand confirmations');
+    expect(Option.getOrThrow(question.criteria['fragments']!)).toContain('verbless phrases');
+    expect(Option.getOrThrow(question.criteria['fragments']!)).toContain('standalone headings');
   }
   const sentences = styleQuestions('- I checked two places. Both fail.\n  - The Doc fails.')['plain_1']!;
   expect(sentences.instructions).toContain('may be a category label');
-  expect(sentences.criteria['plain']).toContain('valid without a sentence');
+  expect(Option.getOrThrow(sentences.criteria['plain']!)).toContain('valid without a sentence');
 });
 
 test('a category can be a label and each nested bullet is checked independently', async () => {
@@ -276,4 +277,20 @@ test.each([
   jev.fragmentsIn.add(flagged);
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
   expect(judged.failures).toEqual([`${judgedParts(words)[0]!.label}: rewrite this fragment as a complete sentence`]);
+});
+
+test('styleFailures reports missing answers and ignores unknown or prototype choices safely', () => {
+  const words = '- The check passed.';
+  const label = judgedParts(words)[0]!.label;
+  expect(styleFailures({ words, answers: {} })).toEqual([
+    `${label}: Jev gave no answer to plain_1`,
+    `${label}: Jev gave no answer to links_1`,
+  ]);
+  expect(styleFailures({
+    words,
+    answers: {
+      plain_1: { choice: 'toString', confidence: 1, probabilities: { toString: 1 } },
+      links_1: { choice: 'linked', confidence: 1, probabilities: { linked: 1 } },
+    },
+  })).toEqual([]);
 });

@@ -88,7 +88,7 @@ test('Linear sends only tagged requests to the watch and replies under the origi
     expect((yield* Effect.result(Effect.gen(() => source.reply(event, 'no'))))._tag).toBe('Failure');
     issue.team.visibility = 'private';
     issue.project.id = 'elsewhere';
-    expect((yield* Effect.result(Effect.gen(() => source.authorize(event))))._tag).toBe('Failure');
+    expect((yield* Effect.result(Effect.gen(() => Option.getOrThrow(source.authorize)(event))))._tag).toBe('Failure');
     linear.included = false;
     const left = yield* source.newSince(Option.some(next.cursor));
     expect(left.events).toHaveLength(0);
@@ -136,7 +136,7 @@ test("each top-level comment and its replies is one thread, and a poll shows a p
     expect(restarted.threads.map(({ closed }) => closed)).toEqual([false, true]);
     // A resolved thread takes no requests.
     expect(restarted.events.map(({ event }) => event.post)).toEqual(['second-request']);
-    expect((yield* Effect.result(Effect.gen(() => source.authorize(events.find(({ event }) => event.post === 'request')!.event))))._tag).toBe('Failure');
+    expect((yield* Effect.result(Effect.gen(() => Option.getOrThrow(source.authorize)(events.find(({ event }) => event.post === 'request')!.event))))._tag).toBe('Failure');
   }));
 });
 
@@ -168,7 +168,7 @@ test('settling resolves that comment thread alone, once, and writes nothing wher
   await Effect.runPromise(Effect.gen(function* () {
     const { source, listing } = yield* polled(linear);
     const signal = listing.settles[0]!;
-    expect(yield* source.noticePlace(signal)).toEqual(Option.some({ ref: signal.ref, opening: null }));
+    expect(yield* source.noticePlace(signal)).toEqual(Option.some({ ref: signal.ref, opening: Option.none() }));
     expect(yield* source.settle(signal)).toEqual({ settled: 'resolved the comment thread' });
     expect(linear.resolves).toEqual(['root']);
     const settled = yield* source.newSince(Option.some(listing.cursor));

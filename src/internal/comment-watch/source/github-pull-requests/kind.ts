@@ -1,5 +1,5 @@
 /** GITHUB PULL REQUESTS AS A KIND OF PLACE: its settings entries, its source, its watch change and how `skill-sync watching` shows it. */
-import { Effect, Schema, SchemaIssue } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema, SchemaIssue } from 'effect';
 import type { SourceSettings } from '../../settings';
 import { entryState, readState } from '../../watching';
 import type { ISourceKind } from '../kind';
@@ -32,23 +32,46 @@ export const gitHubPullRequestsKind: ISourceKind = {
     // A source is a cross product. Only the selected repository loses the author.
     return { ...settings, sources: sources.flatMap((s): ReadonlyArray<SourceSettings> => {
       if (!isGitHubPullRequests(s) || !s.repositories.some((r) => same(r, repository)) || !s.authors.some((a) => same(a, author))) return [s];
-      const [firstRepository, ...otherRepositories] = s.repositories.filter((r) => !same(r, repository));
-      const [firstAuthor, ...otherAuthors] = s.authors.filter((a) => !same(a, author));
-      const selected = s.repositories.find((r) => same(r, repository))!;
+      const remainingRepositories = s.repositories.filter((r) => !same(r, repository));
+      const remainingAuthors = s.authors.filter((a) => !same(a, author));
+      const maybeFirstRepository = EffectArray.head(remainingRepositories);
+      const maybeFirstAuthor = EffectArray.head(remainingAuthors);
+      const maybeSelected = EffectArray.findFirst(s.repositories, (r) => same(r, repository));
       return [
-        ...(firstRepository === undefined ? [] : [{ ...s, repositories: [firstRepository, ...otherRepositories] } as const]),
-        ...(firstAuthor === undefined ? [] : [{ ...s, repositories: [selected], authors: [firstAuthor, ...otherAuthors] } as const]),
+        ...Option.match(maybeFirstRepository, {
+          onNone: () => [],
+          onSome: (firstRepository) => [{ ...s, repositories: [firstRepository, ...remainingRepositories.slice(1)] } as const],
+        }),
+        ...Option.match(maybeSelected, {
+          onNone: () => [],
+          onSome: (selected) => Option.match(maybeFirstAuthor, {
+            onNone: () => [],
+            onSome: (firstAuthor) => [{ ...s, repositories: [selected], authors: [firstAuthor, ...remainingAuthors.slice(1)] } as const],
+          }),
+        }),
       ];
     }) };
   },
   watched: (p) => ({
     kind: 'github-pull-requests', repository: p.name, link: p.link, ...readState(p),
-    authors: p.entries.map((e) => ({ author: e.name, link: e.link, ...entryState(p, e), openPullRequests: (e.pulls ?? []).map((pull) => ({ ...pull, ...entryState(p, e) })) })),
+    authors: p.entries.map((e) => ({
+      author: e.name,
+      link: e.link,
+      ...entryState(p, e),
+      openPullRequests: Option.match(Option.fromNullOr(e.pulls), {
+        onNone: () => [],
+        onSome: (pulls) => pulls.map((pull) => ({ ...pull, ...entryState(p, e) })),
+      }),
+    })),
   }),
   lines: ({ place, line }) => (place.kind !== 'github-pull-requests' ? [] : [
-    line({ depth: 0, name: place.repository ?? 'a repository', state: place }),
+    line({ depth: 0, name: Option.getOrElse(Option.fromNullOr(place.repository), () => 'a repository'), state: place }),
     ...place.authors.flatMap((a) => [
-      line({ depth: 1, name: `${a.author ?? 'an author'}${a.failing === null && a.lastRead !== null && a.openPullRequests.length === 0 ? ' (no open pull requests)' : ''}`, state: a }),
+      line({
+        depth: 1,
+        name: `${Option.getOrElse(Option.fromNullOr(a.author), () => 'an author')}${Option.isNone(Option.fromNullOr(a.failing)) && Option.isSome(Option.fromNullOr(a.lastRead)) && a.openPullRequests.length === 0 ? ' (no open pull requests)' : ''}`,
+        state: a,
+      }),
       ...a.openPullRequests.map((pull) => line({ depth: 2, name: `${pull.title} #${pull.number}`, state: pull })),
     ]),
   ]),

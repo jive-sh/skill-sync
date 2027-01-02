@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Data } from 'effect';
+import { Data, Option } from 'effect';
 import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
 
 const unlogged = { onFailing: () => {}, onRecovered: () => {} };
@@ -123,6 +123,17 @@ test("a failure's wrapped cause is described with it, as the platform's failed c
   expect(describeManagedFailure(new PlatformCallFailed({ call: 'take', cause: new Error('the managed deployment answered /api/mutation with HTTP 502, not JSON') })))
     .toBe('PlatformCallFailed: call=take; cause: the managed deployment answered /api/mutation with HTTP 502, not JSON');
   expect(describeManagedFailure(new Error('plain'))).toBe('plain');
+
+  const refused = Object.assign(new Error('[Request ID: abc] Server Error'), {
+    data: { tag: 'WorkerRefused', message: 'not installed' },
+  });
+  expect(describeManagedFailure(new PlatformCallFailed({ call: 'take', cause: refused })))
+    .toBe('PlatformCallFailed: call=take; cause: [Request ID: abc] Server Error (WorkerRefused: not installed)');
+
+  const badData = Object.assign(new Error('plain'), { data: { tag: 123, message: 'ignored' } });
+  expect(describeManagedFailure(badData)).toBe('plain');
+  expect(describeManagedFailure(Object.assign(new Error('null data'), { data: Option.getOrNull(Option.none()) }))).toBe('null data');
+  expect(describeManagedFailure('raw failure')).toBe('raw failure');
 });
 
 test('feedback failure keeps the outbox retryable and does not block existing managed tasks', async () => {

@@ -1,5 +1,6 @@
 import { createPrivateKey, createPublicKey, sign } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
+import { Option, Predicate } from "effect";
 
 /**
  * The Ed25519 key skill-sync 0.32 and 0.33 made for themselves in `~/.jive/skill-sync-machine-key.pem`. A machine is
@@ -15,13 +16,21 @@ export interface RetiredMachineKey {
 }
 
 /** The retired key in `file`, if it is there and holds one. */
-export function readRetiredMachineKey(file: string): RetiredMachineKey | undefined {
-  if (!existsSync(file)) return undefined;
+export function readRetiredMachineKeyOption(file: string): Option.Option<RetiredMachineKey> {
+  if (!existsSync(file)) return Option.none();
   const privateKey = createPrivateKey(readFileSync(file, "utf-8"));
-  if (privateKey.asymmetricKeyType !== "ed25519") return undefined;
+  if (privateKey.asymmetricKeyType !== "ed25519") return Option.none();
   const jwk = createPublicKey(privateKey).export({ format: "jwk" });
-  if (typeof jwk.x !== "string") return undefined;
-  return { key: jwk.x, sign: (message) => sign(null, Buffer.from(message, "utf-8"), privateKey).toString("base64url") };
+  const maybeKey = Option.filter(Option.fromUndefinedOr(jwk.x), Predicate.isString);
+  return Option.map(maybeKey, (key) => ({
+    key,
+    sign: (message) => sign(Option.getOrNull(Option.none()), Buffer.from(message, "utf-8"), privateKey).toString("base64url"),
+  }));
+}
+
+/** The retired key in `file`, if it is there and holds one. */
+export function readRetiredMachineKey(file: string): RetiredMachineKey | undefined {
+  return Option.getOrUndefined(readRetiredMachineKeyOption(file));
 }
 
 export function deleteRetiredMachineKey(file: string): void {

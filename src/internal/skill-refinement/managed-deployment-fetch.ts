@@ -1,4 +1,4 @@
-import { Option } from 'effect';
+import { Option, Predicate } from 'effect';
 
 /** Convex's `STATUS_CODE_UDF_FAILED` (convex/src/browser/http_client.ts): a function that failed, its error in the JSON body. */
 const CONVEX_FUNCTION_FAILED_STATUS = 560;
@@ -11,11 +11,11 @@ export const whyNotAFunctionResult = (answer: { readonly ok: boolean; readonly s
   } catch {
     return Option.some(', not JSON');
   }
-  if (typeof body !== 'object' || body === null) return Option.some(', not a Convex function result');
-  const isResult = 'status' in body && (body.status === 'success' || body.status === 'error');
+  if (!Predicate.isObject(body)) return Option.some(', not a Convex function result');
+  const isResult = 'status' in body && (body['status'] === 'success' || body['status'] === 'error');
   if (isResult && (answer.ok || answer.status === CONVEX_FUNCTION_FAILED_STATUS)) return Option.none();
-  if ('code' in body && typeof body.code === 'string' && 'message' in body && typeof body.message === 'string') {
-    return Option.some(`: ${body.code}: ${body.message}`);
+  if ('code' in body && typeof body['code'] === 'string' && 'message' in body && typeof body['message'] === 'string') {
+    return Option.some(`: ${body['code']}: ${body['message']}`);
   }
   return Option.some(', not a Convex function result');
 };

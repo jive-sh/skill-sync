@@ -1,11 +1,11 @@
-import { Option } from "effect";
+import { Array as EffectArray, Option, Predicate } from "effect";
 import type { Config } from "./config";
 import { describeWait, isServiceOverloaded, type Wait } from "./service-backoff";
 import type { JiveMachine } from "./jive-daemon";
 import type { RetiredMachineKey } from "./machine";
 import {
   MACHINE_KEY_HEADER, MACHINE_MISMATCH_STATUS, machineSessionMessage, SESSION_ENDED_ERROR, signInClaimMessage, UPGRADE_REQUIRED_STATUS,
-  type MachineMismatch, type MachineSession, type MachineSessionRequest, type SessionChallenge, type SignInClaim, type SignInClaimRequest,
+  type MachineSession, type MachineSessionRequest, type SessionChallenge, type SignInClaim, type SignInClaimRequest,
   type SignInRequest, type SignInRequestCreated,
 } from "./wire";
 
@@ -75,23 +75,33 @@ export const isServiceWait = (cause: unknown): boolean =>
 /** The most of an answer's own words a refusal's message carries. */
 const REASON_CHARS = 300;
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  Predicate.isObject(value) && !Array.isArray(value);
+
 /** The `error` a JSON answer names. */
-const errorOf = (text: string): string | undefined => {
+const errorOf = (text: string): Option.Option<string> => {
   try {
-    const error = (JSON.parse(text) as { error?: unknown } | null)?.error;
-    return typeof error === "string" ? error : undefined;
+    const parsed: unknown = JSON.parse(text);
+    if (!isRecord(parsed)) return Option.none();
+    return Option.filter(Option.fromUndefinedOr(parsed["error"]), Predicate.isString);
   } catch {
-    return undefined;
+    return Option.none();
   }
 };
+
+const titleOf = (text: string): Option.Option<string> =>
+  Option.flatMap(
+    Option.fromNullOr(/<title[^>]*>([\s\S]*?)<\/title>/i.exec(text)),
+    (match) => Option.filter(EffectArray.get(match, 1), Predicate.isString),
+  );
 
 /**
  * What a refused answer says, as one line of at most `REASON_CHARS` characters: its JSON `error`, else its HTML page's
  * title (Cloudflare's "This website has been temporarily rate limited"), else its text. Pure.
  */
 export const refusalReason = (text: string): string => {
-  const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(text)?.[1];
-  const words = (errorOf(text) ?? title ?? text).replace(/\s+/g, " ").trim();
+  const raw = Option.getOrElse(Option.orElse(errorOf(text), () => titleOf(text)), () => text);
+  const words = raw.replace(/\s+/g, " ").trim();
   return words.length > REASON_CHARS ? `${words.slice(0, REASON_CHARS)}…` : words;
 };
 
@@ -111,12 +121,14 @@ export function authHeaders(config: Config, extra: Record<string, string>): Reco
  * judge, since some (a 409 from `PUT /files`) are answers rather than failures.
  */
 export async function fetchServer(config: Config, path: string, init: RequestInit = {}): Promise<Response> {
-  const route = `${init.method ?? "GET"} ${path}`;
+  const method = Option.getOrElse(Option.fromUndefinedOr(init.method), () => "GET");
+  const route = `${method} ${path}`;
   const waitMs = config.serviceBackoff.waitMs();
   if (waitMs > 0) throw new WaitingForService(route, waitMs);
+  const extraHeaders = Option.getOrElse(Option.fromUndefinedOr(init.headers), (): Record<string, string> => ({})) as Record<string, string>;
   const response = await fetch(`${config.endpoint}${path}`, {
     ...init,
-    headers: authHeaders(config, (init.headers ?? {}) as Record<string, string>),
+    headers: authHeaders(config, extraHeaders),
   });
   if (isServiceOverloaded(response.status)) {
     const wait = config.serviceBackoff.refused({ retryAfter: response.headers.get("retry-after") });
@@ -124,13 +136,19 @@ export async function fetchServer(config: Config, path: string, init: RequestIni
   }
   config.serviceBackoff.answered();
   if (response.status === 401) {
-    const body = await response.clone().json().catch(() => undefined) as { error?: unknown } | undefined;
-    if (body?.error === SESSION_ENDED_ERROR) throw new SessionEnded(`${route}: ${SESSION_ENDED_ERROR}`, config.token);
+    const maybeBody = await response.clone().json().then((body: unknown) => Option.some(body), () => Option.none<unknown>());
+    const maybeError = Option.flatMap(maybeBody, (body) =>
+      isRecord(body) ? Option.fromUndefinedOr(body["error"]) : Option.none());
+    if (Option.isSome(maybeError) && maybeError.value === SESSION_ENDED_ERROR) {
+      throw new SessionEnded(`${route}: ${SESSION_ENDED_ERROR}`, config.token);
+    }
     throw new TokenRejected(`${route}: the server rejected this machine's token`, config.token);
   }
   if (response.status === MACHINE_MISMATCH_STATUS) {
-    const body = await response.clone().json().catch(() => undefined) as Partial<MachineMismatch> | undefined;
-    if (typeof body?.tokenMachine === "string") throw new TokenOfAnotherMachine(body.tokenMachine, config.token);
+    const maybeBody = await response.clone().json().then((body: unknown) => Option.some(body), () => Option.none<unknown>());
+    const maybeTokenMachine = Option.flatMap(maybeBody, (body) =>
+      isRecord(body) ? Option.filter(Option.fromUndefinedOr(body["tokenMachine"]), Predicate.isString) : Option.none());
+    if (Option.isSome(maybeTokenMachine)) throw new TokenOfAnotherMachine(maybeTokenMachine.value, config.token);
   }
   if (response.status === UPGRADE_REQUIRED_STATUS) throw new UpgradeRequired(await response.text());
   return response;
@@ -154,7 +172,10 @@ export async function startMachineSession(input: {
   const body: MachineSessionRequest = {
     challenge,
     signature: await input.machine.sign(message),
-    ...(input.retiredKey === undefined ? {} : { retiredKey: { key: input.retiredKey.key, signature: input.retiredKey.sign(message) } }),
+    ...Option.match(Option.fromUndefinedOr(input.retiredKey), {
+      onNone: () => ({}),
+      onSome: (retiredKey) => ({ retiredKey: { key: retiredKey.key, signature: retiredKey.sign(message) } }),
+    }),
   };
   const started = await fetchServer(input.config, "/cli/sessions", { method: "POST", headers: json, body: JSON.stringify(body) });
   if (!started.ok) throw new SessionRefused(`could not start a session: ${await refusalOf(started)}`);
@@ -181,11 +202,14 @@ export const describeNoSession = (input: {
   readonly sessionStartFailure: SessionStartFailure | undefined;
   readonly now: number;
 }): string => {
-  if (input.tokenOfAnotherMachine !== undefined) return input.tokenOfAnotherMachine;
-  if (input.sessionRefusal !== undefined) return input.sessionRefusal;
+  const maybeAnother = Option.fromUndefinedOr(input.tokenOfAnotherMachine);
+  if (Option.isSome(maybeAnother)) return maybeAnother.value;
+  const maybeRefusal = Option.fromUndefinedOr(input.sessionRefusal);
+  if (Option.isSome(maybeRefusal)) return maybeRefusal.value;
   if (!input.holdsSignIn) return "this machine is signed out; run `skill-sync login` first";
-  const failure = input.sessionStartFailure;
-  if (failure === undefined) return "this machine is signed in, and the daemon is starting a session with the Skill Sync service; try again in a few seconds";
+  const maybeFailure = Option.fromUndefinedOr(input.sessionStartFailure);
+  if (Option.isNone(maybeFailure)) return "this machine is signed in, and the daemon is starting a session with the Skill Sync service; try again in a few seconds";
+  const failure = maybeFailure.value;
   const { cause } = failure;
   // A refusal for the service's load or its fault ends by itself; any other cause names its own fix, such as `jive upgrade`.
   const byService = isServiceWait(cause);
@@ -205,7 +229,13 @@ export const describeNoSession = (input: {
  * never leaves this process.
  */
 export async function openSignInRequest(input: { readonly endpoint: string } & SignInRequest): Promise<SignInRequestCreated> {
-  const body: SignInRequest = { key: input.key, ...(input.id === undefined ? {} : { id: input.id }) };
+  const body: SignInRequest = {
+    key: input.key,
+    ...Option.match(Option.fromUndefinedOr(input.id), {
+      onNone: () => ({}),
+      onSome: (id) => ({ id }),
+    }),
+  };
   const response = await fetch(`${input.endpoint}/cli/sign-in-requests`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -218,7 +248,7 @@ export async function openSignInRequest(input: { readonly endpoint: string } & S
 /** The `error` a refusal names, else its status and its reason (`refusalReason`). */
 async function refusalOf(response: Response): Promise<string> {
   const text = await response.text();
-  return errorOf(text) ?? `${response.status} ${refusalReason(text)}`;
+  return Option.getOrElse(errorOf(text), () => `${response.status} ${refusalReason(text)}`);
 }
 
 /** The machine key's signature of a sign-in request's secret (`SignInClaimRequest`), made once per request. */

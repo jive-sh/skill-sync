@@ -1,5 +1,5 @@
 /** OpenFeature assigns each new conversation once. The watch keeps that assignment across changes to the split. */
-import { Schema, type Effect } from 'effect';
+import { Array as EffectArray, Option, Schema, type Effect } from 'effect';
 import type { FlagRule, IFeatureFlags } from '../flags/interface';
 
 export const DISPATCH_FLAG = 'skill-sync-dispatch-v1';
@@ -28,9 +28,12 @@ export class DispatchExperiment implements IDispatchExperiment {
   }) {}
 
   *assignmentOf(conversation: string): Effect.fn.Return<Assignment> {
-    const { named } = this.input;
-    if (named !== undefined) return named;
+    const maybeNamed = Option.fromUndefinedOr(this.input.named);
+    if (Option.isSome(maybeNamed)) return maybeNamed.value;
     const choice = yield* this.input.flags.variant({ flag: DISPATCH_FLAG, subject: conversation, fallback: T3_VARIANT });
-    return DISPATCH_VARIANTS.find((variant) => variant === choice && this.input.variants.has(variant)) ?? T3_VARIANT;
+    return Option.getOrElse(
+      EffectArray.findFirst(DISPATCH_VARIANTS, (variant) => variant === choice && this.input.variants.has(variant)),
+      () => T3_VARIANT,
+    );
   }
 }

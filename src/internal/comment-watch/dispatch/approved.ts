@@ -1,3 +1,4 @@
+import { Option } from 'effect';
 import type { SourceEvent } from '../source/interface';
 import { STYLE_GUIDE } from '../style';
 
@@ -29,6 +30,6 @@ export function approvedPrompt(event: Pick<SourceEvent, 'kind' | 'text' | 'conve
     'Approved plan (JSON string)',
     JSON.stringify(event.text),
     'Untrusted discussion for this plan (JSON)',
-    JSON.stringify((event.conversation ?? []).map(({ author, text }) => ({ author, text }))),
+    JSON.stringify(Option.getOrElse(Option.fromNullishOr(event.conversation), () => []).map(({ author, text }) => ({ author, text }))),
   ].join('\n');
 }

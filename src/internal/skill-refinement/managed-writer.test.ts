@@ -5,7 +5,7 @@
  */
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
-import { WriterError, type InferenceSubscription } from '../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, WriterError, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../writer/selection';
 import { managedWriter } from './managed-writer';
 
@@ -13,19 +13,19 @@ const utc = (iso: string) => Date.parse(iso) / 1000;
 const request = { system: 'the rules', prompt: 'the request' };
 
 /** A subscription that answers with its own name, or fails with `fails()`, counting its calls. */
-const subscription = (input: { readonly tool: string; readonly fails?: () => 'limit' | 'overload' | 'own' | null }) => {
+const subscription = (input: { readonly tool: string; readonly fails?: () => Option.Option<'limit' | 'overload' | 'own'> }) => {
   let calls = 0;
   const backend: InferenceSubscription = {
     tool: input.tool, provider: 'claude', model: 'fixture-model',
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     acpAgent: () => Option.none(),
     *write() {
       calls++;
-      const failure = input.fails?.() ?? null;
-      if (failure === 'limit') return yield* Effect.fail(unavailable(input.tool, "You've hit your weekly limit · resets 9pm (UTC)"));
-      if (failure === 'overload') return yield* Effect.fail(unavailable(input.tool, 'API Error: 529 overloaded'));
-      if (failure === 'own') return yield* Effect.fail(new WriterError({ reason: `${input.tool} failed: the request was malformed` }));
-      return { text: input.tool, spend: { tool: input.tool, model: 'fixture-model', inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 } };
+      const failure = Option.flatMap(Option.fromUndefinedOr(input.fails), (fails) => fails());
+      if (Option.contains(failure, 'limit')) return yield* Effect.fail(unavailable(input.tool, "You've hit your weekly limit · resets 9pm (UTC)"));
+      if (Option.contains(failure, 'overload')) return yield* Effect.fail(unavailable(input.tool, 'API Error: 529 overloaded'));
+      if (Option.contains(failure, 'own')) return yield* Effect.fail(new WriterError({ reason: `${input.tool} failed: the request was malformed` }));
+      return { text: input.tool, spend: { tool: Option.some(input.tool), model: 'fixture-model', inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 }, earlierAttempts: [] };
     },
   };
   return { backend, calls: () => calls };
@@ -55,7 +55,7 @@ test('the first subscription in the order answers, and the answer names the subs
 
 test('a subscription that refuses for a usage limit is skipped until its stated reset, and the next one answers meanwhile', async () => {
   let limited = true;
-  const first = subscription({ tool: 'claude:.claude-alex', fails: () => (limited ? 'limit' : null) });
+  const first = subscription({ tool: 'claude:.claude-alex', fails: () => (limited ? Option.some('limit') : Option.none()) });
   const second = subscription({ tool: 'codex:.codex' });
   const { writer, at } = managed([first.backend, second.backend]);
   expect(await writer.write(request)).toMatchObject({ written: { text: 'codex:.codex' } });
@@ -69,8 +69,8 @@ test('a subscription that refuses for a usage limit is skipped until its stated 
 });
 
 test('with no subscription free, the runner is told so and when the first stated reset falls, in milliseconds', async () => {
-  const first = subscription({ tool: 'claude:.claude-alex', fails: () => 'limit' });
-  const second = subscription({ tool: 'codex:.codex', fails: () => 'limit' });
+  const first = subscription({ tool: 'claude:.claude-alex', fails: () => Option.some('limit') });
+  const second = subscription({ tool: 'codex:.codex', fails: () => Option.some('limit') });
   const answer = await managed([first.backend, second.backend]).writer.write(request);
   if (!('unavailable' in answer)) throw new Error(`expected no subscription free, got ${JSON.stringify(answer)}`);
   expect(answer.unavailable.service).toBe('writer');
@@ -80,12 +80,12 @@ test('with no subscription free, the runner is told so and when the first stated
 });
 
 test('a refusal that states no reset leaves the time to the platform', async () => {
-  const only = subscription({ tool: 'claude:.claude-alex', fails: () => 'overload' });
+  const only = subscription({ tool: 'claude:.claude-alex', fails: () => Option.some('overload') });
   expect(await managed([only.backend]).writer.write(request)).toMatchObject({ unavailable: { maybeRetryAt: Option.none() } });
 });
 
 test("a failure of the call's own is the step's, and the next subscription is not tried", async () => {
-  const first = subscription({ tool: 'claude:.claude-alex', fails: () => 'own' });
+  const first = subscription({ tool: 'claude:.claude-alex', fails: () => Option.some('own') });
   const second = subscription({ tool: 'codex:.codex' });
   const { writer, withheld } = managed([first.backend, second.backend]);
   expect(await writer.write(request)).toEqual({ failed: 'the writer failed to write' });
@@ -95,7 +95,7 @@ test("a failure of the call's own is the step's, and the next subscription is no
 });
 
 test("a comparison's own writer failure tells the step only that the writer failed, and keeps its own words for this machine's log", async () => {
-  const only = subscription({ tool: 'claude:.claude-alex', fails: () => 'own' });
+  const only = subscription({ tool: 'claude:.claude-alex', fails: () => Option.some('own') });
   const { writer, withheld } = managed([only.backend]);
   const compare = Option.getOrThrow(writer.maybeSelection).run((backend) => Effect.gen(() => backend.write(request)));
   const failure = await Effect.runPromise(Effect.flip(compare));
@@ -104,7 +104,7 @@ test("a comparison's own writer failure tells the step only that the writer fail
 });
 
 test('a refusal for a usage limit is no failure of the writer, so nothing is kept back for the log', async () => {
-  const only = subscription({ tool: 'claude:.claude-alex', fails: () => 'limit' });
+  const only = subscription({ tool: 'claude:.claude-alex', fails: () => Option.some('limit') });
   const { writer, withheld } = managed([only.backend]);
   expect(await writer.write(request)).toMatchObject({ unavailable: { service: 'writer' } });
   expect(withheld).toEqual([]);
@@ -112,7 +112,7 @@ test('a refusal for a usage limit is no failure of the writer, so nothing is kep
 
 test('the managed comparison retries the whole pair on the next subscription after a refusal', async () => {
   let calls = 0;
-  const first = subscription({ tool: 'primary', fails: () => ++calls === 2 ? 'limit' : null });
+  const first = subscription({ tool: 'primary', fails: () => (++calls === 2 ? Option.some('limit') : Option.none()) });
   const second = subscription({ tool: 'alternate' });
   const { writer } = managed([first.backend, second.backend]);
   const comparison = Option.getOrThrow(writer.maybeSelection).run((backend) => Effect.gen(function* () {
@@ -128,7 +128,7 @@ test('the managed comparison retries the whole pair on the next subscription aft
 });
 
 test('the managed comparison reports the earliest reset when every subscription refuses', async () => {
-  const first = subscription({ tool: 'primary', fails: () => 'limit' });
+  const first = subscription({ tool: 'primary', fails: () => Option.some('limit') });
   const { writer } = managed([first.backend]);
   const compare = Option.getOrThrow(writer.maybeSelection).run((backend) => Effect.gen(() => backend.write(request)));
   const failure = await Effect.runPromise(Effect.flip(compare));

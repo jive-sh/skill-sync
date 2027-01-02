@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { changeSettings, changedSettings, decodeSettings, readSettings, readWatchSettings, type CommentWatchSettings } from './settings';
+import { changeSettings, changedSettings, decodeSettings, readSettings, readWatchSettings, watchHarnessOption, type CommentWatchSettings } from './settings';
 import { pageOfLink } from './source/confluence-page/settings';
 import { channelOfLink, isDiscordChannel } from './source/discord-channel/settings';
 import { isSlackChannel } from './source/slack-channel/settings';
@@ -245,5 +245,15 @@ describe('one harness answers every source', () => {
     expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'harness', harness: 't3' }))).toBe(true);
     expect(Effect.runSync(changeSettings(file, watch))).toBe(true);
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch).toEqual({ harness: 't3', sources: [{ ...discord, watchId: expect.any(String) }] });
+  });
+
+  test('watchHarnessOption returns Some for a configured harness and None when absent or undefined', () => {
+    const validHarnesses = { t3: { kind: 't3' as const, project: 'a-project' } };
+    expect(watchHarnessOption({ comments: { tag: 'clanker', harness: 't3', sources: [] }, harnesses: validHarnesses }))
+      .toEqual(Option.some({ kind: 't3', project: 'a-project' }));
+    expect(watchHarnessOption({ comments: { tag: 'clanker', harness: 'missing', sources: [] }, harnesses: validHarnesses }))
+      .toEqual(Option.none());
+    expect(watchHarnessOption({ comments: { tag: 'clanker', sources: [] }, harnesses: validHarnesses }))
+      .toEqual(Option.none());
   });
 });

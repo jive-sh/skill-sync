@@ -1,9 +1,12 @@
-import { Effect, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { unavailableImages, type ImageProvider, type ReplyImage } from '../../images';
 import { keyOf } from '../../key';
 import type { TrackedImage } from '../../store/images';
 import type { HttpApi } from '../http-api';
 import { ServiceUnavailable, type SourceFailure } from '../interface';
+
+const recordGet = <V>(record: Readonly<Record<string, V>>, key: string): Option.Option<V> => Option.fromUndefinedOr(record[key]);
+const isNonEmpty = (value: string): boolean => value.length > 0;
 
 export const DRIVE = 'https://www.googleapis.com';
 const files = DRIVE + '/drive/v3/files/';
@@ -31,8 +34,14 @@ export class DriveImages {
   private *audience(id: string) {
     const { body } = yield* this.api.get(files + encodeURIComponent(id) +
       '/permissions?pageSize=100&fields=nextPageToken,permissions(id,type,role,emailAddress,deleted,expirationTime,pendingOwner)', Permissions);
-    if (body.nextPageToken || !body.permissions.some(p => p.role === 'owner') ||
-      body.permissions.some(p => !['user', 'group'].includes(p.type) || !p.emailAddress || p.deleted || p.expirationTime || p.pendingOwner)) {
+    if (Option.exists(Option.fromUndefinedOr(body.nextPageToken), isNonEmpty) || !body.permissions.some(p => p.role === 'owner') ||
+      body.permissions.some(p =>
+        !['user', 'group'].includes(p.type) ||
+        !Option.exists(Option.fromUndefinedOr(p.emailAddress), isNonEmpty) ||
+        Option.contains(Option.fromUndefinedOr(p.deleted), true) ||
+        Option.exists(Option.fromUndefinedOr(p.expirationTime), isNonEmpty) ||
+        Option.contains(Option.fromUndefinedOr(p.pendingOwner), true),
+      )) {
       return yield* Effect.fail(unsafe());
     }
     return body.permissions;
@@ -65,8 +74,10 @@ export class DriveImages {
       return yield* Effect.fail(response.failure);
     }
     const file = response.success.body;
+    const maybeReplyMarker = Option.flatMap(Option.fromUndefinedOr(file.appProperties), (props) => recordGet(props, 'skillSyncReply'));
+    const maybeChecksum = Option.fromUndefinedOr(file.sha256Checksum);
     if (!file.ownedByMe || file.trashed || file.id !== id || file.name !== image.name ||
-      file.appProperties?.['skillSyncReply'] !== this.marker(thread, image) || file.sha256Checksum !== image.digest) return yield* Effect.fail(unsafe());
+      !Option.contains(maybeReplyMarker, this.marker(thread, image)) || !Option.contains(maybeChecksum, image.digest)) return yield* Effect.fail(unsafe());
     return true;
   }
 
@@ -75,14 +86,18 @@ export class DriveImages {
     return {
       *upload(image, receipt) {
         yield* drive.audience(drive.document);
-        let id = receipt.previous;
-        if (!id) {
+        const maybePrevious = Option.filter(Option.fromNullOr(receipt.previous), isNonEmpty);
+        let id: string;
+        if (Option.isSome(maybePrevious)) {
+          id = maybePrevious.value;
+        } else {
           const generated = yield* drive.api.get(files + 'generateIds?count=1&space=drive', Schema.Struct({ ids: Schema.Array(Id) }));
-          id = generated.body.ids[0] ?? '';
-          if (!id) return yield* Effect.fail(pending());
+          const maybeGenerated = Option.filter(EffectArray.head(generated.body.ids), isNonEmpty);
+          if (Option.isNone(maybeGenerated)) return yield* Effect.fail(pending());
+          id = maybeGenerated.value;
           yield* receipt.save(id);
         }
-        if (!receipt.previous || !(yield* drive.owned(id, thread, image))) {
+        if (Option.isNone(maybePrevious) || !(yield* drive.owned(id, thread, image))) {
           const metadata = { id, name: image.name, mimeType: image.mime, appProperties: { skillSyncReply: drive.marker(thread, image) } };
           const boundary = 'skill-sync-' + crypto.randomUUID();
           const body = Buffer.concat([

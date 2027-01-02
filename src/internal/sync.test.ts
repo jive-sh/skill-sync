@@ -267,7 +267,7 @@ test("a malformed conflict leaves the local edit pending until the service accep
 });
 
 test.each([
-  { change: "deletion", maybeContent: Option.none<Buffer>() },
+  { change: "deletion", maybeContent: Option.none<Buffer<ArrayBuffer>>() },
   { change: "edit", maybeContent: Option.some(Buffer.from("later\n")) },
 ])("a refused upload applies the service's later $change immediately", async ({ maybeContent }) => {
   const service = fileService();

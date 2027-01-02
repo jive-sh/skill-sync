@@ -1,3 +1,4 @@
+import { Option } from 'effect';
 import { isUsageLimit, resetAfter } from '../../writer/limit';
 
 /**
@@ -28,7 +29,7 @@ export const RETRY_AFTER_SECONDS = 60 * 60;
  */
 export const retryAt = (outcome: Outcome): number | null => {
   if (!outcome.why.startsWith('failed: ')) return null;
-  if (isUsageLimit(outcome.why)) return resetAfter({ message: outcome.why, at: outcome.at }) ?? outcome.at + RETRY_AFTER_SECONDS;
+  if (isUsageLimit(outcome.why)) return Option.getOrElse(resetAfter({ message: outcome.why, at: outcome.at }), () => outcome.at + RETRY_AFTER_SECONDS);
   if (/\b(JevError|WriterError|OutsideServiceUnavailable)\b/.test(outcome.why)) return outcome.at + RETRY_AFTER_SECONDS;
   return null;
 };

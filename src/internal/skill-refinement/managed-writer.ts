@@ -41,7 +41,7 @@ export const managedWriter = (input: {
   /** Given each failure's own words where the task gets only `FAILED` or the connector's name, for this machine's log. */
   readonly onWithheldFailure: (reason: string) => void;
 }): ManagedWriter => {
-  const resetTime = (reason: string) => Option.map(Option.fromNullishOr(resetAfter({ message: reason, at: input.now() })), (seconds) => seconds * 1000);
+  const resetTime = (reason: string) => Option.map(resetAfter({ message: reason, at: input.now() }), (seconds) => seconds * 1000);
   const toManaged = <E>(error: E) => error instanceof OutsideServiceUnavailable
     ? new ManagedUnavailable({ service: error.service, reason: error.reason, retryAt: resetTime(error.reason) })
     : error;

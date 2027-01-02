@@ -1,4 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
+import { Option } from "effect";
 import { isNeverUploaded } from "./config";
 
 /**
@@ -14,10 +15,11 @@ export function watchSyncedFiles(input: {
   readonly settleMs: number;
   readonly onSettled: () => void;
 }): FSWatcher {
-  let settle: ReturnType<typeof setTimeout> | undefined;
+  let maybeSettle = Option.none<ReturnType<typeof setTimeout>>();
   return watch(input.folder, { recursive: true }, (_event, filename) => {
-    if (filename !== null && isNeverUploaded({ relativePath: filename, exclude: input.exclude })) return;
-    if (settle !== undefined) clearTimeout(settle);
-    settle = setTimeout(input.onSettled, input.settleMs);
+    const maybeFilename = Option.fromNullishOr(filename);
+    if (Option.isSome(maybeFilename) && isNeverUploaded({ relativePath: maybeFilename.value, exclude: input.exclude })) return;
+    if (Option.isSome(maybeSettle)) clearTimeout(maybeSettle.value);
+    maybeSettle = Option.some(setTimeout(input.onSettled, input.settleMs));
   });
 }

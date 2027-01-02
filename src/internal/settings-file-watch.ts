@@ -1,6 +1,6 @@
 import { existsSync, watch, type FSWatcher } from "node:fs";
 import { basename, dirname } from "node:path";
-import { Effect, Option } from "effect";
+import { Array as EffectArray, Effect, Option, String as EffectString } from "effect";
 import { readMachineSettings } from "./machine-jsonc";
 import { readPrSettings } from "./watch-settings";
 import { readInferenceSubscriptions, SUBSCRIPTIONS_KEY } from "./writer/subscriptions";
@@ -48,7 +48,11 @@ export const settingsChange = (input: {
 
 /** The one line a change logs, or none where it changed nothing the daemon reads. Pure. */
 export const describeSettingsChange = (input: { readonly file: string; readonly change: SettingsChange }): Option.Option<string> => {
-  const named = (names: ReadonlyArray<string>) => [names.slice(0, -1).join(", "), names.at(-1)].filter(Boolean).join(" and ");
+  const named = (names: ReadonlyArray<string>): string =>
+    Option.match(EffectArray.last(names), {
+      onNone: () => "",
+      onSome: (last) => [names.slice(0, -1).join(", "), last].filter((part) => !EffectString.isEmpty(part)).join(" and "),
+    });
   const { forTheWatches, atNextStart } = input.change;
   const parts = [
     ...(forTheWatches.length === 0 ? [] : [`restarted the watches on its new ${named(forTheWatches)}`]),
@@ -65,11 +69,12 @@ export const describeSettingsChange = (input: { readonly file: string; readonly 
  * replaced file would hear nothing after that. A change whose name the platform does not report is treated as the file's.
  */
 export function watchSettingsFile(input: { readonly file: string; readonly settleMs: number; readonly onSettled: () => void }): FSWatcher {
-  let settle: ReturnType<typeof setTimeout> | undefined;
+  let maybeSettle = Option.none<ReturnType<typeof setTimeout>>();
   return watch(dirname(input.file), (_event, filename) => {
-    if (filename !== null && filename !== basename(input.file)) return;
-    if (settle !== undefined) clearTimeout(settle);
-    settle = setTimeout(input.onSettled, input.settleMs);
+    const maybeFilename = Option.fromNullishOr(filename);
+    if (Option.isSome(maybeFilename) && maybeFilename.value !== basename(input.file)) return;
+    if (Option.isSome(maybeSettle)) clearTimeout(maybeSettle.value);
+    maybeSettle = Option.some(setTimeout(input.onSettled, input.settleMs));
   });
 }
 
@@ -96,8 +101,8 @@ export function settingsReload(input: {
   const usable = Effect.gen(function* () {
     // `startProblem` writes a template where there is no file, which would hide that the file was deleted.
     if (!existsSync(input.file)) return yield* Effect.fail("it is gone");
-    const atStart = input.startProblem();
-    if (atStart !== undefined) return yield* Effect.fail(atStart);
+    const maybeAtStartProblem = Option.fromUndefinedOr(input.startProblem());
+    if (Option.isSome(maybeAtStartProblem)) return yield* Effect.fail(maybeAtStartProblem.value);
     // `restartWatches` refuses only what comment watch cannot use: it would restart PR Watch on rules, and every watch on subscriptions, they cannot use.
     yield* readPrSettings(input.file);
     yield* readInferenceSubscriptions(input.file);

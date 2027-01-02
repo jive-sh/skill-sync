@@ -1,6 +1,9 @@
 import { expect, test } from 'bun:test';
 import { Effect, Result } from 'effect';
-import { CommandSignIn, firstLineRedacted } from './sign-in';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CommandSignIn, FileSignIn, firstLineRedacted } from './sign-in';
 
 test.each([
   { name: 'only its first line is kept', stderr: 'gcloud failed\nTraceback: line 2\nline 3\n', kept: 'gcloud failed' },
@@ -18,4 +21,30 @@ test('a token command that fails is known by its exit and its first line, never 
   });
   const got = await Effect.runPromise(Effect.result(Effect.gen(() => signIn.token({ fresh: true }))));
   expect(Result.isFailure(got) && got.failure.reason).toBe('its token command gave no token (exit 3): could not refresh [redacted]');
+});
+
+test('an empty token command fails cleanly with SignInExpired', async () => {
+  const signIn = new CommandSignIn({ service: 'Google Docs', home: import.meta.dir, command: [] });
+  const got = await Effect.runPromise(Effect.result(Effect.gen(() => signIn.token({ fresh: true }))));
+  expect(Result.isFailure(got) && got.failure.reason).toBe('its token command is empty');
+});
+
+test('FileSignIn reads a token file and fails when missing or blank', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'skill-sync-sign-in-'));
+  try {
+    const file = join(dir, 'token');
+    const signIn = new FileSignIn({ service: 'Discord', file, missing: 'missing token' });
+    const missing = await Effect.runPromise(Effect.result(Effect.gen(() => signIn.token())));
+    expect(Result.isFailure(missing) && missing.failure.plain).toBe('missing token');
+
+    writeFileSync(file, '  \n');
+    const blank = await Effect.runPromise(Effect.result(Effect.gen(() => signIn.token())));
+    expect(Result.isFailure(blank) && blank.failure.plain).toBe('missing token');
+
+    writeFileSync(file, '  secret-token-value \n');
+    const ok = await Effect.runPromise(Effect.result(Effect.gen(() => signIn.token())));
+    expect(Result.isSuccess(ok) && ok.success).toBe('secret-token-value');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

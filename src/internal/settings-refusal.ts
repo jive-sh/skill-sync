@@ -1,3 +1,4 @@
+import { Option } from "effect";
 import type { ControlRequest, Reply } from "./control";
 
 /**
@@ -22,10 +23,14 @@ export async function runWhileSettingsRefused(input: {
   let refusal = input.refusal;
   if (await input.serve((_message, reply) => reply.send({ type: "error", message: refusal })) === false) return false;
   input.upgrade();
-  (input.every ?? ((run, ms) => setInterval(run, ms)))(() => {
-    const now = input.recheck();
-    if (now === undefined) input.restart();
-    else refusal = now;
+  const schedule = Option.getOrElse(Option.fromUndefinedOr(input.every), () => (run: () => void, ms: number) => {
+    setInterval(run, ms);
+  });
+  schedule(() => {
+    Option.match(Option.fromUndefinedOr(input.recheck()), {
+      onNone: () => { input.restart(); },
+      onSome: (now) => { refusal = now; },
+    });
   }, input.recheckMs);
   return true;
 }

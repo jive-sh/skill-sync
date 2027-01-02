@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { activityRuntime, type ActivityWorkflow } from 'skill-sync-managed-runtime/activity';
 import { history, localRuntime } from './workflow-history';
-import { activityFrame } from './workflows';
+import { activityFrame, activityFrameOption } from './workflows';
 
 const workflow: ActivityWorkflow = {
   id: 'Example', title: 'Example', inputs: [{ id: 'entry', name: 'enqueue' }],
@@ -101,5 +102,7 @@ test('a second truncation for the wire still reports the full queue size', () =>
   expect(value.steps.A.windows[1]).toMatchObject({ count: 601, finishedThrough: 1 });
   expect(value.edges.a.windows[1].finishedThrough).toBe(1);
   expect(value.workflow.windows[1].completed).toBe(1);
+  expect(Option.isSome(activityFrameOption({ id: 'request', workflow, runtime }))).toBe(true);
+  expect(activityFrameOption({ id: 'request', workflow: { ...workflow, title: 'é'.repeat(32_768) }, runtime })).toEqual(Option.none());
   expect(activityFrame({ id: 'request', workflow: { ...workflow, title: 'é'.repeat(32_768) }, runtime })).toBeUndefined();
 });

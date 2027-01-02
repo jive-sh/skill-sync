@@ -1,5 +1,5 @@
 /** A service's API in this process: what `fetch` would reach, with the faults a real one has. */
-import { Effect, Layer, pipe } from 'effect';
+import { Array as EffectArray, Effect, Layer, Option, pipe } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import type { ISignIn } from '../sign-in';
 
@@ -29,13 +29,18 @@ export class FakeService {
     this.requests.push(new Request(input as string, init));
     const on = await Promise.all(this.faults.map((f) => f.on(request.clone() as Request)));
     const i = on.indexOf(true);
-    const fault = i < 0 ? undefined : this.faults.splice(i, 1)[0]!;
-    if (fault?.does === 'unreachable') throw new TypeError('fetch failed');
-    if (fault !== undefined && typeof fault.does === 'object') return fault.does.answer();
-    const token = (request.headers.get('authorization') ?? '').replace(/^(?:Bearer|Bot) /, '');
-    if (!this.tokens.has(token)) return this.signIn.refused?.() ?? Response.json({ error: { code: 401, message: 'Invalid Credentials' } }, { status: 401 });
+    const fault = i < 0 ? Option.none<Fault>() : EffectArray.head(this.faults.splice(i, 1));
+    if (Option.isSome(fault) && fault.value.does === 'unreachable') throw new TypeError('fetch failed');
+    if (Option.isSome(fault) && typeof fault.value.does === 'object') return fault.value.does.answer();
+    const token = Option.getOrElse(Option.fromNullOr(request.headers.get('authorization')), () => '').replace(/^(?:Bearer|Bot) /, '');
+    if (!this.tokens.has(token)) {
+      return Option.match(Option.fromUndefinedOr(this.signIn.refused), {
+        onNone: () => Response.json({ error: { code: 401, message: 'Invalid Credentials' } }, { status: 401 }),
+        onSome: (refused) => refused(),
+      });
+    }
     const answer = await this.handle(request);
-    if (fault?.does === 'lost') throw new TypeError('the connection was closed');
+    if (Option.isSome(fault) && fault.value.does === 'lost') throw new TypeError('the connection was closed');
     return answer;
   };
 

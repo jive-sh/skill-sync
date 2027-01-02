@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Option } from "effect";
+import { Array as EffectArray, Option, Record } from "effect";
 import type { State } from "./config";
 import type { FileSync, Report } from "./file-sync";
 import { checkedAddress, FETCH_INTERVAL_MS, GitFailed, GitSkillsRepository, NEVER_COMMITTED, repositoryRemote, sshCommandFor } from "./git-sync";
@@ -19,13 +19,16 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-const CREDENTIAL = [...NEVER_COMMITTED][0]!;
+const CREDENTIAL = Option.getOrThrow(EffectArray.head([...NEVER_COMMITTED]));
 
 /** Git as the tests run it: a fixed identity, and no signing whatever the user's own config says. */
-const gitEnv = { ...process.env, GIT_AUTHOR_NAME: "seed", GIT_AUTHOR_EMAIL: "seed@skill-sync.invalid", GIT_COMMITTER_NAME: "seed", GIT_COMMITTER_EMAIL: "seed@skill-sync.invalid" };
+const gitEnv = { ...Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)), GIT_AUTHOR_NAME: "seed", GIT_AUTHOR_EMAIL: "seed@skill-sync.invalid", GIT_COMMITTER_NAME: "seed", GIT_COMMITTER_EMAIL: "seed@skill-sync.invalid" };
 function git(input: { readonly cwd: string; readonly args: ReadonlyArray<string>; readonly author?: { readonly name: string; readonly at: number } }): string {
   const result = Bun.spawnSync(["git", "-C", input.cwd, "-c", "commit.gpgSign=false", ...input.args], {
-    env: input.author === undefined ? gitEnv : { ...gitEnv, GIT_AUTHOR_NAME: input.author.name, GIT_AUTHOR_DATE: `@${input.author.at} +0000` },
+    env: Option.match(Option.fromUndefinedOr(input.author), {
+      onNone: () => gitEnv,
+      onSome: (author) => ({ ...gitEnv, GIT_AUTHOR_NAME: author.name, GIT_AUTHOR_DATE: `@${author.at} +0000` }),
+    }),
   });
   if (result.exitCode !== 0) throw new Error(`git ${input.args.join(" ")}: ${result.stderr.toString()}`);
   return result.stdout.toString();
@@ -47,15 +50,18 @@ function world() {
   git({ cwd: remote, args: ["init", "--quiet", "--bare", "--initial-branch=main"] });
   const seed = join(root, "seed");
   git({ cwd: root, args: ["clone", "--quiet", remote, seed] });
-  /** Commits `files` (null deletes) as another writer at `at`, and pushes. */
-  const commit = (files: Record<string, string | null>, at: number, author = "seed") => {
+  /** Commits `files` (`Option.none()` deletes) as another writer at `at`, and pushes. */
+  const commit = (files: Record<string, string | Option.Option<string>>, at: number, author = "seed") => {
     git({ cwd: seed, args: ["pull", "--quiet", "--ff-only", "origin", "main"] });
-    for (const [path, text] of Object.entries(files)) {
-      if (text === null) rmSync(join(seed, path), { force: true });
-      else {
-        mkdirSync(join(seed, path, ".."), { recursive: true });
-        writeFileSync(join(seed, path), text);
-      }
+    for (const [path, entry] of Object.entries(files)) {
+      const maybeText = typeof entry === "string" ? Option.some(entry) : entry;
+      Option.match(maybeText, {
+        onNone: () => { rmSync(join(seed, path), { force: true }); },
+        onSome: (text) => {
+          mkdirSync(join(seed, path, ".."), { recursive: true });
+          writeFileSync(join(seed, path), text);
+        },
+      });
     }
     git({ cwd: seed, args: ["add", "--all", "--force"] });
     git({ cwd: seed, args: ["commit", "--quiet", "-m", "seed"], author: { name: author, at } });
@@ -79,15 +85,17 @@ function world() {
     const folder = join(root, name, "skills");
     const clone = join(root, name, "clone");
     const state: State = { cursor: 0, known: {} };
-    const serviceList = new Set(options.serviceList ?? ["demo", "autonomous-skill-refinement"]);
+    const serviceList = new Set(Option.getOrElse(Option.fromUndefinedOr(options.serviceList), () => ["demo", "autonomous-skill-refinement"]));
     let hooked = false;
+    const maybeBeforeCommit = Option.fromUndefinedOr(options.beforeCommit);
     const repository = new GitSkillsRepository({
-      remote: options.remote ?? remote, clone, name: "owner/skills", git: "git", sshCommand: options.sshCommand ?? "false", exclude: ["synced"],
+      remote: Option.getOrElse(Option.fromUndefinedOr(options.remote), () => remote), clone, name: "owner/skills", git: "git",
+      sshCommand: Option.getOrElse(Option.fromUndefinedOr(options.sshCommand), () => "false"), exclude: ["synced"],
       // Called as this machine commits: the one point between its fetch and its push.
       machineId: () => {
-        if (!hooked && options.beforeCommit !== undefined) {
+        if (!hooked && Option.isSome(maybeBeforeCommit)) {
           hooked = true;
-          options.beforeCommit();
+          maybeBeforeCommit.value();
         }
         return name;
       },
@@ -112,7 +120,7 @@ function world() {
     return {
       folder, clone, state, serviceList, repository, cycle,
       run: () => cycle().syncFolder({ folder, state, serviceList }),
-      read: (path: string) => (existsSync(join(folder, path)) ? readFileSync(join(folder, path), "utf-8") : null),
+      read: (path: string) => Option.getOrNull(existsSync(join(folder, path)) ? Option.some(readFileSync(join(folder, path), "utf-8")) : Option.none()),
       /** Writes a hand edit made at `at` (unix seconds). */
       edit: (path: string, text: string, at: number) => {
         mkdirSync(join(folder, path, ".."), { recursive: true });
@@ -122,10 +130,10 @@ function world() {
     };
   };
 
-  /** What the repository's `main` holds at `path`, or null. */
-  const remoteFile = (path: string): string | null => {
+  /** What the repository's `main` holds at `path`, or none. */
+  const remoteFile = (path: string) => {
     const result = Bun.spawnSync(["git", "-C", remote, "show", `main:${path}`]);
-    return result.exitCode === 0 ? result.stdout.toString() : null;
+    return Option.getOrNull(result.exitCode === 0 ? Option.some(result.stdout.toString()) : Option.none());
   };
   /** Every version of `path` in the repository's history, newest first. */
   const history = (path: string): string[] =>
@@ -149,7 +157,7 @@ test("seeding: the first folder to sync through a repository with no skill syncs
   expect(w.service.lastSyncs).toEqual([`alpha:${a.folder}`]);
   expect(report.pushed.sort()).toEqual(["demo/SKILL.md", "demo/examples/a.md"]);
   expect(w.remoteFile("demo/SKILL.md")).toBe("demo v1\n");
-  expect(w.remoteFile("mine/SKILL.md")).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(w.remoteFile("mine/SKILL.md")))).toBe(true);
   // Each file is committed as this machine's, at its edit time, so later edits elsewhere compare against it.
   expect(git({ cwd: w.remote, args: ["log", "-1", "--format=%an %at", "main", "--", "demo/examples/a.md"] }).trim()).toBe(`alpha ${T0 + 20}`);
   expect(a.state.repository).toEqual({ name: "owner/skills", known: { "demo/SKILL.md": hash("demo v1\n"), "demo/examples/a.md": hash("a\n") } });
@@ -193,9 +201,9 @@ test("a file deleted through the service while machines moved over is deleted fr
   b.edit("demo/SKILL.md", "demo\n", T0 + 10);
   const report = await b.run();
   expect(report.pushed).toEqual(["demo/deleted.md (deleted)"]);
-  expect(w.remoteFile("demo/deleted.md")).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(w.remoteFile("demo/deleted.md")))).toBe(true);
   expect(b.read("demo/kept.md")).toBe("edited in the repository after the deletion\n");
-  expect(b.state.repository?.deletedOnService).toBeUndefined();
+  expect(Option.isNone(Option.flatMap(Option.fromUndefinedOr(b.state.repository), (repo) => Option.fromUndefinedOr(repo.deletedOnService)))).toBe(true);
   // A deletion is settled once: the next sync does not delete the file again after someone brings it back.
   w.commit({ "demo/deleted.md": "brought back\n" }, T0 + 300, "workflow");
   w.now.ms += FETCH_INTERVAL_MS;
@@ -236,8 +244,8 @@ test("once seeded, the repository is the synced list: a skill the workflow adds 
   a.edit("stale-on-the-service/SKILL.md", "local\n", T0 + 20);
   await a.run();
   expect(a.read("demo/SKILL.md")).toBe("demo\n");
-  expect(w.remoteFile("stale-on-the-service/SKILL.md")).toBeNull();
-  expect(a.read("notes/readme.md")).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(w.remoteFile("stale-on-the-service/SKILL.md")))).toBe(true);
+  expect(Option.isNone(Option.fromNullOr(a.read("notes/readme.md")))).toBe(true);
   w.commit({ "created-by-workflow/SKILL.md": "new\n" }, T0 + 30, "workflow");
   w.now.ms += FETCH_INTERVAL_MS;
   expect((await a.run()).pulled).toEqual(["created-by-workflow/SKILL.md"]);
@@ -251,12 +259,12 @@ test("a skill deleted in the repository is deleted here, and one never synced is
   a.edit("mine/SKILL.md", "local only\n", T0 + 50);
   await a.run();
   expect(a.read("gone/a.md")).toBe("a\n");
-  w.commit({ "gone/SKILL.md": null, "gone/a.md": null }, T0 + 60, "workflow");
+  w.commit({ "gone/SKILL.md": Option.none(), "gone/a.md": Option.none() }, T0 + 60, "workflow");
   w.now.ms += FETCH_INTERVAL_MS;
   expect((await a.run()).deletedLocally.sort()).toEqual(["gone/SKILL.md", "gone/a.md"]);
   expect(existsSync(join(a.folder, "gone"))).toBe(false);
   expect(a.read("mine/SKILL.md")).toBe("local only\n");
-  expect(w.remoteFile("mine/SKILL.md")).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(w.remoteFile("mine/SKILL.md")))).toBe(true);
   expect(a.state.skills).toEqual(["demo"]);
 }, GIT_TEST_MS);
 
@@ -277,7 +285,7 @@ test("a hand edit is committed as this machine's at its edit time, pushed, and r
 
   rmSync(join(b.folder, "demo/new.md"));
   expect((await b.run()).pushed).toEqual(["demo/new.md (deleted)"]);
-  expect(w.remoteFile("demo/new.md")).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(w.remoteFile("demo/new.md")))).toBe(true);
   expect((await a.run()).deletedLocally).toEqual(["demo/new.md"]);
 }, GIT_TEST_MS);
 
@@ -382,7 +390,7 @@ test("the credential file is never listed, committed, pushed, written over or de
   expect(report.pushed).toEqual(["demo/SKILL.md"]);
   expect(report.pulled).toEqual(["autonomous-skill-refinement/SKILL.md"]);
   expect(a.read(CREDENTIAL)).toBe("a stand-in value for the test\n");
-  expect(a.state.repository?.known[CREDENTIAL]).toBeUndefined();
+  expect(Option.isNone(Option.flatMap(Option.fromUndefinedOr(a.state.repository), (repo) => Option.fromUndefinedOr(repo.known[CREDENTIAL])))).toBe(true);
   // Only the other writer's commit ever touched it; none of this machine's did, and nothing hidden or locked was committed.
   expect(git({ cwd: w.remote, args: ["log", "--all", "--format=%an", "--", CREDENTIAL] }).trim()).toBe("seed");
   for (const path of ["autonomous-skill-refinement/.local/queue.db", "demo/SKILL.md.lock/x", "synced/SKILL.md"]) expect(w.everTouched()).not.toContain(path);
@@ -391,9 +399,9 @@ test("the credential file is never listed, committed, pushed, written over or de
   rmSync(join(a.folder, CREDENTIAL));
   await a.run();
   expect(w.remoteFile(CREDENTIAL)).toBe("from the repository\n");
-  expect(a.read(CREDENTIAL)).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(a.read(CREDENTIAL)))).toBe(true);
   a.edit(CREDENTIAL, "a stand-in value for the test\n", T0 + 60);
-  w.commit({ [CREDENTIAL]: null }, T0 + 70);
+  w.commit({ [CREDENTIAL]: Option.none() }, T0 + 70);
   w.now.ms += FETCH_INTERVAL_MS;
   await a.run();
   expect(a.read(CREDENTIAL)).toBe("a stand-in value for the test\n");
@@ -441,7 +449,7 @@ test.skipIf(process.platform === "win32")("a symbolic link committed to the repo
   const a = w.machine("alpha");
   const report = await a.run();
   expect(report.rejected).toEqual(["demo/link.md (not a regular file)"]);
-  expect(a.read("demo/link.md")).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(a.read("demo/link.md")))).toBe(true);
   // This machine's own file at that path replaces the link in the repository; the file outside is never written.
   a.edit("demo/link.md", "alpha's file\n", T0 + 50);
   await a.run();
@@ -456,7 +464,7 @@ test("a failed fetch writes nothing to the folder and loses no edit; the next sy
   const a = w.machine("alpha");
   await a.run();
   a.edit("demo/SKILL.md", "alpha's edit\n", T0 + 100);
-  const known = { ...a.state.repository!.known };
+  const known = { ...Option.getOrThrow(Option.fromUndefinedOr(a.state.repository)).known };
   renameSync(w.remote, `${w.remote}.away`);
   w.now.ms += FETCH_INTERVAL_MS;
   const failure = await a.run().catch((cause: unknown) => cause);
@@ -464,7 +472,7 @@ test("a failed fetch writes nothing to the folder and loses no edit; the next sy
   expect((failure as GitFailed).message).toStartWith("git fetch failed: ");
   expect((failure as GitFailed).message).not.toContain("\n");
   expect(a.read("demo/SKILL.md")).toBe("alpha's edit\n");
-  expect(a.state.repository!.known).toEqual(known);
+  expect(Option.getOrThrow(Option.fromUndefinedOr(a.state.repository)).known).toEqual(known);
   renameSync(`${w.remote}.away`, w.remote);
   expect((await a.run()).pushed).toEqual(["demo/SKILL.md"]);
 }, GIT_TEST_MS);
@@ -488,8 +496,8 @@ test("a folder whose last sync through the service fails stays off the repositor
   const a = w.machine("alpha");
   w.service.refuseLastSync = true;
   await expect(a.run()).rejects.toThrow("GET /files?since=0: HTTP 429");
-  expect(a.state.repository).toBeUndefined();
-  expect(a.read("demo/SKILL.md")).toBeNull();
+  expect(Option.isNone(Option.fromUndefinedOr(a.state.repository))).toBe(true);
+  expect(Option.isNone(Option.fromNullOr(a.read("demo/SKILL.md")))).toBe(true);
   w.service.refuseLastSync = false;
   expect((await a.run()).pulled).toEqual(["demo/SKILL.md"]);
 }, GIT_TEST_MS);

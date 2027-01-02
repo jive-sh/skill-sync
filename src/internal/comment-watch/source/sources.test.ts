@@ -1,8 +1,9 @@
 import { expect, test } from 'bun:test';
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { FakeSignIn, noSkillSyncService } from '../../fakes/fake-fetch.test';
 import { pullsPlace } from '../fakes/places.test';
 import { decodeSettings } from '../settings';
+import { NO_NEW_SINCE_OPTIONS } from './interface';
 import { sourcesOf } from './sources';
 
 const doc = (document: string) => ({ kind: 'google-doc', document, tabs: ['t.1'], tokenCommand: ['print-token', document] });
@@ -16,13 +17,14 @@ test("each Doc is a source signed in by its own command, and every repository an
   expect(sources.map((s) => s.id)).toEqual(['google-doc:a', 'google-doc:b', 'github']);
   expect(signedIn).toEqual([{ service: 'Google Docs', command: ['print-token', 'a'] }, { service: 'Google Docs', command: ['print-token', 'b'] }, { service: 'GitHub', command: ['gh', 'auth', 'token'] }]);
   // Both authors, and the tag the settings name.
-  const list = (cursor: string | null) => Effect.runPromise(Effect.gen(() => sources[2]!.newSince(Option.fromNullishOr(cursor))));
-  const { cursor } = await list(null);
+  const githubSource = Option.getOrThrow(EffectArray.get(sources, 2));
+  const list = (cursor: Option.Option<string>) => Effect.runPromise(Effect.gen(() => githubSource.newSince(cursor, NO_NEW_SINCE_OPTIONS)));
+  const { cursor } = await list(Option.none());
   github.now += 60;
   github.note({ on: 1, text: '@robin one' });
   github.note({ on: 2, text: '@Robin two' });
   github.note({ on: 2, text: '@clanker three' });
-  expect((await list(cursor)).events.map((e) => e.event.text).sort()).toEqual(['@Robin two', '@robin one']);
+  expect((await list(Option.some(cursor))).events.map((e) => e.event.text).sort()).toEqual(['@Robin two', '@robin one']);
 });
 
 test('settings that name no pull requests read GitHub not at all', () => {
@@ -34,5 +36,5 @@ test('each Confluence site is one source, whatever its pages', () => {
   const settings = Effect.runSync(decodeSettings({ harness: 't3', sources: [doc('a'), { kind: 'confluence', site: 'https://transcore.jira.com', pages: ['1', '2'] }, { kind: 'confluence', site: 'https://other.atlassian.net', pages: ['1'] }] }));
   const sources = sourcesOf({ settings, client: pullsPlace().github.client(), signIn: () => new FakeSignIn(), home: '/nowhere', skillSync: noSkillSyncService });
   expect(sources.map((s) => s.id)).toEqual(['google-doc:a', 'confluence:https://transcore.jira.com', 'confluence:https://other.atlassian.net']);
-  expect(sources[1]!.settings[0]!.entries.map((e) => e.id)).toEqual(['1', '2']);
+  expect(Option.getOrThrow(EffectArray.head(Option.getOrThrow(EffectArray.get(sources, 1)).settings)).entries.map((e) => e.id)).toEqual(['1', '2']);
 });

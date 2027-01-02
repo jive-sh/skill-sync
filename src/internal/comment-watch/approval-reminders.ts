@@ -1,5 +1,5 @@
 /** Which approvals still need a report from their owning parent, and what to ask that parent for. */
-import { pipe } from 'effect';
+import { Option, pipe } from 'effect';
 import { Function, Query, Table } from 'effect-qb';
 import { keyOf } from './key';
 import { ACTIVE_POST, post } from './store/posts';
@@ -94,28 +94,37 @@ export const approvalReminderMessage = (input: {
   readonly key: string; readonly source: string; readonly url: string; readonly original: string;
   readonly delivery: string; readonly worker: Worker | null;
 }) => {
-  const { key, source, url, original, delivery, worker } = input;
-  if (worker?.state === 'failed') {
+  const { key, source, url, original, delivery } = input;
+  const maybeWorker = Option.fromNullOr(input.worker);
+  if (Option.isSome(maybeWorker) && maybeWorker.value.state === 'failed') {
+    const worker = maybeWorker.value;
     const recovery = keyOf({ of: key, id: worker.run });
     return [
       `This is a reminder about recovery ${recovery} of approval ${original}. If the replacement was already started, report that same attempt now. Do not start it again.`,
       recoveryMessage({ key, url, worker, delivery: recovery, reminder: delivery }),
     ].join('\n');
   }
-  const route = worker === null
-    ? `Find the owning topical thread from approval delivery ${original} and its handoff ${source}-${key}-owner. Forward this item alone to that same owner`
-    : `Forward this report request to the owning topical thread ${worker.owner}`;
-  const assignment = worker === null
-    ? `Look up the existing assignment by clientRequestId ${source}-${key}-1. Only if no assignment exists, carry out the original delegation once using that exact ID. Never create a replacement or invent a running Claim.`
-    : `Read t3_thread_read for ${worker.thread}. Report that same task ${worker.task}, last recorded as ${worker.state} in run ${worker.run}. Never delegate again or interrupt live work.`;
+  const route = Option.match(maybeWorker, {
+    onNone: () => `Find the owning topical thread from approval delivery ${original} and its handoff ${source}-${key}-owner. Forward this item alone to that same owner`,
+    onSome: (worker) => `Forward this report request to the owning topical thread ${worker.owner}`,
+  });
+  const assignment = Option.match(maybeWorker, {
+    onNone: () => `Look up the existing assignment by clientRequestId ${source}-${key}-1. Only if no assignment exists, carry out the original delegation once using that exact ID. Never create a replacement or invent a running Claim.`,
+    onSome: (worker) => `Read t3_thread_read for ${worker.thread}. Report that same task ${worker.task}, last recorded as ${worker.state} in run ${worker.run}. Never delegate again or interrupt live work.`,
+  });
   // Someone cut this work off, so the approval no longer covers going on with it.
-  const remaining = worker?.state === 'cancelled' || worker?.state === 'interrupted'
-    ? `The work was ${worker.state}, and this request is only for a report. Never restart, resume, continue or repeat the work, in that child or anywhere else. Report the child as it is now. If a later run was already started there, report that run.`
-    : 'Verify completed work or report a real decision blocker. If work remains, continue the approved work under the same assignment.';
+  const remaining = Option.match(
+    Option.filter(maybeWorker, (worker) => worker.state === 'cancelled' || worker.state === 'interrupted'),
+    {
+      onNone: () => 'Verify completed work or report a real decision blocker. If work remains, continue the approved work under the same assignment.',
+      onSome: (worker) => `The work was ${worker.state}, and this request is only for a report. Never restart, resume, continue or repeat the work, in that child or anywhere else. Report the child as it is now. If a later run was already started there, report that run.`,
+    },
+  );
+  const attempt = Option.getOrElse(Option.map(maybeWorker, (worker) => worker.attempt), () => 1);
   return [
     `${route} using t3_thread_send mode auto with clientRequestId ${delivery}-owner. Never restart the owner.`,
     `Approval ${key} at ${url}, original delivery ${original}, needs a fresh worker report. ${assignment}`,
     `Use skill-sync reply ${key} <file> now. Do not send a public update by hand. A settled child can still have an unreported result. ${remaining}`,
-    reportInstructions(worker?.attempt ?? 1, source),
+    reportInstructions(attempt, source),
   ].join('\n');
 };

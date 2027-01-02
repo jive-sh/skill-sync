@@ -4,6 +4,8 @@
  * All pure, and free of anything Node has: the dashboard's invite link is built from what the bot needs.
  */
 
+import { Array as EffectArray, Option } from 'effect';
+
 /** The permissions the watch uses, as Discord's bits. */
 export const DISCORD_PERMISSION = {
   ADMINISTRATOR: 1n << 3n,
@@ -40,10 +42,13 @@ export const channelPermissions = (input: {
   const held = roles.filter((r) => r.id === guild || member.roles.includes(r.id)).reduce((all, r) => all | BigInt(r.permissions), 0n);
   if ((held & DISCORD_PERMISSION.ADMINISTRATOR) !== 0n) return ~0n & ((1n << 64n) - 1n);
   const apply = (permissions: bigint, o: { readonly allow: bigint; readonly deny: bigint }) => (permissions & ~o.deny) | o.allow;
-  const everyone = overwrites.find((o) => o.type === 0 && o.id === guild);
+  const everyone = EffectArray.findFirst(overwrites, (o) => o.type === 0 && o.id === guild);
   const ofRoles = overwrites.filter((o) => o.type === 0 && o.id !== guild && member.roles.includes(o.id));
-  const ofMember = overwrites.find((o) => o.type === 1 && o.id === member.id);
-  const bits = (o: Overwrite | undefined) => ({ allow: o === undefined ? 0n : BigInt(o.allow), deny: o === undefined ? 0n : BigInt(o.deny) });
+  const ofMember = EffectArray.findFirst(overwrites, (o) => o.type === 1 && o.id === member.id);
+  const bits = (maybeOverwrite: Option.Option<Overwrite>) => Option.match(maybeOverwrite, {
+    onNone: () => ({ allow: 0n, deny: 0n }),
+    onSome: (o) => ({ allow: BigInt(o.allow), deny: BigInt(o.deny) }),
+  });
   return [
     bits(everyone),
     ofRoles.reduce((all, o) => ({ allow: all.allow | BigInt(o.allow), deny: all.deny | BigInt(o.deny) }), { allow: 0n, deny: 0n }),

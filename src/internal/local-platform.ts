@@ -1,6 +1,6 @@
 /** A single platform setup for all local workflows. Keep their durable stores in place across upgrades. */
 import { SqliteClient } from '@effect/sql-sqlite-bun';
-import { Duration, Effect, Layer, Option, pipe } from 'effect';
+import { Duration, Effect, Layer, Option, pipe, Record } from 'effect';
 import { ClusterWorkflowEngine, RunnerAddress, SingleRunner, SqlMessageStorage } from 'effect/cluster';
 import { Digest } from 'effect/crypto';
 import { createWorkflowPlatform, ensureEngineIndexes, sqliteStorage, type ProcessIdentity, type RunLightNow, type TextStore } from '@jive-sh/workflow-platform';
@@ -11,23 +11,35 @@ import { readActivity } from './workflow-history';
 import { bindEvent, type EventBinding } from './workflow-event-bindings';
 
 const runLightNow: RunLightNow = (command, options) => {
-  const r = Bun.spawnSync([...command], { stdout: 'pipe', stderr: 'pipe', ...(options?.env === undefined ? {} : { env: { ...process.env, ...options.env } }) });
+  const maybeEnv = Option.flatMap(Option.fromUndefinedOr(options), (opts) => Option.fromUndefinedOr(opts.env));
+  const r = Bun.spawnSync([...command], {
+    stdout: 'pipe',
+    stderr: 'pipe',
+    ...Option.match(maybeEnv, {
+      onNone: () => ({}),
+      onSome: (env) => ({ env: { ...Record.getSomes(Record.map(process.env, Option.fromUndefinedOr)), ...Record.getSomes(Record.map(env, Option.fromUndefinedOr)) } }),
+    }),
+  });
   return { code: r.exitCode, stdout: r.stdout.toString(), stdoutBytes: new Uint8Array(r.stdout), stderr: r.stderr.toString() };
 };
 
 /** When a process started, in unix seconds, as `ps` reports it; none for a process that is gone. */
-const startedAtOf = (pid: number): number | null => {
+const startedAtOf = (pid: number): Option.Option<number> => {
   const r = runLightNow(['ps', '-o', 'lstart=', '-p', String(pid)]);
   const at = Date.parse(r.stdout.trim());
-  return r.code === 0 && !Number.isNaN(at) ? Math.floor(at / 1000) : null;
+  return r.code === 0 && !Number.isNaN(at) ? Option.some(Math.floor(at / 1000)) : Option.none();
 };
 
-let self: ProcessIdentity | null = null;
-const thisProcess = (): ProcessIdentity => {
-  self ??= { pid: process.pid, startedAt: startedAtOf(process.pid) ?? Math.floor(Date.now() / 1000) };
-  return self;
-};
-const isAlive = (p: ProcessIdentity): boolean => startedAtOf(p.pid) === p.startedAt;
+let maybeSelf: Option.Option<ProcessIdentity> = Option.none();
+const thisProcess = (): ProcessIdentity => Option.getOrElse(maybeSelf, () => {
+  const current: ProcessIdentity = {
+    pid: process.pid,
+    startedAt: Option.getOrElse(startedAtOf(process.pid), () => Math.floor(Date.now() / 1000)),
+  };
+  maybeSelf = Option.some(current);
+  return current;
+});
+const isAlive = (p: ProcessIdentity): boolean => Option.contains(startedAtOf(p.pid), p.startedAt);
 
 /** Texts by content hash, one file each: each reply's. */
 export const textStore = (folder: string): TextStore => ({
@@ -61,7 +73,7 @@ export const localPlatform = (config: {
       texts: textStore(config.texts), runLightNow, processes: { thisProcess, isAlive },
       stepRecordVariable: config.recordVariable,
       isTransientFailure: (e) => String(e).includes('database is locked'),
-      cpu: { limit: () => os.cpus().length, newestUse: () => null },
+      cpu: { limit: () => os.cpus().length, newestUse: () => Option.getOrNull(Option.none()) },
     },
     storage: sqliteStorage({
       stepRecordsFile: () => config.records, engineFile: () => config.engine,

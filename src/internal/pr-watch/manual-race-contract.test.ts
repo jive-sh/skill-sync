@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,18 +23,19 @@ const first = pull(41);
 const second = pull(42);
 const linked = { url: first.url, thread: '41.000001' };
 
+const NONE = Option.getOrNull(Option.none());
 const cleanup: (() => void | Promise<void>)[] = [];
 const crash = '--crash-before-second-root';
 const crashExit = 73;
 if (import.meta.main && process.argv[2] === crash) {
-  const { start, io, opened, published } = fixture(process.argv[3]!);
+  const { start, io, opened, published } = fixture(Option.getOrThrow(EffectArray.get(process.argv, 3)));
   const open = io.openThread;
   const blocked = Promise.withResolvers<string>();
   io.openThread = job => job.pr.number === second.number ? blocked.promise : open(job);
   const watch = await start([direct]);
   await watch.scan();
   const receipts = await watch.approve(direct, first, second);
-  expect(receipts[1]!.thread).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(Option.getOrThrow(EffectArray.get(receipts, 1)).thread))).toBe(true);
   const deadline = Date.now() + 5000;
   while (!published.length && Date.now() < deadline) await Bun.sleep(1);
   expect(opened).toEqual([41]);
@@ -43,7 +45,7 @@ if (import.meta.main && process.argv[2] === crash) {
   process.exit(crashExit);
 }
 
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 function folder() {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-race-'));
   cleanup.push(() => rmSync(home, { recursive: true, force: true }));
@@ -53,7 +55,7 @@ function folder() {
 function fixture(home: string) {
   const gh: GitHub = {
     viewer: async () => 'alice', reviews: async () => [first, second],
-    lookup: async ref => [first, second].find(pr => pr.number === ref.number) ?? null,
+    lookup: async ref => Option.getOrNull(EffectArray.findFirst([first, second], pr => pr.number === ref.number)),
   };
   const opened: number[] = [];
   const published: string[] = [];
@@ -140,7 +142,7 @@ test('retry after a crash links the published thread and identifies the revoked 
   expect(await next.approve(direct, first, second)).toEqual(answer);
   expect(opened).toEqual([]);
   expect(published).toEqual([]);
-  expect(answer).toEqual([linked, { url: second.url, thread: null, unavailable: 'revoked' }]);
+  expect(answer).toEqual([linked, { url: second.url, thread: NONE, unavailable: 'revoked' }]);
   await next.stop();
 
   // A later request for review does not change the outcome of the original approval.
@@ -158,7 +160,7 @@ test('a pending job from a removed rule blocks the whole new selection with a te
   io.openThread = async () => { throw new Error('Slack unavailable'); };
   const old = await start([removed], 'https://work.slack.com/archives/CREVIEWS/p900000');
   await old.scan();
-  expect(await old.approve(removed, first)).toEqual([{ url: first.url, thread: null }]);
+  expect(await old.approve(removed, first)).toEqual([{ url: first.url, thread: NONE }]);
   await old.idle();
   expect(await old.context()).toContain(first.url + ' (review requested, thread pending)');
   await old.stop();

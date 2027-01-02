@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -53,7 +53,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
       }
     };
     const turn = async () => {
-      const find = watch.platform.steps.declaredWorkflows().find(w => w.name === FIND_WORKFLOW)!;
+      const find = Option.getOrThrow(EffectArray.findFirst(watch.platform.steps.declaredWorkflows(), w => w.name === FIND_WORKFLOW));
       now += FIND_EVERY_SECONDS;
       await watch.runtime.runPromise(find.startOn({ turn: now }, { wait: true }));
       await watch.remind();
@@ -78,19 +78,19 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     await active.turn();
     expect(slack.posts).toHaveLength(1);
     expect(slack.posts[0]).toMatchObject({ thread_ts: root, text: expect.stringContaining(plan) });
-    const votes = slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' });
+    const votes = slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: '+1' });
     votes.add('UPERSON');
 
     // Commit the actual approval and Slack cursor without starting the current dispatch path.
     const { source, watch: { store } } = active;
     const { key, id, queue } = await Effect.runPromise(Effect.gen(function* () {
       const listing = yield* source.newSince(yield* store.cursorOf(source.id));
-      const [key] = yield* store.take({ source: source.id, listing, at: now, *classify() { return 'queued'; } });
-      const approval = listing.events.find(item => item.event.key === key)!.event;
+      const [key] = yield* store.take({ source: source.id, listing, pickup: Option.none(), tag: Option.none(), at: now, *classify() { return 'queued'; } });
+      const approval = Option.getOrThrow(EffectArray.findFirst(listing.events, item => item.event.key === key)).event;
       expect(approval.kind).toBe('plan approved');
       const queue = targetKey(approval.target);
-      const { id } = yield* store.prepare({ target: approval.target, queue, events: [approval.key], sentBack: [], message: 'Legacy handoff', at: now });
-      yield* store.recordDispatch({ id, at: now });
+      const { id } = yield* store.prepare({ target: approval.target, queue: Option.some(queue), events: [approval.key], sentBack: [], message: 'Legacy handoff', at: now });
+      yield* store.recordDispatch({ id, at: now, exclusive: false });
       yield* store.recordTold({ id, at: now + 1 });
       if (state !== 'told' && !state.startsWith('told and ')) yield* store.withdraw({ id, keys: [approval.key], whole: true, at: now + 2 });
       return { key: approval.key, id, queue };
@@ -118,7 +118,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
     const recover = state === 'told' || state === 'told then withdrawn' || redraft;
     expect(invoke).toHaveBeenCalledTimes(recover ? 2 : 1);
     if (recover) {
-      const [reminder] = invoke.mock.calls[1]!;
+      const [reminder] = Option.getOrThrow(EffectArray.get(invoke.mock.calls, 1));
       expect(reminder.settings).toEqual(reviewer);
       expect(reminder.prompt).toContain('Return the missing report for approval delivery ' + id);
       expect(reminder.prompt).toContain('Do not start, resume or repeat work');
@@ -129,7 +129,7 @@ test.each(['told', 'told then withdrawn', 'redraft after withdrawal', 'vote remo
         await active.watch.stop();
         active = await start();
         await active.turn();
-        expect(invoke.mock.calls[2]?.[0].prompt).toContain('Unconfirmed draft');
+        expect(Option.getOrThrow(EffectArray.get(invoke.mock.calls, 2))[0].prompt).toContain('Unconfirmed draft');
         // Collect the asynchronous draft on its next wake, before the reminder interval.
         await active.turn();
       }

@@ -1,10 +1,11 @@
+import { ErrorCode, StandardResolutionReasons } from '@openfeature/server-sdk';
 import { expect, test } from 'bun:test';
 import { Effect, Option, pipe, Result } from 'effect';
 import { DISPATCH_FLAG, DispatchExperiment, DISPATCH_VARIANTS, startingRule } from '../dispatch/experiment';
 import { emptyDatabase, openedAsWatch } from '../fakes/opened-store.test';
 import { FeatureFlagsLive } from './impl';
 import { FeatureFlags, type FlagChange, type IFeatureFlags } from './interface';
-import { bucketOf } from './provider';
+import { bucketOf, SqliteFlagProvider, variantAt } from './provider';
 import { SqliteFlagRules } from './rules';
 
 const run = <A, E>(f: () => Effect.fn.Return<A, E>): A => Effect.runSync(Effect.gen(f));
@@ -40,12 +41,13 @@ test('a subject keeps its variant while the shares stay the same, and the shares
   const subjects = Array.from({ length: 2000 }, (_, i) => `conversation-${i}`);
   const first = await Promise.all(subjects.map((subject) => variantOf(flags, subject)));
   expect(await Promise.all(subjects.map((subject) => variantOf(flags, subject)))).toEqual(first);
-  const counts = { a: 0, b: 0, c: 0 } as Record<string, number>;
-  for (const variant of first) counts[variant] = (counts[variant] ?? 0) + 1;
+  const counts = new Map<string, number>();
+  const countOf = (key: string) => Option.getOrElse(Option.fromUndefinedOr(counts.get(key)), () => 0);
+  for (const variant of first) counts.set(variant, countOf(variant) + 1);
   // 2,000 draws: a share's count lies within 4 percentage points of it far beyond six standard deviations.
-  expect(Math.abs(counts['a']! / 2000 - 0.5)).toBeLessThan(0.04);
-  expect(Math.abs(counts['b']! / 2000 - 0.3)).toBeLessThan(0.04);
-  expect(Math.abs(counts['c']! / 2000 - 0.2)).toBeLessThan(0.04);
+  expect(Math.abs(countOf('a') / 2000 - 0.5)).toBeLessThan(0.04);
+  expect(Math.abs(countOf('b') / 2000 - 0.3)).toBeLessThan(0.04);
+  expect(Math.abs(countOf('c') / 2000 - 0.2)).toBeLessThan(0.04);
   // Each bucket lies where the shares are laid end to end: 0–49 a, 50–79 b, 80–99 c.
   for (const [i, subject] of subjects.entries()) {
     const bucket = bucketOf({ flag: 'f', subject });
@@ -124,4 +126,20 @@ test('a split omits zero shares and a control client cannot disable dispatch or 
   }
   expect(Result.isFailure(change(rules, { kind: 'turn', flag: DISPATCH_FLAG, on: false }))).toBe(true);
   expect(run(() => rules.rules())).toEqual([split]);
+});
+
+test('missing or empty targeting keys return TARGETING_KEY_MISSING, variantAt returns none outside shares, and define refuses invalid splits', async () => {
+  const { rules, flags } = setUp();
+  run(() => rules.define({ flag: 'f', on: true, split: [{ variant: 'a', percent: 100 }] }));
+  const provider = new SqliteFlagProvider(rules);
+  expect(await provider.resolveStringEvaluation('f', 'fallback', {})).toEqual({
+    value: 'fallback', reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.TARGETING_KEY_MISSING,
+  });
+  expect(await provider.resolveStringEvaluation('f', 'fallback', { targetingKey: '' })).toEqual({
+    value: 'fallback', reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.TARGETING_KEY_MISSING,
+  });
+  expect(await variantOf(flags, '')).toBe('fallback');
+  expect(variantAt({ rule: { flag: 'f', on: true, changedAt: 0, split: [{ variant: 'a', percent: 40 }] }, bucket: 50 })).toEqual(Option.none());
+  const badDefine = Effect.runSync(Effect.result(Effect.gen(() => rules.define({ flag: 'bad', on: true, split: [{ variant: 'a', percent: 50 }, { variant: 'a', percent: 50 }] }))));
+  expect(Result.isFailure(badDefine) && badDefine.failure).toMatchObject({ _tag: 'FlagRulesError', reason: expect.stringContaining('a is given twice') });
 });

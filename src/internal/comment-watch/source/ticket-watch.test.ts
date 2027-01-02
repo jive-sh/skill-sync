@@ -11,6 +11,7 @@ const LINKS = { jira: jiraLink, linear: linearLink, 'github-projects': gitHubPro
 test.each([
   { kind: 'jira', link: 'https://ORG.atlassian.net/jira/software/c/projects/APP/boards/3?x=1', expected: 'https://org.atlassian.net/projects/APP' },
   { kind: 'jira', link: 'https://org.jira.com/jira/software/projects/OPS/summary', expected: 'https://org.jira.com/projects/OPS' },
+  { kind: 'jira', link: 'https://org.atlassian.net/browse/OPS/', expected: 'https://org.atlassian.net/projects/OPS' },
   { kind: 'linear', link: 'https://linear.app/team/project/feature-name-abcdef123456/issues?x=1', expected: 'https://linear.app/team/project/abcdef123456' },
   { kind: 'github-projects', link: 'https://github.com/orgs/Acme/projects/7/views/12', expected: 'https://github.com/orgs/acme/projects/7' },
   { kind: 'github-projects', link: 'https://github.com/users/Acme/projects/7/', expected: 'https://github.com/users/acme/projects/7' },

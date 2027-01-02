@@ -18,10 +18,10 @@ test('SQLite and the managed worker load the same published workflow release', (
   expect(skillRefinement.graph.modelGroups).toEqual(refinement.modelGroups);
   for (const [key, local] of Object.entries(refinement.steps)) {
     if (!('modelGroup' in local)) continue;
-    const step = skillRefinement.graph.steps.find(candidate => candidate.id === key.toLowerCase());
-    expect(step?.modelGroup).toBe(local.modelGroup);
+    const maybeStep = Option.fromUndefinedOr(skillRefinement.graph.steps.find(candidate => candidate.id === key.toLowerCase()));
+    expect(Option.map(maybeStep, (step) => step.modelGroup)).toEqual(Option.some(local.modelGroup));
     for (const choice of refinement.modelGroups[local.modelGroup].choices) {
-      expect(step?.access?.resources).toContain(choice.resource);
+      expect(Option.getOrElse(Option.flatMap(maybeStep, (step) => Option.map(Option.fromUndefinedOr(step.access), (access) => access.resources)), () => [])).toContain(choice.resource);
     }
   }
   const shared = Object.keys(refinement.steps).filter((key) => key !== 'PICK').map((key) => key.toLowerCase());
@@ -41,7 +41,7 @@ test('the managed diagram and SQLite route every feedback step the same way', ()
     if ('step' in from && (from.step === 'requeueDue' || from.endState === 'failed')) return [];
     return [[
       'step' in from ? from.step : 'item', 'step' in to ? to.step : 'end',
-      'step' in from ? guard ?? from.endState : 'an item picked',
+      'step' in from ? Option.getOrElse(Option.fromNullishOr(guard), () => from.endState) : 'an item picked',
     ]];
   });
   // Distinct outcomes may leave the same step for the same destination. Keep each named queue.

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -12,7 +13,7 @@ const rule: Rule = {
 };
 const pull: Pull = { repository: 'org/repo', number: 1, title: 'Test', url: 'https://github.com/org/repo/pull/1', head: 'abc', id: 'P1' };
 const cleanup: (() => void | Promise<void>)[] = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-'));
@@ -139,7 +140,7 @@ test('a pending harness resumes from the same thread, persisting across polls', 
   const { io, start, calls } = fixture();
   let ready = false;
   const draft = io.draft;
-  io.draft = async input => ready ? draft(input) : null;
+  io.draft = async input => ready ? draft(input) : Option.getOrNull(Option.none());
   const watch = await start();
   await watch.run();
   expect(calls).toEqual(['open 1']);
@@ -179,7 +180,7 @@ test('Slack link lookup can fail without losing a link after cursor commit and r
 test('a pending batch cannot start unlimited agent calls or starve new PRs', async () => {
   const { start, gh, io, calls } = fixture();
   gh.reviews = async () => Array.from({ length: 6 }, (_, i) => ({ ...pull, id: 'P' + (i + 1), number: i + 1 }));
-  io.draft = async () => null;
+  io.draft = async () => Option.getOrNull(Option.none());
   const watch = await start();
   await watch.run();
   expect(calls.length).toBe(4);

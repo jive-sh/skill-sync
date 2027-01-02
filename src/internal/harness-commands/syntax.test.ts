@@ -3,7 +3,6 @@ import { Option } from 'effect';
 import { COMMAND_GUIDE, commandIn, commandText } from './syntax';
 
 const workflow = { machineId: 'my-mac', workflow: 'pr-watch' };
-const read = (text: string) => Option.getOrUndefined(commandIn(text));
 const submitted = {
   name: 'workflows_submit_event', workflow, operation: 'submitEvent',
   args: { event: 'review', requestId: 'one', fields: { url: 'https://github.com/a/b/pull/1', count: 2 } },
@@ -23,7 +22,7 @@ test.each([
   { name: 'a command written as code', text: '`workflows_describe my-mac.pr-watch`', command: { name: 'workflows_describe', workflow, operation: 'describe', args: {} } },
   { name: 'a command under empty lines', text: '\n\n  workflows_list  ', command: { name: 'workflows_list' } },
 ])('$name is read', ({ text, command }) => {
-  expect<unknown>(read(text)).toEqual(command);
+  expect<unknown>(Option.getOrThrow(commandIn(text))).toEqual(command);
 });
 
 test.each([
@@ -32,14 +31,20 @@ test.each([
   { name: 'a workflow without its computer', text: 'workflows_describe pr-watch', why: 'A workflow ID comes first' },
   { name: 'words after a description', text: 'workflows_describe my-mac.pr-watch please', why: 'only a workflow ID' },
   { name: 'a length that is no number', text: 'workflows_list_tasks my-mac.pr-watch all', why: 'only how many tasks' },
+  { name: 'extra words after a task list length', text: 'workflows_list_tasks my-mac.pr-watch 5 extra', why: 'only how many tasks' },
   { name: 'no task', text: 'workflows_get_task my-mac.pr-watch', why: 'one task ID' },
+  { name: 'extra words after a task ID', text: 'workflows_get_task my-mac.pr-watch 12 extra', why: 'one task ID' },
   { name: 'no request ID', text: 'workflows_submit_event my-mac.pr-watch review\n{}', why: 'a request ID' },
+  { name: 'extra words after request ID', text: 'workflows_submit_event my-mac.pr-watch review one extra\n{}', why: 'a request ID' },
   { name: 'no fields', text: 'workflows_submit_event my-mac.pr-watch review one', why: 'one JSON object' },
   { name: 'fields that are a list', text: 'workflows_submit_event my-mac.pr-watch review one\n[]', why: 'one JSON object' },
+  { name: 'fields that are null', text: 'workflows_submit_event my-mac.pr-watch review one\nnull', why: 'one JSON object' },
+  { name: 'fields that are a primitive', text: 'workflows_submit_event my-mac.pr-watch review one\n42', why: 'one JSON object' },
+  { name: 'fields that are invalid JSON', text: 'workflows_submit_event my-mac.pr-watch review one\n{bad}', why: 'one JSON object' },
   { name: 'words under the fields', text: SUBMIT + '\nThanks!', why: 'one JSON object' },
 ])('a command with $name says what is wrong', ({ text, why }) => {
-  const command = read(text);
-  expect(command !== undefined && 'malformed' in command ? command.malformed : command).toContain(why);
+  const command = Option.getOrThrow(commandIn(text));
+  expect('malformed' in command ? command.malformed : command).toContain(why);
 });
 
 test.each([
@@ -47,9 +52,10 @@ test.each([
   { name: 'a command under other words', text: 'Listing them now:\nworkflows_list' },
   { name: 'another word', text: 'workflows_delete my-mac.pr-watch' },
   { name: 'an inherited property', text: 'constructor my-mac.pr-watch' },
+  { name: 'a bare mention', text: '<@UAGENT>' },
   { name: 'nothing', text: ' \n ' },
 ])('$name is no command', ({ text }) => {
-  expect(read(text)).toBeUndefined();
+  expect(Option.isNone(commandIn(text))).toBe(true);
 });
 
 // Claude Tag's rich text shows a link without its scheme, and its notification text collapses the lines.
@@ -62,8 +68,8 @@ test('a link in the fields keeps its URL', () => {
       { type: 'text', text: '", "count": 2 }' },
     ] }] }],
   });
-  expect<unknown>(read(text)).toEqual(submitted);
-  expect<unknown>(read(commandText({ ts: '1.000001', text: SUBMIT.replace('https://github.com/a/b/pull/1', '<https://github.com/a/b/pull/1|github.com/a/b/pull/1>') }))).toEqual(submitted);
+  expect<unknown>(Option.getOrThrow(commandIn(text))).toEqual(submitted);
+  expect<unknown>(Option.getOrThrow(commandIn(commandText({ ts: '1.000001', text: SUBMIT.replace('https://github.com/a/b/pull/1', '<https://github.com/a/b/pull/1|github.com/a/b/pull/1>') })))).toEqual(submitted);
 });
 
 test('the guide gives the syntax of every command', () => {

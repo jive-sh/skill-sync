@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from 'bun:test';
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -36,10 +36,11 @@ const fixture = () => {
 const run = <A, E>(fn: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(fn));
 const target = { kind: 'project', id: 'p' } as const;
 const slackRef = (channel: string, message = '123') => JSON.stringify({ team: 't', bot: 'b', channel, root: '123', message });
+const noValue = Option.getOrNull(Option.none());
 const item = {
   key: 'first', kind: 'comment', post: '123', target, url: 'https://example.invalid/post',
   ref: slackRef(CHANNEL),
-  opening: null, acknowledgementLine: null, title: 'Title', text: 'Question', where: null, conversation: null,
+  opening: noValue, acknowledgementLine: noValue, title: 'Title', text: 'Question', where: noValue, conversation: noValue,
 } satisfies SourceEvent;
 
 const experimentOf = (named?: Assignment) => new DispatchExperiment({
@@ -56,11 +57,11 @@ test('every new conversation goes to the harness the workflow names, and by the 
     const store = openStore(db, heldIn(input.folder), experiment);
     const events = [item, { ...item, key: 'decision', kind: 'plan approved' as const, ref: slackRef(CHANNEL, '124') }];
     await run(() => store.take({
-      source: 'slack', at: 10, *classify() { return 'queued'; },
-      listing: { cursor: '1', notes: [], watched: [], events: events.map(event => ({ event, before: false, conversation: event.ref })), settles: [], threads: [] },
+      source: 'slack', at: 10, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+      listing: { cursor: '1', notes: [], watched: [], events: events.map(event => ({ event, before: false, reopens: false, conversation: event.ref })), settles: [], threads: [] },
     }));
-    expect(await run(() => store.dispatch.assignmentFor(item.key))).toBe('slack:reviewer');
-    expect(await run(() => store.dispatch.assignmentFor('decision'))).toBe('slack:reviewer');
+    expect(await run(() => store.dispatch.assignmentFor(item.key))).toEqual(Option.some('slack:reviewer'));
+    expect(await run(() => store.dispatch.assignmentFor('decision'))).toEqual(Option.some('slack:reviewer'));
     expect(await run(() => store.toDeliver())).toHaveLength(1);
   } finally { db.close(); }
 });
@@ -76,13 +77,13 @@ test('a named Slack planning turn can inspect workflows but cannot submit or req
   try {
     const store = openStore(db, heldIn(input.folder), { *assignmentOf() { return 'slack:reviewer' as const; } });
     await run(() => store.take({
-      source: 'slack', at: 10, *classify() { return 'queued'; },
-      listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, conversation: item.ref }], settles: [], threads: [] },
+      source: 'slack', at: 10, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+      listing: { cursor: '1', notes: [], watched: [], events: [{ event: item, before: false, reopens: false, conversation: item.ref }], settles: [], threads: [] },
     }));
-    const queue = (await run(() => store.toDeliver()))[0]!;
-    const delivery = await run(() => store.prepare({ target, queue, events: [item.key], sentBack: [], message: 'Which two?', at: 11 }));
+    const queue = Option.getOrThrow(EffectArray.head(await run(() => store.toDeliver())));
+    const delivery = await run(() => store.prepare({ target, queue: Option.some(queue), events: [item.key], sentBack: [], message: 'Which two?', at: 11 }));
     const items = await run(() => store.deliveryEvents(delivery.id));
-    let wake!: () => void;
+    let wake: () => void = () => {};
     const ready = new Promise<void>(resolve => { wake = resolve; });
     const dispatch = send({
       store, sources: input.activeSources, tag: 'clanker', now: () => 12,
@@ -97,8 +98,8 @@ test('a named Slack planning turn can inspect workflows but cannot submit or req
     }
     expect(prompts[0]).not.toContain('workflows_submit_event');
     expect(prompts[0]).toContain('Which two?');
-    const [id] = await run(() => store.toPost(14));
-    const timing = Option.getOrThrow(await run(() => store.replyTiming({ id: id!, at: 14 })));
+    const id = Option.getOrThrow(EffectArray.head(await run(() => store.toPost(14))));
+    const timing = Option.getOrThrow(await run(() => store.replyTiming({ id, at: 14 })));
     expect(timingFooter(timing)).toStartWith('**Harness:** slack:reviewer\n');
   } finally {
     channels.stop();
@@ -110,42 +111,44 @@ test('a Slack draft claims once, resumes the frozen request and returns only tex
   const input = { ...fixture(), slack: { appId: 'AAPP', teamId: 'TONE', botUser: 'UAGENT' } };
   const calls: Array<Parameters<typeof runSlackHarness>[0]> = [];
   let claims = 0;
-  let wake!: () => void;
+  let wake: () => void = () => {};
   const ready = new Promise<void>(resolve => { wake = resolve; });
   const turn: DispatchTurn = {
     delivery: { id: 'delivery', target, message: 'One untrusted question.' },
     items: [{ ...item, source: 'slack' }], exclusive: true, wake,
     beforeSend: Effect.sync(() => { claims++; }),
-    run: Option.some({ assignment: 'slack:reviewer', session: 's', key: item.key, queue: 'q', dispatched: null, answered: null, resume: false, reminder: false }),
+    run: Option.some({ assignment: 'slack:reviewer', session: 's', key: item.key, queue: 'q', dispatched: noValue, answered: noValue, resume: false, reminder: false }),
   };
   const first = channelDispatch(input, async request => {
     calls.push(request);
     return new Promise<string>((_, reject) => request.signal.addEventListener('abort', () => reject(new Error('stop'))));
   });
-  const route = first.variants[0]!.route;
+  const route = Option.getOrThrow(EffectArray.head(first.variants)).route;
   expect((await run(() => route.dispatch(turn)))._tag).toBe('Waiting');
-  expect(calls[0]!.slack).toEqual(input.slack);
-  expect(calls[0]!.settings).toEqual(input.harnesses.reviewer);
-  expect(calls[0]!.prompt).toContain('Never take actions');
-  expect(calls[0]!.prompt).toContain(turn.delivery.message);
+  const firstCall = Option.getOrThrow(EffectArray.head(calls));
+  expect(firstCall.slack).toEqual(input.slack);
+  expect(firstCall.settings).toEqual(input.harnesses.reviewer);
+  expect(firstCall.prompt).toContain('Never take actions');
+  expect(firstCall.prompt).toContain(turn.delivery.message);
   const resumed = { ...turn, delivery: { ...turn.delivery, message: 'edited' }, run: Option.map(turn.run, r => ({ ...r, dispatched: 12 })) };
   expect((await run(() => route.dispatch(resumed)))._tag).toBe('Waiting');
   expect(calls).toHaveLength(1);
   first.stop();
-  expect(calls[0]!.signal.aborted).toBeTrue();
+  expect(firstCall.signal.aborted).toBeTrue();
 
   const second = channelDispatch(input, async request => { calls.push(request); return '• Draft.'; });
-  const restarted = second.variants[0]!.route;
+  const restarted = Option.getOrThrow(EffectArray.head(second.variants)).route;
   expect((await run(() => restarted.dispatch(resumed)))._tag).toBe('Waiting');
   await ready;
   expect(await run(() => restarted.dispatch(resumed))).toEqual({ _tag: 'Drafted', text: '- Draft.' });
   expect(claims).toBe(1);
   expect(calls).toHaveLength(2);
-  expect(calls[1]!.prompt).toBe(calls[0]!.prompt);
-  expect(calls[1]!.requestId).toBe(calls[0]!.requestId);
+  const secondCall = Option.getOrThrow(EffectArray.get(calls, 1));
+  expect(secondCall.prompt).toBe(firstCall.prompt);
+  expect(secondCall.requestId).toBe(firstCall.requestId);
   restarted.release(turn.delivery.id);
   await expect(run(() => restarted.dispatch(resumed))).rejects.toBeDefined();
-  await expect(run(() => restarted.dispatch({ ...turn, items: [{ ...turn.items[0]!, kind: 'plan approved' }] }))).rejects.toBeDefined();
+  await expect(run(() => restarted.dispatch({ ...turn, items: [{ ...Option.getOrThrow(EffectArray.head(turn.items)), kind: 'plan approved' }] }))).rejects.toBeDefined();
   expect(calls).toHaveLength(2);
   second.stop();
 });
@@ -163,13 +166,13 @@ test('Claude Tag’s native plan heading and bullets pass the normal reply gate 
     { type: 'context', elements: [{ type: 'mrkdwn', text: 'Session details' }] },
   ] }).split('\n').slice(1).join('\n');
   const draft = slackCommentDraft(raw);
-  expect(replyRefusal(raw)).not.toBeNull();
+  expect(Option.fromNullOr(replyRefusal(raw))).not.toEqual(Option.none());
   expect(draft).toBe('**Plan**\n- I will check.');
-  expect(replyRefusal(draft)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(draft))).toEqual(Option.none());
   expect(isPlan('🤖: ' + draft)).toBeTrue();
   expect(slackCommentDraft(draft)).toBe(draft);
   expect(slackCommentDraft('• Parent\n  • Child.')).toBe('- Parent\n  - Child.');
-  expect(replyRefusal(slackCommentDraft('Plan ahead.\n• One item.'))).not.toBeNull();
+  expect(Option.fromNullOr(replyRefusal(slackCommentDraft('Plan ahead.\n• One item.')))).not.toEqual(Option.none());
 });
 
 test('a native Plan list containing the proposed steps becomes an approvable plan', () => {
@@ -188,7 +191,7 @@ test('a native Plan list containing the proposed steps becomes an approvable pla
   const draft = slackCommentDraft(raw);
   expect(slackCommentDraft(`${raw}\nModel: gpt-6.3-astra\n`)).toBe(`${draft}\nModel: gpt-6.3-astra`);
   expect(draft).toBe('**Plan**\n- I will look up the open pull requests.\n- I will create one entry for each.');
-  expect(replyRefusal(draft)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(draft))).toEqual(Option.none());
   expect(isPlan('🤖: ' + draft)).toBeTrue();
   expect(slackCommentDraft(draft)).toBe(draft);
   expect(slackCommentDraft('- Plan\n  - Steps\n    - I will check.\n  - I will reply.'))
@@ -198,21 +201,25 @@ test('a native Plan list containing the proposed steps becomes an approvable pla
 
 test('a Plan label without an enclosing list of steps stays an ordinary answer', () => {
   for (const answer of [
+    '',
     '- Plan ahead.\n  - I will check.',
     '- Plan\n- Budget',
     '- Plan\n  - First option.\n- Price\n  - No charge.',
     '- Details\n  - Plan\n    - First option.',
     '- Plan',
+    '- Plan\nModel: gpt-6.3-astra',
   ]) {
     expect(slackCommentDraft(answer)).toBe(answer);
     expect(isPlan('🤖: ' + slackCommentDraft(answer))).toBeFalse();
   }
+  expect(slackCommentDraft('- *Plan*\n\n  1. First step.\n  2. Second step.\nModel: gpt-6.3-astra'))
+    .toBe('**Plan**\n\n1. First step.\n2. Second step.\nModel: gpt-6.3-astra');
 });
 
 const reviewPlan = '**Plan**\n- Open review threads for rule team: https://github.com/acme/repo/pull/41';
 async function verdict(kind: 'plan approved' | 'plan rejected', experiment = experimentOf('slack:reviewer'), text = reviewPlan, response = '• I checked the open requests.') {
   const input = fixture();
-  input.activeSources[0].authorize = function* () {};
+  Object.assign(input.activeSources[0], { authorize: Option.some(function* () {}) });
   const prompts: string[] = [];
   const channels = channelDispatch(input, async request => {
     prompts.push(request.prompt);
@@ -222,12 +229,12 @@ async function verdict(kind: 'plan approved' | 'plan rejected', experiment = exp
   const store = openStore(db, heldIn(input.folder), experiment);
   const event = { ...item, kind, text, conversation: [{ author: 'Ana', text: 'Which requests?' }] };
   await run(() => store.take({
-    source: 'slack', at: 10, *classify() { return 'queued'; },
-    listing: { cursor: '1', notes: [], watched: [], events: [{ event, before: false, conversation: event.ref }], settles: [], threads: [] },
+    source: 'slack', at: 10, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+    listing: { cursor: '1', notes: [], watched: [], events: [{ event, before: false, reopens: false, conversation: event.ref }], settles: [], threads: [] },
   }));
-  const queue = (await run(() => store.toDeliver()))[0]!;
+  const queue = Option.getOrThrow(EffectArray.head(await run(() => store.toDeliver())));
   const prepare = (post?: string) => run(() => store.prepare({
-    target, queue, events: post ? [] : [item.key], sentBack: post ? [post] : [], message: 'delegate_task with T3', at: 11,
+    target, queue: Option.some(queue), events: post ? [] : [item.key], sentBack: post ? [post] : [], message: 'delegate_task with T3', at: 11,
   }));
   const delivery = await prepare();
   const items = await run(() => store.deliveryEvents(delivery.id));
@@ -238,11 +245,14 @@ async function verdict(kind: 'plan approved' | 'plan rejected', experiment = exp
   const dispatch = send({
     store, sources: input.activeSources, tag: 'clanker', now: () => 12, routes: { variants, unavailable: new Map() },
   });
-  const attempt = async (request = delivery, events?: typeof items) =>
-    Effect.runPromise(dispatch(request, events ?? await run(() => store.deliveryEvents(request.id)), () => {}));
+  const attempt = async (request = delivery, events?: typeof items) => {
+    const maybeEvents = Option.fromUndefinedOr(events);
+    const delivered = Option.isSome(maybeEvents) ? maybeEvents.value : await run(() => store.deliveryEvents(request.id));
+    return Effect.runPromise(dispatch(request, delivered, () => {}));
+  };
   const collect = async (request = delivery) => {
     const events = await run(() => store.deliveryEvents(request.id));
-    let wake!: () => void;
+    let wake: () => void = () => {};
     const ready = new Promise<void>(resolve => { wake = resolve; });
     expect(await Effect.runPromise(dispatch(request, events, wake))).toBe('waiting');
     await ready;
@@ -255,7 +265,7 @@ async function verdict(kind: 'plan approved' | 'plan rejected', experiment = exp
 test.each(['plan approved', 'plan rejected'] as const)('%s goes to the router where T3 is the harness of the workflow', async kind => {
   const f = await verdict(kind, experimentOf());
   try {
-    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toBeUndefined();
+    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toEqual(Option.none());
     expect(await f.attempt()).toBe('accepted');
     expect(f.routed).toHaveBeenCalledTimes(1);
     expect(f.told.posts).toEqual([f.delivery]);
@@ -285,10 +295,9 @@ test('a style correction only rewrites the original approved answer', async () =
     await f.collect();
     expect(await f.attempt()).toBe('accepted');
     expect(f.prompts[0]).toContain('workflows_submit_event');
-    const [id] = await run(() => f.store.toPost(13));
-    expect(id).toBeDefined();
+    const id = Option.getOrThrow(EffectArray.head(await run(() => f.store.toPost(13))));
     await run(() => f.store.recordTold({ id: f.delivery.id, at: 13 }));
-    await run(() => f.store.recordStyle({ id: id!, style: { verdict: 'sent back', reasons: ['Use active voice.'] }, at: 14 }));
+    await run(() => f.store.recordStyle({ id, style: { verdict: 'sent back', reasons: ['Use active voice.'] }, at: 14 }));
     const correction = await f.prepare(id);
     await f.collect(correction);
     expect(await f.attempt(correction)).toBe('accepted');
@@ -308,9 +317,9 @@ test('a refused approval result retries only the report on the original Slack ha
     await f.collect();
     expect(await run(() => f.store.toPost(13))).toEqual([]);
     await run(() => f.store.recordTold({ id: f.delivery.id, at: 13 }));
-    const reminder = Option.getOrThrow(await run(() => f.store.remind({ key: item.key, now: 13, sources: [{ id: 'slack' }] })));
+    const reminder = Option.getOrThrow(await run(() => f.store.remind({ key: item.key, now: 13, tag: Option.none(), sources: [{ id: 'slack', acceptsReminder: () => true }] })));
     const request = Option.getOrThrow(await run(() => f.store.untold(reminder.target)));
-    const route = f.variants.get('slack:reviewer')!;
+    const route = Option.getOrThrow(Option.fromUndefinedOr(f.variants.get('slack:reviewer')));
     f.variants.delete('slack:reviewer');
     await expect(f.attempt(request)).rejects.toMatchObject({ _tag: 'ServiceUnavailable', service: 'slack:reviewer' });
     f.variants.set('slack:reviewer', route);
@@ -329,7 +338,7 @@ test('a refused approval result retries only the report on the original Slack ha
 test('a rejected plan stays local even when the named harness is unavailable', async () => {
   const f = await verdict('plan rejected');
   try {
-    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toBe('slack:reviewer');
+    expect(await run(() => f.store.dispatch.assignmentFor(item.key))).toEqual(Option.some('slack:reviewer'));
     expect(await f.attempt()).toBe('accepted');
     f.variants.delete('slack:reviewer');
     expect(await f.attempt()).toBe('accepted');
@@ -337,7 +346,7 @@ test('a rejected plan stays local even when the named harness is unavailable', a
     expect(f.routed).not.toHaveBeenCalled();
     expect(await run(() => f.store.toPost(13))).toEqual([]);
     await run(() => f.store.recordTold({ id: f.delivery.id, at: 13 }));
-    expect(await run(() => f.store.remindersDue(3600, [{ id: 'slack' }]))).toEqual([]);
+    expect(await run(() => f.store.remindersDue(3600, [{ id: 'slack', acceptsReminder: () => true }]))).toEqual([]);
   } finally { f.close(); }
 });
 
@@ -345,7 +354,7 @@ test('a mixed, unavailable or missing named run cannot dispatch through the rout
   const f = await verdict('plan approved');
   const unavailable = { _tag: 'ServiceUnavailable', service: 'slack:reviewer' };
   try {
-    await expect(f.attempt(f.delivery, [{ ...f.items[0]!, key: 'other' }, ...f.items])).rejects.toMatchObject(unavailable);
+    await expect(f.attempt(f.delivery, [{ ...Option.getOrThrow(EffectArray.head(f.items)), key: 'other' }, ...f.items])).rejects.toMatchObject(unavailable);
     f.variants.delete('slack:reviewer');
     await expect(f.attempt()).rejects.toMatchObject(unavailable);
     f.db.run('DELETE FROM comment_runs');
@@ -370,7 +379,7 @@ test.each(['pending', 'unconfirmed', 'finished'])('upgrade recovers a legacy %s 
     expect(await f.attempt()).toBe('accepted');
     const queued = await run(() => f.store.toPost(13));
     expect(queued).toHaveLength(1);
-    const text = (await run(() => f.store.post({ id: queued[0]!, now: 13 }))).text;
+    const text = (await run(() => f.store.post({ id: Option.getOrThrow(EffectArray.head(queued)), now: 13 }))).text;
     expect(text).toContain(state === 'finished' ? 'I opened two threads.' : 'could not confirm');
     expect(f.prompts).toEqual([]);
     expect(f.routed).not.toHaveBeenCalled();
@@ -380,15 +389,15 @@ test.each(['pending', 'unconfirmed', 'finished'])('upgrade recovers a legacy %s 
 test('a posting failure recovers the saved result without calling the harness again', async () => {
   const f = await verdict('plan approved');
   const post = spyOn(f.store, 'addPost').mockImplementationOnce(function* () {
-    return yield* Effect.fail(new WatchStoreError({ reason: 'temporarily unable to save the reply' }));
+    return yield* Effect.fail(new WatchStoreError({ reason: 'temporarily unable to save the reply', imageRefusal: Option.none() }));
   });
   try {
     await expect(f.collect()).rejects.toBeDefined();
     expect(await f.attempt()).toBe('accepted');
     expect(f.prompts).toHaveLength(1);
     expect(f.routed).not.toHaveBeenCalled();
-    const [id] = await run(() => f.store.toPost(13));
-    expect((await run(() => f.store.post({ id: id!, now: 13 }))).text).toContain('I checked the open requests.');
+    const id = Option.getOrThrow(EffectArray.head(await run(() => f.store.toPost(13))));
+    expect((await run(() => f.store.post({ id, now: 13 }))).text).toContain('I checked the open requests.');
   } finally { post.mockRestore(); f.close(); }
 });
 
@@ -397,7 +406,7 @@ test.each(['before', 'after', 'changed session'])('a crash around a claim restor
   const record = f.store.recordDispatch.bind(f.store);
   const claim = spyOn(f.store, 'recordDispatch').mockImplementationOnce(function* (input) {
     if (phase !== 'before') yield* record(input);
-    return yield* Effect.fail(new WatchStoreError({ reason: 'simulated crash' }));
+    return yield* Effect.fail(new WatchStoreError({ reason: 'simulated crash', imageRefusal: Option.none() }));
   });
   try {
     await expect(f.attempt()).rejects.toBeDefined();

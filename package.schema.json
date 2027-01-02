@@ -5,7 +5,7 @@
     "$schema": {
       "type": "string",
       "minLength": 1,
-      "description": "Path to this package's generated schema, ./package.schema.json. The dev server writes that file and sets this field."
+      "description": "Path to this package's generated schema, ./package.schema.json. Build and dev write that file and set this field."
     },
     "name": {
       "type": "string",
@@ -256,26 +256,6 @@
         "library": {
           "type": "object",
           "properties": {
-            "daemons": {
-              "type": "array",
-              "description": "Every `src/daemons/` entry, by file name without its extension, e.g. [\"ozy-signing-agent\"]. The build fails if this and the files disagree. Each installed copy of the package gets its own registration, so how many daemons run is decided by where the package is installed, not here.",
-              "allOf": [
-                {
-                  "uniqueItems": true,
-                  "minItems": 1,
-                  "maxItems": 1,
-                  "items": {
-                    "enum": [
-                      "skill-sync-daemon"
-                    ]
-                  }
-                }
-              ],
-              "items": {
-                "type": "string",
-                "minLength": 1
-              }
-            },
             "copy": {
               "type": "array",
               "description": "Files and folders, by path from the package root, that the build copies verbatim into the published package and adds to its \"files\" and \"exports\" (a file as \"./<path>\", a folder as \"./<path>/*\"), e.g. [\"README.md\", \"LICENSE\"]. Anything the build generates or manages cannot be listed: \"package.json\", \"package.schema.json\", \"src\", \"dist\", \"commands\", \"bin\", \"postinstall.cjs\", \"node_modules\", \".git\", and a node_modules or .git folder at any depth. The build fails on an entry that does not exist.",
@@ -318,7 +298,6 @@
             }
           },
           "required": [
-            "daemons",
             "copy"
           ],
           "additionalProperties": true

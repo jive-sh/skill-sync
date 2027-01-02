@@ -1,5 +1,5 @@
 /** CONFLUENCE PAGES AS A KIND OF PLACE: its settings entries, its sources, its watch changes and how `skill-sync watching` shows it. */
-import { Effect, Schema, SchemaIssue } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema, SchemaIssue } from 'effect';
 import type { SourceSettings } from '../../settings';
 import { entryState, readState } from '../../watching';
 import type { ISourceKind } from '../kind';
@@ -25,17 +25,25 @@ export const confluencePageKind: ISourceKind = {
     const { sources } = settings;
     if (change.action === 'watch') {
       const { site, page } = change;
-      const onSite = sources.filter(isConfluencePages).find((s) => s.site === site);
-      if (onSite === undefined) return { ...settings, sources: [...sources, { kind: 'confluence', site, pages: [page] }] };
+      const maybeOnSite = EffectArray.findFirst(sources.filter(isConfluencePages), (s) => s.site === site);
+      if (Option.isNone(maybeOnSite)) return { ...settings, sources: [...sources, { kind: 'confluence', site, pages: [page] }] };
+      const onSite = maybeOnSite.value;
       if (onSite.pages.includes(page)) return settings;
       return { ...settings, sources: sources.map((s) => (s === onSite ? { ...onSite, pages: [...onSite.pages, page] } : s)) };
     }
-    const named = (s: SourceSettings) => isConfluencePages(s) && (change.site === undefined || s.site === change.site) && s.pages.includes(change.page);
+    const maybeChangeSite = Option.fromUndefinedOr(change.site);
+    const named = (s: SourceSettings) =>
+      isConfluencePages(s) &&
+      Option.match(maybeChangeSite, { onNone: () => true, onSome: (site) => s.site === site }) &&
+      s.pages.includes(change.page);
     if (!sources.some(named)) return settings;
     return { ...settings, sources: sources.flatMap((s): ReadonlyArray<SourceSettings> => {
       if (!named(s) || !isConfluencePages(s)) return [s];
-      const [first, ...rest] = s.pages.filter((p) => p !== change.page);
-      return first === undefined ? [] : [{ ...s, pages: [first, ...rest] }];
+      const remaining = s.pages.filter((p) => p !== change.page);
+      return Option.match(EffectArray.head(remaining), {
+        onNone: (): ReadonlyArray<SourceSettings> => [],
+        onSome: (first): ReadonlyArray<SourceSettings> => [{ ...s, pages: [first, ...remaining.slice(1)] }],
+      });
     }) };
   },
   watched: (p) => ({
@@ -44,6 +52,6 @@ export const confluencePageKind: ISourceKind = {
   }),
   lines: ({ place, line }) => (place.kind !== 'confluence' ? [] : [
     line({ depth: 0, name: `Confluence at ${place.site}`, state: place }),
-    ...place.pages.map((page) => line({ depth: 1, name: page.title ?? 'a page', state: page })),
+    ...place.pages.map((page) => line({ depth: 1, name: Option.getOrElse(Option.fromNullOr(page.title), () => 'a page'), state: page })),
   ]),
 };

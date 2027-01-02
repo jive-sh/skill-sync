@@ -5,7 +5,7 @@
  * request, so the agent can only draft.
  */
 import * as acp from '@agentclientprotocol/sdk';
-import { Data, Effect, Option } from 'effect';
+import { Array as EffectArray, Data, Effect, Option } from 'effect';
 import { spawn } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import { version } from '../../../../package.json';
@@ -45,26 +45,39 @@ export interface IAcpClient {
   draft(request: DraftRequest): Effect.fn.Return<string, AgentQuotaExceeded | AgentUnavailable | AgentFailed>;
 }
 
+const isObject = (value: unknown): value is object =>
+  typeof value === 'object' && Option.isSome(Option.fromNullOr(value));
+
 /** When a Quota exceeded error's `data.resetsAt` (RFC 3339) says the limit resets, in Unix seconds. */
-const resetsAtOf = (data: unknown): Option.Option<number> => {
-  const resetsAt = typeof data === 'object' && data !== null && 'resetsAt' in data ? data.resetsAt : undefined;
-  const at = typeof resetsAt === 'string' ? Date.parse(resetsAt) : Number.NaN;
-  return Number.isFinite(at) ? Option.some(at / 1000) : Option.none();
-};
+export const resetsAtOf = (data: unknown): Option.Option<number> =>
+  Option.flatMap(
+    isObject(data) && 'resetsAt' in data ? Option.fromUndefinedOr(data.resetsAt) : Option.none(),
+    (resetsAt) => {
+      const at = typeof resetsAt === 'string' ? Date.parse(resetsAt) : Number.NaN;
+      return Number.isFinite(at) ? Option.some(at / 1000) : Option.none();
+    },
+  );
 
 /** The id of the session's model option, where it offers `model` by that name and has not picked it already. */
-const modelOptionFor = (options: ReadonlyArray<acp.SessionConfigOption> | null | undefined, model: string): Option.Option<string> => {
-  const option = (options ?? []).find((o) => o.category === 'model' && o.type === 'select');
-  if (option === undefined || option.type !== 'select' || option.currentValue === model) return Option.none();
-  const values = option.options.flatMap((entry) => ('group' in entry ? entry.options : [entry])).map((entry) => entry.value);
-  return values.includes(model) ? Option.some(option.id) : Option.none();
-};
+export const modelOptionFor = (options: Option.Option<ReadonlyArray<acp.SessionConfigOption>>, model: string): Option.Option<string> =>
+  Option.flatMap(
+    Option.flatMap(options, (list) => EffectArray.findFirst(list, (o) => o.category === 'model' && o.type === 'select')),
+    (option) => {
+      if (option.type !== 'select' || option.currentValue === model) return Option.none();
+      const values = option.options.flatMap((entry) => ('group' in entry ? entry.options : [entry])).map((entry) => entry.value);
+      return values.includes(model) ? Option.some(option.id) : Option.none();
+    },
+  );
 
 /** A permission request refused: by the agent's own reject option where it offers one, else as the turn's cancelled outcome. */
-const refused = (request: acp.RequestPermissionRequest): acp.RequestPermissionResponse => {
-  const reject = request.options.find((option) => option.kind === 'reject_once' || option.kind === 'reject_always');
-  return { outcome: reject === undefined ? { outcome: 'cancelled' } : { outcome: 'selected', optionId: reject.optionId } };
-};
+export const refused = (request: acp.RequestPermissionRequest): acp.RequestPermissionResponse =>
+  Option.match(
+    EffectArray.findFirst(request.options, (option) => option.kind === 'reject_once' || option.kind === 'reject_always'),
+    {
+      onNone: (): acp.RequestPermissionResponse => ({ outcome: { outcome: 'cancelled' } }),
+      onSome: (reject): acp.RequestPermissionResponse => ({ outcome: { outcome: 'selected', optionId: reject.optionId } }),
+    },
+  );
 
 /** Copies each message onto `record` as it crosses `stream`, in both directions. */
 const recorded = (stream: acp.Stream, record: (...entry: Parameters<DraftRequest['record']>) => Promise<void>): acp.Stream => {
@@ -104,7 +117,8 @@ const runTurn = async (request: DraftRequest, signal: AbortSignal): Promise<stri
       throw e;
     }
   };
-  const kill = () => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); };
+  const isRunning = () => Option.isNone(Option.fromNullOr(child.exitCode)) && Option.isNone(Option.fromNullOr(child.signalCode));
+  const kill = () => { if (isRunning()) child.kill('SIGKILL'); };
   const timer = setTimeout(() => { timedOut = true; kill(); }, request.timeoutMs);
   signal.addEventListener('abort', kill);
   try {
@@ -119,13 +133,20 @@ const runTurn = async (request: DraftRequest, signal: AbortSignal): Promise<stri
           throw new AgentFailed({ reason: `the agent speaks ACP version ${answer.protocolVersion}, not ${acp.PROTOCOL_VERSION}` });
         }
         initialized = true;
-        const takesSystemPrompt = answer.agentCapabilities?.sessionCapabilities?.systemPrompt !== undefined
-          && answer.agentCapabilities.sessionCapabilities.systemPrompt !== null;
+        const takesSystemPrompt = Option.isSome(
+          Option.flatMap(
+            Option.fromNullishOr(answer.agentCapabilities),
+            (caps) => Option.flatMap(
+              Option.fromNullishOr(caps.sessionCapabilities),
+              (sessionCaps) => Option.fromNullishOr(sessionCaps.systemPrompt),
+            ),
+          ),
+        );
         return await ctx.buildSession({
           cwd: request.cwd, mcpServers: [],
           ...(takesSystemPrompt ? { systemPrompt: { mode: 'append', content: [{ type: 'text', text: request.instructions }] } } : {}),
         }).withSession(async (session) => {
-          const maybeModelOption = modelOptionFor(session.newSessionResponse.configOptions, request.model);
+          const maybeModelOption = modelOptionFor(Option.fromNullishOr(session.newSessionResponse.configOptions), request.model);
           if (Option.isSome(maybeModelOption)) {
             await ctx.request(acp.methods.agent.session.setConfigOption, { sessionId: session.sessionId, configId: maybeModelOption.value, value: request.model });
           }
@@ -157,7 +178,7 @@ const runTurn = async (request: DraftRequest, signal: AbortSignal): Promise<stri
     clearTimeout(timer);
     signal.removeEventListener('abort', kill);
     child.stdin.end();
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    if (isRunning()) child.kill('SIGTERM');
     const grace = setTimeout(kill, EXIT_GRACE_MS);
     await exited;
     clearTimeout(grace);

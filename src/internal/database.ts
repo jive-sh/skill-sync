@@ -4,7 +4,7 @@
  * `*-migrations.ts` file.
  */
 import { SqliteClient, SqliteMigrator } from '@effect/sql-sqlite-bun';
-import { Context, Effect, Layer, Scheduler, Stream, type Scope } from 'effect';
+import { Context, Effect, Layer, Predicate, Scheduler, Stream, type Scope } from 'effect';
 import { SqlClient, type SqlError } from 'effect/sql';
 import { Executor } from 'effect-qb/sqlite';
 
@@ -52,8 +52,10 @@ export const openToRead = (filename: string): Effect.Effect<Database, SqlError.S
 
 /** A database failure's own words, which name the statement's cause ("database is locked"), not only that one failed. */
 export const databaseFailure = (error: unknown): string => {
-  if (typeof error !== 'object' || error === null) return String(error);
-  if ('reason' in error && typeof error.reason === 'object' && error.reason !== null && 'cause' in error.reason) return databaseFailure(error.reason.cause);
-  if ('cause' in error && typeof error.cause === 'object' && error.cause !== null) return databaseFailure(error.cause);
-  return 'message' in error ? String(error.message) : String(error);
+  if (!Predicate.isObject(error)) return String(error);
+  const reason = error['reason'];
+  if ('reason' in error && Predicate.isObject(reason) && 'cause' in reason) return databaseFailure(reason['cause']);
+  const cause = error['cause'];
+  if ('cause' in error && Predicate.isObject(cause)) return databaseFailure(cause);
+  return 'message' in error ? String(error['message']) : String(error);
 };

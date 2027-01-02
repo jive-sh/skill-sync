@@ -3,7 +3,7 @@
  * and drops the other), and the intake read across every copy of the skill on a machine.
  */
 import { afterAll, expect, spyOn, test } from 'bun:test';
-import { Effect, Option, Result } from 'effect';
+import { Array as EffectArray, Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeIntake } from '../feedback/intake';
@@ -57,12 +57,12 @@ test('sections hold only the synced skills, never another skill in the same fold
   const skills = skillsFolder('unsynced', new Date());
   fs.mkdirSync(path.join(skills, 'workplace-skill'), { recursive: true });
   fs.writeFileSync(path.join(skills, 'workplace-skill', 'SKILL.md'), '---\nname: workplace-skill\n---\n\n## Its own rule\n- x\n');
-  const read = (names: ReadonlySet<string> | null) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(() => files.sections())).pipe(
-    Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => names, syncedSkills: listed(new Date(), 'fox') })),
+  const read = (names: Option.Option<ReadonlySet<string>>) => Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(() => files.sections())).pipe(
+    Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => Option.getOrNull(names), syncedSkills: listed(new Date(), 'fox') })),
   )));
-  const synced = await read(new Set(['jive']));
+  const synced = await read(Option.some(new Set(['jive'])));
   expect(Result.isSuccess(synced) && synced.success.map((s) => s.skill)).toEqual(['jive']);
-  const unknown = await read(null);
+  const unknown = await read(Option.none());
   expect(Result.isFailure(unknown) && unknown.failure.reason).toContain('the synced list is not known yet');
 });
 
@@ -186,7 +186,7 @@ test("a section that points to another skill's section for a rule names that sec
     ...sectionsOf('senior-swe', '## 1. Do what was asked\n### Communicating precisely\nReply shape, length, links and **Blocked on you**: `agentic-collaboration` section 2. Engineering writing adds:\n- Plain names.\n## 2. Decide and act\n- Rule 2 of `senior-swe` section 1 is its own.\n'),
     ...sectionsOf('agentic-collaboration', '## 2. Replies\nHow replies read.\n### Blocked on you\n- Number each item.\n## 20. Other\n- Not section 2.\n## 3. Proof\n- Prove claims.\n'),
   ];
-  const at = (label: string) => sections.find((s) => s.label === label)!;
+  const at = (label: string) => Option.getOrThrow(EffectArray.findFirst(sections, (s) => s.label === label));
   expect(pointedSections(at('senior-swe § 1. Do what was asked › Communicating precisely'), sections).map((s) => s.label))
     .toEqual(['agentic-collaboration § 2. Replies', 'agentic-collaboration § 2. Replies › Blocked on you']);
   // A pointer to its own skill is not followed: Classify already chose among that skill's sections.
@@ -227,4 +227,37 @@ test('a rule moved to another skill in the same change is not removed, a rule a 
   expect(Result.isSuccess(deleted) && sentencesRemovedBy({ texts, change: deleted.success })).toEqual([{ skill: 'c', sentence: 'Keep every requirement he stated' }]);
   expect(Result.isFailure(applyChange({ ...base, deletedSkills: ['c'], edits: [{ skill: 'c', find: '## C', replace: '## D' }] }))).toBe(true);
   expect(Result.isFailure(applyChange({ ...base, deletedSkills: ['agentic-collaboration'], texts: new Map([...texts, ['agentic-collaboration', 'x']]), edits: [] }))).toBe(true);
+});
+
+test('intake rejects empty text, empty slugs, and missing item reads', async () => {
+  const own = path.join(root, 'intake-validation');
+  const intake = makeIntake({ intake: own, intakes: [own], installed: path.join(root, 'installed-validation') });
+  const arrived = new Date('2026-11-17T04:00:00Z');
+  const emptyText = await Effect.runPromise(Effect.flip(intake.add({ arrived, slug: 'valid', text: '   ' })));
+  expect(emptyText.message).toContain('the feedback is empty');
+  const emptySlug = await Effect.runPromise(Effect.flip(intake.add({ arrived, slug: '---', text: 'words' })));
+  expect(emptySlug.message).toContain('an item needs a few words naming it');
+  const missing = await Effect.runPromise(Effect.flip(intake.text('2026-11-17T04-00-00-missing')));
+  expect(missing.message).toContain('no intake holds 2026-11-17T04-00-00-missing');
+});
+
+test('an install without optional example or eval case writes only the edited skill and history', async () => {
+  const pulledAt = new Date(Date.now() - 120_000);
+  const skills = skillsFolder('no-optional-files', pulledAt);
+  const result = await Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(function* () {
+    return yield* files.install({
+      primary: 'jive',
+      edited: [{ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- without optional files\n` }],
+      created: [],
+      deleted: [],
+      examples: [],
+      history: '## Without optional files',
+      maybeExample: Option.none(),
+      maybeEvalCase: Option.none(),
+    });
+  })).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => new Set(fs.readdirSync(skills)), syncedSkills: listed(pulledAt, 'rose'), pullWait: NO_WAIT })))));
+  expect(Result.isSuccess(result)).toBe(true);
+  if (Result.isSuccess(result)) {
+    expect(result.success.files).toEqual([path.join(skills, 'jive', 'SKILL.md'), path.join(skills, 'jive', 'history.md')]);
+  }
 });

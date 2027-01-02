@@ -1,4 +1,5 @@
 /** A Slack Web API fixture. Channel history is newest first, replies are paginated oldest first and require the user token. */
+import { Option } from 'effect';
 import { FakeService } from '../fakes/fake-fetch.test';
 import type { Message } from './api';
 
@@ -40,9 +41,9 @@ export class FakeSlack extends FakeService {
   }
 
   reactors(input: { ts: string; name: string }) {
-    const byName = this.reactions.get(input.ts) ?? new Map<string, Set<string>>();
+    const byName = Option.getOrElse(Option.fromUndefinedOr(this.reactions.get(input.ts)), () => new Map<string, Set<string>>());
     this.reactions.set(input.ts, byName);
-    const users = byName.get(input.name) ?? new Set<string>();
+    const users = Option.getOrElse(Option.fromUndefinedOr(byName.get(input.name)), () => new Set<string>());
     byName.set(input.name, users);
     return users;
   }
@@ -51,10 +52,10 @@ export class FakeSlack extends FakeService {
     const url = new URL(request.url);
     const method = url.pathname.slice('/api/'.length);
     const query = url.searchParams;
-    const user = request.headers.get('authorization')?.startsWith('Bearer xoxp-') === true;
+    const user = Option.exists(Option.fromNullOr(request.headers.get('authorization')), (auth) => auth.startsWith('Bearer xoxp-'));
     if (method === 'auth.test') return Response.json({ ok: true, url: 'https://workspace.slack.com/',
       ...(user ? { user: 'reader', user_id: 'UREADER', team_id: this.readerTeam } : { user: 'watch', user_id: 'UAGENT', team_id: 'TONE', bot_id: 'BAGENT' }) },
-      user ? { headers: { 'x-oauth-scopes': this.readerScopes.join(',') } } : undefined);
+      user ? { headers: { 'x-oauth-scopes': this.readerScopes.join(',') } } : {});
     if (method === 'chat.delete') return this.remove({ user, ts: (await request.json() as { ts: string }).ts });
     if (user !== (method === 'conversations.replies')) return error('not_allowed_token_type');
     if (method === 'bots.info') return query.get('bot') === 'BAGENT'
@@ -87,15 +88,17 @@ export class FakeSlack extends FakeService {
       return Response.json({ ok: true, ts, channel: CHANNEL });
     }
     if (method === 'users.info') {
-      const id = query.get('user')!;
-      const bot = this.agents.get(id);
+      const id = Option.getOrThrow(Option.fromNullOr(query.get('user')));
+      const bot = Option.fromUndefinedOr(this.agents.get(id));
       return Response.json({ ok: true, user: { id, team_id: 'TONE',
-        is_bot: id === 'UROBOT' || bot !== undefined, is_admin: id === 'UREADER' && this.readerIsAdmin, ...(bot === undefined ? {} : { profile: { bot_id: bot } }),
+        is_bot: id === 'UROBOT' || Option.isSome(bot), is_admin: id === 'UREADER' && this.readerIsAdmin,
+        ...Option.match(bot, { onNone: () => ({}), onSome: (bot_id) => ({ profile: { bot_id } }) }),
       } });
     }
     if (method === 'reactions.get') {
-      const reactions = [...(this.reactions.get(query.get('timestamp')!) ?? [])].map(([name, users]) => ({ name, users: [...users], count: users.size }));
-      const message = this.messages.find(m => m.ts === query.get('timestamp'));
+      const timestamp = Option.getOrThrow(Option.fromNullOr(query.get('timestamp')));
+      const reactions = [...Option.getOrElse(Option.fromUndefinedOr(this.reactions.get(timestamp)), () => [])].map(([name, users]) => ({ name, users: [...users], count: users.size }));
+      const message = this.messages.find(m => m.ts === timestamp);
       return message ? Response.json({ ok: true, message: { ...message, reactions } }) : error('message_not_found');
     }
     if (method === 'reactions.add' || method === 'reactions.remove') {

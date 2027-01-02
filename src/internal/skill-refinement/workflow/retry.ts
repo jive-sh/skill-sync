@@ -1,3 +1,4 @@
+import { Array as EffectArray, Option, String as EffectString } from 'effect';
 import { isUsageLimit, resetAfter } from '../../writer/limit';
 
 /**
@@ -26,11 +27,11 @@ export const RETRY_AFTER_SECONDS = 60 * 60;
  * it states (an hour on when it states none), any other failure of Jev or of the generative model an hour on; none for any
  * other outcome, which waits for its inputs to change. Pure.
  */
-export const retryAt = (outcome: Outcome): number | null => {
-  if (!outcome.why.startsWith('failed: ')) return null;
-  if (isUsageLimit(outcome.why)) return resetAfter({ message: outcome.why, at: outcome.at }) ?? outcome.at + RETRY_AFTER_SECONDS;
-  if (/\b(JevError|WriterError|OutsideServiceUnavailable)\b/.test(outcome.why)) return outcome.at + RETRY_AFTER_SECONDS;
-  return null;
+export const retryAt = (outcome: Outcome): Option.Option<number> => {
+  if (!outcome.why.startsWith('failed: ')) return Option.none();
+  if (isUsageLimit(outcome.why)) return Option.some(Option.getOrElse(resetAfter({ message: outcome.why, at: outcome.at }), () => outcome.at + RETRY_AFTER_SECONDS));
+  if (/\b(JevError|WriterError|OutsideServiceUnavailable)\b/.test(outcome.why)) return Option.some(outcome.at + RETRY_AFTER_SECONDS);
+  return Option.none();
 };
 
 /**
@@ -39,16 +40,22 @@ export const retryAt = (outcome: Outcome): number | null => {
  * other way records, and keeps, the same inputs and waits for them to change. None for an item never retried. Outcomes
  * oldest first. Pure.
  */
-export const retryInput = (input: { readonly outcomes: ReadonlyArray<Outcome>; readonly now: number; readonly unlocked?: ReadonlyArray<number> }): number | null => {
-  let recorded: number | null = null;
-  let newest: Outcome | null = null;
-  const heldAt = (t: number): number | null => {
-    const due = newest === null ? null : retryAt(newest);
-    return due !== null && (due <= t || input.unlocked?.includes(newest!.at)) ? due : recorded;
-  };
+export const retryInput = (input: { readonly outcomes: ReadonlyArray<Outcome>; readonly now: number; readonly unlocked?: ReadonlyArray<number> }): Option.Option<number> => {
+  const maybeUnlocked = Option.fromUndefinedOr(input.unlocked);
+  let recorded: Option.Option<number> = Option.none();
+  let maybeNewest: Option.Option<Outcome> = Option.none();
+  const heldAt = (t: number): Option.Option<number> => Option.match(maybeNewest, {
+    onNone: () => recorded,
+    onSome: (newest) => {
+      const maybeDue = retryAt(newest);
+      return Option.exists(maybeDue, (due) => due <= t || Option.exists(maybeUnlocked, (times) => times.includes(newest.at)))
+        ? maybeDue
+        : recorded;
+    },
+  });
   for (const outcome of input.outcomes) {
     recorded = heldAt(outcome.at);
-    newest = outcome;
+    maybeNewest = Option.some(outcome);
   }
   return heldAt(input.now);
 };
@@ -59,7 +66,7 @@ export const retryInput = (input: { readonly outcomes: ReadonlyArray<Outcome>; r
  */
 export const writerHeldUntil = (outcome: Outcome): number => {
   if (!isUsageLimit(outcome.why) && !outcome.why.includes('writers unavailable')) return 0;
-  return retryAt(outcome) ?? 0;
+  return Option.getOrElse(retryAt(outcome), () => 0);
 };
 
 /**
@@ -67,8 +74,10 @@ export const writerHeldUntil = (outcome: Outcome): number => {
  * names as the service that refused (`writer` where every subscription did) may be tried now. `writers` are the names of
  * the subscriptions that may.
  */
-export const canRetryWithAlternate = (outcome: Outcome, writers: ReadonlyArray<string> | undefined) => {
-  if (writers === undefined || !isUsageLimit(outcome.why)) return false;
-  const service = /\bservice[=:]\s*["']?([^\s"',]+)/.exec(outcome.why)?.[1];
-  return service !== undefined && writers.some(writer => writer !== service);
+export const canRetryWithAlternate = (outcome: Outcome, maybeWriters: Option.Option<ReadonlyArray<string>>): boolean => {
+  if (Option.isNone(maybeWriters) || !isUsageLimit(outcome.why)) return false;
+  const maybeService = EffectString.match(outcome.why, /\bservice[=:]\s*["']?([^\s"',]+)/).pipe(
+    Option.flatMap((match) => EffectArray.get(match, 1)),
+  );
+  return Option.exists(maybeService, (service) => maybeWriters.value.some((writer) => writer !== service));
 };

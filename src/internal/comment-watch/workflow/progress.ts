@@ -14,7 +14,7 @@
 import { DELIVER_WORKFLOW, POST_WORKFLOW, PROGRESS_WORKFLOW } from './names';
 import { activity, enqueue, timer } from '../../workflow-activity';
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Result, Schema } from 'effect';
 import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
 import type { ICommentSource } from '../source/interface';
 import type { ICommentStore } from '../store/interface';
@@ -57,8 +57,9 @@ export const defineProgress = (deps: {
   });
 
   const pick = (run: string) => Effect.gen(function* () {
-    const head = (yield* queueNow({ workflow: PROGRESS_WORKFLOW, run }))[0]?.ref.item;
-    if (head === undefined) return Option.none();
+    const maybeHead = Option.flatMap(EffectArray.head(yield* queueNow({ workflow: PROGRESS_WORKFLOW, run })), (entry) => Option.fromNullishOr(entry.ref.item));
+    if (Option.isNone(maybeHead)) return Option.none();
+    const head = maybeHead.value;
     const due = yield* store.progress.due({ key: head, now: now() });
     return Option.map(due, (d) => ({ key: head, due: d.due }));
   });
@@ -68,10 +69,12 @@ export const defineProgress = (deps: {
     const found = yield* store.event(key);
     if (Option.isNone(found)) return Option.some(`${key} is no comment this machine was told of`);
     const event = found.value;
-    const source = deps.sources.find((s) => s.id === event.source);
-    if (source === undefined) return Option.some(`this machine no longer watches ${event.url}`);
-    if (source.authorize === undefined) return Option.none();
-    const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(event)));
+    const maybeSource = EffectArray.findFirst(deps.sources, (s) => s.id === event.source);
+    if (Option.isNone(maybeSource)) return Option.some(`this machine no longer watches ${event.url}`);
+    const source = maybeSource.value;
+    const maybeAuthorize = source.authorize;
+    if (Option.isNone(maybeAuthorize)) return Option.none();
+    const allowed = yield* Effect.result(Effect.gen(() => maybeAuthorize.value.call(source, event)));
     if (Result.isSuccess(allowed)) return Option.none();
     // One the service refuses is never asked again; one it cannot answer now is, from this step.
     if (allowed.failure._tag === 'Refused') return Option.some(allowed.failure.plain);
@@ -110,7 +113,10 @@ export const defineProgress = (deps: {
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'plans due a check-in', items: yield* store.progress.pending(now()) }], waits: [] };
     }), () => ({ lines: [], waits: [] })),
-    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: true }]),
+    outcomes: (o) => Option.match(Option.fromNullOr(o.item), {
+      onNone: () => [],
+      onSome: (subject) => [{ subject, outcome: o.outcome, finished: true }],
+    }),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'a plan is due its hourly check-in' },
       { from: PICK.name, to: RUN_ENDS, when: 'nothing due' },
@@ -125,7 +131,7 @@ export const defineProgress = (deps: {
   const layer = workflow.toLayer((payload) => Effect.gen(function* () {
     const { run } = payload as { readonly run: string };
     const picked = yield* PICK.run(pick(run));
-    if (Option.isNone(picked)) return { item: null, outcome: 'nothing due' };
+    if (Option.isNone(picked)) return { item: Option.getOrNull(Option.none<string>()), outcome: 'nothing due' };
     const { key, due } = picked.value;
     const rest = () => Effect.sync(() => deps.rests(key));
     const outcome = due === 'ask' ? yield* Effect.tapCause(ASK.run(ask(key)), rest) : yield* Effect.tapCause(FALL_BACK.run(fallBack(key)), rest);

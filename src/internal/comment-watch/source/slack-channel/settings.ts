@@ -1,6 +1,9 @@
-import { Option, Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
 import { CHANNEL, ChannelId } from '../../../slack/app';
 import type { SourceSettings } from '../../settings';
+
+const captureAt = (match: RegExpExecArray, index: number): Option.Option<string> =>
+  Option.flatMap(EffectArray.get(match, index), Option.fromUndefinedOr);
 
 export const SlackChannelSettings = Schema.Struct({
   id: Schema.optionalKey(Schema.NonEmptyString),
@@ -20,14 +23,24 @@ export const SlackChannelWatchChange = Schema.Union([
 export const slackChannelOfLink = (link: string): Option.Option<string> => {
   const text = link.trim();
   if (CHANNEL.test(text)) return Option.some(text);
-  const url = URL.parse(text);
-  if (url === null || url.protocol !== 'https:' || url.port || url.username || url.password) return Option.none();
-  if (url.hostname === 'slack.com' && url.pathname === '/app_redirect') {
-    const id = url.searchParams.get('channel');
-    return id && CHANNEL.test(id) ? Option.some(id) : Option.none();
-  }
-  const id = url.hostname === 'app.slack.com' && url.pathname.startsWith('/client/')
-    ? /^\/client\/T[A-Z0-9]+\/([^/]+)(?:\/.*)?$/.exec(url.pathname)?.[1]
-    : /^[a-z0-9-]+\.slack\.com$/.test(url.hostname) ? /^\/archives\/([^/]+)(?:\/p\d+)?\/?$/.exec(url.pathname)?.[1] : undefined;
-  return id !== undefined && CHANNEL.test(id) ? Option.some(id) : Option.none();
+  return Option.flatMap(
+    Option.filter(
+      Option.fromNullOr(URL.parse(text)),
+      (url) => url.protocol === 'https:' && !url.port && !url.username && !url.password,
+    ),
+    (url) => {
+      if (url.hostname === 'slack.com' && url.pathname === '/app_redirect') {
+        return Option.filter(Option.fromNullOr(url.searchParams.get('channel')), (id) => CHANNEL.test(id));
+      }
+      const maybeMatch = url.hostname === 'app.slack.com' && url.pathname.startsWith('/client/')
+        ? Option.fromNullOr(/^\/client\/T[A-Z0-9]+\/([^/]+)(?:\/.*)?$/.exec(url.pathname))
+        : /^[a-z0-9-]+\.slack\.com$/.test(url.hostname)
+          ? Option.fromNullOr(/^\/archives\/([^/]+)(?:\/p\d+)?\/?$/.exec(url.pathname))
+          : Option.none<RegExpExecArray>();
+      return Option.filter(
+        Option.flatMap(maybeMatch, (match) => captureAt(match, 1)),
+        (id) => CHANNEL.test(id),
+      );
+    },
+  );
 };

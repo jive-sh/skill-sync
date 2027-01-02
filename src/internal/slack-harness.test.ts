@@ -2,7 +2,7 @@ import { afterEach, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { COMMAND_GUIDE } from './harness-commands/syntax';
 import { SlackApi } from './slack/api';
 import { saveSlackTokens } from './slack/credentials';
@@ -12,13 +12,18 @@ import { runSlackHarness, type SlackHarnessSettings } from './slack-harness';
 
 const run = <A, E>(fn: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(fn));
 const settings = { kind: 'slack', channel: CHANNEL, botUser: 'UCLAUDE' } as const;
-let home: string | undefined;
+let home: Option.Option<string> = Option.none();
 afterEach(() => {
-  if (home) rmSync(home, { recursive: true, force: true });
-  home = undefined;
+  Option.map(home, (dir) => rmSync(dir, { recursive: true, force: true }));
+  home = Option.none();
+});
+const ensureHome = () => Option.getOrElse(home, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'slack-harness-'));
+  home = Option.some(dir);
+  return dir;
 });
 const args = (requestId: string, target: SlackHarnessSettings = settings) => ({
-  home: home ??= mkdtempSync(join(tmpdir(), 'slack-harness-')), settings: target, requestId, prompt: 'Explain <@UOTHER> and <!channel>.',
+  home: ensureHome(), settings: target, requestId, prompt: 'Explain <@UOTHER> and <!channel>.',
   signal: new AbortController().signal,
 });
 
@@ -35,9 +40,9 @@ function setup() {
   const options = { api, pollMs: 5, timeoutMs: 2000 };
   const posted = async (index: number) => {
     for (let n = 0; n < 200 && !slack.posts[index]; n++) await Bun.sleep(5);
-    const msg = slack.posts[index]!;
-    const marker = msg.text.split('\n').at(-1)!;
-    const ts = slack.messages.find(m => m.text === msg.text)!.ts;
+    const msg = Option.getOrThrow(EffectArray.get(slack.posts, index));
+    const marker = Option.getOrThrow(EffectArray.last(msg.text.split('\n')));
+    const ts = Option.getOrThrow(EffectArray.findFirst(slack.messages, m => m.text === msg.text)).ts;
     expect(marker).toMatch(/^FINAL-[a-f0-9]{24}$/);
     return { marker, ts };
   };
@@ -51,17 +56,18 @@ test('the destination root and first reply survive a lost response, pagination a
   const lose = () => slack.faults.push({ on: req => req.url.endsWith('/api/chat.postMessage'), does: 'lost' });
   lose();
   await expect(run(() => api.postOnce(root))).rejects.toBeDefined();
-  expect(slack.posts[0]!.text).toBe('<@UOWNER> PR <https://github.com/company/repo/pull/42|PR 42: &lt;@UID&gt; – &lt;!here&gt;>');
-  const original = slack.messages[0]!.ts;
-  for (let i = 0; i < 4; i++) slack.say({ text: 'copy', blocks: slack.posts[0]!.blocks });
+  const firstPost = Option.getOrThrow(EffectArray.head(slack.posts));
+  expect(firstPost.text).toBe('<@UOWNER> PR <https://github.com/company/repo/pull/42|PR 42: &lt;@UID&gt; – &lt;!here&gt;>');
+  const original = Option.getOrThrow(EffectArray.head(slack.messages)).ts;
+  for (let i = 0; i < 4; i++) slack.say({ text: 'copy', blocks: firstPost.blocks });
   expect(await run(() => api.postOnce(root))).toBe(original);
   const reply = { channel: CHANNEL, root: original, requestId: 'brief:42', text: 'Here are the details.' };
   lose();
   await expect(run(() => api.postOnce(reply))).rejects.toBeDefined();
-  expect(await run(() => api.postOnce(reply))).toBe(slack.messages.at(-1)!.ts);
+  expect(await run(() => api.postOnce(reply))).toBe(Option.getOrThrow(EffectArray.last(slack.messages)).ts);
   expect(slack.posts).toHaveLength(2);
-  expect(slack.posts[0]!.thread_ts).toBeUndefined();
-  expect(slack.posts[1]!.thread_ts).toBe(original);
+  expect(Option.isNone(Option.fromUndefinedOr(firstPost.thread_ts))).toBe(true);
+  expect(Option.getOrThrow(EffectArray.get(slack.posts, 1)).thread_ts).toBe(original);
 });
 
 test('a new work thread accepts only its designated bot and marked final reply, then resumes without reposting', async () => {
@@ -69,9 +75,10 @@ test('a new work thread accepts only its designated bot and marked final reply, 
   bot();
   const answer = runSlackHarness(args('first'), options);
   const { marker, ts } = await posted(0);
-  expect(slack.posts[0]!.text).toStartWith('<@UCLAUDE> Explain &lt;@UOTHER&gt; and &lt;!channel&gt;.');
+  const firstPost = Option.getOrThrow(EffectArray.head(slack.posts));
+  expect(firstPost.text).toStartWith('<@UCLAUDE> Explain &lt;@UOTHER&gt; and &lt;!channel&gt;.');
   // The commands are the harness's own words, so Slack shows their syntax escaped.
-  expect(slack.posts[0]!.text).toContain(COMMAND_GUIDE.replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
+  expect(firstPost.text).toContain(COMMAND_GUIDE.replaceAll('<', '&lt;').replaceAll('>', '&gt;'));
   const reply = { user: 'UCLAUDE', bot_id: 'BCLAUDE', thread_ts: ts, text: marker + '\nwrong' };
   slack.say({ ...reply, user: 'UOTHER' });
   slack.say({ ...reply, bot_id: 'BANOTHER' });
@@ -158,13 +165,14 @@ test.each(['fresh', 'fixed'])('a lost %s send survives stale history, client res
   bot();
   await expect(runSlackHarness(input, options)).rejects.toBeDefined();
   const { marker, ts } = await posted(0);
-  const sent = slack.messages.pop()!;
+  const sent = Option.getOrThrow(Option.fromUndefinedOr(slack.messages.pop()));
   bot();
   await expect(runSlackHarness(input, options)).rejects.toThrow('not confirmed');
   expect(slack.posts).toHaveLength(1);
   slack.messages.push(sent);
-  for (let i = 0; i < 4; i++) slack.say({ text: 'copy', blocks: sent.blocks!, ...(target.threadTs ? { thread_ts: target.threadTs } : {}) });
-  slack.say({ user: 'UCLAUDE', thread_ts: target.threadTs ?? ts, text: marker + '\nRecovered' });
+  const sentBlocks = Option.getOrThrow(Option.fromUndefinedOr(sent.blocks));
+  for (let i = 0; i < 4; i++) slack.say({ text: 'copy', blocks: sentBlocks, ...(target.threadTs ? { thread_ts: target.threadTs } : {}) });
+  slack.say({ user: 'UCLAUDE', thread_ts: Option.getOrElse(Option.fromUndefinedOr(target.threadTs), () => ts), text: marker + '\nRecovered' });
   let clock = 0;
   const api = new SlackApi({ client: slack.client(), tokens, now: () => clock += 5000 });
   bot();
@@ -220,9 +228,13 @@ test('a queued caller can time out without later posting in the fixed thread', a
   expect(slack.posts).toHaveLength(1);
 });
 
-test('invalid channel, self, unauthorized workspace and non-member channels fail before posting', async () => {
+test('invalid channel, threadTs, request, self, unauthorized workspace and non-member channels fail before posting', async () => {
   const { slack, options, bot } = setup();
   await expect(runSlackHarness(args('1', { ...settings, channel: 'D123' }), options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness(args('1b', { ...settings, threadTs: 'not-a-ts' }), options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness(args('1c', { ...settings, threadTs: '' }), options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness({ ...args('1d'), requestId: '   ' }, options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness({ ...args('1e'), prompt: '   ' }, options)).rejects.toThrow('Invalid');
   bot('UAGENT');
   await expect(runSlackHarness(args('2', { ...settings, botUser: 'UAGENT' }), options)).rejects.toBeDefined();
   bot('UCLAUDE', 'TOTHER');
@@ -231,6 +243,31 @@ test('invalid channel, self, unauthorized workspace and non-member channels fail
   slack.channel.is_member = false;
   await expect(runSlackHarness(args('4'), options)).rejects.toBeDefined();
   expect(slack.posts).toHaveLength(0);
+});
+
+test('recovery handles unmatched final history pages and detects stalled history pagination', async () => {
+  const { slack, bot, options } = setup();
+  const input = args('stalled-history');
+  slack.faults.push({ on: req => req.url.endsWith('/api/chat.postMessage'), does: 'lost' });
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toBeDefined();
+  slack.messages.length = 0;
+  slack.faults.push({
+    on: req => req.url.includes('/api/conversations.history'),
+    does: { answer: () => Response.json({ ok: true, messages: [{ ts: '2000000001.000012', user: 'UPERSON', text: 'other' }], has_more: false }) },
+  });
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toThrow('not confirmed');
+  slack.faults.push({
+    on: req => req.url.includes('/api/conversations.history'),
+    does: { answer: () => Response.json({ ok: true, messages: [{ ts: '2000000001.000012', user: 'UPERSON', text: 'other' }], has_more: true }) },
+  });
+  slack.faults.push({
+    on: req => req.url.includes('/api/conversations.history'),
+    does: { answer: () => Response.json({ ok: true, messages: [{ ts: '2000000001.000012', user: 'UPERSON', text: 'other' }], has_more: false }) },
+  });
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toThrow('Slack history did not advance');
 });
 
 test('Claude Tag preserves the marker line only in its rich text and appends session controls', async () => {

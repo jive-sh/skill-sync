@@ -1,5 +1,5 @@
 /** Which submission each request ID was first used for, kept beside the platform's records. */
-import { Data, Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Data, Effect, Option, pipe } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import { databaseFailure, openDatabase } from './database';
 import { workflowEventBindingsMigrations } from './workflow-event-bindings-migrations';
@@ -26,15 +26,16 @@ const bindings = Table.make('workflow_event_bindings', {
 export const bindEvent = (records: string, { request, fingerprint }: EventBinding): Effect.Effect<Option.Option<number>, EventNotBound> => pipe(
   openDatabase({ filename: records, migrations: workflowEventBindingsMigrations, migrationsTable: 'workflow_event_bindings_migrations' }),
   Effect.flatMap(({ execute, transaction }) => transaction(Effect.gen(function* () {
-    const [bound] = yield* execute(pipe(
+    const rows = yield* execute(pipe(
       Query.select({ fingerprint: bindings.fingerprint, arrived: bindings.arrived }), Query.from(bindings), Query.where(Query.eq(bindings.request, request)),
     ));
-    if (bound === undefined) {
+    const maybeBound = EffectArray.head(rows);
+    if (Option.isNone(maybeBound)) {
       const arrived = Date.now();
       yield* execute(Query.insert(bindings, { request, fingerprint, arrived }));
       return Option.some(arrived);
     }
-    return bound.fingerprint === fingerprint ? Option.some(bound.arrived) : Option.none();
+    return maybeBound.value.fingerprint === fingerprint ? Option.some(maybeBound.value.arrived) : Option.none();
   }))),
   Effect.scoped,
   Effect.mapError((e) => new EventNotBound({ reason: `the event could not be bound to its request: ${databaseFailure(e)}` })),

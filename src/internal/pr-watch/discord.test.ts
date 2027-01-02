@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -38,7 +39,7 @@ test('only this bot can supply a PR root, and only the configured reviewer can b
     content: '<@' + ALEX.id + '> ' + text, allowed_mentions: { parse: [], users: [ALEX.id] },
     nonce: expect.stringMatching(/^[a-f0-9]{24}$/), enforce_nonce: true,
   } });
-  expect(discord.channels.get(thread)!.channel.parent_id).toBe(CHANNEL.id);
+  expect(Option.getOrThrow(Option.fromUndefinedOr(discord.channels.get(thread))).channel.parent_id).toBe(CHANNEL.id);
 });
 
 test('recover after either root or thread creation even after a rename and multiple pages', async () => {
@@ -50,7 +51,7 @@ test('recover after either root or thread creation even after a rename and multi
   discord.channels.delete(thread);
   expect(await openDiscord(retry, { api })).toBe(thread);
   expect(discord.posted).toHaveLength(1);
-  expect(discord.posted[0]!.body).toMatchObject({ allowed_mentions: { parse: [] } });
+  expect(Option.getOrThrow(EffectArray.head(discord.posted)).body).toMatchObject({ allowed_mentions: { parse: [] } });
 });
 
 test('resume a multipart brief once, ignoring copies from a person or a different bot', async () => {
@@ -68,11 +69,11 @@ test('resume a multipart brief once, ignoring copies from a person or a differen
   expect(bodies.map(m => m.content)).toEqual([part, part, '@everyone']);
   expect(new Set(bodies.map(m => m.nonce)).size).toBe(3);
   for (const body of bodies) expect(body).toMatchObject({ enforce_nonce: true, allowed_mentions: { parse: [] } });
-  discord.channels.get(thread)!.messages.pop();
+  Option.getOrThrow(Option.fromUndefinedOr(discord.channels.get(thread))).messages.pop();
   await post();
   await post();
   expect(discord.posted).toHaveLength(5);
-  expect(discord.posted.at(-1)!.body).toEqual(bodies[2]);
+  expect(Option.getOrThrow(EffectArray.last(discord.posted)).body).toEqual(bodies[2]);
 });
 
 test('cancelled work and threads outside bot control never receive a brief', async () => {
@@ -81,7 +82,7 @@ test('cancelled work and threads outside bot control never receive a brief', asy
   expect(discord.posted).toHaveLength(0);
   const thread = await openDiscord(input, { api });
   const post = () => publishDiscord({ ...input, thread, brief: 'draft' }, { api });
-  const target = discord.channels.get(thread)!.channel;
+  const target = Option.getOrThrow(Option.fromUndefinedOr(discord.channels.get(thread))).channel;
   target.thread_metadata.locked = true;
   await expect(post()).rejects.toThrow('locked');
   target.thread_metadata.locked = false;

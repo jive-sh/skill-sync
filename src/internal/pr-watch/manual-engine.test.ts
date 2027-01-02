@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,8 +15,9 @@ const rule: Rule = {
 function pull(number: number): Pull {
   return { id: 'P' + number, number, url: 'https://github.com/org/repo/pull/' + number, repository: 'org/repo', head: 'abc', title: 'PR' };
 }
+const NONE = Option.getOrNull(Option.none());
 const cleanup: (() => void | Promise<void>)[] = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-manual-'));
@@ -47,10 +49,10 @@ test('only selected baselines reopen, and published threads survive retries and 
   const watch = await start();
   await watch.poll();
   const url = pull(2).url;
-  expect(await watch.enqueueReviews(rule.id, [url])).toEqual([{ url, thread: null }]);
+  expect(await watch.enqueueReviews(rule.id, [url])).toEqual([{ url, thread: NONE }]);
   await watch.idle();
-  expect((await scans[0]!.sample()).map(row => row.receipt)).toEqual([
-    { thread: null, done: true }, { thread: 'thread-2', done: true }, { thread: null, done: true },
+  expect((await Option.getOrThrow(EffectArray.head(scans)).sample()).map(row => row.receipt)).toEqual([
+    { thread: NONE, done: true }, { thread: 'thread-2', done: true }, { thread: NONE, done: true },
   ]);
   await watch.stop();
   const next = await start({ ...rule, id: 'other', destination: 'alias' });
@@ -80,7 +82,7 @@ test('every URL must match the configured rule’s current canonical review sear
   }
   gh.viewer = async () => 'bob';
   await expect(watch.enqueueReviews(rule.id, [url])).rejects.toThrow('account changed');
-  expect((await scans[0]!.sample())[0]!.receipt).toEqual({ thread: null, done: true });
+  expect(Option.getOrThrow(EffectArray.head(await Option.getOrThrow(EffectArray.head(scans)).sample())).receipt).toEqual({ thread: NONE, done: true });
   expect(calls).toEqual([]);
   await watch.stop();
   const intake = await start({ ...rule, needsTeamReview: false });
@@ -96,7 +98,7 @@ test('a database failure rolls back the entire selection before any delivery sta
     db.exec(`CREATE TRIGGER fail_second BEFORE UPDATE OF done ON jobs
       WHEN EXISTS (SELECT 1 FROM jobs WHERE done=0) BEGIN SELECT RAISE(ABORT, 'batch failure'); END`);
     await expect(watch.enqueueReviews(rule.id, [pull(1).url, pull(2).url])).rejects.toThrow('batch failure');
-    expect((await scans[0]!.sample()).every(row => row.receipt?.done)).toBe(true);
+    expect((await Option.getOrThrow(EffectArray.head(scans)).sample()).every(row => Option.exists(Option.fromNullishOr(row.receipt), r => r.done))).toBe(true);
     expect(calls).toEqual([]);
   } finally { db.close(); }
 });

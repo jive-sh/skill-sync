@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { Option } from "effect";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { name } from "../../../package.json";
+import { formatStartFailure, startCommandFor } from "./impl";
 
 /**
  * `startDaemon` against a fake service manager: a `systemctl` or `launchctl` script, alone on PATH, that keeps the
@@ -94,4 +96,30 @@ test.skipIf(process.platform === "win32").each([
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("startCommandFor builds launchd, systemd, and Task Scheduler commands with Option uid fallback", () => {
+  expect(startCommandFor({ kind: "launchd", unit: "com.jive.daemon" }, Option.some(501))).toEqual({
+    file: "launchctl",
+    args: ["kickstart", "gui/501/com.jive.daemon"],
+  });
+  expect(startCommandFor({ kind: "launchd", unit: "com.jive.daemon" }, Option.none())).toEqual({
+    file: "launchctl",
+    args: ["kickstart", "gui/0/com.jive.daemon"],
+  });
+  expect(startCommandFor({ kind: "systemd", unit: "jive.service" }, Option.some(1000))).toEqual({
+    file: "systemctl",
+    args: ["--user", "start", "jive.service"],
+  });
+  expect(startCommandFor({ kind: "schtasks", unit: "JiveDaemon" }, Option.none())).toEqual({
+    file: "schtasks",
+    args: ["/Run", "/TN", "JiveDaemon"],
+  });
+});
+
+test("formatStartFailure prefers trimmed stderr and falls back to exit status", () => {
+  expect(formatStartFailure("jive.service", { status: 1, stderr: "  failed to start  \n" })).toBe("Could not start jive.service: failed to start");
+  expect(formatStartFailure("jive.service", { status: 2, stderr: "   \n" })).toBe("Could not start jive.service: exit 2");
+  expect(formatStartFailure("jive.service", { status: 3, stderr: Option.getOrNull(Option.none()) })).toBe("Could not start jive.service: exit 3");
+  expect(formatStartFailure("jive.service", { status: Option.getOrNull(Option.none()), stderr: Option.getOrUndefined(Option.none()) })).toBe("Could not start jive.service: exit null");
 });

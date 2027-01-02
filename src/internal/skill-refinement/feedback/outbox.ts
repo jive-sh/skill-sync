@@ -1,4 +1,4 @@
-import { Data, Effect, pipe, Semaphore } from 'effect';
+import { Array as EffectArray, Data, Effect, Option, pipe, Predicate, Semaphore, String as EffectString } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import { databaseFailure, openDatabase, type Database } from '../../database';
 import { outboxMigrations } from './outbox-migrations';
@@ -48,13 +48,22 @@ export const makeFeedbackOutbox = ({ execute, transaction }: Database) => {
   const sending = Semaphore.makeUnsafe(1);
 
   const enqueue = ({ item, text, earlierTries }: FeedbackToSend) => attempt(`Feedback ${item} could not be queued`, transaction(Effect.gen(function* () {
-    const [previous] = yield* execute(pipe(
+    const rows = yield* execute(pipe(
       Query.select({ text: feedback.text, earlierTries: feedback.earlier_tries }), Query.from(feedback), Query.where(Query.eq(feedback.item, item)),
     ));
-    if (previous === undefined) {
-      yield* execute(Query.insert(feedback, { item, text, earlier_tries: earlierTries ?? null }));
-    } else if (previous.text !== text || previous.earlierTries !== (earlierTries ?? null)) {
-      return yield* new OutboxError({ reason: `Feedback ${item} is already queued with different content` });
+    const maybePrevious = EffectArray.head(rows);
+    const maybeEarlierTries = Option.fromUndefinedOr(earlierTries);
+    if (Option.isNone(maybePrevious)) {
+      yield* execute(Query.insert(feedback, { item, text, earlier_tries: Option.getOrNull(maybeEarlierTries) }));
+    } else {
+      const previousEarlier = Option.fromNullOr(maybePrevious.value.earlierTries);
+      const sameEarlierTries = Option.match(previousEarlier, {
+        onNone: () => Option.isNone(maybeEarlierTries),
+        onSome: (prev) => Option.contains(maybeEarlierTries, prev),
+      });
+      if (maybePrevious.value.text !== text || !sameEarlierTries) {
+        return yield* new OutboxError({ reason: `Feedback ${item} is already queued with different content` });
+      }
     }
   })));
 
@@ -84,16 +93,19 @@ export const makeFeedbackOutbox = ({ execute, transaction }: Database) => {
 
   /** Sends the oldest item neither acknowledged nor retracted; false when there is none. A failure of `send` is passed on as it came. */
   const deliverNext = (send: (item: FeedbackToSend) => Promise<{ readonly task: string }>): Effect.Effect<boolean, unknown> => sending.withPermit(Effect.gen(function* () {
-    const [row] = yield* attempt('the feedback outbox could not be read', execute(pipe(
+    const rows = yield* attempt('the feedback outbox could not be read', execute(pipe(
       Query.select({ item: feedback.item, text: feedback.text, earlierTries: feedback.earlier_tries }),
       Query.from(feedback), Query.where(Query.and(Query.isNull(feedback.remote_task), Query.isNull(feedback.retracted_at))), Query.orderBy(feedback.item), Query.limit(1),
     )));
-    if (row === undefined) return false;
+    const maybeRow = EffectArray.head(rows);
+    if (Option.isNone(maybeRow)) return false;
+    const row = maybeRow.value;
+    const maybeEarlierTries = Option.fromNullOr(row.earlierTries);
     const { task } = yield* Effect.tryPromise({
-      try: () => send({ item: row.item, text: row.text, ...(row.earlierTries === null ? {} : { earlierTries: row.earlierTries }) }),
+      try: () => send({ item: row.item, text: row.text, ...(Option.isSome(maybeEarlierTries) ? { earlierTries: maybeEarlierTries.value } : {}) }),
       catch: (cause) => cause,
     });
-    if (typeof task !== 'string' || task.length === 0) return yield* new OutboxError({ reason: 'Feedback acknowledgement did not name a task' });
+    if (!Predicate.isString(task) || EffectString.isEmpty(task)) return yield* new OutboxError({ reason: 'Feedback acknowledgement did not name a task' });
     yield* attempt(`the receipt of ${row.item} could not be recorded`, execute(pipe(
       Query.update(feedback, { remote_task: task }), Query.where(Query.and(Query.eq(feedback.item, row.item), Query.isNull(feedback.remote_task))),
     )));
@@ -106,13 +118,19 @@ export const makeFeedbackOutbox = ({ execute, transaction }: Database) => {
    */
   const retract = (input: { readonly item: string; readonly at: number; readonly by: string }): Effect.Effect<OutboxRetraction, OutboxError> =>
     sending.withPermit(attempt(`the retraction of ${input.item} could not be recorded`, transaction(Effect.gen(function* () {
-      const [row] = yield* execute(pipe(
+      const rows = yield* execute(pipe(
         Query.select({ task: feedback.remote_task, at: feedback.retracted_at, by: feedback.retracted_by }),
         Query.from(feedback), Query.where(Query.eq(feedback.item, input.item)),
       ));
-      if (row === undefined) return { kind: 'absent' } as const;
-      if (row.at !== null) return { kind: 'alreadyRetracted', at: row.at, by: row.by ?? 'an unrecorded machine' } as const;
-      if (row.task !== null) return { kind: 'delivered', task: row.task } as const;
+      const maybeRow = EffectArray.head(rows);
+      if (Option.isNone(maybeRow)) return { kind: 'absent' } as const;
+      const row = maybeRow.value;
+      const maybeAt = Option.fromNullOr(row.at);
+      if (Option.isSome(maybeAt)) {
+        return { kind: 'alreadyRetracted', at: maybeAt.value, by: Option.getOrElse(Option.fromNullOr(row.by), () => 'an unrecorded machine') } as const;
+      }
+      const maybeTask = Option.fromNullOr(row.task);
+      if (Option.isSome(maybeTask)) return { kind: 'delivered', task: maybeTask.value } as const;
       yield* execute(pipe(Query.update(feedback, { retracted_at: input.at, retracted_by: input.by }), Query.where(Query.eq(feedback.item, input.item))));
       return { kind: 'withdrawn', at: input.at } as const;
     }))));

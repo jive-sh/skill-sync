@@ -1,6 +1,9 @@
 /** DISCORD CHANNELS IN THE SETTINGS: each watched channel, by its id. */
-import { Option, Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
 import type { SourceSettings } from '../../settings';
+
+const captureAt = (match: RegExpExecArray, index: number): Option.Option<string> =>
+  Option.flatMap(EffectArray.get(match, index), Option.fromUndefinedOr);
 
 /** A Discord id: a snowflake, digits only. */
 export const Snowflake = Schema.String.check(Schema.isPattern(/^\d{1,20}$/));
@@ -26,12 +29,19 @@ export const isDiscordChannel = (s: SourceSettings): s is DiscordChannelSettings
 export const channelOfLink = (link: string): Option.Option<string> => {
   const text = link.trim();
   if (/^\d{1,20}$/.test(text)) return Option.some(text);
-  const url = URL.parse(text);
-  if (url === null || url.protocol !== 'https:' || !/^(?:(?:ptb|canary)\.)?discord(?:app)?\.com$/.test(url.host)) return Option.none();
-  const match = /^\/channels\/(?:@me|\d{1,20})\/(\d{1,20})(?:\/\d{1,20})?\/?$/.exec(url.pathname);
-  return match === null ? Option.none() : Option.some(match[1]!);
+  return Option.flatMap(
+    Option.filter(
+      Option.fromNullOr(URL.parse(text)),
+      (url) => url.protocol === 'https:' && /^(?:(?:ptb|canary)\.)?discord(?:app)?\.com$/.test(url.host),
+    ),
+    (url) =>
+      Option.flatMap(
+        Option.fromNullOr(/^\/channels\/(?:@me|\d{1,20})\/(\d{1,20})(?:\/\d{1,20})?\/?$/.exec(url.pathname)),
+        (match) => captureAt(match, 1),
+      ),
+  );
 };
 
 /** The link that opens a channel, or a message in it; `guild` is none for a direct message. Pure. */
 export const discordLink = (input: { readonly guild: Option.Option<string>; readonly channel: string; readonly message?: string }): string =>
-  `https://discord.com/channels/${Option.getOrElse(input.guild, () => '@me')}/${input.channel}${input.message === undefined ? '' : `/${input.message}`}`;
+  `https://discord.com/channels/${Option.getOrElse(input.guild, () => '@me')}/${input.channel}${Option.match(Option.fromUndefinedOr(input.message), { onNone: () => '', onSome: (message) => `/${message}` })}`;

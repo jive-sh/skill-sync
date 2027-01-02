@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { Effect, Layer, Option, Stream, pipe } from "effect";
+import { Effect, Layer, Option, Stream, String as EffectString, pipe } from "effect";
 import { daemonStatuses } from "jive-abstract-library";
 import { name } from "../../../package.json";
 import { DaemonFailed, requestEvents, type ControlEvent, type ControlRequest } from "../control";
@@ -65,7 +65,7 @@ class DaemonControlImpl implements IDaemonControl {
   *changeWatch(change: WatchChange) {
     const event = yield* finalEvent({ type: "changeWatch", change });
     if (event.type !== "watchChanged") return yield* unexpected(event);
-    return event;
+    return { changed: event.changed, unavailable: Option.fromNullOr(event.unavailable) };
   }
 
   *reply(words: { readonly key: string; readonly text: string }): Effect.fn.Return<Replied, DaemonError> {
@@ -89,20 +89,52 @@ class DaemonControlImpl implements IDaemonControl {
   *startDaemon(): Effect.fn.Return<void> {
     const statuses = yield* pipe(daemonStatuses, Effect.catch(() => Effect.succeed([])));
     const ours = statuses.filter((status) => status.registration.packageName === name && status.executableExists);
+    const uid = Option.map(Option.fromUndefinedOr(process.getuid), (getuid) => getuid());
     for (const { registration } of ours) {
       // A daemon that is still starting has no socket yet either, so this must never stop one: `kickstart` without -k
       // and `start` leave a running or starting daemon alone, where `kickstart -k` and `restart` would kill it.
-      const command: string[] = registration.kind === "launchd"
-        ? ["launchctl", "kickstart", `gui/${process.getuid?.() ?? 0}/${registration.unit}`]
-        : registration.kind === "systemd"
-          ? ["systemctl", "--user", "start", registration.unit]
-          : ["schtasks", "/Run", "/TN", registration.unit];
-      const result = yield* Effect.sync(() => spawnSync(command[0]!, command.slice(1), { stdio: ["ignore", "ignore", "pipe"] }));
+      const command = startCommandFor(registration, uid);
+      const result = yield* Effect.sync(() => spawnSync(command.file, command.args, { stdio: ["ignore", "ignore", "pipe"] }));
       if (result.status !== 0) {
-        yield* Effect.logError(`Could not start ${registration.unit}: ${String(result.stderr ?? "").trim() || `exit ${result.status}`}`);
+        yield* Effect.logError(formatStartFailure(registration.unit, result));
       }
     }
   }
+}
+
+export interface StartCommand {
+  readonly file: string;
+  readonly args: ReadonlyArray<string>;
+}
+
+/** Command that starts one registered daemon without stopping a running or starting instance. */
+export function startCommandFor(
+  registration: { readonly kind: string; readonly unit: string },
+  uid: Option.Option<number>,
+): StartCommand {
+  if (registration.kind === "launchd") {
+    return {
+      file: "launchctl",
+      args: ["kickstart", `gui/${Option.getOrElse(uid, () => 0)}/${registration.unit}`],
+    };
+  }
+  if (registration.kind === "systemd") {
+    return { file: "systemctl", args: ["--user", "start", registration.unit] };
+  }
+  return { file: "schtasks", args: ["/Run", "/TN", registration.unit] };
+}
+
+/** Formats a failed service-manager start attempt using trimmed stderr when present, else the exit status. */
+export function formatStartFailure(
+  unit: string,
+  result: { readonly status: number | null; readonly stderr: string | Uint8Array | null | undefined },
+): string {
+  const stderr = Option.match(Option.fromNullishOr(result.stderr), {
+    onNone: () => "",
+    onSome: (value) => EffectString.trim(String(value)),
+  });
+  const detail = EffectString.isEmpty(stderr) ? `exit ${result.status}` : stderr;
+  return `Could not start ${unit}: ${detail}`;
 }
 
 /** The event that ends the conversation, after handing each earlier one (only `open`, during a sign-in) to `onEvent`. */

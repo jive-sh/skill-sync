@@ -12,7 +12,7 @@ import { jev } from 'skill-sync-managed-runtime/activity';
 import { DELIVER_WORKFLOW, POST_WORKFLOW, TITLE_WORKFLOW } from './names';
 import { action, activity, enqueue, enqueued } from '../../workflow-activity';
 import { OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, pipe, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe, Result, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
 import { afterOpening } from '../protocol';
 import { authorizeHarnessResult, IN_SETTLED_DISCUSSION } from '../replies';
@@ -62,23 +62,27 @@ export const definePost = (deps: {
     success: NoticesRemoved, reason: (r) => [`${r.removed} removed`, ...r.failed].join('; '),
   });
 
-  const pick = (run: string) => Effect.map(queueNow({ workflow: POST_WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
+  const pick = (run: string) => Effect.map(
+    queueNow({ workflow: POST_WORKFLOW, run }),
+    (queue) => Option.flatMap(EffectArray.head(queue), (entry) => Option.fromNullishOr(entry.ref.item)),
+  );
 
   /** Judges a reply once: a verdict recorded before stands, and one posted or refused already is not judged. */
   const check = (id: string) => Effect.gen(function* () {
     const post = yield* store.post({ id, now: now() });
     // Nothing for an agent's work is posted in a settled discussion; one tried already is left to Post to find.
-    if (AGENTS_WORK.has(post.purpose) && post.thereBefore === null && Option.isNone(post.posted) && post.refused === null &&
+    if (AGENTS_WORK.has(post.purpose) && Option.isNone(post.thereBefore) && Option.isNone(post.posted) && Option.isNone(post.refused) &&
         (yield* store.settlements.isInSettledDiscussion(post.event.key)) && !(yield* store.images.hasDeliveredPart(id))) {
       yield* store.recordRefused({ id, why: IN_SETTLED_DISCUSSION });
       return { verdict: 'not posted' as const, reasons: [IN_SETTLED_DISCUSSION], by: 'its discussion is settled' };
     }
-    if (post.fixed !== null) return { verdict: 'passes' as const, reasons: [], by: post.fixed };
+    if (Option.isSome(post.fixed)) return { verdict: 'passes' as const, reasons: [], by: post.fixed.value };
     // Check before judging a new draft. After a send attempt, Post must look for a lost receipt before refusing a retry.
     const { event } = post;
-    if (post.thereBefore === null && post.purpose === 'reply' && !isOrderKind(event.kind) && Option.isNone(post.posted) && post.refused === null &&
-        (yield* store.dispatch.assignmentFor(event.key))?.startsWith('slack:')) {
-      const allowed = yield* Effect.result(authorizeHarnessResult(deps.sources.find(s => s.id === event.source), event));
+    if (Option.isNone(post.thereBefore) && post.purpose === 'reply' && !isOrderKind(event.kind) && Option.isNone(post.posted) && Option.isNone(post.refused) &&
+        Option.exists(yield* store.dispatch.assignmentFor(event.key), (assignment) => assignment.startsWith('slack:'))) {
+      const maybeSource = EffectArray.findFirst(deps.sources, (s) => s.id === event.source);
+      const allowed = yield* Effect.result(authorizeHarnessResult(maybeSource, event));
       if (Result.isFailure(allowed)) {
         const error = allowed.failure;
         if (error._tag !== 'Refused' || (yield* store.images.hasDeliveredPart(id))) {
@@ -88,10 +92,10 @@ export const definePost = (deps: {
         return { verdict: 'not posted' as const, reasons: [error.plain], by: 'approval no longer authorized' };
       }
     }
-    if (post.style !== null) return { ...post.style, by: 'its earlier check' };
-    if (Option.isSome(post.posted) || post.refused !== null) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
-    const { failures, by } = post.overlongTitleWords !== undefined
-      ? { failures: [titleLengthFailure(post.overlongTitleWords)], by: 'title word count' }
+    if (Option.isSome(post.style)) return { ...post.style.value, by: 'its earlier check' };
+    if (Option.isSome(post.posted) || Option.isSome(post.refused)) return { verdict: 'passes' as const, reasons: [], by: 'not judged: it was posted or refused already' };
+    const { failures, by } = Option.isSome(post.overlongTitleWords)
+      ? { failures: [titleLengthFailure(post.overlongTitleWords.value)], by: 'title word count' }
       : post.missingModel ? { failures: [MODEL_MISSING_FAILURE], by: 'no model named' }
       : yield* pipe(
         judgeStyle({ jev: deps.jev, words: afterOpening(post.text) }),
@@ -107,15 +111,16 @@ export const definePost = (deps: {
   /** Removes the service's own notices about a post just made; one it could not remove is said why, and holds nothing up. */
   const removeNotices = (id: string) => Effect.gen(function* () {
     const post = yield* store.post({ id, now: now() });
-    const source = deps.sources.find((s) => s.id === post.event.source);
-    if (source === undefined) return { removed: 0, failed: [] };
+    const maybeSource = EffectArray.findFirst(deps.sources, (s) => s.id === post.event.source);
+    if (Option.isNone(maybeSource)) return { removed: 0, failed: [] };
+    const source = maybeSource.value;
     const couldNot = (e: SourceFailure) => Effect.succeed({ removed: 0, failed: [e.plain] });
     // An acknowledgement, progress update or delay notice leaves the request open.
     // Cleanup failures never retry a confirmed post. Find also checks after restarts.
     const failed: string[] = [];
-    if ((post.purpose === 'reply' || post.purpose === 'settled') && post.event.kind === 'comment' && source.clearReceived) {
-      const cleared = yield* Effect.result(Effect.gen(() => source.clearReceived!(post.event)));
-      if (cleared._tag === 'Failure') failed.push('👀: ' + cleared.failure.plain);
+    if ((post.purpose === 'reply' || post.purpose === 'settled') && post.event.kind === 'comment') {
+      const cleared = yield* Effect.result(Effect.gen(() => source.clearReceived(post.event)));
+      if (Result.isFailure(cleared)) failed.push('👀: ' + cleared.failure.plain);
     }
     const notices = yield* Effect.catchTags(Effect.gen(() => source.removeNotices(post.event)), { Refused: couldNot, SignInExpired: couldNot, ServiceUnavailable: couldNot });
     return { removed: notices.removed, failed: [...failed, ...notices.failed] };
@@ -133,7 +138,15 @@ export const definePost = (deps: {
     pending: () => Effect.orElseSucceed(Effect.gen(function* () {
       return { lines: [{ label: 'posts to make', items: yield* deps.store.toPost(deps.now()) }], waits: [] };
     }), () => ({ lines: [], waits: [] })),
-    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished, ...(o.blocked === null ? {} : { blocked: o.blocked }) }]),
+    outcomes: (o) => Option.match(Option.fromNullOr(o.item), {
+      onNone: () => [],
+      onSome: (subject) => [{
+        subject,
+        outcome: o.outcome,
+        finished: o.finished,
+        ...Option.match(Option.fromNullOr(o.blocked), { onNone: () => ({}), onSome: (blocked) => ({ blocked }) }),
+      }],
+    }),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'a post is handed over' },
       { from: PICK.name, to: CHECK.name, when: 'a post picked' },
@@ -150,17 +163,18 @@ export const definePost = (deps: {
   const layer = workflow.toLayer((payload) => Effect.gen(function* () {
     const { run } = payload as { readonly run: string };
     const picked = yield* PICK.run(pick(run));
-    if (Option.isNone(picked)) return { item: null, outcome: 'nothing to post', finished: false, blocked: null };
+    const noText = Option.getOrNull(Option.none<string>());
+    if (Option.isNone(picked)) return { item: noText, outcome: 'nothing to post', finished: false, blocked: noText };
     const orRest = <A, E, R>(step: Effect.Effect<A, E, R>) => Effect.tapCause(step, () => Effect.sync(() => deps.rests(picked.value)));
     const checked = yield* orRest(CHECK.run(check(picked.value)));
-    if (checked.verdict === 'sent back') return { item: picked.value, outcome: `sent back: ${checked.reasons.join('; ')}`, finished: false, blocked: null };
+    if (checked.verdict === 'sent back') return { item: picked.value, outcome: `sent back: ${checked.reasons.join('; ')}`, finished: false, blocked: noText };
     // A revoked approval and a final refusal from a release that limited redrafts both stop here.
     if (checked.verdict === 'not posted') return { item: picked.value, outcome: `not posted: ${checked.reasons.join('; ')}`, finished: false, blocked: checked.reasons.join('; ') };
     const made = yield* orRest(POST.run(postOnce(deps)(picked.value)));
     if (made.outcome === 'held') deps.rests(picked.value);
     const finished = made.outcome === 'posted' || made.outcome === 'already there';
     if (finished) yield* NOTICES.run(removeNotices(picked.value));
-    return { item: picked.value, outcome: `${made.outcome}${made.why === '' ? '' : `: ${made.why}`}`, finished, blocked: made.outcome === 'refused' ? made.why : null };
+    return { item: picked.value, outcome: `${made.outcome}${made.why === '' ? '' : `: ${made.why}`}`, finished, blocked: made.outcome === 'refused' ? made.why : noText };
   }));
 
   return { workflow, layer };

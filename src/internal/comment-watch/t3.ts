@@ -1,7 +1,7 @@
 /** WHO IS TOLD OF A COMMENT IN T3: the "Comment Router" thread of the workflow's T3 project (`../comment-router.ts`), which forwards it to the thread that answers. Its project and destination are decided in code (`routing.ts`). */
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import type { ICommentRouterTransport, RoutedMessage } from '../comment-router';
-import { projectOf, routeOf } from './routing';
+import { projectOfOption, routeOf } from './routing';
 import { ServiceUnavailable, type Target } from './source/interface';
 import type { WatchStoreError } from './store/interface';
 
@@ -23,11 +23,11 @@ export class T3 implements ITold {
 
   *tell(delivery: Dispatch): Effect.fn.Return<void, ServiceUnavailable | WatchStoreError> {
     const { target } = delivery;
-    const project = projectOf({ target, project: this.input.project });
-    if (project === undefined) {
+    const maybeProject = projectOfOption({ target, project: this.input.project });
+    if (Option.isNone(maybeProject)) {
       const reason = 'the settings define no harness of kind "t3" for a conversation T3 already has';
       return yield* Effect.fail(new ServiceUnavailable({ service: 'T3', reason, plain: reason }));
     }
-    yield* this.input.transport.send({ delivery, route: routeOf({ target, project }) });
+    yield* this.input.transport.send({ delivery, route: routeOf({ target, project: maybeProject.value }) });
   }
 }

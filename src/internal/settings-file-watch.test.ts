@@ -15,20 +15,20 @@ const RUNNING = {
 const DOC_2 = { harness: "t3", sources: [{ kind: "google-doc", document: "doc-2", tabs: ["t.1"] }] };
 
 test.each([
-  { name: "a key no part of the daemon reads", now: { ...RUNNING, notes: "anything" }, line: null },
-  { name: "what comment watch watches", now: { ...RUNNING, commentWatch: DOC_2 }, line: `${FILE} changed: restarted the watches on its new commentWatch` },
-  { name: "the endpoint", now: { ...RUNNING, endpoint: "https://example.invalid" }, line: `${FILE} changed: endpoint (read by sync and sign-in) takes effect when the daemon restarts` },
+  { name: "a key no part of the daemon reads", now: { ...RUNNING, notes: "anything" }, line: Option.none<string>() },
+  { name: "what comment watch watches", now: { ...RUNNING, commentWatch: DOC_2 }, line: Option.some(`${FILE} changed: restarted the watches on its new commentWatch`) },
+  { name: "the endpoint", now: { ...RUNNING, endpoint: "https://example.invalid" }, line: Option.some(`${FILE} changed: endpoint (read by sync and sign-in) takes effect when the daemon restarts`) },
   {
     name: "the inference subscriptions", now: { ...RUNNING, inferenceSubscriptions: [] },
-    line: `${FILE} changed: restarted the watches on its new inferenceSubscriptions; inferenceSubscriptions (read by skill refinement) takes effect when the daemon restarts`,
+    line: Option.some(`${FILE} changed: restarted the watches on its new inferenceSubscriptions; inferenceSubscriptions (read by skill refinement) takes effect when the daemon restarts`),
   },
   {
     name: "the harnesses, PR Watch's rules and the excluded names", now: { ...RUNNING, harnesses: {}, pullRequestWatch: { rules: [] }, exclude: [] },
-    line: `${FILE} changed: restarted the watches on its new harnesses and pullRequestWatch; exclude (read by sync) takes effect when the daemon restarts`,
+    line: Option.some(`${FILE} changed: restarted the watches on its new harnesses and pullRequestWatch; exclude (read by sync) takes effect when the daemon restarts`),
   },
-])("a change to $name logs: $line", ({ now, line }) => {
+])("a change to $name logs the expected line", ({ now, line }) => {
   const change = settingsChange({ applied: RUNNING, atStart: RUNNING, now });
-  expect(Option.getOrNull(describeSettingsChange({ file: FILE, change }))).toBe(line);
+  expect(describeSettingsChange({ file: FILE, change })).toEqual(line);
 });
 
 test("what the watches already run on, such as a watch command's own edit, restarts nothing; a setting waiting for the next start is named until then", () => {

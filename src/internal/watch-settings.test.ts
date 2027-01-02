@@ -179,7 +179,9 @@ test('Comment Watch and PR Watch share the Slack installation through a JSONC ed
 
 test('Slack app identity is complete and its tokens are kept separate from other files', () => {
   for (const slack of [
-    { ...installation, appId: undefined }, { ...installation, teamId: undefined }, { ...installation, botUser: undefined },
+    { teamId: installation.teamId, botUser: installation.botUser },
+    { appId: installation.appId, botUser: installation.botUser },
+    { appId: installation.appId, teamId: installation.teamId },
     { ...installation, appId: 'B1234' }, { ...installation, teamId: 'bad' }, { ...installation, botUser: 'BAGENT' },
     { ...installation, botToken: 'invalid' },
     ...['', '..', '../tokens', '/tmp/tokens', 'skill-sync.jsonc', 'slack-api-relay.json',

@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test';
-import { Effect, Option, Result } from 'effect';
+import { Array as EffectArray, Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DELAY_NOTICE, EYES_REPLY } from '../../protocol';
@@ -25,10 +25,10 @@ const proposed = async () => {
   const read = async () => (await list()).events.map(item => item.event);
   await read();
   const root = slack.say({ text: MENTION + ' rename the tab' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   const post = async (text: string) => {
     await run(() => source.reply(request, text));
-    return slack.messages.at(-1)!.ts;
+    return Option.getOrThrow(EffectArray.last(slack.messages)).ts;
   };
   const ts = await post(plan);
   const reply = (text: string, user = 'UPERSON') => slack.say({ thread_ts: root, text, user });
@@ -57,7 +57,7 @@ test.each(['🤖: **Blocked**\n- Which name?', done])('a tagged answer after %s 
   reply(MENTION + ' Use Totals.');
   const events = await read();
   expect(events).toMatchObject([{ kind: 'comment', text: '@clanker Use Totals.' }]);
-  expect(events[0]!.pendingPlan).toBeUndefined();
+  expect(Option.fromUndefinedOr(Option.getOrThrow(EffectArray.head(events)).pendingPlan)).toEqual(Option.none());
 });
 
 test('a veto also decides the plan for feedback in the same read and later reads', async () => {
@@ -67,13 +67,13 @@ test('a veto also decides the plan for feedback in the same read and later reads
   reply(MENTION + ' Another question.');
   const events = await read();
   expect(events.map(e => e.kind)).toEqual(['comment', 'plan rejected']);
-  expect(events[0]!.pendingPlan).toBeUndefined();
+  expect(Option.fromUndefinedOr(Option.getOrThrow(EffectArray.head(events)).pendingPlan)).toEqual(Option.none());
   restart();
   vote('thumbsdown::skin-tone-4').clear();
   reply(MENTION + ' One more.');
   const later = await read();
   expect(later.map(e => e.kind)).toEqual(['comment']);
-  expect(later[0]!.pendingPlan).toBeUndefined();
+  expect(Option.fromUndefinedOr(Option.getOrThrow(EffectArray.head(later)).pendingPlan)).toEqual(Option.none());
 });
 
 test.each(['reaction', 'typed'])('deleting the newer plan cannot revive an older one by %s', async via => {
@@ -88,12 +88,12 @@ test.each(['reaction', 'typed'])('deleting the newer plan cannot revive an older
   reply(MENTION + ' What next?');
   const later = await read();
   expect(later).toMatchObject([{ kind: 'comment' }]);
-  expect(later[0]!.pendingPlan).toBeUndefined();
+  expect(Option.fromUndefinedOr(Option.getOrThrow(EffectArray.head(later)).pendingPlan)).toEqual(Option.none());
 });
 
 test('a changed plan cannot authorize work or capture feedback for the old wording', async () => {
   const { slack, read, reply, vote } = await proposed();
-  const sent = slack.messages.pop()!;
+  const sent = Option.getOrThrow(Option.fromUndefinedOr(slack.messages.pop()));
   slack.messages.push({ ...sent, blocks: [{ type: 'section', block_id: Option.getOrThrow(firstBlockId(sent)),
     text: { type: 'plain_text', text: plan + ' And move it.' } }] });
   vote().add('UPERSON');
@@ -101,13 +101,13 @@ test('a changed plan cannot authorize work or capture feedback for the old wordi
   reply(MENTION + ' A separate request.');
   const events = await read();
   expect(events).toMatchObject([{ kind: 'comment', text: '@clanker A separate request.' }]);
-  expect(events[0]!.pendingPlan).toBeUndefined();
+  expect(Option.fromUndefinedOr(Option.getOrThrow(EffectArray.head(events)).pendingPlan)).toEqual(Option.none());
 });
 
 test('an edited approval cannot displace a human veto', async () => {
   const { slack, read, reply, vote } = await proposed();
   reply('clanker APPROVED');
-  const sent = slack.messages.pop()!;
+  const sent = Option.getOrThrow(Option.fromUndefinedOr(slack.messages.pop()));
   slack.messages.push({ ...sent, edited: { user: sent.user, ts: sent.ts } });
   vote('-1').add('UOTHER');
   expect(await read()).toMatchObject([{ kind: 'plan rejected' }]);
@@ -132,7 +132,7 @@ test('a reaction rejection after Done still allows settlement after restart and 
 
 test('editing the request after the proposal requires a fresh plan', async () => {
   const { slack, read, reply, vote, post } = await proposed();
-  const root = slack.messages[0]!;
+  const root = Option.getOrThrow(EffectArray.head(slack.messages));
   slack.messages[0] = { ...root, text: MENTION + ' move it instead', edited: { ts: reply('clarification') } };
   vote().add('UPERSON');
   reply('clanker APPROVED');
@@ -145,11 +145,11 @@ test('editing the request after the proposal requires a fresh plan', async () =>
 test.each(['edit', 'delete', 'remove request'])('an approval is rechecked before dispatch after %s', async change => {
   const { slack, source, read, vote } = await proposed();
   vote().add('UPERSON');
-  const approval = (await read())[0]!;
-  await run(() => source.authorize(approval));
+  const approval = Option.getOrThrow(EffectArray.head(await read()));
+  await run(() => Option.getOrThrow(source.authorize)(approval));
   if (change === 'delete') slack.messages.pop();
   else if (change === 'remove request') slack.messages.shift();
-  else slack.messages[1] = { ...slack.messages[1]!, edited: { user: 'UAGENT' } };
-  const result = await Effect.runPromise(Effect.result(Effect.gen(() => source.authorize(approval))));
+  else slack.messages[1] = { ...Option.getOrThrow(EffectArray.get(slack.messages, 1)), edited: { user: 'UAGENT' } };
+  const result = await Effect.runPromise(Effect.result(Effect.gen(() => Option.getOrThrow(source.authorize)(approval))));
   expect(Result.isFailure(result) && result.failure._tag).toBe('Refused');
 });

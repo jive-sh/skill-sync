@@ -5,7 +5,7 @@ import { FakeProject } from "../source/github-projects/github-projects.test";
  */
 import { afterAll, afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FakeJev } from '../fakes/fake-jev.test';
@@ -21,17 +21,25 @@ import { withModel } from '../fakes/model-line.test';
 import { workflowDirectory } from '../../workflows';
 import { watchDatabase, watchHeld } from '../paths';
 import { experimentVariants, FIND_EVERY_SECONDS, makeCommentWatch, NO_SUBSCRIPTION, startedCommentWatch, type CommentWatch, type ExperimentVariant, type Replied } from '../service';
-import { WriterError, type InferenceSubscription } from '../../writer/interface';
-import { liveWriters } from '../../writer/live';
+import { WRITER_AVAILABILITY_DEFAULTS, WriterError, type InferenceSubscription } from '../../writer/interface';
+import { liveWritersOption } from '../../writer/live';
 import { selectWriter, type WriterSelection } from '../../writer/selection';
 import { ConfluencePageSource } from '../source/confluence-page/impl';
 import { DRAFT, FakeSite, SITE, SOMEONE } from '../source/confluence-page/fake-site.test';
-import type { ICommentSource } from '../source/interface';
+import { NO_NEW_SINCE_OPTIONS, type ICommentSource } from '../source/interface';
 import { KEPT_OPEN } from '../source/kept-open';
 import { postedFiles, postedText } from '../../slack/api';
 import { CHANNEL, FakeSlack, MENTION } from '../source/slack-channel/fake-slack.test';
 import { watchedPlace } from '../watched';
 import type { HandOverFeedback } from './feedback';
+
+const head = <A>(items: ReadonlyArray<A>): A => Option.getOrThrow(EffectArray.head(items));
+const last = <A>(items: ReadonlyArray<A>): A => Option.getOrThrow(EffectArray.last(items));
+const at = <A>(items: ReadonlyArray<A>, index: number): A => Option.getOrThrow(EffectArray.get(items, index));
+const findOrThrow = <A>(items: ReadonlyArray<A>, predicate: (item: A) => boolean): A =>
+  Option.getOrThrow(EffectArray.findFirst(items, predicate));
+const noValue = Option.getOrNull(Option.none());
+const noUndefined = Option.getOrUndefined(Option.none());
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `comment-watch-${Date.now().toString(36)}`);
 type Watch = Awaited<ReturnType<typeof makeCommentWatch>>;
@@ -40,7 +48,7 @@ const open: Watch[] = [];
 let ahead = 0;
 afterEach(async () => {
   ahead = 0;
-  while (open.length > 0) await stop(open[0]!);
+  while (open.length > 0) await stop(head(open));
 }, 30_000);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -51,9 +59,12 @@ const watchOn = async (input: {
   readonly writer?: FakeWriter; readonly handOverFeedback?: HandOverFeedback; readonly variants?: ReadonlyArray<ExperimentVariant>;
 }): Promise<Watch> => {
   const watch = await makeCommentWatch({
-    ...input, t3Project: 'project', jev: input.jev ?? new FakeJev(), tag: TAG, now: () => Date.now() / 1000 + ahead,
-    writer: input.writer ?? new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
-    handOverFeedback: input.handOverFeedback ?? refinementIntake(path.join(input.folder, 'refinement')).handOver,
+    ...input, t3Project: 'project',
+    jev: Option.getOrElse(Option.fromUndefinedOr(input.jev), () => new FakeJev()),
+    tag: TAG, now: () => Date.now() / 1000 + ahead,
+    writer: Option.getOrElse(Option.fromUndefinedOr(input.writer), () => new FakeWriter()),
+    writerModel: 'fake:.fake (fake-model)',
+    handOverFeedback: Option.getOrElse(Option.fromUndefinedOr(input.handOverFeedback), () => refinementIntake(path.join(input.folder, 'refinement')).handOver),
   });
   // Its agents follow the style guide and name their model, except where a test hands words over as written.
   const named: Watch = { ...watch, reply: (words) => watch.reply({ ...words, text: withModel(words.text) }) };
@@ -72,7 +83,7 @@ const rows = <A>(folder: string, sql: string): ReadonlyArray<A> => {
   try { return db.query(sql).all() as ReadonlyArray<A>; } finally { db.close(); }
 };
 /** How many records of a step have ended: none before the platform's first write makes its tables. */
-const ended = (folder: string, step: string) => (rows(folder, "SELECT 1 FROM sqlite_master WHERE name = 'step_runs'").length === 0 ? 0 : rows<{ n: number }>(folder, `SELECT COUNT(*) AS n FROM step_runs WHERE step = '${step}' AND outcome IS NOT NULL`)[0]!.n);
+const ended = (folder: string, step: string) => (rows(folder, "SELECT 1 FROM sqlite_master WHERE name = 'step_runs'").length === 0 ? 0 : head(rows<{ n: number }>(folder, `SELECT COUNT(*) AS n FROM step_runs WHERE step = '${step}' AND outcome IS NOT NULL`)).n);
 const until = async (what: string, done: () => boolean | Promise<boolean>) => {
   for (let waited = 0; !(await done()); waited += 20) { if (waited > 20_000) throw new Error(`waited 20 s for ${what}`); await Bun.sleep(20); }
 };
@@ -89,8 +100,8 @@ const find = async (folder: string, watch: Watch) => {
 };
 const deliver = async (watch: Watch) => { await idle(watch, 'Deliver comments'); await watch.deliver(); await idle(watch, 'Deliver comments'); };
 const post = async (watch: Watch) => { await watch.post(); await idle(watch, 'Post reply'); };
-const lastFind = (folder: string) => rows<{ outcome: string; reason: string }>(folder, "SELECT outcome, reason FROM step_runs WHERE step = 'Find' AND outcome IS NOT NULL ORDER BY id DESC LIMIT 1")[0]!;
-const keyOfComment = (t3: FakeT3) => t3.keys().at(-1)!;
+const lastFind = (folder: string) => head(rows<{ outcome: string; reason: string }>(folder, "SELECT outcome, reason FROM step_runs WHERE step = 'Find' AND outcome IS NOT NULL ORDER BY id DESC LIMIT 1"));
+const keyOfComment = (t3: FakeT3) => last(t3.keys());
 const ANSWER = '- I can read messages in this channel.';
 const RENAME_PLAN = '**Plan**\n- I will rename the tab.';
 const SUGGEST_TITLE = 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>\\nModel: <your model ID>","threadTitle":"…"} instead of plain text.';
@@ -102,8 +113,8 @@ const settleAll = async (folder: string, watch: Watch) => {
     await watch.settle();
     await idle(watch, 'Settle plan');
     // Slack waits before it deletes a thread: that time passes here at once.
-    const { left, resume } = rows<{ left: number; resume: number | null }>(folder, 'SELECT COUNT(*) AS left, MIN(COALESCE(resume_at, 0)) AS resume FROM comment_settle_signals WHERE finished_at IS NULL')[0]!;
-    ahead += Math.max(0, (resume ?? 0) - (Date.now() / 1000 + ahead));
+    const { left, resume } = head(rows<{ left: number; resume: number }>(folder, 'SELECT COUNT(*) AS left, COALESCE(MIN(COALESCE(resume_at, 0)), 0) AS resume FROM comment_settle_signals WHERE finished_at IS NULL'));
+    ahead += Math.max(0, resume - (Date.now() / 1000 + ahead));
     return left === 0;
   });
   await idle(watch, 'Settle plan');
@@ -111,7 +122,7 @@ const settleAll = async (folder: string, watch: Watch) => {
 /** One run of Review thread title, waited for until every suggestion has its outcome. */
 const reviewTitles = async (folder: string, watch: Watch) => {
   await watch.reviewTitle();
-  await until('every title reviewed', () => rows<{ n: number }>(folder, 'SELECT COUNT(*) AS n FROM comment_title_suggestions WHERE finished_at IS NULL')[0]!.n === 0);
+  await until('every title reviewed', () => head(rows<{ n: number }>(folder, 'SELECT COUNT(*) AS n FROM comment_title_suggestions WHERE finished_at IS NULL')).n === 0);
   await idle(watch, 'Review thread title');
 };
 /** Hands words over, and waits for the run that posts them. */
@@ -133,7 +144,7 @@ test('the activity view reads independent queues and runs without exporting the 
   const workflows = platform.steps.declaredWorkflows().filter(d => !d.system);
   expect(workflows).toHaveLength(9);
   for (const declaration of workflows) {
-    const frame = (await directory.activityMessage({ ...request, workflow: declaration.name }))!;
+    const frame = Option.getOrThrow(Option.fromUndefinedOr(await directory.activityMessage({ ...request, workflow: declaration.name })));
     expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(65_536);
     expect(frame).not.toContain('private content');
     expect(frame).not.toContain('private queue');
@@ -142,7 +153,7 @@ test('the activity view reads independent queues and runs without exporting the 
     expect(result.type).toBe('workflowActivity');
     expect(result.workflow.inputs.length).toBeGreaterThan(0);
     if (declaration.name === 'Comment watch') {
-      expect(result.runtime.workflow.windows[1].completed).toBeNull();
+      expect(Option.fromNullOr(result.runtime.workflow.windows[1].completed)).toEqual(Option.none());
       expect(result.runtime.steps['Find comments'].windows[1].completed).toBe(1);
       expect(result.runtime.steps['Find comments'].windows[1]).not.toHaveProperty('finishedThrough');
       expect(result.runtime.steps['Post reply'].queued.length).toBeGreaterThan(0);
@@ -162,7 +173,7 @@ test('the activity view reads independent queues and runs without exporting the 
 test('a finished post includes steps before the oldest window and excludes an unfinished run of the same task', async () => {
   const folder = folderFor();
   const { platform } = await watchOn({ folder, told: new FakeT3(), sources: [docPlace().source()] });
-  const declaration = platform.steps.declaredWorkflows().find(d => d.name === 'Post reply')!;
+  const declaration = findOrThrow(platform.steps.declaredWorkflows(), d => d.name === 'Post reply');
   await Effect.runPromise(platform.tasks.taskSummaries({ workflow: declaration.name }));
   const db = new Database(watchDatabase(folder));
   try {
@@ -176,17 +187,23 @@ test('a finished post includes steps before the oldest window and excludes an un
     `);
   } finally { db.close(); }
   const { workflow, runtime } = await Effect.runPromise(platform.activity(declaration));
-  const entry = workflow.edges.find(edge => edge.to === 'Pick')!;
-  const check = workflow.edges.find(edge => edge.from === 'Pick' && edge.to === 'Check style')!;
-  const exit = workflow.edges.find(edge => edge.from === 'Check style' && edge.to === 'run ends')!;
+  const entry = findOrThrow(workflow.edges, edge => edge.to === 'Pick');
+  const check = findOrThrow(workflow.edges, edge => edge.from === 'Pick' && edge.to === 'Check style');
+  const exit = findOrThrow(workflow.edges, edge => edge.from === 'Check style' && edge.to === 'run ends');
+  const runEnds = Option.getOrThrow(Option.flatMap(Option.fromUndefinedOr(runtime.ends), (ends) => Option.fromUndefinedOr(ends['run ends'])));
+  const exitEdge = Option.getOrThrow(Option.fromUndefinedOr(runtime.edges[exit.id]));
+  const pickStep = Option.getOrThrow(Option.fromUndefinedOr(runtime.steps['Pick']));
+  const entryEdge = Option.getOrThrow(Option.fromUndefinedOr(runtime.edges[entry.id]));
+  const checkEdge = Option.getOrThrow(Option.fromUndefinedOr(runtime.edges[check.id]));
+  const postStep = Option.getOrThrow(Option.fromUndefinedOr(runtime.steps['Post']));
   for (const hours of [1, 24, 168] as const) {
     expect(runtime.workflow.windows[hours].completed).toBe(1);
-    expect(runtime.ends!['run ends']!.windows[hours].completed).toBe(1);
-    expect(runtime.edges[exit.id]!.windows[hours].completed).toBeNull();
-    expect(runtime.steps['Pick']!.windows[hours]).toMatchObject({ completed: 1, finishedThrough: 1, time: { total: 2000 } });
-    expect(runtime.edges[entry.id]!.windows[hours]).toMatchObject({ finishedThrough: 1, time: { total: 2000 } });
-    expect(runtime.edges[check.id]!.windows[hours].finishedThrough).toBe(1);
-    expect(runtime.steps['Post']!.windows[hours].finishedThrough).toBe(0);
+    expect(runEnds.windows[hours].completed).toBe(1);
+    expect(Option.fromNullOr(exitEdge.windows[hours].completed)).toEqual(Option.none());
+    expect(pickStep.windows[hours]).toMatchObject({ completed: 1, finishedThrough: 1, time: { total: 2000 } });
+    expect(entryEdge.windows[hours]).toMatchObject({ finishedThrough: 1, time: { total: 2000 } });
+    expect(checkEdge.windows[hours].finishedThrough).toBe(1);
+    expect(postStep.windows[hours].finishedThrough).toBe(0);
   }
 }, 30000);
 
@@ -211,7 +228,7 @@ test('a week of scans and repeated deliveries fit the hub deadline, including th
   } finally { db.close(); }
   const directory = workflowDirectory('test', [{ platform, events: [] }]);
   const start = performance.now();
-  const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'week', workflow: 'Comment watch' }))!;
+  const frame = Option.getOrThrow(Option.fromUndefinedOr(await directory.activityMessage({ type: 'workflowActivityRequest', id: 'week', workflow: 'Comment watch' })));
   expect(performance.now() - start).toBeLessThan(25_000);
   const steps = JSON.parse(frame).runtime.steps;
   expect(steps['Find comments'].windows[168].completed).toBe(16800);
@@ -222,25 +239,25 @@ test('an empty pick adds no task and a lapsed block or a run standing down keeps
   const folder = folderFor();
   const watch = await watchOn({ folder, told: new FakeT3(), sources: [docPlace().source()] });
   const { platform } = watch;
-  const declaration = platform.steps.declaredWorkflows().find(d => d.name === 'Post reply')!;
+  const declaration = findOrThrow(platform.steps.declaredWorkflows(), d => d.name === 'Post reply');
   await Effect.runPromise(platform.tasks.taskSummaries({ workflow: declaration.name }));
   const now = Math.floor(Date.now() / 1000);
   const db = new Database(watchDatabase(folder));
   try {
     db.run("INSERT INTO tasks (workflow, item, item_key, created_at) VALUES ('Post reply', 'test', 'test', ?)", [now - 8000]);
     const note = db.query("INSERT INTO task_notes (task, at, kind, why, finished, by_run) SELECT id, ?, ?, ?, ?, ? FROM tasks WHERE item='test'");
-    note.run(now - 4500, 'queued', 'first', null, null);
-    note.run(now - 1000, 'unblocked', 'something new since its last failed try', null, null);
+    note.run(now - 4500, 'queued', 'first', noValue, noValue);
+    note.run(now - 1000, 'unblocked', 'something new since its last failed try', noValue, noValue);
     note.run(now - 900, 'outcome', 'stood down', 0, 'prior');
     note.run(now - 1, 'outcome', 'posted', 1, 'taken');
     const pick = db.query("INSERT INTO step_runs (workflow, step, run, subject, scope, agent, started, ended, beat, outcome) VALUES ('Post reply', 'Pick', ?, ?, ?, 0, ?, ?, ?, 'success')");
     pick.run('taken', 'test', 'undeclared', now - 500, now - 498, now - 498);
-    pick.run('empty', null, 'nothing', now - 400, now - 398, now - 398);
+    pick.run('empty', noValue, 'nothing', now - 400, now - 398, now - 398);
     db.run("INSERT INTO step_runs (workflow, step, run, waiting, agent, started, ended, beat, outcome) VALUES ('Post reply', 'Pick', 'abandoned', 'no task', 0, ?, ?, ?, 'interrupted')", [now - 200, now - 199, now - 199]);
   } finally { db.close(); }
   const { runtime } = await Effect.runPromise(platform.activity(declaration));
   expect(runtime.workflow.windows[1]).toMatchObject({ count: 0, completed: 1, wait: { total: 4000000 } });
-  expect(runtime.steps['Pick']!.windows[24]).toMatchObject({ count: 1, completed: 1 });
+  expect(Option.getOrThrow(Option.fromUndefinedOr(runtime.steps['Pick'])).windows[24]).toMatchObject({ count: 1, completed: 1 });
 }, 30000);
 
 test('a notification cannot acknowledge a source before its first successful scan', async () => {
@@ -272,7 +289,7 @@ test('one authenticated Docs wake survives duplicate delivery and restart withou
   await deliver(watch);
   expect(told.keys()).toHaveLength(1);
   expect(thread.replies).toHaveLength(1);
-  expect(thread.replies[0]?.content).toContain('👀');
+  expect(Option.getOrThrow(Option.fromUndefinedOr(head(thread.replies).content))).toContain('👀');
   expect(other.github.asked).toHaveLength(0);
   expect(rows(folder, 'SELECT fallback, platform FROM comment_discovery')).toEqual([{ fallback: 0, platform: 'google-doc' }]);
   expect(rows(folder, 'SELECT key FROM comment_reads')).toHaveLength(1);
@@ -298,7 +315,7 @@ test('a lost Docs response and a stale read across restart do not create a secon
   await deliver(watch);
   expect(thread.replies).toHaveLength(1);
   await stop(watch);
-  const receipt = thread.replies.pop()!;
+  const receipt = Option.getOrThrow(Option.fromUndefinedOr(thread.replies.pop()));
   const restarted = await start();
   await find(folder, restarted);
   expect(thread.replies).toHaveLength(0);
@@ -318,11 +335,11 @@ test('Docs reminders skip answered legacy comments and closed discussions before
   const { store } = watch;
   const thread = place.doc.comment({ tab: 't.1', text: '@clanker first question' });
   const key = await Effect.runPromise(Effect.gen(function* () {
-    const listing = yield* source.newSince(Option.none());
-    const event = listing.events[0]!.event;
-    const events = yield* store.take({ source: source.id, listing, *classify() { return 'queued'; }, at: 1 });
+    const listing = yield* source.newSince(Option.none(), NO_NEW_SINCE_OPTIONS);
+    const event = head(listing.events).event;
+    const events = yield* store.take({ source: source.id, listing, pickup: Option.none(), tag: Option.none(), *classify() { return 'queued'; }, at: 1 });
     // Before dispatch tracking the delivery receipt was the only record of sending the request.
-    const original = yield* store.prepare({ target: event.target, events, sentBack: [], message: 'first question', at: 2 });
+    const original = yield* store.prepare({ queue: Option.none(), target: event.target, events, sentBack: [], message: 'first question', at: 2 });
     yield* store.recordTold({ id: original.id, at: 3 });
     return event.key;
   }));
@@ -335,7 +352,7 @@ test('Docs reminders skip answered legacy comments and closed discussions before
   place.post('first question', '...');
   await find(folder, watch);
   await remind();
-  expect(told.woken.at(-1)!.message).toContain(`skill-sync reply ${key}`);
+  expect(last(told.woken).message).toContain(`skill-sync reply ${key}`);
 
   place.reply('first question', 'second question');
   await find(folder, watch);
@@ -348,7 +365,7 @@ test('Docs reminders skip answered legacy comments and closed discussions before
   ahead += 601;
   const before = ended(folder, 'Ask again');
   await remind();
-  expect(told.woken.at(-1)!.message).toContain(`skill-sync reply ${second}`);
+  expect(last(told.woken).message).toContain(`skill-sync reply ${second}`);
   await remind();
   expect(ended(folder, 'Ask again')).toBe(before + 1);
 
@@ -360,14 +377,14 @@ test('Docs reminders skip answered legacy comments and closed discussions before
 }, 60_000);
 
 for (const { name, make, fromBefore } of PLACES) {
-  const setUp = async (options?: { readonly unread?: true }) => {
+  const setUp = async (options: { readonly unread?: true } = {}) => {
     const place = make();
     const folder = folderFor();
     const t3 = new FakeT3();
     const jev = new FakeJev();
     const watch = await watchOn({ folder, sources: [place.source()], told: t3, jev });
     const restart = async (from: Watch = watch) => { await stop(from); return watchOn({ folder, sources: [place.source()], told: t3, jev }); };
-    if (options?.unread !== true) { await find(folder, watch); place.later(); }
+    if (options.unread !== true) { await find(folder, watch); place.later(); }
     return { place, folder, t3, jev, watch, restart };
   };
   /** A question asked, delivered and not answered. */
@@ -389,10 +406,10 @@ for (const { name, make, fromBefore } of PLACES) {
     t3.faults.push('lost');
     await remind();
     expect(t3.woken).toHaveLength(initial + 1);
-    expect(t3.woken.at(-1)!.message).toContain(`skill-sync reply ${key}`);
+    expect(last(t3.woken).message).toContain(`skill-sync reply ${key}`);
     ahead += 120;
     await deliver(watch);
-    expect(t3.posts.at(-1)!.id).toBe(t3.woken.at(-1)!.id);
+    expect(last(t3.posts).id).toBe(last(t3.woken).id);
     expect(t3.woken).toHaveLength(initial + 1);
     ahead += 601;
     await remind();
@@ -446,8 +463,8 @@ for (const { name, make, fromBefore } of PLACES) {
     await find(folder, next);
     await find(folder, next);
     expect(t3.woken.length).toBe(2);
-    expect(t3.woken[1]!.message).toContain('while it was down');
-    expect(t3.woken[1]!.message).not.toContain('before the restart\n');
+    expect(at(t3.woken, 1).message).toContain('while it was down');
+    expect(at(t3.woken, 1).message).not.toContain('before the restart\n');
     expect(new Set(t3.keys()).size).toBe(2);
   }, 90_000);
 
@@ -509,7 +526,7 @@ for (const { name, make, fromBefore } of PLACES) {
 
   test(`${name}: Find itself starts the delivery, and a 👀 whose answer never comes holds it up no more than one that fails`, async () => {
     const { place, folder, t3, watch } = await setUp();
-    let answer: (response: Response) => void = () => undefined;
+    let answer: (response: Response) => void = () => {};
     place.service.faults.push({ on: place.isEyes, does: { answer: () => new Promise<Response>((resolve) => { answer = resolve; }) } });
     place.comment('a question');
     const before = ended(folder, 'Find');
@@ -592,7 +609,7 @@ for (const { name, make, fromBefore } of PLACES) {
     place.service.tokens.add('token-2');
     place.signIn.newest = 'token-2';
     await find(folder, watch);
-    expect([t3.keys().length, rows<{ failing_since: number | null }>(folder, 'SELECT failing_since FROM comment_sources')[0]!.failing_since]).toEqual([1, null]);
+    expect([t3.keys().length, head(rows<{ failing_since: unknown }>(folder, 'SELECT failing_since FROM comment_sources')).failing_since]).toEqual([1, noValue]);
   }, 60_000);
 
   // ----------------------------------------------------------------------------------------------------- delivering
@@ -668,7 +685,7 @@ for (const { name, make, fromBefore } of PLACES) {
       expect(place.holding(ANSWER).length).toBe(1);
       expect(await give(watch, key, ANSWER)).toMatchObject({ posted: expect.any(String) });
       // A service that could not is no try of the reply.
-      expect(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM task_notes WHERE kind = 'outcome' AND why LIKE 'failed: OutsideServiceUnavailable%'")[0]!.n).toBe(1);
+      expect(head(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM task_notes WHERE kind = 'outcome' AND why LIKE 'failed: OutsideServiceUnavailable%'")).n).toBe(1);
     }, 60_000);
   }
 
@@ -681,7 +698,7 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(handed).toHaveProperty('id');
     await post(watch);
     expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
-    const plan = place.holding(RENAME_PLAN)[0]!;
+    const plan = head(place.holding(RENAME_PLAN));
     const footer = plan.split('\n\n').at(-1);
     if (place.source().replyFormat === 'plain') expect(footer).toMatch(/^Harness: t3\nModel: test-model-1\nRead: .+\nWaiting: .+\nAgentic: .+\nTotal: .+$/);
     else expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Model:\*\* test-model-1\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
@@ -778,7 +795,7 @@ for (const { name, make, fromBefore } of PLACES) {
     expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
     expect(place.holding('Rename it')).toEqual([]);
     await deliver(watch);
-    const told = t3.woken.at(-1)!.message;
+    const told = last(t3.woken).message;
     expect(told).toContain('Original request:');
     expect(told).toContain('a question');
     expect(told).toContain(`fails the style guide:\n- Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence\nYour draft:\n> - Rename it.\n> - ${FRAGMENT}\nAs with any reply, the redraft can suggest a title again with "threadTitle".\nRedraft it and reply with: skill-sync reply ${key} <file holding your words>`);
@@ -800,7 +817,7 @@ for (const { name, make, fromBefore } of PLACES) {
     for (const draft of drafts) {
       expect(await give(watch, key, draft)).toEqual({ refused: expect.stringContaining('sent back to drafting') });
       await deliver(watch);
-      const request = t3.woken.at(-1)!.message;
+      const request = last(t3.woken).message;
       expect(request).toContain(`Bullet 2 ("${FRAGMENT}"): rewrite this fragment as a complete sentence`);
       expect(request).toContain(`> ${draft.split('\n')[0]}`);
       expect(request).toContain(`skill-sync reply ${key} `);
@@ -826,7 +843,7 @@ for (const { name, make, fromBefore } of PLACES) {
     const { place, folder, t3, watch, jev } = await approved();
     await find(folder, watch);
     expect([place.holding(ACK).length, t3.woken.length]).toEqual([1, 2]);
-    expect(t3.woken[1]!.message).toContain('plan approved');
+    expect(at(t3.woken, 1).message).toContain('plan approved');
     const key = keyOfComment(t3);
     place.later();
     for (let i = 0; i < 2; i++) await find(folder, watch);
@@ -848,14 +865,14 @@ for (const { name, make, fromBefore } of PLACES) {
       place.service.faults.push({ on: place.isReply, does: fault.does });
       await find(folder, watch);
       expect(t3.woken.length).toBe(2);
-      expect(t3.woken[1]!.message).toContain('something else');
-      expect(t3.woken[1]!.message).not.toContain('plan approved:');
+      expect(at(t3.woken, 1).message).toContain('something else');
+      expect(at(t3.woken, 1).message).not.toContain('plan approved:');
       const next = await restart();
       ahead += 61;
       place.later();
       await find(folder, next);
       expect(t3.woken.length).toBe(3);
-      expect(t3.woken[2]!.message).toContain('plan approved');
+      expect(at(t3.woken, 2).message).toContain('plan approved');
       expect(place.holding(ACK).length).toBe(1);
     }, 90_000);
   }
@@ -866,8 +883,8 @@ for (const { name, make, fromBefore } of PLACES) {
     place.service.faults.push({ on: place.isReply, does: { answer: () => new Response('not allowed', { status: 403 }) } });
     await find(folder, watch);
     expect(t3.woken.length).toBe(2);
-    expect(t3.woken[1]!.message).toContain('something else');
-    expect(t3.woken[1]!.message).not.toContain('plan approved:');
+    expect(at(t3.woken, 1).message).toContain('something else');
+    expect(at(t3.woken, 1).message).not.toContain('plan approved:');
     const tries = async () => (await Promise.all(place.service.requests.map(async (r) => place.isReply(r)))).filter(Boolean).length;
     const tried = await tries();
     for (let i = 0; i < 2; i++) { ahead += 61; place.later(); await find(folder, watch); }
@@ -881,14 +898,14 @@ for (const { name, make, fromBefore } of PLACES) {
     place.reply('change this', 'yes, but rename it differently');
     await find(folder, watch);
     expect(place.holding(ACK)).toEqual([]);
-    expect(t3.woken[1]!.message).not.toContain('plan approved:');
+    expect(at(t3.woken, 1).message).not.toContain('plan approved:');
   }, 60_000);
 
   // ------------------------------------------------------------------------------------------------------ titles
 
   test(`${name}: a title suggested with a reply is taken, posted without it, reviewed by the place's own source and changes nothing`, async () => {
     const { place, folder, t3, watch, key } = await asked();
-    expect(t3.woken.at(-1)!.message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
+    expect(last(t3.woken).message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
     expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Read access' }) })).toMatchObject({ posted: expect.any(String) });
     await idle(watch, 'Post reply');
     expect(place.holding(`🤖: ${ANSWER}`).length).toBe(1);
@@ -915,52 +932,56 @@ for (const { name, make, fromBefore } of PLACES) {
 
   test(`${name}: a reply that names no model is sent back with why, and its words naming one are posted with the model under the harness`, async () => {
     const { place, folder, t3, jev, watch, key } = await asked();
-    expect(t3.woken.at(-1)!.message).toContain(MODEL_RULE);
-    const reply = asWritten.get(watch)!;
+    expect(last(t3.woken).message).toContain(MODEL_RULE);
+    const reply = Option.getOrThrow(Option.fromUndefinedOr(asWritten.get(watch)));
     expect(await reply({ key, text: ANSWER })).toEqual({ refused: `The reply was sent back to drafting. ${MODEL_MISSING_FAILURE}` });
     await idle(watch, 'Post reply');
     expect(place.holding(ANSWER)).toEqual([]);
     expect(jev.asked).toEqual([]);
     await deliver(watch);
-    expect(t3.woken.at(-1)!.message).toContain(MODEL_MISSING_FAILURE);
-    expect(t3.woken.at(-1)!.message).toContain(`skill-sync reply ${key}`);
-    expect(rows(folder, 'SELECT model FROM comment_post_models')).toEqual([{ model: null }]);
+    expect(last(t3.woken).message).toContain(MODEL_MISSING_FAILURE);
+    expect(last(t3.woken).message).toContain(`skill-sync reply ${key}`);
+    expect(rows(folder, 'SELECT model FROM comment_post_models')).toEqual([{ model: noValue }]);
     expect(await reply({ key, text: `${ANSWER}\nModel: gpt-6.3-astra` })).toMatchObject({ posted: expect.any(String) });
     await idle(watch, 'Post reply');
-    const [posted] = place.holding(`🤖: ${ANSWER}`);
+    const posted = head(place.holding(`🤖: ${ANSWER}`));
     expect(posted).not.toContain(`${ANSWER}\nModel:`);
-    const footer = posted!.split('\n\n').at(-1)!;
+    const footer = last(posted.split('\n\n'));
     expect(footer).toStartWith(place.source().replyFormat === 'plain' ? 'Harness: t3\nModel: gpt-6.3-astra\nRead: ' : '**Harness:** t3\n**Model:** gpt-6.3-astra\n**Read**: ');
   }, 60_000);
 
   test(`${name}: what is watched says when it was read, and while that fails since when and why, through a restart`, async () => {
     const { place, folder, watch, restart } = await setUp({ unread: true });
     const source = place.source();
-    const watched = async (w: Watch) => (await Effect.runPromise(Effect.gen(() => w.store.watched(source)))).map(watchedPlace)[0]!;
+    const watched = async (w: Watch) => head((await Effect.runPromise(Effect.gen(() => w.store.watched(source)))).map(watchedPlace));
     const unread = await watched(watch);
-    expect([unread.lastRead, unread.failing]).toEqual([null, null]);
+    expect(Option.fromNullOr(unread.lastRead)).toEqual(Option.none());
+    expect(Option.fromNullOr(unread.failing)).toEqual(Option.none());
     await find(folder, watch);
     const read = await watched(watch);
-    expect(read.failing).toBeNull();
+    expect(Option.fromNullOr(read.failing)).toEqual(Option.none());
     place.service.tokens.clear();
     ahead += 100;
     await find(folder, watch);
     const failing = await watched(watch);
     expect(failing.lastRead).toBe(read.lastRead);
-    expect(failing.failing!.reason).toContain('needs signing in again');
-    const since = failing.failing!.since;
-    expect(Date.parse(since) - Date.parse(read.lastRead!)).toBeGreaterThan(90_000);
+    const failingState = Option.getOrThrow(Option.fromNullOr(failing.failing));
+    expect(failingState.reason).toContain('needs signing in again');
+    const since = failingState.since;
+    expect(Date.parse(since) - Date.parse(Option.getOrThrow(Option.fromNullOr(read.lastRead)))).toBeGreaterThan(90_000);
     const next = await restart();
     ahead += 100;
     await find(folder, next);
     const still = await watched(next);
-    expect([still.lastRead, still.failing!.since]).toEqual([read.lastRead, since]);
-    for (const line of still.kind === 'google-doc' ? still.subtabs : still.kind === 'github-pull-requests' ? still.authors : still.kind === 'confluence' ? still.pages : []) expect([line.lastRead, line.failing!.since]).toEqual([read.lastRead, since]);
-    if (still.kind === 'github-pull-requests') expect(still.authors[0]!.openPullRequests.map((p) => [p.title, p.failing!.since])).toEqual([['Change 1', since]]);
-    else if (still.kind === 'google-doc') expect(still.subtabs[0]!.path).toBe('Tab t.1');
+    expect([still.lastRead, Option.getOrThrow(Option.fromNullOr(still.failing)).since]).toEqual([read.lastRead, since]);
+    for (const line of still.kind === 'google-doc' ? still.subtabs : still.kind === 'github-pull-requests' ? still.authors : still.kind === 'confluence' ? still.pages : []) {
+      expect([line.lastRead, Option.getOrThrow(Option.fromNullOr(line.failing)).since]).toEqual([read.lastRead, since]);
+    }
+    if (still.kind === 'github-pull-requests') expect(head(still.authors).openPullRequests.map((p) => [p.title, Option.getOrThrow(Option.fromNullOr(p.failing)).since])).toEqual([['Change 1', since]]);
+    else if (still.kind === 'google-doc') expect(head(still.subtabs).path).toBe('Tab t.1');
     place.service.tokens.add('token-1');
     await find(folder, next);
-    expect((await watched(next)).failing).toBeNull();
+    expect(Option.fromNullOr((await watched(next)).failing)).toEqual(Option.none());
   }, 90_000);
 
   for (const answer of [
@@ -974,10 +995,12 @@ for (const { name, make, fromBefore } of PLACES) {
       const source = place.source();
       for (let i = 0; i < 20; i++) place.service.faults.push({ on: () => true, does: { answer: () => new Response('{}', { status: answer.status }) } });
       await find(folder, watch);
-      const found = (await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace)[0]!;
-      expect(found.lastRead).toBeNull();
-      expect(found.failing!.reason).toMatch(answer.reason(place));
-      for (const line of found.kind === 'google-doc' ? found.subtabs : found.kind === 'github-pull-requests' ? found.authors : found.kind === 'confluence' ? found.pages : []) expect(line.failing!.reason).toMatch(answer.reason(place));
+      const found = head((await Effect.runPromise(Effect.gen(() => watch.store.watched(source)))).map(watchedPlace));
+      expect(Option.fromNullOr(found.lastRead)).toEqual(Option.none());
+      expect(Option.getOrThrow(Option.fromNullOr(found.failing)).reason).toMatch(answer.reason(place));
+      for (const line of found.kind === 'google-doc' ? found.subtabs : found.kind === 'github-pull-requests' ? found.authors : found.kind === 'confluence' ? found.pages : []) {
+        expect(Option.getOrThrow(Option.fromNullOr(line.failing)).reason).toMatch(answer.reason(place));
+      }
     }, 60_000);
   }
 }
@@ -1031,7 +1054,7 @@ test('a Doc comment no agent has replied to is queued once, however long it was 
   const next = await watchOn({ folder, sources: [place.source()], told: t3 });
   await find(folder, next);
   expect(t3.keys().length).toBe(1);
-  expect(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM comments WHERE found = 'queued'")[0]!.n).toBe(1);
+  expect(head(rows<{ n: number }>(folder, "SELECT COUNT(*) AS n FROM comments WHERE found = 'queued'")).n).toBe(1);
 }, 60_000);
 
 test('a clanker APPROVED in a Doc thread whose comment was answered before the watch reaches its project, and its answer is posted', async () => {
@@ -1068,7 +1091,7 @@ test('a Doc comment an earlier version kept as from before is looked at again, a
   const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
   await find(folder, watch);
   expect(t3.woken.length).toBe(1);
-  expect(t3.woken[0]!.message).toContain('kept as from before');
+  expect(head(t3.woken).message).toContain('kept as from before');
 }, 60_000);
 
 test('a comment in the second its pull request was first watched is delivered, since which came first is not known', async () => {
@@ -1078,7 +1101,7 @@ test('a comment in the second its pull request was first watched is delivered, s
   const watch = await watchOn({ folder, sources: [place.source()], told: t3 });
   place.comment('in that second');
   await find(folder, watch);
-  expect([t3.keys().length, t3.woken[0]!.message.includes('in that second')]).toEqual([1, true]);
+  expect([t3.keys().length, head(t3.woken).message.includes('in that second')]).toEqual([1, true]);
 }, 60_000);
 
 test('a 👍 taken back and given again, or given after a 👎 and taken back, is acknowledged and delivered once', async () => {
@@ -1093,7 +1116,7 @@ test('a 👍 taken back and given again, or given after a 👎 and taken back, i
   await give(watch, keyOfComment(t3), RENAME_PLAN);
   place.later();
   await find(folder, watch);
-  const plan = place.github.notes.find((n) => n.body.includes('**Plan**'))!;
+  const plan = findOrThrow(place.github.notes, (n) => n.body.includes('**Plan**'));
   // Each change is read with the next change to the pull request: a verdict stops the cheap poll asking.
   const again = async (...contents: ReadonlyArray<'THUMBS_UP' | 'THUMBS_DOWN'>) => {
     plan.reactions.length = 0;
@@ -1112,11 +1135,11 @@ test('a 👍 taken back and given again, or given after a 👎 and taken back, i
 }, 90_000);
 
 test('a reply asked for while the watch starts waits for it, and is answered by the watch that started', async () => {
-  let start: (watch: CommentWatch) => void = () => undefined;
+  let start: (watch: CommentWatch) => void = () => {};
   const watch = startedCommentWatch(new Promise<CommentWatch>((resolve) => { start = resolve; }));
   const replied = watch.reply({ key: 'k', text: 'words' });
   const watched = watch.watching();
-  start({ notWatching: null, watching: async () => ({ state: 'nothing set up' }), reply: async (words) => ({ posted: `posted ${words.text}` }), flags: async () => [], changeFlag: async () => ({ refused: 'no flags' }) });
+  start({ notWatching: noValue, watching: async () => ({ state: 'nothing set up' }), reply: async (words) => ({ posted: `posted ${words.text}` }), flags: async () => [], changeFlag: async () => ({ refused: 'no flags' }) });
   expect([await replied, await watched]).toEqual([{ posted: 'posted words' }, { state: 'nothing set up' }]);
 });
 
@@ -1138,11 +1161,11 @@ test('a rejected plan is told, gets no acknowledgement, and takes no words', asy
   await give(watch, keyOfComment(t3), RENAME_PLAN);
   place.later();
   await find(folder, watch);
-  place.github.react(place.github.notes.find((n) => n.body.includes('**Plan**'))!, 'THUMBS_DOWN');
+  place.github.react(findOrThrow(place.github.notes, (n) => n.body.includes('**Plan**')), 'THUMBS_DOWN');
   await find(folder, watch);
-  expect(t3.woken[1]!.message).toContain('plan rejected');
+  expect(at(t3.woken, 1).message).toContain('plan rejected');
   expect(place.holding('Plan is approved')).toEqual([]);
-  const { key } = rows<{ key: string }>(folder, "SELECT key FROM comments WHERE kind = 'plan rejected'")[0]!;
+  const { key } = head(rows<{ key: string }>(folder, "SELECT key FROM comments WHERE kind = 'plan rejected'"));
   expect(await give(watch, key, '- But I think so.')).toHaveProperty('refused');
 }, 60_000);
 
@@ -1159,7 +1182,7 @@ test('an acknowledgement with its hidden line is found on GitHub with no record 
     await find(folder, watch);
     place.later();
     place.github.note({ on: place.pull, text: '🤖: **Plan**\nRename it.', kind: 'line' });
-    const plan = place.github.notes.at(-1)!;
+    const plan = last(place.github.notes);
     place.github.react(plan, 'THUMBS_UP');
     const line = acknowledgementLine(`${place.github.nodeId(plan)}/approved`);
     // What a daemon before this one left, with no record of it in this one's database.
@@ -1192,7 +1215,7 @@ test('a full Docs plan keeps its approval target when its timing receipt is retr
   await post(watch);
   expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
   expect(place.holding(RENAME_PLAN)).toEqual([`🤖: ${plan}`]);
-  const receipt = place.holding('Harness:')[0]!;
+  const receipt = head(place.holding('Harness:'));
   expect(receipt).toContain('Total:');
   expect(Buffer.byteLength(receipt)).toBeLessThanOrEqual(2048);
   await stop(watch);
@@ -1204,7 +1227,7 @@ test('a full Docs plan keeps its approval target when its timing receipt is retr
   expect(place.holding('Harness:')).toEqual([receipt]);
   place.approve(RENAME_PLAN);
   await find(folder, next);
-  expect(t3.woken.at(-1)?.message).toContain('plan approved');
+  expect(last(t3.woken).message).toContain('plan approved');
 }, 60_000);
 
 test("a Doc's comment ids that differ only in case are two comments", async () => {
@@ -1231,13 +1254,13 @@ test('a platform view draws the watch with each of its workflows', async () => {
 test('every place the kinds are tested on is here', () => { expect(PLACES.map((p: { readonly name: string; readonly make: () => Place; readonly fromBefore: boolean }) => p.name)).toEqual(['a Google Doc', 'pull requests', 'a Figma file']); });
 
 const expectTimedSlack = (slack: FakeSlack, root: string, body: string) => {
-  const sent = slack.posts.at(-1)!;
+  const sent = last(slack.posts);
   expect(sent.thread_ts).toBe(root);
   const [words, footer] = sent.text.split('\n\n');
   expect(words).toBe(body);
   expect(footer).toMatch(/^\*\*Harness:\*\* t3\n\*\*Model:\*\* test-model-1\n\*\*Read\*\*: .+\n\*\*Waiting\*\*: .+\n\*\*Agentic\*\*: .+\n\*\*Total\*\*: .+$/);
   expect(sent.blocks[0]).toMatchObject({ type: 'rich_text' });
-  expect(postedText({ ...slack.messages.at(-1)!, text: 'collapsed fallback' })).toBe(sent.text);
+  expect(postedText({ ...last(slack.messages), text: 'collapsed fallback' })).toBe(sent.text);
 };
 
 test('Slack keeps 👀 through redrafting, restart and a lost response, then recognizes the posted reply once', async () => {
@@ -1258,7 +1281,7 @@ test('Slack keeps 👀 through redrafting, restart and a lost response, then rec
   jev.fragmentsIn.add('Test successful.');
   expect(await give(watch, key, '- Test successful.')).toEqual({ refused: expect.stringContaining('sent back to drafting') });
   await deliver(watch);
-  expect(told.woken.at(-1)!.message).toContain('Redraft it');
+  expect(last(told.woken).message).toContain('Redraft it');
   await stop(watch);
   const next = await start();
   await find(folder, next);
@@ -1291,16 +1314,19 @@ test('Slack retries a lost image reply with the same footer after its last image
   const told = new FakeT3();
   const source = slack.source(path.join(folder, 'tokens'));
   const uploads: string[] = [];
-  source.images = function* () {
-    return {
-      *upload(image, receipt) {
-        if (receipt.previous) return receipt.previous;
-        uploads.push(image.alt);
-        return 'F' + uploads.length;
-      },
-      *verify() {},
-    };
-  };
+  Object.defineProperty(source, 'images', {
+    value: Option.some(function* () {
+      return {
+        reference: Option.none(),
+        *upload(image: { readonly alt: string }, receipt: { readonly previous: Option.Option<string> }) {
+          if (Option.isSome(receipt.previous)) return receipt.previous.value;
+          uploads.push(image.alt);
+          return 'F' + uploads.length;
+        },
+        *verify() {},
+      };
+    }),
+  });
   const watch = await watchOn({ folder, told, sources: [source] });
   await find(folder, watch);
   slack.say({ text: MENTION + ' show the images' });
@@ -1319,10 +1345,10 @@ test('Slack retries a lost image reply with the same footer after its last image
   slack.faults.push({ on: r => r.url.endsWith('/chat.postMessage'), does: 'lost' });
   await post(watch);
   expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeFalse();
-  const message = slack.messages.at(-1)!;
+  const message = last(slack.messages);
   expect(postedFiles(message)).toEqual([{ remote: 'F1', alt: 'First', after: 1 }, { remote: 'F2', alt: 'Last', after: 2 }]);
   expect(postedText(message)).toStartWith('🤖: - I checked the first image.\n- I checked the last image.\n\n**Harness:** t3\n');
-  expect(postedText(message)).toBe(slack.posts[0]!.text);
+  expect(postedText(message)).toBe(head(slack.posts).text);
   ahead += 61;
   await post(watch);
   expect(await Effect.runPromise(Effect.gen(() => watch.store.isAnswered(key)))).toBeTrue();
@@ -1336,8 +1362,8 @@ const slackTask = (key: string) => {
   const run = `run:thread:${encodeURIComponent(threadId)}:ordinal:1`;
   const task = {
     taskId, childNodeId: taskId, childThreadId: threadId, childRunId: run, providerInstanceId: 'codex',
-    status: 'running', workState: 'working', hasPendingChildRuns: false, latestTerminalRunId: null,
-    latestTerminalStatus: null, pendingApproval: null, hasPendingQuestion: false, summary: null,
+    status: 'running', workState: 'working', hasPendingChildRuns: false, latestTerminalRunId: noValue,
+    latestTerminalStatus: noValue, pendingApproval: noValue, hasPendingQuestion: false, summary: noValue,
   };
   const thread = {
     threadId, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: 'project', providerInstanceId: 'codex',
@@ -1357,24 +1383,24 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
     const initial = yield* source.newSince(Option.none());
     slack.say({ text: MENTION + ' rename' });
     const request = yield* source.newSince(Option.some(initial.cursor));
-    yield* source.reply(request.events[0]!.event, '🤖: ' + RENAME_PLAN);
-    slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+    yield* source.reply(head(request.events).event, '🤖: ' + RENAME_PLAN);
+    slack.reactors({ ts: last(slack.messages).ts, name: '+1' }).add('UPERSON');
     return yield* source.newSince(Option.some(request.cursor));
   }));
-  const event = listing.events[0]!.event;
+  const event = head(listing.events).event;
   expect(event.kind).toBe('plan approved');
   const { key } = event;
   const { task, thread, run } = slackTask(key);
   const other = { ...event, key: keyOf({ of: 'another', id: key }), kind: 'comment' as const, text: 'Keep this request.' };
   const takeOther = () => Effect.runPromise(Effect.gen(() => first.store.take({ source: 'other',
-    listing: { ...listing, events: [{ event: other, before: false, conversation: other.ref }] }, *classify() { return 'queued'; }, at: 2 })));
-  await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, *classify() { return 'queued'; }, at: 1 })));
+    listing: { ...listing, events: [{ event: other, before: false, reopens: false, conversation: other.ref }] }, pickup: Option.none(), tag: Option.none(), *classify() { return 'queued'; }, at: 2 })));
+  await Effect.runPromise(Effect.gen(() => first.store.take({ source: 'slack', listing, pickup: Option.none(), tag: Option.none(), *classify() { return 'queued'; }, at: 1 })));
   if (stage === 'recovery') {
     await deliver(first);
     expect(told.woken).toHaveLength(1);
     const failed = JSON.stringify({ attempt: 1,
       task: { ...task, status: 'failed', workState: 'result_available', latestTerminalRunId: run, latestTerminalStatus: 'failed' },
-      thread: { ...thread, status: 'failed', activeRunId: null } });
+      thread: { ...thread, status: 'failed', activeRunId: noValue } });
     expect(await first.reply({ key, text: failed })).toHaveProperty('waiting');
     await takeOther();
   } else {
@@ -1386,7 +1412,7 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
     }
   }
   const before = told.woken.length;
-  const prepared = rows<{ id: string }>(folder, 'SELECT id FROM comment_deliveries WHERE told_at IS NULL')[0];
+  const prepared = EffectArray.head(rows<{ id: string }>(folder, 'SELECT id FROM comment_deliveries WHERE told_at IS NULL'));
   await stop(first);
   const channels = stage === 'queued' ? [{ channel: 'COTHER' }]
     : [{ channel: CHANNEL, watchId: 'new' }];
@@ -1396,13 +1422,13 @@ test.each(['queued', 'prepared', 'recovery'])('Slack withdraws a stale %s approv
   await deliver(next);
   await deliver(next);
   expect(told.woken.slice(before)).toHaveLength(1);
-  const sent = told.woken.at(-1)!;
+  const sent = last(told.woken);
   expect(sent.message).toContain(other.text);
   expect(sent.message).not.toContain(key);
-  if (stage === 'prepared') expect(sent.id).toBe(prepared!.id);
+  if (stage === 'prepared') expect(sent.id).toBe(Option.getOrThrow(prepared).id);
   if (stage === 'queued') {
     // Prepare refuses a stale acknowledgement before a delivery exists to withdraw.
-    expect(rows(folder, "SELECT key, delivery FROM comments WHERE kind = 'plan approved'")).toEqual([{ key, delivery: null }]);
+    expect(rows(folder, "SELECT key, delivery FROM comments WHERE kind = 'plan approved'")).toEqual([{ key, delivery: noValue }]);
     expect(rows(folder, "SELECT key FROM comment_posts WHERE purpose = 'acknowledgement' AND refused IS NOT NULL AND posted_at IS NULL")).toEqual([{ key }]);
     expect(fs.readdirSync(watchHeld(folder))).not.toContain(`event-${key}.json`);
   } else {
@@ -1429,15 +1455,15 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   expect(await first.watch.reply({ key: question, text: RENAME_PLAN })).toHaveProperty('posted');
   await idle(first.watch, 'Post reply');
   expectTimedSlack(slack, root, '🤖: ' + RENAME_PLAN);
-  const plan = slack.messages.at(-1)!.ts;
+  const plan = last(slack.messages).ts;
   const approval = slack.reactors({ ts: plan, name: '+1' });
   approval.add('UPERSON');
   await find(folder, first.watch);
   const key = keyOfComment(told);
   expect(key).not.toBe(question);
-  expect(told.woken.at(-1)!.message).toContain(`delegate_task once with clientRequestId slack-${key}-1`);
-  expect(told.woken.at(-1)!.message).toContain('t3_thread_read.thread');
-  expect(told.woken.at(-1)!.message).toContain('already posted there');
+  expect(last(told.woken).message).toContain(`delegate_task once with clientRequestId slack-${key}-1`);
+  expect(last(told.woken).message).toContain('t3_thread_read.thread');
+  expect(last(told.woken).message).toContain('already posted there');
   expect(slack.posts.at(-1)).toMatchObject({ thread_ts: root, text: '🤖: Plan is approved, working on it...' });
   expect(await Effect.runPromise(Effect.gen(() => first.watch.store.isAnswered(key)))).toBeFalse();
   expect(rows(folder, 'SELECT * FROM discord_attempts')).toEqual([]);
@@ -1448,7 +1474,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   const result = {
     attempt: 1,
     task: { ...task, status: 'completed', workState: 'result_available', latestTerminalRunId: run, latestTerminalStatus: 'completed', summary: 'Done.' },
-    thread: { ...thread, status: 'completed', activeRunId: null },
+    thread: { ...thread, status: 'completed', activeRunId: noValue },
   };
   const verified = `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.\n- The [checks](https://github.com/example/project/actions/runs/123) passed.`;
   const done = JSON.stringify({ ...result, verified });
@@ -1480,14 +1506,14 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   expect(await reply(done.replace('I renamed the tab.', 'Tab renamed.'))).toHaveProperty('refused');
   await idle(first.watch, 'Post reply');
   await deliver(first.watch);
-  expect(told.woken.at(-1)!.message).toContain('owning topical thread owner');
+  expect(last(told.woken).message).toContain('owning topical thread owner');
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
 
-  expect(await asWritten.get(first.watch)!({ key, text: done })).toEqual({ refused: `The reply was sent back to drafting. ${MODEL_MISSING_FAILURE}` });
+  expect(await Option.getOrThrow(Option.fromUndefinedOr(asWritten.get(first.watch)))({ key, text: done })).toEqual({ refused: `The reply was sent back to drafting. ${MODEL_MISSING_FAILURE}` });
   await idle(first.watch, 'Post reply');
   await deliver(first.watch);
-  expect(told.woken.at(-1)!.message).toContain(MODEL_MISSING_FAILURE);
-  expect(told.woken.at(-1)!.message).toContain('owning topical thread owner');
+  expect(last(told.woken).message).toContain(MODEL_MISSING_FAILURE);
+  expect(last(told.woken).message).toContain('owning topical thread owner');
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
   const handed = await Effect.runPromise(handOver({
     store: first.watch.store, sources: [first.source], tag: TAG, now: () => Date.now() / 1000, t3Project: 'project',
@@ -1497,7 +1523,7 @@ test('Slack posts only the claimed worker’s result, recovering a lost post acr
   await post(first.watch);
   await until('Slack completion', () => slack.posts.length === 3);
   await idle(first.watch, 'Post reply');
-  const completion = slack.messages.at(-1)!.ts;
+  const completion = last(slack.messages).ts;
   expectTimedSlack(slack, root, '🤖: ' + verified);
   expect(rows(folder, 'SELECT * FROM comment_completions')).toEqual([]);
   await stop(first.watch);
@@ -1548,7 +1574,7 @@ const claimedInSlack = async () => {
   await find(folder, watch);
   expect(await watch.reply({ key: keyOfComment(told), text: RENAME_PLAN })).toHaveProperty('posted');
   await idle(watch, 'Post reply');
-  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  slack.reactors({ ts: last(slack.messages).ts, name: '+1' }).add('UPERSON');
   await find(folder, watch);
   const key = keyOfComment(told);
   const { task, thread, run } = slackTask(key);
@@ -1564,7 +1590,7 @@ const claimedInSlack = async () => {
   // As T3 shows them once the first run has ended: the task keeps that end, whatever later runs do in its child.
   const ended = {
     task: { ...task, status: 'completed', workState: 'result_available', latestTerminalRunId: run, latestTerminalStatus: 'completed' },
-    thread: { ...thread, status: 'completed', activeRunId: null },
+    thread: { ...thread, status: 'completed', activeRunId: noValue },
   };
   return { slack, folder, told, watch, root, key, task, thread, run, ended, turn };
 };
@@ -1580,7 +1606,7 @@ test("a Slack plan's thread gets a check-in each hour its worker turn runs, by S
   ahead += 60;
   await turn();
   await until('the request for a check-in', () => told.woken.length === woken + 1);
-  expect(told.woken.at(-1)!.message).toContain('Forward this progress request to the owning topical thread owner');
+  expect(last(told.woken).message).toContain('Forward this progress request to the owning topical thread owner');
   const update = '- Done: I renamed the tab in the code.\n- Remaining: CI is running on the branch now.';
   expect(await watch.reply({ key, text: JSON.stringify({ attempt: 1, task, thread, progress: update }) })).toHaveProperty('posted');
   await idle(watch, 'Post reply');
@@ -1625,7 +1651,7 @@ test("a Slack plan's Blocked post ends its worker's turn, and the person's tagge
   slack.say({ thread_ts: root, text: MENTION + ' Redirect it.' });
   await find(folder, watch);
   await until('the answer', () => told.woken.length === woken + 1);
-  expect(told.woken.at(-1)!.message).toContain('Redirect it.');
+  expect(last(told.woken).message).toContain('Redirect it.');
   // The owning thread sends it into the same child: T3 shows the turn it starts as the ended task's pending child run.
   const second = run.replace(':ordinal:1', ':ordinal:2');
   const going = { attempt: 1, task: { ...ended.task, hasPendingChildRuns: true }, thread: { ...thread, latestRunId: second, activeRunId: second } };
@@ -1655,7 +1681,7 @@ test('a title suggested with a Slack reply is taken, posted without it, and chan
   slack.say({ text: MENTION + ' can you read this channel?' });
   await find(folder, watch);
   const key = keyOfComment(told);
-  expect(told.woken.at(-1)!.message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
+  expect(last(told.woken).message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
   expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Read access' }) })).toMatchObject({ posted: expect.any(String) });
   await idle(watch, 'Post reply');
   expect(slack.posts).toHaveLength(1);
@@ -1679,7 +1705,7 @@ test('a title suggested with a Confluence reply is taken, posted without it, and
   site.post({ page: DRAFT, parent: CONFLUENCE_THREAD, author: SOMEONE, text: `Can @${TAG} say why the fox is red?` });
   await find(folder, watch);
   const key = keyOfComment(told);
-  expect(told.woken.at(-1)!.message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
+  expect(last(told.woken).message).toContain(`This conversation has no title yet, so a title is optional. ${SUGGEST_TITLE}`);
   const writes = () => site.requests.filter((r) => r.method !== 'GET').length;
   const before = writes();
   expect(await watch.reply({ key, text: JSON.stringify({ text: ANSWER, threadTitle: 'Fox colour' }) })).toMatchObject({ posted: expect.any(String) });
@@ -1694,12 +1720,15 @@ test('a title suggested with a Confluence reply is taken, posted without it, and
 
 for (const { name, make } of PLACES) {
   /** A comment answered with a plan, posted and read back, on a watch whose agent step answers with `lesson`. */
-  const planned = async (input: { readonly lesson?: string | null; readonly losesAnswers?: number } = {}) => {
+  const planned = async ({ lesson = Option.none<string>(), losesAnswers }: { readonly lesson?: Option.Option<string>; readonly losesAnswers?: number } = {}) => {
     const place = make();
     const folder = folderFor();
     const t3 = new FakeT3();
-    const writer = new FakeWriter(() => JSON.stringify({ lesson: input.lesson ?? null }));
-    const refinement = refinementIntake(path.join(folder, 'refinement'), input.losesAnswers === undefined ? {} : { losesAnswers: input.losesAnswers });
+    const writer = new FakeWriter(() => JSON.stringify({ lesson: Option.getOrNull(lesson) }));
+    const refinement = refinementIntake(
+      path.join(folder, 'refinement'),
+      Option.match(Option.fromUndefinedOr(losesAnswers), { onNone: () => ({}), onSome: (count) => ({ losesAnswers: count }) }),
+    );
     const watch = await watchOn({ folder, sources: [place.source()], told: t3, writer, handOverFeedback: refinement.handOver });
     await find(folder, watch);
     place.later();
@@ -1734,22 +1763,22 @@ for (const { name, make } of PLACES) {
 
   test(`${name}: a comment on the pending plan without the marker goes to Find lesson, and only the lesson is handed over`, async () => {
     const lesson = 'Ask which name to use before planning a rename.';
-    const up = await planned({ lesson });
+    const up = await planned({ lesson: Option.some(lesson) });
     up.place.reply('rename the tab', 'use the name the team chose in the design doc');
     up.place.later();
     await find(up.folder, up.watch);
     await handOverFeedback(up.watch);
     expect(await up.refinement.items()).toEqual([{ id: expect.stringMatching(/-plan-lesson-[0-9a-f]{24}$/), text: lesson }]);
     expect(up.writer.requests).toHaveLength(1);
-    const [asked] = up.writer.requests;
-    expect(asked!.system).toContain('Leave out every name of a person, company, product, repository');
-    expect(asked!.prompt).toContain('I will rename the tab.');
-    expect(asked!.prompt).toContain('use the name the team chose in the design doc');
+    const asked = head(up.writer.requests);
+    expect(asked.system).toContain('Leave out every name of a person, company, product, repository');
+    expect(asked.prompt).toContain('I will rename the tab.');
+    expect(asked.prompt).toContain('use the name the team chose in the design doc');
     expect(up.t3.woken.map((d) => d.message).join('\n')).toContain('the watch hands any lesson in it for other work to skill refinement itself');
   }, 60_000);
 
   test(`${name}: a comment with no reusable lesson hands nothing over, and a comment on no pending plan never reaches Find lesson`, async () => {
-    const up = await planned({ lesson: null });
+    const up = await planned({ lesson: Option.none() });
     up.place.reply('rename the tab', 'thanks, that looks right');
     up.place.comment('what time is it?');
     up.place.later();
@@ -1762,7 +1791,7 @@ for (const { name, make } of PLACES) {
 
   test(`${name}: a hand-over whose answer was lost is retried onto the item it made, and the lesson is not looked for again`, async () => {
     const lesson = 'Confirm the target before planning a rename.';
-    const up = await planned({ lesson, losesAnswers: 1 });
+    const up = await planned({ lesson: Option.some(lesson), losesAnswers: 1 });
     up.place.reply('rename the tab', 'no, the other tab');
     up.place.post('rename the tab', '@clanker FEEDBACK: say which tab a plan changes');
     up.place.later();
@@ -1782,10 +1811,10 @@ for (const { name, make } of PLACES) {
 }
 
 /** The variants `skill-sync flag show` says cannot run here, with why, for a watch whose subscriptions are `agents`. */
-const cannotRun = async (input: { readonly folder: string; readonly agents: WriterSelection | undefined }) => {
+const cannotRun = async (input: { readonly folder: string; readonly agents: Option.Option<WriterSelection> }) => {
   const told = new FakeT3();
   const sources = [docPlace().source()];
-  const variants = experimentVariants({ folder: input.folder, sources, claudeCommand: undefined, account: path.join(input.folder, '.claude'), agents: input.agents });
+  const variants = experimentVariants({ folder: input.folder, sources, claudeCommand: noUndefined, account: path.join(input.folder, '.claude'), agents: Option.getOrUndefined(input.agents) });
   const watch = await watchOn({ folder: input.folder, sources, told, variants });
   return (await watch.flags()).flatMap((flag) => flag.unavailable);
 };
@@ -1800,18 +1829,18 @@ test.each([
   const cli = path.join(home, '.local', 'bin', provider);
   fs.mkdirSync(path.dirname(cli), { recursive: true });
   fs.writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 });
-  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: provider === 'claude' ? cli : undefined, subscriptions: [{ provider, account, model: 'm' }] });
+  const agents = liveWritersOption({ home, scratch: path.join(folder, 'agents'), claudeCommand: provider === 'claude' ? cli : noUndefined, subscriptions: [{ provider, account, model: 'm' }] });
   expect(await cannotRun({ folder, agents })).toEqual([{ variant: 'native', reason: 'no claude CLI was found on this machine' }]);
 });
 
 test('flag show says why custom cannot run: no subscription can run here, or none can start its adapter', async () => {
-  expect((await cannotRun({ folder: folderFor(), agents: undefined })).find((u) => u.variant === 'custom')).toEqual({ variant: 'custom', reason: NO_SUBSCRIPTION });
+  expect((await cannotRun({ folder: folderFor(), agents: Option.none() })).find((u) => u.variant === 'custom')).toEqual({ variant: 'custom', reason: NO_SUBSCRIPTION });
   const withoutAdapter: InferenceSubscription = {
     tool: 'claude:.claude', provider: 'claude', model: 'm', acpAgent: () => Option.none(),
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write() { return yield* Effect.fail(new WriterError({ reason: 'never asked to write' })); },
   };
-  expect((await cannotRun({ folder: folderFor(), agents: selectWriter([withoutAdapter]) })).find((u) => u.variant === 'custom')).toEqual({
+  expect((await cannotRun({ folder: folderFor(), agents: Option.some(selectWriter([withoutAdapter])) })).find((u) => u.variant === 'custom')).toEqual({
     variant: 'custom', reason: 'no inference subscription here can start its Agent Client Protocol agent: no Node.js was found to run it on, or skill-sync\'s install lacks it',
   });
 });
@@ -1826,8 +1855,8 @@ test('overlapping project watches deliver once and a lost ticket reply is recogn
   fixture.changed = new Date(Date.now() + 1000).toISOString();
   await find(folder, watch);
   expect(told.keys()).toHaveLength(1);
-  expect(told.woken[0]!.target).toMatchObject({ kind: 'project' });
-  expect(told.woken[0]!.message).toContain('ticket context');
+  expect(head(told.woken).target).toMatchObject({ kind: 'project' });
+  expect(head(told.woken).message).toContain('ticket context');
   const key = keyOfComment(told);
   fixture.service.faults.push({ on: (r) => r.method === 'POST' && r.url.endsWith('/comments'), does: 'lost' });
   expect(await give(watch, key, ANSWER)).toHaveProperty('waiting');
@@ -2247,7 +2276,7 @@ test("a Figma thread stays open in Figma once settled: it says so once, its agen
   await settleAll(folder, next);
   expect(told.woken).toHaveLength(1);
   expect(place.holding('🤖:')).toEqual([`🤖: ${RESOLVING}`, `🤖: ${SETTLED_REPLY}`]);
-  expect(place.figma.comments.every((c) => c.resolved_at === null)).toBeTrue();
+  expect(place.figma.comments.every((c) => Option.isNone(Option.fromNullOr(c.resolved_at)))).toBeTrue();
 }, 60_000);
 
 test.each([
@@ -2282,7 +2311,7 @@ test.each([
   expect(await settling()).toBe(1);
   reopen();
   await find(folder, watch);
-  expect(kept()).toEqual([{ ...signals[0]!, finished: 0 }]);
+  expect(kept()).toEqual([{ ...head(signals), finished: 0 }]);
   await stop(watch);
   const restarted = await start();
   await settleAll(folder, restarted);
@@ -2297,7 +2326,7 @@ test.each([
 const resolvable = [
   { name: 'a Google Doc', make: () => {
     const place = docPlace();
-    const threadOf = (text: string) => place.doc.threads.find((thread) => place.doc.posts(thread).some((p) => p.includes(text)))!;
+    const threadOf = (text: string) => findOrThrow(place.doc.threads, (thread) => place.doc.posts(thread).some((p) => p.includes(text)));
     return {
       place,
       // The editor's ✓ shows as a post with no words that resolves the comment, and its reopen as one that opens it.
@@ -2308,7 +2337,7 @@ const resolvable = [
   } },
   { name: 'pull requests', make: () => {
     const place = pullsPlace();
-    const rootOf = (text: string) => { const note = place.github.notes.find((n) => n.body.includes(text))!; return note.thread ?? note.id; };
+    const rootOf = (text: string) => { const note = findOrThrow(place.github.notes, (n) => n.body.includes(text)); return Option.getOrElse(Option.fromUndefinedOr(note.thread), () => note.id); };
     return {
       place,
       resolve: (text: string) => { place.github.resolved.add(rootOf(text)); },

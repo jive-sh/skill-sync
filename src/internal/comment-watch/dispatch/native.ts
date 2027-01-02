@@ -33,7 +33,7 @@ export class ClaudeSession implements IDraftingSession {
 
   *turn({ id, run, message, beforeSend, wake }: DraftingTurn): Effect.fn.Return<Option.Option<string>, ServiceUnavailable | WatchStoreError> {
     const receipt = this.receipt(id);
-    if (run.dispatched !== null) {
+    if (Option.isSome(Option.fromNullOr(run.dispatched))) {
       const result = yield* Effect.try({
         try: () => Schema.decodeUnknownOption(Result)(fs.readFileSync(receipt, 'utf8')),
         catch: () => unavailable('waiting for the original process or its exit is unknown'),
@@ -56,14 +56,19 @@ export class ClaudeSession implements IDraftingSession {
         const fd = fs.openSync(pending, 'wx', 0o600);
         try {
           // Never pass the daemon environment, webhook credentials, tools, plugins or project settings to a comment.
+          const env: Record<string, string> = { CLAUDE_CONFIG_DIR: account };
+          const maybeHome = Option.fromUndefinedOr(process.env['HOME']);
+          if (Option.isSome(maybeHome)) env['HOME'] = maybeHome.value;
+          const maybePath = Option.fromUndefinedOr(process.env['PATH']);
+          if (Option.isSome(maybePath)) env['PATH'] = maybePath.value;
           const child = Bun.spawn([
             command, '-p', '--output-format', 'json', run.resume ? '--resume' : '--session-id', run.session,
             '--restricted', '--safe-mode', '--tools', '', '--disallowedTools', 'mcp__*', '--strict-mcp-config',
             '--disable-slash-commands', '--permission-mode', 'dontAsk', '--setting-sources', '', '--system-prompt', DRAFTING_INSTRUCTIONS,
           ], {
             cwd: folder, stdin: new Blob([message]), stdout: fd, stderr: 'ignore',
-            env: { HOME: process.env['HOME'], PATH: process.env['PATH'], CLAUDE_CONFIG_DIR: account },
-            timeout: timeoutMs ?? 300_000, killSignal: 'SIGKILL',
+            env,
+            timeout: Option.getOrElse(Option.fromUndefinedOr(timeoutMs), () => 300_000), killSignal: 'SIGKILL',
           });
           void child.exited.then((code) => {
             if (code === 0) fs.renameSync(pending, receipt);

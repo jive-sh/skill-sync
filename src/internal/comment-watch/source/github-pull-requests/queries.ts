@@ -5,7 +5,7 @@
  * request's comments, about 16 points, are read only when its `updatedAt` changed. A reaction doesn't change it, which is why
  * those are read on their own.
  */
-import { Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
 import { RATE_LIMIT } from '../github-graphql';
 import { After, RestId, REVIEW_THREADS_PAGE, ReviewThreadPage } from '../github-review-threads';
 import type { RepositoryAuthor } from './settings';
@@ -86,7 +86,10 @@ export const pollQuery = (input: { readonly repositories: ReadonlyArray<string>;
       plans: nodes(ids: $plans) ${POLLED}
     }`,
     variables: {
-      ...Object.fromEntries(repositories.flatMap((r, i) => [[`ro${i}`, r.split('/')[0]!], [`rn${i}`, r.split('/')[1]!]])),
+      ...Object.fromEntries(repositories.flatMap((r, i) => {
+        const parts = r.split('/');
+        return [[`ro${i}`, Option.getOrElse(EffectArray.get(parts, 0), () => '')], [`rn${i}`, Option.getOrElse(EffectArray.get(parts, 1), () => '')]];
+      })),
       ...Object.fromEntries(authors.map((a, i) => [`u${i}`, a])),
       ...Object.fromEntries(pairs.map((p, i) => [`q${i}`, searchOf(p)])),
       plans,

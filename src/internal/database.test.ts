@@ -1,6 +1,6 @@
 import { Database as Connection } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
-import { Data, Effect, Fiber, pipe, type Scope } from 'effect';
+import { Data, Effect, Fiber, Option, pipe, type Scope } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import { SqlClient } from 'effect/sql';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -15,7 +15,7 @@ const migrations: Migrations = {
     yield* sql`CREATE TABLE notes (id TEXT PRIMARY KEY, text TEXT NOT NULL)`;
   }),
 };
-class Stop extends Data.TaggedError('Stop')<{}> {}
+class Stop extends Data.TaggedError('Stop')<Record<string, never>> {}
 
 const onFile = async (use: (file: string) => Generator<Effect.Effect<unknown, unknown, Scope.Scope>, void, never>) => {
   const folder = mkdtempSync(join(tmpdir(), 'database-'));
@@ -39,7 +39,7 @@ test('a failed transaction keeps nothing it wrote, an inner one included, and ru
     yield* database.transaction(add(database, `${name}, inner`));
     yield* database.afterCommit(Effect.sync(() => { done.push(name); }));
     expect(done).not.toContain(name);
-    if (fails) return yield* new Stop();
+    if (fails) return yield* new Stop({});
   }));
   expect(yield* Effect.flip(work('failed', true))).toBeInstanceOf(Stop);
   expect(yield* ids(database)).toEqual([]);
@@ -99,6 +99,11 @@ test('a failure is told in SQLite\'s own words, which say what a retry can fix',
     },
   }));
   expect(databaseFailure(broken)).toBe('table notes already exists');
+  expect(databaseFailure(Option.getOrNull(Option.none()))).toBe('null');
+  expect(databaseFailure('plain text')).toBe('plain text');
+  expect(databaseFailure({ reason: { cause: { message: 'database is locked' } } })).toBe('database is locked');
+  expect(databaseFailure({ cause: { message: 'disk I/O error' } })).toBe('disk I/O error');
+  expect(databaseFailure({ message: 'direct message' })).toBe('direct message');
 }));
 
 const SQL_BY_HAND = [

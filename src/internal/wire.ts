@@ -4,6 +4,7 @@
  * Declared in the library and imported by the service so there is one definition rather than two that
  * drift. The service depends on the library; nothing goes the other way.
  */
+import { Array as EffectArray, Option, Predicate } from 'effect';
 import { BOT_PERMISSIONS } from './discord/permissions';
 
 export interface RemoteFile {
@@ -79,13 +80,15 @@ export interface WorkflowAddress {
   readonly workflow: string;
 }
 export const formatWorkflowId = (address: WorkflowAddress): string => `${address.machineId}.${address.workflow}`;
-export function parseWorkflowId(id: string): WorkflowAddress | undefined {
+export function parseWorkflowIdOption(id: string): Option.Option<WorkflowAddress> {
   const dot = id.indexOf(".");
-  if (dot === -1) return undefined;
+  if (dot === -1) return Option.none();
   const machineId = id.slice(0, dot);
   const workflow = id.slice(dot + 1);
-  return isMachineId(machineId) && isWorkflowSlug(workflow) ? { machineId, workflow } : undefined;
+  return isMachineId(machineId) && isWorkflowSlug(workflow) ? Option.some({ machineId, workflow }) : Option.none();
 }
+export const parseWorkflowId = (id: string): WorkflowAddress | undefined =>
+  Option.getOrUndefined(parseWorkflowIdOption(id));
 
 /**
  * `POST /cli/sign-in-requests`: a request to sign this machine in, approved with the passkey on the page at `url`,
@@ -194,7 +197,8 @@ export type FolderState = "idle" | "attention";
  * and its files — and it is the unit of opting in: all of its files sync, or none do, so a skill never
  * arrives half-present on another machine.
  */
-export const skillOf = (path: string): string => path.split("/")[0]!;
+export const skillOf = (path: string): string =>
+  Option.getOrElse(EffectArray.head(path.split("/")), () => "");
 
 /** A file and the SHA-256 of its content — the same hash the server stores, so copies can be compared. */
 export interface FileHash {
@@ -498,8 +502,15 @@ export const FIGMA_TOKEN_PATH = "/figma/token";
 /** `<machine key>.<nonce>`: the machine the code goes to, and 32 random bytes in base64url that only its daemon knows. */
 export const figmaSignInState = (input: { readonly machineKey: string; readonly nonce: string }): string => `${input.machineKey}.${input.nonce}`;
 const FIGMA_SIGN_IN_STATE = /^(B[A-Za-z0-9_-]{86})\.[A-Za-z0-9_-]{43}$/;
+/** The machine key a state names, or none for text that is not a state. Pure. */
+export const machineKeyOfFigmaSignInStateOption = (state: string): Option.Option<string> =>
+  Option.flatMap(
+    Option.fromNullOr(FIGMA_SIGN_IN_STATE.exec(state)),
+    (match) => Option.filter(EffectArray.get(match, 1), Predicate.isString),
+  );
 /** The machine key a state names, or null for text that is not a state. Pure. */
-export const machineKeyOfFigmaSignInState = (state: string): string | null => FIGMA_SIGN_IN_STATE.exec(state)?.[1] ?? null;
+export const machineKeyOfFigmaSignInState = (state: string): string | null =>
+  Option.getOrNull(machineKeyOfFigmaSignInStateOption(state));
 
 /** `POST FIGMA_TOKEN_PATH`, by a signed-in daemon. The service adds the app's client ID and secret and asks Figma. */
 export type FigmaTokenRequest =
@@ -526,10 +537,19 @@ export type SlackBot =
   | { readonly state: "valid"; readonly name: string; readonly teamId: string }
   | { readonly state: "invalid"; readonly reason: string };
 
-export const isSlackTokens = (value: unknown): value is SlackTokens =>
-  typeof value === "object" && value !== null
-  && "botToken" in value && typeof value.botToken === "string" && /^xoxb-[A-Za-z0-9_-]{20,500}$/.test(value.botToken)
-  && "userToken" in value && typeof value.userToken === "string" && /^xoxp-[A-Za-z0-9_-]{20,500}$/.test(value.userToken);
+export const isSlackTokens = (value: unknown): value is SlackTokens => {
+  if (!Predicate.isObject(value)) return false;
+  const maybeBot = Option.filter(
+    "botToken" in value ? Option.fromUndefinedOr(value["botToken"]) : Option.none(),
+    Predicate.isString,
+  );
+  const maybeUser = Option.filter(
+    "userToken" in value ? Option.fromUndefinedOr(value["userToken"]) : Option.none(),
+    Predicate.isString,
+  );
+  return Option.isSome(maybeBot) && /^xoxb-[A-Za-z0-9_-]{20,500}$/.test(maybeBot.value)
+    && Option.isSome(maybeUser) && /^xoxp-[A-Za-z0-9_-]{20,500}$/.test(maybeUser.value);
+};
 
 /**
  * The machine's Discord bot, as Discord says it is now: none set, the bot its token belongs to (with the application id an

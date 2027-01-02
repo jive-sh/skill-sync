@@ -7,6 +7,7 @@
  * exceeded (-32003) instead, naming that reset time, as `claude-agent-acp` and `codex-acp` do.
  */
 import * as acp from '@agentclientprotocol/sdk';
+import { Option } from 'effect';
 import { Readable, Writable } from 'node:stream';
 
 export const FAKE_AGENT = import.meta.path;
@@ -14,8 +15,8 @@ export const FAKE_AGENT = import.meta.path;
 export const FAKE_MODEL = 'fake-model';
 
 if (import.meta.main) {
-  const reply = process.env['FAKE_ACP_REPLY'] ?? '- The fake agent answered.';
-  const quotaResetsAt = process.env['FAKE_ACP_QUOTA_RESETS_AT'];
+  const reply = Option.getOrElse(Option.fromUndefinedOr(process.env['FAKE_ACP_REPLY']), () => '- The fake agent answered.');
+  const quotaResetsAt = Option.fromUndefinedOr(process.env['FAKE_ACP_QUOTA_RESETS_AT']);
   let model = 'fake-default';
   const modelOption = (): acp.SessionConfigOption => ({
     id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: model,
@@ -29,7 +30,7 @@ if (import.meta.main) {
       return { configOptions: [modelOption()] };
     })
     .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
-      if (quotaResetsAt !== undefined) throw new acp.RequestError(-32003, '5-hour limit reached', { resetsAt: quotaResetsAt });
+      if (Option.isSome(quotaResetsAt)) throw new acp.RequestError(-32003, '5-hour limit reached', { resetsAt: quotaResetsAt.value });
       const { sessionId } = ctx.params;
       await ctx.client.request(acp.methods.client.session.requestPermission, {
         sessionId, toolCall: { toolCallId: 'call-1', title: 'Write a file' },

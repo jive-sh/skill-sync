@@ -17,6 +17,12 @@ const Receipt = Schema.fromJsonString(Schema.Union([
   Schema.Struct({ reviewResult: Schema.String }),
 ]));
 
+const sameOption = (left: Option.Option<string>, right: Option.Option<string>) =>
+  Option.match(left, {
+    onNone: () => Option.isNone(right),
+    onSome: (value) => Option.exists(right, (other) => other === value),
+  });
+
 /** Persist the exact work before claiming the delivery. A retry can only recover
  * that prompt and result. The transport handles text only. */
 export class DurableDraftingSession implements IDraftingSession {
@@ -50,25 +56,32 @@ export class DurableDraftingSession implements IDraftingSession {
     if (this.failed.delete(id)) return yield* Effect.fail(unavailable('The harness did not confirm a draft. The next attempt will reconcile the same request.'));
     const file = this.receipt(id);
     const { signal, invoke } = this.config;
+    const maybeDispatched = Option.fromNullOr(run.dispatched);
+    const maybeExpectedBinding = Option.flatMap(Option.fromUndefinedOr(approval), (approved) => Option.fromUndefinedOr(approved.binding));
+    const maybeBinding = Option.filter(maybeExpectedBinding, (binding) => binding.length > 0);
     const saved = yield* Effect.try({
       try: (): typeof Receipt.Type => {
-        if (run.dispatched !== null || fs.existsSync(file)) {
+        if (Option.isSome(maybeDispatched) || fs.existsSync(file)) {
           return Schema.decodeUnknownSync(Receipt)(fs.readFileSync(file, 'utf8'));
         }
-        const first = { prompt: message, ...(approval?.binding && { binding: approval.binding }) };
+        const first: typeof Receipt.Type = Option.match(maybeBinding, {
+          onNone: () => ({ prompt: message }),
+          onSome: (binding) => ({ prompt: message, binding }),
+        });
         fs.mkdirSync(this.config.folder, { recursive: true, mode: 0o700 });
         this.save(file, first, true);
         return first;
       },
       catch: () => unavailable('could not persist or recover the assigned request'),
     });
-    if ('binding' in saved && saved.binding !== approval?.binding) {
+    if ('binding' in saved && !sameOption(Option.fromUndefinedOr(saved.binding), maybeExpectedBinding)) {
       return yield* Effect.fail(unavailable('the saved approval belongs to a different plan or conversation'));
     }
-    if (run.dispatched === null) yield* beforeSend;
+    if (Option.isNone(maybeDispatched)) yield* beforeSend;
     if ('reviewResult' in saved) return Option.some(saved.reviewResult);
     if ('review' in saved) return Option.some('- I could not confirm the result of the earlier request. I did not repeat it.');
-    if (saved.draft !== undefined) return Option.some(this.config.decode(saved.draft));
+    const maybeDraft = Option.fromUndefinedOr(saved.draft);
+    if (Option.isSome(maybeDraft)) return Option.some(this.config.decode(maybeDraft.value));
     this.running.add(id);
     void invoke('comment:' + id, saved.prompt)
       .then(draft => { if (!signal.aborted) this.save(file, { ...saved, draft }); })

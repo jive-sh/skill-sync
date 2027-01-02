@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Array as EffectArray, Option } from "effect";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,8 +108,8 @@ test("a non-empty AGENTS.override.md is reported, since Codex reads it instead",
   skill(home, "jive");
   write(join(home, ".codex", "AGENTS.override.md"), "Temporary.\n");
   const folder = join(home, ".agents", "skills");
-  const [change] = writeGlobalInstructions({ home, synced: new Map([[folder, new Set(["jive"])]]) });
-  expect(change?.overriddenBy).toEqual([join(home, ".codex", "AGENTS.override.md")]);
+  const change = Option.getOrThrow(EffectArray.head(writeGlobalInstructions({ home, synced: new Map([[folder, new Set(["jive"])]]) })));
+  expect(change.overriddenBy).toEqual([join(home, ".codex", "AGENTS.override.md")]);
 });
 
 test("a machine without Codex gets no file", () => {

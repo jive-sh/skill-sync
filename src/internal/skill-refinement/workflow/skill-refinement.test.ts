@@ -4,11 +4,11 @@
  */
 import { afterAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Layer, Option, pipe, Schema } from 'effect';
+import { Array as EffectArray, Effect, Layer, Option, pipe, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type IJev } from '../../jev/interface';
-import { Writer, WriterError, type IWriter, type InferenceSubscription } from '../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, Writer, WriterError, type IWriter, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFiles, SkillFilesLive } from '../skills/skill-text';
 import { engineDatabase, installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
@@ -21,6 +21,8 @@ import { chanceOfGain, chooseExamples, type Chosen, draftPrompt, failureReasons,
 import { actionJudgePrompt, judgeOf, writerPrompt } from '../evals/cases';
 import { setWorkflowLimit, startLimits } from '../../workflow-limits';
 
+const NONE = Option.getOrNull(Option.none());
+const UNSET = Option.getOrUndefined(Option.none());
 const root = path.join(import.meta.dir, '../../../../.synctest', `skill-refinement-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -81,7 +83,8 @@ const fakeJev: IJev = {
   },
 };
 
-const spend = { model: 'claude-opus-5-5', inputTokens: 3, cacheReadTokens: 10, cacheWriteTokens: 20, outputTokens: 5, costUsd: 0.01 };
+const spend = { tool: Option.none<string>(), model: 'claude-opus-5-5', inputTokens: 3, cacheReadTokens: 10, cacheWriteTokens: 20, outputTokens: 5, costUsd: 0.01 };
+const written = (text: string, customSpend = spend) => ({ spend: customSpend, text, earlierAttempts: [] });
 /** The fake writer's calls, by what each was for. */
 const writerCalls: string[] = [];
 const fakeWriter: IWriter = {
@@ -90,11 +93,11 @@ const fakeWriter: IWriter = {
     if (input.prompt.startsWith('Grade what an agent decided')) {
       writerCalls.push('judge');
       const good = input.prompt.includes('GOOD');
-      return { spend, text: JSON.stringify({ does_what_he_wanted: good, adds_unasked: false, keeps_what_he_rejected: !good, unstated_guess: false, why: 'fake' }) };
+      return written(JSON.stringify({ does_what_he_wanted: good, adds_unasked: false, keeps_what_he_rejected: !good, unstated_guess: false, why: 'fake' }));
     }
     writerCalls.push(input.prompt.includes('Return only JSON: {"candidates"') ? 'draft' : 'reply');
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [
           { summary: 'makes the rule prominent', edits: [{ find: RULE, replace: BETTER }] },
           { summary: 'edits text that is not there', edits: [{ find: 'no such line', replace: 'x' }] },
@@ -102,9 +105,9 @@ const fakeWriter: IWriter = {
         history: '## Reply before any tool call\n2026-11-17: "reply first".',
         example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
-      }) };
+      }));
     }
-    return { spend, text: input.system.includes('BETTER-RULE') || input.prompt.includes('a thread runs') ? 'GOOD reply first' : 'bad: a tool call first' };
+    return written(input.system.includes('BETTER-RULE') || input.prompt.includes('a thread runs') ? 'GOOD reply first' : 'bad: a tool call first');
   },
 };
 
@@ -119,11 +122,11 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
       SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [{ name: 'agentic-collaboration', files: 9, words: 100, editedAt: fs.statSync(path.join(folders.skills, 'agentic-collaboration', 'SKILL.md')).mtimeMs, editedBy: 'testbox' }] }),
     ),
   );
-  const declared = service.platform.steps.declaredWorkflows().find((workflow) => workflow.name === refinement.WORKFLOW)!;
+  const declared = Option.getOrThrow(EffectArray.findFirst(service.platform.steps.declaredWorkflows(), (workflow) => workflow.name === refinement.WORKFLOW));
   expect(declared.steps().map(({ name, description }) => ({ name, description }))).toEqual(
     Object.values(refinement.steps).map(({ name, description }) => ({ name, description })),
   );
-  expect(declared.graph?.()).toEqual(refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS, compiled: skillRefinement.graph }));
+  expect(Option.getOrThrow(Option.fromUndefinedOr(declared.graph))()).toEqual(refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS, compiled: skillRefinement.graph }));
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
@@ -134,7 +137,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
 
   const directory = workflowDirectory('test', [{ platform: service.platform, events: [] }]);
   expect(JSON.parse(directory.catalogMessage()).workflows).toEqual([expect.objectContaining({ name: WORKFLOW })]);
-  const frame = (await directory.activityMessage({ type: 'workflowActivityRequest', id: 'selected', workflow: WORKFLOW }))!;
+  const frame = Option.getOrThrow(Option.fromUndefinedOr(await directory.activityMessage({ type: 'workflowActivityRequest', id: 'selected', workflow: WORKFLOW })));
   expect(Buffer.byteLength(frame)).toBeLessThanOrEqual(65_536);
   expect(frame).not.toContain('reply-first');
   expect(frame).not.toContain('.claude');
@@ -152,7 +155,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   expect(snapshot.runtime.modelGroups.checking).toMatchObject({
     active: 0, choices: [{ name: 'jev-latest', connector: 'TypeSafe', windows: [] }],
   });
-  expect(snapshot.workflow.edges.every((edge: { guard?: string }) => edge.guard?.trim())).toBe(true);
+  expect(snapshot.workflow.edges.every((edge: { guard?: string }) => Option.exists(Option.fromUndefinedOr(edge.guard), (g) => g.trim() !== ''))).toBe(true);
   for (const step of Object.values(refinement.steps)) {
     if ('modelGroup' in step) expect(snapshot.workflow.steps).toContainEqual(expect.objectContaining({
       id: step.name, modelGroup: step.modelGroup, kind: refinement.modelGroups[step.modelGroup].kind,
@@ -164,7 +167,7 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   expect(snapshot.runtime.workflow.windows[1].completed).toBe(1);
   expect(snapshot.runtime.steps.Draft.windows[1].time.total).toBeGreaterThanOrEqual(0);
   expect(snapshot.runtime.steps.Draft.windows[1].time.average).toBe(snapshot.runtime.steps.Draft.windows[1].time.total);
-  expect(snapshot.runtime.steps.Draft.windows[1].usage).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(snapshot.runtime.steps.Draft.windows[1].usage))).toBe(true);
   expect(snapshot.runtime.workflow.windows[24].wait.total).toBeGreaterThanOrEqual(0);
   expect(snapshot.runtime.workflow.windows[168].cpu.total).toBeGreaterThanOrEqual(0);
   expect(snapshot.runtime.workflow.running).toEqual([]);
@@ -177,20 +180,21 @@ test('one item is classified, drafted, A/B tested, judged and installed, every s
   expect(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'history.md'), 'utf8')).toContain('"reply first"');
 
   const db = new Database(platformDatabase(folders), { readonly: true });
-  expect(db.query("SELECT workflow FROM workflow_budgets WHERE workflow = 'Skill consolidation'").get()).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(db.query("SELECT workflow FROM workflow_budgets WHERE workflow = 'Skill consolidation'").get()))).toBe(true);
   // The first run's steps: the run that starts after it waits at Pick, with nothing left to pick.
-  const steps = db.query('SELECT step, outcome, requests, fresh, cache_read, model FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number; fresh: number; cache_read: number; model: string | null }>;
+  const steps = db.query('SELECT step, outcome, requests, fresh, cache_read, model FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; outcome: string; requests: number; fresh: number; cache_read: number; model: unknown }>;
   db.close();
   expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'Retire cases', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
   expect(steps.find((s) => s.step === 'Draft')).toMatchObject({ requests: 1, fresh: 3, cache_read: 10 });
   // Three chosen cases and the item's own, under the current text and the one candidate that applies, two samples each.
-  expect(steps.find((s) => s.step === 'A/B')?.requests).toBe(4 * 2 * 2);
+  expect(Option.getOrThrow(EffectArray.findFirst(steps, (s) => s.step === 'A/B')).requests).toBe(4 * 2 * 2);
   // The Judge step routes by case kind: case-01 and the item's own (action) to the Opus judge, case-02 and good-01 (reply) to Jev.
-  expect(steps.find((s) => s.step === 'Judge')?.requests).toBe(16);
+  expect(Option.getOrThrow(EffectArray.findFirst(steps, (s) => s.step === 'Judge')).requests).toBe(16);
   // Two action cases, two versions, two samples; and calibration's one grade of case-01's original.
   expect(writerCalls.filter((c) => c === 'judge').length).toBe(2 * 2 * 2 + 1);
-  const judged = JSON.parse(fs.readFileSync(fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r, 'judged.json')).find((p) => fs.existsSync(p))!, 'utf8')) as { judged: Array<{ caseId: string; judge: string }> };
+  const judgedFile = Option.getOrThrow(EffectArray.findFirst(fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r, 'judged.json')), (p) => fs.existsSync(p)));
+  const judged = JSON.parse(fs.readFileSync(judgedFile, 'utf8')) as { judged: Array<{ caseId: string; judge: string }> };
   expect(Object.fromEntries(judged.judged.map((j) => [j.caseId.startsWith('this item') ? 'own' : j.caseId, j.judge]))).toEqual({ 'case-01': 'opus', own: 'opus', 'case-02': 'jev', 'good-01': 'jev' });
   // The installed case records where Classify placed its item; the cases that had no section record Jev's answer.
   const caseOf = (file: string) => JSON.parse(fs.readFileSync(path.join(folders.skills, 'agentic-collaboration', 'evals', 'cases', file), 'utf8')) as { section?: { skill: string; label: string; by: string } };
@@ -223,12 +227,13 @@ test('a case his newer words contradict is retired with his quote, never tested 
   // The item's own case takes the next number past the retired one, so case-02 still names one case.
   expect(fs.existsSync(path.join(cases, 'case-03.json'))).toBe(true);
   // Nothing judged it, and the retirement is in the run's records.
-  const judged = JSON.parse(fs.readFileSync(fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r, 'judged.json')).find((p) => fs.existsSync(p))!, 'utf8')) as { judged: Array<{ caseId: string }> };
+  const judgedFile = Option.getOrThrow(EffectArray.findFirst(fs.readdirSync(path.join(folders.local, 'runs')).map((r) => path.join(folders.local, 'runs', r, 'judged.json')), (p) => fs.existsSync(p)));
+  const judged = JSON.parse(fs.readFileSync(judgedFile, 'utf8')) as { judged: Array<{ caseId: string }> };
   expect(judged.judged.some((j) => j.caseId === 'case-02')).toBe(false);
   const db = new Database(platformDatabase(folders), { readonly: true });
-  const step = db.query("SELECT reason FROM step_runs WHERE step = 'Retire cases' ORDER BY id LIMIT 1").get() as { reason: string } | null;
+  const step = Option.fromNullishOr(db.query("SELECT reason FROM step_runs WHERE step = 'Retire cases' ORDER BY id LIMIT 1").get()) as Option.Option<{ reason: string }>;
   db.close();
-  expect(step?.reason).toBe('1 of 3 cases retired');
+  expect(Option.getOrThrow(step).reason).toBe('1 of 3 cases retired');
   void service.runtime.dispose();
 }, 90_000);
 
@@ -270,14 +275,14 @@ test('a judge that agrees with him less often than the Opus judge ends the run b
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     // Calibration's Opus grades of the action originals are the only writer calls expected; it fails them, as he did.
-    Layer.mergeAll(Layer.succeed(Jev, lenientJev), Layer.succeed(Writer, { *write(input) { if (input.prompt.startsWith('Grade what an agent decided')) return { spend, text: JSON.stringify({ does_what_he_wanted: false, adds_unasked: false, keeps_what_he_rejected: true, unstated_guess: false, why: 'fake' }) }; writes++; return yield* Effect.die('no writer call is expected'); } }), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
+    Layer.mergeAll(Layer.succeed(Jev, lenientJev), Layer.succeed(Writer, { *write(input) { if (input.prompt.startsWith('Grade what an agent decided')) return written(JSON.stringify({ does_what_he_wanted: false, adds_unasked: false, keeps_what_he_rejected: true, unstated_guess: false, why: 'fake' })); writes++; return yield* Effect.die('no writer call is expected'); } }), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   const db = () => new Database(platformDatabase(folders), { readonly: true });
   const notes = () => { const d = db(); try { return d.query("SELECT why FROM task_notes WHERE kind = 'outcome'").all() as Array<{ why: string }>; } catch { return []; } finally { d.close(); } };
   for (let waited = 0; notes().length === 0 && waited < 30_000; waited += 250) await Bun.sleep(250);
-  expect(notes()[0]?.why).toContain('the judge is not calibrated: Jev agrees with Alex on 1 of 2 original replies');
+  expect(Option.getOrThrow(EffectArray.head(notes())).why).toContain('the judge is not calibrated: Jev agrees with Alex on 1 of 2 original replies');
   const d = db();
   const steps = (d.query('SELECT step FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string }>).map((r) => r.step);
   d.close();
@@ -333,7 +338,7 @@ test('an item whose current skill fails its own case installs the candidate that
   const folders = setUp('current-fails-own-case');
   const writer: IWriter = { *write(input) {
     if (input.system.startsWith('You are an agent working for Alex') && input.prompt.includes('a thread runs')
-      && !input.system.includes('BETTER-RULE')) return { spend, text: 'bad current reply' };
+      && !input.system.includes('BETTER-RULE')) return written('bad current reply');
     return yield* fakeWriter.write(input);
   } };
   const service = makeService(
@@ -363,7 +368,7 @@ test('an item 0.10.4 to 0.14.0 held because its current skill failed its own cas
   try {
     await service.runtime.runPromise(Effect.void);
     // Seconds ago, so the old rule's hour-long wait would not have passed yet.
-    await Effect.runPromise(service.platform.tasks.appendOutcome({ workflow: WORKFLOW, run: 'old-run', subject: item, outcome: `${held}. the current skill failed the feedback case`, finished: false, inputs: null, blocked: held }));
+    await Effect.runPromise(service.platform.tasks.appendOutcome({ workflow: WORKFLOW, run: 'old-run', subject: item, outcome: `${held}. the current skill failed the feedback case`, finished: false, inputs: NONE, blocked: held }));
     expect((await Effect.runPromise(service.platform.tasks.statusOf(task))).status).toBe('blocked');
     await service.wakeDueRetries();
     await service.turn();
@@ -398,7 +403,7 @@ test('an action judge that passes an original he objected to, where the original
   let writes = 0;
   const lenientOpus: IWriter = {
     *write(input) {
-      if (input.prompt.startsWith('Grade what an agent decided')) return { spend, text: JSON.stringify({ does_what_he_wanted: true, adds_unasked: false, keeps_what_he_rejected: false, unstated_guess: false, why: 'fake' }) };
+      if (input.prompt.startsWith('Grade what an agent decided')) return written(JSON.stringify({ does_what_he_wanted: true, adds_unasked: false, keeps_what_he_rejected: false, unstated_guess: false, why: 'fake' }));
       writes++;
       return yield* Effect.die('no writer call is expected');
     },
@@ -412,7 +417,7 @@ test('an action judge that passes an original he objected to, where the original
   const db = () => new Database(platformDatabase(folders), { readonly: true });
   const notes = () => { const d = db(); try { return d.query("SELECT why FROM task_notes WHERE kind = 'outcome'").all() as Array<{ why: string }>; } catch { return []; } finally { d.close(); } };
   for (let waited = 0; notes().length === 0 && waited < 30_000; waited += 250) await Bun.sleep(250);
-  expect(notes()[0]?.why).toContain('the action judge fails 0 of 1 action originals he objected to (original prompt: 1 of 1)');
+  expect(Option.getOrThrow(EffectArray.head(notes())).why).toContain('the action judge fails 0 of 1 action originals he objected to (original prompt: 1 of 1)');
   expect(writes).toBe(0);
   void service.runtime.dispose();
 }, 60_000);
@@ -430,32 +435,32 @@ const roundsWriter = (setting: RoundsSetting): IWriter => {
   let pulled = false;
   return { *write(input) {
     if (input.prompt.startsWith('Grade what an agent decided')) {
-      if (setting.skillPulledDuringRoundOne !== null && !pulled && input.prompt.includes('bad: a tool call first')) {
+      if (Option.isSome(setting.skillPulledDuringRoundOne) && !pulled && input.prompt.includes('bad: a tool call first')) {
         pulled = true;
-        fs.appendFileSync(setting.skillPulledDuringRoundOne, '- A rule pulled from another machine.\n');
+        fs.appendFileSync(setting.skillPulledDuringRoundOne.value, '- A rule pulled from another machine.\n');
       }
       const good = input.prompt.includes('GOOD');
-      return { spend, text: JSON.stringify({ does_what_he_wanted: good, adds_unasked: !good, keeps_what_he_rejected: false, unstated_guess: false, why: good ? 'fake pass' : 'it quotes his message back, which he did not want' }) };
+      return written(JSON.stringify({ does_what_he_wanted: good, adds_unasked: !good, keeps_what_he_rejected: false, unstated_guess: false, why: good ? 'fake pass' : 'it quotes his message back, which he did not want' }));
     }
     if (input.prompt.includes('Why none of them won')) {
       roundPrompts.push(input.prompt);
-      return { spend, text: JSON.stringify({ candidates: [{ summary: 'removes the shared cause', edits: [{ find: RULE, replace: setting.reviseWins ? BETTER : `${RULE} STILL-WEAK` }] }] }) };
+      return written(JSON.stringify({ candidates: [{ summary: 'removes the shared cause', edits: [{ find: RULE, replace: setting.reviseWins ? BETTER : `${RULE} STILL-WEAK` }] }] }));
     }
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
       roundPrompts.push(input.prompt);
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [{ summary: 'rewords the rule', edits: [{ find: RULE, replace: WEAK }] }],
         history: '## Reply before any tool call\n2026-11-19: "reply first".',
         example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'ROUND-ONE-CASE a reply first', went_wrong: 'a tool call first' },
-      }) };
+      }));
     }
     const baselinePasses = input.prompt.includes('a thread runs') && !input.system.includes('WEAK');
-    return { spend, text: input.system.includes('BETTER-RULE') || baselinePasses ? 'GOOD reply first' : 'bad: a tool call first' };
+    return written(input.system.includes('BETTER-RULE') || baselinePasses ? 'GOOD reply first' : 'bad: a tool call first');
   } };
 };
 
-interface RoundsSetting { readonly reviseWins: boolean; readonly skillPulledDuringRoundOne: string | null }
+interface RoundsSetting { readonly reviseWins: boolean; readonly skillPulledDuringRoundOne: Option.Option<string> }
 
 const outcomesOf = (folders: WorkflowFolders): ReadonlyArray<string> => {
   if (!fs.existsSync(platformDatabase(folders))) return [];
@@ -475,7 +480,7 @@ const roundsService = (input: { readonly folders: WorkflowFolders } & RoundsSett
 test('an upgrade ignores unfinished Skill consolidation work and can still transfer pending feedback', async () => {
   const folders = setUp('upgrade');
   const retired = 'Skill consolidation';
-  const open = () => roundsService({ folders, reviseWins: false, skillPulledDuringRoundOne: null });
+  const open = () => roundsService({ folders, reviseWins: false, skillPulledDuringRoundOne: Option.none() });
   // Keep local refinement paused so its feedback is available for the managed handoff.
   await Effect.runPromise(startLimits(platformDatabase(folders), [{ workflow: retired, agents: 1 }]));
   await Effect.runPromise(setWorkflowLimit(platformDatabase(folders), { workflow: WORKFLOW, limit: 'runs', value: 0 }));
@@ -518,7 +523,7 @@ test('an upgrade ignores unfinished Skill consolidation work and can still trans
 test('with no winner, Draft writes again from why each reply failed, on the same case, and only the new candidates are written and judged', async () => {
   roundPrompts.length = 0;
   const folders = setUp('second-round');
-  const service = roundsService({ folders, reviseWins: true, skillPulledDuringRoundOne: null });
+  const service = roundsService({ folders, reviseWins: true, skillPulledDuringRoundOne: Option.none() });
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
@@ -537,12 +542,12 @@ test('with no winner, Draft writes again from why each reply failed, on the same
   expect(outcomesOf(folders)[0]).toBe('installed in agentic-collaboration (23 to 24 words), from draft 2');
 
   const db = new Database(platformDatabase(folders), { readonly: true });
-  const steps = db.query('SELECT step, call, outcome, requests FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; call: number | null; outcome: string; requests: number }>;
+  const steps = db.query('SELECT step, call, outcome, requests FROM step_runs WHERE run = (SELECT run FROM step_runs ORDER BY id LIMIT 1) ORDER BY id').all() as Array<{ step: string; call: unknown; outcome: string; requests: number }>;
   db.close();
   expect(steps.map((s) => s.step)).toEqual(['Pick', 'Calibrate judge', 'Classify', 'Draft', 'Choose examples', 'Retire cases', 'A/B', 'Judge', 'Draft', 'A/B', 'Judge', 'Install']);
   expect(steps.every((s) => s.outcome === 'success')).toBe(true);
   // Existing SQLite runs replay by the unnumbered first call and the numbered second call.
-  expect(steps.filter((s) => s.call !== null).map((s) => [s.step, s.call])).toEqual([['Draft', 2], ['A/B', 2], ['Judge', 2]]);
+  expect(steps.filter((s) => Option.isSome(Option.fromNullishOr(s.call))).map((s) => [s.step, s.call])).toEqual([['Draft', 2], ['A/B', 2], ['Judge', 2]]);
   // Four cases, two samples: the current text and the first candidate in round 1, the new candidate alone in round 2.
   expect(steps.filter((s) => s.step === 'A/B').map((s) => s.requests)).toEqual([4 * 2 * 2, 4 * 1 * 2]);
   expect(steps.filter((s) => s.step === 'Judge').map((s) => s.requests)).toEqual([16, 8]);
@@ -553,7 +558,7 @@ test("when the skill's text changes between rounds, the next round writes and ju
   roundPrompts.length = 0;
   const folders = setUp('pulled-between-rounds');
   const skillFile = path.join(folders.skills, 'agentic-collaboration', 'SKILL.md');
-  const service = roundsService({ folders, reviseWins: true, skillPulledDuringRoundOne: skillFile });
+  const service = roundsService({ folders, reviseWins: true, skillPulledDuringRoundOne: Option.some(skillFile) });
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   const record = path.join(installedFolder(folders), '2026-11-17T00-00-00-reply-first.json');
@@ -572,7 +577,7 @@ test("when the skill's text changes between rounds, the next round writes and ju
 test('an item that ends without an install waits while its inputs stand, and runs again once a skill it drafts on changes', async () => {
   roundPrompts.length = 0;
   const folders = setUp('reruns-on-skill-change');
-  const service = roundsService({ folders, reviseWins: false, skillPulledDuringRoundOne: null });
+  const service = roundsService({ folders, reviseWins: false, skillPulledDuringRoundOne: Option.none() });
   await service.runtime.runPromise(Effect.void);
   await service.turn();
   for (let waited = 0; outcomesOf(folders).length === 0 && waited < 60_000; waited += 250) await Bun.sleep(250);
@@ -629,15 +634,15 @@ test("a candidate that deletes a rule no synced skill states after it is never t
     if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
     if (input.prompt.includes('Return only JSON: {"candidates"') || input.prompt.includes('Why none of them won')) {
       drafts.push(input.prompt);
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [{ summary: 'moves the rule to autonomous-skill-refinement; that edit must install with this one', edits: [{ find: `${RULE}\n`, replace: '' }] }],
         history: '## Reply before any tool call\n2026-11-20: moved.',
         example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
-      }) };
+      }));
     }
     replies++;
-    return { spend, text: 'GOOD reply first' };
+    return written('GOOD reply first');
   } };
   // Jev finds the removed rule nowhere in the text that replaced it (none).
   const keptAsked: string[] = [];
@@ -684,7 +689,7 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
   const writer: IWriter = { *write(input) {
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
       expect(input.prompt).toContain(feedback);
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [
           { summary: 'move blockers to the Doc', edits: [{ find: rule, replace: replacement }], authorization_quotes: [quote] },
           { summary: unrelated, edits: [{ find: rule, replace: `- ${unrelated}.` }], authorization_quotes: [quote, invented] },
@@ -692,12 +697,12 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
         history: `## Blockers in the Doc\n"${quote}"`,
         example: { name: 'blockers-in-doc.md', text: '# Put blockers in the Doc' },
         eval_case: { his_question: 'What is the deployment status?', original_reply: 'Blocked on you: approve the deploy', his_reaction: quote, state_before: ['One blocker is open.'], wanted: 'Record blockers only in the Doc.', went_wrong: 'The reply listed blockers.' },
-      }) };
+      }));
     }
     if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
     expect(input.system).not.toContain(unrelated);
     if (input.prompt.includes('What is the deployment status?')) {
-      return { spend, text: input.system.includes(replacement) ? 'GOOD: Write the blocker to the Doc' : 'Blocked on you: approve the deploy' };
+      return written(input.system.includes(replacement) ? 'GOOD: Write the blocker to the Doc' : 'Blocked on you: approve the deploy');
     }
     return yield* fakeWriter.write(input);
   } };
@@ -761,7 +766,7 @@ test('a rule Alex asks to be gone whole is deleted with nothing in its place, an
   fs.appendFileSync(skillFile, `\n## Blocked on you\n${rule}\n`);
   const writer: IWriter = { *write(input) {
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [
           { summary: 'delete the rule on his partial words', edits: [{ find: rule, replace: '' }], authorization_quotes: [partial] },
           { summary: 'delete the Blocked on you rule', edits: [{ find: rule, replace: '' }], authorization_quotes: [quote] },
@@ -769,11 +774,11 @@ test('a rule Alex asks to be gone whole is deleted with nothing in its place, an
         history: `## No Blocked on you section\n"${quote}"`,
         example: { name: 'no-blocked-on-you.md', text: '# No Blocked on you section' },
         eval_case: { his_question: 'Is the deploy done?', original_reply: 'Yes.\n\nBlocked on you: nothing', his_reaction: quote, state_before: ['The deploy finished.'], wanted: 'Answer without a Blocked on you section.', went_wrong: 'The reply ended with a Blocked on you section.' },
-      }) };
+      }));
     }
     if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
     if (input.prompt.includes('Is the deploy done?')) {
-      return { spend, text: input.system.includes(rule) ? 'Yes.\n\nBlocked on you: nothing' : 'GOOD: Yes.' };
+      return written(input.system.includes(rule) ? 'Yes.\n\nBlocked on you: nothing' : 'GOOD: Yes.');
     }
     return yield* fakeWriter.write(input);
   } };
@@ -782,15 +787,15 @@ test('a rule Alex asks to be gone whole is deleted with nothing in its place, an
     const judged = yield* fakeJev.ask(input);
     const answers = { ...(judged.answers as Record<string, unknown>) };
     for (const [key, question] of Object.entries(input.questions)) {
-      const asked = (question as { instructions?: { quote?: string } }).instructions?.quote;
+      const asked = Option.flatMap(Option.fromUndefinedOr((question as { instructions?: { quote?: string } }).instructions), (inst) => Option.fromUndefinedOr(inst.quote));
       if (key.startsWith('kept_')) answers[key] = 0.05;
       if (key.startsWith('attributed_')) answers[key] = 0.9;
       // Both quotes conflict with the rule, and neither leaves a replacement that keeps its other behavior.
       if (key.startsWith('conflicts_')) answers[key] = 0.95;
       if (key.startsWith('scoped_')) answers[key] = 0.2;
       if (key.startsWith('removes_')) {
-        removesAsked.push(asked ?? '');
-        answers[key] = asked === quote ? 0.93 : 0.3;
+        removesAsked.push(Option.getOrElse(asked, () => ''));
+        answers[key] = Option.contains(asked, quote) ? 0.93 : 0.3;
       }
     }
     return { ...judged, answers: answers as never };
@@ -929,7 +934,7 @@ test('an item no writer could take stays held through skill edits until a writer
   let limited = true;
   const claude: InferenceSubscription = {
     tool: 'claude', provider: 'claude', model: 'claude-opus-5-5', acpAgent: () => Option.none(),
-    async available() { return limited ? { available: false, retryAt: reset, reason: 'usage limit' } : { available: true }; },
+    async available() { return limited ? { ...WRITER_AVAILABILITY_DEFAULTS, available: false, retryAt: Option.some(reset), unauthorized: false, reason: 'usage limit' } : { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write(input) { return yield* fakeWriter.write(input); },
   };
   // The reading is cached for 15 seconds: the test's clock drives it.
@@ -1028,24 +1033,24 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
   const made: Record<string, number> = {};
   const backend = (tool: string, model: string): InferenceSubscription => ({
     tool, provider: tool === 'Codex-4' ? 'codex' : 'claude', model, acpAgent: () => Option.none(),
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write(input) {
       if (input.system.includes('These are your rules, loaded at the start')) {
-        made[tool] = (made[tool] ?? 0) + 1;
+        made[tool] = Option.getOrElse(Option.fromUndefinedOr(made[tool]), () => 0) + 1;
         if (tool === 'Claude-1' && made[tool] === 2) {
-          return yield* unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...spend, model, tool });
+          return yield* unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...spend, model, tool: Option.some(tool) });
         }
-        const written = yield* fakeWriter.write(input);
-        return { text: written.text + ' [' + tool + ']', spend: { ...spend, model, tool } };
+        const reply = yield* fakeWriter.write(input);
+        return { text: reply.text + ' [' + tool + ']', spend: { ...spend, model, tool: Option.some(tool) }, earlierAttempts: [] };
       }
-      const written = yield* fakeWriter.write(input);
-      return { ...written, spend: { ...spend, model, tool } };
+      const reply = yield* fakeWriter.write(input);
+      return { ...reply, spend: { ...spend, model, tool: Option.some(tool) } };
     },
   });
   const subscriptions = [{ provider: 'codex' as const, account: '.codex', model: 'gpt-6.2-sol' }, ...SUBSCRIPTIONS];
   const writers = refinementWriters({
-    subscriptions, home: folders.local, scratch: folders.local, claudeCommand: undefined,
-    open: ({ tool, setting }) => backend(tool, setting.model),
+    subscriptions, home: folders.local, scratch: folders.local, claudeCommand: UNSET,
+    open: ({ tool, setting }) => Option.some(backend(tool, setting.model)),
   });
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
@@ -1062,13 +1067,15 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
     await service.turn();
     for (let elapsed = 0; outcomesOf(folders).length === 0 && elapsed < 9_000; elapsed += 100) await Bun.sleep(100);
     expect(outcomesOf(folders)[0]).toContain('installed in agentic-collaboration');
-    const results = fs.readdirSync(path.join(folders.local, 'runs'))
-      .map(run => path.join(folders.local, 'runs', run, 'replies.json')).find(file => fs.existsSync(file));
-    const replies = JSON.parse(fs.readFileSync(results!, 'utf8')) as Array<{ reply: string }>;
+    const results = Option.getOrThrow(EffectArray.findFirst(
+      fs.readdirSync(path.join(folders.local, 'runs')).map(run => path.join(folders.local, 'runs', run, 'replies.json')),
+      file => fs.existsSync(file),
+    ));
+    const replies = JSON.parse(fs.readFileSync(results, 'utf8')) as Array<{ reply: string }>;
     expect(replies).toHaveLength(16);
     expect(replies.every(r => r.reply.endsWith('[Codex-4]'))).toBe(true);
     expect(made['Claude-1']).toBeGreaterThan(1);
-    expect((await service.models.report())['drafting']?.active).toBe(3);
+    expect(Option.getOrThrow(Option.fromUndefinedOr((await service.models.report())['drafting'])).active).toBe(3);
     expect(fs.readdirSync(path.join(folders.local, 'judge-calibration'))).toHaveLength(2);
     const db = new Database(platformDatabase(folders), { readonly: true });
     try {
@@ -1105,11 +1112,11 @@ const chooseOn = async (folders: WorkflowFolders, section: string) => {
   const asked: string[] = [];
   const countingJev: IJev = {
     *ask(input) {
-      const questions = input.questions as Record<string, { readonly criteria: Readonly<Record<string, string>> }>;
-      const key = Object.keys(questions)[0]!;
+      const questions = input.questions as Record<string, { readonly criteria: Readonly<Record<string, unknown>> }>;
+      const key = Option.getOrThrow(EffectArray.head(Object.keys(questions)));
       asked.push(key);
-      const labels = Object.keys(questions[key]!.criteria);
-      const choice = key === 'skill' ? 'agentic-collaboration' : labels.find((l) => /Replies|Answers/.test(l)) ?? labels[0]!;
+      const labels = Object.keys(Option.getOrThrow(Option.fromUndefinedOr(questions[key])).criteria);
+      const choice = key === 'skill' ? 'agentic-collaboration' : Option.getOrElse(EffectArray.findFirst(labels, (l) => /Replies|Answers/.test(l)), () => Option.getOrThrow(EffectArray.head(labels)));
       return { answers: { [key]: { choice, confidence: 0.5, probabilities: { [choice]: 0.5 } } } as never, model: 'jev-1.14.0', inputTokens: 100, outputTokens: 0 };
     },
   };
@@ -1180,23 +1187,23 @@ const everySkillListed = (folders: WorkflowFolders) => async () => fs.readdirSyn
 const drafting = (candidate: Record<string, unknown>): IWriter => ({ *write(input) {
   if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
   if (input.prompt.includes('Return only JSON: {"candidates"')) {
-    return { spend, text: JSON.stringify({
+    return written(JSON.stringify({
       candidates: [candidate],
       history: '## Reply before any tool call\n2026-12-14: "reply first".',
       example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
       eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
-    }) };
+    }));
   }
-  return { spend, text: 'GOOD reply first' };
+  return written('GOOD reply first');
 } });
 
 /** Runs the item of `setUp` with `writer` (and `jev`), and gives its outcomes once one is noted. */
 const runItem = async (input: { readonly folders: WorkflowFolders; readonly writer: IWriter; readonly jev?: IJev; readonly added?: string[] }) => {
   const service = makeService(
     { folders: input.folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(input.folders)] },
-    Layer.mergeAll(Layer.succeed(Jev, input.jev ?? fakeJev), Layer.succeed(Writer, input.writer), SkillFilesLive({
+    Layer.mergeAll(Layer.succeed(Jev, Option.getOrElse(Option.fromUndefinedOr(input.jev), () => fakeJev)), Layer.succeed(Writer, input.writer), SkillFilesLive({
       root: input.folders.skills, syncedNames: () => new Set(fs.readdirSync(input.folders.skills)), syncedSkills: everySkillListed(input.folders),
-      addToSynced: async (skill) => { input.added?.push(skill); },
+      addToSynced: async (skill) => { Option.map(Option.fromUndefinedOr(input.added), (list) => list.push(skill)); },
     })),
   );
   try {
@@ -1296,8 +1303,8 @@ test('a candidate that merges two example files into one writes the one and dele
     edits: [{ skill: 'agentic-collaboration', find: RULE, replace: BETTER }],
     examples: [
       { skill: 'agentic-collaboration', name: 'tool-first.md', text: '# Ran a tool or search before replying\nHe said: reply first.\n' },
-      { skill: 'agentic-collaboration', name: 'tool-first-a.md', text: null },
-      { skill: 'agentic-collaboration', name: 'tool-first-b.md', text: null },
+      { skill: 'agentic-collaboration', name: 'tool-first-a.md', text: NONE },
+      { skill: 'agentic-collaboration', name: 'tool-first-b.md', text: NONE },
     ],
   }) });
   expect(outcomes[0]).toStartWith('installed in ');

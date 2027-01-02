@@ -1,5 +1,5 @@
 /** A source's calls to its service: signed in, bounded, and every answer that is not one mapped to why (`SourceFailure`). */
-import { Effect, pipe, Schema } from 'effect';
+import { Effect, Option, pipe, Schema } from 'effect';
 import { FetchHttpClient, type HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from './service-failures';
 import type { ISignIn } from './sign-in';
@@ -12,11 +12,19 @@ const LIMIT_WAIT_MAX_SECONDS = 30;
 const LIMIT_WAITS_MAX = 3;
 
 /** The seconds a 429 says to wait, by its `retry-after` header in seconds; none where it names no wait this waits out. Pure. */
-export const limitWaitSeconds = (input: { readonly status: number; readonly headers: Readonly<Record<string, string | undefined>> }): number | undefined => {
-  if (input.status !== 429) return undefined;
-  const seconds = Number(input.headers['retry-after']);
-  return Number.isFinite(seconds) && seconds >= 0 && seconds <= LIMIT_WAIT_MAX_SECONDS ? seconds : undefined;
+export const limitWaitSecondsOption = (input: { readonly status: number; readonly headers: Readonly<Record<string, string | undefined>> }): Option.Option<number> => {
+  if (input.status !== 429) return Option.none();
+  return Option.flatMap(Option.fromUndefinedOr(input.headers['retry-after']), (raw) => {
+    const seconds = Number(raw);
+    return Number.isFinite(seconds) && seconds >= 0 && seconds <= LIMIT_WAIT_MAX_SECONDS
+      ? Option.some(seconds)
+      : Option.none();
+  });
 };
+
+/** The seconds a 429 says to wait, by its `retry-after` header in seconds; none where it names no wait this waits out. Pure. */
+export const limitWaitSeconds = (input: { readonly status: number; readonly headers: Readonly<Record<string, string | undefined>> }): number | undefined =>
+  Option.getOrUndefined(limitWaitSecondsOption(input));
 
 /** Google's words for a limit reached, which it answers with 403; GitHub's are in its headers, or say "rate limit". */
 const LIMIT_WORDS = /rate ?limit|quota|userRateLimitExceeded|dailyLimitExceeded|RESOURCE_EXHAUSTED/i;
@@ -26,10 +34,12 @@ export const failureOf = (input: { readonly service: string; readonly status: nu
   const { service, status, headers, text } = input;
   const reason = `HTTP ${status}: ${text.slice(0, 300)}`;
   if (status === 401) return new SignInExpired({ service, reason, plain: `${service} needs signing in again` });
-  const limited = status === 403 && (headers['x-ratelimit-remaining'] === '0' || headers['retry-after'] !== undefined || LIMIT_WORDS.test(text));
+  const maybeRemaining = Option.fromUndefinedOr(headers['x-ratelimit-remaining']);
+  const maybeRetryAfter = Option.fromUndefinedOr(headers['retry-after']);
+  const limited = status === 403 && (Option.contains(maybeRemaining, '0') || Option.isSome(maybeRetryAfter) || LIMIT_WORDS.test(text));
   if (limited || status === 429) return new ServiceUnavailable({ service, reason, plain: `${service}'s limit on requests is reached` });
   if (status === 408 || status >= 500) return new ServiceUnavailable({ service, reason, plain: `${service} is at fault (${status})` });
-  return new Refused({ service, reason, status, plain: status === 404 ? 'not there, or the signed-in account can\'t see it' : status === 403 ? 'the signed-in account isn\'t allowed to' : `${service} refused (${status})` });
+  return new Refused({ service, reason, status: Option.some(status), plain: status === 404 ? 'not there, or the signed-in account can\'t see it' : status === 403 ? 'the signed-in account isn\'t allowed to' : `${service} refused (${status})` });
 };
 
 export interface Answer<A> {
@@ -57,16 +67,27 @@ export class HttpApi {
   }) {}
 
   *get<A>(url: string, schema: Schema.Codec<A, unknown>, retry = true): Effect.fn.Return<Answer<A>, SourceFailure> {
-    const kept = this.answers.get(url);
+    const maybeKept = Option.fromUndefinedOr(this.answers.get(url));
     const request = HttpClientRequest.get(url);
-    const response = yield* this.request(kept === undefined ? request : HttpClientRequest.setHeader(request, 'if-none-match', kept.etag), retry);
-    if (response.status === 304 && kept !== undefined) return yield* this.decoded({ json: kept.json, headers: kept.headers }, schema);
+    const response = yield* this.request(
+      Option.match(maybeKept, {
+        onNone: () => request,
+        onSome: (kept) => HttpClientRequest.setHeader(request, 'if-none-match', kept.etag),
+      }),
+      retry,
+    );
+    if (response.status === 304 && Option.isSome(maybeKept)) {
+      return yield* this.decoded({ json: maybeKept.value.json, headers: maybeKept.value.headers }, schema);
+    }
     const json = yield* this.jsonOf(response);
-    const etag = response.headers['etag'];
-    if (etag !== undefined && !this.input.privateContent) {
+    const maybeEtag = Option.fromUndefinedOr(response.headers['etag']);
+    if (Option.isSome(maybeEtag) && !this.input.privateContent) {
       this.answers.delete(url);
-      this.answers.set(url, { etag, json, headers: response.headers });
-      if (this.answers.size > ANSWERS_KEPT) this.answers.delete(this.answers.keys().next().value!);
+      this.answers.set(url, { etag: maybeEtag.value, json, headers: response.headers });
+      if (this.answers.size > ANSWERS_KEPT) {
+        const oldest = this.answers.keys().next();
+        if (!oldest.done) this.answers.delete(oldest.value);
+      }
     }
     return yield* this.decoded({ json, headers: response.headers }, schema);
   }
@@ -75,7 +96,7 @@ export class HttpApi {
     const request = HttpClientRequest.make(call.method)(call.url);
     const payload = call.body instanceof URLSearchParams ? HttpClientRequest.bodyUrlParams(request, Object.fromEntries(call.body))
       : HttpClientRequest.bodyJsonUnsafe(request, call.body);
-    const response = yield* this.request(payload, call.retry);
+    const response = yield* this.request(payload, Option.getOrElse(Option.fromUndefinedOr(call.retry), () => true));
     return yield* this.decoded({ json: yield* this.jsonOf(response), headers: response.headers }, schema);
   }
 
@@ -89,8 +110,12 @@ export class HttpApi {
 
   *upload<A>(url: string, body: FormData | Uint8Array, schema: Schema.Codec<A, unknown>, headers: Record<string, string> = {}): Effect.fn.Return<A, SourceFailure> {
     const request = HttpClientRequest.setHeaders(HttpClientRequest.post(url), headers);
-    const payload = body instanceof FormData ? HttpClientRequest.bodyFormData(request, body)
-      : HttpClientRequest.bodyUint8Array(request, body, headers['content-type']);
+    const payload = body instanceof FormData
+      ? HttpClientRequest.bodyFormData(request, body)
+      : Option.match(Option.fromUndefinedOr(headers['content-type']), {
+        onNone: () => HttpClientRequest.bodyUint8Array(request, body),
+        onSome: (contentType) => HttpClientRequest.bodyUint8Array(request, body, contentType),
+      });
     const response = yield* Effect.provideService(Effect.gen(() => this.request(payload, false)), FetchHttpClient.RequestInit, { redirect: 'error' });
     return (yield* this.decoded({ json: yield* this.jsonOf(response), headers: response.headers }, schema)).body;
   }
@@ -99,8 +124,9 @@ export class HttpApi {
   *sendFile(input: { url: string; method: 'POST' | 'PUT'; bytes: Uint8Array; mime: string; headers?: Record<string, string> }): Effect.fn.Return<void, SourceFailure> {
     const request = HttpClientRequest.bodyUint8Array(HttpClientRequest.make(input.method)(input.url), input.bytes, input.mime);
     const failed = () => new ServiceUnavailable({ service: this.input.service, reason: 'Image upload failed', plain: 'Image upload failed' });
+    const extraHeaders = Option.getOrElse(Option.fromUndefinedOr(input.headers), (): Record<string, string> => ({}));
     const response = yield* pipe(
-      this.input.client.execute(HttpClientRequest.setHeaders(request, input.headers ?? {})),
+      this.input.client.execute(HttpClientRequest.setHeaders(request, extraHeaders)),
       Effect.provideService(FetchHttpClient.RequestInit, { redirect: 'error' }),
       Effect.mapError(failed),
       Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(failed()) }),
@@ -110,7 +136,7 @@ export class HttpApi {
 
   /** A request whose answer says nothing but that it was done, such as adding or taking off a reaction. */
   *act(call: { readonly method: 'PUT' | 'DELETE'; readonly url: string; readonly retry?: boolean }): Effect.fn.Return<void, SourceFailure> {
-    yield* this.request(HttpClientRequest.make(call.method)(call.url), call.retry);
+    yield* this.request(HttpClientRequest.make(call.method)(call.url), Option.getOrElse(Option.fromUndefinedOr(call.retry), () => true));
   }
 
   /**
@@ -119,13 +145,20 @@ export class HttpApi {
    */
   private *request(request: HttpClientRequest.HttpClientRequest, retry = true): Effect.fn.Return<HttpClientResponse.HttpClientResponse, SourceFailure> {
     const { service, origin, scheme, headers, client, signIn } = this.input;
-    if (new URL(request.url).origin !== origin) return yield* Effect.fail(new Refused({ service, reason: `${new URL(request.url).origin} is not ${origin}, the one place its sign-in is for`, status: null, plain: `${service} pointed somewhere else` }));
+    if (new URL(request.url).origin !== origin) {
+      return yield* Effect.fail(new Refused({
+        service,
+        reason: `${new URL(request.url).origin} is not ${origin}, the one place its sign-in is for`,
+        status: Option.none(),
+        plain: `${service} pointed somewhere else`,
+      }));
+    }
     let fresh = false;
     /** A fresh token already asked for, after a refusal that may be the service's answer to the token. */
-    let renewed: string | undefined;
+    let maybeRenewed: Option.Option<string> = Option.none();
     for (let waits = 0; ;) {
-      const token = renewed ?? (yield* signIn.token({ fresh }));
-      renewed = undefined;
+      const token = Option.isSome(maybeRenewed) ? maybeRenewed.value : (yield* signIn.token({ fresh }));
+      maybeRenewed = Option.none();
       const signed = HttpClientRequest.setHeader(request, 'authorization', `${scheme} ${token}`);
       const response = yield* pipe(
         client.execute(pipe(signed, HttpClientRequest.setHeaders(headers))),
@@ -133,23 +166,32 @@ export class HttpApi {
         Effect.timeoutOrElse({ duration: CALL_LIMIT, orElse: () => Effect.fail(new ServiceUnavailable({ service, reason: `no answer within ${CALL_LIMIT}`, plain: `${service} didn't answer` })) }),
       );
       if ((response.status >= 200 && response.status < 300) || response.status === 304) return response;
-      if (response.status === 429 && this.input.limitedUntil !== undefined) {
-        const seconds = Number(response.headers['retry-after']);
-        this.input.limitedUntil({ url: request.url, until: Date.now() + (Number.isFinite(seconds) && seconds >= 0 ? seconds : 60) * 1000 });
+      const maybeLimitedUntil = Option.fromUndefinedOr(this.input.limitedUntil);
+      if (response.status === 429 && Option.isSome(maybeLimitedUntil)) {
+        const seconds = Option.match(Option.fromUndefinedOr(response.headers['retry-after']), {
+          onNone: () => 60,
+          onSome: (raw) => {
+            const parsed = Number(raw);
+            return Number.isFinite(parsed) && parsed >= 0 ? parsed : 60;
+          },
+        });
+        maybeLimitedUntil.value({ url: request.url, until: Date.now() + seconds * 1000 });
       }
-      const wait = limitWaitSeconds(response);
-      if (retry && wait !== undefined && waits < LIMIT_WAITS_MAX) {
+      const maybeWait = limitWaitSecondsOption(response);
+      if (retry && Option.isSome(maybeWait) && waits < LIMIT_WAITS_MAX) {
         waits += 1;
-        yield* Effect.sleep(`${Math.ceil(wait * 1000)} millis`);
+        yield* Effect.sleep(`${Math.ceil(maybeWait.value * 1000)} millis`);
         continue;
       }
       const failure = failureOf({ service, status: response.status, headers: response.headers, text: this.input.privateContent ? '' : yield* Effect.orElseSucceed(response.text, () => '') });
       if (!retry || fresh) return yield* Effect.fail(failure);
       if (failure._tag !== 'SignInExpired') {
         // A refusal that may be about the token is asked again only with a token that differs: the same one would be refused.
-        if (this.input.refusesTokenWith?.includes(response.status) !== true) return yield* Effect.fail(failure);
-        renewed = yield* signIn.token({ fresh: true });
-        if (renewed === token) return yield* Effect.fail(failure);
+        const refusesTokenWith = Option.getOrElse(Option.fromUndefinedOr(this.input.refusesTokenWith), (): ReadonlyArray<number> => []);
+        if (!refusesTokenWith.includes(response.status)) return yield* Effect.fail(failure);
+        const nextToken = yield* signIn.token({ fresh: true });
+        if (nextToken === token) return yield* Effect.fail(failure);
+        maybeRenewed = Option.some(nextToken);
       }
       fresh = true;
     }

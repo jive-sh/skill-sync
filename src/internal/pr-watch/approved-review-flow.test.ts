@@ -1,4 +1,5 @@
 import { afterEach, expect, mock, spyOn, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,7 +30,7 @@ function pull(number: number): Pull {
 const first = pull(41), second = pull(42), omitted = pull(43);
 const requests = [first, second, omitted];
 const cleanup: (() => void | Promise<void>)[] = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
 async function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'approved-reviews-'));
@@ -38,7 +39,7 @@ async function fixture() {
   const gh: GitHub = {
     viewer: async () => 'alice',
     reviews: async () => requests,
-    lookup: async ref => requests.find(p => p.number === ref.number) ?? null,
+    lookup: async ref => Option.getOrNull(EffectArray.findFirst(requests, p => p.number === ref.number)),
   };
   const send = mock(() => { throw new Error('Named harness must bypass Comment Router'); });
   const invoke = spyOn(harness, 'runSlackHarness').mockImplementation(async ({ prompt }) => {
@@ -72,7 +73,7 @@ async function fixture() {
 
 test('an approved selection opens separate Slack threads with matching briefs and survives restart and replay', async () => {
   const { watch, start, fake, send, invoke, plan } = await fixture();
-  expect(await watch.enqueueReviews(plan.ruleId, plan.urls)).toEqual(plan.urls.map(url => ({ url, thread: null })));
+  expect(await watch.enqueueReviews(plan.ruleId, plan.urls)).toEqual(plan.urls.map(url => ({ url, thread: Option.getOrNull(Option.none()) })));
   await watch.idle();
 
   expect(send).not.toHaveBeenCalled();
@@ -84,7 +85,7 @@ test('an approved selection opens separate Slack threads with matching briefs an
   expect(roots).toHaveLength(2);
   expect(new Set(roots.map(m => m.ts)).size).toBe(2);
   const receipts = [second, first].map(({ url, number }) => {
-    const root = roots.find(m => m.text?.includes(url))!;
+    const root = Option.getOrThrow(EffectArray.findFirst(roots, m => Option.exists(Option.fromUndefinedOr(m.text), t => t.includes(url))));
     expect(root).toBeDefined();
     const replies = fake.posts.filter(p => p.thread_ts === root.ts);
     expect(replies.map(p => p.text)).toEqual(['Brief for change ' + number]);

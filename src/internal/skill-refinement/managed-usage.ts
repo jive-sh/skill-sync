@@ -1,4 +1,4 @@
-import { Clock, Effect, Option, Result, Schema } from 'effect';
+import { Array as EffectArray, Clock, Effect, Option, Result, Schema } from 'effect';
 import { refinementVersion, skillRefinement } from 'skill-sync-managed-runtime';
 import { refusedStatus, WorkerProxyRefused } from './managed-worker-credentials';
 import type { refinementModels } from './model-bindings';
@@ -26,12 +26,23 @@ type Claim = Pick<typeof ClaimResponse.Type.value, 'run' | 'modelChoice'>;
 const decodeClaim = Schema.decodeUnknownOption(Schema.fromJsonString(ClaimResponse));
 const workerClaim = (body: string) => Option.flatMap(decodeClaim(body), ({ value }) => {
   const { run, modelChoice } = value;
-  const binding = value.resources[modelChoice.resource];
-  const step = skillRefinement.graph.steps.find(candidate => candidate.id === value.step);
-  if (step?.kind !== 'agent' || !step.modelGroup || binding?.connection !== 'worker' || binding.instance !== modelChoice.model ||
+  const maybeBinding = Option.fromUndefinedOr(value.resources[modelChoice.resource]);
+  const maybeStep = EffectArray.findFirst(skillRefinement.graph.steps, candidate => candidate.id === value.step);
+  if (Option.isNone(maybeStep) || Option.isNone(maybeBinding)) return Option.none();
+  const step = maybeStep.value;
+  const binding = maybeBinding.value;
+  if (step.kind !== 'agent' || binding.connection !== 'worker' || binding.instance !== modelChoice.model ||
     binding.provider !== 'agentic' || binding.type !== 'generative-inference') return Option.none();
-  const group = skillRefinement.graph.modelGroups?.[step.modelGroup];
-  if (!group?.choices.some(choice => choice.resource === modelChoice.resource && choice.model === modelChoice.model)) return Option.none();
+  const maybeModelGroup = Option.filter(Option.fromUndefinedOr(step.modelGroup), group => group.length > 0);
+  const maybeGroup = Option.flatMap(maybeModelGroup, modelGroup =>
+    Option.flatMap(
+      Option.fromUndefinedOr(skillRefinement.graph.modelGroups),
+      groups => Option.fromUndefinedOr(groups[modelGroup]),
+    ),
+  );
+  if (!Option.exists(maybeGroup, group => group.choices.some(choice => choice.resource === modelChoice.resource && choice.model === modelChoice.model))) {
+    return Option.none();
+  }
   return Option.some({ run, modelChoice });
 });
 const accepted = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
@@ -72,7 +83,11 @@ export class ManagedUsageReports {
     this.signal = AbortSignal.any([turn.usage.signal, this.stop.signal]);
     this.request = Object.assign(async (...args: Parameters<typeof fetch>) => {
       if (this.signal.aborted) return turn.request(...args);
-      const message = decodeMutation(args[1]?.body);
+      const [, init] = args;
+      const message = Option.flatMap(
+        Option.flatMap(Option.fromUndefinedOr(init), options => Option.fromNullishOr(options.body)),
+        decodeMutation,
+      );
       const path = Option.map(message, value => value.path);
       const started = Date.now();
       const heartbeat = Option.contains(path, 'workers:heartbeat');
@@ -105,11 +120,11 @@ export class ManagedUsageReports {
             this.claim = workerClaim(body);
             return;
           }
-          const lease = decodeLease(call.args[0]);
+          const lease = Option.flatMap(EffectArray.head(call.args), decodeLease);
           if (Option.isNone(lease) || lease.value.leaseMs <= 0 ||
             Option.isNone(this.claim) || this.claim.value.run !== lease.value.run) return this.close();
           const failure = failed(body);
-          if (Option.isSome(failure)) return failure.value.errorData === undefined ? uncertain() : this.close();
+          if (Option.isSome(failure)) return Option.isNone(Option.fromUndefinedOr(failure.value.errorData)) ? uncertain() : this.close();
           if (!response.ok) return;
           if (Option.isNone(accepted(body))) return this.close();
           if (attempt !== this.heartbeat) return;

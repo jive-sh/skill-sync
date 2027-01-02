@@ -6,7 +6,7 @@
  * A delivery is posted again under the same id until T3 has answered for it, and the webhook's replay key, that id, drops
  * what it already has. The addresses are in a file of their own: whoever has one can wake the thread.
  */
-import { Effect, pipe, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe, Predicate, Schema } from 'effect';
 import { type HttpClient, HttpClientRequest } from 'effect/http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -75,8 +75,14 @@ export class CommentRouterWebhooks implements ICommentRouterTransport {
 
   *send<E>({ delivery, route }: { readonly delivery: RoutedMessage<E>; readonly route: Route }): Effect.fn.Return<void, ServiceUnavailable | E> {
     const { settings, client, availableAgents } = this.input;
-    const url = settings.commentRouters[route.project];
-    if (typeof url !== 'string') return yield* Effect.fail(t3Unavailable(`T3 project ${route.project} has no Comment Router in the settings`));
+    const maybeUrl = Option.filter(
+      Object.prototype.hasOwnProperty.call(settings.commentRouters, route.project)
+        ? Option.fromUndefinedOr(settings.commentRouters[route.project])
+        : Option.none(),
+      Predicate.isString,
+    );
+    if (Option.isNone(maybeUrl)) return yield* Effect.fail(t3Unavailable(`T3 project ${route.project} has no Comment Router in the settings`));
+    const url = maybeUrl.value;
     const agents = yield* Effect.promise(() => availableAgents().catch(() => []));
     yield* delivery.beforeSend;
     const response = yield* pipe(
@@ -84,7 +90,7 @@ export class CommentRouterWebhooks implements ICommentRouterTransport {
         kind: 'thread-prompt', deliveryId: delivery.id, message: delivery.message, projectId: route.project,
         deliverTo: route.thread.kind, prUrl: route.thread.kind === 'pull request' ? route.thread.url : '',
         // For a pull request's thread not there yet; one that is goes on with its own.
-        agent: agents[0] ?? '',
+        agent: Option.getOrElse(EffectArray.head(agents), () => ''),
       }))),
       // The address is never in the reason: whoever has it can wake the thread.
       Effect.mapError(() => t3Unavailable(`the Comment Router of ${route.project} could not be reached`)),

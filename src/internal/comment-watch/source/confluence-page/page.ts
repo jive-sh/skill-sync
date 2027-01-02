@@ -3,7 +3,7 @@
  * post of a thread, and their replies are its other posts, oldest first. A thread is flat: every reply is to its first post.
  * Pure: the requests are `impl.ts`'s.
  */
-import { Schema } from 'effect';
+import { Option, Schema } from 'effect';
 import { storageImages, storageToText } from './storage-text';
 
 /** Where a thread is on the page: on text someone highlighted, or below the page. */
@@ -38,12 +38,12 @@ export const PageMeta = Schema.Struct({
 export type PageMeta = typeof PageMeta.Type;
 
 export interface PagePost {
-  readonly files?: ReturnType<typeof storageImages>;
+  readonly maybeFiles: Option.Option<ReturnType<typeof storageImages>>;
   readonly id: string;
   readonly authorId: string;
   readonly text: string;
   readonly version: number;
-  readonly createdAt?: string;
+  readonly maybeCreatedAt: Option.Option<string>;
   /** Where a person sees it, on the site. */
   readonly link: string;
 }
@@ -56,7 +56,7 @@ export interface PageThread {
   /** The version of its first post, which a change to it names the next of. */
   readonly rootVersion: number;
   /** The highlighted text an inline thread is on. */
-  readonly where: string | null;
+  readonly maybeWhere: Option.Option<string>;
   /** Its posts that hold words, oldest first. */
   readonly posts: ReadonlyArray<PagePost>;
 }
@@ -65,23 +65,43 @@ export interface PageThread {
 export const isDraft = (page: PageMeta): boolean => page.status === 'draft';
 
 /** The link that opens a page: a draft's opens it in the editor. */
-export const pageWebLink = (input: { readonly site: string; readonly page: PageMeta }): string =>
-  `${input.site}/wiki${isDraft(input.page) && input.page._links.edituiv2 !== undefined ? input.page._links.edituiv2 : input.page._links.webui}`;
+export const pageWebLink = (input: { readonly site: string; readonly page: PageMeta }): string => {
+  const path = isDraft(input.page)
+    ? Option.getOrElse(Option.fromUndefinedOr(input.page._links.edituiv2), () => input.page._links.webui)
+    : input.page._links.webui;
+  return `${input.site}/wiki${path}`;
+};
 
 /** A thread from its first post and its replies. Pure. */
 export const threadOf = (input: { readonly site: string; readonly location: Location; readonly root: Comment; readonly replies: ReadonlyArray<Comment>; readonly fallbackLink: string }): PageThread => {
-  const post = (c: Comment): PagePost => ({
-    ...(c.createdAt || c.version.number === 1 ? { createdAt: c.createdAt ?? c.version.createdAt } : {}),
-    ...(c.body.storage.value.includes('<ac:image') ? { files: storageImages(c.body.storage.value) } : {}),
-    id: c.id, authorId: c.version.authorId, text: storageToText(c.body.storage.value), version: c.version.number,
-    link: c._links.webui === undefined ? input.fallbackLink : `${input.site}/wiki${c._links.webui}`,
-  });
+  const post = (c: Comment): PagePost => {
+    const maybeExplicitCreatedAt = Option.filter(Option.fromUndefinedOr(c.createdAt), (value) => value.length > 0);
+    const maybeCreatedAt = Option.orElse(maybeExplicitCreatedAt, () => (c.version.number === 1 ? Option.some(c.version.createdAt) : Option.none()));
+    const maybeFiles = c.body.storage.value.includes('<ac:image') ? Option.some(storageImages(c.body.storage.value)) : Option.none();
+    const link = Option.match(Option.fromUndefinedOr(c._links.webui), {
+      onNone: () => input.fallbackLink,
+      onSome: (webui) => `${input.site}/wiki${webui}`,
+    });
+    return {
+      maybeFiles,
+      id: c.id,
+      authorId: c.version.authorId,
+      text: storageToText(c.body.storage.value),
+      version: c.version.number,
+      maybeCreatedAt,
+      link,
+    };
+  };
+  const maybeWhere = Option.flatMap(
+    Option.fromUndefinedOr(input.root.properties),
+    (properties) => Option.fromUndefinedOr(properties.inlineOriginalSelection),
+  );
   return {
     root: input.root.id,
     location: input.location,
     resolved: input.root.resolutionStatus === 'resolved',
     rootVersion: input.root.version.number,
-    where: input.root.properties?.inlineOriginalSelection ?? null,
+    maybeWhere,
     posts: [input.root, ...input.replies].map(post).filter((p) => p.text.trim() !== ''),
   };
 };

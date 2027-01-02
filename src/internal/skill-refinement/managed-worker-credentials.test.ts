@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { Array as EffectArray, Option, Predicate } from 'effect';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -26,13 +27,35 @@ test('proxied worker function and HTTP decoders validate requestId, tags, and re
   expect(httpResponse.status).toBe(200);
   expect(await httpResponse.json()).toEqual({ task: 'task_1' });
 
+  const UNSET = Option.getOrUndefined(Option.none());
   const badFn = (envelope: JiveDaemonAnswer) => () => decodeProxiedFunction(envelope, 'request');
+  expect(badFn({ requestId: 'request', response: UNSET }))
+    .toThrow('jive-daemon did not return a ProxiedWorkerFunction answer');
+  expect(badFn({ requestId: 'request', response: { _tag: 'ProxiedWorkerFunction', status: 200.5, bodyJson: '{}' } }))
+    .toThrow('malformed worker function proxy response');
   expect(badFn({ requestId: 'request', response: { _tag: 'Refused', reason: 'worker proxy requests are available only to the installed skill-sync daemon' } }))
     .toThrow('jive-daemon refused the worker function proxy request: worker proxy requests are available only to the installed skill-sync daemon');
   expect(badFn({ requestId: 'request', response: { _tag: 'Failed', message: 'jive-daemon could not answer ProxyOrganizationWorkerFunction' } }))
     .toThrow('jive-daemon could not answer the worker function proxy request: jive-daemon could not answer ProxyOrganizationWorkerFunction');
   expect(badFn({ requestId: 'wrong-id', response: { _tag: 'ProxiedWorkerFunction', status: 200, bodyJson: '{}' } }))
     .toThrow('ProxiedWorkerFunction');
+
+  expect(() => decodeProxiedHttp({ requestId: 'request', response: UNSET }, 'request'))
+    .toThrow('jive-daemon did not return a ProxiedWorkerHttp answer');
+  expect(() => decodeProxiedHttp({ requestId: 'request', response: { _tag: 'ProxiedWorkerHttp', status: 200 } }, 'request'))
+    .toThrow('malformed worker HTTP proxy response');
+});
+
+test('makeJiveDaemonConvexFetch rejects invalid RPC paths, non-JSON bodies, and missing paths before calling jive-daemon', async () => {
+  const convexFetch = makeJiveDaemonConvexFetch('/nonexistent-home');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/other', { method: 'POST', body: '{}' }))
+    .rejects.toThrow('Unexpected Convex RPC path');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/query', { method: 'POST', body: 'not-json' }))
+    .rejects.toThrow('non-JSON Convex RPC body');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/query', { method: 'POST', body: 'null' }))
+    .rejects.toThrow('without function path');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/query', { method: 'POST', body: '{}' }))
+    .rejects.toThrow('without function path');
 });
 
 test.skipIf(process.platform === 'win32')('managedWorkerProxy checks jive-daemon session and routes Convex RPCs and HTTP calls without worker tokens', async () => {
@@ -141,17 +164,17 @@ test.skipIf(process.platform === 'win32')('managedWorkerProxy checks jive-daemon
       const rpcRequests = received.filter((r) => r['_tag'] === 'ProxyOrganizationWorkerFunction');
       for (const rpc of rpcRequests) {
         const parsed: unknown = JSON.parse(String(rpc['argsJson']));
-        expect(typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)).toBe(true);
+        expect(Predicate.isObject(parsed) && !Array.isArray(parsed)).toBe(true);
       }
       expect(rpcRequests.map((r) => r['organization'])).toEqual(['jive-sh', 'jive-sh', 'custom-org']);
       const httpRequests = received.filter((r) => r['_tag'] === 'ProxyOrganizationWorkerHttp');
-      expect(httpRequests[0]?.['organization']).toBe('jive-sh');
+      expect(Option.getOrThrow(EffectArray.head(httpRequests))['organization']).toBe('jive-sh');
       for (const request of httpRequests.slice(1)) expect(request['organization']).toBe('custom-org');
       expect(httpRequests[2]).toMatchObject({ method: 'POST', pathAndQuery: '/worker/feedback/retract' });
       expect(httpRequests[3]).toMatchObject({ method: 'POST', pathAndQuery: '/worker/files?run=a%2Fb&name=draft', bodyBase64: 'AP8=' });
       expect(httpRequests[4]).toMatchObject({ method: 'GET', pathAndQuery: '/worker/files?run=a%2Fb&ref=stored' });
       expect(httpRequests[4]).not.toHaveProperty('bodyBase64');
-      expect(JSON.parse(String(rpcRequests[1]?.['argsJson']))).toEqual({
+      expect(JSON.parse(String(Option.getOrThrow(EffectArray.get(rpcRequests, 1))['argsJson']))).toEqual({
         steps: [{ workflow: 'skillRefinement', step: 'draft' }],
         leaseMs: 60_000,
       });

@@ -23,9 +23,9 @@ function machine(): { claude: string; agents: string; folders: string[] } {
   return { claude, agents, folders: [agents, claude] };
 }
 
-function writeSkill(folder: string, skill: string, skillMd: string | undefined): void {
+function writeSkill(folder: string, skill: string, skillMd: string): void {
   mkdirSync(join(folder, skill), { recursive: true });
-  if (skillMd !== undefined) writeFileSync(join(folder, skill, "SKILL.md"), skillMd);
+  writeFileSync(join(folder, skill, "SKILL.md"), skillMd);
 }
 
 const skillMd = (name: string, description = "Use when testing.") => `---\nname: ${name}\ndescription: ${description}\n---\n\nBody\n`;
@@ -33,12 +33,28 @@ const skillMd = (name: string, description = "Use when testing.") => `---\nname:
 test("skillCopies finds each folder's copy, in folder order, with its description", () => {
   const { claude, agents, folders } = machine();
   writeSkill(claude, "release-notes", skillMd("release-notes"));
-  writeSkill(agents, "release-notes", undefined);
+  mkdirSync(join(agents, "release-notes"));
   expect(skillCopies({ skill: "release-notes", folders })).toEqual([
     { path: join(agents, "release-notes"), description: Option.none() },
     { path: join(claude, "release-notes"), description: Option.some("Use when testing.") },
   ]);
   expect(skillCopies({ skill: "missing", folders })).toEqual([]);
+});
+
+test("skillCopies keeps copies with missing or empty metadata and preserves a literal zero", () => {
+  const { agents, folders } = machine();
+  for (const content of ["Body only", "---\nname: notes\n---\n", skillMd("notes", ""), skillMd("notes", '""')]) {
+    writeSkill(agents, "notes", content);
+    expect(skillCopies({ skill: "notes", folders })).toEqual([{ path: join(agents, "notes"), description: Option.none() }]);
+  }
+  writeSkill(agents, "notes", skillMd("notes", "0"));
+  expect(skillCopies({ skill: "notes", folders })).toEqual([{ path: join(agents, "notes"), description: Option.some("0") }]);
+});
+
+test("skillCopies propagates a read error when SKILL.md is a directory", () => {
+  const { agents, folders } = machine();
+  mkdirSync(join(agents, "notes", "SKILL.md"), { recursive: true });
+  expect(() => skillCopies({ skill: "notes", folders })).toThrow(/EISDIR/);
 });
 
 test("formatSkillCopies prints one description above every copy that has it, and differing copies apart", () => {
@@ -56,7 +72,7 @@ test("addableSkills offers each skill add would accept that is not synced yet, o
   writeSkill(agents, "alpha", skillMd("alpha"));
   writeSkill(claude, "already-synced", skillMd("already-synced"));
   writeSkill(claude, "excluded", skillMd("excluded"));
-  writeSkill(claude, "no-skill-md", undefined);
+  mkdirSync(join(claude, "no-skill-md"));
   writeSkill(claude, "wrong-name", skillMd("other-name"));
   writeSkill(claude, "Not_A_Name", skillMd("Not_A_Name"));
   writeSkill(claude, ".hidden", skillMd(".hidden"));
@@ -65,6 +81,6 @@ test("addableSkills offers each skill add would accept that is not synced yet, o
 });
 
 test("addableSkills reads a folder that does not exist yet as empty", () => {
-  const { folders } = machine();
-  expect(addableSkills({ folders: [...folders, join(folders[0]!, "missing")], exclude: [], synced: [] })).toEqual([]);
+  const { agents, folders } = machine();
+  expect(addableSkills({ folders: [...folders, join(agents, "missing")], exclude: [], synced: [] })).toEqual([]);
 });

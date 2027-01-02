@@ -13,8 +13,8 @@
  *
  * All pure.
  */
-import { Option } from 'effect';
-import { commandOf, isPlan, isReceipt } from './protocol';
+import { Array as EffectArray, Option } from 'effect';
+import { commandOfOption, isPlan, isReceipt } from './protocol';
 
 export type Verdict = 'approved' | 'rejected';
 /** The kind of event each verdict is. */
@@ -52,53 +52,73 @@ export type Reading<P> =
   | { readonly kind: 'reaction verdict'; readonly verdict: Verdict; readonly plan: P };
 
 /** Skin tones, and the variation selector some keyboards add: 👍🏽 is 👍. */
-const MODIFIERS = /[\u{1F3FB}-\u{1F3FF}\u{FE0F}]/gu;
+const MODIFIERS = /(?:[\u{1F3FB}-\u{1F3FF}]|\u{FE0F})/gu;
 const EMOJI_VERDICTS: Readonly<Record<string, Verdict>> = { '👍': 'approved', '👎': 'rejected' };
 
 /** The verdict an emoji gives, whatever its skin tone; none for any other. */
-export const verdictOfEmoji = (emoji: string): Verdict | null => EMOJI_VERDICTS[emoji.replace(MODIFIERS, '').trim()] ?? null;
+export const verdictOfEmojiOption = (emoji: string): Option.Option<Verdict> => {
+  const normalized = emoji.replace(MODIFIERS, '').trim();
+  return Object.hasOwn(EMOJI_VERDICTS, normalized) ? Option.fromUndefinedOr(EMOJI_VERDICTS[normalized]) : Option.none();
+};
+
+/** The verdict an emoji gives, whatever its skin tone; none for any other. */
+export const verdictOfEmoji = (emoji: string): Verdict | null => Option.getOrNull(verdictOfEmojiOption(emoji));
 
 /**
  * The verdict a post's words give: the APPROVED command at its start, or 👍 or 👎, alone or with the agent's tag before or
  * after; none for any other words, "yes" included. Whether the post is for the agent at all is its role's to say.
  */
-export const verdictOfText = (input: { readonly text: string; readonly tag: string }): Verdict | null => {
-  if (commandOf(input) === 'APPROVED') return 'approved';
+export const verdictOfTextOption = (input: { readonly text: string; readonly tag: string }): Option.Option<Verdict> => {
+  if (Option.contains(commandOfOption(input), 'APPROVED')) return Option.some('approved');
   const tag = new RegExp(`@${input.tag.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')}[\\s,:]*`, 'giu');
-  return verdictOfEmoji(input.text.replace(tag, ' ').trim());
+  return verdictOfEmojiOption(input.text.replace(tag, ' ').trim());
 };
+
+/**
+ * The verdict a post's words give: the APPROVED command at its start, or 👍 or 👎, alone or with the agent's tag before or
+ * after; none for any other words, "yes" included. Whether the post is for the agent at all is its role's to say.
+ */
+export const verdictOfText = (input: { readonly text: string; readonly tag: string }): Verdict | null =>
+  Option.getOrNull(verdictOfTextOption(input));
 
 /** What each post asks, in the conversation's order, then what the reactions on its newest plan ask. */
 export const readConversation = <P>(input: { readonly posts: ReadonlyArray<Said<P>>; readonly tag: string }): ReadonlyArray<Reading<P>> => {
   const { posts } = input;
   const readings: Array<Reading<P>> = [];
   const decided = new Set<number>();
-  const newest = newestPlanIndex(posts);
-  const reactions = newest === -1 ? new Set<Verdict>() : new Set(posts[newest]!.reactions.flatMap((r) => {
-    const verdict = r.byBot ? null : verdictOfEmoji(r.emoji);
-    return verdict === null ? [] : [verdict];
-  }));
+  const maybeNewest = newestPlanIndexOption(posts);
+  const reactions = Option.match(Option.flatMap(maybeNewest, (idx) => EffectArray.get(posts, idx)), {
+    onNone: () => new Set<Verdict>(),
+    onSome: (planPost) => new Set(planPost.reactions.flatMap((r) => (r.byBot ? [] : Option.toArray(verdictOfEmojiOption(r.emoji))))),
+  });
   /** The agent's newest plan before post `i`, unless a reply before `i` or a reaction already decided it. */
   const pendingBefore = (i: number): Option.Option<P> => {
-    const plan = posts.slice(0, i).findLastIndex((p) => p.role === 'agent' && isPlan(p.text));
-    return plan === -1 || decided.has(plan) || (plan === newest && reactions.size > 0) ? Option.none() : Option.some(posts[plan]!.post);
+    const planIdx = posts.slice(0, i).findLastIndex((p) => p.role === 'agent' && isPlan(p.text));
+    if (planIdx === -1 || decided.has(planIdx) || (Option.contains(maybeNewest, planIdx) && reactions.size > 0)) return Option.none();
+    return Option.map(EffectArray.get(posts, planIdx), (p) => p.post);
   };
   posts.forEach((said, i) => {
     if (said.role !== 'order') return;
-    if (commandOf({ text: said.text, tag: input.tag }) === 'COMPLETE') return;
-    const verdict = verdictOfText({ text: said.text, tag: input.tag });
-    if (verdict !== null) {
-      const above = posts.slice(0, i).findLastIndex((p) => p.role === 'agent' && !isReceipt(p.text));
-      if (above !== -1 && isPlan(posts[above]!.text) && !decided.has(above)) {
-        decided.add(above);
-        readings.push({ kind: 'reply verdict', verdict, post: said.post, plan: posts[above]!.post });
+    if (Option.contains(commandOfOption({ text: said.text, tag: input.tag }), 'COMPLETE')) return;
+    const maybeVerdict = verdictOfTextOption({ text: said.text, tag: input.tag });
+    if (Option.isSome(maybeVerdict)) {
+      const aboveIdx = posts.slice(0, i).findLastIndex((p) => p.role === 'agent' && !isReceipt(p.text));
+      const maybeAbove = aboveIdx === -1 ? Option.none<Said<P>>() : EffectArray.get(posts, aboveIdx);
+      if (Option.isSome(maybeAbove) && isPlan(maybeAbove.value.text) && !decided.has(aboveIdx)) {
+        decided.add(aboveIdx);
+        readings.push({ kind: 'reply verdict', verdict: maybeVerdict.value, post: said.post, plan: maybeAbove.value.post });
         return;
       }
     }
     readings.push({ kind: 'comment', post: said.post, pendingPlan: pendingBefore(i) });
   });
-  if (newest !== -1 && !decided.has(newest)) {
-    for (const verdict of (['approved', 'rejected'] as const).filter((v) => reactions.has(v))) readings.push({ kind: 'reaction verdict', verdict, plan: posts[newest]!.post });
+  if (Option.isSome(maybeNewest) && !decided.has(maybeNewest.value)) {
+    const maybeNewestPost = EffectArray.get(posts, maybeNewest.value);
+    if (Option.isSome(maybeNewestPost)) {
+      for (const verdict of (['approved', 'rejected'] as const).filter((v) => reactions.has(v))) {
+        readings.push({ kind: 'reaction verdict', verdict, plan: maybeNewestPost.value.post });
+      }
+    }
   }
   return readings;
 };
@@ -109,7 +129,15 @@ export const approvals = <P>(readings: ReadonlyArray<Reading<P>>): ReadonlyArray
   return verdicts.filter((v) => v.verdict === 'approved' && !verdicts.some((other) => other.verdict === 'rejected' && other.plan === v.plan));
 };
 
-const newestPlanIndex = (posts: ReadonlyArray<Pick<Said<unknown>, 'role' | 'text'>>): number => posts.findLastIndex((p) => p.role === 'agent' && isPlan(p.text));
+const newestPlanIndexOption = (posts: ReadonlyArray<Pick<Said<unknown>, 'role' | 'text'>>): Option.Option<number> => {
+  const idx = posts.findLastIndex((p) => p.role === 'agent' && isPlan(p.text));
+  return idx === -1 ? Option.none() : Option.some(idx);
+};
 
 /** The newest plan of a conversation: the one post whose reactions can decide anything, which a place reads them for. */
-export const newestPlan = <P>(posts: ReadonlyArray<Omit<Said<P>, 'reactions'>>): P | undefined => posts[newestPlanIndex(posts)]?.post;
+export const newestPlanOption = <P>(posts: ReadonlyArray<Omit<Said<P>, 'reactions'>>): Option.Option<P> =>
+  Option.map(Option.flatMap(newestPlanIndexOption(posts), (idx) => EffectArray.get(posts, idx)), (p) => p.post);
+
+/** The newest plan of a conversation: the one post whose reactions can decide anything, which a place reads them for. */
+export const newestPlan = <P>(posts: ReadonlyArray<Omit<Said<P>, 'reactions'>>): P | undefined =>
+  Option.getOrUndefined(newestPlanOption(posts));

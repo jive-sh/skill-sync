@@ -25,15 +25,22 @@ const LONGEST_RETRY_AFTER_MS = 24 * 60 * 60_000;
 export const isServiceOverloaded = (status: number): boolean => status === 429 || status >= 500;
 
 /**
+ * The milliseconds a `Retry-After` header asks to wait from `now`, as seconds or an HTTP date (RFC 9110 §10.2.3); none
+ * when there is none, it cannot be read, or it is longer than a day. Pure.
+ */
+export const retryAfterMsOption = (input: { readonly header: string | null; readonly now: number }): Option.Option<number> =>
+  Option.flatMap(Option.fromNullOr(input.header), (header) => {
+    const text = header.trim();
+    const ms = /^\d+$/.test(text) ? Number(text) * 1000 : Date.parse(text) - input.now;
+    return Number.isFinite(ms) && ms <= LONGEST_RETRY_AFTER_MS ? Option.some(Math.max(0, ms)) : Option.none();
+  });
+
+/**
  * The milliseconds a `Retry-After` header asks to wait from `now`, as seconds or an HTTP date (RFC 9110 §10.2.3); undefined
  * when there is none, it cannot be read, or it is longer than a day. Pure.
  */
-export const retryAfterMs = (input: { readonly header: string | null; readonly now: number }): number | undefined => {
-  if (input.header === null) return undefined;
-  const text = input.header.trim();
-  const ms = /^\d+$/.test(text) ? Number(text) * 1000 : Date.parse(text) - input.now;
-  return Number.isFinite(ms) && ms <= LONGEST_RETRY_AFTER_MS ? Math.max(0, ms) : undefined;
-};
+export const retryAfterMs = (input: { readonly header: string | null; readonly now: number }): number | undefined =>
+  Option.getOrUndefined(retryAfterMsOption(input));
 
 /** The wait one refusal started. */
 export interface Wait {
@@ -65,8 +72,11 @@ export class ServiceBackoff {
     const now = this.clock();
     this.refusalsInARow += 1;
     const doubled = Math.min(LONGEST_WAIT_MS, FIRST_WAIT_MS * 2 ** (this.refusalsInARow - 1));
-    const asked = retryAfterMs({ header: input.retryAfter, now });
-    const waitMs = asked === undefined ? doubled : Math.max(doubled, asked);
+    const maybeAsked = retryAfterMsOption({ header: input.retryAfter, now });
+    const waitMs = Option.match(maybeAsked, {
+      onNone: () => doubled,
+      onSome: (asked) => Math.max(doubled, asked),
+    });
     this.until = now + waitMs;
     return { refusalsInARow: this.refusalsInARow, waitMs, until: this.until };
   }

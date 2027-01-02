@@ -3,8 +3,9 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Option } from "effect";
 import type { AccountLimits, AccountUsage, LocalUse } from "../wire";
-import { PERIOD_DAYS, linesFromEnd, type AccountContext, type AccountReading, type AgentTool } from "./agent-tool";
+import { PERIOD_DAYS, linesFromEnd, parseJson, windowName, type AccountContext, type AccountReading, type AgentTool } from "./agent-tool";
 import {
   claude, claudeStatePath, estimateSpend, isBedrockModelId, latestSessionCost, parseAuthStatus, parseClaudeState, parseResetTime,
   parseUsageOutput, settingsUseBedrock, type SessionCost,
@@ -36,20 +37,23 @@ function write(path: string, text: string): void {
   writeFileSync(path, text);
 }
 
-const claudeWindow = (utilization: number, resetsAt: string | null) =>
-  ({ utilization, resets_at: resetsAt, limit_dollars: null, used_dollars: null, remaining_dollars: null, locked_reason: null });
+const NONE = Option.getOrNull(Option.none());
+const UNSET = Option.getOrUndefined(Option.none());
+
+const claudeWindow = (utilization: number, resetsAt: Option.Option<string>) =>
+  ({ utilization, resets_at: Option.getOrNull(resetsAt), limit_dollars: NONE, used_dollars: NONE, remaining_dollars: NONE, locked_reason: NONE });
 const claudeCache = (spend: unknown = {
-  used: { amount_minor: 0, currency: "USD", exponent: 2 }, limit: null, percent: 0, severity: "normal", enabled: false,
+  used: { amount_minor: 0, currency: "USD", exponent: 2 }, limit: NONE, percent: 0, severity: "normal", enabled: false,
 }) => ({
   fetchedAtMs: 1793019227405,
   accountUuid: "00000000-0000-4000-8000-000000000000",
   utilization: {
-    five_hour: claudeWindow(48, "2026-10-26T20:00:00.082603+00:00"),
-    seven_day: claudeWindow(29, "2026-10-28T00:00:00.376082+00:00"),
-    seven_day_opus: null,
-    iguana_necktie: { utilization: 0, resets_at: "2026-11-05T07:59:00+00:00", limit_dollars: 250, used_dollars: 0, remaining_dollars: 250, locked_reason: null },
-    limits: [{ kind: "weekly_all", group: "weekly", percent: 29, severity: "normal", resets_at: "2026-10-28T00:00:00.376082+00:00", scope: null, is_active: true }],
-    extra_usage: { is_enabled: false, monthly_limit: null, used_credits: null },
+    five_hour: claudeWindow(48, Option.some("2026-10-26T20:00:00.082603+00:00")),
+    seven_day: claudeWindow(29, Option.some("2026-10-28T00:00:00.376082+00:00")),
+    seven_day_opus: NONE,
+    iguana_necktie: { utilization: 0, resets_at: "2026-11-05T07:59:00+00:00", limit_dollars: 250, used_dollars: 0, remaining_dollars: 250, locked_reason: NONE },
+    limits: [{ kind: "weekly_all", group: "weekly", percent: 29, severity: "normal", resets_at: "2026-10-28T00:00:00.376082+00:00", scope: NONE, is_active: true }],
+    extra_usage: { is_enabled: false, monthly_limit: NONE, used_credits: NONE },
     spend,
   },
 });
@@ -71,14 +75,14 @@ const codexLine = (rateLimits: unknown, timestamp = "2026-09-05T19:40:38.460Z") 
 });
 const codexLimits = {
   limit_id: "codex",
-  limit_name: null,
+  limit_name: NONE,
   primary: { used_percent: 24.0, window_minutes: 300, resets_at: 1788652301 },
   secondary: { used_percent: 16.0, window_minutes: 10080, resets_at: 1789170646 },
   credits: { has_credits: false, unlimited: false, balance: "0" },
-  individual_limit: null,
-  spend_control_reached: null,
+  individual_limit: NONE,
+  spend_control_reached: NONE,
   plan_type: "plus",
-  rate_limit_reached_type: null,
+  rate_limit_reached_type: NONE,
 };
 const codexReading: AccountLimits = {
   state: "reading",
@@ -119,24 +123,24 @@ test("Claude's usage cache reads as the 5-hour and weekly windows, as of when Cl
   });
   const signedIn = JSON.stringify({ oauthAccount: { emailAddress: "a@example.com", organizationUuid: "org-1", billingType: "stripe_subscription" } });
   expect(parseClaudeState(signedIn)).toEqual({
-    identity: { id: "org-1", email: "a@example.com", plan: null },
+    identity: { id: "org-1", email: "a@example.com", plan: NONE },
     limits: { state: "none", reason: "no usage recorded" },
   });
 });
 
 test("a Claude window that has not started has no reset time", () => {
   const cache = claudeCache();
-  cache.utilization.five_hour = claudeWindow(0, null);
+  cache.utilization.five_hour = claudeWindow(0, Option.none());
   const reading = parseClaudeState(claudeState(cache)).limits;
-  expect(reading.state === "reading" && reading.windows[0]).toEqual({ name: "5-hour", minutes: 300, usedPercent: 0, resetsAt: null });
+  expect(reading.state === "reading" && reading.windows[0]).toEqual({ name: "5-hour", minutes: 300, usedPercent: 0, resetsAt: NONE });
 });
 
 test("Claude usage credits show as money spent once they are on", () => {
   const used = { amount_minor: 1234, currency: "USD", exponent: 2 };
-  const on = parseClaudeState(claudeState(claudeCache({ used, limit: null, enabled: true }))).limits;
-  expect(on.state === "reading" && on.spent).toEqual({ used: { amountMinor: 1234, currency: "USD", exponent: 2 }, limit: null });
+  const on = parseClaudeState(claudeState(claudeCache({ used, limit: NONE, enabled: true }))).limits;
+  expect(on.state === "reading" && on.spent).toEqual({ used: { amountMinor: 1234, currency: "USD", exponent: 2 }, limit: NONE });
   const capped = parseClaudeState(claudeState(claudeCache({ used, limit: { amount_minor: 5000, currency: "USD", exponent: 2 }, enabled: true }))).limits;
-  expect(capped.state === "reading" && capped.spent?.limit).toEqual({ amountMinor: 5000, currency: "USD", exponent: 2 });
+  expect(capped.state === "reading" && Option.getOrThrow(Option.fromUndefinedOr(capped.spent)).limit).toEqual({ amountMinor: 5000, currency: "USD", exponent: 2 });
   const off = parseClaudeState(claudeState(claudeCache())).limits;
   expect(off.state === "reading" && "spent" in off).toBe(false);
 });
@@ -157,12 +161,13 @@ test("a Codex token_count event reads as its primary and secondary windows, as o
 });
 
 test("Codex lines without a main-bucket reading carry no limits; a changed record is unknown", () => {
-  expect(parseCodexLine(JSON.stringify({ timestamp: "2026-09-05T19:40:38Z", type: "event_msg", payload: { type: "agent_message" } }))).toBeUndefined();
-  expect(parseCodexLine(codexLine(null))).toEqual({ limits: undefined, tokens: 288165427 });
-  expect(parseCodexLine(codexLine({ ...codexLimits, limit_id: "codex_other" }))?.limits).toBeUndefined();
-  expect(parseCodexLine(codexLine({ ...codexLimits, limit_id: undefined }))?.limits).toEqual(codexReading);
-  expect(parseCodexLine(codexLine({ ...codexLimits, primary: { ...codexLimits.primary, used_percent: "24%" } }))?.limits?.state).toBe("unknown");
-  expect(parseCodexLine("{\"payload\":{\"type\":\"token_count\"")).toBeUndefined();
+  expect(Option.isNone(Option.fromUndefinedOr(parseCodexLine(JSON.stringify({ timestamp: "2026-09-05T19:40:38Z", type: "event_msg", payload: { type: "agent_message" } }))))).toBe(true);
+  expect(parseCodexLine(codexLine(NONE))).toEqual({ limits: UNSET, tokens: 288165427 });
+  expect(Option.isNone(Option.flatMap(Option.fromUndefinedOr(parseCodexLine(codexLine({ ...codexLimits, limit_id: "codex_other" }))), (r) => Option.fromUndefinedOr(r.limits)))).toBe(true);
+  const { limit_id: _, ...codexLimitsWithoutId } = codexLimits;
+  expect(Option.getOrThrow(Option.fromUndefinedOr(parseCodexLine(codexLine(codexLimitsWithoutId)))).limits).toEqual(codexReading);
+  expect(Option.getOrThrow(Option.flatMap(Option.fromUndefinedOr(parseCodexLine(codexLine({ ...codexLimits, primary: { ...codexLimits.primary, used_percent: "24%" } }))), (r) => Option.fromUndefinedOr(r.limits))).state).toBe("unknown");
+  expect(Option.isNone(Option.fromUndefinedOr(parseCodexLine("{\"payload\":{\"type\":\"token_count\"")))).toBe(true);
 });
 
 test("skills folders: each Claude and Grok account's own, and ~/.agents/skills for Codex", () => {
@@ -215,19 +220,19 @@ test("without a CLI, limits come from the tools' saved records; Codex's latest m
   const newer = join(sessions, "09/06/rollout-2026-09-06T10-00-00-b.jsonl");
   write(older, [codexLine(codexLimits), "z".repeat(2_000_000), JSON.stringify({ type: "event_msg", payload: { type: "task_complete" } })].join("\n"));
   // A later session run with an API key: its events report no plan limits.
-  write(newer, `${codexLine(null, "2026-09-06T10:00:00Z")}\n`);
+  write(newer, `${codexLine(NONE, "2026-09-06T10:00:00Z")}\n`);
   utimesSync(older, new Date(1_000_000), new Date(1_000_000));
   utimesSync(newer, new Date(NOW - DAY), new Date(NOW - DAY));
   mkdirSync(join(home, ".codex-empty"));
 
   const noTokens: LocalUse = { state: "tokens", periodDays: PERIOD_DAYS, sessions: [] };
-  expect(await readUsage({ home, now: NOW, findCommand: () => undefined })).toEqual([
-    { tool: "claude", home: ".claude", identity: null, limits: { state: "unknown", reason: "`claude` was not found" }, local: { state: "none" } },
+  expect(await readUsage({ home, now: NOW, findCommand: () => UNSET })).toEqual([
+    { tool: "claude", home: ".claude", identity: NONE, limits: { state: "unknown", reason: "`claude` was not found" }, local: { state: "none" } },
     expect.objectContaining({ tool: "claude", home: ".claude-broken", limits: expect.objectContaining({ state: "unknown" }) }),
     { tool: "claude", home: ".claude-work", ...savedClaude("`claude` was not found"), local: { state: "none" } },
     // The older file is outside the period, so only the newer one's tokens count; its limits are still the latest Codex recorded.
-    { tool: "codex", home: ".codex", identity: null, limits: { ...codexReading, cliFailure: "`codex` was not found" }, local: { ...noTokens, sessions: [{ id: "rollout-2026-09-06T10-00-00-b", amount: 288165427, lastActiveAt: NOW - DAY }] } },
-    { tool: "codex", home: ".codex-empty", identity: null, limits: { state: "unknown", reason: "`codex` was not found" }, local: noTokens },
+    { tool: "codex", home: ".codex", identity: NONE, limits: { ...codexReading, cliFailure: "`codex` was not found" }, local: { ...noTokens, sessions: [{ id: "rollout-2026-09-06T10-00-00-b", amount: 288165427, lastActiveAt: NOW - DAY }] } },
+    { tool: "codex", home: ".codex-empty", identity: NONE, limits: { state: "unknown", reason: "`codex` was not found" }, local: noTokens },
   ]);
 });
 
@@ -325,7 +330,7 @@ test("spend lists each session once over the period, in millionths of a dollar",
   })).toEqual({
     state: "spend", periodDays: PERIOD_DAYS, currency: "USD", exponent: 6,
     sessions: [{ id: "a", amount: 1_005_000, lastActiveAt: NOW - 2 * DAY }, { id: "b", amount: 2_500_000, lastActiveAt: NOW - DAY }],
-    partial: false, provider: null,
+    partial: false, provider: NONE,
   });
   expect(estimateSpend({ sessions: [cost("old", 100, NOW - 40 * DAY), { kind: "none" }], bedrockSetting: false, now: NOW })).toEqual({ state: "none" });
 });
@@ -337,14 +342,14 @@ test("spend is Bedrock by its settings or its model IDs, and partial when a mode
   };
   expect(read([cost("a", 1, NOW)], true)).toEqual({ provider: "bedrock", partial: false });
   expect(read([cost("a", 1, NOW, ["claude-opus-5-5"]), cost("b", 1, NOW, ["us.anthropic.claude-opus-5-5"])], false)).toEqual({ provider: "bedrock", partial: false });
-  expect(read([cost("a", 1, NOW, ["claude-opus-5-5"], true)], false)).toEqual({ provider: null, partial: true });
+  expect(read([cost("a", 1, NOW, ["claude-opus-5-5"], true)], false)).toEqual({ provider: NONE, partial: true });
   const changed = estimateSpend({ sessions: [cost("a", 1, NOW), latestChanged()], bedrockSetting: false, now: NOW });
   expect(changed.state === "unknown" && changed.reason).toContain("Claude Code's session cost record changed shape");
 });
 function latestChanged(): SessionCost {
   const home = makeHome();
   const path = join(home, "changed.jsonl");
-  writeSession(path, `${JSON.stringify({ type: "cost-state", sessionId: "c", totalCostUSD: null })}\n`, NOW);
+  writeSession(path, `${JSON.stringify({ type: "cost-state", sessionId: "c", totalCostUSD: NONE })}\n`, NOW);
   return latestSessionCost({ path, modifiedAt: NOW });
 }
 
@@ -358,7 +363,7 @@ test("every Claude account shows this machine's spend; an account with Bedrock o
   write(join(home, ".claude.json"), JSON.stringify({ numStartups: 4 }));
   session(".claude", "f1", 3.25);
   session(".claude", "f2", 1.5);
-  session(".claude", "stale", 99, undefined, NOW - 45 * DAY);
+  session(".claude", "stale", 99, UNSET, NOW - 45 * DAY);
   // Bedrock set only in a shell: the model IDs say so.
   session(".claude-shell", "s1", 0.75, ["us.anthropic.claude-opus-5-5"]);
   // A subscription: its limits, and its sessions' list-price cost too.
@@ -369,16 +374,16 @@ test("every Claude account shows this machine's spend; an account with Bedrock o
   write(join(home, ".claude-switched/settings.json"), JSON.stringify({ env: { CLAUDE_CODE_USE_BEDROCK: "1" } }));
 
   const asOf = Date.parse("2026-10-25T12:00:00.000Z");
-  const spend = (sessions: ReadonlyArray<{ readonly id: string; readonly usd: number }>, provider: "bedrock" | null): LocalUse => ({
+  const spend = (sessions: ReadonlyArray<{ readonly id: string; readonly usd: number }>, provider: Option.Option<"bedrock">): LocalUse => ({
     state: "spend", periodDays: PERIOD_DAYS, currency: "USD", exponent: 6,
-    sessions: sessions.map(({ id, usd }) => ({ id, amount: usd * 1_000_000, lastActiveAt: asOf })), partial: false, provider,
+    sessions: sessions.map(({ id, usd }) => ({ id, amount: usd * 1_000_000, lastActiveAt: asOf })), partial: false, provider: Option.getOrNull(provider),
   });
   const bedrock: AccountLimits = { state: "none", reason: "Amazon Bedrock has no plan limits" };
-  expect(await readUsage({ home, now: NOW, findCommand: () => undefined })).toEqual([
-    { tool: "claude", home: ".claude", identity: null, limits: bedrock, local: spend([{ id: "f1", usd: 3.25 }, { id: "f2", usd: 1.5 }], "bedrock") },
-    { tool: "claude", home: ".claude-shell", identity: null, limits: { state: "unknown", reason: "`claude` was not found" }, local: spend([{ id: "s1", usd: 0.75 }], "bedrock") },
-    { tool: "claude", home: ".claude-sub", ...savedClaude("`claude` was not found"), local: spend([{ id: "p1", usd: 40 }], null) },
-    { tool: "claude", home: ".claude-switched", identity: null, limits: bedrock, local: { state: "none" } },
+  expect(await readUsage({ home, now: NOW, findCommand: () => UNSET })).toEqual([
+    { tool: "claude", home: ".claude", identity: NONE, limits: bedrock, local: spend([{ id: "f1", usd: 3.25 }, { id: "f2", usd: 1.5 }], Option.some("bedrock")) },
+    { tool: "claude", home: ".claude-shell", identity: NONE, limits: { state: "unknown", reason: "`claude` was not found" }, local: spend([{ id: "s1", usd: 0.75 }], Option.some("bedrock")) },
+    { tool: "claude", home: ".claude-sub", ...savedClaude("`claude` was not found"), local: spend([{ id: "p1", usd: 40 }], Option.none()) },
+    { tool: "claude", home: ".claude-switched", identity: NONE, limits: bedrock, local: { state: "none" } },
   ]);
 });
 
@@ -406,7 +411,7 @@ esac
     exponent: 6,
     sessions: [{ id: used, amount: 1_367_104, lastActiveAt: Date.parse("2026-11-01T05:26:28Z") }],
     partial: false,
-    provider: null,
+    provider: NONE,
   });
   mkdirSync(join(sessions, "01a19999-0000-7000-8000-000000000000"));
   const failing = grok.readLocalUse(account, home, Date.now());
@@ -435,7 +440,7 @@ const claudeAuthStatus = (email: string, orgId: string) => JSON.stringify({
   loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", analyticsDisabled: false,
   projectsDirectory: "/Users/x/.claude-chaine/projects", configDirectory: "/Users/x/.claude-chaine",
   email, orgId, orgName: `${email}'s Organization`, subscriptionType: "max",
-}, null, 2);
+}, UNSET, 2);
 
 test("`claude /usage` reads as each limit by name, reset times in the zone it names, across a daylight-saving change", () => {
   expect(parseUsageOutput(claudeUsageOutput, USAGE_NOW)).toEqual({
@@ -535,8 +540,8 @@ test("a reset time without a year is the nearest one; a time alone is the next o
   expect(parseResetTime({ text: "Mar 4, 2028 at 12am", timeZone: "UTC", now: newYearsEve })).toBe(Date.parse("2028-03-04T00:00:00Z"));
   expect(parseResetTime({ text: "3:40am", timeZone: "UTC", now: USAGE_NOW })).toBe(Date.parse("2026-11-02T03:40:00Z"));
   expect(parseResetTime({ text: "12pm", timeZone: "UTC", now: USAGE_NOW })).toBe(Date.parse("2026-11-01T12:00:00Z"));
-  expect(parseResetTime({ text: "Nov 3 at 4pm", timeZone: "Mars/Olympus", now: USAGE_NOW })).toBeUndefined();
-  expect(parseResetTime({ text: "Smarch 3 at 4pm", timeZone: "UTC", now: USAGE_NOW })).toBeUndefined();
+  expect(Option.isNone(Option.fromUndefinedOr(parseResetTime({ text: "Nov 3 at 4pm", timeZone: "Mars/Olympus", now: USAGE_NOW })))).toBe(true);
+  expect(Option.isNone(Option.fromUndefinedOr(parseResetTime({ text: "Smarch 3 at 4pm", timeZone: "UTC", now: USAGE_NOW })))).toBe(true);
 });
 
 test("`claude auth status` names a subscription's account; another sign-in has no plan limits", () => {
@@ -545,7 +550,7 @@ test("`claude auth status` names a subscription's account; another sign-in has n
   });
   expect(parseAuthStatus(JSON.stringify({ loggedIn: false }))).toEqual({ kind: "signedOut" });
   expect(parseAuthStatus(JSON.stringify({ loggedIn: true, authMethod: "api_key", apiProvider: "firstParty" }))).toEqual({
-    kind: "noPlan", identity: null, reason: "signed in with api_key: no plan limits",
+    kind: "noPlan", identity: NONE, reason: "signed in with api_key: no plan limits",
   });
   expect(parseAuthStatus("Not JSON").kind).toBe("changed");
 });
@@ -554,23 +559,23 @@ test("`claude auth status` names a subscription's account; another sign-in has n
 const codexAccountAnswer = {
   id: 2,
   result: {
-    account: { type: "chatgpt", email: "a@example.com", planType: "promax", workspaceName: null },
+    account: { type: "chatgpt", email: "a@example.com", planType: "promax", workspaceName: NONE },
     requiresOpenaiAuth: true,
     workspaceRouting: { chatgptAccountId: "00000000-0000-4000-8000-000000000000", backendOrigin: "https://chatgpt.com", accountRoutingOverride: "NO_CONSTRAINT" },
   },
 };
 const codexSnapshot = {
-  limitId: "codex", limitName: null, normalModelSlug: null,
+  limitId: "codex", limitName: NONE, normalModelSlug: NONE,
   primary: { usedPercent: 92, windowDurationMins: 10080, resetsAt: 1793774310 },
-  secondary: null,
+  secondary: NONE,
   credits: { hasCredits: false, unlimited: false, balance: "0" },
-  individualLimit: null, spendControlReached: false, planType: "promax", rateLimitReachedType: null,
+  individualLimit: NONE, spendControlReached: false, planType: "promax", rateLimitReachedType: NONE,
 };
 const codexRateLimitsAnswer = {
   id: 3,
   result: {
     ordinaryUsageAllowed: true, rateLimits: codexSnapshot, rateLimitsByLimitId: { codex: codexSnapshot },
-    rateLimitResetCredits: { availableCount: 1, credits: [] }, accountId: "00000000-0000-4000-8000-000000000000", rateLimitUpsell: null,
+    rateLimitResetCredits: { availableCount: 1, credits: [] }, accountId: "00000000-0000-4000-8000-000000000000", rateLimitUpsell: NONE,
   },
 };
 const codexAccountLimits: AccountLimits = {
@@ -586,16 +591,16 @@ test("`codex app-server` answers read as the account and its main bucket's limit
   // Codex 0.151, in the ChatGPT desktop app: no plan name, no `rateLimitsByLimitId` beyond the main one.
   const older = parseAppServerAnswers({
     account: { id: 2, result: { account: { type: "chatgpt", email: "a@example.com", planType: "unknown" }, requiresOpenaiAuth: true } },
-    rateLimits: { id: 3, result: { rateLimits: { limitId: "codex", primary: codexSnapshot.primary, secondary: null } } },
+    rateLimits: { id: 3, result: { rateLimits: { limitId: "codex", primary: codexSnapshot.primary, secondary: NONE } } },
     now: USAGE_NOW,
   });
-  expect(older).toEqual({ identity: { id: "a@example.com", email: "a@example.com", plan: null }, limits: codexAccountLimits });
+  expect(older).toEqual({ identity: { id: "a@example.com", email: "a@example.com", plan: NONE }, limits: codexAccountLimits });
 });
 
 test("a signed-out or API-key Codex has no plan limits; a refused or changed answer is unknown", () => {
   const read = (account: object, rateLimits: object = codexRateLimitsAnswer) =>
     parseAppServerAnswers({ account: { id: 2, ...account }, rateLimits: { id: 3, ...rateLimits }, now: USAGE_NOW });
-  expect(read({ result: { account: null, requiresOpenaiAuth: true } })).toEqual({ identity: null, limits: { state: "none", reason: "signed out" } });
+  expect(read({ result: { account: NONE, requiresOpenaiAuth: true } })).toEqual({ identity: NONE, limits: { state: "none", reason: "signed out" } });
   expect(read({ result: { account: { type: "apiKey" }, requiresOpenaiAuth: true } }).limits).toEqual({ state: "none", reason: "signed in with apiKey: no plan limits" });
   expect(read(codexAccountAnswer, { error: { message: "usage endpoint unavailable" } }).limits)
     .toEqual({ state: "unknown", reason: "`account/rateLimits/read` failed: usage endpoint unavailable" });
@@ -620,7 +625,7 @@ const accountReader = (readAccount: AgentTool["readAccount"]) => {
   const tool = { ...claude, readAccount };
   return (elapsed: number, signal?: AbortSignal) => accountReading({
     tool, account, context: {
-      home: "/fixture", now: USAGE_NOW + elapsed, findCommand: () => undefined, ...(signal && { liveOnly: { signal } }),
+      home: "/fixture", now: USAGE_NOW + elapsed, findCommand: () => UNSET, ...(signal && { liveOnly: { signal } }),
     },
   });
 };
@@ -717,7 +722,7 @@ done
   const context: Partial<AccountContext> = {
     home,
     now: USAGE_NOW,
-    findCommand: ({ name }) => name === "claude" ? claudeCommand : name === "codex" ? codexCommand : undefined,
+    findCommand: ({ name }) => name === "claude" ? claudeCommand : name === "codex" ? codexCommand : UNSET,
   };
   const expected: AccountUsage[] = [
     {
@@ -732,7 +737,7 @@ done
       tool: "codex", home: ".codex", identity: { id: "a@example.com", email: "a@example.com", plan: "promax" },
       limits: codexAccountLimits, local: { state: "tokens", periodDays: PERIOD_DAYS, sessions: [] },
     },
-    { tool: "grok", home: ".grok", identity: null, limits: grokWeekly, local: { state: "none" } },
+    { tool: "grok", home: ".grok", identity: NONE, limits: grokWeekly, local: { state: "none" } },
   ];
   expect(await readUsage(context)).toEqual(expected);
   const runs = () => Bun.file(log).text().then((text) => text.trim().split("\n").sort());
@@ -757,8 +762,8 @@ test("a signed-out Claude account is said to be signed out, though `claude auth 
   mkdirSync(join(home, ".claude-out"));
   write(join(home, "auth.json"), JSON.stringify({ loggedIn: false, authMethod: "none", apiProvider: "firstParty" }));
   const command = fakeCommand(join(home, "bin/claude"), `case "$1" in auth) cat '${join(home, "auth.json")}'; exit 1 ;; *) echo "Total cost: $0.0000" ;; esac\n`);
-  expect(await readUsage({ home, now: USAGE_NOW, findCommand: ({ name }) => name === "claude" ? command : undefined })).toEqual([
-    { tool: "claude", home: ".claude-out", identity: null, limits: { state: "none", reason: "signed out" }, local: { state: "none" } },
+  expect(await readUsage({ home, now: USAGE_NOW, findCommand: ({ name }) => name === "claude" ? command : UNSET })).toEqual([
+    { tool: "claude", home: ".claude-out", identity: NONE, limits: { state: "none", reason: "signed out" }, local: { state: "none" } },
   ]);
 });
 
@@ -812,7 +817,7 @@ test("a command only the login shell's PATH reaches is still found, as under a s
   mkdirSync(bin);
   writeFileSync(join(bin, "tool-only-in-shell"), "#!/bin/sh\n", { mode: 0o755 });
   writeFileSync(join(root, "shell"), `#!/bin/sh\necho "PATH=/usr/bin:${bin}"\n`, { mode: 0o755 });
-  const run = spawnSync(process.execPath, ["-e", `import { findCommand } from ${JSON.stringify(join(import.meta.dir, "command.ts"))}; console.log(findCommand({ name: "tool-only-in-shell", home: ${JSON.stringify(root)} }) ?? "not found")`],
+  const run = spawnSync(process.execPath, ["-e", `import { Option } from "effect"; import { findCommand } from ${JSON.stringify(join(import.meta.dir, "command.ts"))}; console.log(Option.getOrElse(Option.fromUndefinedOr(findCommand({ name: "tool-only-in-shell", home: ${JSON.stringify(root)} })), () => "not found"))`],
     { env: { PATH: "/usr/bin:/bin", SHELL: join(root, "shell"), HOME: root }, encoding: "utf-8" });
   rmSync(root, { recursive: true, force: true });
   expect(run.stdout.trim()).toBe(join(bin, "tool-only-in-shell"));
@@ -825,8 +830,58 @@ test("a command last seen running is found from where it was remembered, once it
   mkdirSync(join(root, ".jive"));
   writeFileSync(tool, "#!/bin/sh\n", { mode: 0o755 });
   writeFileSync(join(root, ".jive", "skill-sync-commands.json"), JSON.stringify({ "private-tool": tool }));
-  const run = spawnSync(process.execPath, ["-e", `import { findCommand } from ${JSON.stringify(join(import.meta.dir, "command.ts"))}; console.log(findCommand({ name: "private-tool", home: ${JSON.stringify(root)} }) ?? "not found")`],
+  const run = spawnSync(process.execPath, ["-e", `import { Option } from "effect"; import { findCommand } from ${JSON.stringify(join(import.meta.dir, "command.ts"))}; console.log(Option.getOrElse(Option.fromUndefinedOr(findCommand({ name: "private-tool", home: ${JSON.stringify(root)} })), () => "not found"))`],
     { env: { PATH: "/usr/bin:/bin", SHELL: "/usr/bin/false", HOME: root }, encoding: "utf-8" });
   rmSync(root, { recursive: true, force: true });
   expect(run.stdout.trim()).toBe(tool);
+});
+
+test("windowName and parseJson handle absent duration, day/minute durations, and invalid JSON", () => {
+  expect(windowName(NONE)).toBe("limit");
+  expect(windowName(300)).toBe("5-hour");
+  expect(windowName(24 * 60)).toBe("daily");
+  expect(windowName(7 * 24 * 60)).toBe("weekly");
+  expect(windowName(2 * 24 * 60)).toBe("2-day");
+  expect(windowName(45)).toBe("45-minute");
+  expect(Option.getOrUndefined(parseJson('{"ok":true}'))).toEqual({ ok: true });
+  expect(Option.isNone(parseJson("{bad"))).toBe(true);
+});
+
+test("Claude, Codex, and Grok parsers handle non-object state, monthly/daily windows, and invalid timestamps", () => {
+  expect(parseClaudeState("null")).toEqual({ identity: NONE, limits: { state: "none", reason: "no usage recorded" } });
+  const badReset = claudeCache();
+  badReset.utilization.five_hour = claudeWindow(10, Option.some("not-a-timestamp"));
+  const badResetReading = parseClaudeState(claudeState(badReset)).limits;
+  expect(badResetReading.state === "unknown" && badResetReading.reason).toContain("five_hour.resets_at is not a time");
+
+  expect(parseAuthStatus(JSON.stringify({ loggedIn: true, apiProvider: "bedrock" }))).toEqual({
+    kind: "noPlan", identity: NONE, reason: "signed in with bedrock: no plan limits",
+  });
+  expect(parseAuthStatus(JSON.stringify({ loggedIn: true }))).toEqual({
+    kind: "noPlan", identity: NONE, reason: "signed in with an API key: no plan limits",
+  });
+
+  expect(parseUsageOutput("Current day: 5% used\nCurrent month (all models): 10% used\n", USAGE_NOW)).toEqual({
+    state: "reading",
+    asOf: USAGE_NOW,
+    source: "account",
+    windows: [
+      { name: "daily", minutes: 1440, usedPercent: 5, resetsAt: NONE },
+      { name: "monthly", minutes: NONE, usedPercent: 10, resetsAt: NONE },
+    ],
+  });
+
+  const noInfoLine = JSON.stringify({
+    timestamp: "2026-09-05T19:40:38.460Z",
+    type: "event_msg",
+    payload: { type: "token_count", info: NONE, rate_limits: codexLimits },
+  });
+  expect(parseCodexLine(noInfoLine)).toEqual({ limits: codexReading, tokens: UNSET });
+  expect(Option.getOrThrow(Option.flatMap(Option.fromUndefinedOr(parseCodexLine(codexLine(codexLimits, "not-a-time"))), (r) => Option.fromUndefinedOr(r.limits))).state).toBe("unknown");
+
+  const badGrokPeriod = parseBillingAnswer({
+    id: 2,
+    result: { config: { creditUsagePercent: 10, currentPeriod: { start: "bad", end: "2026-11-08T00:00:00Z" } } },
+  }, USAGE_NOW);
+  expect(badGrokPeriod.state === "unknown" && badGrokPeriod.reason).toContain("not a time");
 });

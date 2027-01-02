@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Option } from "effect";
 import { checkSkillToAdd, readFrontmatter } from "./skill-check";
 
 const roots: string[] = [];
@@ -20,9 +21,9 @@ function machine(): { claude: string; agents: string; project: string; folders: 
   return { claude, agents, project, folders: [agents, claude] };
 }
 
-function writeSkill(folder: string, skill: string, skillMd: string | undefined): void {
+function writeSkill(folder: string, skill: string, skillMd: string): void {
   mkdirSync(join(folder, skill), { recursive: true });
-  if (skillMd !== undefined) writeFileSync(join(folder, skill, "SKILL.md"), skillMd);
+  writeFileSync(join(folder, skill, "SKILL.md"), skillMd);
 }
 
 const valid = (name: string) => `---\nname: ${name}\ndescription: Use when testing.\n---\n\nBody\n`;
@@ -52,7 +53,7 @@ test("bad names, excluded names and broken SKILL.md files are refused with the r
   expect(reason("../escape")).toContain("is not a skill name");
   writeSkill(claude, "synced", valid("synced"));
   expect(reason("synced", ["synced"])).toContain("excluded");
-  writeSkill(claude, "no-file", undefined);
+  mkdirSync(join(claude, "no-file"));
   expect(reason("no-file")).toContain("does not exist");
   writeSkill(claude, "no-frontmatter", "# Title\n");
   expect(reason("no-frontmatter")).toContain("frontmatter block");
@@ -60,11 +61,24 @@ test("bad names, excluded names and broken SKILL.md files are refused with the r
   expect(reason("wrong-name")).toContain(`name is "other-name"`);
   writeSkill(claude, "no-description", "---\nname: no-description\n---\n");
   expect(reason("no-description")).toContain("no description");
+  writeSkill(claude, "no-name", "---\ndescription: Text\n---\n");
+  expect(reason("no-name")).toBe(`${join(claude, "no-name", "SKILL.md")}'s frontmatter has no name`);
+  writeSkill(claude, "blank", "---\nname: blank\ndescription: |\n  \n---\n");
+  expect(reason("blank")).toBe(`${join(claude, "blank", "SKILL.md")}'s frontmatter has no description, which is how agents decide to load it`);
 });
 
 test("frontmatter values may be quoted or folded onto indented lines", () => {
-  const fields = readFrontmatter("---\nname: \"quoted\"\ndescription: >\n  Folded over\n  two lines.\nmetadata:\n  type: x\n---\nbody");
-  expect(fields?.get("name")).toBe("quoted");
-  expect(fields?.get("description")).toBe("Folded over two lines.");
-  expect(readFrontmatter("no frontmatter")).toBeUndefined();
+  const maybeFields = readFrontmatter("---\nname: \"quoted\"\ndescription: >\n  Folded over\n  two lines.\nmetadata:\n  type: x\n---\nbody");
+  expect(maybeFields).toEqual(Option.some(new Map([["name", "quoted"], ["description", "Folded over two lines."], ["metadata", ""]])));
+});
+
+test("frontmatter accepts a BOM and CRLF, preserves empty blocks and ends a block at the next field", () => {
+  const maybeFields = readFrontmatter("\uFEFF---\r\nname: 'notes'\r\nempty: >-\r\ndescription: |+\r\n  One\r\n\r\n  two\r\nlabel: \"\"\r\n  ignored\r\n---\r\n");
+  expect(maybeFields).toEqual(Option.some(new Map([["name", "notes"], ["empty", ""], ["description", "One two"], ["label", ""]])));
+});
+
+test("absent or unfinished frontmatter differs from a closed empty block", () => {
+  expect(readFrontmatter("no frontmatter")).toEqual(Option.none());
+  expect(readFrontmatter("---\nname: notes\n")).toEqual(Option.none());
+  expect(readFrontmatter("---\n---\n")).toEqual(Option.some(new Map<string, string>()));
 });

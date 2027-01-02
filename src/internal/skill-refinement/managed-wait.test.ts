@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Option } from 'effect';
+import { Array as EffectArray, Option } from 'effect';
 import { computeResourcesOf } from 'skill-sync-managed-runtime/activity';
 import { skillRefinement, workflows } from 'skill-sync-managed-runtime';
 import {
@@ -31,11 +31,11 @@ const virtualClock = () => {
   const advanceTo = async (until: number) => {
     for (;;) {
       await settle();
-      const due = sleeping.filter(sleeper => sleeper.at <= until).sort((a, b) => a.at - b.at)[0];
-      if (due === undefined) break;
-      sleeping.splice(sleeping.indexOf(due), 1);
-      time = due.at;
-      due.wake();
+      const due = EffectArray.head(sleeping.filter(sleeper => sleeper.at <= until).sort((a, b) => a.at - b.at));
+      if (Option.isNone(due)) break;
+      sleeping.splice(sleeping.indexOf(due.value), 1);
+      time = due.value.at;
+      due.value.wake();
     }
     time = until;
     await settle();
@@ -156,14 +156,15 @@ test('a task that arrives is asked for once, at once, and nothing more is asked 
 });
 
 test('a step taken is followed by a wait that sees whether another task waits, so a task costs one take', async () => {
-  let worker: ReturnType<typeof startWorker> | undefined;
-  worker = startWorker({
+  let workerRef: Option.Option<ReturnType<typeof startWorker>> = Option.none();
+  const worker = startWorker({
     takes: (answer) => {
       if (answer() === IDLE) return false;
-      worker?.clear();
+      Option.map(workerRef, (active) => active.clear());
       return true;
     },
   });
+  workerRef = Option.some(worker);
   await worker.advanceTo(30_000);
   const before = worker.counts.takes;
   worker.arrive('f1');
@@ -200,7 +201,7 @@ test('a task that arrives while the machine is reconnecting is in the first answ
   worker.arrive('f1');
   await worker.advanceTo(16_000);
   expect(worker.counts.takes).toBeGreaterThanOrEqual(before + 1);
-  expect(worker.org.asked.at(-1)?.maybeSkipJson).toEqual(Option.some(task('f1')));
+  expect(Option.getOrThrow(EffectArray.last(worker.org.asked)).maybeSkipJson).toEqual(Option.some(task('f1')));
   await worker.stop();
 });
 

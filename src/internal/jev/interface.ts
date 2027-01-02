@@ -7,7 +7,7 @@
  * and `questions` keyed by our own names; each answer comes back under its question's key.
  */
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Context, Data, type Effect } from 'effect';
+import { Context, Data, type Effect, type Option } from 'effect';
 
 /** A yes-or-no question: its answer is the probability of yes. */
 export interface YesNoQuestion {
@@ -16,11 +16,11 @@ export interface YesNoQuestion {
   readonly instructions: string | Readonly<Record<string, string>>;
 }
 
-/** A question with named options, each with what it means (null: read by its name alone). */
+/** A question with named options, each with what it means (none: read by its name alone). */
 export interface ChoiceQuestion<Label extends string = string> {
   readonly type: 'choice';
   readonly instructions: string;
-  readonly criteria: Readonly<Record<Label, string | null>>;
+  readonly criteria: Readonly<Record<Label, Option.Option<string>>>;
 }
 
 export type JevQuestion = YesNoQuestion | ChoiceQuestion;

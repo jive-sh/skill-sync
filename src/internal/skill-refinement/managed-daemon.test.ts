@@ -1,5 +1,5 @@
 import { expect, jest, test } from 'bun:test';
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option, Predicate } from 'effect';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -11,9 +11,13 @@ import { managedDaemon } from './managed-daemon';
 import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
 import { managedWriter } from './managed-writer';
 import { ServiceBackoff } from '../service-backoff';
+import { WRITER_AVAILABILITY_DEFAULTS } from '../writer/interface';
 import { accountAvailability } from '../writer/selection';
 // These turns claim no run, so no step reads or installs a skill through skill-sync's service.
 import { noSkillSyncService } from '../fakes/fake-fetch.test';
+
+const NONE = Option.getOrNull(Option.none());
+const UNSET = Option.getOrUndefined(Option.none());
 
 interface WorkerCall {
   readonly organization: string;
@@ -41,7 +45,7 @@ const startProxyingDaemon = async (
       }
       if (request._tag === 'ProxyOrganizationWorkerFunction') {
         const parsedArgs: unknown = JSON.parse(request.argsJson);
-        if (typeof parsedArgs !== 'object' || parsedArgs === null || Array.isArray(parsedArgs)) {
+        if (!Predicate.isObject(parsedArgs) || Array.isArray(parsedArgs)) {
           socket.end(JSON.stringify({ requestId, response: { _tag: 'Refused', reason: 'Worker proxy arguments must be a JSON object.' } }) + '\n');
           return;
         }
@@ -101,7 +105,7 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
       modelOffers.push(args['modelOffers']);
       labels.push(String(args['worker']));
     }
-    const value = path === 'workers:budgets' ? [{ workflow: skillRefinement.name, budgets }] : null;
+    const value = path === 'workers:budgets' ? [{ workflow: skillRefinement.name, budgets }] : NONE;
     return {
       status: 200,
       bodyJson: JSON.stringify({ status: 'success', value, logLines: [] }),
@@ -118,20 +122,20 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
       ],
     };
     const writers = refinementWriters({
-      subscriptions: config.subscriptions, home, scratch: home, claudeCommand: undefined,
-      open: ({ setting, tool }) => ({
+      subscriptions: config.subscriptions, home, scratch: home, claudeCommand: UNSET,
+      open: ({ setting, tool }) => Option.some({
         provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
         async available() {
-          if (tool === 'Claude-1') return { available: false, reason: 'limit reached', planCode: 'max', windows: exhausted };
-          if (tool === 'Claude-3') return { available: true, planCode: 'team', windows: null };
-          if (setting.provider === 'codex') return { available: true, planCode: 'plus', windows: [] };
-          return { available: true, planCode: 'max', windows };
+          if (tool === 'Claude-1') return { ...WRITER_AVAILABILITY_DEFAULTS, available: false, reason: 'limit reached', retryAt: Option.none(), unauthorized: false, planCode: Option.some('max'), windows: Option.some(exhausted) };
+          if (tool === 'Claude-3') return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('team'), windows: Option.none() };
+          if (setting.provider === 'codex') return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('plus'), windows: Option.some([]) };
+          return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('max'), windows: Option.some(windows) };
         },
         *write() { throw new Error('the agent budget is zero'); },
       }),
     });
     const models = refinementModels(config, writers);
-    expect((await models.report())['drafting']?.active).toBe(1);
+    expect(Option.getOrThrow(Option.fromUndefinedOr((await models.report())['drafting'])).active).toBe(1);
     const result = await worker.workOnce({
       deployment: connection.deployment,
       request: connection.request,
@@ -154,7 +158,7 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
     expect(modelOffers).toEqual([[
       { workflow: 'skillRefinement', resource: 'writer1', model: 'claude-opus-5-5', connector: 'Claude-1', available: false, plan: 'Claude Max', windows: exhausted },
       { workflow: 'skillRefinement', resource: 'writer2', model: 'claude-opus-5-5', connector: 'Claude-2', available: true, plan: 'Claude Max', windows },
-      { workflow: 'skillRefinement', resource: 'writer3', model: 'claude-opus-5-5', connector: 'Claude-3', available: true, plan: 'Claude Team', windows: null },
+      { workflow: 'skillRefinement', resource: 'writer3', model: 'claude-opus-5-5', connector: 'Claude-3', available: true, plan: 'Claude Team', windows: NONE },
       { workflow: 'skillRefinement', resource: 'writer4', model: 'gpt-6.2-sol', connector: 'Codex-4', available: true, plan: 'ChatGPT Plus', windows: [] },
       { workflow: 'skillRefinement', resource: 'jev', model: 'jev-latest', connector: 'TypeSafe', available: true, windows: [] },
     ]]);
@@ -217,9 +221,9 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
     calls.push(call);
     const success = (value: unknown) => ({ status: 200, bodyJson: JSON.stringify({ status: 'success', value, logLines: [] }) });
     if (call.path === 'workers:budgets') return success([{ workflow, budgets: { agents: 1, cpu: 1 } }]);
-    if (call.path === 'workers:take' && call.args['reportOnly'] === undefined) return success(claim);
+    if (call.path === 'workers:take' && Option.isNone(Option.fromUndefinedOr(call.args['reportOnly']))) return success(claim);
     if (call.path === 'workers:take') onClose(received.resolve);
-    return success(null);
+    return success(NONE);
   });
   const stop = new AbortController();
   // Release the stub even if reporting regresses, so the turn finishes and its actual calls are visible.
@@ -230,9 +234,9 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
       async skillSync(path) {
         if (path === '/files?since=0') return Response.json({ cursor: 1, files: [{ path: skill + '/SKILL.md', hash }] });
         if (path === '/files?since=1') return Response.json({ cursor: 1, files: [] });
-        if (path === '/skills') return Response.json({ skills: [{ name: skill, files: 1, editedAt: null, editedBy: null }] });
+        if (path === '/skills') return Response.json({ skills: [{ name: skill, files: 1, editedAt: NONE, editedBy: NONE }] });
         if (path === '/content/' + hash) return new Response(text);
-        return new Response(null, { status: 404 });
+        return new Response(NONE, { status: 404 });
       },
     });
     const connection = await worker.connect();
@@ -244,11 +248,12 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
     const observations = new Map<string, number>();
     const writers = refinementWriters({
       subscriptions: config.subscriptions,
-      home, scratch: home, claudeCommand: undefined,
-      open: ({ setting, tool }) => ({
+      home, scratch: home, claudeCommand: UNSET,
+      open: ({ setting, tool }) => Option.some({
         provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
-        async available(read) {
-          if (!read) return { available: true, windows: [{ window: 'weekly', remainingPercent: 87 }] };
+        async available(maybeRead) {
+          if (Option.isNone(maybeRead)) return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, windows: Option.some([{ window: 'weekly', remainingPercent: 87 }]) };
+          const read = maybeRead.value;
           observations.set(tool, read.observedAt);
           return accountAvailability({
             model, now: read.observedAt,
@@ -258,8 +263,8 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
                 state: 'reading', source: tool === 'Claude-2' ? 'saved' : 'account',
                 asOf: tool === 'Claude-3' ? started : read.observedAt,
                 windows: [
-                  { name: 'weekly', minutes: 10080, usedPercent: 100, resetsAt: null },
-                  { name: 'private@example.org', minutes: null, usedPercent: 10, resetsAt: null },
+                  { name: 'weekly', minutes: 10080, usedPercent: 100, resetsAt: NONE },
+                  { name: 'private@example.org', minutes: NONE, usedPercent: 10, resetsAt: NONE },
                 ],
               },
             },
@@ -278,7 +283,8 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
                 state_before: ['A reading is available.'], wanted: 'Usage only', went_wrong: 'Named the account',
               },
             }),
-            spend: { model, inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 },
+            spend: { tool: Option.some(tool), model, inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 },
+            earlierAttempts: [],
           };
         },
       }),
@@ -305,11 +311,12 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
     });
     expect(writes).toEqual([modelChoice.connector]);
     expect(calls.map(call => call.path)).toEqual(['workers:budgets', 'workers:take', 'workers:heartbeat', 'workers:take', 'workers:complete']);
-    expect(calls[1]?.args['steps']).toContainEqual({ workflow, step: 'draft' });
-    expect(calls[1]?.args['modelOffers']).toContainEqual({
+    const takeCall = Option.getOrThrow(EffectArray.get(calls, 1));
+    expect(takeCall.args['steps']).toContainEqual({ workflow, step: 'draft' });
+    expect(takeCall.args['modelOffers']).toContainEqual({
       ...modelChoice, workflow, available: true, windows: [{ window: 'weekly', remainingPercent: 87 }],
     });
-    expect(calls[2]?.args).toEqual({ workflow, run, leaseMs });
+    expect(Option.getOrThrow(EffectArray.get(calls, 2)).args).toEqual({ workflow, run, leaseMs });
     const observedAt = started + leaseMs / 3;
     expect(Object.fromEntries(observations)).toEqual({ 'Claude-1': observedAt, 'Claude-2': observedAt, 'Claude-3': observedAt });
     expect(calls[3]).toEqual({
@@ -323,7 +330,7 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
         ],
       },
     });
-    expect(calls[4]?.args).toMatchObject({
+    expect(Option.getOrThrow(EffectArray.get(calls, 4)).args).toMatchObject({
       workflow, run, endState: 'draftAgain',
       measurements: { spend: { requests: 1, fresh: 3, cacheRead: 1, cacheWrite: 0, output: 2, costUsd: 0.01 } },
     });
@@ -355,9 +362,9 @@ test.skipIf(process.platform === 'win32')('an unsupported worker turn reports ho
     expect(failure).toContain('jive-daemon could not read the worker function proxy request');
     expect(failure).toContain('run `jive upgrade`');
     // The runtime retries a failed claim. Every attempt must stay on the daemon socket.
-    expect(seen[0]?.['_tag']).toBe('GetSession');
-    expect(seen[1]?.['path']).toBe('workers:budgets');
-    expect(seen[2]?.['path']).toBe('workers:take');
+    expect(Option.getOrThrow(EffectArray.get(seen, 0))['_tag']).toBe('GetSession');
+    expect(Option.getOrThrow(EffectArray.get(seen, 1))['path']).toBe('workers:budgets');
+    expect(Option.getOrThrow(EffectArray.get(seen, 2))['path']).toBe('workers:take');
     for (const request of seen.slice(1)) expect(request['_tag']).toBe('ProxyOrganizationWorkerFunction');
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
@@ -375,7 +382,7 @@ test.skipIf(process.platform === 'win32')('a signed-out machine takes no step, s
     throw new Error('a signed-out machine reached the proxy');
   });
   try {
-    const worker = managedDaemon({ home, machineId: () => undefined, serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
+    const worker = managedDaemon({ home, machineId: () => UNSET, serviceBackoff: new ServiceBackoff(), signal: new AbortController().signal, skillSync: noSkillSyncService });
     const connection = await worker.connect();
     const failure = await worker.workOnce({
       deployment: connection.deployment,
@@ -399,7 +406,7 @@ test.skipIf(process.platform === 'win32')('while the Skill Sync service refuses 
   let clock = Date.parse('2026-12-28T12:00:00Z');
   const serviceBackoff = new ServiceBackoff(() => clock);
   // The service's first refusal holds every request for 30 s, until 12:00:30.
-  serviceBackoff.refused({ retryAfter: null });
+  serviceBackoff.refused({ retryAfter: NONE });
   const stop = new AbortController();
   const calls: string[] = [];
   const { server } = await startProxyingDaemon(jive, ({ path }) => {
@@ -407,7 +414,7 @@ test.skipIf(process.platform === 'win32')('while the Skill Sync service refuses 
     if (path === 'workers:take') stop.abort();
     return {
       status: 200,
-      bodyJson: JSON.stringify({ status: 'success', value: path === 'workers:budgets' ? [] : null, logLines: [] }),
+      bodyJson: JSON.stringify({ status: 'success', value: path === 'workers:budgets' ? [] : NONE, logLines: [] }),
     };
   });
   const logged: string[] = [];
@@ -539,7 +546,7 @@ test('a fresh skill copy starts its legacy intake when managed proxy is unavaila
       error: '[skill refinement] the managed worker could not connect: no proxy; it tries again in 5 seconds; this failure is logged again only when its reason changes or the worker recovers\n',
     });
   } finally {
-    if (child.exitCode === null) child.kill();
+    if (Option.isNone(Option.fromNullOr(child.exitCode))) child.kill();
     await child.exited;
     rmSync(home, { recursive: true, force: true });
   }
@@ -586,13 +593,13 @@ test("each managed turn that takes a step logs one line with its step, run, item
     "    connect: async () => ({ deployment: new URL('https://jive-daemon-proxy.invalid/?token=deployment-secret'), request: fetch, sendHttp: async () => new Response('{}') }),",
     '    workOnce: async (input) => {',
     '      const turn = turns.shift();',
-    '      if (turn === undefined) process.exit(0);',
+    '      if (!turn) process.exit(0);',
     '      return await turn(input);',
     '    } },',
     "  onState: state => { if ('notRunning' in state) throw new Error(state.notRunning); },",
     '});',
   ].join('\n')], {
-    env: { HOME: home, PATH: process.env['PATH'] ?? '/usr/bin:/bin', TYPESAFE_API_KEY: '' },
+    env: { HOME: home, PATH: Option.getOrElse(Option.fromUndefinedOr(process.env['PATH']), () => '/usr/bin:/bin'), TYPESAFE_API_KEY: '' },
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
   });
   try {
@@ -609,7 +616,7 @@ test("each managed turn that takes a step logs one line with its step, run, item
       expect(output + error).not.toContain(secret);
     }
   } finally {
-    if (child.exitCode === null) child.kill();
+    if (Option.isNone(Option.fromNullOr(child.exitCode))) child.kill();
     await child.exited;
     rmSync(home, { recursive: true, force: true });
   }
@@ -662,14 +669,14 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     "  onState: state => { if ('notRunning' in state) throw new Error(state.notRunning); },",
     '});',
   ].join('\n')], {
-    env: { HOME: home, PATH: process.env['PATH'] ?? '/usr/bin:/bin', TYPESAFE_API_KEY: '' },
+    env: { HOME: home, PATH: Option.getOrElse(Option.fromUndefinedOr(process.env['PATH']), () => '/usr/bin:/bin'), TYPESAFE_API_KEY: '' },
     stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', signal: AbortSignal.timeout(15_000),
   });
   try {
     const [output, error, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    const reported = output.split('\n').find((line) => line.startsWith('{"runsOn"'));
-    if (code !== 0 || reported === undefined) throw new Error(`the runner reported no turn (exit ${code}): ${error}`);
-    const turn: unknown = JSON.parse(reported);
+    const reported = EffectArray.findFirst(output.split('\n'), (line) => line.startsWith('{"runsOn"'));
+    if (code !== 0 || Option.isNone(reported)) throw new Error(`the runner reported no turn (exit ${code}): ${error}`);
+    const turn: unknown = JSON.parse(reported.value);
     const answer = { written: { text: 'answered on .claude', spend: {
       model: 'Claude-2 (claude-opus-5-5)', inputTokens: 3, cacheReadTokens: 5, cacheWriteTokens: 4, outputTokens: 6, costUsd: 0.01,
     }, maybeUsage: { _id: 'Option', _tag: 'None' } } };
@@ -678,7 +685,7 @@ test("the managed worker's runner gets the machine's order of subscriptions, and
     const calls = readFileSync(join(home, 'calls'), 'utf8').split('\n').filter((line) => / (first|second)$/.test(line));
     expect(calls).toEqual(['.claude-first first', '.claude first', '.claude second']);
   } finally {
-    if (child.exitCode === null) child.kill();
+    if (Option.isNone(Option.fromNullOr(child.exitCode))) child.kill();
     await child.exited;
     rmSync(home, { recursive: true, force: true });
   }
@@ -698,7 +705,7 @@ test.each([
       jev: { apiKey: () => '', model: 'fixture-jev', maybeConnector: Option.none() },
       filesForRun: () => { throw new Error('an incompatible worker must never claim a run'); },
       request: (async (...[, init]: Parameters<typeof fetch>) => {
-        const body = JSON.parse(String(init?.body));
+        const body = JSON.parse(String(Option.getOrUndefined(Option.map(Option.fromUndefinedOr(init), (entry) => entry.body))));
         if (body.path === 'workers:budgets') return Response.json({ status: 'success', value: [], logLines: [] });
         offers.push(body.args[0]);
         return Response.json({
@@ -724,7 +731,7 @@ test.skipIf(process.platform === 'win32')('a waiting machine watches the steps i
   const { seen, server } = await startProxyingDaemon(jive, (call) => {
     asked.push(call);
     const value = call.path === 'workers:budgets' ? [{ workflow: skillRefinement.name, budgets: { agents: 1, cpu: 1 } }]
-      : call.path === 'workers:reportModels' ? { renewInMs: 120_000 } : null;
+      : call.path === 'workers:reportModels' ? { renewInMs: 120_000 } : NONE;
     return { status: 200, bodyJson: JSON.stringify({ status: 'success', value, logLines: [] }) };
   });
   try {
@@ -732,10 +739,10 @@ test.skipIf(process.platform === 'win32')('a waiting machine watches the steps i
     const connection = await worker.connect();
     const config = turnConfig(home);
     const writers = refinementWriters({
-      subscriptions: config.subscriptions, home, scratch: home, claudeCommand: undefined,
-      open: ({ setting, tool }) => ({
+      subscriptions: config.subscriptions, home, scratch: home, claudeCommand: UNSET,
+      open: ({ setting, tool }) => Option.some({
         provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
-        async available() { return { available: true, planCode: 'max', windows: [{ window: 'Weekly', remainingPercent: 40, resetsAt: 1_900_000_000_000 }] }; },
+        async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('max'), windows: Option.some([{ window: 'Weekly', remainingPercent: 40, resetsAt: 1_900_000_000_000 }]) }; },
         *write() { throw new Error('the fixture writes nothing'); },
       }),
     });
@@ -745,19 +752,18 @@ test.skipIf(process.platform === 'win32')('a waiting machine watches the steps i
       filesForRun: () => { throw new Error('the fixture has no claimed run'); },
       config, modelOffers: models.modelOffers, writer: unusedWriter,
     });
-    const take = asked.find(call => call.path === 'workers:take');
-    expect(take).toBeDefined();
+    const take = Option.getOrThrow(EffectArray.findFirst(asked, call => call.path === 'workers:take'));
     // Renewed while it waits, the report is the one the take sent: the same versions and offers.
     expect(await worker.renewReport(models.modelOffers)).toEqual(Option.some(120_000));
-    expect(asked.find(call => call.path === 'workers:reportModels')?.args).toEqual({
-      packageVersions: take?.args['packageVersions'], modelOffers: take?.args['modelOffers'],
+    expect(Option.getOrThrow(EffectArray.findFirst(asked, call => call.path === 'workers:reportModels')).args).toEqual({
+      packageVersions: take.args['packageVersions'], modelOffers: take.args['modelOffers'],
     });
     // This fake jive-daemon holds no live wait, as one older than 0.48.0 doesn't: the worker then asks on a timer.
     expect(await worker.awaitAnswer({ maybeSkipJson: Option.none(), waitSeconds: 600, signal: new AbortController().signal }))
       .toEqual({ _tag: 'Unsupported', reason: 'the live wait was refused: unexpected AwaitOrganizationWorkerQuery' });
-    const wait = seen.find(request => request['_tag'] === 'AwaitOrganizationWorkerQuery');
+    const wait = Option.getOrThrow(EffectArray.findFirst(seen, request => request['_tag'] === 'AwaitOrganizationWorkerQuery'));
     expect(wait).toMatchObject({ organization: 'jive-sh', path: 'workers:waiting', waitSeconds: 600 });
-    expect(JSON.parse(String(wait?.['argsJson']))).toEqual({ steps: take?.args['steps'] });
+    expect(JSON.parse(String(wait['argsJson']))).toEqual({ steps: take.args['steps'] });
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(home, { recursive: true, force: true });

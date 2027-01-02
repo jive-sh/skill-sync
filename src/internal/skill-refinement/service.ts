@@ -507,7 +507,7 @@ export const startSkillRefinement = async (input: {
     by, now: () => Date.now(), describeFailure: describeManagedFailure,
   }, item), 'RetractionRefused', (refused) => Effect.succeed(refused)));
   const feedback = workflowEventFields(Schema.Struct({
-    slug: Schema.String.check(Schema.isMaxLength(42), Schema.isPattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)),
+    slug: Schema.String.check(Schema.isMaxLength(42), Schema.isPattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u)),
     text: Schema.String.pipe(Schema.decodeTo(Schema.String.check(Schema.isBetweenLength(1, 32000)), SchemaTransformation.trim())),
   }));
   input.onState({

@@ -9,9 +9,9 @@ import type { PrSettings, Rule } from './settings';
 export const PR_WATCH = 'PR Watch';
 const BRIEF = 'Publish PR brief';
 const reviewFields = workflowEventFields(Schema.Struct({
-  ruleId: Schema.String.check(Schema.isPattern(/^[\w-]+$/)),
+  ruleId: Schema.String.check(Schema.isPattern(/^[\w-]+$/u)),
   urls: Schema.Array(Schema.String.check(
-    Schema.isMaxLength(512), Schema.isPattern(/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/),
+    Schema.isMaxLength(512), Schema.isPattern(/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/u),
   )).check(Schema.isBetweenLength(1, 20)),
 }));
 /** `origin` keeps the shape earlier versions stored, so a run they began can resume. */

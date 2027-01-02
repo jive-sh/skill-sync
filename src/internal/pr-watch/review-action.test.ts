@@ -55,7 +55,10 @@ test('a selection requires validated fields, a rule that watches review requests
       $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', additionalProperties: false,
       required: ['ruleId', 'urls'], properties: {
         ruleId: { type: 'string', pattern: '^[\\w-]+$' },
-        urls: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', maxLength: 512 } },
+        urls: {
+          type: 'array', minItems: 1, maxItems: 20,
+          items: { type: 'string', maxLength: 512, pattern: /^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/u.source },
+        },
       },
     });
     expect(JSON.stringify(schema)).toContain(first);
@@ -63,6 +66,8 @@ test('a selection requires validated fields, a rule that watches review requests
     const urls = Array.from({ length: 20 }, (_, n) => first + n);
     expect(() => f.event.validate?.({ ...fields, urls })).not.toThrow();
     expect(() => f.event.validate?.({ ...fields, urls: [...urls, second] })).toThrow('Invalid request arguments.');
+    expect(() => f.event.validate?.({ ...fields, ruleId: 'diréct' })).toThrow('Invalid request arguments.');
+    expect(() => f.event.validate?.({ ...fields, urls: ['https://github.com/acme/répo/pull/1'] })).toThrow('Invalid request arguments.');
     const longest = first.padEnd(512, '1');
     expect(() => f.event.validate?.({ ...fields, urls: [longest] })).not.toThrow();
     expect(() => f.event.validate?.({ ...fields, urls: [longest + '1'] })).toThrow('Invalid request arguments.');

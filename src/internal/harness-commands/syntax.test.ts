@@ -32,10 +32,16 @@ test.each([
   { name: 'a workflow without its computer', text: 'workflows_describe pr-watch', why: 'A workflow ID comes first' },
   { name: 'words after a description', text: 'workflows_describe my-mac.pr-watch please', why: 'only a workflow ID' },
   { name: 'a length that is no number', text: 'workflows_list_tasks my-mac.pr-watch all', why: 'only how many tasks' },
+  { name: 'extra words after a task list length', text: 'workflows_list_tasks my-mac.pr-watch 5 extra', why: 'only how many tasks' },
   { name: 'no task', text: 'workflows_get_task my-mac.pr-watch', why: 'one task ID' },
+  { name: 'extra words after a task ID', text: 'workflows_get_task my-mac.pr-watch 12 extra', why: 'one task ID' },
   { name: 'no request ID', text: 'workflows_submit_event my-mac.pr-watch review\n{}', why: 'a request ID' },
+  { name: 'extra words after request ID', text: 'workflows_submit_event my-mac.pr-watch review one extra\n{}', why: 'a request ID' },
   { name: 'no fields', text: 'workflows_submit_event my-mac.pr-watch review one', why: 'one JSON object' },
   { name: 'fields that are a list', text: 'workflows_submit_event my-mac.pr-watch review one\n[]', why: 'one JSON object' },
+  { name: 'fields that are null', text: 'workflows_submit_event my-mac.pr-watch review one\nnull', why: 'one JSON object' },
+  { name: 'fields that are a primitive', text: 'workflows_submit_event my-mac.pr-watch review one\n42', why: 'one JSON object' },
+  { name: 'fields that are invalid JSON', text: 'workflows_submit_event my-mac.pr-watch review one\n{bad}', why: 'one JSON object' },
   { name: 'words under the fields', text: SUBMIT + '\nThanks!', why: 'one JSON object' },
 ])('a command with $name says what is wrong', ({ text, why }) => {
   const command = read(text);
@@ -47,6 +53,7 @@ test.each([
   { name: 'a command under other words', text: 'Listing them now:\nworkflows_list' },
   { name: 'another word', text: 'workflows_delete my-mac.pr-watch' },
   { name: 'an inherited property', text: 'constructor my-mac.pr-watch' },
+  { name: 'a bare mention', text: '<@UAGENT>' },
   { name: 'nothing', text: ' \n ' },
 ])('$name is no command', ({ text }) => {
   expect(read(text)).toBeUndefined();

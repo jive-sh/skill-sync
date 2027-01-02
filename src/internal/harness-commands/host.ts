@@ -4,7 +4,7 @@
  * machine's workflows.
  */
 import { describeFailure, type WorkflowDeclaration } from '@jive-sh/workflow-platform';
-import { Deferred, Effect, Exit, Layer, ManagedRuntime, pipe, Scope } from 'effect';
+import { Array as EffectArray, Deferred, Effect, Exit, Layer, ManagedRuntime, Option, pipe, Scope } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import fs from 'node:fs';
 import { readWatchSettings } from '../comment-watch/settings';
@@ -28,7 +28,7 @@ export interface HarnessCommands {
   readonly platform?: ReturnType<typeof commandsPlatform>;
   readonly stop: () => Promise<void>;
 }
-const NOTHING_TO_READ: HarnessCommands = { declaredWorkflows: () => [], stop: async () => undefined };
+const NOTHING_TO_READ: HarnessCommands = { declaredWorkflows: () => [], stop: async () => {} };
 
 /** The workflow on an engine of its own, and one turn over the channels; a test runs it over a fake Slack. */
 export const hostCommands = async ({ home, channels, api, workflows }: {
@@ -37,6 +37,7 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
   readonly api: SlackApi;
   readonly workflows: () => MachineWorkflows | undefined;
 }) => {
+  const workflowsOption = (): Option.Option<MachineWorkflows> => Option.fromUndefinedOr(workflows());
   const folder = commandsFolder(home);
   fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
   const databaseScope = Scope.makeUnsafe();
@@ -46,14 +47,17 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
   ));
   const platform = commandsPlatform(folder);
   const stopping = Deferred.makeUnsafe<never, string>();
-  const { layer } = defineCommandWorkflow({ platform, api, workflows, stopping });
+  const { layer } = defineCommandWorkflow({ platform, api, workflows: workflowsOption, stopping });
   const runtime = ManagedRuntime.make(pipe(
     // The platform's own workflows (Retention) run in the same engine.
     Layer.mergeAll(layer, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(runner('harness-commands', commandsEngineDatabase(folder))),
   ));
-  const start = (command: CommandPost) => runtime.runPromise(platform.steps.declaredWorkflows().find((d) => d.name === COMMAND_WORKFLOW)!
-    .startOn({ run: crypto.randomUUID(), command }, { wait: true }));
+  const start = (command: CommandPost) => {
+    const maybeDeclaration = EffectArray.findFirst(platform.steps.declaredWorkflows(), (d) => d.name === COMMAND_WORKFLOW);
+    if (Option.isNone(maybeDeclaration)) return Promise.reject(new Error(`Workflow declaration ${COMMAND_WORKFLOW} was not registered`));
+    return runtime.runPromise(maybeDeclaration.value.startOn({ run: crypto.randomUUID(), command }, { wait: true }));
+  };
 
   const polled = channels.map((at) => ({ at, channel: new PolledChannel({ api, channels: record, at }), restsUntil: 0, problem: '' }));
   const answer = (channel: PolledChannel) => Effect.gen(function* () {
@@ -69,7 +73,7 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
   });
 
   const turn = Effect.gen(function* () {
-    if (workflows() === undefined) return;
+    if (Option.isNone(workflowsOption())) return;
     // A run cut off by a restart posts its own result. Its command would look unanswered until then.
     if ((yield* platform.storage.engine.runningRuns(COMMAND_WORKFLOW)) > 0) return;
     for (const one of polled) {
@@ -86,18 +90,22 @@ export const hostCommands = async ({ home, channels, api, workflows }: {
     }
   });
 
-  let going: Promise<void> | undefined;
+  let going: Option.Option<Promise<void>> = Option.none();
   return {
     platform, runtime,
     /** One turn at a time: a call during one shares it. */
     turn: (): Promise<void> => {
-      going ??= Effect.runPromise(Effect.raceFirst(Deferred.await(stopping), turn)).finally(() => { going = undefined; });
-      return going;
+      if (Option.isSome(going)) return going.value;
+      const promise = Effect.runPromise(Effect.raceFirst(Deferred.await(stopping), turn)).finally(() => {
+        going = Option.none();
+      });
+      going = Option.some(promise);
+      return promise;
     },
     /** Waits for no command: one cut off here is run again after the next start, as the same request. */
     async stop() {
       Deferred.doneUnsafe(stopping, Exit.fail('this computer stopped reading commands'));
-      await Promise.allSettled([going]);
+      await Promise.allSettled(Option.toArray(going));
       await runtime.dispose();
       await Effect.runPromise(Scope.close(databaseScope, Exit.void));
     },

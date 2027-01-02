@@ -1,5 +1,5 @@
 /** How far the commands of each harness channel are answered: the Slack time up to which every one has its result. */
-import { Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import { databaseFailure, openDatabase } from '../database';
 import { channelsMigrations } from './channels-migrations';
@@ -15,7 +15,7 @@ export const openChannels = (filename: string) => attempt('the record of the har
     /** None for a channel never read. */
     answeredTo: (channel: string): Effect.Effect<Option.Option<string>, string> => attempt('how far a harness channel is answered could not be read', Effect.map(
       execute(pipe(Query.select({ answeredTo: channels.answered_to }), Query.from(channels), Query.where(Query.eq(channels.channel, channel)))),
-      ([row]) => Option.map(Option.fromNullishOr(row), ({ answeredTo }) => answeredTo),
+      (rows) => Option.map(EffectArray.head(rows), ({ answeredTo }) => answeredTo),
     )),
     recordAnswered: ({ channel, to }: { readonly channel: string; readonly to: string }) => attempt('how far a harness channel is answered could not be recorded', execute(pipe(
       Query.insert(channels, { channel, answered_to: to }),

@@ -4,7 +4,13 @@
  * file in one answer, each with its reactions. A reply names the comment it answers in `parent_id`, and only a comment that
  * answers none takes replies, so a top-level comment and its replies are one thread. All pure.
  */
-import { Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
+
+const EMPTY_COMMENTS: ReadonlyArray<Comment> = [];
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+const recordGet = (record: Readonly<Record<string, string>>, key: string): Option.Option<string> => Option.fromUndefinedOr(record[key]);
+const captureAt = (match: RegExpExecArray, index: number): Option.Option<string> =>
+  EffectArray.get(match, index).pipe(Option.flatMap(Option.fromUndefinedOr));
 
 const User = Schema.Struct({ id: Schema.String, handle: Schema.String });
 
@@ -41,15 +47,28 @@ export interface CommentThread {
 }
 
 const oldestFirst = (a: Comment, b: Comment) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id);
-const isTopLevel = (c: Comment) => c.parent_id === undefined || c.parent_id === null || c.parent_id === '';
+const parentIdOf = (comment: Comment): Option.Option<string> =>
+  Option.filter(Option.fromNullishOr(comment.parent_id), (parentId) => parentId.length > 0);
+const isResolved = (comment: Comment): boolean =>
+  Option.exists(Option.fromNullishOr(comment.resolved_at), (resolvedAt) => resolvedAt.length > 0);
 
 /** Each thread of a file, in the order its top-level comments were left. A reply to no top-level comment there is in none. */
 export const threadsOf = (comments: ReadonlyArray<Comment>): ReadonlyArray<CommentThread> => {
-  const replies = new Map<string, Comment[]>();
-  for (const c of comments) if (!isTopLevel(c)) replies.set(c.parent_id!, [...(replies.get(c.parent_id!) ?? []), c]);
-  return comments.filter(isTopLevel).sort(oldestFirst).map((root) => ({
-    root, posts: [root, ...(replies.get(root.id) ?? []).sort(oldestFirst)], resolved: typeof root.resolved_at === 'string' && root.resolved_at !== '',
-  }));
+  const replies = new Map<string, ReadonlyArray<Comment>>();
+  for (const comment of comments) {
+    const maybeParent = parentIdOf(comment);
+    if (Option.isSome(maybeParent)) {
+      const existing = Option.getOrElse(mapGet(replies, maybeParent.value), () => EMPTY_COMMENTS);
+      replies.set(maybeParent.value, [...existing, comment]);
+    }
+  }
+  return comments
+    .filter((comment) => Option.isNone(parentIdOf(comment)))
+    .sort(oldestFirst)
+    .map((root) => {
+      const threadReplies = [...Option.getOrElse(mapGet(replies, root.id), () => EMPTY_COMMENTS)].sort(oldestFirst);
+      return { root, posts: [root, ...threadReplies], resolved: isResolved(root) };
+    });
 };
 
 /** 👀, ✅, 👍 and 👎 by the shortcodes Figma takes and gives (`Emoji`, emoji-mart's set 14: an id, or an alias of one). */
@@ -58,8 +77,19 @@ const NATIVE: Readonly<Record<string, string>> = { 'eyes': '👀', 'white_check_
 const SKIN_TONES: Readonly<Record<string, string>> = { 'skin-tone-2': '🏻', 'skin-tone-3': '🏼', 'skin-tone-4': '🏽', 'skin-tone-5': '🏾', 'skin-tone-6': '🏿' };
 
 /** The emoji a shortcode names, its skin tone too, such as 👍🏽 for `:+1::skin-tone-4:`; the shortcode itself for any emoji the watch reads nothing from. */
-export const emojiOf = (shortcode: string): string => {
-  const match = /^:([^:\s]+):(?::(skin-tone-[2-6]):)?$/.exec(shortcode);
-  const native = match === null ? undefined : NATIVE[match[1]!];
-  return native === undefined ? shortcode : native + (match![2] === undefined ? '' : SKIN_TONES[match![2]]!);
-};
+export const emojiOf = (shortcode: string): string =>
+  Option.fromNullOr(/^:([^:\s]+):(?::(skin-tone-[2-6]):)?$/.exec(shortcode)).pipe(
+    Option.flatMap((match) =>
+      captureAt(match, 1).pipe(
+        Option.flatMap((code) => recordGet(NATIVE, code)),
+        Option.map((native) => {
+          const tone = captureAt(match, 2).pipe(
+            Option.flatMap((toneKey) => recordGet(SKIN_TONES, toneKey)),
+            Option.getOrElse(() => ''),
+          );
+          return native + tone;
+        }),
+      ),
+    ),
+    Option.getOrElse(() => shortcode),
+  );

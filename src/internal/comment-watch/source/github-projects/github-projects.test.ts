@@ -9,6 +9,7 @@ import { sourcesOf } from '../sources';
 import type { ThreadSnapshot } from '../interface';
 import { KEPT_OPEN } from '../kept-open';
 import type { TicketSettings } from '../ticket-watch';
+import { gitHubProjectLink } from './settings';
 
 const date = (offset: number) => new Date(Date.now() + offset * 1000).toISOString();
 const user = { node_id: 'visitor', login: 'anyone', type: 'User' };
@@ -226,5 +227,27 @@ test("settling a pull request's line comments resolves that review thread, once,
     expect((yield* source.newSince(Option.some(listing.cursor))).threads.map(({ closed }) => closed)).toEqual([true, true]);
     expect(yield* source.settle(signal)).toEqual({ settled: 'the review thread is gone already' });
     expect(fixture.resolves).toEqual(['thread']);
+  }));
+});
+
+test('gitHubProjectLink normalizes org/user links and rejects out-of-range numbers, userinfo, or wrong origins', () => {
+  expect(gitHubProjectLink('https://github.com/orgs/Acme/projects/2147483647/views/3')).toEqual(Option.some('https://github.com/orgs/acme/projects/2147483647'));
+  expect(gitHubProjectLink('https://github.com/users/Alex/projects/4/')).toEqual(Option.some('https://github.com/users/alex/projects/4'));
+  expect(gitHubProjectLink('https://github.com/orgs/Acme/projects/2147483648')).toEqual(Option.none());
+  expect(gitHubProjectLink('https://user:pass@github.com/orgs/Acme/projects/1')).toEqual(Option.none());
+  expect(gitHubProjectLink('https://example.com/orgs/Acme/projects/1')).toEqual(Option.none());
+  expect(gitHubProjectLink('not a url')).toEqual(Option.none());
+});
+
+test('deleted GitHub users and null comment bodies render safely as deleted user and empty text', async () => {
+  const fixture = new FakeProject();
+  fixture.comments.push({ ...note(9, '@clanker from ghost'), created_at: date(6), user: null as never, body: null as never });
+  fixture.comments.push({ ...note(10, '@clanker deleted author'), created_at: date(7), user: null as never });
+  await Effect.runPromise(Effect.gen(function* () {
+    const { listing } = yield* polled(fixture);
+    const deleted = listing.events.find((e) => e.event.text === '@clanker deleted author');
+    expect(deleted).toBeDefined();
+    expect(deleted?.event.conversation?.map((p) => [p.author, p.text])).toContainEqual(['deleted user', '']);
+    expect(deleted?.event.conversation?.map((p) => [p.author, p.text])).toContainEqual(['deleted user', '@clanker deleted author']);
   }));
 });

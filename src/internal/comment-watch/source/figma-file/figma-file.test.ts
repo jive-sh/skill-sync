@@ -11,7 +11,7 @@ import { emojiOf, threadsOf, type Comment } from './comments';
 import { FakeFigma, FILE } from './fake-figma.test';
 import { FIGMA_TOKEN, FigmaFileSource, ORIGIN } from './impl';
 import { figmaFileKind } from './kind';
-import { figmaFileLink } from './settings';
+import { figmaFileLink, fileKeyOf, fileKeyOption } from './settings';
 
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
 
@@ -216,4 +216,17 @@ test("a Figma file in the settings is one source by its key, named once whatever
   expect(figmaFileKind.change({ settings: added, change: { action: 'unwatch', kind: 'figma', link: `https://www.figma.com/file/${FILE}` } }).sources).toEqual([{ kind: 'figma', link: 'https://www.figma.com/board/Other1' }]);
   const place = figmaFileKind.watched({ id: FILE, kind: 'figma', name: 'Checkout flow', link: `https://www.figma.com/design/${FILE}`, entries: [], readAt: 0, failing: null });
   expect(watchingLines({ state: 'watching', places: [place] }, () => 'then')).toEqual([`Checkout flow  read then  https://www.figma.com/design/${FILE}`]);
+  const unnamed = figmaFileKind.watched({ id: FILE, kind: 'figma', name: null, link: `https://www.figma.com/design/${FILE}`, entries: [], readAt: 0, failing: null });
+  expect(watchingLines({ state: 'watching', places: [unnamed] }, () => 'then')).toEqual([`a Figma file  read then  https://www.figma.com/design/${FILE}`]);
+});
+
+test('fileKeyOption extracts the key from valid Figma links and returns none for malformed links; showReceived before listing is a no-op', async () => {
+  expect(fileKeyOption(`https://www.figma.com/design/${FILE}`)).toEqual(Option.some(FILE));
+  expect(fileKeyOf(`https://www.figma.com/design/${FILE}`)).toBe(FILE);
+  expect(fileKeyOption('not-a-url')).toEqual(Option.none());
+  expect(fileKeyOption('https://www.figma.com/design/')).toEqual(Option.none());
+  expect(emojiOf(':+1::skin-tone-9:')).toBe(':+1::skin-tone-9:');
+  expect(emojiOf('::')).toBe('::');
+  const { source } = watching();
+  expect(await run(() => source.showReceived({ desired: function* () { return 'show' as const; }, requested: () => function* () { /* unused */ } }))).toEqual({ changed: 0, failed: [] });
 });

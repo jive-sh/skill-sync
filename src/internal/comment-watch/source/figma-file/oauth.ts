@@ -158,7 +158,12 @@ export class FigmaOAuth implements ISignIn {
       request: { grantType: 'refresh_token', refreshToken: grant.refreshToken },
       refused: () => expired('Figma no longer takes the saved sign-in'),
     });
-    const renewed: Grant = { ...grant, accessToken: tokens.access_token, refreshToken: tokens.refresh_token ?? grant.refreshToken, expiresAt: now + tokens.expires_in * 1000 };
+    const renewed: Grant = {
+      ...grant,
+      accessToken: tokens.access_token,
+      refreshToken: Option.getOrElse(Option.fromUndefinedOr(tokens.refresh_token), () => grant.refreshToken),
+      expiresAt: now + tokens.expires_in * 1000,
+    };
     yield* saveGrant({ file: this.input.file, grant: renewed, maybeRenewing: Option.some(grant) });
     this.maybeKept = Option.some({ token: renewed.accessToken, until: renewed.expiresAt - RENEW_BEFORE_MS, renewedAt: now });
     return renewed.accessToken;
@@ -234,11 +239,12 @@ export class FigmaSignIns {
       request: { grantType: 'authorization_code', code, codeVerifier: waiting.verifier },
       refused: () => expired('Figma did not accept the approval'),
     })), asLoginFailure);
-    if (tokens.refresh_token === undefined) return yield* failed('Figma gave no refresh token, so the sign-in could not be kept. Run `skill-sync figma-login` again.');
+    const maybeRefreshToken = Option.fromUndefinedOr(tokens.refresh_token);
+    if (Option.isNone(maybeRefreshToken)) return yield* failed('Figma gave no refresh token, so the sign-in could not be kept. Run `skill-sync figma-login` again.');
     const api = new HttpApi({ client: yield* HttpClient.HttpClient, service: SERVICE, origin: ORIGIN, ...FIGMA_TOKEN, headers: {}, signIn: { *token() { return tokens.access_token; } } });
     const account = yield* Effect.mapError(Effect.gen(() => api.get(`${ORIGIN}/v1/me`, Account, false)),
       (error) => failed(`Figma signed in, but the account could not be read (${error.plain}). Run \`skill-sync figma-login\` again.`));
-    const grant: Grant = { account: account.body, accessToken: tokens.access_token, refreshToken: tokens.refresh_token, expiresAt: now + tokens.expires_in * 1000 };
+    const grant: Grant = { account: account.body, accessToken: tokens.access_token, refreshToken: maybeRefreshToken.value, expiresAt: now + tokens.expires_in * 1000 };
     yield* Effect.mapError(Effect.gen(() => saveGrant({ file: this.input.file, grant, maybeRenewing: Option.none() })),
       (error) => failed(`${error.reason}. Check that ~/.jive is writable, then run \`skill-sync figma-login\` again.`));
     return account.body.handle;

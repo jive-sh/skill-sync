@@ -533,7 +533,7 @@ const settingsIn = (home: string) => {
   writeFileSync(join(home, '.jive', 'skill-sync.json'), JSON.stringify({ inferenceSubscriptions: [{ provider: 'claude', account: '.claude', model: 'claude-opus-5-5' }] }));
 };
 
-test('a fresh skill copy starts its legacy intake when managed proxy is unavailable', async () => {
+test('a fresh skill copy advertises and enforces the feedback slug pattern and starts legacy intake without a managed proxy', async () => {
   const home = mkdtempSync(join(tmpdir(), 'skill-sync-fresh-'));
   const skill = join(home, '.claude', 'skills', 'autonomous-skill-refinement');
   mkdirSync(skill, { recursive: true });
@@ -541,6 +541,7 @@ test('a fresh skill copy starts its legacy intake when managed proxy is unavaila
   settingsIn(home);
   const service = JSON.stringify(join(import.meta.dir, 'service.ts'));
   const child = Bun.spawn([process.execPath, '-e', [
+    "import { strict as assert } from 'node:assert';",
     'import { startSkillRefinement } from ' + service + ';',
     'await startSkillRefinement({',
     "  home: process.env.HOME, settingsFile: process.env.HOME + '/.jive/skill-sync.json', claudeCommand: 'unused', syncedSkills: async () => [],",
@@ -549,6 +550,17 @@ test('a fresh skill copy starts its legacy intake when managed proxy is unavaila
     "    workOnce: async () => { throw new Error('no connection'); } },",
     '  onState: async state => {',
     "    if ('notRunning' in state) throw new Error(state.notRunning);",
+    "    const feedback = state.workflows.events.find(event => event.event === 'feedback');",
+    '    assert.ok(feedback);',
+    '    const { slug } = (await feedback.schema()).properties;',
+    "    assert.equal(slug.pattern, '^[a-z0-9]+(?:-[a-z0-9]+)*$');",
+    '    assert.equal(slug.maxLength, 42);',
+    "    const checkSlug = slug => feedback.validate({ slug, text: 'test feedback' });",
+    "    checkSlug('a-1');",
+    "    checkSlug('a'.repeat(42));",
+    "    for (const invalid of ['a--1', 'a-', 'A', 'é', 'a'.repeat(43)]) {",
+    "      assert.throws(() => checkSlug(invalid), /Invalid request arguments/);",
+    '    }',
     "    await state.addFeedback({ slug: 'fixture', text: 'test feedback' });",
     '    process.exit(0);',
     '  },',

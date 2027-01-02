@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { Array, Option, String } from "effect";
 import { isSkillName } from "./wire";
 
 /**
@@ -40,52 +41,64 @@ export function checkSkillToAdd(input: {
     };
   }
   for (const folder of holding) {
-    const problem = frontmatterProblem(skill, join(folder, skill, "SKILL.md"));
-    if (problem !== undefined) return { ok: false, reason: problem };
+    const maybeProblem = frontmatterProblem(skill, join(folder, skill, "SKILL.md"));
+    if (Option.isSome(maybeProblem)) return { ok: false, reason: maybeProblem.value };
   }
   return { ok: true, folders: holding };
 }
 
-/** Why a skill's `SKILL.md` would not load as that skill, or undefined when it would. */
-function frontmatterProblem(skill: string, path: string): string | undefined {
-  if (!existsSync(path)) return `${path} does not exist; every skill needs a SKILL.md`;
-  const fields = readFrontmatter(readFileSync(path, "utf8"));
-  if (fields === undefined) return `${path} does not start with a frontmatter block between --- lines`;
-  const name = fields.get("name");
-  if (name === undefined || name === "") return `${path}'s frontmatter has no name`;
-  if (name !== skill) return `${path}'s frontmatter name is "${name}", but its folder is "${skill}"; they must match`;
-  if ((fields.get("description") ?? "") === "") return `${path}'s frontmatter has no description, which is how agents decide to load it`;
-  return undefined;
+/** The first reason this skill cannot load, if any. */
+function frontmatterProblem(skill: string, path: string): Option.Option<string> {
+  if (!existsSync(path)) return Option.some(`${path} does not exist; every skill needs a SKILL.md`);
+  const maybeFields = readFrontmatter(readFileSync(path, "utf8"));
+  if (Option.isNone(maybeFields)) return Option.some(`${path} does not start with a frontmatter block between --- lines`);
+  const maybeName = Option.fromUndefinedOr(maybeFields.value.get("name"));
+  if (Option.isNone(maybeName) || maybeName.value === "") return Option.some(`${path}'s frontmatter has no name`);
+  if (maybeName.value !== skill) {
+    return Option.some(`${path}'s frontmatter name is "${maybeName.value}", but its folder is "${skill}"; they must match`);
+  }
+  const maybeDescription = Option.fromUndefinedOr(maybeFields.value.get("description"));
+  if (Option.isNone(maybeDescription) || maybeDescription.value === "") {
+    return Option.some(`${path}'s frontmatter has no description, which is how agents decide to load it`);
+  }
+  return Option.none();
 }
 
 /**
  * The top-level keys of a `SKILL.md`'s frontmatter, with their values as text. Covers what skills use: a
  * plain or quoted value on the key's line, or a block (`>` or `|`) on the indented lines after it.
  */
-export function readFrontmatter(text: string): Map<string, string> | undefined {
-  const lines = text.replace(/^﻿/, "").split(/\r?\n/);
-  if (lines[0]?.trim() !== "---") return undefined;
-  const end = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
-  if (end === -1) return undefined;
+export function readFrontmatter(text: string): Option.Option<Map<string, string>> {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/);
+  if (!Option.exists(Array.head(lines), (line) => line.trim() === "---")) return Option.none();
+  const maybeEnd = Array.findFirstIndex(lines, (line, index) => index > 0 && line.trim() === "---");
+  if (Option.isNone(maybeEnd)) return Option.none();
   const fields = new Map<string, string>();
-  let blockKey: string | undefined;
-  for (const line of lines.slice(1, end)) {
-    const field = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
-    if (field !== null) {
-      const key = field[1]!;
-      const raw = field[2]!;
-      blockKey = /^[>|][+-]?$/.test(raw.trim()) ? key : undefined;
-      fields.set(key, blockKey === undefined ? unquote(raw.trim()) : "");
-    } else if (blockKey !== undefined && /^\s+\S/.test(line)) {
-      fields.set(blockKey, `${fields.get(blockKey)} ${line.trim()}`.trim());
+  let maybeBlockKey = Option.none<string>();
+  for (const line of lines.slice(1, maybeEnd.value)) {
+    const maybeField = String.match(line, /^([A-Za-z0-9_-]+):\s*(.*)$/).pipe(
+      Option.flatMap((match) => Option.all({ key: Array.get(match, 1), raw: Array.get(match, 2) })),
+    );
+    if (Option.isSome(maybeField)) {
+      const { key, raw } = maybeField.value;
+      const value = raw.trim();
+      const isBlock = /^[>|][+-]?$/.test(value);
+      maybeBlockKey = isBlock ? Option.some(key) : Option.none();
+      fields.set(key, isBlock ? "" : unquote(value));
+    } else if (Option.isSome(maybeBlockKey) && /^\s+\S/.test(line)) {
+      const key = maybeBlockKey.value;
+      const previous = Option.getOrElse(Option.fromUndefinedOr(fields.get(key)), () => "");
+      fields.set(key, `${previous} ${line.trim()}`.trim());
     }
   }
-  return fields;
+  return Option.some(fields);
 }
 
 function unquote(value: string): string {
-  const quoted = /^(["'])(.*)\1$/.exec(value);
-  return quoted === null ? value : quoted[2]!;
+  return String.match(value, /^(["'])(.*)\1$/).pipe(
+    Option.flatMap((match) => Array.get(match, 2)),
+    Option.getOrElse(() => value),
+  );
 }
 
 function isDirectory(path: string): boolean {

@@ -37,6 +37,28 @@ test('JSONC rejects malformed documents with a location, without printing their 
   expect(() => updateSettings('[]', 'commentWatch', {})).toThrow('object');
 });
 
+test('the first syntax error wins even when the parser recovers a partial object', () => {
+  const invalid = '{"first": 1,\r\n  "next" 42,\r\n  "private": }';
+  for (const eol of ['\r\n', '\r', '\n']) {
+    const input = invalid.replaceAll('\r\n', eol);
+    expect(() => parseSettings(input)).toThrow('Invalid JSONC at line 2, column 10 (ColonExpected)');
+    expect(() => updateSettings(input, 'first', 2)).toThrow('Invalid JSONC at line 2, column 10 (ColonExpected)');
+  }
+});
+
+test('removing first, last and only entries preserves comments and explicit JSON null', () => {
+  const original = '{"group":{"first":1, /* disabled */ "keep":null, "last":0},"other":false}';
+  const keep = parseSettings('{"keep":null}');
+  const middle = updateSettings(original, 'group', keep);
+  expect(parseSettings(middle)).toEqual({ group: keep, other: false });
+  expect(middle).toContain('/* disabled */');
+  expect(parseSettings(updateSettings(middle, 'group', parseSettings('null')))).toEqual(parseSettings('{"group":null,"other":false}'));
+  const empty = updateSettings(middle, 'group', {});
+  expect(parseSettings(empty)).toEqual({ group: {}, other: false });
+  expect(empty).toContain('/* disabled */');
+  expect(updateSettings(empty, 'group', {})).toBe(empty);
+});
+
 test('watch, unwatch and subscription discovery keep disabled lines in nested arrays', () => {
   const sources = [{ channel: 'C1' }, { channel: 'C3', authors: ['a', 'c'] }];
   let text = updateSettings(current, 'inferenceSubscriptions', [{ provider: 'claude' }]);

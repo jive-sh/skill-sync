@@ -152,8 +152,8 @@ Each entry: what is done by hand, what should replace it, and where that belongs
 
 ## Regenerating the Jive design page
 - **Ticket:** [jive-sh/jive#39](https://github.com/jive-sh/jive/issues/39) (open) covers this entry.
-- **By hand:** someone runs `bun run --cwd design generate` in jive-sh/jive, checked out in the chaine monorepo, to refresh
-  `design/jive_design.html`, so the page shows stale versions and packages until then.
+- **By hand:** from the CLI root at `packages/@jive-sh/jive` in the monorepo, run `bun design/src/index.ts` to refresh
+  `design/jive_design.html`. The page shows stale versions and packages until someone runs the generator.
 - **Should be:** a workflow that regenerates it whenever a package folder changes or a package publishes.
 - **Belongs in:** the local Jive daemon, as an `effect/workflow` definition. Needs Alex's yes: it adds a new mechanism to the daemon.
 

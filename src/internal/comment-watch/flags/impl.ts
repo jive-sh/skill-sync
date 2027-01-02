@@ -1,5 +1,5 @@
 import { ErrorCode, OpenFeature, type Client } from '@openfeature/server-sdk';
-import { Effect, Layer, Result } from 'effect';
+import { Effect, Layer, Option, Result } from 'effect';
 import { FeatureFlags, type IFeatureFlags, type IFlagRules } from './interface';
 import { SqliteFlagProvider } from './provider';
 
@@ -17,8 +17,13 @@ class OpenFeatureFlags implements IFeatureFlags {
       return fallback;
     }
     const details = evaluated.success;
-    if (details.errorCode !== undefined && !QUIET.has(details.errorCode)) {
-      yield* Effect.logWarning(`flag ${flag} gave ${fallback}: ${details.errorCode}${details.errorMessage === undefined ? '' : ` (${details.errorMessage})`}`);
+    const maybeErrorCode = Option.filter(Option.fromUndefinedOr(details.errorCode), (code) => !QUIET.has(code));
+    if (Option.isSome(maybeErrorCode)) {
+      const errorSuffix = Option.match(Option.fromUndefinedOr(details.errorMessage), {
+        onNone: () => '',
+        onSome: (message) => ` (${message})`,
+      });
+      yield* Effect.logWarning(`flag ${flag} gave ${fallback}: ${maybeErrorCode.value}${errorSuffix}`);
     }
     return details.value;
   }

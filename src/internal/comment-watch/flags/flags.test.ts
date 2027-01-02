@@ -1,10 +1,11 @@
+import { ErrorCode, StandardResolutionReasons } from '@openfeature/server-sdk';
 import { expect, test } from 'bun:test';
 import { Effect, Option, pipe, Result } from 'effect';
 import { DISPATCH_FLAG, DispatchExperiment, DISPATCH_VARIANTS, startingRule } from '../dispatch/experiment';
 import { emptyDatabase, openedAsWatch } from '../fakes/opened-store.test';
 import { FeatureFlagsLive } from './impl';
 import { FeatureFlags, type FlagChange, type IFeatureFlags } from './interface';
-import { bucketOf } from './provider';
+import { bucketOf, SqliteFlagProvider, variantAt } from './provider';
 import { SqliteFlagRules } from './rules';
 
 const run = <A, E>(f: () => Effect.fn.Return<A, E>): A => Effect.runSync(Effect.gen(f));
@@ -124,4 +125,20 @@ test('a split omits zero shares and a control client cannot disable dispatch or 
   }
   expect(Result.isFailure(change(rules, { kind: 'turn', flag: DISPATCH_FLAG, on: false }))).toBe(true);
   expect(run(() => rules.rules())).toEqual([split]);
+});
+
+test('missing or empty targeting keys return TARGETING_KEY_MISSING, variantAt returns none outside shares, and define refuses invalid splits', async () => {
+  const { rules, flags } = setUp();
+  run(() => rules.define({ flag: 'f', on: true, split: [{ variant: 'a', percent: 100 }] }));
+  const provider = new SqliteFlagProvider(rules);
+  expect(await provider.resolveStringEvaluation('f', 'fallback', {})).toEqual({
+    value: 'fallback', reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.TARGETING_KEY_MISSING,
+  });
+  expect(await provider.resolveStringEvaluation('f', 'fallback', { targetingKey: '' })).toEqual({
+    value: 'fallback', reason: StandardResolutionReasons.ERROR, errorCode: ErrorCode.TARGETING_KEY_MISSING,
+  });
+  expect(await variantOf(flags, '')).toBe('fallback');
+  expect(variantAt({ rule: { flag: 'f', on: true, changedAt: 0, split: [{ variant: 'a', percent: 40 }] }, bucket: 50 })).toEqual(Option.none());
+  const badDefine = Effect.runSync(Effect.result(Effect.gen(() => rules.define({ flag: 'bad', on: true, split: [{ variant: 'a', percent: 50 }, { variant: 'a', percent: 50 }] }))));
+  expect(Result.isFailure(badDefine) && badDefine.failure).toMatchObject({ _tag: 'FlagRulesError', reason: expect.stringContaining('a is given twice') });
 });

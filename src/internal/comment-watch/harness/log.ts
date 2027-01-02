@@ -6,7 +6,7 @@
  * agent's memory. The file holds only the log and the record of its migrations, so its size is the log's whole footprint, and
  * deleting it loses only the log: the next session makes it again.
  */
-import { Data, Effect, pipe, Schema, type Scope } from 'effect';
+import { Data, Effect, Option, pipe, Schema, type Scope } from 'effect';
 import { Column, Fragment, Query, Table, Type } from 'effect-qb';
 import fs from 'node:fs';
 import { databaseFailure, openDatabase, openToRead } from '../../database';
@@ -77,13 +77,16 @@ export interface IHarnessLog {
   search(input: { readonly query: string; readonly limit: number }): Effect.fn.Return<ReadonlyArray<FoundMessage>, HarnessLogError>;
 }
 
+const isObject = (value: unknown): value is object =>
+  typeof value === 'object' && Option.isSome(Option.fromNullOr(value));
+
 /** Every string in a JSON value, depth first, one a line: an id, a method and a message's text alike. Pure. */
 export const wordsOf = (value: unknown): string => {
   const found: string[] = [];
   const walk = (v: unknown) => {
     if (typeof v === 'string') found.push(v);
     else if (Array.isArray(v)) for (const item of v) walk(item);
-    else if (typeof v === 'object' && v !== null) for (const item of Object.values(v)) walk(item);
+    else if (isObject(v)) for (const item of Object.values(v)) walk(item);
   };
   walk(value);
   return found.join('\n');

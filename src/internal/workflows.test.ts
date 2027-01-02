@@ -80,9 +80,10 @@ test('describe accepts only empty arguments and correlates the reply with the tr
 });
 
 test('an event with no fields advertises and enforces a closed empty object', async () => {
-  expect(await noEventFields.schema()).toEqual({
+  const expected = {
     $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', properties: {}, additionalProperties: false,
-  });
+  };
+  expect(await noEventFields.schema()).toEqual(expected);
   expect(noEventFields.validate({})).toEqual({});
   expect(() => noEventFields.validate({ extra: true })).toThrow('Invalid request arguments.');
 });

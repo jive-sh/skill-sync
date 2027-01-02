@@ -1,11 +1,11 @@
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { Data, Effect, Option, Schedule, Stdio, Stream, pipe } from "effect";
+import { Array as EffectArray, Data, Effect, Option, Schedule, Stdio, Stream, String as EffectString, pipe } from "effect";
 import { Cli, upgrade } from "jive-abstract-library";
 import { name, version } from "../../package.json";
 import { detectFolders } from "./agents";
-import { loadSettings } from "./config";
+import { loadSettingsOption } from "./config";
 import { DaemonFailed } from "./control";
 import { DaemonControl, type DaemonError, type IDaemonControl } from "./daemon-control/interface";
 import type { WatchChange } from "./comment-watch/settings";
@@ -41,11 +41,22 @@ const DASHBOARD = "https://skill-sync.jive.sh/";
 /** The settings' excluded names for Tab, which shows candidates even while the settings are refused (`RetiredMachineSetting`); the daemon says why. */
 function excludedForTab(): ReadonlyArray<string> {
   try {
-    return loadSettings()?.exclude ?? [];
+    return Option.match(loadSettingsOption(), {
+      onNone: () => [],
+      onSome: (settings) => settings.exclude,
+    });
   } catch {
     return [];
   }
 }
+
+const singleArg = (args: ReadonlyArray<string>): Option.Option<string> =>
+  args.length === 1 ? EffectArray.head(args) : Option.none();
+
+const pairArgs = (args: ReadonlyArray<string>): Option.Option<{ readonly first: string; readonly second: string }> =>
+  args.length === 2
+    ? Option.all({ first: EffectArray.get(args, 0), second: EffectArray.get(args, 1) })
+    : Option.none();
 
 /** How long Tab waits for the daemon before showing that it did not answer; it never starts one. */
 const TAB_TIME_LIMIT_SECONDS = 3;
@@ -134,9 +145,10 @@ export const skillSync = Cli.make("skill-sync", {
       }
       const width = Math.max(...skills.map((skill) => skill.name.length));
       for (const skill of skills) {
-        const detail = skill.editedAt === null
-          ? "no files yet"
-          : `${wordsOf(skill)}${skill.files} ${skill.files === 1 ? "file" : "files"}, last edited ${new Date(skill.editedAt).toLocaleString()} on ${skill.editedBy}`;
+        const detail = Option.match(Option.fromNullOr(skill.editedAt), {
+          onNone: () => "no files yet",
+          onSome: (editedAt) => `${wordsOf(skill)}${skill.files} ${skill.files === 1 ? "file" : "files"}, last edited ${new Date(editedAt).toLocaleString()} on ${skill.editedBy}`,
+        });
         yield* Effect.log(`${skill.name.padEnd(width)}  ${detail}`);
       }
     },
@@ -186,18 +198,19 @@ export const skillSync = Cli.make("skill-sync", {
     description: "hand one feedback item to this machine's skill refinement workflow: `skill-sync feedback <slug> <file>`, a few words naming it and a file holding his exact words and what drew them",
     flags: {},
     *run({ args }) {
-      const [slug, file] = args;
-      if (slug === undefined || file === undefined || args.length > 2) {
+      const maybePair = pairArgs(args);
+      if (Option.isNone(maybePair)) {
         return yield* new FeedbackNotRead({ message: "usage: skill-sync feedback <slug> <file>, a few words naming the item and the file holding it" });
       }
+      const { first: slug, second: file } = maybePair.value;
       const text = yield* Effect.try({
         try: () => readFileSync(file, "utf-8"),
         catch: (cause) => new FeedbackNotRead({ message: `could not read ${file}: ${cause instanceof Error ? cause.message : String(cause)}` }),
       });
-      if (text.trim() === "") return yield* new FeedbackNotRead({ message: `${file} is empty` });
+      if (EffectString.isEmpty(EffectString.trim(text))) return yield* new FeedbackNotRead({ message: `${file} is empty` });
       const id = yield* pipe(
         withDaemon((daemon) => daemon.addFeedback({ slug, text })),
-        Effect.mapError(error => error.message.trim() === ""
+        Effect.mapError(error => EffectString.isEmpty(EffectString.trim(error.message))
           ? new DaemonFailed({ message: "the skill-sync daemon could not add feedback and returned no reason; check the intake before retrying" })
           : error),
       );
@@ -209,11 +222,11 @@ export const skillSync = Cli.make("skill-sync", {
     description: "retract one feedback item handed over by mistake: `skill-sync retract <item>`, the id `skill-sync feedback` printed. An item not yet delivered is never sent; a delivered one's task is withdrawn by the organization, so no step starts for it. Running it again is safe",
     flags: {},
     *run({ args }) {
-      const [item] = args;
-      if (item === undefined || args.length > 1) {
+      const maybeItem = singleArg(args);
+      if (Option.isNone(maybeItem)) {
         return yield* new FeedbackNotRetracted({ message: "usage: skill-sync retract <item>, the id `skill-sync feedback` printed for it" });
       }
-      const done = yield* withDaemon((daemon) => daemon.retractFeedback(item));
+      const done = yield* withDaemon((daemon) => daemon.retractFeedback(maybeItem.value));
       if (done instanceof RetractionRefused) return yield* new FeedbackNotRetracted({ message: done.message });
       yield* Effect.log(describeRetraction(done));
     },
@@ -224,9 +237,9 @@ export const skillSync = Cli.make("skill-sync", {
       description: "name the harness that answers new conversations everywhere this machine watches: `skill-sync watch harness <name>`, one of the names defined in \"harnesses\" in this machine's settings",
       flags: {},
       *run({ args }) {
-        const [harness] = args;
-        if (harness === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch harness <name>", exitCode: 2 });
-        yield* runWatchChange({ action: "watch", kind: "harness", harness });
+        const maybeHarness = singleArg(args);
+        if (Option.isNone(maybeHarness)) return yield* new Cli.CliError({ message: "usage: skill-sync watch harness <name>", exitCode: 2 });
+        yield* runWatchChange({ action: "watch", kind: "harness", harness: maybeHarness.value });
       },
     }),
     pr: pullWatch("watch"),
@@ -234,10 +247,10 @@ export const skillSync = Cli.make("skill-sync", {
       description: "watch the comments on a Confluence page, a draft included: `skill-sync watch page <page link>`, the link as the browser shows it",
       flags: {},
       *run({ args }) {
-        const [link] = args;
-        if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch page <page link>", exitCode: 2 });
-        const found = pageOfLink(link);
-        if (found._tag === "None") return yield* new Cli.CliError({ message: `${link} is not a Confluence page link: copy it from the address bar of the page or its editor`, exitCode: 2 });
+        const maybeLink = singleArg(args);
+        if (Option.isNone(maybeLink)) return yield* new Cli.CliError({ message: "usage: skill-sync watch page <page link>", exitCode: 2 });
+        const found = pageOfLink(maybeLink.value);
+        if (Option.isNone(found)) return yield* new Cli.CliError({ message: `${maybeLink.value} is not a Confluence page link: copy it from the address bar of the page or its editor`, exitCode: 2 });
         yield* runWatchChange({ action: "watch", kind: "page", site: found.value.site, page: found.value.page });
       },
     }),
@@ -249,10 +262,10 @@ export const skillSync = Cli.make("skill-sync", {
       description: "watch a Slack channel for messages that mention this machine's bot, in its threads too",
       flags: {},
       *run({ args }) {
-        const [link] = args;
-        if (!link || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch slack <channel link or id>", exitCode: 2 });
-        const channel = slackChannelOfLink(link);
-        if (channel._tag === "None") return yield* new Cli.CliError({ message: "expected a Slack channel link or ID", exitCode: 2 });
+        const maybeLink = Option.filter(singleArg(args), (link) => !EffectString.isEmpty(link));
+        if (Option.isNone(maybeLink)) return yield* new Cli.CliError({ message: "usage: skill-sync watch slack <channel link or id>", exitCode: 2 });
+        const channel = slackChannelOfLink(maybeLink.value);
+        if (Option.isNone(channel)) return yield* new Cli.CliError({ message: "expected a Slack channel link or ID", exitCode: 2 });
         yield* runWatchChange({ action: "watch", kind: "slack", channel: channel.value });
       },
     }),
@@ -260,10 +273,10 @@ export const skillSync = Cli.make("skill-sync", {
       description: "watch a Discord channel for messages that mention this machine's bot: `skill-sync watch channel <channel link or id>`",
       flags: {},
       *run({ args }) {
-        const [link] = args;
-        if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: "usage: skill-sync watch channel <channel link or id>", exitCode: 2 });
-        const channel = channelOfLink(link);
-        if (channel._tag === "None") return yield* new Cli.CliError({ message: `${link} is not a Discord channel link or id: copy it with Copy Link on the channel`, exitCode: 2 });
+        const maybeLink = singleArg(args);
+        if (Option.isNone(maybeLink)) return yield* new Cli.CliError({ message: "usage: skill-sync watch channel <channel link or id>", exitCode: 2 });
+        const channel = channelOfLink(maybeLink.value);
+        if (Option.isNone(channel)) return yield* new Cli.CliError({ message: `${maybeLink.value} is not a Discord channel link or id: copy it with Copy Link on the channel`, exitCode: 2 });
         yield* runWatchChange({ action: "watch", kind: "channel", channel: channel.value });
       },
     }),
@@ -277,8 +290,11 @@ export const skillSync = Cli.make("skill-sync", {
         const places = yield* placesForTab;
         return places.flatMap((place) => {
           if (place.kind !== "google-doc") return [];
-          const document = new URL(place.link).pathname.split("/")[3];
-          return document === undefined ? [] : [decodeURIComponent(document)];
+          const maybeDocument = EffectArray.get(new URL(place.link).pathname.split("/"), 3);
+          return Option.match(maybeDocument, {
+            onNone: () => [],
+            onSome: (document) => [decodeURIComponent(document)],
+          });
         });
       },
       next: (document) => watchCommand({ action: "unwatch", kind: "doc", document }),
@@ -291,7 +307,7 @@ export const skillSync = Cli.make("skill-sync", {
       },
       next: (page) => {
         const found = pageOfLink(page);
-        if (found._tag === "Some") return watchCommand({ action: "unwatch", kind: "page", page: found.value.page, site: found.value.site });
+        if (Option.isSome(found)) return watchCommand({ action: "unwatch", kind: "page", page: found.value.page, site: found.value.site });
         return /^\d+$/.test(page)
           ? watchCommand({ action: "unwatch", kind: "page", page })
           : Cli.command({ description: "not a page", flags: {}, *run() { return yield* new Cli.CliError({ message: `${page} is neither a Confluence page link nor a page ID`, exitCode: 2 }); } });
@@ -308,7 +324,7 @@ export const skillSync = Cli.make("skill-sync", {
       },
       next: (link) => {
         const channel = slackChannelOfLink(link);
-        return channel._tag === "Some"
+        return Option.isSome(channel)
           ? watchCommand({ action: "unwatch", kind: "slack", channel: channel.value })
           : Cli.command({ description: "not a channel", flags: {}, *run() { return yield* new Cli.CliError({ message: "expected a Slack channel link or ID", exitCode: 2 }); } });
       },
@@ -321,7 +337,7 @@ export const skillSync = Cli.make("skill-sync", {
       },
       next: (link) => {
         const channel = channelOfLink(link);
-        return channel._tag === "Some"
+        return Option.isSome(channel)
           ? watchCommand({ action: "unwatch", kind: "channel", channel: channel.value })
           : Cli.command({ description: "not a channel", flags: {}, *run() { return yield* new Cli.CliError({ message: `${link} is neither a Discord channel link nor a channel id`, exitCode: 2 }); } });
       },
@@ -337,7 +353,7 @@ export const skillSync = Cli.make("skill-sync", {
         Effect.gen(function* () { return yield* (yield* DaemonControl).watching(); }),
         Effect.catchTag("DaemonNotRunning", () => Effect.fail(new DaemonFailed({ message: "the skill-sync daemon is not running" }))),
       );
-      if (flags.json) yield* Effect.log(JSON.stringify({ ...comments, prWatch }, null, 2));
+      if (flags.json) yield* Effect.log(JSON.stringify({ ...comments, prWatch }, Option.getOrNull(Option.none<never>()), 2));
       else {
         const at = (time: string) => new Date(time).toLocaleString();
         for (const line of [...watchingLines(comments, at), ...prWatchingLines(prWatch, at)]) yield* Effect.log(line);
@@ -349,8 +365,9 @@ export const skillSync = Cli.make("skill-sync", {
     description: "post text or JSON with ordered text and image parts once in a comment's conversation: `skill-sync reply <comment> <file>`",
     flags: {},
     *run({ args }) {
-      const [key, file] = args;
-      if (key === undefined || file === undefined || args.length > 2) return yield* new ReplyNotPosted({ message: "usage: skill-sync reply <comment> <file>, the comment as it was named to you and the file holding your words" });
+      const maybePair = pairArgs(args);
+      if (Option.isNone(maybePair)) return yield* new ReplyNotPosted({ message: "usage: skill-sync reply <comment> <file>, the comment as it was named to you and the file holding your words" });
+      const { first: key, second: file } = maybePair.value;
       const text = yield* Effect.try({
         try: () => readFileSync(file, "utf-8"),
         catch: (cause) => new ReplyNotPosted({ message: `could not read ${file}: ${cause instanceof Error ? cause.message : String(cause)}` }),
@@ -384,11 +401,17 @@ export const skillSync = Cli.make("skill-sync", {
         description: `give ${flag}'s variants new shares: <variant>=<percent>…`,
         flags: {},
         *run({ args }) {
-          const split = args.map((arg) => /^([^=\s]+)=(\d+)$/.exec(arg));
-          if (args.length === 0 || split.some((share) => share === null)) {
+          const parseShare = (arg: string): Option.Option<{ readonly variant: string; readonly percent: number }> =>
+            Option.flatMap(Option.fromNullOr(/^([^=\s]+)=(\d+)$/.exec(arg)), (match) =>
+              Option.all({
+                variant: EffectArray.get(match, 1),
+                percent: Option.map(EffectArray.get(match, 2), Number),
+              }));
+          const maybeSplit = args.length === 0 ? Option.none() : Option.all(args.map(parseShare));
+          if (Option.isNone(maybeSplit)) {
             return yield* new Cli.CliError({ message: `usage: skill-sync flag split ${flag} <variant>=<percent>…, for example t3=50 custom=50`, exitCode: 2 });
           }
-          yield* changeFlagRule({ kind: "split", flag, split: split.map((share) => ({ variant: share![1]!, percent: Number(share![2]) })) });
+          yield* changeFlagRule({ kind: "split", flag, split: maybeSplit.value });
         },
       }),
     }),
@@ -441,8 +464,13 @@ function report(error: { readonly message: string }): Effect.Effect<never, Cli.C
 }
 
 /** The word count `list` leads a skill's line with: none from a service that predates it. */
-const wordsOf = (skill: ListedSkill): string =>
-  skill.words === undefined ? "" : skill.words === null ? "no SKILL.md, " : `${skill.words.toLocaleString()} words, `;
+const wordsOf = (skill: ListedSkill): string => Option.match(Option.fromUndefinedOr(skill.words), {
+  onNone: () => "",
+  onSome: (maybeCount) => Option.match(Option.fromNullOr(maybeCount), {
+    onNone: () => "no SKILL.md, ",
+    onSome: (words) => `${words.toLocaleString()} words, `,
+  }),
+});
 
 /**
  * Runs `use` against the daemon. If none is listening (stopped, or never started since the install) this
@@ -488,8 +516,15 @@ function flagLines(flag: ShownFlag): ReadonlyArray<string> {
   return [
     `${flag.flag}  ${flag.on ? "on" : "off"} since ${new Date(flag.changedAt * 1000).toLocaleString()}`,
     ...flag.split.map(({ variant, percent }) => {
-      const reason = flag.unavailable.find((entry) => entry.variant === variant)?.reason;
-      return `  ${variant.padEnd(width)}  ${String(percent).padStart(3)}%${reason === undefined ? "" : `  cannot run here, so its share goes to t3: ${reason}`}`;
+      const maybeReason = Option.map(
+        EffectArray.findFirst(flag.unavailable, (entry) => entry.variant === variant),
+        (entry) => entry.reason,
+      );
+      const suffix = Option.match(maybeReason, {
+        onNone: () => "",
+        onSome: (reason) => `  cannot run here, so its share goes to t3: ${reason}`,
+      });
+      return `  ${variant.padEnd(width)}  ${String(percent).padStart(3)}%${suffix}`;
     }),
   ];
 }
@@ -535,15 +570,17 @@ function pullWatch(action: "watch" | "unwatch") {
     description: (action === "watch" ? "watch" : "stop watching") + " open pull requests by an author in a repository (owner/name)",
     *choices() {
       const places = yield* placesForTab;
-      return places.flatMap((place) => place.kind === "github-pull-requests" && place.repository !== null ? [place.repository] : []);
+      return places.flatMap((place) => place.kind === "github-pull-requests" ? Option.toArray(Option.fromNullOr(place.repository)) : []);
     },
     next: (repository) => Cli.choose({
       description: "the GitHub author's login",
       *choices() {
         const places = yield* placesForTab;
-        return places.flatMap((place) => place.kind === "github-pull-requests" && place.repository?.toLowerCase() === repository.toLowerCase()
-          ? place.authors.flatMap(({ author }) => author === null ? [] : [author])
-          : []);
+        return places.flatMap((place) =>
+          place.kind === "github-pull-requests"
+          && Option.exists(Option.fromNullOr(place.repository), (repo) => repo.toLowerCase() === repository.toLowerCase())
+            ? place.authors.flatMap(({ author }) => Option.toArray(Option.fromNullOr(author)))
+            : []);
       },
       next: (author) => watchCommand({ action, kind: "pr", repository, author }),
     }),
@@ -556,10 +593,10 @@ function watchByLink(kind: ByLinkKind) {
     description: `watch the tagged comments on a ${platform} ${place}: \`skill-sync watch ${kind} <${place} link>\``,
     flags: {},
     *run({ args }) {
-      const [link] = args;
-      if (link === undefined || args.length > 1) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <${place} link>`, exitCode: 2 });
-      const found = linkOf(link);
-      if (found._tag === "None") return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 });
+      const maybeLink = singleArg(args);
+      if (Option.isNone(maybeLink)) return yield* new Cli.CliError({ message: `usage: skill-sync watch ${kind} <${place} link>`, exitCode: 2 });
+      const found = linkOf(maybeLink.value);
+      if (Option.isNone(found)) return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 });
       yield* runWatchChange({ action: "watch", kind, link: found.value });
     },
   });
@@ -574,7 +611,7 @@ function unwatchByLink(kind: ByLinkKind) {
     },
     next: (link) => {
       const found = linkOf(link);
-      return found._tag === "Some"
+      return Option.isSome(found)
         ? watchCommand({ action: "unwatch", kind, link: found.value })
         : Cli.command({ description: `invalid ${place} link`, flags: {}, *run() { return yield* new Cli.CliError({ message: `expected ${expected}`, exitCode: 2 }); } });
     },
@@ -599,7 +636,10 @@ const changeTarget = (change: Exclude<WatchChange, { kind: "harness" }>): string
   if (change.kind === "doc") return change.document;
   if (change.kind === "channel" || change.kind === "slack") return (change.kind === "slack" ? "Slack" : "Discord") + " channel " + change.channel;
   if (change.kind === "pr") return change.repository + " by " + change.author;
-  return "Confluence page " + change.page + (change.site === undefined ? "" : " on " + change.site);
+  return "Confluence page " + change.page + Option.match(Option.fromUndefinedOr(change.site), {
+    onNone: () => "",
+    onSome: (site) => " on " + site,
+  });
 };
 
 function* runWatchChange(change: WatchChange) {
@@ -609,7 +649,8 @@ function* runWatchChange(change: WatchChange) {
     : change.action === "watch"
       ? (result.changed ? "Added watch for " : "Already configured to watch ") + changeTarget(change)
       : (result.changed ? "Removed watch for " : "No watch configured for ") + changeTarget(change));
-  if (result.unavailable !== null) return yield* new DaemonFailed({ message: "The comment watch is inactive: " + result.unavailable });
+  const maybeUnavailable = Option.fromNullOr(result.unavailable);
+  if (Option.isSome(maybeUnavailable)) return yield* new DaemonFailed({ message: "The comment watch is inactive: " + maybeUnavailable.value });
 }
 
 function openBrowser(url: string): void {
@@ -619,6 +660,6 @@ function openBrowser(url: string): void {
   const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
   // A machine with no desktop has no opener: the address printed above is how it signs in.
   const opener = spawn(command, args, { stdio: "ignore", detached: true });
-  opener.on("error", () => undefined);
+  opener.on("error", () => {});
   opener.unref();
 }

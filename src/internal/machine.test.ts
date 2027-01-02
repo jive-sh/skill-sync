@@ -3,7 +3,8 @@ import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deleteRetiredMachineKey, readRetiredMachineKey } from "./machine";
+import { Option } from "effect";
+import { deleteRetiredMachineKey, readRetiredMachineKey, readRetiredMachineKeyOption } from "./machine";
 import { formatWorkflowId, isMachineId, isMachineKey, isRetiredMachineKey, parseWorkflowId } from "./wire";
 
 const temporary = (): string => mkdtempSync(join(tmpdir(), "skill-sync-machine-"));
@@ -45,8 +46,16 @@ test("a key file that is not Ed25519 is no retired key", () => {
   const home = temporary();
   try {
     const file = join(home, "key.pem");
+    expect(Option.isNone(readRetiredMachineKeyOption(file))).toBe(true);
     writeFileSync(file, generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "pem", type: "pkcs8" }));
     expect(readRetiredMachineKey(file)).toBeUndefined();
+    expect(Option.isNone(readRetiredMachineKeyOption(file))).toBe(true);
+
+    const edFile = join(home, "ed.pem");
+    writeFileSync(edFile, generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }));
+    const maybeKey = readRetiredMachineKeyOption(edFile);
+    expect(Option.isSome(maybeKey)).toBe(true);
+    if (Option.isSome(maybeKey)) expect(isRetiredMachineKey(maybeKey.value.key)).toBe(true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

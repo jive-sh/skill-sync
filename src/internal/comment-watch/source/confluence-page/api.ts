@@ -3,20 +3,29 @@
  * published page, and Atlassian's GraphQL gateway for reactions and for writing on a draft, which REST v2 can't see (it answers
  * 404 for a draft's comments). Every answer that is not one is mapped to why (`SourceFailure`).
  */
-import { Effect, Option, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { failureOf } from '../http-api';
 import { Refused, ServiceUnavailable, SignInExpired, type SourceFailure } from '../interface';
 import type { ISiteSession, SiteRequest } from './session';
 
 export const SERVICE = 'Confluence';
 const UNKNOWN_SHAPE = `${SERVICE} answered in a way this version doesn't know`;
+const noneNumber = Option.getOrNull(Option.none<number>());
+
+const GraphQLError = Schema.Struct({
+  message: Schema.String,
+  extensions: Schema.optionalKey(Schema.Struct({ statusCode: Schema.optionalKey(Schema.Finite) })),
+});
+type GraphQLError = typeof GraphQLError.Type;
+
+const EMPTY_ERRORS: ReadonlyArray<GraphQLError> = [];
+
+const statusCodeOf = (error: GraphQLError): Option.Option<number> =>
+  Option.flatMap(Option.fromUndefinedOr(error.extensions), (extensions) => Option.fromUndefinedOr(extensions.statusCode));
 
 const GraphQL = Schema.Struct({
   data: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
-  errors: Schema.optionalKey(Schema.Array(Schema.Struct({
-    message: Schema.String,
-    extensions: Schema.optionalKey(Schema.Struct({ statusCode: Schema.optionalKey(Schema.Finite) })),
-  }))),
+  errors: Schema.optionalKey(Schema.Array(GraphQLError)),
 });
 
 export class ConfluenceApi {
@@ -44,12 +53,16 @@ export class ConfluenceApi {
    */
   *graphql<A>(input: { readonly query: string; readonly variables: object; readonly data: Schema.Codec<A, unknown> }): Effect.fn.Return<A, SourceFailure> {
     const body = yield* this.send({ method: 'POST', path: '/gateway/api/graphql', maybeBody: Option.some({ query: input.query, variables: input.variables }) }, GraphQL);
-    const errors = body.errors ?? [];
+    const errors = Option.getOrElse(Option.fromUndefinedOr(body.errors), () => EMPTY_ERRORS);
     if (errors.length > 0) {
       const reason = errors.map((e) => e.message).join('; ').slice(0, 300);
-      if (errors.some((e) => (e.extensions?.statusCode ?? 0) >= 500)) return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason, plain: `${SERVICE} is at fault` }));
-      if (errors.some((e) => e.extensions?.statusCode === 401)) return yield* Effect.fail(this.signedOut(reason));
-      return yield* Effect.fail(new Refused({ service: SERVICE, reason, status: null, plain: `${SERVICE} refused` }));
+      if (errors.some((e) => Option.exists(statusCodeOf(e), (statusCode) => statusCode >= 500))) {
+        return yield* Effect.fail(new ServiceUnavailable({ service: SERVICE, reason, plain: `${SERVICE} is at fault` }));
+      }
+      if (errors.some((e) => Option.contains(statusCodeOf(e), 401))) {
+        return yield* Effect.fail(this.signedOut(reason));
+      }
+      return yield* Effect.fail(new Refused({ service: SERVICE, reason, status: noneNumber, plain: `${SERVICE} refused` }));
     }
     return yield* Effect.mapError(Schema.decodeUnknownEffect(input.data)(body.data), (e) => this.unknownShape(e.message));
   }
@@ -57,7 +70,8 @@ export class ConfluenceApi {
   private *decoded<A>(input: { readonly request: SiteRequest; readonly response: { readonly status: number; readonly json: unknown; readonly text: string }; readonly schema: Schema.Codec<A, unknown> }): Effect.fn.Return<A, SourceFailure> {
     const { response } = input;
     if (response.status < 200 || response.status >= 300) {
-      const failure = failureOf({ service: SERVICE, status: response.status, headers: {}, text: `${input.request.method} ${input.request.path.split('?')[0]}: ${response.text}` });
+      const requestPath = Option.getOrElse(EffectArray.head(input.request.path.split('?')), () => input.request.path);
+      const failure = failureOf({ service: SERVICE, status: response.status, headers: {}, text: `${input.request.method} ${requestPath}: ${response.text}` });
       return yield* Effect.fail(failure._tag === 'SignInExpired' ? this.signedOut(failure.reason) : failure);
     }
     return yield* Effect.mapError(Schema.decodeUnknownEffect(input.schema)(response.json), (e) => this.unknownShape(e.message));

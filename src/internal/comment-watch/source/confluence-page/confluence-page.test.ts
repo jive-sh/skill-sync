@@ -1,12 +1,18 @@
 import { expect, test } from 'bun:test';
-import { Effect, Option, Result } from 'effect';
+import { Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
+import type { CommentWatchSettings } from '../../settings';
 import type { Listing } from '../interface';
+import { ConfluenceApi } from './api';
 import { ChromeTab } from './chrome-tab';
 import { DRAFT, FakeSite, ME, SITE, SOMEONE } from './fake-site.test';
 import { ConfluencePageSource } from './impl';
+import { confluencePageKind } from './kind';
+import { pageWebLink, threadOf } from './page';
+import { ChromeSiteSession, type ISiteSession } from './session';
+import { pageOfLink } from './settings';
 import { KEPT_OPEN } from '../kept-open';
-import { storageToText, textToAdf, textToStorage } from './storage-text';
+import { storageImages, storageToText, textToAdf, textToStorage } from './storage-text';
 
 /** The recorded thread whose first post asks @clanker for a change. */
 const FOX = '5748031525';
@@ -283,4 +289,116 @@ test("a draft's inline discussion is only marked settled, and a ✅ settles noth
   expect(await run(() => source.settle(settles[0]!))).toEqual({ settled: `${KEPT_OPEN}: the page is an unpublished draft, whose inline comments this watch does not resolve` });
   expect(site.comment(root)!.resolution).toBe('open');
   expect(site.requests.some((r) => r.method === 'PUT')).toBe(false);
+});
+
+test('showReceived before any listing makes no requests and changes nothing', async () => {
+  const { site, source } = make();
+  expect(await run(() => source.showReceived({ *desired() { return 'show'; }, requested: () => function* () {} }))).toEqual({ changed: 0, failed: [] });
+  expect(site.requests).toEqual([]);
+});
+
+test('ConfluenceApi classifies GraphQL error status codes and missing extensions cleanly', async () => {
+  const ask = (errors: ReadonlyArray<{ readonly message: string; readonly extensions?: { readonly statusCode?: number } }>) => {
+    const session: ISiteSession = {
+      *request() {
+        return { status: 200, json: { data: null, errors }, text: JSON.stringify({ errors }) };
+      },
+    };
+    const api = new ConfluenceApi({ session, site: SITE });
+    return Effect.runPromise(Effect.result(Effect.gen(() => api.graphql({ query: 'query { ok }', variables: {}, data: Schema.Struct({ ok: Schema.Boolean }) }))));
+  };
+
+  const serverFault = await ask([{ message: 'gateway timeout', extensions: { statusCode: 503 } }]);
+  expect(Result.isFailure(serverFault) && serverFault.failure._tag).toBe('ServiceUnavailable');
+
+  const signedOut = await ask([{ message: 'expired session', extensions: { statusCode: 401 } }]);
+  expect(Result.isFailure(signedOut) && signedOut.failure).toMatchObject({ _tag: 'SignInExpired', plain: `Confluence needs signing in again: sign in to ${SITE} in Google Chrome` });
+
+  const refused = await ask([{ message: 'bad input' }]);
+  expect(Result.isFailure(refused) && refused.failure).toMatchObject({ _tag: 'Refused', status: null, reason: 'bad input' });
+});
+
+test('ChromeSiteSession refuses attachments over 64 KiB before driving Chrome', async () => {
+  const tab = new ChromeTab({ origin: SITE, service: 'Confluence', home: '/nowhere', platform: 'linux' });
+  const session = new ChromeSiteSession({ tab, service: 'Confluence' });
+  const result = await Effect.runPromise(Effect.result(Effect.gen(() => session.request({
+    method: 'POST',
+    path: '/wiki/rest/api/content/1/child/attachment',
+    maybeBody: Option.none(),
+    file: { path: '/tmp/big.png', alt: 'Big', after: 1, digest: 'abc', name: 'big.png', mime: 'image/png', bytes: Buffer.alloc(64 * 1024 + 1) },
+  }))));
+  expect(Result.isFailure(result) && result.failure).toMatchObject({ _tag: 'Refused', status: null, plain: 'This Chrome session accepts attachments up to 64 KiB.' });
+});
+
+test('pageOfLink parses published, editor, and query-param Confluence links and rejects invalid ones', () => {
+  expect(pageOfLink(`${SITE}/wiki/spaces/ENG/pages/123456/Design`)).toEqual(Option.some({ site: SITE, page: '123456' }));
+  expect(pageOfLink(`${SITE}/wiki/spaces/ENG/pages/edit-v2/654321?draftShareId=abc`)).toEqual(Option.some({ site: SITE, page: '654321' }));
+  expect(pageOfLink(`${SITE}/wiki/pages/resumedraft.action?draftId=777`)).toEqual(Option.some({ site: SITE, page: '777' }));
+  expect(pageOfLink(`${SITE}/wiki/pages/viewpage.action?pageId=888`)).toEqual(Option.some({ site: SITE, page: '888' }));
+  expect(pageOfLink('http://transcore.jira.com/wiki/spaces/ENG/pages/123456')).toEqual(Option.none());
+  expect(pageOfLink(`${SITE}/wiki/x/abc123`)).toEqual(Option.none());
+  expect(pageOfLink('not a url')).toEqual(Option.none());
+});
+
+test('pageWebLink, threadOf, storageImages, and storageToText handle absent optional fields cleanly', () => {
+  expect(pageWebLink({ site: SITE, page: { id: '1', title: 'Draft', status: 'draft', _links: { webui: '/spaces/ENG/pages/1' } } }))
+    .toBe(`${SITE}/wiki/spaces/ENG/pages/1`);
+  const thread = threadOf({
+    site: SITE,
+    location: 'inline',
+    fallbackLink: `${SITE}/wiki/fallback`,
+    root: {
+      id: '10',
+      version: { number: 2, authorId: SOMEONE, createdAt: '2026-12-01T00:00:00Z' },
+      body: { storage: { value: '<p>Keep &bogus; entity</p>' } },
+      _links: {},
+    },
+    replies: [],
+  });
+  expect(thread.maybeWhere).toEqual(Option.none());
+  expect(thread.posts).toEqual([{
+    id: '10',
+    authorId: SOMEONE,
+    text: 'Keep &bogus; entity',
+    version: 2,
+    maybeCreatedAt: Option.none(),
+    maybeFiles: Option.none(),
+    link: `${SITE}/wiki/fallback`,
+  }]);
+  expect(storageImages('<p>Before</p><ac:image><ri:url ri:value="https://example.com/a.png" /></ac:image>')).toEqual([{
+    after: 1,
+    remote: '',
+    alt: '',
+  }]);
+  expect(storageToText('<p>Unknown &bogus; stays</p>')).toBe('Unknown &bogus; stays');
+});
+
+test('confluencePageKind renders unnamed pages and applies watch/unwatch changes', () => {
+  const rendered = confluencePageKind.lines({
+    place: {
+      kind: 'confluence',
+      site: SITE,
+      link: `${SITE}/wiki`,
+      lastRead: null,
+      failing: null,
+      pages: [
+        { title: null, link: `${SITE}/wiki/pages/viewpage.action?pageId=1`, lastRead: null, failing: null },
+        { title: 'Architecture', link: `${SITE}/wiki/pages/viewpage.action?pageId=2`, lastRead: null, failing: null },
+      ],
+    },
+    line: ({ depth, name }) => `${'  '.repeat(depth)}${name}`,
+  });
+  expect(rendered).toEqual([`Confluence at ${SITE}`, '  a page', '  Architecture']);
+
+  const initial: CommentWatchSettings = { tag: 'clanker', sources: [] };
+  const watchedOne = confluencePageKind.change({ settings: initial, change: { action: 'watch', kind: 'page', site: SITE, page: '100' } });
+  const watchedTwo = confluencePageKind.change({ settings: watchedOne, change: { action: 'watch', kind: 'page', site: SITE, page: '200' } });
+  expect(confluencePageKind.change({ settings: watchedTwo, change: { action: 'watch', kind: 'page', site: SITE, page: '200' } })).toBe(watchedTwo);
+  expect(watchedTwo.sources).toEqual([{ kind: 'confluence', site: SITE, pages: ['100', '200'] }]);
+
+  const afterOneRemoved = confluencePageKind.change({ settings: watchedTwo, change: { action: 'unwatch', kind: 'page', page: '100' } });
+  expect(afterOneRemoved.sources).toEqual([{ kind: 'confluence', site: SITE, pages: ['200'] }]);
+
+  const afterAllRemoved = confluencePageKind.change({ settings: afterOneRemoved, change: { action: 'unwatch', kind: 'page', site: SITE, page: '200' } });
+  expect(afterAllRemoved.sources).toEqual([]);
 });

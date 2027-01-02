@@ -166,6 +166,14 @@ test('a worker already bound to an approval keeps its task during legacy recover
     VALUES ('approve', 1, 'owner', 'task', 'node', 'provider', 'thread', 'run', 'running', 5)`);
   const next = open('t3');
   expect(run(() => next.dispatch.assignmentFor('approve'))).toBeUndefined();
+  expect(run(() => next.dispatch.assignmentForOption('approve'))).toEqual(Option.none());
   expect(run(() => next.toDeliver())).toEqual([]);
   expect(db.query('SELECT task FROM discord_attempts').get()).toEqual({ task: 'task' });
+});
+
+test('assignmentForOption returns Some for routed keys and None for unrouted keys', () => {
+  const { store, take } = setup();
+  take(store, event('request', 'comment'));
+  expect(run(() => store.dispatch.assignmentForOption('request'))).toEqual(Option.some(harness));
+  expect(run(() => store.dispatch.assignmentForOption('missing'))).toEqual(Option.none());
 });

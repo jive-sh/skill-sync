@@ -1,4 +1,4 @@
-import { Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { Query, Table } from 'effect-qb';
 import { databaseFailure, type Database } from '../../database';
 import { keyOf } from '../key';
@@ -89,13 +89,12 @@ export class SqliteThreadTitles implements IThreadTitles {
   }
 
   *get(id: string): Effect.fn.Return<Option.Option<SuggestedTitle>, WatchStoreError> {
-    const [ready] = yield* attempted(this.database.execute(pipe(READY, Query.where(Query.eq(s.id, id)))));
-    if (ready === undefined || ready.post === null) return Option.none();
-    const { source, ref, target, post: posted, attempt, suggestion, conversation, found } = ready;
-    return Option.some({
-      source, ref, target, post: posted, claim: attempt > 0, suggestion,
-      maybeFound: conversation === null || found === null ? Option.none() : Option.some({ conversation, titleKey: found }),
-    });
+    const rows = yield* attempted(this.database.execute(pipe(READY, Query.where(Query.eq(s.id, id)))));
+    return Option.flatMap(EffectArray.head(rows), ({ source, ref, target, post: posted, attempt, suggestion, conversation, found }) =>
+      Option.map(Option.fromNullOr(posted), (postedId) => ({
+        source, ref, target, post: postedId, claim: attempt > 0, suggestion,
+        maybeFound: Option.all({ conversation: Option.fromNullOr(conversation), titleKey: Option.fromNullOr(found) }),
+      })));
   }
 
   *finish({ id, outcome, applied, at }: { id: string; outcome: string; applied: boolean; at: number }): Effect.fn.Return<void, WatchStoreError> {

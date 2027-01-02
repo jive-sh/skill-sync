@@ -1,4 +1,4 @@
-import { Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { Query, Table } from 'effect-qb';
 import { randomUUID } from 'node:crypto';
 import type { Database } from '../../database';
@@ -86,7 +86,7 @@ export class SqliteDispatch {
     ));
     for (const { key, source, ref, target, delivery, told, dispatched } of decisions) {
       const conversation = conversationKey(source, { target, ref });
-      if (!(yield* this.routeOf(conversation))?.assignment.startsWith('slack:')) continue;
+      if (!Option.exists(yield* this.routeOf(conversation), (route) => route.assignment.startsWith('slack:'))) continue;
       const queue = conversationQueue(conversation);
       yield* this.attach(source, { key, target, ref });
       yield* database.execute(pipe(Query.update(comments, { target_key: queue }), Query.where(Query.eq(comments.key, key))));
@@ -99,27 +99,30 @@ export class SqliteDispatch {
         Query.returning({ delivery: reminders.delivery }),
       ));
       for (const reminder of cancelled) retired.add(reminder.delivery);
-      if (delivery === null || told !== null || retired.has(delivery)) continue;
-      if (dispatched !== null) {
-        yield* database.execute(Query.insert(ambiguousHandoffs, { delivery, dispatched_at: dispatched }));
-      } else if (yield* this.carriesOnly({ delivery, key })) {
-        yield* database.execute(pipe(Query.update(deliveries, { target_key: queue }), Query.where(Query.eq(deliveries.id, delivery))));
-        yield* this.claim(delivery);
+      const maybeDelivery = Option.fromNullOr(delivery);
+      if (Option.isNone(maybeDelivery) || Option.isSome(Option.fromNullOr(told)) || retired.has(maybeDelivery.value)) continue;
+      const deliveryId = maybeDelivery.value;
+      const maybeDispatched = Option.fromNullOr(dispatched);
+      if (Option.isSome(maybeDispatched)) {
+        yield* database.execute(Query.insert(ambiguousHandoffs, { delivery: deliveryId, dispatched_at: maybeDispatched.value }));
+      } else if (yield* this.carriesOnly({ delivery: deliveryId, key })) {
+        yield* database.execute(pipe(Query.update(deliveries, { target_key: queue }), Query.where(Query.eq(deliveries.id, deliveryId))));
+        yield* this.claim(deliveryId);
         continue;
       } else {
         // Only split a batch that never left the watch. Preserve withdrawals and reprepare its other items.
-        yield* database.execute(pipe(Query.update(comments, { delivery: null }), Query.where(Query.and(
-          Query.eq(comments.delivery, delivery),
-          Query.not(Query.exists(pipe(Query.select({ value: w.key }), Query.from(w), Query.where(Query.and(Query.eq(w.delivery, delivery), Query.eq(w.key, comments.key)))))),
+        yield* database.execute(pipe(Query.update(comments, { delivery: Option.getOrNull(Option.none<string>()) }), Query.where(Query.and(
+          Query.eq(comments.delivery, deliveryId),
+          Query.not(Query.exists(pipe(Query.select({ value: w.key }), Query.from(w), Query.where(Query.and(Query.eq(w.delivery, deliveryId), Query.eq(w.key, comments.key)))))),
         ))));
-        yield* database.execute(pipe(Query.update(styles, { delivery: null }), Query.where(Query.eq(styles.delivery, delivery))));
-        yield* database.execute(pipe(Query.delete(runs), Query.where(Query.eq(runs.delivery, delivery))));
+        yield* database.execute(pipe(Query.update(styles, { delivery: Option.getOrNull(Option.none<string>()) }), Query.where(Query.eq(styles.delivery, deliveryId))));
+        yield* database.execute(pipe(Query.delete(runs), Query.where(Query.eq(runs.delivery, deliveryId))));
         const withheld = yield* database.execute(pipe(
-          Query.update(withdrawals, { whole: true }), Query.where(Query.eq(withdrawals.delivery, delivery)), Query.returning({ key: withdrawals.key }),
+          Query.update(withdrawals, { whole: true }), Query.where(Query.eq(withdrawals.delivery, deliveryId)), Query.returning({ key: withdrawals.key }),
         ));
-        if (withheld.length === 0) yield* database.execute(pipe(Query.delete(deliveries), Query.where(Query.eq(deliveries.id, delivery))));
+        if (withheld.length === 0) yield* database.execute(pipe(Query.delete(deliveries), Query.where(Query.eq(deliveries.id, deliveryId))));
       }
-      retired.add(delivery);
+      retired.add(deliveryId);
     }
     return retired;
   }
@@ -139,7 +142,7 @@ export class SqliteDispatch {
 
   /** What answers a conversation, with the queue of a comment in it; none where nothing is assigned. */
   private *routeOf(conversation: string) {
-    const [route] = yield* this.database.execute(pipe(
+    const rows = yield* this.database.execute(pipe(
       Query.select({
         assignment: conv.assignment,
         queue: Query.scalar(pipe(
@@ -148,24 +151,27 @@ export class SqliteDispatch {
       }),
       Query.from(conv), Query.where(Query.eq(conv.conversation, conversation)),
     ));
-    return route;
+    return EffectArray.head(rows);
   }
 
   private *bind(conversation: string, assignment: Assignment) {
     yield* this.database.execute(pipe(Query.insert(conversations, { conversation, assignment, session: randomUUID() }), Query.onConflict('conversation', {})));
   }
 
-  *assignmentFor(key: string): Effect.fn.Return<Assignment | undefined, WatchStoreError> {
-    const [route] = yield* checked('could not read conversation assignments', this.database.execute(pipe(
+  *assignmentForOption(key: string): Effect.fn.Return<Option.Option<Assignment>, WatchStoreError> {
+    const rows = yield* checked('could not read conversation assignments', this.database.execute(pipe(
       Query.select({ assignment: conv.assignment }), Query.from(conv), Query.innerJoin(r, Query.eq(r.conversation, conv.conversation)), Query.where(Query.eq(r.key, key)),
     )));
-    return route?.assignment;
+    return Option.map(EffectArray.head(rows), (route) => route.assignment);
+  }
+
+  *assignmentFor(key: string): Effect.fn.Return<Assignment | undefined, WatchStoreError> {
+    return Option.getOrUndefined(yield* this.assignmentForOption(key));
   }
 
   *existingOwner(source: string, event: Pick<SourceEvent, 'ref' | 'target'>) {
     const conversation = conversationKey(source, event);
-    const route = yield* this.routeOf(conversation);
-    return route && { assignment: route.assignment, queue: conversationQueue(conversation) };
+    return Option.map(yield* this.routeOf(conversation), (route) => ({ assignment: route.assignment, queue: conversationQueue(conversation) }));
   }
 
   /** Evaluated before the write lock. Only the winning transaction can bind the conversation. */
@@ -188,7 +194,7 @@ export class SqliteDispatch {
       const known = yield* this.database.execute(pipe(Query.select({ key: c.key }), Query.from(c), Query.where(Query.eq(c.key, event.key))));
       if (known.length > 0) continue;
       const conversation = conversationKey(source, event);
-      if (!(yield* this.routeOf(conversation))) missing.add(conversation);
+      if (Option.isNone(yield* this.routeOf(conversation))) missing.add(conversation);
     }
     return missing;
   }
@@ -196,16 +202,16 @@ export class SqliteDispatch {
   /** Called inside take's immediate transaction, before the event, route and source cursor commit together. */
   *assign(source: string, event: SourceEvent, choices: ReadonlyMap<string, Assignment>, fallback: string) {
     const conversation = conversationKey(source, event);
-    const choice = choices.get(conversation);
+    const maybeChoice = Option.fromUndefinedOr(choices.get(conversation));
     const order = isOrderKind(event.kind);
     // Only an explicit harness can own a decision. The experiment's drafting variants still use T3 workers.
-    if (choice !== undefined && (order || choice.startsWith('slack:'))) yield* this.bind(conversation, choice);
-    const route = yield* this.routeOf(conversation);
-    if (!order && !route?.assignment.startsWith('slack:')) return undefined;
-    if (!route) return yield* Effect.fail(new Error('missing conversation assignment'));
+    if (Option.isSome(maybeChoice) && (order || maybeChoice.value.startsWith('slack:'))) yield* this.bind(conversation, maybeChoice.value);
+    const maybeRoute = yield* this.routeOf(conversation);
+    if (!order && !Option.exists(maybeRoute, (route) => route.assignment.startsWith('slack:'))) return Option.none<string>();
+    if (Option.isNone(maybeRoute)) return yield* Effect.fail(new Error('missing conversation assignment'));
     // Preserve dedicated T3 turns from older releases. Batched deliveries always use this event's own target.
     const dedicated = conversationQueue(conversation);
-    return route.assignment === T3_VARIANT && route.queue !== dedicated ? fallback : dedicated;
+    return Option.some(maybeRoute.value.assignment === T3_VARIANT && !Option.contains(Option.fromNullOr(maybeRoute.value.queue), dedicated) ? fallback : dedicated);
   }
 
   *attach(source: string, event: Pick<SourceEvent, 'key' | 'target' | 'ref'>) {
@@ -254,13 +260,20 @@ export class SqliteDispatch {
       ));
       const observed: Observation[] = [];
       for (const { delivery, key, assignment, dispatched, measured, stalledAt, answered } of unmeasured) {
-        const elapsed = Math.max(0, (answered ?? at) - dispatched);
-        const started = measured === null;
-        const stalled = stalledAt === null && elapsed >= STALL_SECONDS;
-        const finished = answered !== null;
+        const maybeMeasured = Option.fromNullOr(measured);
+        const maybeStalledAt = Option.fromNullOr(stalledAt);
+        const maybeAnswered = Option.fromNullOr(answered);
+        const elapsed = Math.max(0, Option.getOrElse(maybeAnswered, () => at) - dispatched);
+        const started = Option.isNone(maybeMeasured);
+        const stalled = Option.isNone(maybeStalledAt) && elapsed >= STALL_SECONDS;
+        const finished = Option.isSome(maybeAnswered);
         if (started || stalled || finished) {
           yield* database.execute(pipe(
-            Query.update(runs, { measured: measured ?? at, stalled: stalled ? dispatched + STALL_SECONDS : stalledAt, finished_measurement: finished ? at : null }),
+            Query.update(runs, {
+              measured: Option.getOrElse(maybeMeasured, () => at),
+              stalled: stalled ? dispatched + STALL_SECONDS : Option.getOrNull(maybeStalledAt),
+              finished_measurement: Option.getOrNull(finished ? Option.some(at) : Option.none<number>()),
+            }),
             Query.where(Query.and(Query.eq(runs.delivery, delivery), Query.eq(runs.key, key))),
           ));
         }
@@ -271,7 +284,7 @@ export class SqliteDispatch {
   }
 
   *original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError> {
-    const [found] = yield* checked('could not check the original delivery', this.database.execute(pipe(
+    const rows = yield* checked('could not check the original delivery', this.database.execute(pipe(
       Query.select({
         assignment: conv.assignment, session: conv.session, key: run.key, queue: d.target_key, dispatched: sent.dispatched_at, answered: run.answered,
         reminder: Query.exists(pipe(Query.select({ value: m.delivery }), Query.from(m), Query.where(Query.eq(m.delivery, run.delivery)))),
@@ -284,6 +297,6 @@ export class SqliteDispatch {
       Query.innerJoin(d, Query.eq(d.id, run.delivery)), Query.leftJoin(sent, Query.eq(sent.delivery, run.delivery)),
       Query.where(Query.eq(run.delivery, delivery)),
     )));
-    return Option.fromNullishOr(found);
+    return EffectArray.head(rows);
   }
 }

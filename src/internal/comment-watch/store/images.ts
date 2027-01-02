@@ -1,10 +1,10 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { Effect, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { Query, Table } from 'effect-qb';
 import type { Database } from '../../database';
-import { unavailableImages, type ImagePlacement, type ImageReceipt, type ReplyImage } from '../images';
+import { unavailableImages, type HeldImage, type ImagePlacement, type ImageReceipt, type ReplyImage } from '../images';
 import { keyOf } from '../key';
 import type { Refused } from '../source/interface';
 import { WatchStoreError } from './interface';
@@ -21,28 +21,37 @@ const p = Table.alias(posts, 'p');
 const c = Table.alias(comments, 'c');
 const part = Table.alias(replyParts, 'part');
 
+const currentUid = (): Option.Option<number> => Option.map(Option.fromUndefinedOr(process.getuid), (getuid) => getuid.call(process));
+const ownedByCurrentUser = (uid: number): boolean => Option.contains(currentUid(), uid);
+const folderOf = (imagePath: string): Option.Option<string> => EffectArray.head(imagePath.split('/'));
+
 /** The draft directory is private to one reply. Refuse aliases, links and devices before reading any bytes. */
-function read(root: string | undefined, key: string, image: ImagePlacement, remaining: number) {
-  const match = /^([a-zA-Z0-9_-]{1,80})\/([a-zA-Z0-9_-]{1,100})\.(png|jpe?g|webp)$/.exec(image.path);
-  if (!root || !match || !/^[a-f0-9]{24}$/.test(key)) throw invalid();
+function read(maybeRoot: Option.Option<string>, key: string, image: ImagePlacement, remaining: number) {
+  const maybeMatch = Option.fromNullOr(/^([a-zA-Z0-9_-]{1,80})\/([a-zA-Z0-9_-]{1,100})\.(png|jpe?g|webp)$/.exec(image.path));
+  const maybeDraftFolder = Option.flatMap(maybeMatch, (match) => EffectArray.get(match, 1));
+  const maybeExtension = Option.flatMap(maybeMatch, (match) => EffectArray.get(match, 3));
+  if (Option.isNone(maybeRoot) || maybeRoot.value === '' || Option.isNone(maybeDraftFolder) || Option.isNone(maybeExtension) || !/^[a-f0-9]{24}$/.test(key)) throw invalid();
+  const root = maybeRoot.value;
+  const draftFolder = maybeDraftFolder.value;
+  const extension = maybeExtension.value;
   const held = fs.lstatSync(root);
-  if (!held.isDirectory() || held.uid !== process.getuid?.() || (held.mode & 0o022)) throw invalid();
+  if (!held.isDirectory() || !ownedByCurrentUser(held.uid) || (held.mode & 0o022)) throw invalid();
   let folder = fs.realpathSync(root);
-  for (const name of ['images', key, match[1]!]) {
+  for (const name of ['images', key, draftFolder]) {
     folder = path.join(folder, name);
     const info = fs.lstatSync(folder);
-    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022)) throw invalid();
+    if (!info.isDirectory() || !ownedByCurrentUser(info.uid) || (info.mode & 0o022)) throw invalid();
   }
   const file = path.join(folder, path.basename(image.path));
   const before = fs.lstatSync(file);
-  if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.() || before.size <= 0 || before.size > remaining) throw invalid();
+  if (!before.isFile() || before.nlink !== 1 || !ownedByCurrentUser(before.uid) || before.size <= 0 || before.size > remaining) throw invalid();
   const fd = fs.openSync(file, fs.constants.O_NOFOLLOW | fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
     const stat = fs.fstatSync(fd);
     if (stat.ino !== before.ino || stat.dev !== before.dev || stat.size !== before.size || fs.realpathSync(file) !== file) throw invalid();
     const bytes = Buffer.alloc(stat.size);
     if (fs.readSync(fd, bytes, 0, stat.size, 0) !== stat.size) throw invalid();
-    const format = match[3] === 'jpg' ? 'jpeg' : match[3]!;
+    const format = extension === 'jpg' ? 'jpeg' : extension;
     const digest = createHash('sha256').update(bytes).digest('hex');
     return { file, folder, bytes, digest, format };
   } finally { fs.closeSync(fd); }
@@ -59,11 +68,13 @@ export interface TrackedImage {
 
 /** Receipts survive restarts. Only the pending manifest holds local names and alt text. */
 export class SqliteImages {
-  constructor(private readonly database: Database, private readonly root: string | undefined) {}
+  constructor(private readonly database: Database, private readonly root: Option.Option<string>) {}
 
   /** Called inside the same transaction as the post, only for a new draft. */
   *reserve(id: string, key: string, placed: ReadonlyArray<ImagePlacement>) {
-    const folder = placed[0]!.path.split('/')[0]!;
+    const maybeFolder = Option.flatMap(EffectArray.head(placed), (first) => folderOf(first.path));
+    if (Option.isNone(maybeFolder)) return yield* Effect.fail(invalid());
+    const folder = maybeFolder.value;
     const owner = keyOf({ of: key, id: folder.toLowerCase() });
     const used = yield* this.database.execute(pipe(
       Query.select({ id: i.id }), Query.from(i), Query.innerJoin(post, Query.eq(post.id, i.id)), Query.where(Query.and(Query.eq(i.folder, owner), ACTIVE_POST)), Query.limit(1),
@@ -73,7 +84,7 @@ export class SqliteImages {
       try: () => {
         let remaining = limit;
         return placed.map((image) => {
-          if (image.path.split('/')[0] !== folder) throw invalid();
+          if (!Option.contains(folderOf(image.path), folder)) throw invalid();
           const file = read(this.root, key, image, remaining);
           remaining -= file.bytes.length;
           return { ...image, digest: file.digest };
@@ -85,10 +96,10 @@ export class SqliteImages {
   }
 
   private *pending(id: string) {
-    const [row] = yield* checked(this.database.execute(pipe(
+    const rows = yield* checked(this.database.execute(pipe(
       Query.select({ pending: i.pending }), Query.from(i), Query.where(Query.and(Query.eq(i.id, id), Query.isNotNull(i.pending))),
     )));
-    return row?.pending ?? [];
+    return Option.getOrElse(Option.flatMap(EffectArray.head(rows), (row) => Option.fromNullOr(row.pending)), () => []);
   }
 
   *load(id: string, key: string): Effect.fn.Return<ReplyImage[], Refused | WatchStoreError> {
@@ -107,11 +118,11 @@ export class SqliteImages {
 
   *receipt(id: string, slot: number, image: ReplyImage): Effect.fn.Return<ImageReceipt<WatchStoreError>, WatchStoreError> {
     const { database } = this;
-    const [kept] = yield* checked(database.execute(pipe(
+    const kept = yield* checked(database.execute(pipe(
       Query.select({ remote: u.remote }), Query.from(u), Query.where(Query.and(Query.eq(u.id, id), Query.eq(u.slot, slot))),
     )));
     return {
-      previous: kept?.remote ?? null,
+      previous: Option.getOrNull(Option.map(EffectArray.head(kept), (row) => row.remote)),
       *save(remote) {
         yield* checked(database.execute(pipe(
           Query.insert(uploads, { id, slot, remote, name: image.name, digest: image.digest }), Query.onConflict(['id', 'slot'], { update: { remote } }),
@@ -158,7 +169,7 @@ export class SqliteImages {
           if (!(e instanceof Error && 'code' in e && e.code === 'ENOENT')) complete = false;
         }
       }
-      if (complete) yield* checked(this.database.execute(pipe(Query.update(images, { pending: null }), Query.where(Query.eq(images.id, id)))));
+      if (complete) yield* checked(this.database.execute(pipe(Query.update(images, { pending: Option.getOrNull(Option.none<ReadonlyArray<HeldImage>>()) }), Query.where(Query.eq(images.id, id)))));
     }
   }
 }

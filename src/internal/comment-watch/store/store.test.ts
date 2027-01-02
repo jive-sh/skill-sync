@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test';
 import type { Database } from 'bun:sqlite';
 import { Effect, Metric, Option, Result } from 'effect';
-import type { IHeld } from '../held';
+import { heldFolderOption, heldIn, type IHeld } from '../held';
+import { unansweredOrders } from '../intake';
 import { keyOf, targetKey } from '../key';
 import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
 import type { Listing, ReminderEvent, SettleSignal, SourceEvent, Target } from '../source/interface';
@@ -10,6 +11,7 @@ import type { Worker, WorkerReport } from '../worker';
 import { titleKey } from '../title';
 import type { NamedPlace } from '../watching';
 import { beforeMigrations, emptyDatabase, openStore, upgrade } from '../fakes/opened-store.test';
+import { decidedPlan } from './decided-plan';
 import type { SqliteCommentStore } from './impl';
 import { WatchStoreError } from './interface';
 
@@ -1378,4 +1380,37 @@ test('a posted answer does not hide a separate plan still awaiting correction', 
   expect(Option.getOrThrow(run(() => store.untold(prompt.target))).message).toContain('Correct the plan');
   run(() => store.addPost({ key: 'a', purpose: 'reply', text: '🤖: **Plan**\n- I will change the title.', at: 1503 }));
   expect(run(() => store.cancelObsoleteReminder({ id: prompt.delivery, now: 1504, sources: [source] }))).toBeTrue();
+});
+
+test('heldFolderOption, unansweredOrders, and decidedPlan handle present and absent values cleanly', () => {
+  const { held, store } = setUp();
+  expect(heldFolderOption(held)).toEqual(Option.none());
+  expect(heldFolderOption(heldIn('/tmp/comment-watch-held'))).toEqual(Option.some('/tmp/comment-watch-held'));
+
+  const posts = [
+    { post: 'p1', role: 'order' as const, text: '@clanker old request', reactions: [] },
+    { post: 'p2', role: 'agent' as const, text: '🤖: - Answered.', reactions: [] },
+    { post: 'p3', role: 'order' as const, text: '@clanker follow-up question', reactions: [] },
+    { post: 'p4', role: 'agent' as const, text: '🤖: 👀', reactions: [] },
+    { post: 'p5', role: 'order' as const, text: '@clanker APPROVED', reactions: [] },
+    { post: 'p6', role: 'order' as const, text: '@clanker second follow-up', reactions: [] },
+  ];
+  expect([...unansweredOrders(posts, 'clanker')].sort()).toEqual(['p3', 'p6']);
+  expect(posts.map((p) => p.post)).toEqual(['p1', 'p2', 'p3', 'p4', 'p5', 'p6']);
+
+  expect(decidedPlan({ source: 'discord', ref: JSON.stringify({ channel: 'c', message: 'm' }) }))
+    .toEqual(Option.some(JSON.stringify({ channel: 'c', message: 'm' })));
+  expect(decidedPlan({ source: 'slack', ref: JSON.stringify({ team: 't', channel: 'c', message: 'm' }) }))
+    .toEqual(Option.some(JSON.stringify({ team: 't', channel: 'c', plan: 'm' })));
+  expect(decidedPlan({ source: 'slack', ref: JSON.stringify({ team: 't', channel: 'c', message: 'm', plan: 'p' }) }))
+    .toEqual(Option.some(JSON.stringify({ team: 't', channel: 'c', plan: 'p' })));
+  expect(decidedPlan({ source: 'slack', ref: JSON.stringify({ team: 't', channel: 'c' }) })).toEqual(Option.none());
+  expect(decidedPlan({ source: 'github', ref: JSON.stringify({ channel: 'c', message: 'm' }) })).toEqual(Option.none());
+
+  expect(run(() => store.settlements.isResolvedSince('missing'))).toBe(false);
+  expect(run(() => store.settlements.nextResume(0))).toEqual(Option.none());
+  expect(run(() => store.settlements.noticeOf({ key: 'missing', notice: 'resolving' }))).toEqual({
+    maybeTried: Option.none(), maybePosted: Option.none(), maybeRefused: Option.none(),
+  });
+  expect(Result.isFailure(Effect.runSync(Effect.result(Effect.gen(() => store.images.reserve('post-id', '0123456789abcdef01234567', [])))))).toBe(true);
 });

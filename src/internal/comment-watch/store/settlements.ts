@@ -1,4 +1,4 @@
-import { Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { Function, Query, Table } from 'effect-qb';
 import { databaseFailure, type Database } from '../../database';
 import { resolveSignalKey } from '../settlement';
@@ -67,11 +67,12 @@ export class SqliteSettlements implements ISettlements {
   }
 
   *isResolvedSince(key: string): Effect.fn.Return<boolean, WatchStoreError> {
-    const [found] = yield* attempt(this.database.execute(pipe(
+    const maybeFound = EffectArray.head(yield* attempt(this.database.execute(pipe(
       Query.select({ source: e.source, discussion: e.conversation, at: c.found_at }), Query.from(e), Query.innerJoin(c, Query.eq(c.key, e.key)),
       Query.where(Query.eq(e.key, key)),
-    )));
-    if (found === undefined) return false;
+    ))));
+    if (Option.isNone(maybeFound)) return false;
+    const found = maybeFound.value;
     const resolved = yield* attempt(this.database.execute(pipe(
       Query.select({ key: s.key }), Query.from(s),
       Query.where(Query.and(Query.eq(s.key, resolveSignalKey(found)), SETTLING, Query.gte(s.found_at, found.at))), Query.limit(1),
@@ -89,7 +90,9 @@ export class SqliteSettlements implements ISettlements {
 
   *settleStillOpen({ source, discussion, ref }: Parameters<ISettlements['settleStillOpen']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
     const queued = yield* attempt(this.database.execute(pipe(
-      Query.update(signals, { ref, finished_at: null, outcome: null, resume_at: null }),
+      Query.update(signals, {
+        ref, finished_at: Option.getOrNull(Option.none<number>()), outcome: Option.getOrNull(Option.none<string>()), resume_at: Option.getOrNull(Option.none<number>()),
+      }),
       Query.where(Query.and(
         Query.eq(signals.source, source), Query.eq(signals.discussion, discussion), Query.eq(signals.settled, true), Query.isNotNull(signals.finished_at),
       )),
@@ -100,7 +103,9 @@ export class SqliteSettlements implements ISettlements {
 
   *reopen({ source, discussion, request, at }: Parameters<ISettlements['reopen']>[0]): Effect.fn.Return<void, WatchStoreError> {
     yield* attempt(this.database.execute(pipe(
-      Query.update(signals, { settled: false, finished_at: at, outcome: 'a later request opened the discussion again', resume_at: null, reopened_by: request }),
+      Query.update(signals, {
+        settled: false, finished_at: at, outcome: 'a later request opened the discussion again', resume_at: Option.getOrNull(Option.none<number>()), reopened_by: request,
+      }),
       Query.where(Query.and(
         Query.eq(signals.source, source), Query.eq(signals.discussion, discussion), Query.or(Query.eq(signals.settled, true), Query.isNull(signals.finished_at)),
       )),
@@ -115,29 +120,27 @@ export class SqliteSettlements implements ISettlements {
   }
 
   *nextResume(now: number): Effect.fn.Return<Option.Option<number>, WatchStoreError> {
-    const [next] = yield* attempt(this.database.execute(pipe(
+    const rows = yield* attempt(this.database.execute(pipe(
       Query.select({ at: s.resume_at }), Query.from(s), Query.where(Query.and(Query.isNull(s.finished_at), Query.gt(s.resume_at, now))),
       Query.orderBy(s.resume_at), Query.limit(1),
     )));
-    return Option.fromNullishOr(next?.at);
+    return Option.flatMap(EffectArray.head(rows), (next) => Option.fromNullOr(next.at));
   }
 
   *get(key: string, now = Number.MAX_SAFE_INTEGER): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError> {
-    const [found] = yield* attempt(this.database.execute(pipe(
+    const rows = yield* attempt(this.database.execute(pipe(
       Query.select({
         key: s.key, source: s.source, discussion: s.discussion, conversation: s.conversation, ref: s.ref, target: s.target, url: s.url, said: s.said, outcome: s.outcome,
       }),
       Query.from(s), Query.where(Query.and(Query.eq(s.key, key), Query.isNull(s.finished_at), due(now))),
     )));
-    if (found === undefined) return Option.none();
     // An unfinished signal has an outcome only once `advance` confirmed a change of its source's.
-    const { outcome, ...signal } = found;
-    return Option.some({ ...signal, begun: outcome !== null });
+    return Option.map(EffectArray.head(rows), ({ outcome, ...signal }) => ({ ...signal, begun: Option.isSome(Option.fromNullOr(outcome)) }));
   }
 
   *noticeOf({ key, notice }: Parameters<ISettlements['noticeOf']>[0]): Effect.fn.Return<KeptNotice, WatchStoreError> {
     // That a discussion is being resolved is said once in it, until a request opens it again: a post made for another of its signals counts.
-    const [row] = yield* attempt(this.database.execute(pipe(
+    const rows = yield* attempt(this.database.execute(pipe(
       Query.select({ thereBefore: n.there_before, triedAt: n.tried_at, post: n.post, url: n.url, refused: n.refused }),
       Query.from(n), Query.innerJoin(s, Query.eq(s.key, n.signal)), Query.innerJoin(own, Query.eq(own.key, key)),
       Query.where(Query.and(Query.eq(n.notice, notice), Query.or(
@@ -146,13 +149,14 @@ export class SqliteSettlements implements ISettlements {
       ))),
       Query.orderBy(Query.isNull(n.post)), Query.orderBy(Query.neq(n.signal, own.key)), Query.limit(1),
     )));
-    if (row === undefined) return { maybeTried: Option.none(), maybePosted: Option.none(), maybeRefused: Option.none() };
-    const { thereBefore, triedAt, post, url, refused } = row;
-    return {
-      maybeTried: triedAt === null || thereBefore === null ? Option.none() : Option.some({ thereBefore, at: triedAt }),
-      maybePosted: post === null || url === null ? Option.none() : Option.some({ post, url }),
-      maybeRefused: Option.fromNullishOr(refused),
-    };
+    return Option.match(EffectArray.head(rows), {
+      onNone: () => ({ maybeTried: Option.none(), maybePosted: Option.none(), maybeRefused: Option.none() }),
+      onSome: ({ thereBefore, triedAt, post, url, refused }) => ({
+        maybeTried: Option.all({ thereBefore: Option.fromNullOr(thereBefore), at: Option.fromNullOr(triedAt) }),
+        maybePosted: Option.all({ post: Option.fromNullOr(post), url: Option.fromNullOr(url) }),
+        maybeRefused: Option.fromNullOr(refused),
+      }),
+    });
   }
 
   *recordNoticeTried({ key, notice, thereBefore, at }: Parameters<ISettlements['recordNoticeTried']>[0]): Effect.fn.Return<void, WatchStoreError> {
@@ -164,7 +168,9 @@ export class SqliteSettlements implements ISettlements {
 
   *recordNoticeNotPosted({ key, notice }: Parameters<ISettlements['recordNoticeNotPosted']>[0]): Effect.fn.Return<void, WatchStoreError> {
     yield* attempt(this.database.execute(pipe(
-      Query.update(settlementNotices, { there_before: null, tried_at: null }),
+      Query.update(settlementNotices, {
+        there_before: Option.getOrNull(Option.none<ReadonlyArray<string>>()), tried_at: Option.getOrNull(Option.none<number>()),
+      }),
       Query.where(Query.and(Query.eq(settlementNotices.signal, key), Query.eq(settlementNotices.notice, notice), Query.isNull(settlementNotices.post))),
     )));
   }
@@ -182,7 +188,7 @@ export class SqliteSettlements implements ISettlements {
   }
 
   *leftOpenWith(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
-    const [found] = yield* attempt(this.database.execute(pipe(
+    const rows = yield* attempt(this.database.execute(pipe(
       Query.select({ outcome: s.outcome }), Query.from(s),
       Query.innerJoin(n, Query.and(Query.eq(n.signal, s.key), Query.eq(n.notice, 'missing permission'))),
       Query.innerJoin(own, Query.eq(own.key, signal.key)),
@@ -191,12 +197,12 @@ export class SqliteSettlements implements ISettlements {
       )),
       Query.orderBy(s.finished_at, 'desc'), Query.limit(1),
     )));
-    return Option.fromNullishOr(found?.outcome);
+    return Option.flatMap(EffectArray.head(rows), (found) => Option.fromNullOr(found.outcome));
   }
 
   *settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
     // Another signal settled it, or has begun to: a signal settles nothing beside it.
-    const [found] = yield* attempt(this.database.execute(pipe(
+    const rows = yield* attempt(this.database.execute(pipe(
       Query.select({ outcome: Function.coalesce(s.outcome, 'it is being settled again') }), Query.from(s),
       Query.where(Query.and(
         Query.eq(s.source, signal.source), Query.eq(s.discussion, signal.discussion), Query.neq(s.key, signal.key),
@@ -204,12 +210,12 @@ export class SqliteSettlements implements ISettlements {
       )),
       Query.limit(1),
     )));
-    return Option.fromNullishOr(found?.outcome);
+    return Option.flatMap(EffectArray.head(rows), (found) => Option.fromNullOr(found.outcome));
   }
 
   *advance({ signal, ref, outcome, resumeAt }: Parameters<ISettlements['advance']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
     const advanced = yield* attempt(this.database.execute(pipe(
-      Query.update(signals, { ref, outcome, resume_at: resumeAt ?? null }),
+      Query.update(signals, { ref, outcome, resume_at: Option.getOrNull(Option.fromUndefinedOr(resumeAt)) }),
       Query.where(Query.and(Query.eq(signals.key, signal.key), Query.eq(signals.ref, signal.ref), Query.isNull(signals.finished_at))),
       Query.returning({ key: signals.key }),
     )));

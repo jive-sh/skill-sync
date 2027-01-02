@@ -1,10 +1,10 @@
-import { Effect, Option, pipe, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe, Schema } from 'effect';
 import { Function, Query, Table } from 'effect-qb';
 import type { Database } from '../../database';
 import { harnessReportReminder } from '../approval-reminders';
 import { T3_VARIANT, type Assignment, type IDispatchExperiment } from '../dispatch/experiment';
 import { DispatchMetrics } from '../dispatch/metrics';
-import type { IHeld } from '../held';
+import { heldFolderOption, type IHeld } from '../held';
 import { keyOf, replyId, targetKey } from '../key';
 import { reminderMessage } from '../message';
 import { blocked, checkIn, checkInHours, checkInWithoutUpdate, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
@@ -15,7 +15,7 @@ import { titleLengthFailure } from '../style';
 import type { Delivery } from '../t3';
 import { overlongTitle } from '../title';
 import { afterFailure, afterRead, asSet, type KeptPlace } from '../watching';
-import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, runOrdinal, type WorkerReport } from '../worker';
+import { AT_WORK, confirmsAssignment, isWorkerSource, progressRequestMessage, recoveryMessage, runOrdinal, type Worker, type WorkerReport } from '../worker';
 import { replyDurations, threeLinesOf, type ReplyTimeline } from '../workflow/reply-timing';
 import { attempt, onDisk } from './attempt';
 import { decidedPlan } from './decided-plan';
@@ -42,9 +42,9 @@ import { SqliteThreadTitles } from './titles';
 const REPLY_KINDS = { answer: 'an answer', plan: 'a plan', addendum: 'an addendum' } as const;
 type ReplyKind = keyof typeof REPLY_KINDS;
 
-/** Why different words are not posted where the comment already has a reply of their kind (`null`: any reply), naming that reply. */
-const alreadyHas = (input: { readonly kind: ReplyKind | null; readonly url: string | null }): string =>
-  `this comment already has ${input.kind === null ? 'a reply' : REPLY_KINDS[input.kind]} ${input.url === null ? 'waiting to be posted' : `at ${input.url}`}`;
+/** Why different words are not posted where the comment already has a reply of their kind (`Option.none()`: any reply), naming that reply. */
+const alreadyHas = (input: { readonly kind: Option.Option<ReplyKind>; readonly url: Option.Option<string> }): string =>
+  `this comment already has ${Option.match(input.kind, { onNone: () => 'a reply', onSome: (kind) => REPLY_KINDS[kind] })} ${Option.match(input.url, { onNone: () => 'waiting to be posted', onSome: (url) => `at ${url}` })}`;
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SourceEvent));
 
@@ -165,21 +165,21 @@ const WAITING_POSTS = pipe(
 /** What a post is, and for an update on an approved plan's work, which one. */
 interface PostSort {
   readonly purpose: Purpose | 'edit';
-  readonly update: UpdateKind | null;
+  readonly update: Option.Option<UpdateKind>;
 }
 
 /**
  * What a post is where its words are the watch's own: the start message, or a check-in for a parent that gave no update.
  * Check style never judges them and no timing footer follows them. None where its words are an agent's.
  */
-const fixedPost = ({ purpose, update }: PostSort): string | null => {
-  if (purpose === 'acknowledgement') return 'fixed start message';
-  if (purpose === 'delay') return 'missing reply notice';
-  if (purpose === 'settled') return 'fixed reply in a settled discussion';
-  return update === 'no update' ? 'fixed check-in for a parent that gave no update' : null;
+const fixedPost = ({ purpose, update }: PostSort): Option.Option<string> => {
+  if (purpose === 'acknowledgement') return Option.some('fixed start message');
+  if (purpose === 'delay') return Option.some('missing reply notice');
+  if (purpose === 'settled') return Option.some('fixed reply in a settled discussion');
+  return Option.contains(update, 'no update') ? Option.some('fixed check-in for a parent that gave no update') : Option.none();
 };
 /** Whether a post is an agent's words, which carry the timing footer as any reply does: a reply, or an update its parent reported. */
-const isTimed = (sort: PostSort): boolean => sort.purpose === 'reply' || (sort.purpose === 'progress' && fixedPost(sort) === null);
+const isTimed = (sort: PostSort): boolean => sort.purpose === 'reply' || (sort.purpose === 'progress' && Option.isNone(fixedPost(sort)));
 
 /** What an update is kept as: the same words for what it covers, the hour's request or the ended run, are the same post. */
 const updateId = (input: { readonly covers: string; readonly text: string }) => keyOf({ of: input.covers, id: `update\n${input.text}` });
@@ -189,7 +189,7 @@ const updateId = (input: { readonly covers: string; readonly text: string }) => 
  * the worker run that ended; the same words given already, their post; or nothing, and why.
  */
 type UpdateAnswer =
-  | { readonly kind: 'answers'; readonly update: UpdateKind; readonly covers: string; readonly request: ProgressRequest | null; readonly id: string; readonly text: string }
+  | { readonly kind: 'answers'; readonly update: UpdateKind; readonly covers: string; readonly request: Option.Option<ProgressRequest>; readonly id: string; readonly text: string }
   | { readonly kind: 'answered'; readonly id: string }
   | { readonly kind: 'refused'; readonly why: string };
 const recoveryId = (key: string, failed: string) => keyOf({ of: key, id: failed });
@@ -205,23 +205,30 @@ type KeptPost = Omit<Parameters<ICommentStore['addPost']>[0], 'purpose'> & { rea
 const draftedByHarness = ({ event, assignment }: Pick<ThreadRequest, 'event' | 'assignment'>): boolean =>
   assignment.startsWith('slack:') || (assignment !== T3_VARIANT && isOrderKind(event.kind));
 
+const afterWithdrawal = (at: Option.Option<number>, withdrawn: number): boolean =>
+  Option.match(at, { onNone: () => true, onSome: (time) => time > withdrawn });
+
 /** What became of a request's delivery; none where it still waits to be sent, or its withdrawal leaves nothing to ask for. */
 const handedOver = ({ kind, toldAt, sentAt, withdrawnAt, whole, routed }: {
-  readonly kind: KnownEvent['kind']; readonly toldAt: number | null; readonly sentAt: number | null;
-  readonly withdrawnAt: number | null; readonly whole: boolean | null; readonly routed: boolean;
-}): ThreadRequest['handedOver'] | null => {
-  if (withdrawnAt === null) return toldAt === null ? null : 'told';
+  readonly kind: KnownEvent['kind']; readonly toldAt: Option.Option<number>; readonly sentAt: Option.Option<number>;
+  readonly withdrawnAt: Option.Option<number>; readonly whole: Option.Option<boolean>; readonly routed: boolean;
+}): Option.Option<ThreadRequest['handedOver']> => {
+  if (Option.isNone(withdrawnAt)) return Option.isNone(toldAt) ? Option.none() : Option.some('told');
+  const withdrawn = withdrawnAt.value;
   // No agent has seen it.
-  if ((toldAt === null || toldAt > withdrawnAt) && (sentAt === null || sentAt > withdrawnAt)) return 'never sent';
-  return kind === 'plan approved' && whole === true && toldAt !== null && withdrawnAt > toldAt && !routed ? 'withdrawn' : null;
+  if (afterWithdrawal(toldAt, withdrawn) && afterWithdrawal(sentAt, withdrawn)) return Option.some('never sent');
+  return kind === 'plan approved' && Option.contains(whole, true) && Option.exists(toldAt, (at) => withdrawn > at) && !routed
+    ? Option.some('withdrawn') : Option.none();
 };
 
 interface ReminderEvent { readonly event: KnownEvent; readonly legacy: boolean }
 const REMINDER_EVENTS = pipe(Query.select({ event: EVENT, legacy: LEGACY_COMMENT }), Query.from(c));
-const acceptsReminder = (watched: ReminderSources, { event, legacy }: ReminderEvent) => {
-  const source = watched.find((one) => one.id === event.source);
-  return source !== undefined && source.acceptsReminder?.({ ...event, legacyComment: legacy }) !== false;
-};
+const acceptsReminder = (watched: ReminderSources, { event, legacy }: ReminderEvent) =>
+  Option.exists(EffectArray.findFirst(watched, (one) => one.id === event.source), (source) =>
+    Option.match(Option.fromUndefinedOr(source.acceptsReminder), {
+      onNone: () => true,
+      onSome: (check) => check.call(source, { ...event, legacyComment: legacy }) !== false,
+    }));
 
 /** The watch's tables in one SQLite database, and the words of what waits in files. Opened by `openCommentStore`. */
 export class SqliteCommentStore implements ICommentStore {
@@ -234,7 +241,7 @@ export class SqliteCommentStore implements ICommentStore {
   readonly progress: SqliteProgress;
 
   constructor(private readonly database: Database, private readonly held: IHeld, experiment: IDispatchExperiment) {
-    this.images = new SqliteImages(database, held.folder);
+    this.images = new SqliteImages(database, heldFolderOption(held));
     this.dispatch = new SqliteDispatch(database, experiment);
     this.settlements = new SqliteSettlements(database);
     this.titles = new SqliteThreadTitles(database);
@@ -251,19 +258,21 @@ export class SqliteCommentStore implements ICommentStore {
     })));
     yield* attempt('release superseded drafts', Effect.gen({ self: this }, function* () {
       for (const delivery of retired) yield* onDisk(() => this.held.remove(heldMessage(delivery)));
-      yield* this.forgetSuperseded(null);
+      yield* this.forgetSuperseded(Option.none());
     }));
   }
 
   /** Only after commit: a rollback can leave the old draft current. Startup covers a crash between commit and removal. */
-  private *forgetSuperseded(key: string | null) {
-    const obsolete = key === null ? yield* this.database.execute(OBSOLETE_DRAFTS) : yield* this.database.execute(pipe(OBSOLETE_DRAFTS, Query.where(Query.eq(p.key, key))));
+  private *forgetSuperseded(maybeKey: Option.Option<string>) {
+    const obsolete = Option.isNone(maybeKey)
+      ? yield* this.database.execute(OBSOLETE_DRAFTS)
+      : yield* this.database.execute(pipe(OBSOLETE_DRAFTS, Query.where(Query.eq(p.key, maybeKey.value))));
     for (const { id } of obsolete) yield* onDisk(() => this.held.remove(heldPost(id)));
   }
 
   *cursorOf(source: string): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
-    const [row] = yield* attempt('read a cursor', this.database.execute(pipe(Query.select({ cursor: sources.cursor }), Query.from(sources), Query.where(Query.eq(sources.source, source)))));
-    return Option.fromNullishOr(row?.cursor);
+    const rows = yield* attempt('read a cursor', this.database.execute(pipe(Query.select({ cursor: sources.cursor }), Query.from(sources), Query.where(Query.eq(sources.source, source)))));
+    return Option.flatMap(EffectArray.head(rows), (row) => Option.fromNullOr(row.cursor));
   }
 
   *known(key: string): Effect.fn.Return<boolean, WatchStoreError> {
@@ -275,11 +284,11 @@ export class SqliteCommentStore implements ICommentStore {
     // A Docs eyes reply can succeed before the daemon sees the response. Wait out the same visibility
     // window across a restart, then check the current thread again before a second attempt.
     return yield* attempt('claim a receipt', this.database.transaction(Effect.gen({ self: this }, function* () {
-      const [tried] = yield* this.database.execute(pipe(
+      const tried = yield* this.database.execute(pipe(
         Query.select({ retryAt: receiptAttempts.retry_at }), Query.from(receiptAttempts),
         Query.where(Query.and(Query.eq(receiptAttempts.source, source), Query.eq(receiptAttempts.thread, thread))),
       ));
-      if (tried !== undefined && tried.retryAt > at) return false;
+      if (Option.exists(EffectArray.head(tried), (row) => row.retryAt > at)) return false;
       const retry_at = at + windowMs / 1000;
       yield* this.database.execute(pipe(Query.insert(receiptAttempts, { source, thread, retry_at }), Query.onConflict(['source', 'thread'], { update: { retry_at } })));
       return true;
@@ -306,6 +315,8 @@ export class SqliteCommentStore implements ICommentStore {
 
   *take(input: Parameters<ICommentStore['take']>[0]): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
     const { source, listing, classify, tag, at, pickup } = input;
+    const maybePickup = Option.fromUndefinedOr(pickup);
+    const maybeTag = Option.fromUndefinedOr(tag);
     const choices = yield* this.dispatch.choices(source, listing);
     const receipts = new Map<string, CommentRead>();
     const result = yield* attempt('take a listing', this.database.transaction(Effect.gen({ self: this }, function* () {
@@ -321,29 +332,36 @@ export class SqliteCommentStore implements ICommentStore {
         // Written before its row is committed: a row without its words could not be delivered.
         if (kept === 'queued') yield* onDisk(() => this.held.write({ name: heldEvent(event.key), text: JSON.stringify(event) }));
         const fallback = targetKey(event.target);
-        const queue = kept === 'queued' ? yield* this.dispatch.assign(source, event, choices, fallback) : undefined;
+        const maybeQueue = kept === 'queued' ? yield* this.dispatch.assign(source, event, choices, fallback) : Option.none<string>();
         yield* this.database.execute(Query.insert(comments, {
-          key: event.key, source, found: kept, kind: event.kind, post: event.post, target_key: queue ?? fallback, target: event.target, ref: event.ref, url: event.url,
+          key: event.key, source, found: kept, kind: event.kind, post: event.post, target_key: Option.getOrElse(maybeQueue, () => fallback), target: event.target, ref: event.ref, url: event.url,
           opening: event.opening, acknowledgement_line: event.acknowledgementLine, found_at: at,
         }));
         if (kept === 'queued') {
-          if (queue !== undefined) yield* this.dispatch.attach(source, event);
+          if (Option.isSome(maybeQueue)) yield* this.dispatch.attach(source, event);
           taken.push(event.key);
-          if (pickup && isOrderKind(event.kind) && event.kind !== 'reaction') {
+          if (Option.isSome(maybePickup) && isOrderKind(event.kind) && event.kind !== 'reaction') {
+            const foundPickup = maybePickup.value;
             yield* this.database.execute(pipe(
-              Query.insert(discovery, { key: event.key, platform: pickup.platform, fallback: pickup.fallback || pickup.key !== event.key }), Query.onConflict('key', {}),
+              Query.insert(discovery, {
+                key: event.key, platform: foundPickup.platform,
+                fallback: foundPickup.fallback || !Option.contains(Option.fromUndefinedOr(foundPickup.key), event.key),
+              }),
+              Query.onConflict('key', {}),
             ));
-            const [early] = yield* this.database.execute(pipe(
+            const maybeEarly = EffectArray.head(yield* this.database.execute(pipe(
               Query.select({ messageAt: earlyReads.message_at, eyesAt: earlyReads.eyes_at }), Query.from(earlyReads), Query.where(Query.eq(earlyReads.key, event.key)),
-            ));
-            if (early !== undefined) {
-              const receipt = { key: event.key, ...early };
+            )));
+            if (Option.isSome(maybeEarly)) {
+              const receipt = { key: event.key, ...maybeEarly.value };
               yield* this.keepRead(receipt);
               receipts.set(event.key, receipt);
             }
           }
-          if (event.conversationTitle !== undefined) yield* this.titles.capture({ key: event.key, source, title: event.conversationTitle });
-          if (event.discordPlan !== undefined) yield* this.database.execute(Query.insert(pendingPlans, { key: event.key, plan_url: event.discordPlan }));
+          const maybeConversationTitle = Option.fromUndefinedOr(event.conversationTitle);
+          if (Option.isSome(maybeConversationTitle)) yield* this.titles.capture({ key: event.key, source, title: maybeConversationTitle.value });
+          const maybeDiscordPlan = Option.fromUndefinedOr(event.discordPlan);
+          if (Option.isSome(maybeDiscordPlan)) yield* this.database.execute(Query.insert(pendingPlans, { key: event.key, plan_url: maybeDiscordPlan.value }));
           yield* this.settlements.place({ key: event.key, source, conversation: listed.conversation });
           yield* this.feedback.capture({ event, at });
         }
@@ -351,30 +369,34 @@ export class SqliteCommentStore implements ICommentStore {
           // The watch answers it itself, and where that reply opens its discussion again, the next listing shows it open and it is settled again.
           // Explicit feedback still reaches skill refinement; there is no plan left to refine.
           yield* this.settlements.place({ key: event.key, source, conversation: listed.conversation });
-          yield* this.keepSettledReply({ event, tag: tag ?? '', at });
+          yield* this.keepSettledReply({ event, tag: Option.getOrElse(maybeTag, () => ''), at });
           yield* this.feedback.capture({ event, at, explicitOnly: true });
         }
       }
-      if (pickup?.id) {
+      const maybePickupId = Option.filter(Option.flatMap(maybePickup, (one) => Option.fromUndefinedOr(one.id)), (id) => id.length > 0);
+      if (Option.isSome(maybePickupId)) {
         // A focused read can observe a later post while its neighbours are still hidden. Only a
         // complete scheduled listing owns the polling cursor, including sweep and reaction state.
-        yield* this.database.execute(pipe(Query.insert(notices, { id: pickup.id, processed: at }), Query.onConflict('id', {})));
+        yield* this.database.execute(pipe(Query.insert(notices, { id: maybePickupId.value, processed: at }), Query.onConflict('id', {})));
       } else {
         const { places } = yield* this.kept(source);
-        const watched = listing.watched.map((read) => afterRead({ kept: places.find((one) => one.id === read.id) ?? null, read, at }));
+        const watched = listing.watched.map((read) => afterRead({ kept: Option.getOrNull(EffectArray.findFirst(places, (one) => one.id === read.id)), read, at }));
         const moved = { cursor: listing.cursor, read_at: at, watched };
         yield* this.database.execute(pipe(
-          Query.insert(sources, { source, ...moved }), Query.onConflict('source', { update: { ...moved, failing_since: null, failure: null } }),
+          Query.insert(sources, { source, ...moved }),
+          Query.onConflict('source', {
+            update: { ...moved, failing_since: Option.getOrNull(Option.none<number>()), failure: Option.getOrNull(Option.none<string>()) },
+          }),
         ));
       }
       return taken;
     })));
     yield* attempt('measure when the comments were read', Effect.gen({ self: this }, function* () {
       for (const key of result) {
-        const origin = yield* this.originOf(key);
-        if (origin?.fallback) yield* this.metrics.observeFallback(origin.platform);
-        const receipt = receipts.get(key);
-        if (receipt) yield* this.observeRead(receipt);
+        const maybeOrigin = yield* this.originOf(key);
+        if (Option.isSome(maybeOrigin) && maybeOrigin.value.fallback) yield* this.metrics.observeFallback(maybeOrigin.value.platform);
+        const maybeReceipt = Option.fromUndefinedOr(receipts.get(key));
+        if (Option.isSome(maybeReceipt)) yield* this.observeRead(maybeReceipt.value);
       }
     }));
     return result;
@@ -410,24 +432,34 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   private *observeRead({ key, messageAt, eyesAt }: CommentRead) {
-    const origin = yield* this.originOf(key);
-    if (origin === null) return;
+    const maybeOrigin = yield* this.originOf(key);
+    if (Option.isNone(maybeOrigin)) return;
+    const origin = maybeOrigin.value;
     const readings = yield* this.database.execute(pipe(
       Query.select({ messageAt: r.message_at, eyesAt: r.eyes_at }), Query.from(r), Query.innerJoin(found, Query.eq(found.key, r.key)), Query.where(Query.eq(found.platform, origin.platform)),
     ));
     const seconds = readings.map((read) => read.eyesAt - read.messageAt).toSorted((one, another) => one - another);
-    const median = (seconds[Math.floor((seconds.length - 1) / 2)]! + seconds[Math.floor(seconds.length / 2)]!) / 2;
-    yield* this.metrics.observeRead({ ...origin, seconds: eyesAt - messageAt, median, slowest: seconds.at(-1)! });
+    const maybeStats = Option.all({
+      low: EffectArray.get(seconds, Math.floor((seconds.length - 1) / 2)),
+      high: EffectArray.get(seconds, Math.floor(seconds.length / 2)),
+      slowest: EffectArray.last(seconds),
+    });
+    if (Option.isNone(maybeStats)) return;
+    const { low, high, slowest } = maybeStats.value;
+    yield* this.metrics.observeRead({ ...origin, seconds: eyesAt - messageAt, median: (low + high) / 2, slowest });
   }
 
   /** How a comment was found, and what answers its conversation; none where it was not measured. */
   private *originOf(key: string) {
-    const [origin] = yield* this.database.execute(pipe(
+    const rows = yield* this.database.execute(pipe(
       Query.select({ platform: found.platform, fallback: found.fallback, assignment: conv.assignment }),
       Query.from(found), Query.leftJoin(route, Query.eq(route.key, found.key)), Query.leftJoin(conv, Query.eq(conv.conversation, route.conversation)),
       Query.where(Query.eq(found.key, key)),
     ));
-    return origin === undefined ? null : { ...origin, assignment: origin.assignment ?? T3_VARIANT };
+    return Option.map(EffectArray.head(rows), (origin) => {
+      const assignment: Assignment = Option.getOrElse(Option.fromNullOr(origin.assignment), () => T3_VARIANT);
+      return { ...origin, assignment };
+    });
   }
 
   *recordDispatch({ id, at, exclusive }: Parameters<ICommentStore['recordDispatch']>[0]): Effect.fn.Return<void, WatchStoreError> {
@@ -455,8 +487,12 @@ export class SqliteCommentStore implements ICommentStore {
       return { frozen, timing: yield* this.frozenTiming(id) };
     })));
     // The dispatch experiment measures replies: an update on a plan's work shows its footer, and is no sample.
-    if (frozen !== null && frozen.reply) yield* this.metrics.observeReply(frozen.assignment, frozen.measured
-      ? { ...frozen.durations, maybeRead: Option.none() } : frozen.durations);
+    if (Option.isSome(frozen) && frozen.value.reply) {
+      yield* this.metrics.observeReply(
+        frozen.value.assignment,
+        frozen.value.measured ? { ...frozen.value.durations, maybeRead: Option.none() } : frozen.value.durations,
+      );
+    }
     return timing;
   }
 
@@ -467,7 +503,7 @@ export class SqliteCommentStore implements ICommentStore {
    */
   private *freezeTiming({ id, at }: { readonly id: string; readonly at: number }) {
     const { database } = this;
-    const [reply] = yield* database.execute(pipe(
+    const maybeReply = EffectArray.head(yield* database.execute(pipe(
       Query.select({
         key: c.key, kind: c.kind, delivery: c.delivery, foundAt: c.found_at, purpose: p.purpose, update: u.kind, addedAt: p.added_at, thereBefore: p.there_before,
         frozen: t.id, readKey: r.key, messageAt: r.message_at, eyesAt: r.eyes_at, assignment: conv.assignment,
@@ -475,103 +511,118 @@ export class SqliteCommentStore implements ICommentStore {
       Query.from(p), Query.innerJoin(c, Query.eq(c.key, p.key)), Query.leftJoin(u, Query.eq(u.id, p.id)), Query.leftJoin(t, Query.eq(t.id, p.id)),
       Query.leftJoin(r, Query.eq(r.key, c.key)), Query.leftJoin(route, Query.eq(route.key, c.key)), Query.leftJoin(conv, Query.eq(conv.conversation, route.conversation)),
       Query.where(Query.eq(p.id, id)),
-    ));
-    if (reply === undefined || reply.frozen !== null || reply.thereBefore !== null || !isTimed(reply)) return null;
+    )));
+    if (Option.isNone(maybeReply)) return Option.none();
+    const reply = maybeReply.value;
+    if (Option.isSome(Option.fromNullOr(reply.frozen)) || Option.isSome(Option.fromNullOr(reply.thereBefore)) || !isTimed({ purpose: reply.purpose, update: Option.fromNullOr(reply.update) })) return Option.none();
     const requests = yield* database.execute(pipe(
       Query.select({ delivery: sent.delivery, at: sent.dispatched_at, order: sent.rowid }), Query.from(sent),
       Query.where(Query.and(requestFor(reply.key), Query.lte(sent.dispatched_at, reply.addedAt))), Query.orderBy(sent.dispatched_at),
     ));
-    const last = requests.toSorted((one, another) => another.order - one.order).at(0);
-    if (last === undefined) return null;
-    yield* database.execute(Query.insert(replyTimes, { id, delivery: last.delivery, read_key: reply.readKey, sending_at: at }));
+    const maybeLast = EffectArray.head(requests.toSorted((one, another) => another.order - one.order));
+    if (Option.isNone(maybeLast)) return Option.none();
+    yield* database.execute(Query.insert(replyTimes, { id, delivery: maybeLast.value.delivery, read_key: reply.readKey, sending_at: at }));
     // Each draft an agent handed over for the event: its replies, and the check-ins on its plan's work.
     const handedIn = yield* database.execute(pipe(
       Query.select({ purpose: p.purpose, update: u.kind, at: p.added_at }), Query.from(p), Query.leftJoin(u, Query.eq(u.id, p.id)),
       Query.where(Query.and(Query.eq(p.key, reply.key), Query.lte(p.added_at, reply.addedAt))), Query.orderBy(p.added_at), Query.orderBy(p.rowid),
     ));
     const durations = replyDurations({
-      ...(yield* this.startOf(reply)),
+      ...(yield* this.startOf({
+        kind: reply.kind, delivery: Option.fromNullOr(reply.delivery), foundAt: reply.foundAt,
+        messageAt: Option.fromNullOr(reply.messageAt), eyesAt: Option.fromNullOr(reply.eyesAt),
+      })),
       requests: requests.map((request) => request.at),
-      drafts: handedIn.filter(isTimed).map((draft) => draft.at),
+      drafts: handedIn.filter((draft) => isTimed({ purpose: draft.purpose, update: Option.fromNullOr(draft.update) })).map((draft) => draft.at),
       sendingAt: at,
     });
-    const assignment = reply.assignment ?? T3_VARIANT;
+    const assignment: Assignment = Option.getOrElse(Option.fromNullOr(reply.assignment), () => T3_VARIANT);
     const { maybeRead, waiting: waited, agentic, posting, total } = durations;
     yield* database.execute(Query.insert(keptDurations, { id, read: Option.getOrNull(maybeRead), waiting: waited, agentic, posting, total, assignment }));
-    return { assignment, measured: (yield* this.originOf(reply.key)) !== null, reply: reply.purpose === 'reply', durations };
+    return Option.some({ assignment, measured: Option.isSome(yield* this.originOf(reply.key)), reply: reply.purpose === 'reply', durations });
   }
 
   /** Discord gives no reaction timestamp. Reactions and approvals use detection through the first dispatch for Read. */
   private *startOf({ kind, delivery, foundAt, messageAt, eyesAt }: {
-    readonly kind: KnownEvent['kind']; readonly delivery: string | null; readonly foundAt: number; readonly messageAt: number | null; readonly eyesAt: number | null;
+    readonly kind: KnownEvent['kind']; readonly delivery: Option.Option<string>; readonly foundAt: number; readonly messageAt: Option.Option<number>; readonly eyesAt: Option.Option<number>;
   }) {
     if (kind === 'plan approved' || kind === 'reaction') {
-      const [first] = delivery === null ? [] : yield* this.database.execute(pipe(Query.select({ at: sent.dispatched_at }), Query.from(sent), Query.where(Query.eq(sent.delivery, delivery))));
-      return { startedAt: foundAt, maybeReadEnd: Option.fromNullishOr(first?.at) } satisfies Partial<ReplyTimeline>;
+      const rows = Option.isNone(delivery) ? [] : yield* this.database.execute(pipe(
+        Query.select({ at: sent.dispatched_at }), Query.from(sent), Query.where(Query.eq(sent.delivery, delivery.value)),
+      ));
+      return { startedAt: foundAt, maybeReadEnd: Option.map(EffectArray.head(rows), (first) => first.at) } satisfies Partial<ReplyTimeline>;
     }
-    if (messageAt === null || eyesAt === null) return { startedAt: foundAt, maybeReadEnd: Option.none<number>() } satisfies Partial<ReplyTimeline>;
-    return { startedAt: messageAt, maybeReadEnd: Option.some(eyesAt) } satisfies Partial<ReplyTimeline>;
+    return Option.match(Option.all({ messageAt, eyesAt }), {
+      onNone: () => ({ startedAt: foundAt, maybeReadEnd: Option.none<number>() } satisfies Partial<ReplyTimeline>),
+      onSome: ({ messageAt: start, eyesAt: end }) => ({ startedAt: start, maybeReadEnd: Option.some(end) } satisfies Partial<ReplyTimeline>),
+    });
   }
 
   /** A reply's frozen times: the parts, or for one first tried before 0.31.10, the three lines it was tried with; none untimed. */
   private *frozenTiming(id: string) {
-    const [kept] = yield* this.database.execute(pipe(
+    const maybeKept = EffectArray.head(yield* this.database.execute(pipe(
       Query.select({
         read: keptDurations.read, waiting: keptDurations.waiting, agentic: keptDurations.agentic, posting: keptDurations.posting, total: keptDurations.total,
         assignment: keptDurations.assignment, model: stated.model,
       }),
       Query.from(keptDurations), Query.leftJoin(stated, Query.eq(stated.post_id, keptDurations.id)), Query.where(Query.eq(keptDurations.id, id)),
-    ));
-    if (kept !== undefined) {
-      const { read, assignment, model, ...durations } = kept;
+    )));
+    if (Option.isSome(maybeKept)) {
+      const { read, assignment, model, ...durations } = maybeKept.value;
       return Option.some<ReplyTiming>({
-        maybeAssignment: Option.fromNullishOr(assignment), maybeModel: Option.fromNullishOr(model), durations: { maybeRead: Option.fromNullishOr(read), ...durations },
+        maybeAssignment: Option.fromNullOr(assignment), maybeModel: Option.fromNullOr(model), durations: { maybeRead: Option.fromNullOr(read), ...durations },
       });
     }
-    const [lines] = yield* this.database.execute(pipe(
+    const maybeLines = EffectArray.head(yield* this.database.execute(pipe(
       Query.select({
         key: c.key, messageAt: r.message_at, eyesAt: r.eyes_at, dispatchedAt: sent.dispatched_at, repliedAt: p.added_at, receivedAt: c.found_at, sendingAt: t.sending_at,
       }),
       Query.from(t), Query.innerJoin(p, Query.eq(p.id, t.id)), Query.innerJoin(c, Query.eq(c.key, p.key)),
       Query.innerJoin(sent, Query.eq(sent.delivery, t.delivery)), Query.leftJoin(r, Query.eq(r.key, t.read_key)), Query.where(Query.eq(t.id, id)),
-    ));
-    if (lines === undefined) return Option.none<ReplyTiming>();
-    const { key, messageAt, eyesAt, ...times } = lines;
-    return Option.some(threeLinesOf({ ...times, maybeRead: messageAt === null || eyesAt === null ? Option.none() : Option.some({ key, messageAt, eyesAt }) }));
+    )));
+    if (Option.isNone(maybeLines)) return Option.none<ReplyTiming>();
+    const { key, messageAt, eyesAt, ...times } = maybeLines.value;
+    return Option.some(threeLinesOf({
+      ...times,
+      maybeRead: Option.map(Option.all({ messageAt: Option.fromNullOr(messageAt), eyesAt: Option.fromNullOr(eyesAt) }), (read) => ({ key, ...read })),
+    }));
   }
 
   *listingFailed({ source, why, plain, at }: { readonly source: Pick<ICommentSource, 'id' | 'settings'>; readonly why: string; readonly plain: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError> {
     return yield* attempt('record a failed listing', this.database.transaction(Effect.gen({ self: this }, function* () {
       const { places, failingSince } = yield* this.kept(source.id);
       const failed = {
-        failing_since: failingSince ?? at, failure: why,
-        watched: source.settings.map((settings) => afterFailure({ kept: places.find((one) => one.id === settings.id) ?? null, settings, at, reason: plain })),
+        failing_since: Option.getOrElse(failingSince, () => at), failure: why,
+        watched: source.settings.map((settings) => afterFailure({ kept: Option.getOrNull(EffectArray.findFirst(places, (one) => one.id === settings.id)), settings, at, reason: plain })),
       };
       yield* this.database.execute(pipe(Query.insert(sources, { source: source.id, ...failed }), Query.onConflict('source', { update: failed })));
-      return failingSince === null;
+      return Option.isNone(failingSince);
     })));
   }
 
   *watched(source: Pick<ICommentSource, 'id' | 'settings'>): Effect.fn.Return<ReadonlyArray<KeptPlace>, WatchStoreError> {
     const { places } = yield* attempt('read what is watched', Effect.gen(() => this.kept(source.id)));
-    return source.settings.map((settings) => asSet({ kept: places.find((one) => one.id === settings.id) ?? null, settings }));
+    return source.settings.map((settings) => asSet({ kept: Option.getOrNull(EffectArray.findFirst(places, (one) => one.id === settings.id)), settings }));
   }
 
   /** A source's places as the last read left them, none before the first, and since when its reads fail. */
   private *kept(source: string) {
-    const [row] = yield* this.database.execute(pipe(
+    const maybeRow = EffectArray.head(yield* this.database.execute(pipe(
       Query.select({ watched: sources.watched, failingSince: sources.failing_since }), Query.from(sources), Query.where(Query.eq(sources.source, source)),
-    ));
-    return { places: row?.watched ?? [], failingSince: row?.failingSince ?? null };
+    )));
+    return {
+      places: Option.getOrElse(Option.flatMap(maybeRow, (row) => Option.fromNullOr(row.watched)), () => []),
+      failingSince: Option.flatMap(maybeRow, (row) => Option.fromNullOr(row.failingSince)),
+    };
   }
 
   *event(key: string): Effect.fn.Return<Option.Option<KnownEvent>, WatchStoreError> {
-    return Option.fromNullishOr(yield* attempt('read an event', Effect.gen(() => this.queuedEvent(key))));
+    return yield* attempt('read an event', Effect.gen(() => this.queuedEvent(key)));
   }
 
   private *queuedEvent(key: string) {
-    const [row] = yield* this.database.execute(pipe(Query.select({ event: EVENT }), Query.from(c), Query.where(Query.and(Query.eq(c.key, key), Query.eq(c.found, 'queued')))));
-    return row?.event ?? null;
+    const rows = yield* this.database.execute(pipe(Query.select({ event: EVENT }), Query.from(c), Query.where(Query.and(Query.eq(c.key, key), Query.eq(c.found, 'queued')))));
+    return Option.map(EffectArray.head(rows), (row) => row.event);
   }
 
   *toDeliver(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
@@ -589,9 +640,13 @@ export class SqliteCommentStore implements ICommentStore {
 
   *undelivered(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError> {
     return yield* attempt('read what to deliver', Effect.gen({ self: this }, function* () {
+      const maybeDelivery = Option.fromUndefinedOr(delivery);
       const rows = yield* this.database.execute(pipe(
         Query.select({ key: c.key, source: c.source }), Query.from(c),
-        Query.where(Query.and(Query.eq(c.target_key, target), Query.eq(c.found, 'queued'), delivery === undefined ? Query.isNull(c.delivery) : Query.eq(c.delivery, delivery), DELIVERABLE)),
+        Query.where(Query.and(
+          Query.eq(c.target_key, target), Query.eq(c.found, 'queued'),
+          Option.isNone(maybeDelivery) ? Query.isNull(c.delivery) : Query.eq(c.delivery, maybeDelivery.value), DELIVERABLE,
+        )),
         Query.orderBy(c.found_at), Query.orderBy(c.rowid),
       ));
       return yield* onDisk(() => rows.map(({ key, source }) => ({ source, event: decodeEvent(this.held.read(heldEvent(key))) })));
@@ -600,9 +655,13 @@ export class SqliteCommentStore implements ICommentStore {
 
   *answerSettled({ event, delivery, tag, at }: Parameters<ICommentStore['answerSettled']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
     return yield* attempt('answer a comment in a settled discussion', this.database.transaction(Effect.gen({ self: this }, function* () {
+      const maybeDelivery = Option.fromNullOr(delivery);
       const answered = yield* this.database.execute(pipe(
         Query.update(comments, { found: 'settled' as const }),
-        Query.where(Query.and(Query.eq(comments.key, event.key), Query.eq(comments.found, 'queued'), delivery === null ? Query.isNull(comments.delivery) : Query.eq(comments.delivery, delivery))),
+        Query.where(Query.and(
+          Query.eq(comments.key, event.key), Query.eq(comments.found, 'queued'),
+          Option.isNone(maybeDelivery) ? Query.isNull(comments.delivery) : Query.eq(comments.delivery, maybeDelivery.value),
+        )),
         Query.returning({ key: comments.key }),
       ));
       if (answered.length === 0) return false;
@@ -613,19 +672,22 @@ export class SqliteCommentStore implements ICommentStore {
 
   *sentBack(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError> {
     return yield* attempt('read the drafts sent back', Effect.gen({ self: this }, function* () {
+      const maybeDelivery = Option.fromUndefinedOr(delivery);
       const plan = pipe(SENT_BACK, Query.where(Query.eq(c.target_key, target)), Query.orderBy(s.checked_at), Query.orderBy(s.rowid));
-      const drafts = delivery === undefined
+      const drafts = Option.isNone(maybeDelivery)
         ? yield* this.database.execute(pipe(plan, Query.where(Query.and(Query.isNull(s.delivery), CURRENT_REDRAFT))))
-        : yield* this.database.execute(pipe(plan, Query.where(Query.eq(s.delivery, delivery))));
+        : yield* this.database.execute(pipe(plan, Query.where(Query.eq(s.delivery, maybeDelivery.value))));
       const sentBack: SentBack[] = [];
       for (const { id, event, reasons, update } of drafts) {
-        const owner = isWorkerSource(event.source) && event.kind === 'plan approved' ? (yield* this.worker(event.key))?.owner : undefined;
+        const maybeOwner = isWorkerSource(event.source) && event.kind === 'plan approved'
+          ? Option.map(yield* this.worker(event.key), (worker) => worker.owner) : Option.none<string>();
+        const maybeUpdate = Option.filter(Option.fromNullOr(update), (kind): kind is Exclude<UpdateKind, 'no update'> => kind !== 'no update');
         sentBack.push(yield* onDisk(() => ({
           ...(this.held.has(heldEvent(event.key)) ? { original: decodeEvent(this.held.read(heldEvent(event.key))).text } : {}),
           post: id, event, draft: this.held.read(heldPost(id)), reasons,
           // The watch's own check-in for a parent that gave no update is never judged, so never sent back.
-          ...(update === null || update === 'no update' ? {} : { update }),
-          ...(owner === undefined ? {} : { owner }),
+          ...(Option.isSome(maybeUpdate) ? { update: maybeUpdate.value } : {}),
+          ...(Option.isSome(maybeOwner) ? { owner: maybeOwner.value } : {}),
         })));
       }
       return sentBack;
@@ -634,11 +696,13 @@ export class SqliteCommentStore implements ICommentStore {
 
   *prepare(input: Parameters<ICommentStore['prepare']>[0]): Effect.fn.Return<Delivery, WatchStoreError> {
     const { target, events, sentBack, message, at } = input;
+    const maybeQueue = Option.fromUndefinedOr(input.queue);
     const { database } = this;
     const id = keyOf({ of: targetKey(target), id: [...events, ...sentBack].sort().join('\n') });
     return yield* attempt('prepare a delivery', pipe(
       database.transaction(Effect.gen({ self: this }, function* () {
-        if (input.queue && input.queue !== targetKey(target) && (events.length + sentBack.length !== 1 || (yield* this.untoldFor(input.queue)) !== null)) {
+        if (Option.exists(maybeQueue, (queue) => queue.length > 0 && queue !== targetKey(target))
+          && (events.length + sentBack.length !== 1 || Option.isSome(yield* this.untoldFor(Option.getOrElse(maybeQueue, () => ''))))) {
           return yield* Effect.fail(new Error('each experiment delivery claims one turn in an idle conversation'));
         }
         for (const key of events) {
@@ -653,7 +717,7 @@ export class SqliteCommentStore implements ICommentStore {
           if (pending.length === 0) return yield* Effect.fail(new Error(`the draft ${draft} is in a delivery already`));
           yield* database.execute(pipe(Query.update(styles, { delivery: id }), Query.where(Query.eq(styles.id, draft))));
         }
-        yield* database.execute(Query.insert(deliveries, { id, target_key: input.queue ?? targetKey(target), target, prepared_at: at }));
+        yield* database.execute(Query.insert(deliveries, { id, target_key: Option.getOrElse(maybeQueue, () => targetKey(target)), target, prepared_at: at }));
         yield* this.dispatch.claim(id);
         yield* onDisk(() => this.held.write({ name: heldMessage(id), text: message }));
         return { id, target, message };
@@ -671,16 +735,18 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   private *untoldFor(target: string) {
-    const [row] = yield* this.database.execute(pipe(
+    const rows = yield* this.database.execute(pipe(
       Query.select({ id: d.id, target: d.target }), Query.from(d), Query.where(Query.and(Query.eq(d.target_key, target), UNTOLD)), Query.orderBy(d.prepared_at), Query.limit(1),
     ));
-    return row ?? null;
+    return EffectArray.head(rows);
   }
 
   *untold(target: string): Effect.fn.Return<Option.Option<Delivery>, WatchStoreError> {
     return yield* attempt('read a delivery', Effect.gen({ self: this }, function* () {
-      const delivery = yield* this.untoldFor(target);
-      return delivery === null ? Option.none() : Option.some({ ...delivery, message: yield* onDisk(() => this.held.read(heldMessage(delivery.id))) });
+      const maybeDelivery = yield* this.untoldFor(target);
+      if (Option.isNone(maybeDelivery)) return Option.none();
+      const delivery = maybeDelivery.value;
+      return Option.some({ ...delivery, message: yield* onDisk(() => this.held.read(heldMessage(delivery.id))) });
     }));
   }
 
@@ -747,14 +813,14 @@ export class SqliteCommentStore implements ICommentStore {
 
   /** The last worker reported for an approved plan, with when its turn started, its Claim or the report of the later turn that reopened it. */
   private *worker(key: string) {
-    const [row] = yield* this.database.execute(pipe(
+    const rows = yield* this.database.execute(pipe(
       Query.select({
         attempt: a.attempt, owner: a.owner, task: a.task, node: a.node, provider: a.provider, thread: a.thread, run: a.run, state: a.state,
         claimedAt: a.claimed_at, verifiedPost: a.verified_post,
       }),
       Query.from(a), Query.where(Query.eq(a.key, key)), Query.orderBy(a.attempt, 'desc'), Query.limit(1),
     ));
-    return row ?? null;
+    return EffectArray.head(rows);
   }
 
   /** Whether an approval is one a worker can be reported for. */
@@ -776,16 +842,22 @@ export class SqliteCommentStore implements ICommentStore {
     const { database } = this;
     const kept = yield* attempt('record the worker', database.transaction(Effect.gen({ self: this }, function* () {
       const { worker, verified, progress, blocked: blockedWords } = report;
-      const event = yield* this.queuedEvent(key);
-      if (event === null || !isWorkerSource(event.source) || !(yield* this.isAssigned(key))) return { refused: 'this approval has no delivery' };
-      if ((yield* this.dispatch.assignmentFor(key))?.startsWith('slack:')) return { refused: 'only the assigned Slack harness can report this approval' };
-      const previous = yield* this.worker(key);
-      const same = previous?.attempt === worker.attempt;
+      const maybeEvent = yield* this.queuedEvent(key);
+      if (Option.isNone(maybeEvent)) return { refused: 'this approval has no delivery' };
+      const event = maybeEvent.value;
+      if (!isWorkerSource(event.source) || !(yield* this.isAssigned(key))) return { refused: 'this approval has no delivery' };
+      if (Option.exists(yield* this.dispatch.assignmentForOption(key), (assignment) => assignment.startsWith('slack:'))) {
+        return { refused: 'only the assigned Slack harness can report this approval' };
+      }
+      const maybePrevious = yield* this.worker(key);
+      const maybeSame = Option.filter(maybePrevious, (previous) => previous.attempt === worker.attempt);
       // A later turn in the same child, after a turn that ended with no Done, such as one a Blocked post ended, reopens the
       // attempt: the person's answer, or another follow-up, started it. So does one after a turn cut off, once its owner goes on with it.
-      const reopens = same && ['completed', 'cancelled', 'interrupted'].includes(previous.state) && previous.verifiedPost === null && AT_WORK.includes(worker.state)
-        && worker.run !== previous.run && worker.run !== report.firstRun;
-      if (same) {
+      const reopens = Option.exists(maybeSame, (previous) =>
+        ['completed', 'cancelled', 'interrupted'].includes(previous.state) && Option.isNone(Option.fromNullOr(previous.verifiedPost)) && AT_WORK.includes(worker.state)
+        && worker.run !== previous.run && worker.run !== report.firstRun);
+      if (Option.isSome(maybeSame)) {
+        const previous = maybeSame.value;
         // A report of the task's first run must be the run this attempt holds. A later run in the same child replaces it.
         if (previous.task !== worker.task || previous.owner !== worker.owner || previous.thread !== worker.thread ||
             previous.provider !== worker.provider || previous.node !== worker.node || (worker.run === report.firstRun && previous.run !== worker.run)) {
@@ -796,62 +868,84 @@ export class SqliteCommentStore implements ICommentStore {
         const newer = runOrdinal(worker.thread, worker.run) > previousOrdinal;
         if (worker.run !== previous.run && Number.isSafeInteger(previousOrdinal) && !newer) return { refused: 'stale or conflicting work assignment' };
         // The same child can exhaust its provider before the owner sees it running. No Claim or start post is implied.
-        const failedBeforeClaim = previous.state === 'completed' && previous.verifiedPost === null && worker.state === 'failed' && newer;
+        const failedBeforeClaim = previous.state === 'completed' && Option.isNone(Option.fromNullOr(previous.verifiedPost)) && worker.state === 'failed' && newer;
         if (['failed', 'cancelled', 'interrupted', 'completed'].includes(previous.state) && previous.state !== worker.state && !reopens && !failedBeforeClaim) {
           return { refused: 'this attempt already ended' };
         }
         if (previous.state === 'failed') return { waiting: 'recovery was already requested' };
       } else {
-        const next = previous === null ? worker.attempt === 1
-          : previous.state === 'failed' && previous.attempt + 1 === worker.attempt && previous.owner === worker.owner && previous.thread === worker.thread;
+        const next = Option.match(maybePrevious, {
+          onNone: () => worker.attempt === 1,
+          onSome: (previous) => previous.state === 'failed' && previous.attempt + 1 === worker.attempt && previous.owner === worker.owner && previous.thread === worker.thread,
+        });
         const bound = yield* database.execute(pipe(
           Query.select({ key: a.key }), Query.from(a),
           Query.where(Query.or(Query.and(Query.eq(a.thread, worker.thread), Query.neq(a.key, key)), Query.eq(a.task, worker.task), Query.eq(a.run, worker.run))), Query.limit(1),
         ));
         if (!next || bound.length > 0) return { refused: 'stale or conflicting work assignment' };
       }
-      const turnStartedAt = same ? previous.claimedAt : null;
-      const missingClaim = turnStartedAt === null && !confirmsAssignment({
-        source: event.source, key, report, recovery: worker.attempt > 1 ? yield* this.progress.recoveryFor({ key, attempt: worker.attempt - 1 }) : null,
+      const maybeTurnStartedAt = Option.flatMap(maybeSame, (previous) => Option.fromNullOr(previous.claimedAt));
+      const maybeRecovery = worker.attempt > 1 ? yield* this.progress.recoveryFor({ key, attempt: worker.attempt - 1 }) : Option.none<string>();
+      const missingClaim = Option.isNone(maybeTurnStartedAt) && !confirmsAssignment({
+        source: event.source, key, report, recovery: Option.getOrNull(maybeRecovery),
       });
-      if (verified && missingClaim) return { refused: 'report the running worker before completion' };
-      if (blockedWords !== undefined && missingClaim) return { refused: 'report the running worker before its Blocked post' };
-      if (blockedWords !== undefined && same && previous.verifiedPost !== null) return { refused: 'this plan has its Done already' };
-      const found = progress !== undefined ? yield* this.progressAnswer({ key, attempt: worker.attempt, turnStartedAt, words: progress, tag })
-        : blockedWords !== undefined ? yield* this.blockedAnswer({ run: worker.run, words: blockedWords, tag }) : null;
+      const maybeVerified = Option.fromUndefinedOr(verified);
+      const maybeProgress = Option.fromUndefinedOr(progress);
+      const maybeBlockedWords = Option.fromUndefinedOr(blockedWords);
+      const maybeStatedModel = Option.fromUndefinedOr(report.statedModel);
+      const maybeThreadTitle = Option.fromUndefinedOr(report.threadTitle);
+      if (Option.isSome(maybeVerified) && missingClaim) return { refused: 'report the running worker before completion' };
+      if (Option.isSome(maybeBlockedWords) && missingClaim) return { refused: 'report the running worker before its Blocked post' };
+      if (Option.isSome(maybeBlockedWords) && Option.exists(maybeSame, (previous) => Option.isSome(Option.fromNullOr(previous.verifiedPost)))) {
+        return { refused: 'this plan has its Done already' };
+      }
+      const maybeFound: Option.Option<UpdateAnswer> = Option.isSome(maybeProgress)
+        ? Option.some(yield* this.progressAnswer({ key, attempt: worker.attempt, turnStartedAt: maybeTurnStartedAt, words: maybeProgress.value, tag }))
+        : Option.isSome(maybeBlockedWords)
+          ? Option.some(yield* this.blockedAnswer({ run: worker.run, words: maybeBlockedWords.value, tag }))
+          : Option.none();
       // Words that name no model are sent back: they get a post of their own, so the same words naming one are not that post.
-      const answer = found?.kind === 'answers' && report.statedModel !== undefined && Option.isNone(report.statedModel)
-        ? { ...found, id: keyOf({ of: found.id, id: 'no model' }) } : found;
-      if (answer?.kind === 'answered') return { id: answer.id };
-      if (answer?.kind === 'refused') return { refused: answer.why };
-      const firstClaim = worker.state === 'running' && turnStartedAt === null;
-      if (firstClaim && report.threadTitle !== undefined) {
-        const maybeCount = overlongTitle(report.threadTitle);
+      const maybeAnswer = Option.map(maybeFound, (found) => (
+        found.kind === 'answers' && Option.isSome(maybeStatedModel) && Option.isNone(maybeStatedModel.value)
+          ? { ...found, id: keyOf({ of: found.id, id: 'no model' }) } : found
+      ));
+      if (Option.isSome(maybeAnswer) && maybeAnswer.value.kind === 'answered') return { id: maybeAnswer.value.id };
+      if (Option.isSome(maybeAnswer) && maybeAnswer.value.kind === 'refused') return { refused: maybeAnswer.value.why };
+      const firstClaim = worker.state === 'running' && Option.isNone(maybeTurnStartedAt);
+      if (firstClaim && Option.isSome(maybeThreadTitle)) {
+        const maybeCount = overlongTitle(maybeThreadTitle.value);
         if (Option.isSome(maybeCount)) return { refused: `${titleLengthFailure(maybeCount.value)} Use the same worker and attempt.` };
       }
-      const claimedNow = worker.state === 'running' ? at : null;
-      if (same) {
+      const maybeClaimedNow = worker.state === 'running' ? Option.some(at) : Option.none<number>();
+      if (Option.isSome(maybeSame)) {
+        const previous = maybeSame.value;
         yield* database.execute(pipe(
           Query.update(attempts, {
             // Once an attempt has a verified completion, its run changes only with new verified evidence.
-            run: previous.verifiedPost === null ? worker.run : previous.run, state: worker.state, reported_at: at,
+            run: Option.isNone(Option.fromNullOr(previous.verifiedPost)) ? worker.run : previous.run, state: worker.state, reported_at: at,
             // The reopened turn's check-ins count from its start.
-            claimed_at: reopens ? at : previous.claimedAt ?? claimedNow,
+            claimed_at: reopens ? at : Option.getOrNull(Option.orElse(Option.fromNullOr(previous.claimedAt), () => maybeClaimedNow)),
           }),
           Query.where(Query.and(Query.eq(attempts.key, key), Query.eq(attempts.attempt, worker.attempt))),
         ));
       } else {
         yield* database.execute(Query.insert(attempts, {
           key, attempt: worker.attempt, owner: worker.owner, task: worker.task, node: worker.node, provider: worker.provider, thread: worker.thread, run: worker.run,
-          state: worker.state, claimed_at: claimedNow, reported_at: at,
+          state: worker.state, claimed_at: Option.getOrNull(maybeClaimedNow), reported_at: at,
         }));
       }
       if (!AT_WORK.includes(worker.state)) yield* this.endProgress({ key, at });
-      if (answer?.kind === 'answers') {
-        yield* this.keepUpdate({ id: answer.id, key, text: answer.text, update: answer.update, covers: answer.covers, at, ...(report.statedModel && { statedModel: report.statedModel }) });
+      if (Option.isSome(maybeAnswer) && maybeAnswer.value.kind === 'answers') {
+        const answer = maybeAnswer.value;
+        yield* this.keepUpdate({
+          id: answer.id, key, text: answer.text, update: answer.update, covers: answer.covers, at,
+          ...(Option.isSome(maybeStatedModel) ? { statedModel: maybeStatedModel.value } : {}),
+        });
         // A redraft of a check-in Check style sent back stands for its request in place of the draft.
-        if (answer.request !== null && answer.request.closedAt === null) yield* this.closeProgress({ request: answer.request, outcome: 'reported', post: answer.id, at });
-        else if (answer.request !== null) yield* this.progress.redrafted({ id: answer.request.id, post: answer.id });
+        if (Option.isSome(answer.request)) {
+          if (Option.isNone(answer.request.value.closedAt)) yield* this.closeProgress({ request: answer.request.value, outcome: 'reported', post: Option.some(answer.id), at });
+          else yield* this.progress.redrafted({ id: answer.request.value.id, post: answer.id });
+        }
         return { id: answer.id };
       }
       if (worker.state === 'failed') {
@@ -864,36 +958,45 @@ export class SqliteCommentStore implements ICommentStore {
         return { waiting: 'recovery was queued for the owning thread' };
       }
       if (worker.state === 'running') {
-        const text = asAgents({ text: ACKNOWLEDGEMENT, opening: null, tag });
+        const text = asAgents({ text: ACKNOWLEDGEMENT, opening: Option.getOrNull(Option.none<string>()), tag });
         const id = yield* this.keepPost({ key, purpose: 'acknowledgement', text, at });
-        if (firstClaim && report.threadTitle !== undefined) yield* this.titles.suggest({ id, name: report.threadTitle, attempt: worker.attempt });
+        if (firstClaim && Option.isSome(maybeThreadTitle)) yield* this.titles.suggest({ id, name: maybeThreadTitle.value, attempt: worker.attempt });
         return { id };
       }
-      if (!verified) return { waiting: `the worker is ${worker.state} without verified completion` };
-      const text = asAgents({ text: verified.words, opening: null, tag });
-      const draft = { key, purpose: 'reply' as const, text, ...(verified.images ? { images: verified.images } : {}), ...(report.statedModel && { statedModel: report.statedModel }) };
-      const existing = yield* this.activeReply({ key, kind: null });
-      if (existing !== null) {
-        return existing.id === (yield* this.postFor(draft)).id ? { id: existing.id } : { refused: alreadyHas({ kind: null, url: existing.url }) };
+      if (Option.isNone(maybeVerified)) return { waiting: `the worker is ${worker.state} without verified completion` };
+      const verifiedReport = maybeVerified.value;
+      const text = asAgents({ text: verifiedReport.words, opening: Option.getOrNull(Option.none<string>()), tag });
+      const maybeVerifiedImages = Option.fromUndefinedOr(verifiedReport.images);
+      const draft = {
+        key, purpose: 'reply' as const, text,
+        ...(Option.isSome(maybeVerifiedImages) ? { images: maybeVerifiedImages.value } : {}),
+        ...(Option.isSome(maybeStatedModel) ? { statedModel: maybeStatedModel.value } : {}),
+      };
+      const maybeExisting = yield* this.activeReply({ key, kind: Option.none() });
+      if (Option.isSome(maybeExisting)) {
+        const existing = maybeExisting.value;
+        return existing.id === (yield* this.postFor(draft)).id
+          ? { id: existing.id }
+          : { refused: alreadyHas({ kind: Option.none(), url: Option.fromNullOr(existing.url) }) };
       }
       const id = yield* this.keepPost({ ...draft, at });
       yield* database.execute(pipe(
-        Query.update(attempts, { run: worker.run, commit_url: verified.commit, evidence: verified.evidence, verified_post: id }),
+        Query.update(attempts, { run: worker.run, commit_url: verifiedReport.commit, evidence: verifiedReport.evidence, verified_post: id }),
         Query.where(Query.and(Query.eq(attempts.key, key), Query.eq(attempts.attempt, worker.attempt))),
       ));
       return { id };
     })));
-    yield* attempt('release superseded drafts', Effect.gen(() => this.forgetSuperseded(key)));
+    yield* attempt('release superseded drafts', Effect.gen(() => this.forgetSuperseded(Option.some(key))));
     return kept;
   }
 
-  /** The first reply to a comment that still stands, of one kind or (`null`) of any. */
-  private *activeReply({ key, kind }: { readonly key: string; readonly kind: ReplyKind | null }) {
+  /** The first reply to a comment that still stands, of one kind or (`Option.none()`) of any. */
+  private *activeReply({ key, kind }: { readonly key: string; readonly kind: Option.Option<ReplyKind> }) {
     const replies = yield* this.database.execute(pipe(
       Query.select({ id: post.id, url: post.posted_url, kind: k.kind }), Query.from(post), Query.leftJoin(k, Query.eq(k.id, post.id)),
       Query.where(Query.and(Query.eq(post.key, key), Query.eq(post.purpose, 'reply'), ACTIVE_POST)), Query.orderBy(post.rowid),
     ));
-    return replies.find((reply) => kind === null || reply.kind === kind) ?? null;
+    return EffectArray.findFirst(replies, (reply) => Option.isNone(kind) || Option.contains(Option.fromNullOr(reply.kind), kind.value));
   }
 
   /**
@@ -903,25 +1006,29 @@ export class SqliteCommentStore implements ICommentStore {
    * make none. `turnStartedAt` is none before the attempt's Claim. Inside `reportWorker`'s transaction.
    */
   private *progressAnswer({ key, attempt: worked, turnStartedAt, words, tag }: {
-    readonly key: string; readonly attempt: number; readonly turnStartedAt: number | null; readonly words: string; readonly tag: string;
+    readonly key: string; readonly attempt: number; readonly turnStartedAt: Option.Option<number>; readonly words: string; readonly tag: string;
   }) {
     const refused = (why: string): UpdateAnswer => ({ kind: 'refused', why });
-    if (turnStartedAt === null) return refused('report the running worker before its check-in');
-    const asked = yield* this.progress.latest(key);
-    if (asked === null || asked.attempt !== worked || asked.outcome === 'work ended' || asked.outcome === 'not watched') {
+    if (Option.isNone(turnStartedAt)) return refused('report the running worker before its check-in');
+    const maybeAsked = yield* this.progress.latest(key);
+    if (Option.isNone(maybeAsked) || maybeAsked.value.attempt !== worked
+      || Option.contains(maybeAsked.value.outcome, 'work ended') || Option.contains(maybeAsked.value.outcome, 'not watched')) {
       return refused('no check-in is asked for now: the watch asks the owning parent for one an hour after a worker turn starts, and an hour after each check-in');
     }
-    const text = checkIn({ hours: checkInHours({ turnStartedAt, askedAt: asked.askedAt }), words, tag });
+    const asked = maybeAsked.value;
+    const text = checkIn({ hours: checkInHours({ turnStartedAt: turnStartedAt.value, askedAt: asked.askedAt }), words, tag });
     const id = updateId({ covers: asked.id, text });
-    const answers: UpdateAnswer = { kind: 'answers', update: 'check-in', covers: asked.id, request: asked, id, text };
-    if (asked.closedAt === null) return answers;
-    if (asked.post === id) return { kind: 'answered', id } satisfies UpdateAnswer;
-    const [given] = asked.post === null ? [] : yield* this.database.execute(pipe(
-      Query.select({ url: post.posted_url, stands: ACTIVE_POST }), Query.from(post), Query.where(Query.eq(post.id, asked.post)),
-    ));
-    if (asked.outcome === 'reported' && asked.post !== null && !given?.stands) return answers;
-    const where = given === undefined || given.url === null ? 'waiting to be posted' : `at ${given.url}`;
-    return refused(asked.outcome === 'fallback'
+    const answers: UpdateAnswer = { kind: 'answers', update: 'check-in', covers: asked.id, request: Option.some(asked), id, text };
+    if (Option.isNone(asked.closedAt)) return answers;
+    if (Option.contains(asked.post, id)) return { kind: 'answered', id } satisfies UpdateAnswer;
+    const maybeGiven = Option.isNone(asked.post) ? Option.none() : EffectArray.head(yield* this.database.execute(pipe(
+      Query.select({ url: post.posted_url, stands: ACTIVE_POST }), Query.from(post), Query.where(Query.eq(post.id, asked.post.value)),
+    )));
+    if (Option.contains(asked.outcome, 'reported') && Option.isSome(asked.post) && !Option.exists(maybeGiven, (given) => given.stands)) return answers;
+    const where = Option.match(Option.flatMap(maybeGiven, (given) => Option.fromNullOr(given.url)), {
+      onNone: () => 'waiting to be posted', onSome: (url) => `at ${url}`,
+    });
+    return refused(Option.contains(asked.outcome, 'fallback')
       ? `this hour's check-in says you gave no update, ${where}, since no report came within ${PROGRESS_REPORT_WITHIN_SECONDS / 60} minutes: report again when the watch next asks`
       : `this hour's check-in is already ${where}`);
   }
@@ -935,14 +1042,15 @@ export class SqliteCommentStore implements ICommentStore {
     const text = blocked({ words, tag });
     const id = updateId({ covers: ended, text });
     if (yield* this.isKept(id)) return { kind: 'answered', id } satisfies UpdateAnswer;
-    const [standing] = yield* this.database.execute(pipe(
+    const maybeStanding = EffectArray.head(yield* this.database.execute(pipe(
       Query.select({ url: post.posted_url }), Query.from(post), Query.innerJoin(u, Query.eq(u.id, post.id)),
       Query.where(Query.and(Query.eq(u.covers, ended), ACTIVE_POST)), Query.orderBy(post.rowid), Query.limit(1),
-    ));
-    if (standing !== undefined) {
-      return { kind: 'refused', why: `this turn's Blocked post is already ${standing.url === null ? 'waiting to be posted' : `at ${standing.url}`}` } satisfies UpdateAnswer;
+    )));
+    if (Option.isSome(maybeStanding)) {
+      const where = Option.match(Option.fromNullOr(maybeStanding.value.url), { onNone: () => 'waiting to be posted', onSome: (url) => `at ${url}` });
+      return { kind: 'refused', why: `this turn's Blocked post is already ${where}` } satisfies UpdateAnswer;
     }
-    return { kind: 'answers', update: 'blocked', covers: ended, request: null, id, text } satisfies UpdateAnswer;
+    return { kind: 'answers', update: 'blocked', covers: ended, request: Option.none(), id, text } satisfies UpdateAnswer;
   }
 
   /** Keeps an update's words as the post `id`, once, with what it is and what it covers. */
@@ -954,7 +1062,8 @@ export class SqliteCommentStore implements ICommentStore {
     yield* onDisk(() => this.held.write({ name: heldPost(id), text }));
     yield* this.database.execute(Query.insert(posts, { id, key, purpose: 'progress' as const, added_at: at }));
     yield* this.database.execute(Query.insert(updates, { id, kind: update, covers }));
-    if (statedModel !== undefined) yield* this.keepStatedModel({ id, statedModel });
+    const maybeStatedModel = Option.fromUndefinedOr(statedModel);
+    if (Option.isSome(maybeStatedModel)) yield* this.keepStatedModel({ id, statedModel: maybeStatedModel.value });
   }
 
   /** Keeps the model an agent's words named for the post they are kept as, or that they named none. */
@@ -964,11 +1073,10 @@ export class SqliteCommentStore implements ICommentStore {
 
   /** Closes a request, and lets go of the words of its delivery where that was never told: no report could answer it now. */
   private *closeProgress({ request, outcome, post: update, at }: {
-    readonly request: ProgressRequest; readonly outcome: ProgressOutcome; readonly post: string | null; readonly at: number;
+    readonly request: ProgressRequest; readonly outcome: ProgressOutcome; readonly post: Option.Option<string>; readonly at: number;
   }) {
     yield* this.progress.close({ id: request.id, outcome, post: update, at });
-    const { delivery } = request;
-    if (delivery !== null && (yield* this.isUntold(delivery))) yield* this.removeOnceCommitted(heldMessage(delivery));
+    if (Option.isSome(request.delivery) && (yield* this.isUntold(request.delivery.value))) yield* this.removeOnceCommitted(heldMessage(request.delivery.value));
   }
 
   /** Inside a transaction: a rollback keeps the file its rows still name. */
@@ -981,8 +1089,8 @@ export class SqliteCommentStore implements ICommentStore {
    * report of that end. A Blocked post is that report, and is posted.
    */
   private *endProgress({ key, at }: { readonly key: string; readonly at: number }) {
-    const open = yield* this.progress.open(key);
-    if (open !== null) yield* this.closeProgress({ request: open, outcome: 'work ended', post: null, at });
+    const maybeOpen = yield* this.progress.open(key);
+    if (Option.isSome(maybeOpen)) yield* this.closeProgress({ request: maybeOpen.value, outcome: 'work ended', post: Option.none(), at });
     const refused = yield* this.database.execute(pipe(
       Query.update(posts, { refused: 'the worker turn ended before this check-in was posted' }),
       Query.where(Query.and(
@@ -1024,11 +1132,17 @@ export class SqliteCommentStore implements ICommentStore {
       )),
     ));
     const requests: ThreadRequest[] = [];
-    for (const { event, delivery, replied, startMessageKept, checkInsStopped, ...times } of rows) {
-      const became = handedOver({ kind: event.kind, ...times });
-      if (became === null) continue;
-      const assignment: Assignment = (yield* this.dispatch.existingOwner(source, event))?.assignment ?? T3_VARIANT;
-      requests.push({ conversation, event, delivery, assignment, handedOver: became, replied, startMessageKept, checkInsStopped });
+    for (const { event, delivery, replied, startMessageKept, checkInsStopped, toldAt, sentAt, withdrawnAt, whole, routed } of rows) {
+      const maybeBecame = handedOver({
+        kind: event.kind, toldAt: Option.fromNullOr(toldAt), sentAt: Option.fromNullOr(sentAt),
+        withdrawnAt: Option.fromNullOr(withdrawnAt), whole: Option.fromNullOr(whole), routed,
+      });
+      if (Option.isNone(maybeBecame)) continue;
+      const assignment: Assignment = Option.getOrElse(
+        Option.map(yield* this.dispatch.existingOwner(source, event), (owner) => owner.assignment),
+        () => T3_VARIANT,
+      );
+      requests.push({ conversation, event, delivery, assignment, handedOver: maybeBecame.value, replied, startMessageKept, checkInsStopped });
     }
     return requests;
   }
@@ -1044,16 +1158,16 @@ export class SqliteCommentStore implements ICommentStore {
     const { key } = event;
     const asked = yield* database.execute(pipe(Query.select({ key: repairs.key }), Query.from(repairs), Query.where(Query.eq(repairs.key, key))));
     if (asked.length > 0) return false;
-    const worker = yield* this.worker(key);
+    const maybeWorker = yield* this.worker(key);
     if (draftedByHarness({ event, assignment })) {
-      if ((became !== 'told' && !assignment.startsWith('slack:')) || worker !== null) return false;
+      if ((became !== 'told' && !assignment.startsWith('slack:')) || Option.isSome(maybeWorker)) return false;
       const reminded = yield* database.execute(pipe(
         Query.select({ key: m.key }), Query.from(m), Query.where(Query.and(Query.eq(m.key, key), Query.isNull(m.cancelled_at))), Query.limit(1),
       ));
       return reminded.length === 0 && !(yield* this.settlements.isInSettledDiscussion(key));
     }
     // A reminder asks for every other report in time, but none asks after a worker turn that was cut off.
-    return became === 'told' && (worker?.state === 'cancelled' || worker?.state === 'interrupted');
+    return became === 'told' && Option.exists(maybeWorker, (worker) => worker.state === 'cancelled' || worker.state === 'interrupted');
   }
 
   *threadRequests(source: string, conversation: string): Effect.fn.Return<ReadonlyArray<ThreadRequest>, WatchStoreError> {
@@ -1070,10 +1184,10 @@ export class SqliteCommentStore implements ICommentStore {
       const { event, delivery, assignment } = request;
       if (!(yield* this.stillStands(request)) || !(yield* this.nothingGetsReport(request))) return false;
       if (draftedByHarness({ event, assignment })) {
-        const owner = yield* this.dispatch.existingOwner(event.source, event);
-        if (owner && !(yield* this.dispatch.assignmentFor(event.key))) {
+        const maybeOwner = yield* this.dispatch.existingOwner(event.source, event);
+        if (Option.isSome(maybeOwner) && Option.isNone(yield* this.dispatch.assignmentForOption(event.key))) {
           yield* this.dispatch.attach(event.source, event);
-          yield* database.execute(pipe(Query.update(comments, { target_key: owner.queue }), Query.where(Query.eq(comments.key, event.key))));
+          yield* database.execute(pipe(Query.update(comments, { target_key: maybeOwner.value.queue }), Query.where(Query.eq(comments.key, event.key))));
         }
         if (!this.held.has(heldEvent(event.key))) yield* this.holdAgain({ event, text });
       }
@@ -1094,7 +1208,7 @@ export class SqliteCommentStore implements ICommentStore {
       yield* this.holdAgain({ event, text });
       yield* database.execute(pipe(Query.delete(withdrawals), Query.where(Query.and(Query.eq(withdrawals.delivery, delivery), Query.eq(withdrawals.key, event.key)))));
       yield* database.execute(pipe(Query.delete(runs), Query.where(Query.and(Query.eq(runs.delivery, delivery), Query.eq(runs.key, event.key)))));
-      yield* database.execute(pipe(Query.update(comments, { delivery: null }), Query.where(Query.eq(comments.key, event.key))));
+      yield* database.execute(pipe(Query.update(comments, { delivery: Option.getOrNull(Option.none<string>()) }), Query.where(Query.eq(comments.key, event.key))));
       // Once nothing is in it any more and it was never sent, the same comments again make the same delivery.
       yield* database.execute(pipe(
         Query.delete(deliveries),
@@ -1112,7 +1226,11 @@ export class SqliteCommentStore implements ICommentStore {
 
   /** Holds a request's words again, from its thread: they were let go once it was handed over or withdrawn. */
   private holdAgain({ event, text }: { readonly event: KnownEvent; readonly text: string }) {
-    const restored: SourceEvent = { ...event, text, title: '', where: null, conversation: null };
+    const restored: SourceEvent = {
+      ...event, text, title: '',
+      where: Option.getOrNull(Option.none<string>()),
+      conversation: Option.getOrNull(Option.none<ReadonlyArray<{ readonly author: string; readonly text: string }>>()),
+    };
     return onDisk(() => this.held.write({ name: heldEvent(event.key), text: JSON.stringify(restored) }));
   }
 
@@ -1125,8 +1243,8 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   private *reminderEvent(key: string) {
-    const [row] = yield* this.database.execute(pipe(REMINDER_EVENTS, Query.where(Query.and(Query.eq(c.key, key), Query.eq(c.found, 'queued')))));
-    return row ?? null;
+    const rows = yield* this.database.execute(pipe(REMINDER_EVENTS, Query.where(Query.and(Query.eq(c.key, key), Query.eq(c.found, 'queued')))));
+    return EffectArray.head(rows);
   }
 
   /** Whether three reminders of a comment were delivered and nothing came back. */
@@ -1137,56 +1255,69 @@ export class SqliteCommentStore implements ICommentStore {
 
   *remind({ key, now, tag, sources: watched }: Parameters<ICommentStore['remind']>[0]): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError> {
     const { database } = this;
+    const maybeTag = Option.fromUndefinedOr(tag);
     return yield* attempt('request a missing reply', database.transaction(Effect.gen({ self: this }, function* () {
-      const [due] = yield* database.execute(reminderDue({ key, now }));
-      const reminded = yield* this.reminderEvent(key);
-      if (due === undefined || due.original === null || reminded === null || !acceptsReminder(watched, reminded) || (yield* this.untoldFor(due.target_key)) !== null) return Option.none();
+      const maybeDue = EffectArray.head(yield* database.execute(reminderDue({ key, now })));
+      const maybeReminded = yield* this.reminderEvent(key);
+      if (Option.isNone(maybeDue) || Option.isNone(maybeReminded)) return Option.none();
+      const due = maybeDue.value;
+      const reminded = maybeReminded.value;
+      const maybeOriginal = Option.fromNullOr(due.original);
+      if (Option.isNone(maybeOriginal) || !acceptsReminder(watched, reminded) || Option.isSome(yield* this.untoldFor(due.target_key))) return Option.none();
       const { event } = reminded;
-      const sequence = (due.last ?? 0) + 1;
+      const sequence = Option.getOrElse(Option.fromNullOr(due.last), () => 0) + 1;
       const delivery = keyOf({ of: key, id: `reminder-${sequence}` });
       // Older releases deleted the request at Tell. Their reminders still have the link and original delivery ID.
-      const words = yield* onDisk(() => (this.held.has(heldEvent(key)) ? decodeEvent(this.held.read(heldEvent(key))).text : undefined));
-      const request = { original: due.original, words, refusal: due.refusal, reasons: due.reasons ?? [] };
-      const text = event.kind === 'plan approved' && (yield* this.dispatch.assignmentFor(key))?.startsWith('slack:')
+      const maybeWords = yield* onDisk(() => (this.held.has(heldEvent(key)) ? Option.some(decodeEvent(this.held.read(heldEvent(key))).text) : Option.none<string>()));
+      const request = {
+        original: maybeOriginal.value, words: Option.getOrUndefined(maybeWords), refusal: due.refusal,
+        reasons: Option.getOrElse(Option.fromNullOr(due.reasons), () => []),
+      };
+      const maybeReminderWorker: Option.Option<Worker> = event.kind === 'plan approved' ? yield* this.worker(key) : Option.none();
+      const text = event.kind === 'plan approved' && Option.exists(yield* this.dispatch.assignmentForOption(key), (assignment) => assignment.startsWith('slack:'))
         ? harnessReportReminder(request)
         : reminderMessage({
           ...request, event, delivery, correction: due.correction,
-          worker: event.kind === 'plan approved' ? yield* this.worker(key) : null,
+          worker: Option.getOrNull(maybeReminderWorker),
         });
       // The third confirmed reminder has had its full interval to receive a response. The fourth and later prompts continue.
       // A legacy delivery receipt alone cannot rule out an answer posted outside the tracked reply path.
-      if ((!reminded.legacy || words !== undefined) && (yield* this.isDelayed(key))) {
+      if ((!reminded.legacy || Option.isSome(maybeWords)) && (yield* this.isDelayed(key))) {
         const id = keyOf({ of: key, id: 'delay' });
         if (!(yield* this.isKept(id))) {
-          yield* onDisk(() => this.held.write({ name: heldPost(id), text: asAgents({ text: DELAY_NOTICE, opening: event.opening, tag: tag ?? '' }) }));
+          yield* onDisk(() => this.held.write({ name: heldPost(id), text: asAgents({ text: DELAY_NOTICE, opening: event.opening, tag: Option.getOrElse(maybeTag, () => '') }) }));
           yield* database.execute(Query.insert(posts, { id, key, purpose: 'delay' as const, added_at: now }));
         }
       }
       yield* database.execute(Query.insert(deliveries, { id: delivery, target_key: due.target_key, target: event.target, prepared_at: now }));
       yield* database.execute(Query.insert(reminders, { delivery, key, sequence, since: due.since }));
       yield* this.dispatch.claim(delivery);
-      yield* onDisk(() => this.held.write({ name: heldMessage(delivery), text: tag ? withoutTag({ text, tag }) : text }));
+      yield* onDisk(() => this.held.write({
+        name: heldMessage(delivery),
+        text: Option.match(Option.filter(maybeTag, (value) => value.length > 0), { onNone: () => text, onSome: (value) => withoutTag({ text, tag: value }) }),
+      }));
       return Option.some({ target: due.target_key, delivery });
     })));
   }
 
   *delayNotice(key: string, watched: ReminderSources): Effect.fn.Return<'post' | 'wait' | 'obsolete', WatchStoreError> {
-    const reminded = yield* attempt('recheck the missing reply', Effect.gen({ self: this }, function* () {
-      return (yield* this.isDelayed(key)) ? yield* this.reminderEvent(key) : null;
+    const maybeReminded = yield* attempt('recheck the missing reply', Effect.gen({ self: this }, function* () {
+      return (yield* this.isDelayed(key)) ? yield* this.reminderEvent(key) : Option.none<ReminderEvent>();
     }));
-    if (reminded === null) return 'obsolete';
+    if (Option.isNone(maybeReminded)) return 'obsolete';
     // After a restart the source may still be waiting for its first successful listing.
-    return acceptsReminder(watched, reminded) ? 'post' : 'wait';
+    return acceptsReminder(watched, maybeReminded.value) ? 'post' : 'wait';
   }
 
   *cancelObsoleteReminder({ id, now, sources: watched }: Parameters<ICommentStore['cancelObsoleteReminder']>[0]): Effect.fn.Return<boolean, WatchStoreError> {
     const { database } = this;
     return yield* attempt('check a queued reminder', Effect.gen({ self: this }, function* () {
       const cancelled = yield* database.transaction(Effect.gen(function* () {
-        const [reminded] = yield* database.execute(pipe(
+        const maybeReminded = EffectArray.head(yield* database.execute(pipe(
           REMINDER_EVENTS, Query.innerJoin(m, Query.eq(m.key, c.key)), Query.where(Query.and(Query.eq(m.delivery, id), Query.isNull(m.cancelled_at))),
-        ));
-        if (reminded === undefined) return false;
+        )));
+        if (Option.isNone(maybeReminded)) return false;
+        const reminded = maybeReminded.value;
         // A turn already sent to the comment's own conversation is reconciled there.
         const exclusive = yield* database.execute(pipe(
           Query.select({ key: run.key }), Query.from(run), Query.innerJoin(sent, Query.eq(sent.delivery, run.delivery)), Query.innerJoin(d, Query.eq(d.id, run.delivery)),
@@ -1206,10 +1337,14 @@ export class SqliteCommentStore implements ICommentStore {
 
   *askForProgress({ key, now }: { readonly key: string; readonly now: number }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError> {
     const kept = yield* attempt('ask for progress', this.database.transaction(Effect.gen({ self: this }, function* () {
-      const due = yield* this.progress.dueFor({ key, now });
-      const event = yield* this.queuedEvent(key);
-      const worker = yield* this.worker(key);
-      if (due === null || due.due !== 'ask' || event === null || worker === null || worker.attempt !== due.attempt) return Option.none();
+      const maybeDue = yield* this.progress.dueFor({ key, now });
+      const maybeEvent = yield* this.queuedEvent(key);
+      const maybeWorker = yield* this.worker(key);
+      if (Option.isNone(maybeDue) || maybeDue.value.due !== 'ask' || Option.isNone(maybeEvent) || Option.isNone(maybeWorker) || maybeWorker.value.attempt !== maybeDue.value.attempt) {
+        return Option.none();
+      }
+      const event = maybeEvent.value;
+      const worker = maybeWorker.value;
       const delivery = yield* this.progress.nextRequest(key);
       const target = targetKey(event.target);
       yield* onDisk(() => this.held.write({ name: heldMessage(delivery), text: progressRequestMessage({ key, url: event.url, worker, delivery }) }));
@@ -1217,49 +1352,54 @@ export class SqliteCommentStore implements ICommentStore {
       yield* this.progress.ask({ id: delivery, key, attempt: worker.attempt, at: now });
       return Option.some({ delivery, target });
     })));
-    yield* attempt('release superseded drafts', Effect.gen(() => this.forgetSuperseded(key)));
+    yield* attempt('release superseded drafts', Effect.gen(() => this.forgetSuperseded(Option.some(key))));
     return kept;
   }
 
   *fallBackProgress({ key, tag, now }: { readonly key: string; readonly tag: string; readonly now: number }): Effect.fn.Return<Option.Option<string>, WatchStoreError> {
     return yield* attempt('keep the check-in for a parent that gave no update', this.database.transaction(Effect.gen({ self: this }, function* () {
-      const due = yield* this.progress.dueFor({ key, now });
-      const request = yield* this.progress.open(key);
-      if (due === null || due.due !== 'fall back' || request === null) return Option.none();
-      const [turn] = yield* this.database.execute(pipe(
+      const maybeDue = yield* this.progress.dueFor({ key, now });
+      const maybeRequest = yield* this.progress.open(key);
+      if (Option.isNone(maybeDue) || maybeDue.value.due !== 'fall back' || Option.isNone(maybeRequest)) return Option.none();
+      const request = maybeRequest.value;
+      const maybeStartedAt = Option.flatMap(EffectArray.head(yield* this.database.execute(pipe(
         Query.select({ startedAt: a.claimed_at }), Query.from(a), Query.where(Query.and(Query.eq(a.key, key), Query.eq(a.attempt, request.attempt))),
-      ));
-      if (turn === undefined || turn.startedAt === null) return Option.none();
-      const text = checkInWithoutUpdate({ hours: checkInHours({ turnStartedAt: turn.startedAt, askedAt: request.askedAt }), tag });
+      ))), (turn) => Option.fromNullOr(turn.startedAt));
+      if (Option.isNone(maybeStartedAt)) return Option.none();
+      const text = checkInWithoutUpdate({ hours: checkInHours({ turnStartedAt: maybeStartedAt.value, askedAt: request.askedAt }), tag });
       const id = updateId({ covers: request.id, text });
       yield* this.keepUpdate({ id, key, text, update: 'no update', covers: request.id, at: now });
-      yield* this.closeProgress({ request, outcome: 'fallback', post: id, at: now });
+      yield* this.closeProgress({ request, outcome: 'fallback', post: Option.some(id), at: now });
       return Option.some(id);
     })));
   }
 
   *addPost(input: Parameters<ICommentStore['addPost']>[0]): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken> {
-    const maybeTaken = yield* attempt('keep a post to be made', this.database.transaction(Effect.gen({ self: this }, function* () {
-      const event = yield* this.queuedEvent(input.key);
-      if (event === null) return yield* Effect.fail(new Error(`${input.key} is no comment in the queue`));
+    const outcome = yield* attempt('keep a post to be made', this.database.transaction(Effect.gen({ self: this }, function* () {
+      const maybeEvent = yield* this.queuedEvent(input.key);
+      if (Option.isNone(maybeEvent)) return yield* Effect.fail(new Error(`${input.key} is no comment in the queue`));
       if (input.purpose === 'reply') {
         // A like gets one reply. Any other message gets one reply of each kind, from whichever agent hands each over first.
-        const kind = event.kind === 'reaction' ? null : yield* this.replyKindOf(input);
-        const first = yield* this.activeReply({ key: input.key, kind });
+        const maybeKind: Option.Option<ReplyKind> = maybeEvent.value.kind === 'reaction' ? Option.none() : Option.some(yield* this.replyKindOf(input));
+        const maybeFirst = yield* this.activeReply({ key: input.key, kind: maybeKind });
         // The same words again are that reply, as a retry is. Other words never get its link: they are refused.
-        if (first !== null && first.id !== (yield* this.postFor(input)).id) return { id: null, taken: alreadyHas({ kind, url: first.url }) };
+        if (Option.isSome(maybeFirst) && maybeFirst.value.id !== (yield* this.postFor(input)).id) {
+          return { kind: 'taken' as const, plain: alreadyHas({ kind: maybeKind, url: Option.fromNullOr(maybeFirst.value.url) }) };
+        }
       }
-      return { id: yield* this.keepPost(input), taken: null };
+      return { kind: 'kept' as const, id: yield* this.keepPost(input) };
     })));
-    yield* attempt('release superseded drafts', Effect.gen(() => this.forgetSuperseded(input.key)));
-    if (maybeTaken.id === null) return yield* Effect.fail(new ReplyKindTaken({ plain: maybeTaken.taken }));
-    return maybeTaken.id;
+    yield* attempt('release superseded drafts', Effect.gen(() => this.forgetSuperseded(Option.some(input.key))));
+    if (outcome.kind === 'taken') return yield* Effect.fail(new ReplyKindTaken({ plain: outcome.plain }));
+    return outcome.id;
   }
 
   /** A reply's kind: an addendum where its words open with the prefix for the plan pending when its comment was found, else a plan or an answer. */
   private *replyKindOf({ key, text }: { readonly key: string; readonly text: string }) {
-    const [pending] = yield* this.database.execute(pipe(Query.select({ url: pendingPlans.plan_url }), Query.from(pendingPlans), Query.where(Query.eq(pendingPlans.key, key))));
-    const kind: ReplyKind = pending !== undefined && updatesPlan({ words: text, plan: pending.url }) ? 'addendum' : isPlan(text) ? 'plan' : 'answer';
+    const maybePending = EffectArray.head(yield* this.database.execute(pipe(
+      Query.select({ url: pendingPlans.plan_url }), Query.from(pendingPlans), Query.where(Query.eq(pendingPlans.key, key)),
+    )));
+    const kind: ReplyKind = Option.exists(maybePending, (pending) => updatesPlan({ words: text, plan: pending.url })) ? 'addendum' : isPlan(text) ? 'plan' : 'answer';
     return kind;
   }
 
@@ -1274,11 +1414,22 @@ export class SqliteCommentStore implements ICommentStore {
    * identical words.
    */
   private *postFor({ key, purpose, text, threadTitle, images, statedModel }: Omit<KeptPost, 'at'>) {
-    const id = purpose === 'acknowledgement' || purpose === 'settled' ? keyOf({ of: key, id: purpose }) : images ? keyOf({ of: replyId(key, text), id: JSON.stringify(images) }) : replyId(key, text);
-    const maybeCount = threadTitle === undefined ? Option.none() : overlongTitle(threadTitle);
-    const missingModel = statedModel !== undefined && Option.isNone(statedModel);
+    const maybeImages = Option.fromUndefinedOr(images);
+    const id = purpose === 'acknowledgement' || purpose === 'settled'
+      ? keyOf({ of: key, id: purpose })
+      : Option.isSome(maybeImages) ? keyOf({ of: replyId(key, text), id: JSON.stringify(maybeImages.value) }) : replyId(key, text);
+    const maybeThreadTitle = Option.fromUndefinedOr(threadTitle);
+    const maybeCount = Option.flatMap(maybeThreadTitle, overlongTitle);
+    const maybeStatedModel = Option.fromUndefinedOr(statedModel);
+    const missingModel = Option.isSome(maybeStatedModel) && Option.isNone(maybeStatedModel.value);
     if ((Option.isNone(maybeCount) && !missingModel) || (yield* this.isKept(id))) return { id, maybeCount };
-    return { id: keyOf({ of: id, id: [...(Option.isSome(maybeCount) ? [`title\n${threadTitle}`] : []), ...(missingModel ? ['no model'] : [])].join('\n') }), maybeCount };
+    return {
+      id: keyOf({
+        of: id,
+        id: [...(Option.isSome(maybeCount) && Option.isSome(maybeThreadTitle) ? [`title\n${maybeThreadTitle.value}`] : []), ...(missingModel ? ['no model'] : [])].join('\n'),
+      }),
+      maybeCount,
+    };
   }
 
   /** Keeps the watch's fixed reply to a comment in a settled discussion. */
@@ -1291,38 +1442,48 @@ export class SqliteCommentStore implements ICommentStore {
     const { id, maybeCount } = yield* this.postFor(input);
     if (yield* this.isKept(id)) return id;
     yield* this.database.execute(Query.insert(posts, { id, key, purpose, added_at: at }));
-    if (input.images) yield* this.images.reserve(id, key, input.images);
+    const maybeImages = Option.fromUndefinedOr(input.images);
+    if (Option.isSome(maybeImages)) yield* this.images.reserve(id, key, maybeImages.value);
     yield* onDisk(() => this.held.write({ name: heldPost(id), text }));
     if (purpose === 'reply') yield* this.database.execute(Query.insert(replyKinds, { id, kind: yield* this.replyKindOf({ key, text }) }));
-    if (input.statedModel !== undefined) yield* this.keepStatedModel({ id, statedModel: input.statedModel });
+    const maybeStatedModel = Option.fromUndefinedOr(input.statedModel);
+    if (Option.isSome(maybeStatedModel)) yield* this.keepStatedModel({ id, statedModel: maybeStatedModel.value });
+    const maybeThreadTitle = Option.fromUndefinedOr(threadTitle);
     if (Option.isSome(maybeCount)) yield* this.titles.recordOverflow({ id, words: maybeCount.value });
-    else if (threadTitle !== undefined) yield* this.titles.suggest({ id, name: threadTitle, attempt: 0 });
+    else if (Option.isSome(maybeThreadTitle)) yield* this.titles.suggest({ id, name: maybeThreadTitle.value, attempt: 0 });
     return id;
   }
 
   *post({ id, now }: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError> {
     return yield* attempt('read a post', Effect.gen({ self: this }, function* () {
-      const [row] = yield* this.database.execute(pipe(
+      const maybeRow = EffectArray.head(yield* this.database.execute(pipe(
         Query.select({
           event: EVENT, purpose: p.purpose, postingAt: p.posting_at, thereBefore: p.there_before, postedPost: p.posted_post, postedUrl: p.posted_url, refused: p.refused,
           verdict: s.verdict, reasons: s.reasons, overlongTitleWords: overflow.words, update: u.kind, modelOf: stated.post_id, model: stated.model,
         }),
         Query.from(p), Query.innerJoin(c, Query.eq(c.key, p.key)), Query.leftJoin(s, Query.eq(s.id, p.id)), Query.leftJoin(overflow, Query.eq(overflow.post_id, p.id)),
         Query.leftJoin(u, Query.eq(u.id, p.id)), Query.leftJoin(stated, Query.eq(stated.post_id, p.id)), Query.where(Query.eq(p.id, id)),
-      ));
-      if (row === undefined) return yield* Effect.fail(new Error(`there is no post ${id}`));
+      )));
+      if (Option.isNone(maybeRow)) return yield* Effect.fail(new Error(`there is no post ${id}`));
+      const row = maybeRow.value;
+      const maybePostedPost = Option.fromNullOr(row.postedPost);
+      const maybeRefused = Option.fromNullOr(row.refused);
+      const maybeVerdict = Option.fromNullOr(row.verdict);
+      const maybeOverlong = Option.fromNullOr(row.overlongTitleWords);
+      const maybePostingAt = Option.fromNullOr(row.postingAt);
+      const sort: PostSort = { purpose: row.purpose, update: Option.fromNullOr(row.update) };
       // A draft sent back is never posted, and its words are kept only until its thread is told.
-      const done = row.postedPost !== null || row.refused !== null || row.verdict === 'sent back';
+      const done = Option.isSome(maybePostedPost) || Option.isSome(maybeRefused) || Option.contains(maybeVerdict, 'sent back');
       return {
         id, event: row.event, purpose: row.purpose as Purpose, text: done ? '' : yield* onDisk(() => this.held.read(heldPost(id))),
-        ...(row.overlongTitleWords === null ? {} : { overlongTitleWords: row.overlongTitleWords }),
-        missingModel: row.modelOf !== null && row.model === null,
-        mayHaveJustLanded: row.postingAt !== null && row.postingAt > now - THREAD_SHOWS_A_POST_AFTER_SECONDS,
+        ...(Option.isSome(maybeOverlong) ? { overlongTitleWords: maybeOverlong.value } : {}),
+        missingModel: Option.isSome(Option.fromNullOr(row.modelOf)) && Option.isNone(Option.fromNullOr(row.model)),
+        mayHaveJustLanded: Option.exists(maybePostingAt, (postingAt) => postingAt > now - THREAD_SHOWS_A_POST_AFTER_SECONDS),
         thereBefore: row.thereBefore,
-        posted: row.postedPost === null ? Option.none() : Option.some({ post: row.postedPost, url: row.postedUrl ?? '' }),
+        posted: Option.map(maybePostedPost, (postedPost) => ({ post: postedPost, url: Option.getOrElse(Option.fromNullOr(row.postedUrl), () => '') })),
         refused: row.refused,
-        style: row.verdict === null ? null : { verdict: row.verdict, reasons: row.reasons ?? [] },
-        fixed: fixedPost(row), timed: isTimed(row),
+        style: Option.getOrNull(Option.map(maybeVerdict, (verdict) => ({ verdict, reasons: Option.getOrElse(Option.fromNullOr(row.reasons), () => []) }))),
+        fixed: Option.getOrNull(fixedPost(sort)), timed: isTimed(sort),
       };
     }));
   }
@@ -1342,32 +1503,38 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *recordNotPosted(id: string): Effect.fn.Return<void, WatchStoreError> {
-    yield* attempt('record a post not made', this.database.execute(pipe(Query.update(posts, { posting_at: null, there_before: null }), Query.where(Query.eq(posts.id, id)))));
+    yield* attempt('record a post not made', this.database.execute(pipe(
+      Query.update(posts, {
+        posting_at: Option.getOrNull(Option.none<number>()), there_before: Option.getOrNull(Option.none<ReadonlyArray<string>>()),
+      }),
+      Query.where(Query.eq(posts.id, id)),
+    )));
   }
 
   *recordPosted(input: { readonly id: string; readonly post: string; readonly url: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError> {
     const { database } = this;
     yield* attempt('record a post', Effect.gen({ self: this }, function* () {
-      const answered = yield* database.transaction(Effect.gen(function* () {
+      const maybeAnswered = yield* database.transaction(Effect.gen(function* () {
         yield* database.execute(pipe(
           Query.update(posts, { posted_at: input.at, posted_post: input.post, posted_url: input.url }), Query.where(Query.and(Query.eq(posts.id, input.id), Query.isNull(posts.posted_at))),
         ));
         // A comment answered as settled only after it was found queued (`answerSettled`) has its words held too.
-        const [reply] = yield* database.execute(pipe(
+        const maybeReply = EffectArray.head(yield* database.execute(pipe(
           Query.select({ key: p.key }), Query.from(p), Query.where(Query.and(Query.eq(p.id, input.id), Query.in(p.purpose, 'reply', 'edit', 'settled'))),
-        ));
-        if (reply === undefined) return null;
+        )));
+        if (Option.isNone(maybeReply)) return Option.none();
+        const reply = maybeReply.value;
         const late = yield* database.execute(pipe(
           Query.update(posts, { refused: 'already answered' }),
           Query.where(Query.and(Query.eq(posts.key, reply.key), Query.eq(posts.purpose, 'delay'), Query.isNull(posts.posted_at), Query.isNull(posts.refused))),
           Query.returning({ id: posts.id }),
         ));
-        return { key: reply.key, late };
+        return Option.some({ key: reply.key, late });
       }));
       yield* onDisk(() => {
-        if (answered === null) return;
-        this.held.remove(heldEvent(answered.key));
-        for (const notice of answered.late) this.held.remove(heldPost(notice.id));
+        if (Option.isNone(maybeAnswered)) return;
+        this.held.remove(heldEvent(maybeAnswered.value.key));
+        for (const notice of maybeAnswered.value.late) this.held.remove(heldPost(notice.id));
       });
       yield* this.images.cleanup();
       yield* onDisk(() => this.held.remove(heldPost(input.id)));
@@ -1390,16 +1557,21 @@ export class SqliteCommentStore implements ICommentStore {
   *sentBackCount(id: string): Effect.fn.Return<number, WatchStoreError> {
     const { database } = this;
     return yield* attempt('count the drafts sent back', Effect.gen(function* () {
-      const [draft] = yield* database.execute(pipe(
+      const maybeDraft = EffectArray.head(yield* database.execute(pipe(
         Query.select({ key: p.key, purpose: p.purpose, covers: u.covers }), Query.from(p), Query.leftJoin(u, Query.eq(u.id, p.id)), Query.where(Query.eq(p.id, id)),
-      ));
-      if (draft === undefined) return 0;
+      )));
+      if (Option.isNone(maybeDraft)) return 0;
+      const draft = maybeDraft.value;
       const sentBack = yield* database.execute(pipe(
         Query.select({ id: p.id, covers: u.covers }), Query.from(p), Query.innerJoin(s, Query.eq(s.id, p.id)), Query.leftJoin(u, Query.eq(u.id, p.id)),
         Query.where(Query.and(Query.eq(s.verdict, 'sent back'), Query.eq(p.key, draft.key), Query.eq(p.purpose, draft.purpose))),
       ));
       // A reply covers nothing, so every reply to its event counts.
-      return sentBack.filter(({ covers }) => covers === draft.covers).length;
+      const maybeDraftCovers = Option.fromNullOr(draft.covers);
+      return sentBack.filter(({ covers }) => {
+        const maybeCovers = Option.fromNullOr(covers);
+        return Option.isNone(maybeDraftCovers) ? Option.isNone(maybeCovers) : Option.contains(maybeCovers, maybeDraftCovers.value);
+      }).length;
     }));
   }
 
@@ -1407,12 +1579,12 @@ export class SqliteCommentStore implements ICommentStore {
     yield* attempt('record a refusal', Effect.gen({ self: this }, function* () {
       yield* this.refuse({ id, why });
       // A terminal refusal during Prepare has no delivery whose cleanup could release the plan.
-      const [approval] = yield* this.database.execute(pipe(
+      const maybeApproval = EffectArray.head(yield* this.database.execute(pipe(
         Query.select({ key: c.key }), Query.from(c), Query.innerJoin(p, Query.eq(p.key, c.key)),
         Query.where(Query.and(Query.eq(p.id, id), Query.eq(p.purpose, 'acknowledgement'), Query.isNotNull(p.refused), Query.isNull(c.delivery))),
-      ));
+      )));
       yield* onDisk(() => {
-        if (approval !== undefined) this.held.remove(heldEvent(approval.key));
+        if (Option.isSome(maybeApproval)) this.held.remove(heldEvent(maybeApproval.value.key));
         this.held.remove(heldPost(id));
       });
     }));
@@ -1449,11 +1621,11 @@ export class SqliteCommentStore implements ICommentStore {
   }
 
   *standsRejected(key: string): Effect.fn.Return<boolean, WatchStoreError> {
-    const [last] = yield* attempt('read the last of a conversation', this.database.execute(pipe(
+    const maybeLast = EffectArray.head(yield* attempt('read the last of a conversation', this.database.execute(pipe(
       Query.select({ kind: newest.kind }), Query.from(newest), Query.innerJoin(c, Query.and(Query.eq(c.source, newest.source), Query.eq(c.ref, newest.ref))),
       Query.where(Query.and(Query.eq(c.key, key), Query.eq(newest.found, 'queued'))), Query.orderBy(newest.rowid, 'desc'), Query.limit(1),
-    )));
-    return last?.kind === 'plan rejected';
+    ))));
+    return Option.exists(maybeLast, (last) => last.kind === 'plan rejected');
   }
 }
 

@@ -65,3 +65,10 @@ test('at its widest slot each workflow keeps only its last counts', () => {
   expect(thinned.length).toBeLessThanOrEqual(workflows.size * BUCKETS.length);
   for (const workflow of workflows) expect(countsAt(thinned, workflow, Infinity)).toEqual(countsAt(history, workflow, Infinity));
 });
+
+test('empty and single-row histories are handled cleanly even under tiny budgets', () => {
+  const empty: QueueCountRow[] = [];
+  expect(thinQueueHistory(empty, { budgetBytes: 0, firstSlotSeconds: 60 })).toBe(empty);
+  const single: QueueCountRow[] = [{ at: 100, workflow: 'Retention', bucket: 'queued', tasks: 1 }];
+  expect(thinQueueHistory(single, { budgetBytes: 1, firstSlotSeconds: 60 })).toEqual(single);
+});

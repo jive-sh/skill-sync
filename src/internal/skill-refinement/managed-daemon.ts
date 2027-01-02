@@ -1,6 +1,6 @@
 import { Effect, Option } from 'effect';
 import { join } from 'node:path';
-import { classifierBinding, classifierConnector } from './model-bindings';
+import { classifierBindingOption, classifierConnector } from './model-bindings';
 import { makeJiveDaemonLiveWait, makeJiveDaemonModelReport, managedWorkerProxy } from './managed-worker-credentials';
 import { servedSteps } from './managed-wait';
 import { ManagedUsageReports } from './managed-usage';
@@ -30,7 +30,7 @@ export const managedDaemon = ({ home, organization, machineId, serviceBackoff, s
   readonly skillSync: SkillSyncServiceRequest;
 }): Managed => {
   // A literal import lets the executable bundle the managed runtime before it is needed.
-  let run: typeof runManagedTurn | undefined;
+  let maybeRun = Option.none<typeof runManagedTurn>();
   const report = makeJiveDaemonModelReport(home, organization);
   const steps = servedSteps({ workflows, computeStepsOf: (graph) => computeResourcesOf(graph).flatMap((resource) => resource.steps) });
   return {
@@ -48,44 +48,60 @@ export const managedDaemon = ({ home, organization, machineId, serviceBackoff, s
     },
     connect: async () => {
       const proxy = await managedWorkerProxy(home, organization);
-      run ??= (await import('skill-sync-managed-runtime')).runManagedTurn;
+      if (Option.isNone(maybeRun)) {
+        maybeRun = Option.some((await import('skill-sync-managed-runtime')).runManagedTurn);
+      }
       return proxy;
     },
     workOnce: async ({ deployment, request, filesForRun, config, writer, modelOffers, usage }: TurnInput) => {
-      if (run === undefined) throw new Error('Managed skill refinement is not connected');
-      const worker = machineId();
-      if (worker === undefined) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
+      if (Option.isNone(maybeRun)) throw new Error('Managed skill refinement is not connected');
+      const maybeWorker = Option.fromUndefinedOr(machineId());
+      if (Option.isNone(maybeWorker)) throw new Error('this machine is not signed in to skill-sync, so it has no ID to work under');
+      const worker = maybeWorker.value;
       // A step taken now would fail at its first read of the synced skills, and the organization would hand out the next at once.
       const maybeWaitEnd = serviceBackoff.waitEndsAt();
       if (Option.isSome(maybeWaitEnd)) {
         throw new Error(`the Skill Sync service is refusing this machine's requests, so it takes nothing until ${new Date(maybeWaitEnd.value).toISOString()}, when the wait after its last refusal ends`);
       }
-      const reports = usage && new ManagedUsageReports({
-        deployment, request,
-        usage: {
-          signal: AbortSignal.any([signal, usage.signal, reportingSession?.() ?? signal]),
-          observeOffers: usage.observeOffers,
-          *enabled() {
-            return (yield* usage.enabled()) && machineId() === worker && Option.isNone(serviceBackoff.waitEndsAt());
-          },
+      const maybeReports = Option.map(
+        Option.fromUndefinedOr(usage),
+        (activeUsage) => {
+          const reportingSignal = Option.match(Option.fromUndefinedOr(reportingSession), {
+            onNone: () => signal,
+            onSome: (session) => session(),
+          });
+          return new ManagedUsageReports({
+            deployment,
+            request,
+            usage: {
+              signal: AbortSignal.any([signal, activeUsage.signal, reportingSignal]),
+              observeOffers: activeUsage.observeOffers,
+              *enabled() {
+                return (yield* activeUsage.enabled()) && Option.contains(Option.fromUndefinedOr(machineId()), worker) && Option.isNone(serviceBackoff.waitEndsAt());
+              },
+            },
+          });
         },
-      });
-      return run({
+      );
+      return maybeRun.value({
         deployment,
         // The pinned runtime requires this callback. The proxy discards the authorization header.
         token: async () => '',
         filesForRun,
         worker,
-        request: reports?.request ?? request,
+        request: Option.match(maybeReports, { onNone: () => request, onSome: (reports) => reports.request }),
         skillSync,
         cacheRoot: join(config.folders.local, 'managed-worker'),
         jev: {
-          apiKey: () => classifierBinding(config)?.key ?? '', model: config.jevModel,
-          maybeConnector: Option.map(Option.fromUndefinedOr(classifierBinding(config)), () => classifierConnector),
+          apiKey: () => Option.match(classifierBindingOption(config), { onNone: () => '', onSome: ({ key }) => key }),
+          model: config.jevModel,
+          maybeConnector: Option.map(classifierBindingOption(config), () => classifierConnector),
         },
         modelOffers,
         writer,
-      }).finally(() => reports?.close());
+      }).finally(() => {
+        if (Option.isSome(maybeReports)) maybeReports.value.close();
+      });
     },
   };
 };

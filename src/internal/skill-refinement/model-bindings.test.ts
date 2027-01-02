@@ -8,7 +8,7 @@ import type { WriterAvailability } from '../writer/interface';
 import { accountAvailability, WriterGroup, unavailable } from '../writer/selection';
 import type { InferenceSubscriptionSetting } from '../writer/subscriptions';
 import { managedWriter } from './managed-writer';
-import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
+import { boundWriterOption, classifierBinding, classifierBindingOption, draftingNotRunning, draftingNotRunningOption, refinementModels, refinementWriters } from './model-bindings';
 
 const config = { jevModel: 'jev-latest', typesafeApiKey: () => 'private-token' };
 const claude = { provider: 'claude', model: 'claude-opus-5-5', account: '/private/first' } as const;
@@ -429,5 +429,23 @@ test.each<{
   const { writers } = fixture(subscriptions, missing === undefined ? {} : { missing });
   expect(writers.unbound).toEqual(unbound);
   expect(draftingNotRunning(writers)).toBe(drafting);
+  expect(draftingNotRunningOption(writers)).toEqual(Option.fromUndefinedOr(drafting));
   expect(JSON.stringify([writers.unbound, draftingNotRunning(writers) ?? ''])).not.toContain('/private');
+});
+
+test('Option helpers expose classifier bindings and exact writer matches without null or undefined sentinels', async () => {
+  expect(Option.map(classifierBindingOption(config), ({ selected, key }) => ({ connector: selected.connector, key })))
+    .toEqual(Option.some({ connector: 'TypeSafe', key: 'private-token' }));
+  expect(classifierBindingOption({ ...config, typesafeApiKey: () => '   ' })).toEqual(Option.none());
+  expect(classifierBindingOption({ ...config, jevModel: 'other' })).toEqual(Option.none());
+
+  const { writers, offers } = fixture([claude, codex]);
+  const [first] = await offers();
+  expect(first).toBeDefined();
+  const matched = boundWriterOption(writers, first!);
+  expect(Option.map(matched, (backend) => ({ tool: backend.tool, model: backend.model })))
+    .toEqual(Option.some({ tool: 'Claude-1', model: claude.model }));
+  expect(boundWriterOption(writers, { ...first!, connector: 'Claude-2' })).toEqual(Option.none());
+  expect(boundWriterOption(writers, { ...first!, resource: 'writer2' })).toEqual(Option.none());
+  expect(boundWriterOption(writers, { ...first!, model: 'unknown-model' })).toEqual(Option.none());
 });

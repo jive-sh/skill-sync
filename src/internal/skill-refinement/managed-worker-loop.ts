@@ -1,5 +1,5 @@
 import { describeFailure } from '@jive-sh/workflow-platform';
-import { Option } from 'effect';
+import { Option, Predicate } from 'effect';
 import type { FeedbackToSend } from './feedback/outbox';
 import type { FinishedTurn } from './managed-wait';
 
@@ -21,10 +21,11 @@ const MAX_REFUSAL_CHARACTERS = 500;
  * leaves out. Any other data is left out too, since it could hold anything.
  */
 const refusalOf = (error: object): string => {
-  const data = 'data' in error ? error.data : undefined;
-  if (data === null || typeof data !== 'object' || !('tag' in data) || !('message' in data)) return '';
-  if (typeof data.tag !== 'string' || typeof data.message !== 'string') return '';
-  return ` (${`${data.tag}: ${data.message}`.slice(0, MAX_REFUSAL_CHARACTERS)})`;
+  if (!('data' in error) || !Predicate.isObject(error['data'])) return '';
+  const data = error['data'];
+  if (!('tag' in data) || !('message' in data)) return '';
+  if (typeof data['tag'] !== 'string' || typeof data['message'] !== 'string') return '';
+  return ` (${`${data['tag']}: ${data['message']}`.slice(0, MAX_REFUSAL_CHARACTERS)})`;
 };
 
 /**
@@ -32,14 +33,16 @@ const refusalOf = (error: object): string => {
  * as Effect's tagged errors keep it, and printed the platform's failed call as only `PlatformCallFailed: call=take`.
  */
 export const describeManagedFailure = (error: unknown): string => {
-  let text = describeFailure(error) + (error !== null && typeof error === 'object' ? refusalOf(error) : '');
-  let current = error;
+  let text = describeFailure(error) + (Predicate.isObject(error) ? refusalOf(error) : '');
+  let current: unknown = error;
   for (let depth = 0; depth < 5; depth++) {
-    if (current === null || typeof current !== 'object' || !('cause' in current) || current.cause === undefined
+    if (!Predicate.isObject(current) || !('cause' in current)
       || Object.prototype.propertyIsEnumerable.call(current, 'cause')) break;
-    current = current.cause;
+    const maybeCause = Option.fromUndefinedOr(current['cause']);
+    if (Option.isNone(maybeCause)) break;
+    current = maybeCause.value;
     text += `; cause: ${describeFailure(current)}`;
-    if (current !== null && typeof current === 'object') text += refusalOf(current);
+    if (Predicate.isObject(current)) text += refusalOf(current);
   }
   return text;
 };

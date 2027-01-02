@@ -27,12 +27,33 @@ test('proxied worker function and HTTP decoders validate requestId, tags, and re
   expect(await httpResponse.json()).toEqual({ task: 'task_1' });
 
   const badFn = (envelope: JiveDaemonAnswer) => () => decodeProxiedFunction(envelope, 'request');
+  expect(badFn({ requestId: 'request', response: undefined }))
+    .toThrow('jive-daemon did not return a ProxiedWorkerFunction answer');
+  expect(badFn({ requestId: 'request', response: { _tag: 'ProxiedWorkerFunction', status: 200.5, bodyJson: '{}' } }))
+    .toThrow('malformed worker function proxy response');
   expect(badFn({ requestId: 'request', response: { _tag: 'Refused', reason: 'worker proxy requests are available only to the installed skill-sync daemon' } }))
     .toThrow('jive-daemon refused the worker function proxy request: worker proxy requests are available only to the installed skill-sync daemon');
   expect(badFn({ requestId: 'request', response: { _tag: 'Failed', message: 'jive-daemon could not answer ProxyOrganizationWorkerFunction' } }))
     .toThrow('jive-daemon could not answer the worker function proxy request: jive-daemon could not answer ProxyOrganizationWorkerFunction');
   expect(badFn({ requestId: 'wrong-id', response: { _tag: 'ProxiedWorkerFunction', status: 200, bodyJson: '{}' } }))
     .toThrow('ProxiedWorkerFunction');
+
+  expect(() => decodeProxiedHttp({ requestId: 'request', response: undefined }, 'request'))
+    .toThrow('jive-daemon did not return a ProxiedWorkerHttp answer');
+  expect(() => decodeProxiedHttp({ requestId: 'request', response: { _tag: 'ProxiedWorkerHttp', status: 200 } }, 'request'))
+    .toThrow('malformed worker HTTP proxy response');
+});
+
+test('makeJiveDaemonConvexFetch rejects invalid RPC paths, non-JSON bodies, and missing paths before calling jive-daemon', async () => {
+  const convexFetch = makeJiveDaemonConvexFetch('/nonexistent-home');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/other', { method: 'POST', body: '{}' }))
+    .rejects.toThrow('Unexpected Convex RPC path');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/query', { method: 'POST', body: 'not-json' }))
+    .rejects.toThrow('non-JSON Convex RPC body');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/query', { method: 'POST', body: 'null' }))
+    .rejects.toThrow('without function path');
+  await expect(convexFetch('https://jive-daemon-proxy.invalid/api/query', { method: 'POST', body: '{}' }))
+    .rejects.toThrow('without function path');
 });
 
 test.skipIf(process.platform === 'win32')('managedWorkerProxy checks jive-daemon session and routes Convex RPCs and HTTP calls without worker tokens', async () => {

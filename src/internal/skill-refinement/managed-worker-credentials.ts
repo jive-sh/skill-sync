@@ -1,4 +1,4 @@
-import { Option, Schema } from 'effect';
+import { Array as EffectArray, Option, Predicate, Schema } from 'effect';
 import { askJiveDaemon, RUN_JIVE_UPGRADE, type JiveDaemonAnswer } from '../jive-daemon';
 import { whyNotAFunctionResult } from './managed-deployment-fetch';
 import type { AwaitLiveAnswer } from './managed-wait';
@@ -10,6 +10,7 @@ const ORGANIZATION = 'jive-sh';
 const PROXY_TIMEOUT_SECONDS = 30;
 /** Enough for base64-encoded worker file transfers up to 16 MiB. */
 const PROXY_MAX_CHARACTERS = 24 * 1024 * 1024;
+const JIVE_DAEMON_UNREADABLE = 'the daemon could not read that request';
 
 /** Placeholder deployment URL passed to the managed runtime; all network I/O is proxied through `jive-daemon`. */
 export const PROXY_DEPLOYMENT_URL = new URL('https://jive-daemon-proxy.invalid/');
@@ -17,24 +18,30 @@ export const PROXY_DEPLOYMENT_URL = new URL('https://jive-daemon-proxy.invalid/'
 export type WorkerSitePath = '/worker/files' | '/worker/feedback' | '/worker/feedback/retract';
 export type OrganizationSiteSender = (path: WorkerSitePath, query: Record<string, string>, init: RequestInit) => Promise<Response>;
 
+const responseOf = (envelope: JiveDaemonAnswer) => Option.fromUndefinedOr(envelope.response);
+
 const requireProxiedResponse = (
   envelope: JiveDaemonAnswer,
   requestId: string,
   expectedTag: 'ProxiedWorkerFunction' | 'ProxiedWorkerHttp',
   what: string,
 ): Record<string, unknown> => {
-  const response = envelope.response;
-  if ((response?._tag === 'Failed' && envelope.requestId === '')
-    || (response?._tag === 'Refused' && response['reason'] === 'the daemon could not read that request')) {
+  const maybeResponse = responseOf(envelope);
+  if (Option.isNone(maybeResponse)) {
+    throw new Error(`jive-daemon did not return a ${expectedTag} answer for ${what}`);
+  }
+  const response = maybeResponse.value;
+  if ((response._tag === 'Failed' && envelope.requestId === '')
+    || (response._tag === 'Refused' && response['reason'] === JIVE_DAEMON_UNREADABLE)) {
     throw new WorkerProxyRefused(`jive-daemon could not read ${what}. To enable worker requests, ${RUN_JIVE_UPGRADE}.`);
   }
-  if (response?._tag === 'Refused' && typeof response['reason'] === 'string') {
+  if (response._tag === 'Refused' && typeof response['reason'] === 'string') {
     throw new WorkerProxyRefused(`jive-daemon refused ${what}: ${response['reason']}`);
   }
-  if (response?._tag === 'Failed' && typeof response['message'] === 'string') {
+  if (response._tag === 'Failed' && typeof response['message'] === 'string') {
     throw new Error(`jive-daemon could not answer ${what}: ${response['message']}. Check \`jive daemons\` and retry.`);
   }
-  if (envelope.requestId !== requestId || response?._tag !== expectedTag) {
+  if (envelope.requestId !== requestId || response._tag !== expectedTag) {
     throw new Error(`jive-daemon did not return a ${expectedTag} answer for ${what}`);
   }
   return response;
@@ -63,13 +70,15 @@ export const decodeProxiedHttp = (envelope: JiveDaemonAnswer, requestId: string)
   return new Response(new Uint8Array(Buffer.from(bodyBase64, 'base64')), { status, headers });
 };
 
-const bodyToBase64 = async (body: RequestInit['body']): Promise<string | undefined> => {
-  if (body === undefined || body === null) return undefined;
-  if (typeof body === 'string') return Buffer.from(body, 'utf8').toString('base64');
-  if (body instanceof Uint8Array) return Buffer.from(body).toString('base64');
-  if (body instanceof ArrayBuffer) return Buffer.from(new Uint8Array(body)).toString('base64');
-  const bytes = new Uint8Array(await new Response(body).arrayBuffer());
-  return Buffer.from(bytes).toString('base64');
+const bodyToBase64 = async (body: RequestInit['body']): Promise<Option.Option<string>> => {
+  const maybeBody = Option.fromNullishOr(body);
+  if (Option.isNone(maybeBody)) return Option.none();
+  const present = maybeBody.value;
+  if (typeof present === 'string') return Option.some(Buffer.from(present, 'utf8').toString('base64'));
+  if (present instanceof Uint8Array) return Option.some(Buffer.from(present).toString('base64'));
+  if (present instanceof ArrayBuffer) return Option.some(Buffer.from(new Uint8Array(present)).toString('base64'));
+  const bytes = new Uint8Array(await new Response(present).arrayBuffer());
+  return Option.some(Buffer.from(bytes).toString('base64'));
 };
 
 /**
@@ -80,31 +89,53 @@ const bodyToBase64 = async (body: RequestInit['body']): Promise<string | undefin
 export const makeJiveDaemonConvexFetch = (home: string, organization = ORGANIZATION): typeof fetch =>
   (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(input instanceof Request ? input.url : input);
-    const match = /^\/api\/(query|mutation|action)$/.exec(url.pathname);
-    if (match === null) {
+    const maybeKind = Option.flatMap(
+      Option.fromNullOr(/^\/api\/(query|mutation|action)$/.exec(url.pathname)),
+      (match) => EffectArray.get(match, 1),
+    );
+    if (Option.isNone(maybeKind)) {
       throw new Error(`Unexpected Convex RPC path through worker proxy: ${url.pathname}`);
     }
-    const kind = match[1] as 'query' | 'mutation' | 'action';
-    const rawBody = input instanceof Request ? await input.text() : typeof init?.body === 'string' ? init.body : '';
-    let parsed: { readonly path?: unknown; readonly args?: unknown };
+    const kind = maybeKind.value as 'query' | 'mutation' | 'action';
+    const maybeInit = Option.fromUndefinedOr(init);
+    const rawBody = input instanceof Request
+      ? await input.text()
+      : Option.match(
+        Option.flatMap(maybeInit, (options) => Option.fromNullishOr(options.body)),
+        { onNone: () => '', onSome: (body) => (typeof body === 'string' ? body : '') },
+      );
+    let parsed: unknown;
     try {
       parsed = JSON.parse(rawBody);
     } catch {
       throw new Error(`Worker proxy received non-JSON Convex RPC body for ${url.pathname}`);
     }
-    const fnPath = parsed.path;
+    if (!Predicate.isObject(parsed)) {
+      throw new Error(`Worker proxy received Convex RPC without function path on ${url.pathname}`);
+    }
+    const fnPath = 'path' in parsed ? parsed['path'] : '';
     if (typeof fnPath !== 'string' || fnPath.length === 0) {
       throw new Error(`Worker proxy received Convex RPC without function path on ${url.pathname}`);
     }
-    const rawArgs = parsed.args ?? {};
-    const unwrappedArgs = Array.isArray(rawArgs) ? (rawArgs.length === 1 ? rawArgs[0] : undefined) : rawArgs;
-    if (typeof unwrappedArgs !== 'object' || unwrappedArgs === null || Array.isArray(unwrappedArgs)) {
+    const rawArgs: unknown = 'args' in parsed
+      ? Option.getOrElse(Option.fromNullishOr(parsed['args']), () => ({}))
+      : {};
+    const maybeUnwrappedArgs: Option.Option<unknown> = Array.isArray(rawArgs)
+      ? (rawArgs.length === 1 ? EffectArray.head(rawArgs) : Option.none())
+      : Option.some(rawArgs);
+    const maybeArgsRecord = Option.filter(
+      maybeUnwrappedArgs,
+      (value): value is Record<string, unknown> => Predicate.isObject(value) && !Array.isArray(value),
+    );
+    if (Option.isNone(maybeArgsRecord)) {
       throw new Error(`Worker proxy received unsupported Convex RPC args shape on ${url.pathname}`);
     }
+    const unwrappedArgs = maybeArgsRecord.value;
     const argsJson = JSON.stringify(unwrappedArgs);
+    const maybeSignal = Option.flatMap(maybeInit, (options) => Option.fromNullishOr(options.signal));
     const answer = await askJiveDaemon({
       home,
-      ...(fnPath === 'workers:take' && 'reportOnly' in unwrappedArgs && init?.signal ? { signal: init.signal } : {}),
+      ...(fnPath === 'workers:take' && 'reportOnly' in unwrappedArgs && Option.isSome(maybeSignal) ? { signal: maybeSignal.value } : {}),
       request: {
         _tag: 'ProxyOrganizationWorkerFunction',
         organization,
@@ -136,15 +167,15 @@ export const makeJiveDaemonConvexFetch = (home: string, organization = ORGANIZAT
  */
 export const makeJiveDaemonSiteSender = (home: string, organization = ORGANIZATION): OrganizationSiteSender =>
   async (path, query, init) => {
-    const method = (init.method ?? 'GET').toUpperCase();
+    const method = Option.getOrElse(Option.fromUndefinedOr(init.method), () => 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'POST') {
       throw new Error(`Unsupported worker HTTP proxy method: ${method}`);
     }
     const search = new URLSearchParams(query).toString();
     const pathAndQuery = search.length > 0 ? `${path}?${search}` : path;
     const headers = new Headers(init.headers);
-    const contentType = headers.get('content-type') ?? undefined;
-    const bodyBase64 = method === 'POST' ? await bodyToBase64(init.body) : undefined;
+    const maybeContentType = Option.fromNullOr(headers.get('content-type'));
+    const maybeBodyBase64 = method === 'POST' ? await bodyToBase64(init.body) : Option.none<string>();
     const answer = await askJiveDaemon({
       home,
       request: {
@@ -152,8 +183,8 @@ export const makeJiveDaemonSiteSender = (home: string, organization = ORGANIZATI
         organization,
         method,
         pathAndQuery,
-        ...(contentType !== undefined ? { contentType } : {}),
-        ...(bodyBase64 !== undefined ? { bodyBase64 } : {}),
+        ...(Option.isSome(maybeContentType) ? { contentType: maybeContentType.value } : {}),
+        ...(Option.isSome(maybeBodyBase64) ? { bodyBase64: maybeBodyBase64.value } : {}),
       },
       what: `the worker HTTP proxy request to ${path}`,
       timeoutSeconds: PROXY_TIMEOUT_SECONDS,
@@ -170,7 +201,6 @@ export const makeJiveDaemonSiteSender = (home: string, organization = ORGANIZATI
 const LIVE_WAIT_GRACE_SECONDS = 30;
 /** The steps of a live wait's answer are few: its size is bounded by the steps a worker serves. */
 const LIVE_WAIT_MAX_CHARACTERS = 1024 * 1024;
-const JIVE_DAEMON_UNREADABLE = 'the daemon could not read that request';
 
 /**
  * One wait on the organization's live `workers:waiting` query for `steps`, held by jive-daemon
@@ -198,15 +228,17 @@ export const makeJiveDaemonLiveWait = (
   } catch (error) {
     return { _tag: 'Failed', reason: error instanceof Error ? error.message : 'jive-daemon could not be asked' };
   }
-  const response = answer.response;
-  if (answer.requestId === '' || (response?._tag === 'Refused' && response['reason'] === JIVE_DAEMON_UNREADABLE)) {
+  const maybeResponse = responseOf(answer);
+  if (answer.requestId === '' || Option.exists(maybeResponse, (response) => response._tag === 'Refused' && response['reason'] === JIVE_DAEMON_UNREADABLE)) {
     return { _tag: 'Unsupported', reason: `jive-daemon can't wait for tasks live; ${RUN_JIVE_UPGRADE}` };
   }
   if (answer.requestId !== answer.sentId) return { _tag: 'Failed', reason: 'jive-daemon answered another request' };
-  if (response?._tag === 'WorkerQueryAnswer' && typeof response['valueJson'] === 'string') return { _tag: 'Answer', valueJson: response['valueJson'] };
-  if (response?._tag === 'WorkerQueryWaitEnded') return { _tag: 'Ended' };
-  if (response?._tag === 'Refused' && typeof response['reason'] === 'string') return { _tag: 'Unsupported', reason: `the live wait was refused: ${response['reason']}` };
-  if (response?._tag === 'Failed' && typeof response['message'] === 'string') return { _tag: 'Failed', reason: response['message'] };
+  if (Option.isNone(maybeResponse)) return { _tag: 'Failed', reason: 'jive-daemon gave no answer to the live wait' };
+  const response = maybeResponse.value;
+  if (response._tag === 'WorkerQueryAnswer' && typeof response['valueJson'] === 'string') return { _tag: 'Answer', valueJson: response['valueJson'] };
+  if (response._tag === 'WorkerQueryWaitEnded') return { _tag: 'Ended' };
+  if (response._tag === 'Refused' && typeof response['reason'] === 'string') return { _tag: 'Unsupported', reason: `the live wait was refused: ${response['reason']}` };
+  if (response._tag === 'Failed' && typeof response['message'] === 'string') return { _tag: 'Failed', reason: response['message'] };
   return { _tag: 'Failed', reason: 'jive-daemon gave no answer to the live wait' };
 };
 
@@ -239,15 +271,17 @@ export const makeJiveDaemonModelReport = (home: string, organization = ORGANIZAT
  * to sign in: an answer to another request, or one jive-daemon couldn't give, says why, since signing in changes nothing.
  */
 const requireSignedIn = (answer: JiveDaemonAnswer & { readonly sentId: string }): void => {
-  const response = answer.response;
+  const maybeResponse = responseOf(answer);
   const unanswered = (reason: string) => new Error(`could not learn from jive-daemon whether this machine is signed in to Jive: ${reason}`);
-  if (response?._tag === 'Failed' && answer.requestId === '') {
+  if (Option.exists(maybeResponse, (response) => response._tag === 'Failed') && answer.requestId === '') {
     throw unanswered(`it could not read the request, so it is older than skill-sync needs; ${RUN_JIVE_UPGRADE}`);
   }
   if (answer.requestId !== answer.sentId) throw unanswered('it answered another request');
-  if (response?._tag === 'SignedIn') return;
-  if (response?._tag === 'SignedOut' || response?._tag === 'SigningIn') throw new Error('jive-daemon is not signed in to Jive; run `jive user login`');
-  if (response?._tag === 'Failed' && typeof response['message'] === 'string') throw unanswered(response['message']);
+  if (Option.isNone(maybeResponse)) throw unanswered('its answer was neither signed in nor signed out');
+  const response = maybeResponse.value;
+  if (response._tag === 'SignedIn') return;
+  if (response._tag === 'SignedOut' || response._tag === 'SigningIn') throw new Error('jive-daemon is not signed in to Jive; run `jive user login`');
+  if (response._tag === 'Failed' && typeof response['message'] === 'string') throw unanswered(response['message']);
   throw unanswered('its answer was neither signed in nor signed out');
 };
 

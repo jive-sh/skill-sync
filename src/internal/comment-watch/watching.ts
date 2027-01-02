@@ -3,7 +3,7 @@
  * the name its service gives it, with when it was last read and, while that fails, since when and why. Every entry the
  * settings name is listed, one that matches nothing included, and so is every entry the last read found one of them covers.
  */
-import { Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
 import type { ReadState } from '../read-state';
 import type { SourceSettings } from './settings';
 import type { TicketKind } from './source/ticket-watch';
@@ -31,7 +31,9 @@ export interface NamedPlace {
   readonly entries: ReadonlyArray<NamedEntry>;
 }
 
-const Failing = Schema.NullOr(Schema.Struct({ since: Schema.Finite, reason: Schema.String }));
+const FailureRecord = Schema.Struct({ since: Schema.Finite, reason: Schema.String });
+type FailureRecord = typeof FailureRecord.Type;
+const Failing = Schema.NullOr(FailureRecord);
 const Pulls = Schema.NullOr(Schema.Array(Schema.Struct({ title: Schema.String, number: Schema.Finite, link: Schema.String })));
 const KeptEntry = Schema.Struct({ id: Schema.String, name: Schema.NullOr(Schema.String), link: Schema.String, pulls: Pulls, readAt: Schema.NullOr(Schema.Finite), missing: Failing,
   // Absent in what a version before 0.16.0 kept, which listed only entries the settings name.
@@ -46,32 +48,72 @@ export const KeptPlace = Schema.Struct({
 });
 export type KeptPlace = typeof KeptPlace.Type;
 
-const was = (kept: KeptPlace | null, id: string) => kept?.entries.find((e) => e.id === id);
-const since = (before: typeof Failing.Type | undefined, now: { readonly at: number; readonly reason: string }) => ({ since: before?.since ?? now.at, reason: now.reason });
+const was = (kept: Option.Option<KeptPlace>, id: string): Option.Option<KeptPlace['entries'][number]> =>
+  Option.flatMap(kept, (place) => EffectArray.findFirst(place.entries, (e) => e.id === id));
+const since = (before: Option.Option<FailureRecord>, now: { readonly at: number; readonly reason: string }): FailureRecord => ({
+  since: Option.getOrElse(Option.map(before, (f) => f.since), () => now.at),
+  reason: now.reason,
+});
 
 /** A place that could not be read: everything in it as it was last read. Pure. */
-export const afterFailure = (input: { readonly kept: KeptPlace | null; readonly settings: NamedPlace; readonly at: number; readonly reason: string }): KeptPlace =>
-  ({ ...asSet(input), failing: since(input.kept?.failing, input) });
+export const afterFailure = (input: { readonly kept: KeptPlace | null; readonly settings: NamedPlace; readonly at: number; readonly reason: string }): KeptPlace => {
+  const priorFailing = Option.flatMap(Option.fromNullOr(input.kept), (k) => Option.fromNullOr(k.failing));
+  return { ...asSet(input), failing: since(priorFailing, input) };
+};
 
 /** A place after a good read. An entry that matched nothing keeps the name it last had, and since when. Pure. */
-export const afterRead = (input: { readonly kept: KeptPlace | null; readonly read: NamedPlace; readonly at: number }): KeptPlace => (input.read.missing !== null ? afterFailure({ ...input, settings: input.read, reason: input.read.missing }) : {
-  id: input.read.id, kind: input.read.kind, name: input.read.name, link: input.read.link, readAt: input.at, failing: null,
-  entries: input.read.entries.map((e) => {
-    const before = was(input.kept, e.id);
-    return e.missing === null
-      ? { ...e, readAt: input.at, missing: null }
-      : { ...e, name: before?.name ?? e.name, pulls: e.pulls === null ? null : [], readAt: before?.readAt ?? null, missing: since(before?.missing, { at: input.at, reason: e.missing }) };
-  }),
-});
+export const afterRead = (input: { readonly kept: KeptPlace | null; readonly read: NamedPlace; readonly at: number }): KeptPlace => {
+  const maybeKept = Option.fromNullOr(input.kept);
+  return Option.match(Option.fromNullOr(input.read.missing), {
+    onSome: (reason) => afterFailure({ kept: input.kept, settings: input.read, at: input.at, reason }),
+    onNone: () => ({
+      id: input.read.id,
+      kind: input.read.kind,
+      name: input.read.name,
+      link: input.read.link,
+      readAt: input.at,
+      failing: Option.getOrNull(Option.none<FailureRecord>()),
+      entries: input.read.entries.map((e) => {
+        const before = was(maybeKept, e.id);
+        return Option.match(Option.fromNullOr(e.missing), {
+          onNone: () => ({ ...e, readAt: input.at, missing: Option.getOrNull(Option.none<FailureRecord>()) }),
+          onSome: (reason) => ({
+            ...e,
+            name: Option.getOrNull(Option.orElse(Option.flatMap(before, (b) => Option.fromNullOr(b.name)), () => Option.fromNullOr(e.name))),
+            pulls: Option.getOrNull(Option.map(Option.fromNullOr(e.pulls), () => [])),
+            readAt: Option.getOrNull(Option.flatMap(before, (b) => Option.fromNullOr(b.readAt))),
+            missing: since(Option.flatMap(before, (b) => Option.fromNullOr(b.missing)), { at: input.at, reason }),
+          }),
+        });
+      }),
+    }),
+  });
+};
 
 /**
  * A place as the settings name it now, with what its reads have found: an entry no read has come to yet has none, and each
  * is followed by the entries the last read found it covers. Pure.
  */
-export const asSet = ({ kept, settings }: { readonly kept: KeptPlace | null; readonly settings: NamedPlace }): KeptPlace => ({
-  id: settings.id, kind: settings.kind, name: kept?.name ?? settings.name, link: kept?.link ?? settings.link, readAt: kept?.readAt ?? null, failing: kept?.failing ?? null,
-  entries: settings.entries.flatMap((e) => [was(kept, e.id) ?? { ...e, readAt: null, missing: null }, ...(kept?.entries ?? []).filter((c) => c.coveredBy === e.id && !settings.entries.some((s) => s.id === c.id))]),
-});
+export const asSet = ({ kept, settings }: { readonly kept: KeptPlace | null; readonly settings: NamedPlace }): KeptPlace => {
+  const maybeKept = Option.fromNullOr(kept);
+  const keptEntries = Option.getOrElse(Option.map(maybeKept, (k) => k.entries), () => []);
+  return {
+    id: settings.id,
+    kind: settings.kind,
+    name: Option.getOrNull(Option.orElse(Option.flatMap(maybeKept, (k) => Option.fromNullOr(k.name)), () => Option.fromNullOr(settings.name))),
+    link: Option.getOrElse(Option.map(maybeKept, (k) => k.link), () => settings.link),
+    readAt: Option.getOrNull(Option.flatMap(maybeKept, (k) => Option.fromNullOr(k.readAt))),
+    failing: Option.getOrNull(Option.flatMap(maybeKept, (k) => Option.fromNullOr(k.failing))),
+    entries: settings.entries.flatMap((e) => [
+      Option.getOrElse(was(maybeKept, e.id), () => ({
+        ...e,
+        readAt: Option.getOrNull(Option.none<number>()),
+        missing: Option.getOrNull(Option.none<FailureRecord>()),
+      })),
+      ...keptEntries.filter((c) => Option.contains(Option.fromNullishOr(c.coveredBy), e.id) && !settings.entries.some((s) => s.id === c.id)),
+    ]),
+  };
+};
 
 // ------------------------------------------------------------------------------------------- as the command gives it
 
@@ -138,7 +180,13 @@ export type Watching =
   | { readonly state: 'not watching'; readonly reason: string };
 
 const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
-export const readState = (r: Pick<KeptPlace, 'readAt' | 'failing'>): ReadState => ({ lastRead: r.readAt === null ? null : iso(r.readAt), failing: r.failing === null ? null : { since: iso(r.failing.since), reason: r.failing.reason } });
+export const readState = (r: Pick<KeptPlace, 'readAt' | 'failing'>): ReadState => ({
+  lastRead: Option.getOrNull(Option.map(Option.fromNullOr(r.readAt), iso)),
+  failing: Option.getOrNull(Option.map(Option.fromNullOr(r.failing), (f) => ({ since: iso(f.since), reason: f.reason }))),
+});
 
 /** An entry's: the place's failure while it has one, else its own. */
-export const entryState = (p: KeptPlace, e: KeptPlace['entries'][number]) => readState({ readAt: e.readAt, failing: p.failing ?? e.missing });
+export const entryState = (p: KeptPlace, e: KeptPlace['entries'][number]) => readState({
+  readAt: e.readAt,
+  failing: Option.getOrNull(Option.orElse(Option.fromNullOr(p.failing), () => Option.fromNullOr(e.missing))),
+});

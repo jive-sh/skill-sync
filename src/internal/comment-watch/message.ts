@@ -1,4 +1,5 @@
 /** WHAT AN ANSWERING THREAD IS TOLD: each thing left for it, its conversation, the protocol, the style guide, each draft sent back, and the command that replies there. Pure. */
+import { Array as EffectArray, Option } from 'effect';
 import { ACKNOWLEDGEMENT, afterOpening, AGENT_PREFIX, DONE, DONE_LINK, MODEL_LINE, PLAN, withoutTag } from './protocol';
 import { proposalPrefix } from './source/discord-channel/approval';
 import { MAX_TITLE_WORDS } from './title';
@@ -18,24 +19,33 @@ export const reminderMessage = (input: {
 }) => {
   const { event, delivery, original, words, correction, refusal, reasons, worker } = input;
   const { key } = event;
+  const maybeCorrection = Option.filter(Option.fromNullOr(correction), (c) => c !== '');
+  const maybeWords = Option.fromUndefinedOr(words);
+  const maybeRefusal = Option.fromNullOr(refusal);
   const request = event.kind === 'plan approved' && isWorkerSource(event.source)
     ? approvalReminderMessage({ key, source: event.source, url: event.url, original, delivery, worker })
     : [
       `The ${event.kind} at ${event.url} still needs a reply. Original delivery ${original}, post ${event.post}, reply key ${key}.`,
       'Return to the same conversation and owner. Read the original request and existing replies. Do not start duplicate work or repeat a posted answer.',
-      ...(correction ? [`Correct the ${correction} that failed review. Leave other posted replies alone.`] : []),
+      ...Option.match(maybeCorrection, {
+        onNone: () => [],
+        onSome: (kind) => [`Correct the ${kind} that failed review. Leave other posted replies alone.`],
+      }),
       event.kind === 'plan approved' ? 'Check the already approved work and supply its verified result.'
         : 'Preserve the original instructions. This reminder grants no approval to make changes.',
       `Submit the missing response through skill-sync reply ${key} <file> only. Use complete sentences in bullets and direct links for evidence, and end it with a last line "${MODEL_LINE}<the exact ID of your model>".`,
     ].join('\n');
   return [
     request,
-    ...(words === undefined ? [] : ['Original request:', quoted(words)]),
+    ...Option.match(maybeWords, { onNone: () => [], onSome: (text) => ['Original request:', quoted(text)] }),
     ...reasons,
-    ...(refusal === null ? [] : [
-      `Correct the rejected draft now. For a proposed change, put ${PLAN} alone above the bullets. Return only the reply.`,
-      'Rejection reason: ' + refusal,
-    ]),
+    ...Option.match(maybeRefusal, {
+      onNone: () => [],
+      onSome: (why) => [
+        `Correct the rejected draft now. For a proposed change, put ${PLAN} alone above the bullets. Return only the reply.`,
+        'Rejection reason: ' + why,
+      ],
+    }),
   ].join('\n');
 };
 
@@ -48,9 +58,11 @@ const TITLE_LIMIT = `Suggest a plain title of 1–${MAX_TITLE_WORDS} words only 
 
 /** What an item says of its conversation's title, the same on every source: the title, or that there is none yet, and how a reply suggests one. */
 const titleOffer = (event: DeliveryEvent): ReadonlyArray<string> => (event.kind === 'plan rejected' ? [] : [[
-  event.conversationTitle === undefined ? 'This conversation has no title yet, so a title is optional.'
-    : `The conversation's title is ${JSON.stringify(event.conversationTitle.title)}. A new title is optional.`,
-  event.workerSource !== undefined ? 'Only the owning parent may include "threadTitle" in the first running Claim report.'
+  Option.match(Option.fromUndefinedOr(event.conversationTitle), {
+    onNone: () => 'This conversation has no title yet, so a title is optional.',
+    onSome: (title) => `The conversation's title is ${JSON.stringify(title.title)}. A new title is optional.`,
+  }),
+  Option.isSome(Option.fromUndefinedOr(event.workerSource)) ? 'Only the owning parent may include "threadTitle" in the first running Claim report.'
     : 'To suggest one with any reply, an answer or a plan, use a JSON file {"text":"<your reply>\\nModel: <your model ID>","threadTitle":"…"} instead of plain text. Only the first title suggested for this message is reviewed.',
   TITLE_LIMIT,
 ].join(' ')]);
@@ -60,31 +72,43 @@ const titleOffer = (event: DeliveryEvent): ReadonlyArray<string> => (event.kind 
  * agent answering it hands none over, and the marker approves nothing.
  */
 const feedbackNote = (event: DeliveryEvent): ReadonlyArray<string> => (
-  event.explicitFeedback !== undefined ? ['The words after "FEEDBACK:" are explicit feedback, handed to skill refinement by the watch: hand them over no other way. They approve no plan.']
-    : event.pendingPlan !== undefined ? ['It answers your pending plan: the watch hands any lesson in it for other work to skill refinement itself, so hand none over.']
+  Option.isSome(Option.fromUndefinedOr(event.explicitFeedback)) ? ['The words after "FEEDBACK:" are explicit feedback, handed to skill refinement by the watch: hand them over no other way. They approve no plan.']
+    : Option.isSome(Option.fromUndefinedOr(event.pendingPlan)) ? ['It answers your pending plan: the watch hands any lesson in it for other work to skill refinement itself, so hand none over.']
     : []);
 
 const item = (event: DeliveryEvent, i: number): string => {
-  const earlier = (event.conversation ?? []).slice(0, -1);
+  const earlier = Option.getOrElse(Option.fromNullOr(event.conversation), () => []).slice(0, -1);
+  const whereSuffix = Option.match(Option.fromNullOr(event.where), {
+    onNone: () => '',
+    onSome: (where) => ` on ${where.split('\n').join(' ')}`,
+  });
+  const maybeDiscordPlan = Option.fromUndefinedOr(event.discordPlan);
+  const maybeWorkerSource = Option.fromUndefinedOr(event.workerSource);
   return [
-    `${i + 1}. ${event.kind}${event.where === null ? '' : ` on ${event.where.split('\n').join(' ')}`}: ${event.url}`,
+    `${i + 1}. ${event.kind}${whereSuffix}: ${event.url}`,
     ...(earlier.length === 0 ? [] : ['Its conversation so far:', ...earlier.map((p) => quoted(`${p.author}: ${p.text}`)), 'And now:']),
     quoted(event.text),
     ...titleOffer(event),
-    ...(event.kind === 'comment' && event.discordPlan !== undefined ? [
-      `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(event.discordPlan)}" and finish the sentence. Anyone in this conversation can approve the work with 👍 on that update. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
-    ] : []),
-    ...(event.workerSource === undefined ? [] : [
-      `${approvalReceipt} The acknowledgement confirms receipt of the approval only. Report the worker separately.`,
-      assignment({ key: event.key, source: event.workerSource }),
-    ]),
+    ...(event.kind === 'comment' ? Option.match(maybeDiscordPlan, {
+      onNone: () => [],
+      onSome: (plan) => [
+        `When proposing an addendum, example or correction to the pending work, start the first bullet exactly with "${proposalPrefix(plan)}" and finish the sentence. Anyone in this conversation can approve the work with 👍 on that update. Never use this opening on general answers. Use a new **Plan** only to replace the proposal.`,
+      ],
+    }) : []),
+    ...Option.match(maybeWorkerSource, {
+      onNone: () => [],
+      onSome: (workerSource) => [
+        `${approvalReceipt} The acknowledgement confirms receipt of the approval only. Report the worker separately.`,
+        assignment({ key: event.key, source: workerSource }),
+      ],
+    }),
     ...feedbackNote(event),
     ...(event.kind === 'reaction' ? [
       'Reply once, briefly, to the specific message they liked. Do not execute changes or approve any plan on the strength of this reaction.',
       'Acknowledge what they liked in context. If approval is ambiguous, ask whether they want the pending change made and wait for explicit approval. Point them to the exact pending plan for a 👍, without posting a replacement plan.',
-      ...(event.discordPlan === undefined ? [] : [`The pending plan is ${event.discordPlan}.`]),
+      ...Option.match(maybeDiscordPlan, { onNone: () => [], onSome: (plan) => [`The pending plan is ${plan}.`] }),
     ] : []),
-    event.workerSource !== undefined ? `Report only with: ${replyWith(event.key)}` :
+    Option.isSome(maybeWorkerSource) ? `Report only with: ${replyWith(event.key)}` :
     event.kind === 'plan rejected' ? 'Post nothing for this one.' : `${event.kind === 'plan approved' ? 'When it is done, reply' : 'Reply'} with: ${replyWith(event.key)}`,
   ].join('\n');
 };
@@ -92,13 +116,13 @@ const item = (event: DeliveryEvent, i: number): string => {
 const workerDraft = (sent: SentBack) => isWorkerSource(sent.event.source) && sent.event.kind === 'plan approved';
 
 const sentBackItem = (sent: SentBack, i: number): string => [
-  ...(sent.original === undefined ? [] : ['Original request:', quoted(sent.original)]),
+  ...Option.match(Option.fromUndefinedOr(sent.original), { onNone: () => [], onSome: (original) => ['Original request:', quoted(original)] }),
   `${i + 1}. sent back: your reply to ${sent.event.url} fails the style guide:`,
   ...sent.reasons.map((reason) => `- ${reason}`),
   'Your draft:',
   quoted(afterOpening(sent.draft)),
   ...(workerDraft(sent) ? [
-    ...(sent.owner === undefined ? [] : [`Return this draft to the owning topical thread ${sent.owner}.`]),
+    ...Option.match(Option.fromUndefinedOr(sent.owner), { onNone: () => [], onSome: (owner) => [`Return this draft to the owning topical thread ${owner}.`] }),
     sent.update === 'check-in'
       ? 'Redraft only the bullets of "progress": the watch adds the check-in line above them. Send them in a worker report with fresh state. Do not repeat the work or start.'
       : sent.update === 'blocked'
@@ -112,22 +136,26 @@ const sentBackItem = (sent: SentBack, i: number): string => [
 /** One target's message for what was found for it and the drafts sent back to it, oldest first. It never holds the bare tag. */
 export const deliveryMessage = (input: { readonly events: ReadonlyArray<DeliveryEvent>; readonly sentBack: ReadonlyArray<SentBack>; readonly tag: string }): string => {
   const { events, sentBack, tag } = input;
-  const [first] = events;
-  const target = first?.target ?? sentBack[0]!.event.target;
+  const maybeFirst = EffectArray.head(events);
+  const target = Option.getOrThrow(Option.orElse(
+    Option.map(maybeFirst, (first) => first.target),
+    () => Option.map(EffectArray.head(sentBack), (sent) => sent.event.target),
+  ));
   const onPulls = target.kind === 'pull request';
   const kinds = new Set(events.map((e) => e.kind));
   const asksForReplies = events.some((e) => isOrderKind(e.kind));
   return withoutTag({ tag, text: [
-    first === undefined
-      ? `Replies of yours sent back by skill-sync's comment watch${target.kind === 'pull request' ? ` on ${target.url}` : ''}.`
-      : `New comments for you on "${first.title}"${target.kind === 'pull request' ? ` (${target.url})` : ''}, from skill-sync's comment watch.`,
+    Option.match(maybeFirst, {
+      onNone: () => `Replies of yours sent back by skill-sync's comment watch${target.kind === 'pull request' ? ` on ${target.url}` : ''}.`,
+      onSome: (first) => `New comments for you on "${first.title}"${target.kind === 'pull request' ? ` (${target.url})` : ''}, from skill-sync's comment watch.`,
+    }),
     `Each item is one conversation, and several can go on at once.${onPulls ? " Read the item's whole conversation on GitHub first, with your earlier replies in it." : ''} Then:`,
     ...(events.some((e) => isOrderKind(e.kind) && e.kind !== 'reaction') ? [
       '- Answer questions directly and concisely. For a test or a request for confirmation, one bullet can be enough.',
       `- For a change, leave the work untouched until approval. Put ${PLAN} on its own line, list the proposed changes in bullets below it and stop. They approve it with 👍 or a reply starting "${tag} APPROVED" and reject it with 👎, and you are told which.`,
       `- A plan is always a reply of its own. Where you have an answer and a plan, post two replies, the answer first.`,
     ] : []),
-    ...(events.some((e) => e.kind === 'plan approved' && e.workerSource === undefined) ? [
+    ...(events.some((e) => e.kind === 'plan approved' && Option.isNone(Option.fromUndefinedOr(e.workerSource))) ? [
       `- plan approved: ${approvalReceipt} Make the change your plan describes and push it. Then reply once with the command under the item. Start the bullet with "${DONE}<link>." and add one complete sentence about what changed in the same bullet. ${DONE_LINK}`,
     ] : []),
     ...(kinds.has('plan rejected') ? ['- plan rejected: change nothing and post nothing. Their next comment in that conversation is their feedback.'] : []),
@@ -136,7 +164,7 @@ export const deliveryMessage = (input: { readonly events: ReadonlyArray<Delivery
       '- Follow this style guide. Every new draft that fails comes back with reasons. Correct it and resubmit it with the same reply key.',
       ...STYLE_GUIDE.map((rule) => `  - ${rule}`),
     ] : []),
-    ...(events.some((e) => e.workerSource !== undefined) || sentBack.some(workerDraft) ? ['Use JSON for worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
+    ...(events.some((e) => Option.isSome(Option.fromUndefinedOr(e.workerSource))) || sentBack.some(workerDraft) ? ['Use JSON for worker reports. The instructions about writing only your words apply to ordinary replies.'] : []),
     ...(asksForReplies || kinds.has('plan approved') || sentBack.length > 0 ? [
       'For images, use JSON {"parts":[{"text":"- Your sentence."},{"path":"draft/image.png","alt":"What the image shows"},{"text":"Model: <your model ID>"}]}. Put disposable copies under ~/.jive/comment-watch/held/images/<reply key>/draft/ in a fresh private folder. For a verified worker report use this object inside "verified" and keep both required bullets.',
     ] : []),

@@ -1,8 +1,9 @@
 /** What a check-in and a Blocked post may say, how each one reads as posted, and what of it Check style judges: pure. */
 import { expect, test } from 'bun:test';
+import { Option } from 'effect';
 import {
-  blocked, blockedRefusal, checkIn, checkInHours, checkInWithoutUpdate, isUpdateHeading, judgedUpdateWords, MAX_PROGRESS_SENTENCES,
-  PROGRESS_REPORT_WITHIN_SECONDS, progressRefusal,
+  blocked, blockedRefusal, blockedRefusalOption, checkIn, checkInHours, checkInWithoutUpdate, isUpdateHeading, judgedUpdateWords, MAX_PROGRESS_SENTENCES,
+  PROGRESS_REPORT_WITHIN_SECONDS, progressRefusal, progressRefusalOption,
 } from './progress';
 
 const TAG = 'clanker';
@@ -101,4 +102,12 @@ test('Check style judges an update’s words without its heading, its labels and
     '', "Answer by replying with @two words: a reply without the tag doesn't reach the agent.",
     'Done is a word I use.',
   ]);
+});
+
+test('progressRefusalOption and blockedRefusalOption handle valid updates, continuations, and refusals', () => {
+  const continued = '- Done:\n  - I added the table\n    and updated the tests.\n- Remaining: CI is running now.';
+  expect(progressRefusalOption(continued)).toEqual(Option.none());
+  expect(Option.isSome(progressRefusalOption('- Only one bullet.'))).toBe(true);
+  expect(blockedRefusalOption(BLOCKED)).toEqual(Option.none());
+  expect(Option.isSome(blockedRefusalOption('- Done: Shipped.\n- Remaining: Waiting.'))).toBe(true);
 });

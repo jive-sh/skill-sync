@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, afterDoneLink, AGENT_PREFIX, asAgents, commandOf, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, partsOf, replyRefusal, RESOLVING, sameWords, withoutTag, withStatedModel } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, afterDoneLink, AGENT_PREFIX, asAgents, commandOf, commandOfOption, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, openingOfOption, partsOf, replyRefusal, replyRefusalOption, RESOLVING, sameWords, withoutTag, withStatedModel } from './protocol';
 
 const TAG = 'clanker';
 const MISSING = missingPermissionNotice({ permission: 'the Write role in o/r', grant: 'have an admin of the repository add it', tag: TAG });
@@ -307,4 +307,16 @@ test.each([
   { name: 'a name of several words', text: '- It is fixed.\nModel: Claude Opus 5.5', words: '- It is fixed.' },
 ])('words with $name name no model', ({ text, words }) => {
   expect(withStatedModel(text)).toEqual({ words, maybeModel: Option.none() });
+});
+
+test('Option helpers mirror openingOf, commandOf, and replyRefusal', () => {
+  expect(openingOfOption('🤖: https://example.invalid/1 - Done.')).toEqual(Option.some('https://example.invalid/1'));
+  expect(openingOfOption('🤖: - Done.')).toEqual(Option.none());
+  expect(openingOfOption('https://example.invalid/1 - Done.')).toEqual(Option.none());
+  expect(commandOfOption({ text: '@clanker APPROVED', tag: TAG })).toEqual(Option.some('APPROVED'));
+  expect(commandOfOption({ text: 'clanker COMPLETE', tag: TAG })).toEqual(Option.some('COMPLETE'));
+  expect(commandOfOption({ text: '🤖: @clanker APPROVED', tag: TAG })).toEqual(Option.none());
+  expect(commandOfOption({ text: '@other APPROVED', tag: TAG })).toEqual(Option.none());
+  expect(replyRefusalOption('- The check passed.')).toEqual(Option.none());
+  expect(Option.isSome(replyRefusalOption(''))).toBe(true);
 });

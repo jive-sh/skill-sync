@@ -277,3 +277,19 @@ test.each([
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
   expect(judged.failures).toEqual([`${judgedParts(words)[0]!.label}: rewrite this fragment as a complete sentence`]);
 });
+
+test('styleFailures reports missing answers and ignores unknown or prototype choices safely', () => {
+  const words = '- The check passed.';
+  const label = judgedParts(words)[0]!.label;
+  expect(styleFailures({ words, answers: {} })).toEqual([
+    `${label}: Jev gave no answer to plain_1`,
+    `${label}: Jev gave no answer to links_1`,
+  ]);
+  expect(styleFailures({
+    words,
+    answers: {
+      plain_1: { choice: 'toString', confidence: 1, probabilities: { toString: 1 } },
+      links_1: { choice: 'linked', confidence: 1, probabilities: { linked: 1 } },
+    },
+  })).toEqual([]);
+});

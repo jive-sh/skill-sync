@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { Option } from "effect";
+import { Equal, Option } from "effect";
 import { runCommand, type CommandResult } from "./agents/command";
 import { hashBytes, isNeverUploaded, listLocalFiles, type State } from "./config";
 import { checkFileTarget, emptyReport, type FileSync, type Report } from "./file-sync";
@@ -119,8 +119,8 @@ interface LocalEdit {
   readonly editedAt: number;
 }
 
-/** How one edit settled: the repository already had it, kept it, or kept its own later edit instead. */
-type Settled = "agreed" | "kept" | "lost";
+/** A rejected edit leaves both copies alone. Step 6 reports the nonregular entry. */
+type Settled = "agreed" | "kept" | "lost" | "rejected";
 
 /** This machine as a commit's author or committer. */
 const machineAuthor = (machine: string, at: number): Author => ({ name: machine, email: `${machine}@skill-sync.invalid`, at });
@@ -198,7 +198,11 @@ export class GitSkillsRepository {
           const paths = this.localFiles(folder).filter((path) => skillOf(path) === skill);
           if (paths.length === 0) throw new GitFailed(`${folder} holds no file of ${skill} that can sync`);
           const lastEdits = await this.lastEdits();
-          for (const path of paths) await this.settle({ path, edit: this.readEdit(join(folder, path)), lastEdits });
+          const tracked = new Set(await this.trackedFiles());
+          for (const path of paths) {
+            const result = await this.settle({ path, edit: this.readEdit(join(folder, path)), lastEdits, tracked });
+            if (result === "rejected") throw new GitFailed(`Cannot add ${path}: the repository holds a nonregular entry there`);
+          }
         }, maybeServiceHead);
         if (Option.isSome(pushed)) await reportHead(pushed.value);
         return { added: true };
@@ -337,20 +341,30 @@ export class GitSkillsRepository {
   }
 
   /** Step 4: settles one edit in the clone. */
-  private async settle(input: { readonly path: string; readonly edit: LocalEdit; readonly lastEdits: ReadonlyMap<string, Author> }): Promise<Settled> {
+  private async settle(input: {
+    readonly path: string;
+    readonly edit: LocalEdit;
+    readonly lastEdits: ReadonlyMap<string, Author>;
+    readonly tracked: ReadonlySet<string>;
+  }): Promise<Settled> {
     const { path, edit } = input;
     const file = join(this.input.clone, path);
-    const previous = readCloneFileOrNull(file);
-    if (hashOrNull(previous) === hashOrNull(edit.bytes)) return "agreed";
+    const maybePrevious = readCloneFile(file, input.tracked.has(path) ? "tracked" : "candidate");
+    const maybeEdit = Option.fromNullOr(edit.bytes);
+    if (Equal.equals(Option.map(maybePrevious, hashBytes), Option.map(maybeEdit, hashBytes))) return "agreed";
     const maybeRepositoryEdit = Option.fromUndefinedOr(input.lastEdits.get(path));
-    const machine = this.input.machineId();
     const editedAt = Math.floor(edit.editedAt / 1000);
-    writeOrRemove(file, edit.bytes);
-    await this.commitPath({ path, author: machineAuthor(machine, editedAt), message: `${path}: ${edit.bytes === null ? "deleted" : "edited"} on ${machine}` });
+    // A newer link cannot be restored from bytes. Leave it and the local edit untouched, without staging either.
+    if (Option.isNone(maybePrevious) && input.tracked.has(path) && (Option.isNone(maybeRepositoryEdit) || maybeRepositoryEdit.value.at >= editedAt)) {
+      return "rejected";
+    }
+    const machine = this.input.machineId();
+    writeOrRemove(file, maybeEdit);
+    await this.commitPath({ path, author: machineAuthor(machine, editedAt), message: `${path}: ${Option.isNone(maybeEdit) ? "deleted" : "edited"} on ${machine}` });
     if (Option.isNone(maybeRepositoryEdit) || maybeRepositoryEdit.value.at < editedAt) return "kept";
     // The repository's version is the later edit: it stays, and this machine's is the commit before.
     const repositoryEdit = maybeRepositoryEdit.value;
-    writeOrRemove(file, previous);
+    writeOrRemove(file, maybePrevious);
     await this.commitPath({ path, author: repositoryEdit, message: `${path}: kept ${repositoryEdit.name}'s later edit; ${machine}'s earlier one is the commit before` });
     return "lost";
   }
@@ -433,8 +447,9 @@ export class GitSkillsRepository {
       // Step 4.
       pushed.length = 0;
       const lastEdits = edits.size === 0 ? new Map<string, Author>() : await this.lastEdits();
+      const indexed = new Set(tracked);
       for (const [path, edit] of [...edits].sort(([a], [b]) => a.localeCompare(b))) {
-        if (await this.settle({ path, edit, lastEdits }) === "kept") pushed.push(edit.bytes === null ? `${path} (deleted)` : path);
+        if (await this.settle({ path, edit, lastEdits, tracked: indexed }) === "kept") pushed.push(edit.bytes === null ? `${path} (deleted)` : path);
       }
     }, input.maybeServiceHead);
     if (Option.isSome(maybePushed)) report.pushed.push(...pushed);
@@ -442,7 +457,8 @@ export class GitSkillsRepository {
     // Step 6: the clone now holds exactly what the repository keeps. Its skill list is read again: a skill the folder seeded is in it now.
     const tracked = await this.trackedFiles();
     skills = new Set([...skills, ...this.repositorySkills(tracked)]);
-    const inRepository = new Set<string>();
+    // Only the index establishes a deletion. A rejected tracked path still belongs to the repository.
+    const inRepository = new Set(tracked);
     for (const path of tracked) {
       if (NEVER_COMMITTED.has(path) || !skills.has(skillOf(path)) || isNeverUploaded({ relativePath: path, exclude: this.input.exclude })) continue;
       const badPath = invalidPathReason(path);
@@ -450,12 +466,11 @@ export class GitSkillsRepository {
         report.rejected.push(`${path} (${badPath})`);
         continue;
       }
-      const maybeBytes = Option.fromNullOr(readCloneFileOrNull(join(this.input.clone, path)));
+      const maybeBytes = readCloneFile(join(this.input.clone, path), "tracked");
       if (Option.isNone(maybeBytes)) {
         report.rejected.push(`${path} (not a regular file)`);
         continue;
       }
-      inRepository.add(path);
       const bytes = maybeBytes.value;
       const target = hashBytes(bytes);
       const folderFile = join(folder, path);
@@ -466,7 +481,7 @@ export class GitSkillsRepository {
       }
       // Edited here while this sync ran: the next sync sends it.
       if (current !== (snapshot.get(path) ?? null)) continue;
-      writeOrRemove(folderFile, bytes);
+      writeOrRemove(folderFile, maybeBytes);
       agreed.known[path] = target;
       report.pulled.push(path);
     }
@@ -502,7 +517,7 @@ export class GitSkillsRepository {
       const files = paths.filter((path) => skillOf(path) === name);
       const newest = files.map((path) => lastEdits.get(path)).filter((edit) => edit !== undefined)
         .reduce<Author | undefined>((a, b) => (a === undefined || b.at > a.at ? b : a), undefined);
-      const maybeText = Option.fromNullOr(readCloneFileOrNull(join(this.input.clone, name, "SKILL.md")));
+      const maybeText = readCloneFile(join(this.input.clone, name, "SKILL.md"), "tracked");
       const words = Option.isNone(maybeText) ? null : maybeText.value.toString("utf-8").split(/\s+/).filter((word) => word !== "").length;
       return { name, files: files.length, words, editedAt: newest === undefined ? null : newest.at * 1000, editedBy: newest?.name ?? null };
     });
@@ -512,26 +527,25 @@ export class GitSkillsRepository {
 const hashOrNull = (bytes: Uint8Array | null): string | null => (bytes === null ? null : hashBytes(bytes));
 
 /**
- * Writes `bytes` to `file`, making its folders, or removes the file when `bytes` is null. What was at `file` goes
+ * Writes the supplied bytes to `file`, making its folders, or removes the file for a deletion. What was at `file` goes
  * first, so a symbolic link there is replaced, never written through.
  */
-function writeOrRemove(file: string, bytes: Uint8Array | null): void {
+function writeOrRemove(file: string, maybeBytes: Option.Option<Uint8Array>): void {
   rmSync(file, { force: true });
-  if (bytes === null) return;
+  if (Option.isNone(maybeBytes)) return;
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, bytes);
+  writeFileSync(file, maybeBytes.value);
 }
 
 /**
  * A file in the clone, only when it is a regular file: a symbolic link someone committed is never followed, so nothing
  * outside the clone is ever read as a skill file.
  */
-function readCloneFileOrNull(file: string): Buffer | null {
-  try {
-    return lstatSync(file).isFile() ? readFileSync(file) : null;
-  } catch {
-    return null;
-  }
+function readCloneFile(file: string, source: "tracked" | "candidate"): Option.Option<Buffer> {
+  // A new edit may have no previous version. A path Git just listed must be readable or the sync must retry.
+  const maybeStat = source === "tracked" ? Option.some(lstatSync(file)) : Option.fromUndefinedOr(lstatSync(file, { throwIfNoEntry: false }));
+  if (Option.isNone(maybeStat) || !maybeStat.value.isFile()) return Option.none();
+  return Option.some(readFileSync(file));
 }
 
 function readFileOrNull(file: string): Buffer | null {

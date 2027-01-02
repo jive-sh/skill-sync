@@ -462,12 +462,88 @@ test.skipIf(process.platform === "win32")("a symbolic link committed to the repo
   const report = await a.run();
   expect(report.rejected).toEqual(["demo/link.md (not a regular file)"]);
   expect(a.read("demo/link.md")).toBeNull();
-  // This machine's own file at that path replaces the link in the repository; the file outside is never written.
+  // An earlier local edit cannot supersede the link. Neither copy may be removed in an attempt to restore it.
+  const linkedHead = w.head();
+  a.edit("demo/link.md", "earlier local edit\n", T0 + 15);
+  expect(await a.run()).toEqual({ ...nothing, rejected: ["demo/link.md (not a regular file)"] });
+  expect(a.read("demo/link.md")).toBe("earlier local edit\n");
+  expect(w.head()).toBe(linkedHead);
+  expect(lstatSync(join(a.clone, "demo", "link.md")).isSymbolicLink()).toBe(true);
+  expect(readFileSync(outside, "utf-8")).toBe("outside the clone\n");
+  // This machine's own later edit replaces the link in the repository; the file outside is never written.
   a.edit("demo/link.md", "alpha's file\n", T0 + 50);
   await a.run();
   expect(readFileSync(outside, "utf-8")).toBe("outside the clone\n");
   expect(w.remoteFile("demo/link.md")).toBe("alpha's file\n");
   expect(lstatSync(join(a.clone, "demo", "link.md")).isSymbolicLink()).toBe(false);
+}, GIT_TEST_MS);
+
+test("a file missing from the checkout but still tracked preserves the local copy and its agreement until retry", async () => {
+  const w = world();
+  const path = "demo/SKILL.md";
+  w.commit({ [path]: "agreed\n" }, T0 + 10);
+  const a = w.machine("alpha", {
+    // Remove a different file from the checkout after the fetch, without staging its deletion.
+    beforeCommit: () => rmSync(join(a.clone, path)),
+  });
+  await a.run();
+  w.commit({ [path]: "new version\n" }, T0 + 20);
+  w.now.ms += FETCH_INTERVAL_MS;
+  a.edit("demo/trigger.md", "local edit\n", T0 + 30);
+  const failure = await a.run().catch((cause: unknown) => cause);
+  expect(failure).toMatchObject({ code: "ENOENT" });
+  expect(a.read(path)).toBe("agreed\n");
+  expect(a.state.repository).toEqual({ name: "owner/skills", known: { [path]: hash("agreed\n") } });
+  expect(w.remoteFile(path)).toBe("new version\n");
+  // Another machine reports the current head. A cached retry still has to restore the checkout, even offline.
+  w.service.head = Option.some(w.head());
+  renameSync(w.remote, join(w.root, "offline.git"));
+  expect((await a.run()).pulled).toEqual([path]);
+  expect(a.read(path)).toBe("new version\n");
+  expect(a.read("demo/trigger.md")).toBe("local edit\n");
+}, GIT_TEST_MS);
+
+test("a local edit made during a sync survives a real deletion in Git", async () => {
+  const w = world();
+  const path = "demo/note.md";
+  w.commit({ "demo/SKILL.md": "demo\n", [path]: "agreed\n" }, T0 + 10);
+  const a = w.machine("alpha", { beforeCommit: () => { a.edit(path, "concurrent edit\n", T0 + 40); } });
+  await a.run();
+  git({ cwd: w.seed, args: ["rm", "--quiet", "--", path] });
+  git({ cwd: w.seed, args: ["commit", "--quiet", "-m", "delete note"], author: { name: "seed", at: T0 + 20 } });
+  git({ cwd: w.seed, args: ["push", "--quiet", "origin", "HEAD:main"] });
+  w.now.ms += FETCH_INTERVAL_MS;
+  a.edit("demo/trigger.md", "other edit\n", T0 + 30);
+  expect((await a.run()).deletedLocally).toEqual([]);
+  expect(a.read(path)).toBe("concurrent edit\n");
+  expect((await a.run()).pushed).toEqual([path]);
+  expect(w.remoteFile(path)).toBe("concurrent edit\n");
+}, GIT_TEST_MS);
+
+test.skipIf(process.platform === "win32")("a rejected tracked symlink preserves the agreed file until Git actually deletes the path", async () => {
+  const w = world();
+  const path = "demo/note.md";
+  w.commit({ "demo/SKILL.md": "demo\n", [path]: "original\n" }, T0 + 10);
+  const a = w.machine("alpha");
+  await a.run();
+  const outside = join(w.root, "outside.txt");
+  writeFileSync(outside, "outside\n");
+  rmSync(join(w.seed, path));
+  symlinkSync(outside, join(w.seed, path));
+  git({ cwd: w.seed, args: ["add", "--", path] });
+  git({ cwd: w.seed, args: ["commit", "--quiet", "-m", "link"] });
+  git({ cwd: w.seed, args: ["push", "--quiet", "origin", "HEAD:main"] });
+  w.now.ms += FETCH_INTERVAL_MS;
+  expect(await a.run()).toEqual({ ...nothing, rejected: [path + " (not a regular file)"] });
+  expect(a.read(path)).toBe("original\n");
+  expect(a.state.repository).toEqual({ name: "owner/skills", known: { "demo/SKILL.md": hash("demo\n"), [path]: hash("original\n") } });
+  expect(readFileSync(outside, "utf-8")).toBe("outside\n");
+  git({ cwd: w.seed, args: ["rm", "--quiet", "--", path] });
+  git({ cwd: w.seed, args: ["commit", "--quiet", "-m", "remove link"] });
+  git({ cwd: w.seed, args: ["push", "--quiet", "origin", "HEAD:main"] });
+  w.now.ms += FETCH_INTERVAL_MS;
+  expect((await a.run()).deletedLocally).toEqual([path]);
+  expect(existsSync(join(a.folder, path))).toBe(false);
 }, GIT_TEST_MS);
 
 test("a failed fetch writes nothing to the folder and loses no edit; the next sync sends it", async () => {

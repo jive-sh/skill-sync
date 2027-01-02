@@ -1,8 +1,7 @@
 import { inOrder, stepUsesAnAgent, type WorkflowDeclaration } from '@jive-sh/workflow-platform';
 import type { ActivityMeasurements, ActivityRuntime, ActivityWorkflow } from 'skill-sync-managed-runtime/activity';
-import { Effect, Option, Result, Schema } from 'effect';
+import { Effect, Option, Predicate, Result, Schema, SchemaTransformation } from 'effect';
 import { createHash } from 'node:crypto';
-import { z } from 'zod';
 import type { localPlatform } from './local-platform';
 import { isWorkflowSlug, slugOf, type DaemonMessage, type WorkflowGraph } from './wire';
 
@@ -36,18 +35,57 @@ export interface WorkflowHost {
   readonly platform: ReturnType<typeof localPlatform>;
   readonly events: readonly WorkflowEvent[];
 }
-const id = z.string().trim().min(1).max(256);
-const request = z.strictObject({
-  type: z.literal('workflowRequest'), id, workflow: z.string().refine(isWorkflowSlug),
-  operation: z.enum(['describe', 'getTask', 'listTasks', 'submitEvent']),
+
+const Identifier = Schema.Trim.check(Schema.isBetweenLength(1, 256));
+// Check the original object before Record copies its keys. Keep the previous wire treatment of __proto__.
+const Parameters = Schema.declare((value): value is Record<string, unknown> => {
+  if (!Predicate.isObject(value)) return false;
+  const prototype = Reflect.getPrototypeOf(value);
+  return prototype === Object.prototype || Predicate.isNull(prototype);
+}).pipe(Schema.decodeTo(Schema.Record(Schema.String, Schema.Unknown), SchemaTransformation.transform({
+  decode: ({ __proto__: _, ...fields }: Record<string, unknown>) => fields,
+  encode: (fields: Record<string, unknown>) => fields,
+})));
+const WorkflowRequest = Schema.Struct({
+  type: Schema.Literal('workflowRequest'), id: Identifier, workflow: Schema.String.check(Schema.makeFilter(isWorkflowSlug)),
+  operation: Schema.Literals(['describe', 'getTask', 'listTasks', 'submitEvent']),
   // `direct` marks a client that may submit events. The hub sends it for one with direct access, and leaves it out for one that only reads.
-  clientId: id, direct: z.literal(true).optional(), args: z.record(z.string(), z.unknown()),
+  clientId: Identifier, direct: Schema.optionalKey(Schema.Literal(true)), args: Parameters,
 });
-export type WorkflowRequest = z.infer<typeof request>;
-const submission = z.strictObject({
-  event: id, fields: z.record(z.string(), z.unknown()), requestId: id,
-});
+export type WorkflowRequest = typeof WorkflowRequest.Type;
+const decodeRequest = Schema.decodeUnknownResult(WorkflowRequest, { onExcessProperty: 'error' });
+
 class Unavailable extends Error {}
+const invalidArguments = () => new Unavailable('Invalid request arguments.');
+function argumentDecoder<S extends Schema.ConstraintDecoder<unknown>>(schema: S) {
+  const decode = Schema.decodeUnknownResult(schema, { onExcessProperty: 'error' });
+  return (input: unknown): S['Type'] => Result.getOrThrowWith(decode(input), invalidArguments);
+}
+
+// An empty Struct accepts any non-nullish value. A record with no possible values accepts only an empty object.
+const NoArguments = Schema.Record(Schema.String, Schema.Never);
+const describe = argumentDecoder(NoArguments);
+const getTask = argumentDecoder(Schema.Struct({ task: Identifier }));
+const listTasks = argumentDecoder(Schema.Struct({
+  limit: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 100 })).pipe(Schema.withDecodingDefault(Effect.succeed(25))),
+}));
+const submitEvent = argumentDecoder(Schema.Struct({
+  event: Identifier, fields: Parameters, requestId: Identifier,
+}));
+
+/** Describe the validated fields, including bounds applied after trimming, in the format clients receive. */
+export function workflowEventFields<S extends Schema.ConstraintDecoder<Record<string, unknown>>>(fields: S) {
+  return {
+    validate: argumentDecoder(fields),
+    schema: async () => ({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      properties: {},
+      ...Schema.toJsonSchemaDocument(Schema.toType(fields), { onExcessProperty: 'error' }).schema,
+    }),
+  };
+}
+export const noEventFields = workflowEventFields(NoArguments);
+
 const key = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 // JSON objects have no field order. Array order, including the order of submitted records, is significant.
@@ -84,18 +122,18 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
   };
 
   const execute = async (input: WorkflowRequest) => {
-    const { workflow, args, operation, clientId, direct } = request.parse(input);
+    const { workflow, args, operation, clientId, direct } = Result.getOrThrowWith(decodeRequest(input), invalidArguments);
     const host = unique.find(w => w.entry.workflow === workflow);
     if (!host) throw new Unavailable('Unknown or ambiguous workflow on this machine.');
     const { entry, platform, events } = host;
     if (operation === 'describe') {
-      z.strictObject({}).parse(args);
+      describe(args);
       return { name: entry.name, description: entry.description, events: await Promise.all(events.map(async ({ event, description, schema }) =>
         ({ event, description, schema: await schema() }))) };
     }
     if (operation === 'submitEvent') {
       if (!direct) throw new Unavailable('This client can only read workflows.');
-      const { event, fields, requestId } = submission.parse(args);
+      const { event, fields, requestId } = submitEvent(args);
       const matches = events.filter(e => e.event === event);
       if (matches.length !== 1) throw new Unavailable('Unknown workflow event.');
       const definition = matches[0]!;
@@ -107,8 +145,7 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
       if (Option.isNone(maybeArrived)) throw new Unavailable('Request ID already bound to a different submission.');
       return definition.submit({ fields, requestId: stable, arrived: maybeArrived.value });
     }
-    const filter = operation === 'getTask' ? z.strictObject({ task: id }).parse(args)
-      : z.strictObject({ limit: z.int().min(1).max(100).default(25) }).parse(args);
+    const filter = operation === 'getTask' ? getTask(args) : listTasks(args);
     const tasks = await Effect.runPromise(platform.tasks.taskSummaries({ workflow: entry.name }));
     // Don't serialize notes, raw prompts, local paths or agent inputs.
     const summary = (t: typeof tasks[number]) => ({
@@ -168,16 +205,16 @@ export function activityFrame({ id, workflow, runtime }: { id: string; workflow:
 
 /** Confine failures and local diagnostics to the daemon. Correlate replies on the same authenticated socket. */
 export async function workflowReply(directory: ReturnType<typeof workflowDirectory>, input: unknown) {
-  const decoded = request.safeParse(input);
-  if (!decoded.success) return;
-  const header = { type: 'workflowResult', id: decoded.data.id } as const;
+  const decoded = decodeRequest(input);
+  if (Result.isFailure(decoded)) return;
+  const header: { type: 'workflowResult'; id: string } = { type: 'workflowResult', id: decoded.success.id };
   try {
-    const value = await directory.execute(decoded.data);
+    const value = await directory.execute(decoded.success);
     const result = { ...header, ok: true, value } as const;
     if (value !== undefined && Buffer.byteLength(JSON.stringify(result)) <= MAX_WORKFLOW_MESSAGE_BYTES) return result;
     return { ...header, ok: false, error: 'Workflow result too large or unavailable.' } as const;
   } catch (error) {
-    const reason = error instanceof Unavailable ? error.message : error instanceof z.ZodError ? 'Invalid request arguments.'
+    const reason = error instanceof Unavailable ? error.message
       : 'Workflow could not confirm the request. Retry with the same requestId and fields.';
     return { ...header, ok: false, error: reason } as const;
   }

@@ -12,13 +12,12 @@
  * here names a machine.
  */
 import { runner } from '../local-platform';
-import { z } from 'zod';
-import type { WorkflowHost } from '../workflows';
+import { workflowEventFields, type WorkflowHost } from '../workflows';
 import {
   claimsCounting,
   describeFailure, KEEP_RUNNING_EVERY_SECONDS, newRunId, oneTurnAtATime, planRunStarts, runsNow, START_LIMIT_SECONDS, TURN_LIMIT_MS,
 } from '@jive-sh/workflow-platform';
-import { Effect, Layer, ManagedRuntime, Option, pipe, Scope } from 'effect';
+import { Effect, Layer, ManagedRuntime, Option, pipe, Schema, SchemaTransformation, Scope } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -507,18 +506,17 @@ export const startSkillRefinement = async (input: {
     }),
     by, now: () => Date.now(), describeFailure: describeManagedFailure,
   }, item), 'RetractionRefused', (refused) => Effect.succeed(refused)));
-  const feedback = z.strictObject({
-    slug: z.string().max(42).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
-    text: z.string().trim().min(1).max(32000),
-  });
+  const feedback = workflowEventFields(Schema.Struct({
+    slug: Schema.String.check(Schema.isMaxLength(42), Schema.isPattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u)),
+    text: Schema.String.pipe(Schema.decodeTo(Schema.String.check(Schema.isBetweenLength(1, 32000)), SchemaTransformation.trim())),
+  }));
   input.onState({
     workflows: { platform, events: [{
       workflow: WORKFLOW, event: 'feedback',
       description: 'Queue feedback for skill refinement. Existing pause settings and limits still apply.',
-      schema: async () => z.toJSONSchema(feedback),
-      validate: fields => feedback.parse(fields),
+      ...feedback,
       async submit({ fields, requestId, arrived }) {
-        const { slug, text } = feedback.parse(fields);
+        const { slug, text } = feedback.validate(fields);
         const item = await addFeedback({ slug: slug + '-' + requestId.slice(0, 16), text, arrived: new Date(arrived) });
         return { item };
       },

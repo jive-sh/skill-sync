@@ -1,18 +1,19 @@
 import { action, activity, enqueue, enqueued, onEvent, timer } from '../workflow-activity';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
 import { Effect, Layer, Schema } from 'effect';
-import { z } from 'zod';
-import type { WorkflowEvent } from '../workflows';
+import { workflowEventFields, type WorkflowEvent } from '../workflows';
 import type { makePrWatch } from './engine';
 import type { reviewScans } from './service';
 import type { PrSettings, Rule } from './settings';
 
 export const PR_WATCH = 'PR Watch';
 const BRIEF = 'Publish PR brief';
-const Fields = z.strictObject({
-  ruleId: z.string().regex(/^[\w-]+$/),
-  urls: z.array(z.string().max(512).regex(/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/)).min(1).max(20),
-});
+const reviewFields = workflowEventFields(Schema.Struct({
+  ruleId: Schema.String.check(Schema.isPattern(/^[\w-]+$/u)),
+  urls: Schema.Array(Schema.String.check(
+    Schema.isMaxLength(512), Schema.isPattern(/^https:\/\/github\.com\/[\w-]+\/[\w.-]+\/pull\/[1-9]\d*$/u),
+  )).check(Schema.isBetweenLength(1, 20)),
+}));
 /** `origin` keeps the shape earlier versions stored, so a run they began can resume. */
 const Selection = Schema.Struct({
   ruleId: Schema.String, urls: Schema.Array(Schema.String),
@@ -87,18 +88,18 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
     async schema() {
       const channels = new Set(rules.map(rule => destination(rule).channel));
       const queues = await Promise.all([...channels].map(channel => scans.context(channel)));
-      return { ...z.toJSONSchema(Fields), description: [
+      return { ...await reviewFields.schema(), description: [
         'Review rules: ' + rules.map(r => r.id + ' in ' + r.organization).join(', '),
         ...queues.filter(Boolean),
       ].join('\n') };
     },
     validate(fields) {
-      const { ruleId, urls } = Fields.parse(fields);
+      const { ruleId, urls } = reviewFields.validate(fields);
       if (new Set(urls.map(url => url.toLowerCase())).size !== urls.length) throw new Error('Duplicate PR');
       validate(ruleId);
     },
     async submit({ fields, requestId }) {
-      const { ruleId, urls } = Fields.parse(fields);
+      const { ruleId, urls } = reviewFields.validate(fields);
       if (new Set(urls.map(url => url.toLowerCase())).size !== urls.length) throw new Error('Duplicate PR');
       const dest = validate(ruleId);
       const origin = { url: 'urn:skill-sync:' + requestId };

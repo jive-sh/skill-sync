@@ -1,4 +1,4 @@
-import { Option, Schema } from 'effect';
+import { Option, Predicate, Schema } from 'effect';
 import type { ImagePlacement, UploadedImage } from '../reply-images';
 import { withoutAgentPrefix } from './protocol';
 import { Refused } from './source/interface';
@@ -13,7 +13,7 @@ export const ImageParts = Schema.Struct({
   threadTitle: Schema.optionalKey(Schema.String),
 });
 
-export const unavailableImages = (plain: string) => new Refused({ service: 'Reply images', status: null, plain, reason: plain });
+export const unavailableImages = (plain: string) => new Refused({ service: 'Reply images', status: Option.getOrNull(Option.none<number>()), plain, reason: plain });
 export const unsupported = 'This destination cannot deliver images to the original audience.';
 export const markdownImage = (image: UploadedImage) => '![' + image.alt.replace(/[\\[\]<>*_\x60]/g, '\\$&') + '](' + image.remote + ')';
 
@@ -40,12 +40,15 @@ export const imageDraft = (value: unknown): Draft => {
     }
   }
   if (!images.length || images.length > 10) return { refused: 'Use 1 to 10 images or send plain text.' };
-  return { text: paragraphs.join('\n'), images, ...(threadTitle === undefined ? {} : { threadTitle }) };
+  const maybeThreadTitle = Option.fromUndefinedOr(threadTitle);
+  return { text: paragraphs.join('\n'), images, ...(Option.isSome(maybeThreadTitle) ? { threadTitle: maybeThreadTitle.value } : {}) };
 };
 
-export const parseImageDraft = (text: string): Draft | undefined => {
+export const parseImageDraftOption = (text: string): Option.Option<Draft> => {
   const parsed = envelope(text);
-  if (Option.isSome(parsed) && parsed.value && typeof parsed.value === 'object' && 'parts' in parsed.value) return imageDraft(parsed.value);
-  if (/^\s*\{/.test(text) && /"parts"\s*:/.test(text)) return { refused: 'The reply parts must be valid JSON.' };
-  return undefined;
+  if (Option.isSome(parsed) && Predicate.isObject(parsed.value) && 'parts' in parsed.value) return Option.some(imageDraft(parsed.value));
+  if (/^\s*\{/.test(text) && /"parts"\s*:/.test(text)) return Option.some({ refused: 'The reply parts must be valid JSON.' });
+  return Option.none();
 };
+
+export const parseImageDraft = (text: string): Draft | undefined => Option.getOrUndefined(parseImageDraftOption(text));

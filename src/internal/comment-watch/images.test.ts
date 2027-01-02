@@ -8,7 +8,7 @@ import { HttpApi } from './source/http-api';
 import { repositoryImages } from './source/github-pull-requests/images';
 import { emptyDatabase, openStore } from './fakes/opened-store.test';
 import { heldIn } from './held';
-import { markdownImage, parseImageDraft, unavailableImages, type ImageProvider, type ImageReceipt } from './images';
+import { markdownImage, parseImageDraft, parseImageDraftOption, unavailableImages, type ImageProvider, type ImageReceipt } from './images';
 import { handOver } from './replies';
 import { ServiceUnavailable, type ICommentSource, type SourceEvent, type ThreadPost } from './source/interface';
 import { attachmentImage, storageImages, textToStorage } from './source/confluence-page/storage-text';
@@ -190,8 +190,16 @@ test('Confluence recovers placement and escaped alt text from page attachments',
 test('malformed image drafts never fall through to text and plain or titled replies keep their format', () => {
   expect(parseImageDraft('- These are words.')).toBeUndefined();
   expect(parseImageDraft('{"text":"- These are words.","threadTitle":"Title"}')).toBeUndefined();
+  expect(Option.isNone(parseImageDraftOption('- These are words.'))).toBe(true);
+  expect(Option.isNone(parseImageDraftOption('null'))).toBe(true);
+  const validWithTitle = parseImageDraftOption(JSON.stringify({ parts: [{ text: '- Text.' }, { path: 'a/b.png', alt: 'Photo' }], threadTitle: 'Photos' }));
+  expect(Option.isSome(validWithTitle) && 'threadTitle' in validWithTitle.value && validWithTitle.value.threadTitle).toBe('Photos');
+  const validWithoutTitle = parseImageDraftOption(JSON.stringify({ parts: [{ text: '- Text.' }, { path: 'a/b.png', alt: 'Photo' }] }));
+  expect(Option.isSome(validWithoutTitle) && !('threadTitle' in validWithoutTitle.value)).toBe(true);
   for (const input of ['{"parts":[', '{"parts":[]}', '{"parts":[{"text":"- Text."},{"path":"a/b.png","alt":" "}]}',
     '{"text":"- Silent fallback.","parts":[{"text":"- Text."},{"path":"a/b.png","alt":"Photo"}]}']) {
     expect(parseImageDraft(input)).toHaveProperty('refused');
+    const parsed = parseImageDraftOption(input);
+    expect(Option.isSome(parsed) && 'refused' in parsed.value).toBe(true);
   }
 });

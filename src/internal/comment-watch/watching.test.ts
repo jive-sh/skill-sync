@@ -140,3 +140,8 @@ test('a Discord channel is one line, by its name once read, and says why while i
   const read = afterRead({ kept: failed, read: { ...settings, name: '#agents', link: 'https://discord.com/channels/1/42' }, at: clock(2) });
   expect(lines({ state: 'watching', places: [watchedPlace(read)] })).toEqual(['Discord #agents  read 09:00:02  https://discord.com/channels/1/42']);
 });
+
+test('watchedPlace throws a clear error for an unknown place kind', () => {
+  const unknown = { id: 'x', kind: 'future-kind', name: null, link: 'https://example.invalid/x', readAt: null, failing: null, entries: [] };
+  expect(() => watchedPlace(unknown)).toThrow('a place of a kind this version does not know: future-kind');
+});

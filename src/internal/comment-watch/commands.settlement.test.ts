@@ -5,7 +5,10 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { commandOf, isDone, isOrder, openingOf } from './protocol';
-import { readSettlement, resolveSignalKey, settleSignals, type SettleFacts } from './settlement';
+import { targetKey } from './key';
+import { created, ordinaryRequest } from './notice';
+import { projectOf, projectOfOption } from './routing';
+import { latestDone, readSettlement, resolveSignalKey, settleSignals, type SettleFacts } from './settlement';
 import { readConversation, verdictOfText, type Role, type Said } from './verdicts';
 
 const TAG = 'clanker';
@@ -161,5 +164,31 @@ test("a resolve is one signal per discussion, the same on every read, and the di
   expect(again.map((s) => s.key)).toEqual(first.map((s) => s.key));
   expect(first.map((s) => s.key)).toEqual([resolveSignalKey({ source: 'google-doc:doc', discussion: 'comment' })]);
   expect(first[0]!.key).not.toBe(resolveSignalKey({ source: 'google-doc:doc', discussion: 'another comment' }));
+});
+
+test('latestDone returns the last agent Done as an Option', () => {
+  expect(Option.isNone(latestDone([ASKED, person({ post: 'fake', text: DONE })]))).toBe(true);
+  expect(latestDone([ASKED, agent({ post: 'first', text: DONE }), agent({ post: 'second', text: DONE })])).toEqual(Option.some('second'));
+});
+
+test('ordinaryRequest and created validate commands, verdicts, and ISO timestamps', () => {
+  expect(ordinaryRequest({ text: 'please rename it', tag: TAG })).toBe(true);
+  expect(ordinaryRequest({ text: 'clanker APPROVED', tag: TAG })).toBe(false);
+  expect(ordinaryRequest({ text: 'clanker COMPLETE', tag: TAG })).toBe(false);
+  expect(created('2026-01-02T03:04:05Z')).toBe(Date.parse('2026-01-02T03:04:05Z') / 1000);
+  expect(Number.isNaN(created(null))).toBe(true);
+  expect(Number.isNaN(created(undefined))).toBe(true);
+  expect(Number.isNaN(created('not-a-timestamp'))).toBe(true);
+});
+
+test('projectOfOption and targetKey preserve project fallback and partition precedence', () => {
+  expect(projectOfOption({ target: { kind: 'project', id: 'own' }, project: 'fallback' })).toEqual(Option.some('own'));
+  expect(projectOfOption({ target: { kind: 'project' }, project: 'fallback' })).toEqual(Option.some('fallback'));
+  expect(projectOfOption({ target: { kind: 'pull request', url: 'https://example.invalid/pr/1' }, project: 'fallback' })).toEqual(Option.some('fallback'));
+  expect(Option.isNone(projectOfOption({ target: { kind: 'project' }, project: undefined }))).toBe(true);
+  expect(projectOf({ target: { kind: 'project' }, project: undefined })).toBeUndefined();
+  expect(targetKey({ kind: 'project' })).toBe(targetKey({ kind: 'project', id: '' }));
+  expect(targetKey({ kind: 'project', id: 'p', partition: '' })).toBe(targetKey({ kind: 'project', id: 'p' }));
+  expect(targetKey({ kind: 'project', id: 'p', partition: 'part' })).not.toBe(targetKey({ kind: 'project', id: 'p' }));
 });
 

@@ -1,5 +1,5 @@
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Layer, pipe, Schema } from 'effect';
+import { Effect, Layer, Option, pipe, Schema, String as EffectString } from 'effect';
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from 'effect/http';
 import fs from 'node:fs';
 import { Jev, JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
@@ -34,7 +34,13 @@ export const JEV_MODEL = 'jev-latest';
 
 /** TypeSafe's API key, read at each call: `TYPESAFE_API_KEY`, else the file the console's key was saved in; empty while neither holds one. */
 export const typesafeApiKeyFrom = (keyFile: string | null) => (): string =>
-  process.env['TYPESAFE_API_KEY'] ?? (keyFile !== null && fs.existsSync(keyFile) ? fs.readFileSync(keyFile, 'utf8').trim() : '');
+  Option.getOrElse(
+    Option.fromUndefinedOr(process.env['TYPESAFE_API_KEY']),
+    () => Option.match(Option.fromNullOr(keyFile), {
+      onNone: () => '',
+      onSome: (file) => (fs.existsSync(file) ? EffectString.trim(fs.readFileSync(file, 'utf8')) : ''),
+    }),
+  );
 
 /** Where Jev is reached and as whom: the API key the TypeSafe console issued, and the model alias to ask. */
 export interface JevConfig {
@@ -48,7 +54,7 @@ class JevImpl implements IJev {
 
   *ask<Q extends Readonly<Record<string, JevQuestion>>>(input: { readonly state: unknown; readonly questions: Q }): Effect.fn.Return<JevAnswers<Q>, JevError | OutsideServiceUnavailable> {
     const apiKey = this.config.apiKey();
-    if (!apiKey.trim()) return yield* Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason: 'no authorized classifier binding' }));
+    if (EffectString.isEmpty(EffectString.trim(apiKey))) return yield* Effect.fail(new OutsideServiceUnavailable({ service: 'jev', reason: 'no authorized classifier binding' }));
     const body = { model: this.config.model, state: input.state, questions: input.questions };
     const request = pipe(
       HttpClientRequest.post(SYSTEM_ONE_URL),
@@ -68,8 +74,11 @@ class JevImpl implements IJev {
     const reply = decoded.body;
     const answers: Record<string, unknown> = {};
     for (const key of Object.keys(input.questions)) {
-      const a = reply.answers[key];
-      if (a === undefined) return yield* Effect.fail(new JevError({ reason: `no answer for question ${key}` }));
+      const maybeAnswer = Object.hasOwn(reply.answers, key)
+        ? Option.fromUndefinedOr(reply.answers[key])
+        : Option.none<typeof Answer.Type>();
+      if (Option.isNone(maybeAnswer)) return yield* Effect.fail(new JevError({ reason: `no answer for question ${key}` }));
+      const a = maybeAnswer.value;
       answers[key] = a.type === 'noul' ? a.noul : { choice: a.choice, confidence: a.confidence, probabilities: a.probabilities };
     }
     return {
@@ -103,7 +112,11 @@ class JevWithFallback implements IJev {
 export const JevLive = (config: JevConfig, fallback?: IJev) => pipe(
   Layer.effect(Jev, Effect.gen(function* () {
     const typesafe = new JevImpl(yield* HttpClient.HttpClient, config);
-    return fallback === undefined ? typesafe : new JevWithFallback(typesafe, fallback);
+    const impl: IJev = Option.match(Option.fromUndefinedOr(fallback), {
+      onNone: () => typesafe,
+      onSome: (fb) => new JevWithFallback(typesafe, fb),
+    });
+    return impl;
   })),
   Layer.provide(FetchHttpClient.layer),
 );

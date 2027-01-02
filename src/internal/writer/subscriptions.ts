@@ -4,7 +4,7 @@ import { parseSettings, updateSettings } from '../machine-jsonc';
  * machine owner's configuration. Each names the provider whose CLI runs it, the account it runs as and the model it asks for.
  * The comment watch uses this order directly. Skill refinement binds the entries to its declared writer resources.
  */
-import { Effect, Schema, SchemaIssue } from 'effect';
+import { Array as EffectArray, Effect, Option, Predicate, Schema, SchemaIssue, String as EffectString } from 'effect';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,7 +14,7 @@ export const SUBSCRIPTIONS_KEY = 'inferenceSubscriptions';
 
 /** Public connector labels are opt-in. Never derive them from a login or local path. */
 export const isConnectorLabel = (value: string) =>
-  value === value.trim() && /^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$/.test(value) && !/^(?:writer[0-9]+|jev|typesafe)$/i.test(value);
+  value === EffectString.trim(value) && /^[A-Za-z0-9][A-Za-z0-9 _-]{0,47}$/.test(value) && !/^(?:writer[0-9]+|jev|typesafe)$/i.test(value);
 
 export const InferenceSubscriptionSetting = Schema.Struct({
   provider: Schema.Literals(['claude', 'codex']),
@@ -45,12 +45,21 @@ const PUBLIC_PLANS: Record<InferenceSubscriptionSetting['provider'], Readonly<Re
   },
 };
 
-export function publicPlan({ provider, code }: {
+export function publicPlanOption({ provider, code }: {
   readonly provider: InferenceSubscriptionSetting['provider'];
   readonly code: string | undefined;
-}) {
+}): Option.Option<string> {
   const plans = PUBLIC_PLANS[provider];
-  return code !== undefined && Object.hasOwn(plans, code) ? plans[code] : undefined;
+  return Option.flatMap(Option.fromUndefinedOr(code), (key) =>
+    Object.hasOwn(plans, key) ? Option.fromUndefinedOr(plans[key]) : Option.none(),
+  );
+}
+
+export function publicPlan(input: {
+  readonly provider: InferenceSubscriptionSetting['provider'];
+  readonly code: string | undefined;
+}): string | undefined {
+  return Option.getOrUndefined(publicPlanOption(input));
 }
 
 const Subscriptions = Schema.Array(InferenceSubscriptionSetting);
@@ -66,7 +75,9 @@ export const subscriptionName = (setting: InferenceSubscriptionSetting): string 
 
 /** The order as a step's record names its model: each subscription with its model, first choice first. Pure. */
 export const describeSubscriptions = (settings: ReadonlyArray<InferenceSubscriptionSetting>): string =>
-  settings.length === 0 ? 'no inference subscription' : settings.map((s) => `${subscriptionName(s)} (${s.model})`).join(', ');
+  Option.isNone(EffectArray.head(settings))
+    ? 'no inference subscription'
+    : settings.map((s) => `${subscriptionName(s)} (${s.model})`).join(', ');
 
 const readFile = (file: string) => Effect.try({
   try: () => parseSettings(fs.readFileSync(file, 'utf8')) as unknown,
@@ -79,9 +90,11 @@ const readFile = (file: string) => Effect.try({
  */
 export const readInferenceSubscriptions = (file: string): Effect.Effect<ReadonlyArray<InferenceSubscriptionSetting>, string> => Effect.gen(function* () {
   const raw = yield* readFile(file);
-  const listed = typeof raw === 'object' && raw !== null && SUBSCRIPTIONS_KEY in raw ? (raw as Record<string, unknown>)[SUBSCRIPTIONS_KEY] : undefined;
-  if (listed === undefined) return [];
-  return yield* Effect.mapError(decodeSubscriptions(listed), (e) => `${SUBSCRIPTIONS_KEY} in ${file}: ${formatIssue(e.issue)}`);
+  const maybeListed = Predicate.isObject(raw) && SUBSCRIPTIONS_KEY in raw
+    ? Option.fromUndefinedOr((raw as Record<string, unknown>)[SUBSCRIPTIONS_KEY])
+    : Option.none<unknown>();
+  if (Option.isNone(maybeListed)) return [];
+  return yield* Effect.mapError(decodeSubscriptions(maybeListed.value), (e) => `${SUBSCRIPTIONS_KEY} in ${file}: ${formatIssue(e.issue)}`);
 });
 
 /**
@@ -92,10 +105,10 @@ export const readInferenceSubscriptions = (file: string): Effect.Effect<Readonly
  */
 export const ensureInferenceSubscriptions = (input: { readonly file: string; readonly discovered: () => ReadonlyArray<InferenceSubscriptionSetting> }): Effect.Effect<{ readonly subscriptions: ReadonlyArray<InferenceSubscriptionSetting>; readonly written: boolean }, string> => Effect.gen(function* () {
   const raw = yield* readFile(input.file);
-  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return yield* Effect.fail(`${input.file} is not a JSON object`);
+  if (!Predicate.isObject(raw) || Array.isArray(raw)) return yield* Effect.fail(`${input.file} is not a JSON object`);
   if (SUBSCRIPTIONS_KEY in raw) return { subscriptions: yield* readInferenceSubscriptions(input.file), written: false };
   const subscriptions = input.discovered();
-  if (subscriptions.length === 0) return { subscriptions, written: false };
+  if (Option.isNone(EffectArray.head(subscriptions))) return { subscriptions, written: false };
   yield* Effect.try({
     try: () => {
       const temporary = `${input.file}.${randomUUID()}`;
@@ -125,7 +138,7 @@ export const orderBeforeTheSetting = (input: {
   readonly codexInstalled: boolean;
 }): ReadonlyArray<InferenceSubscriptionSetting> => {
   const accountOf = (folder: string) => (path.dirname(folder) === input.home ? path.basename(folder) : folder);
-  const claude = [...new Set([...(input.firstClaudeAccount === null ? [] : [input.firstClaudeAccount]), ...input.claudeAccounts])];
+  const claude = [...new Set([...Option.toArray(Option.fromNullOr(input.firstClaudeAccount)), ...input.claudeAccounts])];
   return [
     ...claude.map((folder) => ({ provider: 'claude' as const, account: accountOf(folder), model: MODEL_BEFORE_THE_SETTING.claude })),
     ...(input.codexInstalled ? [{ provider: 'codex' as const, account: '.codex', model: MODEL_BEFORE_THE_SETTING.codex }] : []),

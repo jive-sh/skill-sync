@@ -1,5 +1,5 @@
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Result, Schema, SchemaIssue } from 'effect';
+import { Effect, Option, Result, Schema, SchemaIssue } from 'effect';
 import { jsonIn, type InferenceSubscription, type WriterSpend } from '../writer/interface';
 import { spendsOnFailure, type WriterSelection } from '../writer/selection';
 import { JevError, type IJev, type JevAnswers, type JevQuestion } from './interface';
@@ -21,14 +21,17 @@ const answerSchema = (question: JevQuestion) => {
   return Schema.Struct({
     choice: Schema.Literals(labels),
     probabilities: Schema.Struct(Object.fromEntries(labels.map(label => [label, Schema.optionalKey(Probability)]))),
-  }).check(Schema.makeFilter(answer => answer.probabilities[answer.choice] !== undefined || `the chosen option "${answer.choice}" has no probability`));
+  }).check(Schema.makeFilter(answer =>
+    Option.isSome(Option.fromUndefinedOr(answer.probabilities[answer.choice]))
+    || `the chosen option "${answer.choice}" has no probability`,
+  ));
 };
 
 const SYSTEM = 'You answer questions about one state the way a classifier does: for a yes-or-no question, how likely the answer is yes; for a question with options, the option that fits best and how likely each option is. Each probability is your own estimate, from 0 to 1. Write nothing but the JSON object asked for.';
 
 const questionsPrompt = (input: { readonly state: unknown; readonly questions: Readonly<Record<string, JevQuestion>> }) => [
-  'State:', JSON.stringify(input.state, null, 1), '',
-  'Questions, by key:', JSON.stringify(input.questions, null, 1), '',
+  'State:', JSON.stringify(input.state, undefined, 1), '',
+  'Questions, by key:', JSON.stringify(input.questions, undefined, 1), '',
   'Return one JSON object, {"answers": {...}}, with every question\'s key in "answers":',
   '- a question of type "noul" (yes or no): a number from 0 to 1, the probability that the answer is yes.',
   '- a question of type "choice": {"choice": "<the option that fits best, named exactly as in its criteria>", "probabilities": {"<option>": <0 to 1>, ...}}. List every option you give any probability, the chosen one included; an option left out counts as 0.',
@@ -78,8 +81,14 @@ class WriterJev implements IJev {
         continue;
       }
       const answer = asked.answers[key] as { readonly choice: string; readonly probabilities: Readonly<Record<string, number | undefined>> };
-      const probabilities = Object.fromEntries(Object.keys(question.criteria).map(label => [label, answer.probabilities[label] ?? 0]));
-      answers[key] = { choice: answer.choice, confidence: probabilities[answer.choice], probabilities };
+      const probabilities: Record<string, number> = Object.fromEntries(
+        Object.keys(question.criteria).map(label => [
+          label,
+          Option.getOrElse(Option.fromUndefinedOr(answer.probabilities[label]), () => 0),
+        ]),
+      );
+      const confidence = Option.getOrElse(Option.fromUndefinedOr(probabilities[answer.choice]), () => 0);
+      answers[key] = { choice: answer.choice, confidence, probabilities };
     }
     return { answers: answers as JevAnswers<Q>['answers'], model: asked.model, inputTokens: asked.inputTokens, outputTokens: asked.outputTokens };
   }

@@ -3,7 +3,7 @@
  * reactions it makes. Every answer that is not one is mapped to why (`SourceFailure`); a limit reached is waited out
  * (`HttpApi`), as Discord asks of every caller.
  */
-import { Effect, Option, pipe, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe, Schema, String as EffectString } from 'effect';
 import type { HttpClient } from 'effect/http';
 import type { UploadedImage } from '../reply-images';
 import { keyOf } from '../key';
@@ -166,20 +166,30 @@ export class DiscordApi {
 
   /** Ping only the explicitly requested user, never mentions in supplied text. */
   *post(input: { readonly channel: string; readonly content: string; readonly nonce?: string; readonly mention?: string }): Effect.fn.Return<Message, SourceFailure> {
+    const maybeMention = Option.filter(Option.fromUndefinedOr(input.mention), (mention) => !EffectString.isEmpty(mention));
+    const maybeNonce = Option.fromUndefinedOr(input.nonce);
     const { body } = yield* this.mapped(this.api.send({
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
-      body: { content: input.content, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [], ...(input.mention ? { users: [input.mention] } : {}) },
-        ...(input.nonce === undefined ? {} : { nonce: input.nonce, enforce_nonce: true }) },
+      body: {
+        content: input.content,
+        flags: SUPPRESS_EMBEDS,
+        allowed_mentions: {
+          parse: [],
+          ...Option.match(maybeMention, { onNone: () => ({}), onSome: (mention) => ({ users: [mention] }) }),
+        },
+        ...Option.match(maybeNonce, { onNone: () => ({}), onSome: (nonce) => ({ nonce, enforce_nonce: true }) }),
+      },
       // Who gives a nonce tries again itself, after checking what landed.
-      retry: input.nonce === undefined,
+      retry: Option.isNone(maybeNonce),
     }, Message));
     return body;
   }
 
   /** Deletes a message; one already gone is no failure. */
   *remove(input: { readonly channel: string; readonly message: string; readonly retry?: boolean }): Effect.fn.Return<void, SourceFailure> {
+    const retry = Option.getOrElse(Option.fromUndefinedOr(input.retry), () => true);
     yield* pipe(
-      Effect.gen(() => this.mapped(this.api.act({ method: 'DELETE', url: `${BASE}/channels/${input.channel}/messages/${input.message}`, retry: input.retry ?? true }))),
+      Effect.gen(() => this.mapped(this.api.act({ method: 'DELETE', url: `${BASE}/channels/${input.channel}/messages/${input.message}`, retry }))),
       Effect.catchTag('Refused', (e) => (e.status === 404 ? Effect.void : Effect.fail(e))),
     );
   }
@@ -189,8 +199,11 @@ export class DiscordApi {
     const path = `/channels/${input.channel}/messages/${input.message}/reactions/${encodeURIComponent(input.emoji)}?limit=${PAGE}&type=${input.burst ? 1 : 0}`;
     const users: User[] = [];
     for (;;) {
-      const last = users.at(-1);
-      const page = yield* this.found(last === undefined ? path : `${path}&after=${last.id}`, Schema.Array(User));
+      const nextPath = Option.match(EffectArray.last(users), {
+        onNone: () => path,
+        onSome: (last) => `${path}&after=${last.id}`,
+      });
+      const page = yield* this.found(nextPath, Schema.Array(User));
       // The target or emoji disappeared between reading the message and asking who reacted.
       if (Option.isNone(page)) return [];
       users.push(...page.value);
@@ -219,17 +232,28 @@ export class DiscordApi {
       form.append('files[' + id + ']', new Blob([Uint8Array.from(file.bytes)], { type: file.mime }), file.name);
       return { id, filename: file.name, description: file.alt };
     });
+    const maybeTo = Option.filter(Option.fromUndefinedOr(input.to), (to) => !EffectString.isEmpty(to));
     form.append('payload_json', JSON.stringify({
-      content: input.content, attachments, flags: SUPPRESS_EMBEDS, allowed_mentions: { parse: [], replied_user: !!input.to },
-      ...(input.to ? { message_reference: { message_id: input.to, fail_if_not_exists: true } } : {}),
-      nonce: keyOf({ of: input.channel, id: input.files.map(file => file.name).join('/') }), enforce_nonce: true,
+      content: input.content,
+      attachments,
+      flags: SUPPRESS_EMBEDS,
+      allowed_mentions: { parse: [], replied_user: Option.isSome(maybeTo) },
+      ...Option.match(maybeTo, {
+        onNone: () => ({}),
+        onSome: (to) => ({ message_reference: { message_id: to, fail_if_not_exists: true } }),
+      }),
+      nonce: keyOf({ of: input.channel, id: input.files.map(file => file.name).join('/') }),
+      enforce_nonce: true,
     }));
     return yield* this.mapped(this.api.upload(BASE + '/channels/' + input.channel + '/messages', form, Message));
   }
 
   /** Discord deduplicates a nonce for a few minutes. */
   *reply(input: { readonly channel: string; readonly to: string; readonly content: string; readonly nonce?: string }): Effect.fn.Return<Message, SourceFailure> {
-    const nonce = input.nonce === undefined ? {} : { nonce: input.nonce, enforce_nonce: true };
+    const nonce = Option.match(Option.fromUndefinedOr(input.nonce), {
+      onNone: () => ({}),
+      onSome: (value) => ({ nonce: value, enforce_nonce: true }),
+    });
     const { body } = yield* this.mapped(this.api.send({
       method: 'POST', url: `${BASE}/channels/${input.channel}/messages`,
       body: { ...nonce, content: input.content, flags: SUPPRESS_EMBEDS, message_reference: { message_id: input.to, fail_if_not_exists: true }, allowed_mentions: { parse: [], replied_user: true } },

@@ -14,7 +14,7 @@ export class T3Dispatcher implements IDispatcher {
   constructor(private readonly told: ITold) {}
 
   *dispatch({ delivery, run, exclusive, beforeSend }: DispatchTurn): Effect.fn.Return<Dispatched, ServiceUnavailable | WatchStoreError> {
-    if (exclusive && Option.isSome(run) && run.value.dispatched !== null) return Dispatched.Waiting();
+    if (exclusive && Option.exists(run, (claimed) => Option.isSome(Option.fromNullOr(claimed.dispatched)))) return Dispatched.Waiting();
     yield* this.told.tell({ ...delivery, beforeSend });
     return Dispatched.Accepted();
   }

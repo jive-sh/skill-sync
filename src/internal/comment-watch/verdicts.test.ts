@@ -4,7 +4,7 @@
  */
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
-import { newestPlan, readConversation, verdictOfEmoji, verdictOfText, type Reaction, type Reading, type Role, type Said } from './verdicts';
+import { newestPlan, newestPlanOption, readConversation, verdictOfEmoji, verdictOfEmojiOption, verdictOfText, verdictOfTextOption, type Reaction, type Reading, type Role, type Said } from './verdicts';
 
 const TAG = 'clanker';
 const PLAN = '🤖: **Plan**\nDo it.';
@@ -45,7 +45,7 @@ test.each([
   { name: '👍 and 👎', emoji: '👍👎' },
   { name: 'nothing', emoji: '' },
 ])('$name is no verdict', ({ emoji }) => {
-  expect(verdictOfEmoji(emoji)).toBeNull();
+  expect(Option.fromNullOr(verdictOfEmoji(emoji))).toEqual(Option.none());
 });
 
 test.each([
@@ -91,15 +91,15 @@ test.each([
   { name: 'the tag alone', text: '@clanker' },
   { name: 'nothing', text: '' },
 ])('a reply of $name is no verdict', ({ text }) => {
-  expect(verdictOfText({ text, tag: TAG })).toBeNull();
+  expect(Option.fromNullOr(verdictOfText({ text, tag: TAG }))).toEqual(Option.none());
 });
 
 test('a tag holding what a pattern would read as syntax is matched as written', () => {
   expect(verdictOfText({ text: '@c.l+ 👍', tag: 'c.l+' })).toBe('approved');
   expect(verdictOfText({ text: 'c.l+ APPROVED', tag: 'c.l+' })).toBe('approved');
-  expect(verdictOfText({ text: '@c.l+ yes', tag: 'c.l+' })).toBeNull();
-  expect(verdictOfText({ text: '@cxl 👍', tag: 'c.l+' })).toBeNull();
-  expect(verdictOfText({ text: '@cllll 👍', tag: 'c.l+' })).toBeNull();
+  expect(Option.fromNullOr(verdictOfText({ text: '@c.l+ yes', tag: 'c.l+' }))).toEqual(Option.none());
+  expect(Option.fromNullOr(verdictOfText({ text: '@cxl 👍', tag: 'c.l+' }))).toEqual(Option.none());
+  expect(Option.fromNullOr(verdictOfText({ text: '@cllll 👍', tag: 'c.l+' }))).toEqual(Option.none());
 });
 
 test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly readings: ReadonlyArray<Reading<string>> }>([
@@ -252,21 +252,21 @@ test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; 
   expect(read(posts)).toEqual(readings);
 });
 
-test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly plan: string | undefined }>([
+test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly plan: Option.Option<string> }>([
   {
     name: "the agent's newest plan, past later answers",
     posts: [agent({ post: 'first', text: PLAN }), person({ post: 'asked', text: 'and that' }), agent({ post: 'second', text: '🤖: **Plan**\nDo that.' }), agent({ post: 'answer', text: '🤖: Because.' })],
-    plan: 'second',
+    plan: Option.some('second'),
   },
   {
     name: "no acknowledgement, nor a plan of anyone else's",
     posts: [agent({ post: 'plan', text: PLAN }), other({ post: 'theirs', text: PLAN }), person({ post: 'mine', text: PLAN }), agent({ post: 'ack', text: '🤖: Plan is approved, working on it...' })],
-    plan: 'plan',
+    plan: Option.some('plan'),
   },
-  { name: 'none where the agent posted no plan', posts: [person({ post: 'asked', text: '@clanker why?' }), agent({ post: 'answer', text: '🤖: Because.' })], plan: undefined },
-  { name: 'none in an empty conversation', posts: [], plan: undefined },
+  { name: 'none where the agent posted no plan', posts: [person({ post: 'asked', text: '@clanker why?' }), agent({ post: 'answer', text: '🤖: Because.' })], plan: Option.none() },
+  { name: 'none in an empty conversation', posts: [], plan: Option.none() },
 ])('the newest plan is $name', ({ posts, plan }) => {
-  expect(newestPlan(posts)).toBe(plan);
+  expect(Option.fromUndefinedOr(newestPlan(posts))).toEqual(plan);
 });
 
 test.each<{ readonly name: string; readonly posts: ReadonlyArray<Said<string>>; readonly readings: ReadonlyArray<Reading<string>> }>([
@@ -300,6 +300,16 @@ test.each([
   { name: '"yes" with the tag in capitals', text: '@Clanker FEEDBACK: Yes!' },
   { name: 'the APPROVED command', text: '@clanker FEEDBACK: APPROVED' },
 ])('explicit feedback of $name is never a verdict, so it approves no plan', ({ text }) => {
-  expect(verdictOfText({ text, tag: TAG })).toBeNull();
+  expect(Option.fromNullOr(verdictOfText({ text, tag: TAG }))).toEqual(Option.none());
   expect(read([agent({ post: 'plan', text: PLAN }), person({ post: 'feedback', text })])).toEqual([comment({ post: 'feedback', pendingPlan: 'plan' })]);
+});
+
+test('Option verdict helpers handle matches, non-matches, and prototype keys safely', () => {
+  expect(verdictOfEmojiOption('👍🏽')).toEqual(Option.some('approved'));
+  expect(verdictOfEmojiOption('👎')).toEqual(Option.some('rejected'));
+  expect(verdictOfEmojiOption('toString')).toEqual(Option.none());
+  expect(verdictOfTextOption({ text: 'clanker APPROVED', tag: TAG })).toEqual(Option.some('approved'));
+  expect(verdictOfTextOption({ text: '@clanker toString', tag: TAG })).toEqual(Option.none());
+  expect(newestPlanOption([agent({ post: 'plan', text: PLAN })])).toEqual(Option.some('plan'));
+  expect(newestPlanOption([])).toEqual(Option.none());
 });

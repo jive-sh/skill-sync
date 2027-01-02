@@ -1,3 +1,5 @@
+import { Option } from 'effect';
+
 /** What was marked a moment ago, for as long as a window lasts: each mark forgets every one older than that, so none is kept on. */
 export class Recent {
   private readonly at = new Map<string, number>();
@@ -11,8 +13,7 @@ export class Recent {
   }
 
   isRecent(input: { readonly item: string; readonly now: number }): boolean {
-    const at = this.at.get(input.item);
-    return at !== undefined && at > input.now - this.window;
+    return Option.exists(Option.fromUndefinedOr(this.at.get(input.item)), (at) => at > input.now - this.window);
   }
 
   forget(item: string): void {

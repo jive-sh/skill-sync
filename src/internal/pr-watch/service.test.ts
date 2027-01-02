@@ -239,3 +239,18 @@ test('review context labels partial results and caps large queues without leakin
     expect(await context(CHANNEL)).toContain('delivery status unknown');
   } finally { await watch.stop(); }
 });
+
+test('threadLink validates Slack workspace URLs and timestamps, and empty intake falls back to prior cursor or 0', async () => {
+  const { io } = fixture();
+  const scans = reviewScans(settings);
+  expect(scans.threadLink('https://acme.slack.com/archives/C1/p1', CHANNEL, '1700000000.000100'))
+    .toBe(`https://acme.slack.com/archives/${CHANNEL}/p1700000000000100`);
+  expect(scans.threadLink('http://acme.slack.com/archives/C1/p1', CHANNEL, '1700000000.000100')).toBeUndefined();
+  expect(scans.threadLink('https://example.com/archives/C1/p1', CHANNEL, '1700000000.000100')).toBeUndefined();
+  expect(scans.threadLink('not-a-url', CHANNEL, '1700000000.000100')).toBeUndefined();
+  expect(scans.threadLink('https://acme.slack.com/archives/C1/p1', CHANNEL, 'not-a-ts')).toBeUndefined();
+
+  const signal = new AbortController().signal;
+  expect(await io.readIntake({ channel: CHANNEL, after: null, rule, signal })).toEqual({ texts: [], cursor: '0' });
+  expect(await io.readIntake({ channel: CHANNEL, after: '123.456', rule, signal })).toEqual({ texts: [], cursor: '123.456' });
+});

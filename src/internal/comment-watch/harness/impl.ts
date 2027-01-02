@@ -28,9 +28,12 @@ const Receipt = Schema.fromJsonString(Schema.Union([
   Schema.Struct({ session: Schema.String, failure: Schema.String }),
 ]));
 
+const isObject = (value: unknown): value is object =>
+  typeof value === 'object' && Option.isSome(Option.fromNullOr(value));
+
 const describe = (failure: unknown): string => {
   if (failure instanceof OutsideServiceUnavailable) return failure.reason;
-  if (typeof failure === 'object' && failure !== null && 'reason' in failure && typeof failure.reason === 'string') return failure.reason;
+  if (isObject(failure) && 'reason' in failure && typeof failure.reason === 'string') return failure.reason;
   return failure instanceof Error ? failure.message : String(failure);
 };
 
@@ -51,7 +54,7 @@ export class AgentHarness implements IDraftingSession {
 
   *turn({ id, run, message, beforeSend, wake }: DraftingTurn): Effect.fn.Return<Option.Option<string>, ServiceUnavailable | WatchStoreError> {
     const receipt = this.receipt(id);
-    if (run.dispatched !== null) {
+    if (Option.isSome(Option.fromNullOr(run.dispatched))) {
       const kept = yield* Effect.try({
         try: () => Schema.decodeUnknownOption(Receipt)(fs.readFileSync(receipt, 'utf8')),
         catch: () => unavailable('waiting for the original turn, or its end is unknown'),

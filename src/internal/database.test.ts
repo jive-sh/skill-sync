@@ -99,6 +99,11 @@ test('a failure is told in SQLite\'s own words, which say what a retry can fix',
     },
   }));
   expect(databaseFailure(broken)).toBe('table notes already exists');
+  expect(databaseFailure(null)).toBe('null');
+  expect(databaseFailure('plain text')).toBe('plain text');
+  expect(databaseFailure({ reason: { cause: { message: 'database is locked' } } })).toBe('database is locked');
+  expect(databaseFailure({ cause: { message: 'disk I/O error' } })).toBe('disk I/O error');
+  expect(databaseFailure({ message: 'direct message' })).toBe('direct message');
 }));
 
 const SQL_BY_HAND = [

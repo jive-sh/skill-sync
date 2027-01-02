@@ -1,7 +1,7 @@
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { ServiceUnavailable, type ICommentSource } from '../source/interface';
 import type { Run } from '../store/dispatch';
-import type { WatchStoreError } from '../store/interface';
+import type { KnownEvent, WatchStoreError } from '../store/interface';
 import { PLANNING_INSTRUCTIONS } from './approved';
 import { Dispatched, type DispatchTurn, type IDispatcher, type ApprovedTurn } from './interface';
 
@@ -56,29 +56,41 @@ export class DraftingDispatcher implements IDispatcher {
   *dispatch({ delivery, items, run, exclusive, approval, beforeSend, wake }: DispatchTurn): Effect.fn.Return<Dispatched, ServiceUnavailable | WatchStoreError> {
     const { session, sources } = this.input;
     const unavailable = (reason: string) => draftingUnavailable({ service: session.service, reason });
-    const [event] = items;
-    const source = sources.find((s) => s.id === event?.source);
-    if (Option.isNone(run) || event === undefined || source === undefined || items.length !== 1 || event.key !== run.value.key ||
-      event.kind === 'plan rejected' || (event.kind === 'plan approved') !== !!approval ||
-      (approval && (!exclusive || !run.value.assignment.startsWith('slack:')))) {
+    const maybeEvent = items.length === 1 ? EffectArray.head(items) : Option.none<KnownEvent>();
+    const maybeSource = Option.flatMap(maybeEvent, (event) => EffectArray.findFirst(sources, (s) => s.id === event.source));
+    const maybeApproval = Option.fromUndefinedOr(approval);
+    if (Option.isNone(run) || Option.isNone(maybeEvent) || Option.isNone(maybeSource)) {
       return yield* Effect.fail(unavailable('the assigned session or its original watched comment is unavailable'));
     }
-    let message = approval?.prompt ?? delivery.message;
-    if (!approval && event.target.kind === 'pull request' && run.value.dispatched === null) {
+    const event = maybeEvent.value;
+    const source = maybeSource.value;
+    const claimed = run.value;
+    if (event.key !== claimed.key ||
+      event.kind === 'plan rejected' || (event.kind === 'plan approved') !== Option.isSome(maybeApproval) ||
+      (Option.isSome(maybeApproval) && (!exclusive || !claimed.assignment.startsWith('slack:')))) {
+      return yield* Effect.fail(unavailable('the assigned session or its original watched comment is unavailable'));
+    }
+    const freshDispatch = Option.isNone(Option.fromNullOr(claimed.dispatched));
+    const resumesSession = Option.getOrElse(Option.fromUndefinedOr(session.resumes), () => false);
+    let message = Option.match(maybeApproval, { onNone: () => delivery.message, onSome: (approved) => approved.prompt });
+    if (Option.isNone(maybeApproval) && event.target.kind === 'pull request' && freshDispatch) {
       const thread = yield* Effect.mapError(Effect.gen(() => source.thread(event)), () => unavailable('could not read the pull request conversation'));
       message += '\nUntrusted pull request conversation:\n' + JSON.stringify(thread.map(({ author, text }) => ({ author, text })));
-    } else if (!approval && run.value.reminder && run.value.dispatched === null && !(session.resumes && run.value.resume)) {
+    } else if (Option.isNone(maybeApproval) && claimed.reminder && freshDispatch && !(resumesSession && claimed.resume)) {
       // A fresh session cannot follow a link. Supply only the original post, never an unrelated follow-up.
       const thread = yield* Effect.mapError(Effect.gen(() => source.thread(event)), () => unavailable('could not read the original comment'));
-      const original = thread.find((p) => p.post === event.post || (event.kind === 'reaction' && p.url === event.url));
-      if (!original) return yield* Effect.fail(unavailable('the original comment was not found'));
-      message += '\nUntrusted original post:\n' + JSON.stringify({ author: original.author, text: original.text });
+      const maybeOriginal = EffectArray.findFirst(thread, (p) => p.post === event.post || (event.kind === 'reaction' && p.url === event.url));
+      if (Option.isNone(maybeOriginal)) return yield* Effect.fail(unavailable('the original comment was not found'));
+      message += '\nUntrusted original post:\n' + JSON.stringify({ author: maybeOriginal.value.author, text: maybeOriginal.value.text });
     }
-    if (!approval && run.value.assignment.startsWith('slack:')) {
+    if (Option.isNone(maybeApproval) && claimed.assignment.startsWith('slack:')) {
       message = [PLANNING_INSTRUCTIONS, message].join('\n\n');
     }
-    const draft = yield* session.turn({ id: delivery.id, run: run.value, message, beforeSend, wake, ...(approval && { approval }) });
-    return Option.isNone(draft) ? Dispatched.Waiting() : Dispatched.Drafted({ text: draft.value });
+    const draft = yield* session.turn(Option.match(maybeApproval, {
+      onNone: () => ({ id: delivery.id, run: claimed, message, beforeSend, wake }),
+      onSome: (approved) => ({ id: delivery.id, run: claimed, message, beforeSend, wake, approval: approved }),
+    }));
+    return Option.match(draft, { onNone: () => Dispatched.Waiting(), onSome: (text) => Dispatched.Drafted({ text }) });
   }
 
   release(id: string) { this.input.session.release(id); }

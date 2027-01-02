@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,16 +45,18 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
     tag: 'clanker', now: () => now, jev: new FakeJev(), writer: new FakeWriter(), writerModel: 'fake:.fake (fake-model)',
     handOverFeedback: refinementIntake(path.join(folder, 'refinement')).handOver,
   });
-  let watch!: Awaited<ReturnType<typeof makeCommentWatch>>;
+  let maybeWatch: Option.Option<Awaited<ReturnType<typeof makeCommentWatch>>> = Option.none();
+  const currentWatch = () => Option.getOrThrow(maybeWatch);
   const idle = async (workflow: string) => {
     const deadline = Date.now() + 10_000;
-    while (await Effect.runPromise(watch.platform.storage.engine.runningRuns(workflow))) {
+    while (await Effect.runPromise(currentWatch().platform.storage.engine.runningRuns(workflow))) {
       if (Date.now() > deadline) throw new Error(`Timed out waiting for ${workflow}`);
       await Bun.sleep(20);
     }
   };
   const find = async () => {
-    const workflow = watch.platform.steps.declaredWorkflows().find(w => w.name === FIND_WORKFLOW)!;
+    const watch = currentWatch();
+    const workflow = Option.getOrThrow(EffectArray.findFirst(watch.platform.steps.declaredWorkflows(), (w) => w.name === FIND_WORKFLOW));
     now += FIND_EVERY_SECONDS;
     await watch.runtime.runPromise(workflow.startOn({ turn: now }, { wait: true }));
     // Find leaves Deliver starting: joining that start keeps it from looking idle before its run exists.
@@ -63,55 +65,55 @@ test.each(['👍', 'clanker APPROVED'])('Slack %s dispatches the approved plan t
   };
   const deliver = async () => {
     now += FIND_EVERY_SECONDS;
-    await watch.deliver();
+    await currentWatch().deliver();
     await idle(DELIVER_WORKFLOW);
   };
 
   try {
-    watch = await start();
+    maybeWatch = Option.some(await start());
     await find();
     const root = slack.say({ text: MENTION + ' review my pull requests' });
     await find();
     await deliver();
-    await watch.post();
+    await currentWatch().post();
     await idle(POST_WORKFLOW);
     expect(slack.posts).toHaveLength(1);
     expect(slack.posts[0]).toMatchObject({ thread_ts: root, text: expect.stringContaining(plan) });
     expect(invoke).toHaveBeenCalledTimes(1);
-    const [draft] = invoke.mock.calls[0]!;
+    const [draft] = Option.getOrThrow(EffectArray.head(invoke.mock.calls));
     expect(draft.settings).toEqual(reviewer);
 
-    if (vote === '👍') slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+    if (vote === '👍') slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: '+1' }).add('UPERSON');
     else slack.say({ thread_ts: root, text: vote });
     await find();
     await deliver();
     expect(tell).not.toHaveBeenCalled();
     expect(invoke).toHaveBeenCalledTimes(2);
-    const [approval] = invoke.mock.calls[1]!;
+    const [approval] = Option.getOrThrow(EffectArray.get(invoke.mock.calls, 1));
     expect(approval.settings).toEqual(reviewer);
     expect(approval.requestId).not.toBe(draft.requestId);
     expect(approval.prompt).toContain('workflows_submit_event');
     expect(slack.posts).toHaveLength(2);
-    expect(slack.posts[1]!.text).toContain(ACKNOWLEDGEMENT);
+    expect(Option.getOrThrow(EffectArray.get(slack.posts, 1)).text).toContain(ACKNOWLEDGEMENT);
     expect(approval.prompt).toContain('I will review the open pull requests.');
     expect(approval.prompt).not.toContain('delegate_task');
     expect(approval.prompt).not.toContain('Never take actions');
 
-    await watch.stop();
-    watch = await start();
+    await currentWatch().stop();
+    maybeWatch = Option.some(await start());
     await find();
     await deliver();
     expect(slack.posts).toHaveLength(2);
-    expect(slack.posts[1]!.text).toContain(ACKNOWLEDGEMENT);
+    expect(Option.getOrThrow(EffectArray.get(slack.posts, 1)).text).toContain(ACKNOWLEDGEMENT);
     expect(invoke).toHaveBeenCalledTimes(3);
-    expect(invoke.mock.calls[2]![0]).toMatchObject({
+    expect(Option.getOrThrow(EffectArray.get(invoke.mock.calls, 2))[0]).toMatchObject({
       settings: reviewer, requestId: approval.requestId, prompt: approval.prompt,
     });
     expect(tell).not.toHaveBeenCalled();
   } finally {
     invoke.mockRestore();
     tell.mockRestore();
-    await watch?.stop();
+    if (Option.isSome(maybeWatch)) await maybeWatch.value.stop();
     fs.rmSync(folder, { recursive: true, force: true });
   }
 }, 30_000);
@@ -123,8 +125,8 @@ const confluencePlace = (): AnsweredPlace => {
     source: () => new ConfluencePageSource({ kind: 'confluence', site: SITE, pages: [DRAFT], tag: TAG }, { session: site }),
     comment: (text) => { thread = site.post({ page: DRAFT, text: `@clanker ${text}`, selection: 'lazy dog' }); },
     approve: () => { site.post({ page: DRAFT, parent: thread, text: 'clanker APPROVED' }); },
-    holding: (text) => site.pages.get(DRAFT)!.inline.map((c) => c.storage).filter((storage) => storage.includes(text)),
-    later: () => undefined,
+    holding: (text) => Option.getOrThrow(Option.fromUndefinedOr(site.pages.get(DRAFT))).inline.map((c) => c.storage).filter((storage) => storage.includes(text)),
+    later: () => {},
   };
 };
 
@@ -138,9 +140,9 @@ const discordPlace = (): AnsweredPlace => {
       return new DiscordChannelSource({ channels: [{ kind: 'discord-channel', channel: DISCORD_CHANNEL.id }], tag: TAG }, new DiscordApi({ client: discord.client(), tokenFile }));
     },
     comment: (text) => { discord.say({ text: `<@${BOT.id}> ${text}` }); },
-    approve: (text) => { discord.react({ message: holding(text)[0]!.id, by: ALEX, emoji: '👍' }); },
+    approve: (text) => { discord.react({ message: Option.getOrThrow(EffectArray.head(holding(text))).id, by: ALEX, emoji: '👍' }); },
     holding: (text) => holding(text).map((m) => m.content),
-    later: () => undefined,
+    later: () => {},
   };
 };
 
@@ -151,11 +153,11 @@ const githubProjectPlace = (): AnsweredPlace => {
     source: () => project.source(),
     comment: () => { project.changed = at(10); },
     approve: () => {
-      project.replies.push({ ...project.comments[0]!, id: 50, node_id: 'node-50', body: 'clanker APPROVED', created_at: at(10) });
+      project.replies.push({ ...Option.getOrThrow(EffectArray.head(project.comments)), id: 50, node_id: 'node-50', body: 'clanker APPROVED', created_at: at(10) });
       project.changed = at(10);
     },
     holding: (text) => project.replies.map((c) => c.body).filter((body) => body.includes(text)),
-    later: () => undefined,
+    later: () => {},
   };
 };
 

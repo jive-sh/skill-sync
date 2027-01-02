@@ -1,5 +1,5 @@
 /** WHAT THE WATCH KEEPS: what it has found, where each source's next listing starts, what was delivered, and each post with what became of it. */
-import { Data, type Effect, type Option } from 'effect';
+import { Data, Option, type Effect } from 'effect';
 import type { ICommentSource, Listed, Listing, SettleSignal, SourceEvent, SuggestedTitle, Target } from '../source/interface';
 import type { SqliteImages } from './images';
 import type { ImagePlacement } from '../images';
@@ -15,7 +15,7 @@ import type { KeptPlace } from '../watching';
  */
 export const THREAD_SHOWS_A_POST_AFTER_SECONDS = 60;
 
-export class WatchStoreError extends Data.TaggedError('WatchStoreError')<{ readonly reason: string; readonly imageRefusal?: string }> {}
+export class WatchStoreError extends Data.TaggedError('WatchStoreError')<{ readonly reason: string; readonly imageRefusal: Option.Option<string> }> {}
 /** Different words of a reply kind the comment already has: they are not posted, and `plain` says so to the agent, naming that reply. */
 export class ReplyKindTaken extends Data.TaggedError('ReplyKindTaken')<{ readonly plain: string }> {}
 
@@ -78,7 +78,7 @@ export interface PartReceipt {
 
 export interface Post {
   readonly id: string;
-  readonly overlongTitleWords?: number;
+  readonly overlongTitleWords: Option.Option<number>;
   /** Whether its agent's words named no model in their last line, so Check style sends them back. */
   readonly missingModel: boolean;
   readonly event: KnownEvent;
@@ -87,13 +87,13 @@ export interface Post {
   /** Whether a try of it is so recent that its conversation may not show it yet. */
   readonly mayHaveJustLanded: boolean;
   /** The posts of the same words already there before its first try, so none of them is taken for it; none before a try. */
-  readonly thereBefore: ReadonlyArray<string> | null;
+  readonly thereBefore: Option.Option<ReadonlyArray<string>>;
   readonly posted: Option.Option<{ readonly post: string; readonly url: string }>;
-  readonly refused: string | null;
+  readonly refused: Option.Option<string>;
   /** What Check style decided of it; none before it is checked. */
-  readonly style: Style | null;
+  readonly style: Option.Option<Style>;
   /** What it is where its words are the watch's own, which Check style never judges: the start message, or a check-in for a parent that gave no update. */
-  readonly fixed: string | null;
+  readonly fixed: Option.Option<string>;
   /** Whether this is an agent reply or progress update eligible for a timing footer. */
   readonly timed: boolean;
 }
@@ -108,15 +108,15 @@ export interface Style {
 
 /** A draft Check style sent back, for the thread that drafted it to be told. */
 export interface SentBack {
-  readonly original?: string;
-  readonly owner?: string;
+  readonly original: Option.Option<string>;
+  readonly owner: Option.Option<string>;
   readonly post: string;
   readonly event: KnownEvent;
   /** The agent's words as posted, 🤖: and any opening included. */
   readonly draft: string;
   readonly reasons: ReadonlyArray<string>;
-  /** The update on an approved plan's work it is, which its parent redrafts as a worker report's "progress" or "blocked"; absent for a reply. */
-  readonly update?: Exclude<UpdateKind, 'no update'>;
+  /** The update on an approved plan's work it is, which its parent redrafts as a worker report's "progress" or "blocked"; none for a reply. */
+  readonly update: Option.Option<Exclude<UpdateKind, 'no update'>>;
 }
 
 type Taken = Pick<ICommentSource, 'id' | 'settings'>;
@@ -156,9 +156,9 @@ export interface ISettlements {
    */
   leftOpenWith(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /** Unfinished signals, oldest first. Providing the watch clock excludes signals still waiting. */
-  pending(now?: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  pending(now: Option.Option<number>): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** Recheck the due time on replay, even when a previous run picked this key before the wait began. */
-  get(key: string, now?: number): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError>;
+  get(key: string, now: Option.Option<number>): Effect.fn.Return<Option.Option<KeptSignal>, WatchStoreError>;
   /** The outcome of the signal that settled the discussion, excluding this signal's own pending work; none where none did. */
   settledBy(signal: KeptSignal): Effect.fn.Return<Option.Option<string>, WatchStoreError>;
   /**
@@ -186,7 +186,7 @@ export interface ISettlements {
    */
   reopen(input: { readonly source: string; readonly discussion: string; readonly request: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   /** Keeps a confirmed change towards settling, which reserves the discussion for this signal even while its next write waits. */
-  advance(input: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string; readonly resumeAt?: number }): Effect.fn.Return<boolean, WatchStoreError>;
+  advance(input: { readonly signal: KeptSignal; readonly ref: string; readonly outcome: string; readonly resumeAt: Option.Option<number> }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Ends a signal with what became of it. One that settled its discussion is the one signal that does, and stays so whatever a later try of it does, until a request opens the discussion again. */
   finish(input: { readonly key: string; readonly outcome: string; readonly settled: boolean; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 }
@@ -248,6 +248,19 @@ export interface IProgressUpdates {
   resume(key: string): Effect.fn.Return<boolean, WatchStoreError>;
 }
 
+export interface TakePickup {
+  readonly id: Option.Option<string>;
+  readonly key: Option.Option<string>;
+  readonly platform: string;
+  readonly fallback: boolean;
+}
+
+export const ADD_POST_DEFAULTS = {
+  threadTitle: Option.none<string>(),
+  images: Option.none<ReadonlyArray<ImagePlacement>>(),
+  statedModel: Option.none<Option.Option<string>>(),
+} as const;
+
 export interface ICommentStore {
   /** What was handed over for each request in a conversation the source just listed that an agent is to answer. */
   threadRequests(source: string, conversation: string): Effect.fn.Return<readonly ThreadRequest[], WatchStoreError>;
@@ -260,7 +273,7 @@ export interface ICommentStore {
   readonly images: SqliteImages;
   readonly dispatch: {
     /** The persisted conversation route. Default worker decisions have no drafting assignment. */
-    assignmentFor(key: string): Effect.fn.Return<Assignment | undefined, WatchStoreError>;
+    assignmentFor(key: string): Effect.fn.Return<Option.Option<Assignment>, WatchStoreError>;
     original(delivery: string): Effect.fn.Return<Option.Option<Run>, WatchStoreError>;
     refuseDraft(input: { readonly delivery: string; readonly key: string; readonly reason: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
   };
@@ -270,7 +283,7 @@ export interface ICommentStore {
   readonly progress: IProgressUpdates;
   /** Each unanswered delivery stays eligible until the watch receives an actionable response. */
   remindersDue(now: number, sources: ReminderSources): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
-  remind(input: { readonly key: string; readonly now: number; readonly tag?: string; readonly sources: ReminderSources }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError>;
+  remind(input: { readonly key: string; readonly now: number; readonly tag: Option.Option<string>; readonly sources: ReminderSources }): Effect.fn.Return<Option.Option<{ readonly delivery: string; readonly target: string }>, WatchStoreError>;
   cancelObsoleteReminder(input: { readonly id: string; readonly now: number; readonly sources: ReminderSources }): Effect.fn.Return<boolean, WatchStoreError>;
   /** Recheck silence and current source eligibility immediately before posting the one-time notice. */
   delayNotice(key: string, sources: ReminderSources): Effect.fn.Return<'post' | 'wait' | 'obsolete', WatchStoreError>;
@@ -279,7 +292,7 @@ export interface ICommentStore {
    * Takes a listing: each event not found before is kept with why it is or is not queued, and the cursor moves, all at once
    * or not at all. Gives the events it queued.
    */
-  take(input: { readonly source: string; readonly listing: Listing; readonly pickup?: { readonly id?: string; readonly key?: string; readonly platform: string; readonly fallback: boolean }; readonly classify: (listed: Listed) => Effect.fn.Return<Found, WatchStoreError>; readonly tag?: string; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
+  take(input: { readonly source: string; readonly listing: Listing; readonly pickup: Option.Option<TakePickup>; readonly classify: (listed: Listed) => Effect.fn.Return<Found, WatchStoreError>; readonly tag: Option.Option<string>; readonly at: number }): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   processed(id: string): Effect.fn.Return<boolean, WatchStoreError>;
   known(key: string): Effect.fn.Return<boolean, WatchStoreError>;
   claimReceipt(input: { source: string; thread: string; at: number; windowMs: number }): Effect.fn.Return<boolean, WatchStoreError>;
@@ -295,22 +308,22 @@ export interface ICommentStore {
   /** The targets with something to deliver, oldest first, each by a key of its own; as `undelivered` and `sentBack` have it. */
   toDeliver(): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError>;
   /** A target's queued events in no delivery yet, oldest first, with the source each is from. An approval whose acknowledgement was refused is in none. */
-  undelivered(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError>;
+  undelivered(target: string, delivery: Option.Option<string>): Effect.fn.Return<ReadonlyArray<{ readonly source: string; readonly event: SourceEvent }>, WatchStoreError>;
   /**
    * A queued comment or approval whose discussion was settled after it was found, in `delivery` (none where it is in none):
    * the watch answers it with its fixed reply as if it had been found then. Once: whether it was answered so now.
    */
-  answerSettled(input: { readonly event: Pick<SourceEvent, 'key' | 'opening'>; readonly delivery: string | null; readonly tag: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
+  answerSettled(input: { readonly event: Pick<SourceEvent, 'key' | 'opening'>; readonly delivery: Option.Option<string>; readonly tag: string; readonly at: number }): Effect.fn.Return<boolean, WatchStoreError>;
   /** A target's drafts sent back and in no delivery yet, oldest first. */
-  sentBack(target: string, delivery?: string): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError>;
+  sentBack(target: string, delivery: Option.Option<string>): Effect.fn.Return<ReadonlyArray<SentBack>, WatchStoreError>;
   /** Original events behind a prepared delivery, including redrafts and worker recovery. */
   deliveryEvents(id: string): Effect.fn.Return<ReadonlyArray<KnownEvent & { withdrawn: boolean }>, WatchStoreError>;
   withdraw(input: { id: string; keys: ReadonlyArray<string>; whole: boolean; at: number }): Effect.fn.Return<void, WatchStoreError>;
   /** Puts events and sent-back drafts in one delivery, which is theirs from then on, whole or not at all. */
-  prepare(input: { readonly queue?: string; readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError>;
+  prepare(input: { readonly queue: Option.Option<string>; readonly target: Target; readonly events: ReadonlyArray<string>; readonly sentBack: ReadonlyArray<string>; readonly message: string; readonly at: number }): Effect.fn.Return<Delivery, WatchStoreError>;
   /** A target's delivery that was prepared and has not been told, however often it was tried. */
   untold(target: string): Effect.fn.Return<Option.Option<Delivery>, WatchStoreError>;
-  recordDispatch(input: { readonly id: string; readonly at: number; readonly exclusive?: boolean }): Effect.fn.Return<void, WatchStoreError>;
+  recordDispatch(input: { readonly id: string; readonly at: number; readonly exclusive: boolean }): Effect.fn.Return<void, WatchStoreError>;
   recordTold(input: { readonly id: string; readonly at: number }): Effect.fn.Return<void, WatchStoreError>;
 
   /**
@@ -336,9 +349,11 @@ export interface ICommentStore {
    * different words of a kind it already has fail with `ReplyKindTaken`.
    */
   addPost(input: {
-    readonly key: string; readonly purpose: 'reply' | 'acknowledgement'; readonly text: string; readonly at: number; readonly threadTitle?: string; readonly images?: ReadonlyArray<ImagePlacement>;
-    /** For an agent's words: the model their last line named, which their footer shows, or none where it named none. */
-    readonly statedModel?: Option.Option<string>;
+    readonly key: string; readonly purpose: 'reply' | 'acknowledgement'; readonly text: string; readonly at: number;
+    readonly threadTitle: Option.Option<string>;
+    readonly images: Option.Option<ReadonlyArray<ImagePlacement>>;
+    /** Outer none where model naming does not apply; inner none where an agent's words named no model; inner some for the named model. */
+    readonly statedModel: Option.Option<Option.Option<string>>;
   }): Effect.fn.Return<string, WatchStoreError | ReplyKindTaken>;
   post(input: { readonly id: string; readonly now: number }): Effect.fn.Return<Post, WatchStoreError>;
   /** Freeze the timestamps on the first send. Retries use the same values, even if 👀 has since appeared. */

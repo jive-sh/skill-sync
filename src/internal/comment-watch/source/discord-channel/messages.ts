@@ -7,6 +7,7 @@
  * command typed without a mention can't be read then. The bot's replies are split to Discord's length, the first part
  * starting with 🤖:, and read back as one post. All pure.
  */
+import { Array as EffectArray, Option } from 'effect';
 import { AGENT_PREFIX, isForTheAgent, RESOLVING } from '../../protocol';
 import type { BaseMessage } from '../../../discord/api';
 
@@ -41,12 +42,14 @@ export const isReadable = (input: { readonly message: BaseMessage; readonly bot:
 export const textOf = (input: { readonly message: BaseMessage; readonly bot: string; readonly tag: string }): string =>
   input.message.content.replace(/<@!?(\d+)>/g, (whole, id: string) => {
     if (id === input.bot) return `@${input.tag}`;
-    const user = input.message.mentions.find((u) => u.id === id);
-    return user === undefined ? whole : `@${nameOf(user)}`;
+    return Option.match(EffectArray.findFirst(input.message.mentions, (u) => u.id === id), {
+      onNone: () => whole,
+      onSome: (user) => `@${nameOf(user)}`,
+    });
   });
 
 /** What Discord shows for an account. */
-export const nameOf = (user: BaseMessage['author']): string => user.global_name ?? user.username;
+export const nameOf = (user: BaseMessage['author']): string => Option.getOrElse(Option.fromNullishOr(user.global_name), () => user.username);
 
 /** One post of a conversation: a person's message, or a reply of the bot's with every message it was split into. */
 export interface ConversationPost {
@@ -65,8 +68,8 @@ export const postsOf = (input: { readonly messages: ReadonlyArray<BaseMessage>; 
   for (const m of input.messages.filter(isWritten)) {
     const byBot = m.author.id === input.bot;
     if (byBot && isEarlierNotice(m.content)) continue;
-    const last = posts.at(-1);
-    if (byBot && last?.byBot === true && !m.content.trimStart().startsWith(AGENT_PREFIX)) last.parts.push(m);
+    const maybeLast = EffectArray.last(posts);
+    if (byBot && Option.isSome(maybeLast) && maybeLast.value.byBot && !m.content.trimStart().startsWith(AGENT_PREFIX)) maybeLast.value.parts.push(m);
     else posts.push({ first: m, parts: [m], byBot });
   }
   return posts;
@@ -88,4 +91,10 @@ export const botPosts = (input: { readonly messages: ReadonlyArray<BaseMessage>;
 
 /** The bot's Discord replies to a message, from its messages after it, oldest first, every part of one as one reply. */
 export const botReplies = (input: { readonly messages: ReadonlyArray<BaseMessage>; readonly to: string; readonly bot: string }): ReadonlyArray<BotPost> =>
-  botPosts({ messages: input.messages.filter((m) => m.author.id === input.bot && m.message_reference?.message_id === input.to), bot: input.bot });
+  botPosts({
+    messages: input.messages.filter((m) =>
+      m.author.id === input.bot &&
+      Option.contains(Option.flatMap(Option.fromUndefinedOr(m.message_reference), (ref) => Option.fromUndefinedOr(ref.message_id)), input.to),
+    ),
+    bot: input.bot,
+  });

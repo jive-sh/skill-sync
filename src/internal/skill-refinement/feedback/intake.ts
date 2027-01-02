@@ -6,7 +6,7 @@
  * (`agentic-collaboration` section 1). The workflow never edits it. Items are read from every copy of the skill on the
  * machine (`machineIntakeFolders`) and added to the copy the adding agent loaded.
  */
-import { Data, Effect } from 'effect';
+import { Array as EffectArray, Data, Effect, Option, String as EffectString } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -20,7 +20,7 @@ const attempt = <A>(what: string, f: () => A) => Effect.try({ try: f, catch: (e)
 export const itemId = (input: { readonly arrived: Date; readonly slug: string }): string => {
   const at = input.arrived.toISOString().slice(0, 19).replace(/:/g, '-');
   const slug = input.slug.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
-  if (slug.length === 0) throw new Error('an item needs a few words naming it');
+  if (EffectString.isEmpty(slug)) throw new Error('an item needs a few words naming it');
   return `${at}-${slug}`;
 };
 
@@ -37,7 +37,7 @@ export const makeIntake = (folders: {
    * one name.
    */
   const add = (input: { readonly arrived: Date; readonly slug: string; readonly text: string }) => attempt('the item could not be added', () => {
-    if (input.text.trim() === '') throw new Error('the feedback is empty');
+    if (EffectString.isEmpty(EffectString.trim(input.text))) throw new Error('the feedback is empty');
     const id = itemId(input);
     fs.mkdirSync(folders.intake, { recursive: true });
     const file = path.join(folders.intake, `${id}.md`);
@@ -60,7 +60,8 @@ export const makeIntake = (folders: {
   const ids = (folder: string) => (fs.existsSync(folder) ? fs.readdirSync(folder).filter((f) => !f.startsWith('.')).map((f) => f.replace(/\.(md|json)$/, '')) : []);
 
   /** The file holding an item, in whichever intake it was added to. */
-  const fileOf = (id: string) => folders.intakes.map((d) => path.join(d, `${id}.md`)).find((f) => fs.existsSync(f));
+  const fileOf = (id: string): Option.Option<string> =>
+    EffectArray.findFirst(folders.intakes.map((d) => path.join(d, `${id}.md`)), (f) => fs.existsSync(f));
 
   /** The items still to do, oldest first: in an intake, with no install record. */
   const open = () => attempt('the intake could not be read', () => {
@@ -69,15 +70,15 @@ export const makeIntake = (folders: {
   });
 
   const text = (id: string) => attempt(`item ${id} could not be read`, () => {
-    const file = fileOf(id);
-    if (file === undefined) throw new Error(`no intake holds ${id}`);
-    return fs.readFileSync(file, 'utf8');
+    const maybeFile = fileOf(id);
+    if (Option.isNone(maybeFile)) throw new Error(`no intake holds ${id}`);
+    return fs.readFileSync(maybeFile.value, 'utf8');
   });
 
   /** Records what was installed for an item, which takes it off the list. */
   const recordInstalled = (id: string, record: unknown) => attempt(`the install of ${id} could not be recorded`, () => {
     fs.mkdirSync(folders.installed, { recursive: true });
-    fs.writeFileSync(path.join(folders.installed, `${id}.json`), JSON.stringify(record, null, 1));
+    fs.writeFileSync(path.join(folders.installed, `${id}.json`), JSON.stringify(record, undefined, 1));
   });
 
   return { add, open, text, recordInstalled };

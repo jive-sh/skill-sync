@@ -1,4 +1,4 @@
-import { Effect, Schema, SchemaIssue } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema, SchemaIssue } from 'effect';
 import { randomUUID } from 'node:crypto';
 import { readState } from '../../watching';
 import type { ISourceKind } from '../kind';
@@ -23,12 +23,20 @@ export const slackChannelKind: ISourceKind = {
   change: ({ settings, change }) => {
     if (change.kind !== 'slack') return settings;
     const { sources } = settings;
-    const current = sources.filter(isSlackChannel).find((s) => s.channel === change.channel);
-    if (change.action === 'unwatch') return current === undefined ? settings : { ...settings, sources: sources.filter((s) => s !== current) };
+    const maybeCurrent = EffectArray.findFirst(sources.filter(isSlackChannel), (s) => s.channel === change.channel);
+    if (change.action === 'unwatch') {
+      return Option.match(maybeCurrent, {
+        onNone: () => settings,
+        onSome: (current) => ({ ...settings, sources: sources.filter((s) => s !== current) }),
+      });
+    }
     // No source runs to clear the last channel's cursor after unwatch. A new watch must never inherit it.
-    return current === undefined ? { ...settings, sources: [...sources, { kind: 'slack-channel', channel: change.channel, watchId: randomUUID() }] } : settings;
+    return Option.isSome(maybeCurrent)
+      ? settings
+      : { ...settings, sources: [...sources, { kind: 'slack-channel', channel: change.channel, watchId: randomUUID() }] };
   },
   watched: (p) => ({ kind: 'slack-channel', channel: p.id, name: p.name, link: p.link, ...readState(p) }),
-  lines: ({ place, line }) => place.kind === 'slack-channel'
-    ? [line({ depth: 0, name: `Slack ${place.name ?? 'channel ' + place.channel}`, state: place })] : [],
+  lines: ({ place, line }) => (place.kind === 'slack-channel'
+    ? [line({ depth: 0, name: `Slack ${Option.getOrElse(Option.fromNullOr(place.name), () => 'channel ' + place.channel)}`, state: place })]
+    : []),
 };

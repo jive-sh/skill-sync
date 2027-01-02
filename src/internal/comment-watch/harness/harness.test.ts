@@ -1,12 +1,13 @@
+import * as acp from '@agentclientprotocol/sdk';
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { Effect, Option, Result } from 'effect';
+import { Array as EffectArray, Effect, Option, Result } from 'effect';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ACP_ADAPTERS } from '../../writer/acp-adapter';
-import { WriterError, type AcpLaunch, type InferenceSubscription } from '../../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, WriterError, type AcpLaunch, type InferenceSubscription } from '../../writer/interface';
 import { selectWriter } from '../../writer/selection';
 import { DraftingDispatcher, DRAFTING_INSTRUCTIONS } from '../dispatch/drafting';
 import type { IDispatchExperiment } from '../dispatch/experiment';
@@ -19,10 +20,10 @@ import { heldIn } from '../held';
 import { harnessFolder, harnessLog, watchDatabase, watchHeld } from '../paths';
 import type { SourceEvent } from '../source/interface';
 import { openStore } from '../fakes/opened-store.test';
-import { SubprocessAcpClient } from './acp';
+import { modelOptionFor, refused, resetsAtOf, SubprocessAcpClient } from './acp';
 import { FAKE_AGENT, FAKE_MODEL } from './fake-acp-agent.test';
 import { AgentHarness } from './impl';
-import { SqliteHarnessLog } from './log';
+import { SqliteHarnessLog, wordsOf } from './log';
 
 const folders: string[] = [];
 const connections: Database[] = [];
@@ -38,19 +39,27 @@ const scratch = () => {
 const run = <A, E>(f: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(f));
 const source = docPlace().source();
 const target = { kind: 'project' as const, id: 'p' };
+const NULL = Option.getOrNull(Option.none());
 const comment = (key: string, text = 'Which petals of the quincunx are fused?'): SourceEvent => ({
   key, kind: 'comment', post: key, target, ref: JSON.stringify({ commentId: key }), url: 'https://example.invalid/doc',
-  title: 'Test', text, where: null, conversation: null, opening: null, acknowledgementLine: null,
+  title: 'Test', text, where: NULL, conversation: NULL, opening: NULL, acknowledgementLine: NULL,
 });
 const harnessOnly: IDispatchExperiment = { *assignmentOf() { return 'custom'; } };
 
 /** A subscription whose ACP agent is the fake, run with `env`, or `launch` where given. It never writes: the harness only drives its agent. */
-const subscription = (tool: string, env: Readonly<Record<string, string>> = {}, launch?: { readonly command: string; readonly args: ReadonlyArray<string> }): InferenceSubscription => ({
-  tool, provider: 'claude', model: FAKE_MODEL,
-  acpAgent: () => Option.some({ command: launch?.command ?? process.execPath, args: launch?.args ?? [FAKE_AGENT], env: { PATH: process.env['PATH'] ?? '', ...env } }),
-  async available() { return { available: true }; },
-  *write() { return yield* Effect.fail(new WriterError({ reason: 'the harness never asks a subscription to write' })); },
-});
+const subscription = (tool: string, env: Readonly<Record<string, string>> = {}, launch?: { readonly command: string; readonly args: ReadonlyArray<string> }): InferenceSubscription => {
+  const maybeLaunch = Option.fromUndefinedOr(launch);
+  return {
+    tool, provider: 'claude', model: FAKE_MODEL,
+    acpAgent: () => Option.some({
+      command: Option.getOrElse(Option.map(maybeLaunch, (item) => item.command), () => process.execPath),
+      args: Option.getOrElse(Option.map(maybeLaunch, (item) => item.args), () => [FAKE_AGENT]),
+      env: { PATH: Option.getOrElse(Option.fromUndefinedOr(process.env['PATH']), () => ''), ...env },
+    }),
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
+    *write() { return yield* Effect.fail(new WriterError({ reason: 'the harness never asks a subscription to write' })); },
+  };
+};
 
 /** A watch folder with its store, and the harness on `subscriptions`, in their order, under a clock the test moves. */
 const setUp = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
@@ -72,12 +81,12 @@ const setUp = (subscriptions: ReadonlyArray<InferenceSubscription>) => {
   /** A new comment, delivered: its first Tell starts the harness turn, and the Tell it wakes hands the draft over. */
   const draft = async (key: string, text?: string) => {
     await run(() => store.take({
-      source: source.id, at: clock, *classify() { return 'queued'; },
-      listing: { cursor: String(++taken), notes: [], watched: [], events: [{ event: comment(key, text), before: false, conversation: key }], settles: [], threads: [] },
+      source: source.id, at: clock, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(),
+      listing: { cursor: String(++taken), notes: [], watched: [], events: [{ event: comment(key, text), before: false, reopens: false, conversation: key }], settles: [], threads: [] },
     }));
-    const queue = (await run(() => store.toDeliver()))[0]!;
-    const delivery = await run(() => store.prepare({ target, queue, events: [key], sentBack: [], message: `New comment ${key}: ${text ?? comment(key).text}`, at: clock }));
-    let woken!: () => void;
+    const queue = Option.getOrThrow(EffectArray.head(await run(() => store.toDeliver())));
+    const delivery = await run(() => store.prepare({ target, queue: Option.some(queue), events: [key], sentBack: [], message: `New comment ${key}: ${Option.getOrElse(Option.fromUndefinedOr(text), () => comment(key).text)}`, at: clock }));
+    let woken: () => void = () => {};
     const ended = new Promise<void>((resolve) => { woken = resolve; });
     const tell = async () => Effect.runPromise(Effect.result(send({ store, routes, sources: [source], tag: 'tag', now })(
       delivery, await run(() => store.deliveryEvents(delivery.id)), () => woken(),
@@ -108,7 +117,7 @@ test('the harness drafts a reply through an ACP agent, keeping every message of 
 
   expect(logRows('SELECT delivery, subscription FROM sessions')).toEqual([{ delivery: delivery.id, subscription: 'claude:.claude-a' }]);
   const messages = logRows<{ direction: string; message: string }>('SELECT direction, message FROM messages ORDER BY position').map((m) => ({ direction: m.direction, message: JSON.parse(m.message) }));
-  const sent = (method: string) => messages.find((m) => m.direction === 'sent' && m.message.method === method)?.message;
+  const sent = (method: string) => Option.getOrThrow(EffectArray.findFirst(messages, (m) => m.direction === 'sent' && m.message.method === method)).message;
   const received = (method: string) => messages.filter((m) => m.direction === 'received' && m.message.method === method).map((m) => m.message);
   // The prompt went as the delivery's message, word for word, the drafting rules as the session's system prompt.
   expect(sent('session/prompt').params.prompt).toEqual([{ type: 'text', text: delivery.message }]);
@@ -117,7 +126,7 @@ test('the harness drafts a reply through an ACP agent, keeping every message of 
   expect(sent('initialize').params.clientCapabilities).toEqual({});
   expect(sent('session/set_config_option').params).toEqual({ sessionId: 'fake-session', configId: 'model', value: FAKE_MODEL });
   const permission = received('session/request_permission')[0];
-  expect(messages.find((m) => m.direction === 'sent' && m.message.id === permission.id && m.message.result !== undefined)?.message.result).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
+  expect(Option.getOrThrow(EffectArray.findFirst(messages, (m) => m.direction === 'sent' && m.message.id === permission.id && Option.isSome(Option.fromUndefinedOr(m.message.result)))).message.result).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
   // The reply came in two chunks, each kept as it came.
   expect(received('session/update').map((m) => m.params.update)).toEqual([
     { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: reply.slice(0, Math.floor(reply.length / 2)) } },
@@ -127,10 +136,10 @@ test('the harness drafts a reply through an ACP agent, keeping every message of 
 
   const byComment = await run(() => log.search({ query: 'quincunx', limit: 10 }));
   expect(byComment.map((m) => ({ direction: m.direction, delivery: m.delivery, method: JSON.parse(m.message).method }))).toEqual([{ direction: 'sent', delivery: delivery.id, method: 'session/prompt' }]);
-  expect(byComment[0]!.snippet).toContain('[quincunx]');
+  expect(Option.getOrThrow(EffectArray.head(byComment)).snippet).toContain('[quincunx]');
   const byReply = await run(() => log.search({ query: 'zygomorphic', limit: 10 }));
   expect(byReply).toHaveLength(1);
-  expect(JSON.parse(byReply[0]!.message).params.update.content.text).toContain('Zygomorphic');
+  expect(JSON.parse(Option.getOrThrow(EffectArray.head(byReply)).message).params.update.content.text).toContain('Zygomorphic');
   expect(await run(() => log.search({ query: 'nonexistentword', limit: 10 }))).toEqual([]);
   // The watch's own database holds no part of the log.
   expect(db.query("SELECT name FROM sqlite_master WHERE name IN ('sessions', 'messages', 'messages_search')").all()).toEqual([]);
@@ -148,8 +157,11 @@ test('a usage limit moves the draft to the next subscription in order, which is 
   expect(await drafts()).toEqual(['🤖: - Gentian blue answers it.']);
   expect(sessions()).toEqual(['claude:.claude-a', 'codex:.codex']);
   // The limited agent's refusal is in the log, as it answered.
-  const refusal = logRows<{ message: string }>("SELECT m.message FROM messages m JOIN sessions s USING (session) WHERE s.subscription = 'claude:.claude-a' AND m.direction = 'received'")
-    .map((m) => JSON.parse(m.message)).find((m) => m.error !== undefined);
+  const refusal = Option.getOrThrow(EffectArray.findFirst(
+    logRows<{ message: string }>("SELECT m.message FROM messages m JOIN sessions s USING (session) WHERE s.subscription = 'claude:.claude-a' AND m.direction = 'received'")
+      .map((m) => JSON.parse(m.message)),
+    (m) => Option.isSome(Option.fromUndefinedOr(m.error)),
+  ));
   expect(refusal.error).toEqual({ code: -32003, message: '5-hour limit reached', data: { resetsAt } });
   // Until its reset, the limited subscription is not started again.
   later(3600);
@@ -227,7 +239,7 @@ test('skill-sync\'s package depends on each adapter it starts, at the exact vers
   for (const { packageName } of Object.values(ACP_ADAPTERS)) {
     const pinned: string = manifest.dependencies[packageName];
     expect(pinned).toMatch(/^\d+\.\d+\.\d+$/);
-    expect(manifest.devDependencies[packageName]).toBeUndefined();
+    expect(Option.fromUndefinedOr(manifest.devDependencies[packageName])).toEqual(Option.none());
     expect(JSON.parse(fs.readFileSync(path.join(CHECKOUT, 'node_modules', packageName, 'package.json'), 'utf-8')).version).toBe(pinned);
   }
 });
@@ -264,3 +276,26 @@ test('deleting the harness log leaves the watch database untouched, and the next
   expect(logRows('SELECT session FROM sessions')).toHaveLength(1);
   expect(await drafts()).toEqual(['🤖: - Sepals guard the bud.', '🤖: - Sepals guard the bud.']);
 }, 30_000);
+
+test('ACP helpers handle missing/invalid quota resets, model selection, permission refusals, and nested log words', () => {
+  expect(resetsAtOf({ resetsAt: '2026-12-17T18:00:00.000Z' })).toEqual(Option.some(Date.parse('2026-12-17T18:00:00.000Z') / 1000));
+  expect(resetsAtOf(NULL)).toEqual(Option.none());
+  expect(resetsAtOf('2026-12-17T18:00:00.000Z')).toEqual(Option.none());
+  expect(resetsAtOf({ resetsAt: 'not-a-date' })).toEqual(Option.none());
+  expect(resetsAtOf({})).toEqual(Option.none());
+
+  const selectModel: acp.SessionConfigOption = {
+    id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'default',
+    options: [{ value: 'default', name: 'Default' }, { value: FAKE_MODEL, name: 'Fake' }],
+  };
+  expect(modelOptionFor(Option.none(), FAKE_MODEL)).toEqual(Option.none());
+  expect(modelOptionFor(Option.some([selectModel]), FAKE_MODEL)).toEqual(Option.some('model'));
+  expect(modelOptionFor(Option.some([selectModel]), 'default')).toEqual(Option.none());
+  expect(modelOptionFor(Option.some([selectModel]), 'unknown')).toEqual(Option.none());
+
+  const baseReq = { sessionId: 's', toolCall: { toolCallId: 'call-1', title: 'Write' } };
+  expect(refused({ ...baseReq, options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }] })).toEqual({ outcome: { outcome: 'cancelled' } });
+  expect(refused({ ...baseReq, options: [{ optionId: 'no', name: 'Never', kind: 'reject_always' }] })).toEqual({ outcome: { outcome: 'selected', optionId: 'no' } });
+
+  expect(wordsOf({ a: 'first', b: [NULL, 42, true, { c: 'second' }], d: 'third' })).toBe('first\nsecond\nthird');
+});

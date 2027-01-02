@@ -1,5 +1,6 @@
 import * as acp from '@agentclientprotocol/sdk';
 import { afterAll, expect, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -8,6 +9,8 @@ import { Readable, Writable } from 'node:stream';
 import { dependencies, name, version } from '../../../../package.json';
 import { ACP_ADAPTERS } from '../../writer/acp-adapter';
 import type { AcpLaunch } from '../../writer/interface';
+
+const NULL = Option.getOrNull(Option.none());
 
 /** What `launch`'s agent answers to ACP's `initialize`. The agent and whatever it started are stopped after. */
 const initialized = async (input: { readonly launch: AcpLaunch; readonly cwd: string }) => {
@@ -28,7 +31,9 @@ const initialized = async (input: { readonly launch: AcpLaunch; readonly cwd: st
     // Its stdin ending stops each adapter, and the Codex it started; whatever is left of its process group goes after.
     child.stdin.end();
     await Promise.race([closed, Bun.sleep(5_000)]);
-    try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* The group is gone already. */ }
+    Option.map(Option.fromUndefinedOr(child.pid), (pid) => {
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* The group is gone already. */ }
+    });
   }
 };
 
@@ -39,7 +44,7 @@ const customLine = async (input: { readonly bin: string; readonly provider: stri
   const commands = path.join(home, 'bin');
   fs.mkdirSync(settings, { recursive: true });
   fs.mkdirSync(commands, { recursive: true });
-  fs.symlinkSync(Bun.which('node')!, path.join(commands, 'node'));
+  fs.symlinkSync(Option.getOrThrow(Option.fromNullOr(Bun.which('node'))), path.join(commands, 'node'));
   fs.writeFileSync(path.join(commands, provider), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
   fs.writeFileSync(path.join(settings, 'skill-sync.json'), JSON.stringify({
     endpoint: 'https://example.invalid',
@@ -52,16 +57,16 @@ const customLine = async (input: { readonly bin: string; readonly provider: stri
   const env = { HOME: home, PATH: commands, SHELL: '/bin/false', CI: 'true' };
   const daemon = Bun.spawn([path.join(bin, 'skill-sync-daemon')], { cwd: home, env, stdout: 'ignore', stderr: 'inherit' });
   try {
-    for (let attempt = 0; attempt < 100 && !fs.existsSync(path.join(settings, 'skill-sync.sock')) && daemon.exitCode === null; attempt++) {
+    for (let attempt = 0; attempt < 100 && !fs.existsSync(path.join(settings, 'skill-sync.sock')) && Option.isNone(Option.fromNullOr(daemon.exitCode)); attempt++) {
       await Bun.sleep(100);
     }
     const cli = Bun.spawn([path.join(bin, 'skill-sync'), 'flag', 'show'], { cwd: home, env, stdout: 'pipe', stderr: 'pipe' });
     const [code, out, err] = await Promise.all([cli.exited, cli.stdout.text(), cli.stderr.text()]);
-    expect({ code, out, err, daemon: daemon.exitCode }).toMatchObject({ code: 0, daemon: null });
+    expect({ code, out, err, daemon: daemon.exitCode }).toMatchObject({ code: 0, daemon: NULL });
     expect(out).toMatch(/^skill-sync-dispatch-v1  on since /);
     expect(out).toMatch(/^  t3 +100%$/m);
     expect(out).toMatch(/^  native +0%/m);
-    return out.split('\n').find((line) => line.trimStart().startsWith('custom '));
+    return EffectArray.findFirst(out.split('\n'), (line) => line.trimStart().startsWith('custom '));
   } finally {
     daemon.kill();
     await daemon.exited;
@@ -74,13 +79,13 @@ interface StagedHostPlatform {
   readonly packageDir: string;
 }
 
-let stagedHostPlatform: StagedHostPlatform | undefined;
+let stagedHostPlatform: Option.Option<StagedHostPlatform> = Option.none();
 
 afterAll(() => {
-  if (stagedHostPlatform !== undefined) {
-    fs.rmSync(stagedHostPlatform.stagingRoot, { recursive: true, force: true });
-    stagedHostPlatform = undefined;
-  }
+  Option.map(stagedHostPlatform, (staged) => {
+    fs.rmSync(staged.stagingRoot, { recursive: true, force: true });
+    stagedHostPlatform = Option.none();
+  });
 });
 
 /**
@@ -88,7 +93,7 @@ afterAll(() => {
  * the `base` CI leg never writes into the checkout's `dist/` (which only uploads `dist/base`).
  */
 const ensureHostPlatformPackage = (base: string): StagedHostPlatform => {
-  if (stagedHostPlatform !== undefined) return stagedHostPlatform;
+  if (Option.isSome(stagedHostPlatform)) return stagedHostPlatform.value;
 
   const repoRoot = path.resolve(import.meta.dir, '../../../..');
   const repoDist = path.join(repoRoot, 'dist');
@@ -102,11 +107,12 @@ const ensureHostPlatformPackage = (base: string): StagedHostPlatform => {
   const baseManifest = JSON.parse(fs.readFileSync(path.join(base, 'package.json'), 'utf8')) as {
     readonly optionalDependencies?: Readonly<Record<string, string>>;
   };
-  const expectedOptionalSpec = baseManifest.optionalDependencies?.[hostPackageName];
-  expect(expectedOptionalSpec).toBeString();
-  if (expectedOptionalSpec === undefined || expectedOptionalSpec.length === 0) {
+  const maybeOptionalSpec = Option.flatMap(Option.fromUndefinedOr(baseManifest.optionalDependencies), (deps) => Option.fromUndefinedOr(deps[hostPackageName]));
+  expect(Option.getOrUndefined(maybeOptionalSpec)).toBeString();
+  if (Option.isNone(maybeOptionalSpec) || maybeOptionalSpec.value.length === 0) {
     throw new Error(`${base}/package.json optionalDependencies is missing ${hostPackageName}`);
   }
+  const expectedOptionalSpec = maybeOptionalSpec.value;
 
   const stagingRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ss-platform-')));
   try {
@@ -140,10 +146,11 @@ const ensureHostPlatformPackage = (base: string): StagedHostPlatform => {
     if (!expectedOptionalSpec.startsWith('file:')) {
       platformManifest['version'] = expectedOptionalSpec;
     }
-    fs.writeFileSync(platformManifestPath, `${JSON.stringify(platformManifest, null, 2)}\n`);
+    fs.writeFileSync(platformManifestPath, `${JSON.stringify(platformManifest, NULL, 2)}\n`);
 
-    stagedHostPlatform = { stagingRoot, packageName: hostPackageName, packageDir };
-    return stagedHostPlatform;
+    const staged: StagedHostPlatform = { stagingRoot, packageName: hostPackageName, packageDir };
+    stagedHostPlatform = Option.some(staged);
+    return staged;
   } catch (error) {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
     throw error;
@@ -193,18 +200,19 @@ test.skipIf(!process.env['CI']).each(['npm', 'bun'])(
         const script = path.join(folder, pkg.bin[adapter.command]);
         const home = path.join(homes, provider);
         fs.mkdirSync(home);
+        const nodeBin = Option.getOrThrow(Option.fromNullOr(Bun.which('node')));
         const answer = await initialized({
-          cwd: home, launch: { command: Bun.which('node')!, args: [script], env: { HOME: home, CODEX_HOME: home, PATH: path.dirname(Bun.which('node')!) } },
+          cwd: home, launch: { command: nodeBin, args: [script], env: { HOME: home, CODEX_HOME: home, PATH: path.dirname(nodeBin) } },
         });
         expect(answer.protocolVersion).toBe(acp.PROTOCOL_VERSION);
-        const ready = await customLine({ bin, provider, home });
+        const ready = Option.getOrThrow(await customLine({ bin, provider, home }));
         expect(ready).toMatch(/^  custom +0%$/);
         // Leave the other adapter installed. Neither it nor a checkout copy may hide this one's absence.
         fs.renameSync(script, script + '.missing');
         try {
-          const missing = await customLine({ bin, provider, home: home + '-missing' });
+          const missing = Option.getOrThrow(await customLine({ bin, provider, home: home + '-missing' }));
           expect(missing).toContain('cannot run here, so its share goes to t3: no inference subscription here can start');
-          process.stdout.write(`${manager} installed ${name}@${manifest.version} with ${adapter.packageName}@${pkg.version}. ACP initialize returned protocol ${answer.protocolVersion}. Daemon with ${provider} alone reported "${ready?.trim()}". Without its adapter it reported "${missing?.trim()}".\n`);
+          process.stdout.write(`${manager} installed ${name}@${manifest.version} with ${adapter.packageName}@${pkg.version}. ACP initialize returned protocol ${answer.protocolVersion}. Daemon with ${provider} alone reported "${ready.trim()}". Without its adapter it reported "${missing.trim()}".\n`);
         } finally {
           fs.renameSync(script + '.missing', script);
         }

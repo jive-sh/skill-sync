@@ -1,8 +1,9 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { Option } from "effect";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
 import { emptyReport, type FileSync, type Report } from "./file-sync";
-import { invalidPathReason } from "./path";
+import { invalidPathReasonOption } from "./path";
 import { fetchServer, refused } from "./server";
 import {
   skillOf, type AddSkillResponse, type ListedSkill, type ListFilesResponse, type ListSkillsResponse, type PutFileRequest, type RemoteFile,
@@ -47,7 +48,8 @@ export async function syncOnce(config: Config, folder: string, state: State, ski
   mkdirSync(folder, { recursive: true });
 
   // A skill added to the list since last cycle may have server files older than the cursor; re-read from the start.
-  if ([...skills].some((skill) => !(state.skills ?? []).includes(skill))) state.cursor = 0;
+  const previousSkills = Option.getOrElse(Option.fromUndefinedOr(state.skills), (): ReadonlyArray<string> => []);
+  if ([...skills].some((skill) => !previousSkills.includes(skill))) state.cursor = 0;
   state.skills = [...skills].sort();
   // A skill removed from the list stops being tracked here. Left in `known`, its files would look deleted
   // from this folder and the push would delete them on every machine.
@@ -60,7 +62,7 @@ export async function syncOnce(config: Config, folder: string, state: State, ski
   // deletion counts as an edit made now: the pull leaves these paths alone and the push deletes them.
   const deletedHere = new Set(Object.keys(state.known).filter((path) => !present.has(path)));
 
-  const ctx: Cycle = { config, folder, state, report, skills, ...(deletions === undefined ? {} : { deletions }) };
+  const ctx: Cycle = { config, folder, state, report, skills, deletions: Option.fromUndefinedOr(deletions) };
   await pull(ctx, deletedHere, present);
   await push(ctx, present);
   return report;
@@ -73,7 +75,7 @@ interface Cycle {
   readonly report: Report;
   readonly skills: ReadonlySet<string>;
   /** Filled with each synced path the service holds as deleted, and when it was deleted (`lastSyncThroughService`). */
-  readonly deletions?: Map<string, number>;
+  readonly deletions: Option.Option<Map<string, number>>;
 }
 
 /**
@@ -112,13 +114,14 @@ async function pullPage(ctx: Cycle, files: ReadonlyArray<RemoteFile>, deletedHer
   for (const file of files) {
     // The server is not trusted to supply a path either: one bad row would otherwise write outside the
     // skills directory on every machine that syncs.
-    const badPath = invalidPathReason(file.path);
-    if (badPath) {
-      report.rejected.push(`${file.path} (${badPath})`);
+    const maybeBadPath = invalidPathReasonOption(file.path);
+    if (Option.isSome(maybeBadPath)) {
+      report.rejected.push(`${file.path} (${maybeBadPath.value})`);
       continue;
     }
     if (!ctx.skills.has(skillOf(file.path))) continue;
-    if (file.hash === null) ctx.deletions?.set(file.path, file.editedAt);
+    const maybeRemoteHash = Option.fromNullOr(file.hash);
+    if (Option.isNone(maybeRemoteHash) && Option.isSome(ctx.deletions)) ctx.deletions.value.set(file.path, file.editedAt);
     // Never written here: the file listing skips lock names, so a pulled one would read as deleted next cycle.
     if (file.path.split("/").some(isLock)) continue;
     // Deleted here, which is newer than anything the server has; the push sends the deletion.
@@ -126,17 +129,23 @@ async function pullPage(ctx: Cycle, files: ReadonlyArray<RemoteFile>, deletedHer
 
     const local = join(folder, file.path);
     const exists = existsSync(local);
-    const localHash = exists ? hashBytes(readFileSync(local)) : undefined;
-    if (localHash === (file.hash ?? undefined)) {
-      if (file.hash === null) delete state.known[file.path];
-      else state.known[file.path] = file.hash;
+    const maybeLocalHash = exists ? Option.some(hashBytes(readFileSync(local))) : Option.none<string>();
+    const sameHash = Option.isNone(maybeLocalHash)
+      ? Option.isNone(maybeRemoteHash)
+      : Option.isSome(maybeRemoteHash) && maybeLocalHash.value === maybeRemoteHash.value;
+    if (sameHash) {
+      if (Option.isNone(maybeRemoteHash)) delete state.known[file.path];
+      else state.known[file.path] = maybeRemoteHash.value;
       continue;
     }
+    const maybeKnownHash = Option.fromUndefinedOr(state.known[file.path]);
+    const localChanged = Option.isSome(maybeLocalHash)
+      && (Option.isNone(maybeKnownHash) || maybeLocalHash.value !== maybeKnownHash.value);
     // Edited here since this folder last agreed with the server, and later than the server's version:
     // this folder's edit wins, and the push sends it.
-    if (exists && localHash !== state.known[file.path] && editedAt(local) > file.editedAt) continue;
+    if (exists && localChanged && editedAt(local) > file.editedAt) continue;
 
-    await apply(ctx, file, present);
+    await apply(ctx, { path: file.path, hash: maybeRemoteHash, editedAt: file.editedAt }, present);
   }
 }
 
@@ -146,13 +155,14 @@ async function push(ctx: Cycle, present: Set<string>): Promise<void> {
     const file = join(folder, path);
     const bytes = readFileSync(file);
     const hash = hashBytes(bytes);
-    if (state.known[path] === hash) continue;
-    const later = await put(config, { path, hash, content: Buffer.from(bytes).toString("base64"), editedAt: editedAt(file) });
-    if (later === undefined) {
+    const maybeKnown = Option.fromUndefinedOr(state.known[path]);
+    if (Option.isSome(maybeKnown) && maybeKnown.value === hash) continue;
+    const maybeLater = await put(config, { path, hash, content: Buffer.from(bytes).toString("base64"), editedAt: editedAt(file) });
+    if (Option.isNone(maybeLater)) {
       state.known[path] = hash;
       report.pushed.push(path);
     } else {
-      await apply(ctx, { path, ...later }, present);
+      await apply(ctx, { path, ...maybeLater.value }, present);
     }
   }
 
@@ -160,19 +170,20 @@ async function push(ctx: Cycle, present: Set<string>): Promise<void> {
   // deletion, or the next machine to sync would upload the file again.
   for (const path of Object.keys(state.known)) {
     if (present.has(path)) continue;
-    const later = await put(config, { path, hash: null, content: null, editedAt: Date.now() });
-    if (later === undefined) {
+    const absent = Option.getOrNull(Option.none<string>());
+    const maybeLater = await put(config, { path, hash: absent, content: absent, editedAt: Date.now() });
+    if (Option.isNone(maybeLater)) {
       delete state.known[path];
       report.pushed.push(`${path} (deleted)`);
     } else {
-      await apply(ctx, { path, ...later }, present);
+      await apply(ctx, { path, ...maybeLater.value }, present);
     }
   }
 }
 
 /** The server's version of a file, as it answers a refused write. */
 interface ServerVersion {
-  readonly hash: string | null;
+  readonly hash: Option.Option<string>;
   readonly editedAt: number;
 }
 
@@ -184,7 +195,7 @@ interface ServerVersion {
 async function apply(ctx: Cycle, file: ServerVersion & { readonly path: string }, present: Set<string>): Promise<void> {
   const { config, folder, state, report } = ctx;
   const local = join(folder, file.path);
-  if (file.hash === null) {
+  if (Option.isNone(file.hash)) {
     rmSync(local, { force: true });
     removeEmptyParents(folder, local);
     present.delete(file.path);
@@ -192,11 +203,12 @@ async function apply(ctx: Cycle, file: ServerVersion & { readonly path: string }
     report.deletedLocally.push(file.path);
     return;
   }
-  const content = new Uint8Array(await (await call(config, `/content/${file.hash}`)).arrayBuffer());
+  const remoteHash = file.hash.value;
+  const content = new Uint8Array(await (await call(config, `/content/${remoteHash}`)).arrayBuffer());
   mkdirSync(dirname(local), { recursive: true });
   writeFileSync(local, content);
   utimesSync(local, new Date(), new Date(file.editedAt));
-  state.known[file.path] = file.hash;
+  state.known[file.path] = remoteHash;
   present.add(file.path);
   report.pulled.push(file.path);
 }
@@ -209,8 +221,8 @@ function removeEmptyParents(folder: string, file: string): void {
   }
 }
 
-/** Undefined when the server took the write; otherwise the later version it holds instead. */
-async function put(config: Config, request: PutFileRequest): Promise<ServerVersion | undefined> {
+/** None when the server took the write; otherwise the later version it holds instead. */
+async function put(config: Config, request: PutFileRequest): Promise<Option.Option<ServerVersion>> {
   const response = await fetchServer(config, "/files", {
     method: "PUT",
     headers: { "content-type": "application/json" },
@@ -218,10 +230,10 @@ async function put(config: Config, request: PutFileRequest): Promise<ServerVersi
   });
   if (response.status === 409) {
     const current = await response.json() as { currentHash: string | null; currentEditedAt: number };
-    return { hash: current.currentHash, editedAt: current.currentEditedAt };
+    return Option.some({ hash: Option.fromNullOr(current.currentHash), editedAt: current.currentEditedAt });
   }
   if (!response.ok) throw await refused({ route: `PUT /files ${request.path}`, response });
-  return undefined;
+  return Option.none();
 }
 
 async function call(config: Config, path: string): Promise<Response> {

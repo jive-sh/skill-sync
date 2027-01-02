@@ -4,7 +4,7 @@
  * ticket's comments are one discussion (`Comment.thread` and `audience`), whether one is closed, and who left the settling
  * reaction; how one is settled and answered is each source's own.
  */
-import { Effect, Option, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { keyOf } from '../key';
 import { commandOf, isAgents, isOrder } from '../protocol';
 import { latestDone, readSettlement, settleSignals, type SettleFacts } from '../settlement';
@@ -12,6 +12,15 @@ import { approvals, readConversation, VERDICT_KIND, type Said } from '../verdict
 import type { NamedPlace } from '../watching';
 import { Refused, ServiceUnavailable, type HistoryWindow, type Listed, type Listing, type ReminderEvent, type SettleSignal, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from './interface';
 import type { TicketSettings } from './ticket-watch';
+
+const noneString = Option.getOrNull(Option.none<string>());
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+const recordGet = <V>(record: Readonly<Record<string, V>>, key: string): Option.Option<V> => Option.fromUndefinedOr(record[key]);
+const canTakeRequests = (ticket: Ticket, post: Comment): boolean =>
+  Option.match(Option.fromUndefinedOr(ticket.takesRequests), {
+    onNone: () => true,
+    onSome: (takesRequests) => takesRequests.call(ticket, post),
+  });
 
 export const Member = Schema.Struct({
   id: Schema.NonEmptyString, item: Schema.NonEmptyString, scope: Schema.NonEmptyString,
@@ -83,7 +92,7 @@ export interface ITicketPlatform<T extends Ticket> {
 }
 
 export const denied = (service: string) => new Refused({
-  service, status: null, reason: 'project, account, ticket, comment or audience changed', plain: 'the original comment is no longer available under this watch',
+  service, status: Option.none(), reason: 'project, account, ticket, comment or audience changed', plain: 'the original comment is no longer available under this watch',
 });
 export const incomplete = (service: string) => new ServiceUnavailable({
   service, reason: 'incomplete provider response', plain: `${service} did not confirm access to the complete result`,
@@ -125,37 +134,63 @@ export class TicketComments<T extends Ticket> {
   constructor(private readonly input: { readonly watch: TicketSettings; readonly tag: string; readonly platform: ITicketPlatform<T> }) {
     const { watch } = input;
     this.id = 'project:' + keyOf({ of: watch.link, id: watch.watchId });
-    this.settings = [{ id: watch.link, link: watch.link, kind: watch.kind, name: null, missing: null, entries: [] }];
+    this.settings = [{ id: watch.link, link: watch.link, kind: watch.kind, name: noneString, missing: noneString, entries: [] }];
   }
 
-  *listing(cursor: Option.Option<string>, history?: HistoryWindow): Effect.fn.Return<Listing, SourceFailure> {
+  *listing(cursor: Option.Option<string>, history: Option.Option<HistoryWindow> = Option.none()): Effect.fn.Return<Listing, SourceFailure> {
     const { watch, platform } = this.input;
-    const now = history ? history.now * 1000 : Date.now();
+    const now = Option.match(history, {
+      onNone: () => Date.now(),
+      onSome: (window) => window.now * 1000,
+    });
     const previous = Option.flatMap(cursor, Schema.decodeUnknownOption(Cursor));
     if (Option.isSome(cursor) && Option.isNone(previous)) return yield* Effect.fail(incomplete(platform.service));
     const membership = yield* platform.members();
     const { project, viewer, name } = membership;
-    const before = Option.getOrUndefined(previous);
-    if (before && (before.project !== project || before.viewer !== viewer)) return yield* Effect.fail(denied(platform.service));
-    const since = before?.generation === watch.generation ? before.since : now;
+    if (Option.exists(previous, (before) => before.project !== project || before.viewer !== viewer)) {
+      return yield* Effect.fail(denied(platform.service));
+    }
+    const since = Option.match(previous, {
+      onNone: () => now,
+      onSome: (before) => (before.generation === watch.generation ? before.since : now),
+    });
     const read: Discussion<T>[] = [];
     const members: Record<string, (typeof Cursor)['Type']['members'][string]> = {};
     for (const member of membership.members) {
       const id = memberKey(member);
-      const last = before?.members[id];
-      const initial = Math.max(since, last?.since ?? since);
+      const maybeLast = Option.flatMap(previous, (before) => recordGet(before.members, id));
+      const initial = Math.max(since, Option.match(maybeLast, { onNone: () => since, onSome: (last) => last.since }));
       // Read a recently changed ticket once more after its timestamp has settled.
-      const unchanged = before !== undefined && last?.changed === member.changed && Date.parse(member.changed) < before.at - 5000;
-      const unreadSinceRestart = last?.discussed === true && !this.discussed.has(id);
-      if (!before || (unchanged && !unreadSinceRestart)) {
-        members[id] = { changed: member.changed, since: initial, ...(last?.discussed ? { discussed: last.discussed } : {}) };
+      const unchanged = Option.exists(previous, (before) =>
+        Option.exists(maybeLast, (last) => last.changed === member.changed) && Date.parse(member.changed) < before.at - 5000);
+      const unreadSinceRestart = Option.exists(maybeLast, (last) => last.discussed === true) && !this.discussed.has(id);
+      if (Option.isNone(previous) || (unchanged && !unreadSinceRestart)) {
+        members[id] = {
+          changed: member.changed,
+          since: initial,
+          ...Option.match(Option.flatMap(maybeLast, (last) => Option.fromUndefinedOr(last.discussed)), {
+            onNone: () => ({}),
+            onSome: (discussed) => ({ discussed }),
+          }),
+        };
         continue;
       }
+      const before = previous.value;
       const ticket = yield* platform.ticket(member, membership);
-      const joined = member.joined ? Date.parse(member.joined) : ticket.joinedAt;
+      const maybeJoined = Option.orElse(
+        Option.fromUndefinedOr(member.joined).pipe(
+          Option.filter((value) => value.length > 0),
+          Option.map(Date.parse),
+        ),
+        () => Option.fromUndefinedOr(ticket.joinedAt),
+      );
       // An existing ticket that was absent last time needs proof of when it joined.
       // If there is no such record, never replay comments from its time outside the project.
-      const start = Math.max(initial, joined ?? 0, !last && (joined ?? Date.parse(member.created)) < before.at ? now : 0);
+      const start = Math.max(
+        initial,
+        Option.getOrElse(maybeJoined, () => 0),
+        Option.isNone(maybeLast) && Option.getOrElse(maybeJoined, () => Date.parse(member.created)) < before.at ? now : 0,
+      );
       if (!Number.isFinite(start)) return yield* Effect.fail(incomplete(platform.service));
       const discussions = this.discussionsOf({ member, ticket, start });
       members[id] = { changed: member.changed, since: start, ...(discussions.length > 0 ? { discussed: true } : {}) };
@@ -163,21 +198,23 @@ export class TicketComments<T extends Ticket> {
       else this.discussed.delete(id);
       read.push(...discussions);
     }
-    for (const id of this.discussed.keys()) if (members[id] === undefined) this.discussed.delete(id);
+    for (const id of this.discussed.keys()) if (Option.isNone(recordGet(members, id))) this.discussed.delete(id);
     const discussions = [...this.discussed.values()].flat();
     const states = yield* platform.states(discussions);
     const settles: SettleSignal[] = [];
     const threads: ThreadSnapshot[] = [];
     const settledAt = new Map<string, number>();
     for (const discussion of discussions) {
-      const state = states.get(discussion.id);
-      if (state === undefined) return yield* Effect.fail(incomplete(platform.service));
+      const maybeState = mapGet(states, discussion.id);
+      if (Option.isNone(maybeState)) return yield* Effect.fail(incomplete(platform.service));
+      const state = maybeState.value;
       const settling = this.settlingOf({ discussion, state });
       settles.push(...settling.signals);
       settledAt.set(discussion.id, settling.lastAt);
       threads.push(this.snapshotOf({ discussion, state }));
     }
-    const events = read.flatMap((discussion) => this.eventsOf({ membership, discussion, settledAt: settledAt.get(discussion.id)! }));
+    const events = read.flatMap((discussion) =>
+      this.eventsOf({ membership, discussion, settledAt: Option.getOrElse(mapGet(settledAt, discussion.id), () => -Infinity) }));
     return { events, settles, threads, notes: [], cursor: JSON.stringify({ project, viewer, since, at: now, generation: watch.generation, members } satisfies (typeof Cursor)['Type']),
       watched: this.settings.map((place) => ({ ...place, name })) };
   }
@@ -199,10 +236,11 @@ export class TicketComments<T extends Ticket> {
     const { ref, membership, maybeFound } = yield* this.find(event);
     if (Option.isNone(maybeFound)) return yield* Effect.fail(denied(platform.service));
     const { ticket, post, posts } = maybeFound.value;
-    if (ref.fingerprint === undefined) return maybeFound.value;
+    const maybeFingerprint = Option.fromUndefinedOr(ref.fingerprint);
+    if (Option.isNone(maybeFingerprint)) return maybeFound.value;
     const history = posts.slice(0, posts.indexOf(post) + 1);
-    if (!isOrder({ text: post.text, tag }) || ticket.takesRequests?.(post) === false ||
-      ref.fingerprint !== fingerprintOf({ membership, ticket, history })) return yield* Effect.fail(denied(platform.service));
+    if (!isOrder({ text: post.text, tag }) || !canTakeRequests(ticket, post) ||
+      maybeFingerprint.value !== fingerprintOf({ membership, ticket, history })) return yield* Effect.fail(denied(platform.service));
     return maybeFound.value;
   }
 
@@ -217,10 +255,10 @@ export class TicketComments<T extends Ticket> {
     if (Option.isNone(decoded) || decoded.value.generation !== watch.generation) return yield* Effect.fail(denied(platform.service));
     const ref = decoded.value;
     const membership = yield* platform.members();
-    const member = membership.members.find((m) => memberKey(m) === ref.member);
-    if (!member) return yield* Effect.fail(denied(platform.service));
-    const ticket = yield* platform.ticket(member, membership);
-    const maybePost = Option.fromNullishOr(ticket.comments.find((c) => c.id === ref.comment));
+    const maybeMember = EffectArray.findFirst(membership.members, (m) => memberKey(m) === ref.member);
+    if (Option.isNone(maybeMember)) return yield* Effect.fail(denied(platform.service));
+    const ticket = yield* platform.ticket(maybeMember.value, membership);
+    const maybePost = EffectArray.findFirst(ticket.comments, (c) => c.id === ref.comment);
     return { ref, membership, maybeFound: Option.map(maybePost, (post) => ({
       ticket, post, posts: ticket.comments.filter((c) => c.thread === post.thread && c.audience === post.audience).sort((a, b) => at(a) - at(b)),
     })) };
@@ -233,7 +271,7 @@ export class TicketComments<T extends Ticket> {
     const discussions = new Map<string, Comment[]>();
     for (const comment of ticket.comments) {
       const id = keyOf({ of: this.id, id: JSON.stringify([watch.generation, memberKey(member), comment.thread, comment.audience]) });
-      discussions.set(id, [...discussions.get(id) ?? [], comment]);
+      discussions.set(id, [...Option.getOrElse(mapGet(discussions, id), (): ReadonlyArray<Comment> => []), comment]);
     }
     return [...discussions].flatMap(([id, comments]) => {
       const posts = comments.sort((a, b) => at(a) - at(b)).map((post): Said<Comment> => ({
@@ -241,14 +279,20 @@ export class TicketComments<T extends Ticket> {
         role: post.mine && isAgents(post.text) && at(post) >= start ? 'agent'
           : !post.bot && isOrder({ text: post.text, tag }) ? 'order' : 'other',
       }));
-      if (!posts.some(({ post, role }) => role !== 'other' && at(post) >= start)) return [];
-      return [{ ...input, id, posts, original: posts[0]!.post, maybeDone: latestDone(posts) }];
+      const maybeFirst = EffectArray.head(posts);
+      if (Option.isNone(maybeFirst) || !posts.some(({ post, role }) => role !== 'other' && at(post) >= start)) return [];
+      return [{ ...input, id, posts, original: maybeFirst.value.post, maybeDone: latestDone(posts) }];
     });
   }
 
-  private refOf(input: { readonly member: Member; readonly comment: Comment; readonly fingerprint?: string }) {
-    const { member, comment, fingerprint } = input;
-    return JSON.stringify({ generation: this.input.watch.generation, member: memberKey(member), comment: comment.id, ...(fingerprint === undefined ? {} : { fingerprint }) } satisfies (typeof Ref)['Type']);
+  private refOf(input: { readonly member: Member; readonly comment: Comment; readonly maybeFingerprint: Option.Option<string> }) {
+    const { member, comment, maybeFingerprint } = input;
+    return JSON.stringify({
+      generation: this.input.watch.generation,
+      member: memberKey(member),
+      comment: comment.id,
+      ...Option.match(maybeFingerprint, { onNone: () => ({}), onSome: (fingerprint) => ({ fingerprint }) }),
+    } satisfies (typeof Ref)['Type']);
   }
 
   private keyOf(comment: Comment) {
@@ -265,18 +309,19 @@ export class TicketComments<T extends Ticket> {
     return readConversation({ posts: discussion.posts, tag: this.input.tag }).flatMap((reading): ReadonlyArray<Listed> => {
       if (reading.kind === 'reaction verdict') return [];
       const { post } = reading;
-      if (!(at(post) >= start) || ticket.takesRequests?.(post) === false) return [];
+      if (!(at(post) >= start) || !canTakeRequests(ticket, post)) return [];
       const history = posts.slice(0, posts.indexOf(post) + 1);
       const event: SourceEvent = {
         key: this.keyOf(post), post: post.post,
         kind: reading.kind === 'comment' ? post.kind : VERDICT_KIND[reading.verdict],
         target: this.targetOf(discussion),
-        ref: this.refOf({ member, comment: post, fingerprint: fingerprintOf({ membership, ticket, history }) }),
-        title: ticket.title, url: post.url, where: post.location ?? null,
+        ref: this.refOf({ member, comment: post, maybeFingerprint: Option.some(fingerprintOf({ membership, ticket, history })) }),
+        title: ticket.title, url: post.url, where: Option.getOrNull(Option.fromUndefinedOr(post.location)),
         text: reading.kind === 'comment' ? post.text : reading.plan.text,
         conversation: [{ author: 'Ticket', text: [ticket.title, ticket.description].join('\n') },
           ...history.map(({ author, text }) => ({ author, text }))],
-        opening: post.thread ? null : post.url, acknowledgementLine: null,
+        opening: Option.getOrNull(post.thread ? Option.none<string>() : Option.some(post.url)),
+        acknowledgementLine: noneString,
       };
       return [{ event, before: false, conversation: discussion.id, reopens: post.thread === '' && at(post) > settledAt }];
     });
@@ -291,7 +336,7 @@ export class TicketComments<T extends Ticket> {
     const givers = (checks: ReadonlyArray<Check>) => checks.filter((check) => Date.parse(check.created) >= start).map(giverOf);
     const checks = Option.match(state.checks, { onNone: () => [], onSome: ({ original, done }) => [...original, ...done] });
     // A command from before the ticket was watched settles nothing.
-    const posts = discussion.posts.map((said) => (at(said.post) < start && commandOf({ text: said.text, tag }) === 'COMPLETE' ? { ...said, role: 'other' as const } : said));
+    const posts = discussion.posts.map((said) => (at(said.post) < start && Option.contains(Option.fromNullOr(commandOf({ text: said.text, tag })), 'COMPLETE') ? { ...said, role: 'other' as const } : said));
     const facts: SettleFacts<Comment> = {
       posts, tag, original, checks: Option.map(state.checks, ({ emoji, original, done }) => ({ emoji, original: givers(original), done: givers(done) })),
       resolved: state.resolved,
@@ -302,7 +347,7 @@ export class TicketComments<T extends Ticket> {
     return {
       lastAt: Math.max(...givenAt),
       signals: settleSignals({
-        facts, source: this.id, discussion: id, conversation: id, ref: this.refOf({ member, comment: original }),
+        facts, source: this.id, discussion: id, conversation: id, ref: this.refOf({ member, comment: original, maybeFingerprint: Option.none() }),
         target: this.targetOf(discussion), url: original.url, idOf: (post) => post.id,
       }),
     };
@@ -313,11 +358,11 @@ export class TicketComments<T extends Ticket> {
     const approved = new Map(approvals(readConversation({ posts, tag: this.input.tag }))
       .flatMap((reading) => (reading.kind === 'reply verdict' ? [[reading.plan, this.keyOf(reading.post)] as const] : [])));
     return {
-      discussion: id, conversation: id, ref: this.refOf({ member, comment: original }), closed: state.closed,
-      posts: posts.map(({ post }) => {
-        const approvalKey = approved.get(post);
-        return { ...post, ...(approvalKey === undefined ? {} : { approvalKey }) };
-      }),
+      discussion: id, conversation: id, ref: this.refOf({ member, comment: original, maybeFingerprint: Option.none() }), closed: state.closed,
+      posts: posts.map(({ post }) => ({
+        ...post,
+        approvalKey: mapGet(approved, post),
+      })),
     };
   }
 }

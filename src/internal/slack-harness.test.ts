@@ -220,9 +220,13 @@ test('a queued caller can time out without later posting in the fixed thread', a
   expect(slack.posts).toHaveLength(1);
 });
 
-test('invalid channel, self, unauthorized workspace and non-member channels fail before posting', async () => {
+test('invalid channel, threadTs, request, self, unauthorized workspace and non-member channels fail before posting', async () => {
   const { slack, options, bot } = setup();
   await expect(runSlackHarness(args('1', { ...settings, channel: 'D123' }), options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness(args('1b', { ...settings, threadTs: 'not-a-ts' }), options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness(args('1c', { ...settings, threadTs: '' }), options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness({ ...args('1d'), requestId: '   ' }, options)).rejects.toThrow('Invalid');
+  await expect(runSlackHarness({ ...args('1e'), prompt: '   ' }, options)).rejects.toThrow('Invalid');
   bot('UAGENT');
   await expect(runSlackHarness(args('2', { ...settings, botUser: 'UAGENT' }), options)).rejects.toBeDefined();
   bot('UCLAUDE', 'TOTHER');
@@ -231,6 +235,31 @@ test('invalid channel, self, unauthorized workspace and non-member channels fail
   slack.channel.is_member = false;
   await expect(runSlackHarness(args('4'), options)).rejects.toBeDefined();
   expect(slack.posts).toHaveLength(0);
+});
+
+test('recovery handles unmatched final history pages and detects stalled history pagination', async () => {
+  const { slack, bot, options } = setup();
+  const input = args('stalled-history');
+  slack.faults.push({ on: req => req.url.endsWith('/api/chat.postMessage'), does: 'lost' });
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toBeDefined();
+  slack.messages.length = 0;
+  slack.faults.push({
+    on: req => req.url.includes('/api/conversations.history'),
+    does: { answer: () => Response.json({ ok: true, messages: [{ ts: '2000000001.000012', user: 'UPERSON', text: 'other' }], has_more: false }) },
+  });
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toThrow('not confirmed');
+  slack.faults.push({
+    on: req => req.url.includes('/api/conversations.history'),
+    does: { answer: () => Response.json({ ok: true, messages: [{ ts: '2000000001.000012', user: 'UPERSON', text: 'other' }], has_more: true }) },
+  });
+  slack.faults.push({
+    on: req => req.url.includes('/api/conversations.history'),
+    does: { answer: () => Response.json({ ok: true, messages: [{ ts: '2000000001.000012', user: 'UPERSON', text: 'other' }], has_more: false }) },
+  });
+  bot();
+  await expect(runSlackHarness(input, options)).rejects.toThrow('Slack history did not advance');
 });
 
 test('Claude Tag preserves the marker line only in its rich text and appends session controls', async () => {

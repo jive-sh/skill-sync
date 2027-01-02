@@ -2,7 +2,7 @@
  * THIS MACHINE'S DISCORD BOT: its token, which the dashboard sends and the daemon keeps in a file of its own readable by this
  * user alone (`botTokenFile`), and who Discord says it is, which the dashboard shows. The token itself is never reported.
  */
-import { Effect, Result } from 'effect';
+import { Effect, Option, Result, String as EffectString } from 'effect';
 import type { HttpClient } from 'effect/http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,7 +12,7 @@ import { DiscordApi } from './api';
 
 /** Keeps a token in its file, replacing any before it whole, or says why not. */
 export const saveBotToken = (input: { readonly file: string; readonly token: string }): Effect.Effect<void, string> => {
-  const token = input.token.trim();
+  const token = EffectString.trim(input.token);
   if (!isDiscordBotToken(token)) return Effect.fail('that is not a Discord bot token: copy it from the Bot page of the application');
   return Effect.try({
     try: () => {
@@ -36,7 +36,7 @@ export function* discordBotOf(input: { readonly client: HttpClient.HttpClient; r
   const asked = yield* Effect.result(Effect.gen(function* () {
     const me = yield* api.me();
     const application = yield* api.application();
-    return { name: me.global_name ?? me.username, applicationId: application.id };
+    return { name: Option.getOrElse(Option.fromNullishOr(me.global_name), () => me.username), applicationId: application.id };
   }));
   return Result.isSuccess(asked) ? { state: 'valid', ...asked.success } : { state: 'invalid', reason: asked.failure.plain };
 }

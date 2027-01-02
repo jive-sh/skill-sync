@@ -1,11 +1,13 @@
 /** ONE HARNESS CHANNEL AS IT IS POLLED: which commands in it still wait for their results. */
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import type { Harnesses } from '../harnesses';
 import type { SourceFailure } from '../service-failures';
 import { authoredBy, type Message, type SlackApi } from '../slack/api';
 import type { Channels } from './channels';
 import { commandIn, commandText } from './syntax';
 import { resultOf, type CommandPost } from './workflow';
+
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
 
 /**
  * How long a message is still looked for, in seconds: Slack can show one in the channel before its thread has it, and an agent
@@ -28,7 +30,7 @@ export const harnessChannels = (harnesses: Harnesses): ReadonlyArray<HarnessChan
     return {
       channel,
       botUsers: [...new Set(here.map(({ botUser }) => botUser))],
-      threads: [...new Set(here.flatMap(({ threadTs }) => threadTs ?? []))],
+      threads: [...new Set(here.flatMap(({ threadTs }) => Option.toArray(Option.fromUndefinedOr(threadTs))))],
     };
   });
 };
@@ -36,8 +38,9 @@ export const harnessChannels = (harnesses: Harnesses): ReadonlyArray<HarnessChan
 /** Before every message, as Slack writes a time. */
 const START = '0.000000';
 const newest = (times: ReadonlyArray<string>): string => times.reduce((latest, time) => (time > latest ? time : latest), START);
-const isRoot = ({ ts, thread_ts }: Message) => thread_ts === undefined || thread_ts === ts;
-const lastActive = ({ ts, latest_reply }: Message) => latest_reply ?? ts;
+const isRoot = ({ ts, thread_ts }: Message): boolean =>
+  Option.match(Option.fromUndefinedOr(thread_ts), { onNone: () => true, onSome: (threadTs) => threadTs === ts });
+const lastActive = ({ ts, latest_reply }: Message): string => Option.getOrElse(Option.fromUndefinedOr(latest_reply), () => ts);
 const timesIn = (threads: ReadonlyArray<{ readonly messages: ReadonlyArray<Message> }>) => threads.flatMap(({ messages }) => messages.map(({ ts }) => ts));
 
 export class PolledChannel {
@@ -45,9 +48,9 @@ export class PolledChannel {
   private threads = new Map<string, { readonly latest: string; readonly since: number }>();
 
   /** What the record holds now, so a poll that found nothing new writes nothing. */
-  private recorded: string | undefined;
+  private recorded: Option.Option<string> = Option.none();
 
-  private agents: ReadonlyArray<{ readonly id: string; readonly botId?: string }> | undefined;
+  private agents: Option.Option<ReadonlyArray<{ readonly id: string; readonly botId?: string }>> = Option.none();
 
   constructor(private readonly deps: { readonly api: SlackApi; readonly channels: Channels; readonly at: HarnessChannel }) {}
 
@@ -67,23 +70,25 @@ export class PolledChannel {
       return { commands: [], answeredTo: newest([listedTo, ...timesIn(yield* threadsAfter(unlisted, listedTo))]) };
     }
     const after = maybeAnsweredTo.value;
-    this.recorded = after;
+    this.recorded = Option.some(after);
     const active = roots.filter((root) => lastActive(root) > after);
     const toRead = active.filter((root) => !this.isQuiet(root));
     const read = [
-      ...toRead.filter(({ latest_reply }) => latest_reply === undefined).map((root) => ({ root: root.ts, messages: [root] })),
-      ...yield* threadsAfter([...unlisted, ...toRead.filter(({ latest_reply }) => latest_reply !== undefined).map(({ ts }) => ts)], after),
+      ...toRead.filter(({ latest_reply }) => Option.isNone(Option.fromUndefinedOr(latest_reply))).map((root) => ({ root: root.ts, messages: [root] })),
+      ...yield* threadsAfter([...unlisted, ...toRead.filter(({ latest_reply }) => Option.isSome(Option.fromUndefinedOr(latest_reply))).map(({ ts }) => ts)], after),
     ];
     this.threads = new Map(active.map((root) => [root.ts, this.seen(root)]));
 
-    this.agents ??= yield* Effect.forEach(botUsers, (user) => Effect.gen(() => api.botUser(user)));
-    const { agents } = this;
+    const agents = Option.isSome(this.agents)
+      ? this.agents.value
+      : yield* Effect.forEach(botUsers, (user) => Effect.gen(() => api.botUser(user)));
+    if (Option.isNone(this.agents)) this.agents = Option.some(agents);
     const commands: CommandPost[] = [];
     for (const { root, messages } of read) {
       for (const message of messages) {
-        const agent = agents.find((bot) => authoredBy(message, bot));
-        if (message.ts <= after || agent === undefined) continue;
-        const command = { channel, root, ts: message.ts, botUser: agent.id, text: commandText(message) };
+        const maybeAgent = EffectArray.findFirst(agents, (bot) => authoredBy(message, bot));
+        if (message.ts <= after || Option.isNone(maybeAgent)) continue;
+        const command = { channel, root, ts: message.ts, botUser: maybeAgent.value.id, text: commandText(message) };
         if (Option.isSome(commandIn(command.text)) && !(yield* api.hasPost({ messages, ...resultOf(command) }))) commands.push(command);
       }
     }
@@ -97,7 +102,7 @@ export class PolledChannel {
   /** Every command up to a time has its result. */
   answered(to: string): Effect.Effect<unknown, string> {
     const { channels, at: { channel } } = this.deps;
-    return to === this.recorded ? Effect.void : channels.recordAnswered({ channel, to });
+    return Option.contains(this.recorded, to) ? Effect.void : channels.recordAnswered({ channel, to });
   }
 
   /** Has every active thread read again, as after a command that could not be answered. */
@@ -106,13 +111,19 @@ export class PolledChannel {
   }
 
   private seen(root: Message) {
-    const last = this.threads.get(root.ts);
-    return last?.latest === lastActive(root) ? last : { latest: lastActive(root), since: this.deps.api.now() };
+    const latest = lastActive(root);
+    return Option.getOrElse(
+      Option.filter(mapGet(this.threads, root.ts), (last) => last.latest === latest),
+      () => ({ latest, since: this.deps.api.now() }),
+    );
   }
 
   /** Whether nothing was said in a thread for so long that another read of it finds nothing new. */
   private isQuiet(root: Message): boolean {
-    const last = this.threads.get(root.ts);
-    return last?.latest === lastActive(root) && this.deps.api.now() - last.since >= REREAD_SECONDS * 1000;
+    const latest = lastActive(root);
+    return Option.exists(
+      mapGet(this.threads, root.ts),
+      (last) => last.latest === latest && this.deps.api.now() - last.since >= REREAD_SECONDS * 1000,
+    );
   }
 }

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { Effect, Result } from 'effect';
+import { Effect, Option, Result } from 'effect';
 import { HttpClient } from 'effect/http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -68,10 +68,10 @@ function world() {
   /** The person approving the link in Figma: Figma remembers the challenge and gives a code for the state. */
   const approve = (link: string) => {
     const params = new URL(link).searchParams;
-    scenario.challenge = params.get('code_challenge')!;
+    scenario.challenge = Option.getOrThrow(Option.fromNullOr(params.get('code_challenge')));
     const code = `private-code-${scenario.codes.size + scenario.exchanges + 1}`;
     scenario.codes.add(code);
-    return { state: params.get('state')!, code };
+    return { state: Option.getOrThrow(Option.fromNullOr(params.get('state'))), code };
   };
   /** The code reaching this daemon over the hub, and what it answers for the page. */
   const authorized = (input: { readonly state: string; readonly code: string }) => Effect.runPromise(withFigma(Effect.gen(() => signIns.authorized(input))));
@@ -91,7 +91,7 @@ test('one link signs the watch in: only the verifier this daemon kept turns its 
   const url = new URL(link);
   expect([url.origin, url.pathname]).toEqual([ENDPOINT, FIGMA_SIGN_IN_PATH]);
   expect([...url.searchParams.keys()].sort()).toEqual(['code_challenge', 'state']);
-  expect(machineKeyOfFigmaSignInState(url.searchParams.get('state')!)).toBe(MACHINE_KEY);
+  expect(machineKeyOfFigmaSignInState(Option.getOrThrow(Option.fromNullOr(url.searchParams.get('state'))))).toBe(MACHINE_KEY);
   const result = await authorized(approve(link));
   expect(result).toEqual({ ok: true, account: figma.owner.handle });
   expect(await Effect.runPromise(signedIn)).toBe(figma.owner.handle);

@@ -4,7 +4,7 @@
  * judges it against what the case had to convey and what went wrong (`agentic-collaboration` section 1, Test before
  * installing).
  */
-import { Effect, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Predicate, Schema } from 'effect';
 import { refinement } from 'skill-sync-managed-runtime';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -47,7 +47,9 @@ export const recordCaseSection = (input: { readonly folder: string; readonly fil
   try: () => {
     const file = path.join(input.folder, input.file);
     const next = path.join(input.folder, `.${input.file}.writing`);
-    fs.writeFileSync(next, JSON.stringify({ ...(JSON.parse(fs.readFileSync(file, 'utf8')) as object), section: input.section }, null, 1));
+    const existing: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!Predicate.isObject(existing)) throw new Error(`${input.file} is not a JSON object`);
+    fs.writeFileSync(next, JSON.stringify({ ...existing, section: input.section }, undefined, 1));
     fs.renameSync(next, file);
   },
   catch: (e) => new CasesError({ reason: `case ${input.file}'s section could not be recorded: ${e instanceof Error ? e.message : String(e)}` }),
@@ -59,11 +61,19 @@ export const recordCaseSection = (input: { readonly folder: string; readonly fil
  */
 export const retireCase = (input: { readonly folder: string; readonly retiredFolder: string; readonly id: string; readonly retired: Retirement }): Effect.Effect<string, CasesError> => Effect.try({
   try: () => {
-    const file = fs.readdirSync(input.folder).filter((f) => f.endsWith('.json')).find((f) => (JSON.parse(fs.readFileSync(path.join(input.folder, f), 'utf8')) as { readonly id?: unknown }).id === input.id);
-    if (file === undefined) throw new Error(`no case file holds ${input.id}`);
+    const maybeFile = EffectArray.findFirst(
+      fs.readdirSync(input.folder).filter((f) => f.endsWith('.json')),
+      (f) => {
+        const parsed: unknown = JSON.parse(fs.readFileSync(path.join(input.folder, f), 'utf8'));
+        return Predicate.isObject(parsed) && 'id' in parsed && parsed['id'] === input.id;
+      },
+    );
+    if (Option.isNone(maybeFile)) throw new Error(`no case file holds ${input.id}`);
+    const file = maybeFile.value;
     fs.mkdirSync(input.retiredFolder, { recursive: true });
-    const kept = { ...(JSON.parse(fs.readFileSync(path.join(input.folder, file), 'utf8')) as object), retired: input.retired };
-    fs.writeFileSync(path.join(input.retiredFolder, file), JSON.stringify(kept, null, 1));
+    const existing: unknown = JSON.parse(fs.readFileSync(path.join(input.folder, file), 'utf8'));
+    const kept = { ...(Predicate.isObject(existing) ? existing : {}), retired: input.retired };
+    fs.writeFileSync(path.join(input.retiredFolder, file), JSON.stringify(kept, undefined, 1));
     fs.rmSync(path.join(input.folder, file));
     return file;
   },

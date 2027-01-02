@@ -14,7 +14,7 @@
  * unanswered comment keeps it open. Each signal is named by the post it is on and who gave it, or for a resolve by the
  * discussion alone, so the same facts give the same signals on every read. All pure.
  */
-import { Option } from 'effect';
+import { Array as EffectArray, Option } from 'effect';
 import { keyOf } from './key';
 import { commandOf, isDone } from './protocol';
 import type { SettleSignal, Target } from './source/interface';
@@ -47,7 +47,10 @@ export interface SettleGiven<P> {
 
 /** The agent's latest Done in a discussion, whose ✅ settles it; none before the agent has posted one. */
 export const latestDone = <P>(posts: ReadonlyArray<Said<P>>): Option.Option<P> =>
-  Option.fromNullishOr(posts.findLast((p) => p.role === 'agent' && isDone(p.text))?.post);
+  Option.map(
+    EffectArray.findLast(posts, (p) => p.role === 'agent' && isDone(p.text)),
+    (p) => p.post,
+  );
 
 /** Every signal that settles the discussion now, oldest post first; none where nothing does. */
 export const readSettlement = <P>(facts: SettleFacts<P>): ReadonlyArray<SettleGiven<P>> => {

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Option } from "effect";
 import type { Config } from "./config";
 import { describeNoSession, fetchServer, refusalReason, ServiceRefused, startMachineSession, WaitingForService } from "./server";
-import { FIRST_WAIT_MS, LONGEST_WAIT_MS, retryAfterMs, ServiceBackoff } from "./service-backoff";
+import { FIRST_WAIT_MS, LONGEST_WAIT_MS, retryAfterMs, retryAfterMsOption, ServiceBackoff } from "./service-backoff";
 import { syncOnce } from "./sync";
 
 const NOW = Date.parse("2026-12-25T16:24:00Z");
@@ -87,6 +87,9 @@ test.each([
 });
 
 test("a Retry-After is read as seconds or an HTTP date, and none is undefined", () => {
+  expect(retryAfterMsOption({ header: null, now: NOW })).toEqual(Option.none());
+  expect(retryAfterMsOption({ header: " 120 ", now: NOW })).toEqual(Option.some(120_000));
+  expect(retryAfterMsOption({ header: "Fri, 25 Dec 2026 16:25:00 GMT", now: NOW })).toEqual(Option.some(60_000));
   expect(retryAfterMs({ header: null, now: NOW })).toBeUndefined();
   expect(retryAfterMs({ header: " 120 ", now: NOW })).toBe(120_000);
   expect(retryAfterMs({ header: "Fri, 25 Dec 2026 16:25:00 GMT", now: NOW })).toBe(60_000);

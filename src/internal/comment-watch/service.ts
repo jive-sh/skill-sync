@@ -12,14 +12,14 @@ import { startLimits } from '../workflow-limits';
 import {
   describeFailure, newRunId, oneTurnAtATime, queueOrder, START_LIMIT_SECONDS, TURN_LIMIT_MS,
 } from '@jive-sh/workflow-platform';
-import { Effect, Exit, Layer, ManagedRuntime, Option, pipe, Result, Scope } from 'effect';
+import { Array as EffectArray, Effect, Exit, Layer, ManagedRuntime, Option, pipe, Result, Scope } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
 import { Jev, type IJev } from '../jev/interface';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
 import { writerJev } from '../jev/writer';
 import type { IWriter } from '../writer/interface';
-import { liveWriters } from '../writer/live';
+import { liveWritersOption } from '../writer/live';
 import { unavailable, type WriterSelection } from '../writer/selection';
 import { describeSubscriptions, readInferenceSubscriptions } from '../writer/subscriptions';
 import { locateSkillCopy } from '../skill-refinement/paths';
@@ -116,10 +116,14 @@ export const makeCommentWatch = async (input: {
   readonly now?: () => number;
 }) => {
   const { folder, sources, told, jev, tag, writer, writerModel } = input;
-  const now = input.now ?? (() => Date.now() / 1000);
+  const now = Option.getOrElse(Option.fromUndefinedOr(input.now), () => () => Date.now() / 1000);
   const platform = commentWatchPlatform(folder);
-  const channel = input.harness && channelDispatch({ ...input.harness, activeSources: sources, folder });
-  const variants = [...(input.variants ?? []), ...(channel?.variants ?? [])];
+  const maybeHarness = Option.fromUndefinedOr(input.harness);
+  const maybeChannel = Option.map(maybeHarness, (harness) => channelDispatch({ ...harness, activeSources: sources, folder }));
+  const variants: ReadonlyArray<ExperimentVariant> = [
+    ...Option.getOrElse(Option.fromUndefinedOr(input.variants), () => []),
+    ...Option.match(maybeChannel, { onNone: () => [], onSome: (channel) => channel.variants }),
+  ];
   const routes: DispatchRoutes = {
     variants: new Map<string, IDispatcher>([[T3_VARIANT, new T3Dispatcher(told)], ...variants.flatMap((v) => ('route' in v ? [[v.name, v.route] as const] : []))]),
     unavailable: new Map(variants.flatMap((v) => ('unavailable' in v ? [[v.name, v.unavailable] as const] : []))),
@@ -130,8 +134,19 @@ export const makeCommentWatch = async (input: {
     const rules = new SqliteFlagRules(database, now);
     yield* rules.define(startingRule);
     // One OpenFeature domain for each watch database, so two watches in one process never read each other's rules.
-    const flags = input.flags ?? (yield* pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))));
-    const experiment = new DispatchExperiment({ flags, named: channel?.variants.find((v) => v.name === `slack:${input.harness!.name}`)?.name, variants: new Set(routes.variants.keys()) });
+    const flags = yield* Option.match(Option.fromUndefinedOr(input.flags), {
+      onNone: () => pipe(FeatureFlags, Effect.provide(FeatureFlagsLive({ rules, domain: watchDatabase(folder) }))),
+      onSome: (given) => Effect.succeed(given),
+    });
+    const maybeNamed = Option.flatMap(maybeChannel, (channel) =>
+      Option.flatMap(maybeHarness, (harness) =>
+        Option.map(
+          EffectArray.findFirst(channel.variants, (v) => v.name === `slack:${harness.name}`),
+          (v) => v.name,
+        ),
+      ),
+    );
+    const experiment = new DispatchExperiment({ flags, named: Option.getOrUndefined(maybeNamed), variants: new Set(routes.variants.keys()) });
     return { rules, store: yield* openCommentStore({ database, held: heldIn(watchHeld(folder)), experiment, now: now() }) };
   });
   const { rules, store } = await Effect.runPromise(pipe(opening, Scope.provide(databaseScope), Effect.onError((cause) => Scope.close(databaseScope, Exit.failCause(cause)))));
@@ -160,7 +175,13 @@ export const makeCommentWatch = async (input: {
   ));
 
   const start = (workflow: string, payload: object, wait = false) => {
-    const declaration = platform.steps.declaredWorkflows().find((d) => d.name === workflow)!;
+    const declaration = Option.match(
+      EffectArray.findFirst(platform.steps.declaredWorkflows(), (d) => d.name === workflow),
+      {
+        onNone: () => { throw new Error(`comment watch workflow not declared: ${workflow}`); },
+        onSome: (declared) => declared,
+      },
+    );
     const launched = declaration.startOn(payload, { wait });
     return runtime.runPromise(wait ? launched : Effect.timeout(launched, `${START_LIMIT_SECONDS} seconds`));
   };
@@ -179,17 +200,23 @@ export const makeCommentWatch = async (input: {
   const deliver = keepGoing(DELIVER_WORKFLOW, 'targets to tell', () => Effect.gen(() => store.toDeliver()));
   const post = keepGoing(POST_WORKFLOW, 'posts to make', () => Effect.gen(() => store.toPost(now())));
   // A lone notice should not wait for another Discord event. Rebuild this wake from the queue after a restart.
-  let settlementWake: ReturnType<typeof setTimeout> | undefined;
+  let settlementWake: Option.Option<ReturnType<typeof setTimeout>> = Option.none();
+  const clearSettlementWake = () => {
+    if (Option.isSome(settlementWake)) {
+      clearTimeout(settlementWake.value);
+      settlementWake = Option.none();
+    }
+  };
   const settle: () => Promise<void> = keepGoing(SETTLE_WORKFLOW, 'settle signals', () => Effect.gen(function* () {
     const at = now();
     const maybeNext = yield* store.settlements.nextResume(at);
-    if (settlementWake !== undefined) clearTimeout(settlementWake);
+    clearSettlementWake();
     if (!stopped && Option.isSome(maybeNext)) {
-      settlementWake = setTimeout(() => {
+      settlementWake = Option.some(setTimeout(() => {
         void whileRunning(settle).catch(said('a discussion could not be settled'));
-      }, Math.ceil((maybeNext.value - at) * 1000));
+      }, Math.ceil((maybeNext.value - at) * 1000)));
     }
-    return yield* store.settlements.pending(at);
+    return yield* store.settlements.pending(Option.some(at));
   }));
   const reviewTitle = keepGoing(TITLE_WORKFLOW, 'suggested titles', () => Effect.gen(() => store.titles.pending()));
   const handOverRuns = keepGoing(FEEDBACK_WORKFLOW, 'comments with feedback', () => Effect.gen(() => store.feedback.pending()));
@@ -204,12 +231,13 @@ export const makeCommentWatch = async (input: {
     for (;;) {
       await post();
       const made = await Effect.runPromise(Effect.gen(() => store.post({ id: handed.id, now: now() })));
-      if (made.refused !== null) return { refused: made.refused };
-      if (made.style?.verdict === 'sent back' && (made.overlongTitleWords !== undefined || made.missingModel)) {
-        return { refused: `The reply was sent back to drafting. ${made.style.reasons.join(' ')}` };
+      if (Option.isSome(made.refused)) return { refused: made.refused.value };
+      const maybeSentBack = Option.filter(made.style, (style) => style.verdict === 'sent back');
+      if (Option.isSome(maybeSentBack) && (Option.isSome(made.overlongTitleWords) || made.missingModel)) {
+        return { refused: `The reply was sent back to drafting. ${maybeSentBack.value.reasons.join(' ')}` };
       }
       // Other style feedback goes to the drafting thread in its own delivery.
-      if (made.style?.verdict === 'sent back') return { refused: 'it fails the style guide and is sent back to drafting: why comes in a message of its own, which you redraft from' };
+      if (Option.isSome(maybeSentBack)) return { refused: 'it fails the style guide and is sent back to drafting: why comes in a message of its own, which you redraft from' };
       if (Option.isSome(made.posted)) return { posted: made.posted.value.url };
       if (Date.now() > until) return { waiting: 'it is kept, and is posted once it passes the style check and can be; one sent back to drafting comes back to you in a message of its own' };
       await Bun.sleep(250);
@@ -220,8 +248,10 @@ export const makeCommentWatch = async (input: {
   const shown = (rule: FlagRule): ShownFlag => ({
     ...rule,
     unavailable: rule.split.flatMap(({ variant }) => {
-      const reason = rule.flag === startingRule.flag ? routes.unavailable.get(variant) : undefined;
-      return reason === undefined ? [] : [{ variant, reason }];
+      const maybeReason = rule.flag === startingRule.flag
+        ? Option.fromUndefinedOr(routes.unavailable.get(variant))
+        : Option.none<string>();
+      return Option.match(maybeReason, { onNone: () => [], onSome: (reason) => [{ variant, reason }] });
     }),
   });
 
@@ -251,8 +281,8 @@ export const makeCommentWatch = async (input: {
     find: (turn?: number) => whileRunning(() => find(turn)), deliver: () => whileRunning(deliver), post: () => whileRunning(post),
     stop: async () => {
       stopped = true;
-      channel?.stop();
-      if (settlementWake !== undefined) clearTimeout(settlementWake);
+      if (Option.isSome(maybeChannel)) maybeChannel.value.stop();
+      clearSettlementWake();
       try {
         await runtime.dispose();
       } finally {
@@ -314,21 +344,29 @@ export const experimentVariants = (input: {
 }): ReadonlyArray<ExperimentVariant> => {
   const { folder, sources, claudeCommand, account, agents } = input;
   const drafting = (session: ConstructorParameters<typeof DraftingDispatcher>[0]['session']) => new DraftingDispatcher({ session, sources });
-  const withAcp = agents?.backends.filter((backend) => Option.isSome(backend.acpAgent())) ?? [];
+  const maybeClaudeCommand = Option.fromUndefinedOr(claudeCommand);
+  const maybeAgents = Option.fromUndefinedOr(agents);
+  const withAcp = Option.match(maybeAgents, {
+    onNone: () => [],
+    onSome: (selection) => selection.backends.filter((backend) => Option.isSome(backend.acpAgent())),
+  });
   return [
-    claudeCommand === undefined
-      ? { name: 'native', unavailable: 'no claude CLI was found on this machine' }
-      : { name: 'native', route: drafting(new ClaudeSession({ folder: path.join(folder, 'native'), command: claudeCommand, account })) },
-    agents === undefined
-      ? { name: 'custom', unavailable: NO_SUBSCRIPTION }
-      : withAcp.length === 0
-        ? { name: 'custom', unavailable: 'no inference subscription here can start its Agent Client Protocol agent: no Node.js was found to run it on, or skill-sync\'s install lacks it' }
-        : {
-          name: 'custom', route: drafting(new AgentHarness({
-            folder: harnessFolder(folder), log: new SqliteHarnessLog(harnessLog(folder), () => Date.now() / 1000), acp: new SubprocessAcpClient(),
-            selection: agents, timeoutMs: HARNESS_TURN_MS,
-          })),
-        },
+    Option.match(maybeClaudeCommand, {
+      onNone: (): ExperimentVariant => ({ name: 'native', unavailable: 'no claude CLI was found on this machine' }),
+      onSome: (command): ExperimentVariant => ({ name: 'native', route: drafting(new ClaudeSession({ folder: path.join(folder, 'native'), command, account })) }),
+    }),
+    Option.match(maybeAgents, {
+      onNone: (): ExperimentVariant => ({ name: 'custom', unavailable: NO_SUBSCRIPTION }),
+      onSome: (selection): ExperimentVariant =>
+        withAcp.length === 0
+          ? { name: 'custom', unavailable: 'no inference subscription here can start its Agent Client Protocol agent: no Node.js was found to run it on, or skill-sync\'s install lacks it' }
+          : {
+            name: 'custom', route: drafting(new AgentHarness({
+              folder: harnessFolder(folder), log: new SqliteHarnessLog(harnessLog(folder), () => Date.now() / 1000), acp: new SubprocessAcpClient(),
+              selection, timeoutMs: HARNESS_TURN_MS,
+            })),
+          },
+    }),
   ];
 };
 
@@ -342,36 +380,55 @@ export const startCommentWatch = async (input: {
   const { home } = input;
   const cannot = (reason: string) => watchingNothing({ why: reason, watching: { state: 'not watching', reason } });
   const settings = await Effect.runPromise(Effect.result(readWatchSettings(input.settingsFile)));
-  if (settings._tag === 'Failure') return cannot(settings.failure);
+  if (Result.isFailure(settings)) return cannot(settings.failure);
   const { comments, harnesses } = settings.success;
   if (comments.sources.length === 0) return watchingNothing({ why: 'this machine\'s settings name nothing to watch', watching: { state: 'nothing set up' } });
   const t3 = await Effect.runPromise(Effect.result(readT3Settings(t3File(home))));
-  const harness = watchHarness({ comments, harnesses })!;
+  const maybeHarness = Option.fromUndefinedOr(watchHarness({ comments, harnesses }));
+  const maybeHarnessName = Option.fromUndefinedOr(comments.harness);
+  if (Option.isNone(maybeHarness) || Option.isNone(maybeHarnessName)) {
+    return cannot('this machine\'s settings name no comment watch harness');
+  }
+  const harness = maybeHarness.value;
+  const harnessName = maybeHarnessName.value;
   // 👀 on a comment nobody can be told of would say an agent has it.
-  if (t3._tag === 'Failure' && harness.kind === 't3') return cannot(t3.failure);
+  if (Result.isFailure(t3) && harness.kind === 't3') return cannot(t3.failure);
   // A conversation T3 already has stays with T3 when another harness answers the new ones.
   const t3Projects = Object.values(harnesses).flatMap((defined) => (defined.kind === 't3' ? [defined.project] : []));
-  const t3Project = harness.kind === 't3' ? harness.project : t3Projects.length === 1 ? t3Projects[0] : undefined;
+  const maybeT3Project = harness.kind === 't3'
+    ? Option.some(harness.project)
+    : t3Projects.length === 1 ? EffectArray.head(t3Projects) : Option.none<string>();
+  const t3Project = Option.getOrUndefined(maybeT3Project);
   const subscriptions = await Effect.runPromise(Effect.result(readInferenceSubscriptions(input.settingsFile)));
-  if (subscriptions._tag === 'Failure') return cannot(subscriptions.failure);
+  if (Result.isFailure(subscriptions)) return cannot(subscriptions.failure);
   const client = await Effect.runPromise(pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer)));
   const { tag } = comments;
   const sources = sourcesOf({ settings: comments, client, signIn: (by) => new CommandSignIn({ ...by, home }), home, skillSync: input.skillSync });
   const folder = watchFolder(home);
-  const copy = locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
-  const account = copy?.accountFolder ?? path.join(home, '.claude');
-  const agents = liveWriters({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, subscriptions: subscriptions.success });
-  const transport = new CommentRouterWebhooks({ settings: t3._tag === 'Success' ? t3.success : { commentRouters: {} }, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) });
+  const maybeCopy = Option.fromNullOr(locateSkillCopy({ home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] }));
+  const account = Option.match(maybeCopy, { onNone: () => path.join(home, '.claude'), onSome: (copy) => copy.accountFolder });
+  const maybeAgents = liveWritersOption({ home, scratch: path.join(folder, 'agents'), claudeCommand: input.claudeCommand, subscriptions: subscriptions.success });
+  const transport = new CommentRouterWebhooks({
+    settings: Result.isSuccess(t3) ? t3.success : { commentRouters: {} },
+    client,
+    availableAgents: async () => (Option.isNone(maybeAgents) ? [] : (await maybeAgents.value.available()).map((s) => s.provider)),
+  });
   const told = new T3({ transport, project: t3Project });
+  const jevKeyFile = Option.getOrNull(Option.map(maybeCopy, (copy) => copy.jevKeyFile));
+  const jevFallback = Option.getOrUndefined(Option.map(maybeAgents, (selection) => writerJev(selection)));
   // Jev on TypeSafe, with the agents answering its questions where TypeSafe cannot, as skill refinement asks it.
-  const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(copy === null ? null : copy.jevKeyFile), model: JEV_MODEL }, agents === undefined ? undefined : writerJev(agents)))));
+  const jev = await Effect.runPromise(pipe(Jev, Effect.provide(JevLive({ apiKey: typesafeApiKeyFrom(jevKeyFile), model: JEV_MODEL }, jevFallback))));
+  const maybeSlack = Option.fromUndefinedOr(comments.slack);
   const watch = await makeCommentWatch({
     folder, sources, told, jev, tag,
     // With no subscription that can run here, Find lesson waits, as every agent step does for one that can.
-    writer: agents?.writer ?? { *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } },
+    writer: Option.match(maybeAgents, {
+      onNone: (): IWriter => ({ *write() { return yield* unavailable('writer', NO_SUBSCRIPTION); } }),
+      onSome: (selection) => selection.writer,
+    }),
     writerModel: describeSubscriptions(subscriptions.success), preferences: writerModels(subscriptions.success), handOverFeedback: handOverWith(input.handOverFeedback),
-    harness: { name: comments.harness!, harnesses, home, ...(comments.slack && { slack: comments.slack }) }, t3Project,
-    variants: experimentVariants({ folder, sources, claudeCommand: input.claudeCommand, account, agents }),
+    harness: { name: harnessName, harnesses, home, ...(Option.isSome(maybeSlack) ? { slack: maybeSlack.value } : {}) }, t3Project,
+    variants: experimentVariants({ folder, sources, claudeCommand: input.claudeCommand, account, agents: Option.getOrUndefined(maybeAgents) }),
   });
   // The engine starts with the runtime; a run cut off by a restart goes on from its records.
   try {
@@ -400,7 +457,7 @@ export const startCommentWatch = async (input: {
   turn();
   const stopSystemWorkflows = runSystemWorkflows({ platform: watch.platform, run: (start) => watch.runtime.runPromise(start), said });
   return {
-    notWatching: null,
+    notWatching: Option.getOrNull(Option.none<string>()),
     workflows: { platform: watch.platform, events: [{
       workflow: FIND_WORKFLOW, event: 'scan',
       description: 'Start a scan of all configured comment sources. The normal reconciliation rules apply.',

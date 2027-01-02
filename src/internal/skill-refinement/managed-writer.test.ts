@@ -5,7 +5,7 @@
  */
 import { expect, test } from 'bun:test';
 import { Effect, Option } from 'effect';
-import { WriterError, type InferenceSubscription } from '../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, WriterError, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../writer/selection';
 import { managedWriter } from './managed-writer';
 
@@ -17,7 +17,7 @@ const subscription = (input: { readonly tool: string; readonly fails?: () => 'li
   let calls = 0;
   const backend: InferenceSubscription = {
     tool: input.tool, provider: 'claude', model: 'fixture-model',
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     acpAgent: () => Option.none(),
     *write() {
       calls++;
@@ -25,7 +25,7 @@ const subscription = (input: { readonly tool: string; readonly fails?: () => 'li
       if (failure === 'limit') return yield* Effect.fail(unavailable(input.tool, "You've hit your weekly limit · resets 9pm (UTC)"));
       if (failure === 'overload') return yield* Effect.fail(unavailable(input.tool, 'API Error: 529 overloaded'));
       if (failure === 'own') return yield* Effect.fail(new WriterError({ reason: `${input.tool} failed: the request was malformed` }));
-      return { text: input.tool, spend: { tool: input.tool, model: 'fixture-model', inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 } };
+      return { text: input.tool, spend: { tool: Option.some(input.tool), model: 'fixture-model', inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 }, earlierAttempts: [] };
     },
   };
   return { backend, calls: () => calls };

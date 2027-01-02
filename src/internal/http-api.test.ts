@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
-import { Effect, Result, Schema } from 'effect';
+import { Effect, Option, Result, Schema } from 'effect';
 import { FakeService, FakeSignIn } from './fakes/fake-fetch.test';
-import { failureOf, HttpApi, limitWaitSeconds } from './http-api';
+import { failureOf, HttpApi, limitWaitSeconds, limitWaitSecondsOption } from './http-api';
 
 const ORIGIN = 'https://api.example.invalid';
 const Body = Schema.Struct({ ok: Schema.Boolean });
@@ -76,4 +76,47 @@ test.each([
   { name: 'no limit', status: 503, headers: { 'retry-after': '2' }, wait: undefined },
 ])('the wait a 429 names: $name', ({ status, headers, wait }) => {
   expect(limitWaitSeconds({ status, headers })).toBe(wait);
+  expect(limitWaitSecondsOption({ status, headers })).toEqual(Option.fromUndefinedOr(wait));
+});
+
+test('HttpApi caches ETag responses for 304, reports limitedUntil on 429, and retries refusesTokenWith when token changes', async () => {
+  const limited: Array<{ readonly url: string; readonly until: number }> = [];
+  const service = new FakeService(
+    ORIGIN,
+    async (req) => {
+      if (req.headers.get('if-none-match') === '"v1"') return new Response(null, { status: 304 });
+      return Response.json({ ok: true }, { headers: { etag: '"v1"' } });
+    },
+    { refused: () => Response.json({ error: 'forbidden' }, { status: 403 }) },
+  );
+  const signIn = new FakeSignIn();
+  const api = new HttpApi({
+    service: 'a service',
+    origin: ORIGIN,
+    scheme: 'Bearer',
+    headers: {},
+    client: service.client(),
+    signIn,
+    refusesTokenWith: [403],
+    limitedUntil: (entry) => limited.push(entry),
+  });
+
+  const first = await get(api);
+  const cached = await get(api);
+  expect(Result.isSuccess(first) && first.success.body.ok).toBe(true);
+  expect(Result.isSuccess(cached) && cached.success.body.ok).toBe(true);
+  expect(service.requests[1]?.headers.get('if-none-match')).toBe('"v1"');
+
+  service.tokens.clear();
+  service.tokens.add('token-2');
+  signIn.newest = 'token-2';
+  const refreshed = await get(api, `${ORIGIN}/other`);
+  expect(Result.isSuccess(refreshed)).toBe(true);
+  expect(signIn.asked).toBe(4);
+
+  service.faults.push({ on: () => true, does: { answer: () => new Response('slow down', { status: 429, headers: { 'retry-after': '120' } }) } });
+  const rateLimited = await get(api, `${ORIGIN}/limited`);
+  expect(Result.isFailure(rateLimited) && rateLimited.failure._tag).toBe('ServiceUnavailable');
+  expect(limited).toHaveLength(1);
+  expect(limited[0]?.url).toBe(`${ORIGIN}/limited`);
 });

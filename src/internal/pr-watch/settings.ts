@@ -1,4 +1,4 @@
-import { Effect, Schema, SchemaIssue } from 'effect';
+import { Effect, Option, Schema, SchemaIssue, String as EffectString } from 'effect';
 import { harnessNamed, SettingsName as Name, undefinedHarness, type Harnesses } from '../harnesses';
 import { ChannelId, SLACK_USER, type SlackApp } from '../slack/app';
 
@@ -48,14 +48,23 @@ export function prSettings(raw: Record<string, unknown>, { slack, channels, harn
     const problem = (what: string) => new Error('pullRequestWatch rule ' + rule.id + ': ' + what);
     if (ids.has(rule.id)) throw problem('duplicate id');
     ids.add(rule.id);
-    const dest = destinations.get(rule.destination);
-    if (!dest) throw problem('destination ' + rule.destination + ' must name a Slack or Discord channel in commentWatch.sources');
-    if (rule.mention && !(dest.kind === 'slack-channel' ? SLACK_USER : /^\d{1,20}$/).test(rule.mention)) throw problem('invalid destination mention');
-    if (!rule.needsMyReview && !rule.needsTeamReview && !rule.intakeChannels.length) throw problem('enable at least one input');
+    const maybeDest = Option.fromUndefinedOr(destinations.get(rule.destination));
+    if (Option.isNone(maybeDest)) throw problem('destination ' + rule.destination + ' must name a Slack or Discord channel in commentWatch.sources');
+    const dest = maybeDest.value;
+    const maybeMention = Option.fromUndefinedOr(rule.mention).pipe(Option.filter((mention) => !EffectString.isEmpty(mention)));
+    if (Option.exists(maybeMention, (mention) => !(dest.kind === 'slack-channel' ? SLACK_USER : /^\d{1,20}$/).test(mention))) {
+      throw problem('invalid destination mention');
+    }
+    if (!rule.needsMyReview && !rule.needsTeamReview && rule.intakeChannels.length === 0) throw problem('enable at least one input');
     if (new Set(rule.intakeChannels).size !== rule.intakeChannels.length) throw problem('duplicate intake channel');
     if (dest.kind === 'slack-channel' && rule.intakeChannels.includes(dest.channel)) throw problem('destination cannot also be an intake channel');
     const name = rule.brief.harness;
-    if (harnessNamed({ harnesses, name }) === undefined) throw problem(undefinedHarness({ setting: 'brief.harness', name }));
+    if (Option.isNone(Option.fromUndefinedOr(harnessNamed({ harnesses, name })))) throw problem(undefinedHarness({ setting: 'brief.harness', name }));
   }
-  return { destinations, harnesses, watch, ...(slack && { slack }) };
+  return {
+    destinations,
+    harnesses,
+    watch,
+    ...Option.match(Option.fromUndefinedOr(slack), { onNone: () => ({}), onSome: (app) => ({ slack: app }) }),
+  };
 }

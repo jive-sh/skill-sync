@@ -8,7 +8,7 @@ import { Effect, Layer, Option, pipe, Schema } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { Jev, type IJev } from '../../jev/interface';
-import { Writer, WriterError, type IWriter, type InferenceSubscription } from '../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, Writer, WriterError, type IWriter, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../../writer/selection';
 import { SkillFiles, SkillFilesLive } from '../skills/skill-text';
 import { engineDatabase, installedFolder, intakeFolder, platformDatabase, type WorkflowFolders } from '../paths';
@@ -81,7 +81,8 @@ const fakeJev: IJev = {
   },
 };
 
-const spend = { model: 'claude-opus-5-5', inputTokens: 3, cacheReadTokens: 10, cacheWriteTokens: 20, outputTokens: 5, costUsd: 0.01 };
+const spend = { tool: Option.none<string>(), model: 'claude-opus-5-5', inputTokens: 3, cacheReadTokens: 10, cacheWriteTokens: 20, outputTokens: 5, costUsd: 0.01 };
+const written = (text: string, customSpend = spend) => ({ spend: customSpend, text, earlierAttempts: [] });
 /** The fake writer's calls, by what each was for. */
 const writerCalls: string[] = [];
 const fakeWriter: IWriter = {
@@ -90,11 +91,11 @@ const fakeWriter: IWriter = {
     if (input.prompt.startsWith('Grade what an agent decided')) {
       writerCalls.push('judge');
       const good = input.prompt.includes('GOOD');
-      return { spend, text: JSON.stringify({ does_what_he_wanted: good, adds_unasked: false, keeps_what_he_rejected: !good, unstated_guess: false, why: 'fake' }) };
+      return written(JSON.stringify({ does_what_he_wanted: good, adds_unasked: false, keeps_what_he_rejected: !good, unstated_guess: false, why: 'fake' }));
     }
     writerCalls.push(input.prompt.includes('Return only JSON: {"candidates"') ? 'draft' : 'reply');
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [
           { summary: 'makes the rule prominent', edits: [{ find: RULE, replace: BETTER }] },
           { summary: 'edits text that is not there', edits: [{ find: 'no such line', replace: 'x' }] },
@@ -102,9 +103,9 @@ const fakeWriter: IWriter = {
         history: '## Reply before any tool call\n2026-11-17: "reply first".',
         example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
-      }) };
+      }));
     }
-    return { spend, text: input.system.includes('BETTER-RULE') || input.prompt.includes('a thread runs') ? 'GOOD reply first' : 'bad: a tool call first' };
+    return written(input.system.includes('BETTER-RULE') || input.prompt.includes('a thread runs') ? 'GOOD reply first' : 'bad: a tool call first');
   },
 };
 
@@ -270,7 +271,7 @@ test('a judge that agrees with him less often than the Opus judge ends the run b
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions: SUBSCRIPTIONS, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
     // Calibration's Opus grades of the action originals are the only writer calls expected; it fails them, as he did.
-    Layer.mergeAll(Layer.succeed(Jev, lenientJev), Layer.succeed(Writer, { *write(input) { if (input.prompt.startsWith('Grade what an agent decided')) return { spend, text: JSON.stringify({ does_what_he_wanted: false, adds_unasked: false, keeps_what_he_rejected: true, unstated_guess: false, why: 'fake' }) }; writes++; return yield* Effect.die('no writer call is expected'); } }), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
+    Layer.mergeAll(Layer.succeed(Jev, lenientJev), Layer.succeed(Writer, { *write(input) { if (input.prompt.startsWith('Grade what an agent decided')) return written(JSON.stringify({ does_what_he_wanted: false, adds_unasked: false, keeps_what_he_rejected: true, unstated_guess: false, why: 'fake' })); writes++; return yield* Effect.die('no writer call is expected'); } }), SkillFilesLive({ root: folders.skills, syncedNames: () => new Set(fs.readdirSync(folders.skills)), syncedSkills: async () => [] })),
   );
   await service.runtime.runPromise(Effect.void);
   await service.turn();
@@ -333,7 +334,7 @@ test('an item whose current skill fails its own case installs the candidate that
   const folders = setUp('current-fails-own-case');
   const writer: IWriter = { *write(input) {
     if (input.system.startsWith('You are an agent working for Alex') && input.prompt.includes('a thread runs')
-      && !input.system.includes('BETTER-RULE')) return { spend, text: 'bad current reply' };
+      && !input.system.includes('BETTER-RULE')) return written('bad current reply');
     return yield* fakeWriter.write(input);
   } };
   const service = makeService(
@@ -398,7 +399,7 @@ test('an action judge that passes an original he objected to, where the original
   let writes = 0;
   const lenientOpus: IWriter = {
     *write(input) {
-      if (input.prompt.startsWith('Grade what an agent decided')) return { spend, text: JSON.stringify({ does_what_he_wanted: true, adds_unasked: false, keeps_what_he_rejected: false, unstated_guess: false, why: 'fake' }) };
+      if (input.prompt.startsWith('Grade what an agent decided')) return written(JSON.stringify({ does_what_he_wanted: true, adds_unasked: false, keeps_what_he_rejected: false, unstated_guess: false, why: 'fake' }));
       writes++;
       return yield* Effect.die('no writer call is expected');
     },
@@ -435,23 +436,23 @@ const roundsWriter = (setting: RoundsSetting): IWriter => {
         fs.appendFileSync(setting.skillPulledDuringRoundOne, '- A rule pulled from another machine.\n');
       }
       const good = input.prompt.includes('GOOD');
-      return { spend, text: JSON.stringify({ does_what_he_wanted: good, adds_unasked: !good, keeps_what_he_rejected: false, unstated_guess: false, why: good ? 'fake pass' : 'it quotes his message back, which he did not want' }) };
+      return written(JSON.stringify({ does_what_he_wanted: good, adds_unasked: !good, keeps_what_he_rejected: false, unstated_guess: false, why: good ? 'fake pass' : 'it quotes his message back, which he did not want' }));
     }
     if (input.prompt.includes('Why none of them won')) {
       roundPrompts.push(input.prompt);
-      return { spend, text: JSON.stringify({ candidates: [{ summary: 'removes the shared cause', edits: [{ find: RULE, replace: setting.reviseWins ? BETTER : `${RULE} STILL-WEAK` }] }] }) };
+      return written(JSON.stringify({ candidates: [{ summary: 'removes the shared cause', edits: [{ find: RULE, replace: setting.reviseWins ? BETTER : `${RULE} STILL-WEAK` }] }] }));
     }
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
       roundPrompts.push(input.prompt);
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [{ summary: 'rewords the rule', edits: [{ find: RULE, replace: WEAK }] }],
         history: '## Reply before any tool call\n2026-11-19: "reply first".',
         example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'ROUND-ONE-CASE a reply first', went_wrong: 'a tool call first' },
-      }) };
+      }));
     }
     const baselinePasses = input.prompt.includes('a thread runs') && !input.system.includes('WEAK');
-    return { spend, text: input.system.includes('BETTER-RULE') || baselinePasses ? 'GOOD reply first' : 'bad: a tool call first' };
+    return written(input.system.includes('BETTER-RULE') || baselinePasses ? 'GOOD reply first' : 'bad: a tool call first');
   } };
 };
 
@@ -629,15 +630,15 @@ test("a candidate that deletes a rule no synced skill states after it is never t
     if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
     if (input.prompt.includes('Return only JSON: {"candidates"') || input.prompt.includes('Why none of them won')) {
       drafts.push(input.prompt);
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [{ summary: 'moves the rule to autonomous-skill-refinement; that edit must install with this one', edits: [{ find: `${RULE}\n`, replace: '' }] }],
         history: '## Reply before any tool call\n2026-11-20: moved.',
         example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
         eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
-      }) };
+      }));
     }
     replies++;
-    return { spend, text: 'GOOD reply first' };
+    return written('GOOD reply first');
   } };
   // Jev finds the removed rule nowhere in the text that replaced it (none).
   const keptAsked: string[] = [];
@@ -684,7 +685,7 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
   const writer: IWriter = { *write(input) {
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
       expect(input.prompt).toContain(feedback);
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [
           { summary: 'move blockers to the Doc', edits: [{ find: rule, replace: replacement }], authorization_quotes: [quote] },
           { summary: unrelated, edits: [{ find: rule, replace: `- ${unrelated}.` }], authorization_quotes: [quote, invented] },
@@ -692,12 +693,12 @@ His standing instruction (2026-12-05: "${quote} ... I've given this feedback abo
         history: `## Blockers in the Doc\n"${quote}"`,
         example: { name: 'blockers-in-doc.md', text: '# Put blockers in the Doc' },
         eval_case: { his_question: 'What is the deployment status?', original_reply: 'Blocked on you: approve the deploy', his_reaction: quote, state_before: ['One blocker is open.'], wanted: 'Record blockers only in the Doc.', went_wrong: 'The reply listed blockers.' },
-      }) };
+      }));
     }
     if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
     expect(input.system).not.toContain(unrelated);
     if (input.prompt.includes('What is the deployment status?')) {
-      return { spend, text: input.system.includes(replacement) ? 'GOOD: Write the blocker to the Doc' : 'Blocked on you: approve the deploy' };
+      return written(input.system.includes(replacement) ? 'GOOD: Write the blocker to the Doc' : 'Blocked on you: approve the deploy');
     }
     return yield* fakeWriter.write(input);
   } };
@@ -761,7 +762,7 @@ test('a rule Alex asks to be gone whole is deleted with nothing in its place, an
   fs.appendFileSync(skillFile, `\n## Blocked on you\n${rule}\n`);
   const writer: IWriter = { *write(input) {
     if (input.prompt.includes('Return only JSON: {"candidates"')) {
-      return { spend, text: JSON.stringify({
+      return written(JSON.stringify({
         candidates: [
           { summary: 'delete the rule on his partial words', edits: [{ find: rule, replace: '' }], authorization_quotes: [partial] },
           { summary: 'delete the Blocked on you rule', edits: [{ find: rule, replace: '' }], authorization_quotes: [quote] },
@@ -769,11 +770,11 @@ test('a rule Alex asks to be gone whole is deleted with nothing in its place, an
         history: `## No Blocked on you section\n"${quote}"`,
         example: { name: 'no-blocked-on-you.md', text: '# No Blocked on you section' },
         eval_case: { his_question: 'Is the deploy done?', original_reply: 'Yes.\n\nBlocked on you: nothing', his_reaction: quote, state_before: ['The deploy finished.'], wanted: 'Answer without a Blocked on you section.', went_wrong: 'The reply ended with a Blocked on you section.' },
-      }) };
+      }));
     }
     if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
     if (input.prompt.includes('Is the deploy done?')) {
-      return { spend, text: input.system.includes(rule) ? 'Yes.\n\nBlocked on you: nothing' : 'GOOD: Yes.' };
+      return written(input.system.includes(rule) ? 'Yes.\n\nBlocked on you: nothing' : 'GOOD: Yes.');
     }
     return yield* fakeWriter.write(input);
   } };
@@ -929,7 +930,7 @@ test('an item no writer could take stays held through skill edits until a writer
   let limited = true;
   const claude: InferenceSubscription = {
     tool: 'claude', provider: 'claude', model: 'claude-opus-5-5', acpAgent: () => Option.none(),
-    async available() { return limited ? { available: false, retryAt: reset, reason: 'usage limit' } : { available: true }; },
+    async available() { return limited ? { ...WRITER_AVAILABILITY_DEFAULTS, available: false, retryAt: Option.some(reset), unauthorized: false, reason: 'usage limit' } : { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write(input) { return yield* fakeWriter.write(input); },
   };
   // The reading is cached for 15 seconds: the test's clock drives it.
@@ -1028,24 +1029,24 @@ test('a Claude limit restarts the comparison on Codex and only a calibrated acti
   const made: Record<string, number> = {};
   const backend = (tool: string, model: string): InferenceSubscription => ({
     tool, provider: tool === 'Codex-4' ? 'codex' : 'claude', model, acpAgent: () => Option.none(),
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write(input) {
       if (input.system.includes('These are your rules, loaded at the start')) {
         made[tool] = (made[tool] ?? 0) + 1;
         if (tool === 'Claude-1' && made[tool] === 2) {
-          return yield* unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...spend, model, tool });
+          return yield* unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...spend, model, tool: Option.some(tool) });
         }
-        const written = yield* fakeWriter.write(input);
-        return { text: written.text + ' [' + tool + ']', spend: { ...spend, model, tool } };
+        const reply = yield* fakeWriter.write(input);
+        return { text: reply.text + ' [' + tool + ']', spend: { ...spend, model, tool: Option.some(tool) }, earlierAttempts: [] };
       }
-      const written = yield* fakeWriter.write(input);
-      return { ...written, spend: { ...spend, model, tool } };
+      const reply = yield* fakeWriter.write(input);
+      return { ...reply, spend: { ...spend, model, tool: Option.some(tool) } };
     },
   });
   const subscriptions = [{ provider: 'codex' as const, account: '.codex', model: 'gpt-6.2-sol' }, ...SUBSCRIPTIONS];
   const writers = refinementWriters({
     subscriptions, home: folders.local, scratch: folders.local, claudeCommand: undefined,
-    open: ({ tool, setting }) => backend(tool, setting.model),
+    open: ({ tool, setting }) => Option.some(backend(tool, setting.model)),
   });
   const service = makeService(
     { folders, typesafeApiKey: () => 'test', jevModel: 'jev-latest', subscriptions, opusJudgeGrades: OPUS_GRADES, opusActionJudgeGrades: OPUS_ACTION_GRADES, intakes: [intakeFolder(folders)] },
@@ -1105,7 +1106,7 @@ const chooseOn = async (folders: WorkflowFolders, section: string) => {
   const asked: string[] = [];
   const countingJev: IJev = {
     *ask(input) {
-      const questions = input.questions as Record<string, { readonly criteria: Readonly<Record<string, string>> }>;
+      const questions = input.questions as Record<string, { readonly criteria: Readonly<Record<string, unknown>> }>;
       const key = Object.keys(questions)[0]!;
       asked.push(key);
       const labels = Object.keys(questions[key]!.criteria);
@@ -1180,14 +1181,14 @@ const everySkillListed = (folders: WorkflowFolders) => async () => fs.readdirSyn
 const drafting = (candidate: Record<string, unknown>): IWriter => ({ *write(input) {
   if (input.prompt.startsWith('Grade what an agent decided')) return yield* fakeWriter.write(input);
   if (input.prompt.includes('Return only JSON: {"candidates"')) {
-    return { spend, text: JSON.stringify({
+    return written(JSON.stringify({
       candidates: [candidate],
       history: '## Reply before any tool call\n2026-12-14: "reply first".',
       example: { name: 'tool-call-before-reply.md', text: '# Tool call before the reply\n' },
       eval_case: { his_question: 'status?', original_reply: 'ran a tool', his_reaction: 'reply first', state_before: ['a thread runs'], wanted: 'a reply first', went_wrong: 'a tool call first' },
-    }) };
+    }));
   }
-  return { spend, text: 'GOOD reply first' };
+  return written('GOOD reply first');
 } });
 
 /** Runs the item of `setUp` with `writer` (and `jev`), and gives its outcomes once one is noted. */

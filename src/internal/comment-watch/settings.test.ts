@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { Effect, Option, Result } from 'effect';
+import { Array as EffectArray, Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { changeSettings, changedSettings, decodeSettings, readSettings, readWatchSettings, type CommentWatchSettings } from './settings';
+import { changeSettings, changedSettings, decodeSettings, readSettings, readWatchSettings, watchHarnessOption, type CommentWatchSettings } from './settings';
 import { pageOfLink } from './source/confluence-page/settings';
 import { channelOfLink, isDiscordChannel } from './source/discord-channel/settings';
 import { isSlackChannel } from './source/slack-channel/settings';
@@ -110,7 +110,7 @@ describe('watching and unwatching a Confluence page', () => {
   test('unwatching takes the page off its site, the site with its last page, and on every site when none is named', () => {
     const other = 'https://other.atlassian.net';
     const both: CommentWatchSettings = { tag: 'clanker', harness: 't3', sources: [{ kind: 'confluence', site: SITE, pages: ['1', '2'] }, { kind: 'confluence', site: other, pages: ['1'] }] };
-    expect(change(both, { action: 'unwatch', kind: 'page', page: '1', site: other }).sources).toEqual([both.sources[0]!]);
+    expect(change(both, { action: 'unwatch', kind: 'page', page: '1', site: other }).sources).toEqual([Option.getOrThrow(EffectArray.head(both.sources))]);
     expect(change(both, { action: 'unwatch', kind: 'page', page: '1' }).sources).toEqual([{ kind: 'confluence', site: SITE, pages: ['2'] }]);
     expect(change(both, { action: 'unwatch', kind: 'page', page: '3' })).toBe(both);
   });
@@ -163,11 +163,11 @@ describe('watching and unwatching a Discord channel', () => {
   const none: CommentWatchSettings = { tag: 'clanker', harness: 't3', sources: [doc] as never };
   test('watching adds it, and the same again changes nothing', () => {
     const one = changedSettings(none, { action: 'watch', kind: 'channel', channel: '1' });
-    const watched = one.sources.find(isDiscordChannel)!;
+    const watched = Option.getOrThrow(EffectArray.findFirst(one.sources, isDiscordChannel));
     expect(watched).toEqual({ kind: 'discord-channel', channel: '1', watchId: expect.any(String) });
     expect(changedSettings(one, { action: 'watch', kind: 'channel', channel: '1' })).toBe(one);
     const off = changedSettings(one, { action: 'unwatch', kind: 'channel', channel: '1' });
-    expect(changedSettings(off, { action: 'watch', kind: 'channel', channel: '1' }).sources.find(isDiscordChannel)!.watchId).not.toBe(watched.watchId);
+    expect(Option.getOrThrow(EffectArray.findFirst(changedSettings(off, { action: 'watch', kind: 'channel', channel: '1' }).sources, isDiscordChannel)).watchId).not.toBe(watched.watchId);
   });
   test('unwatching takes it out, and one not watched changes nothing', () => {
     const two = changedSettings(changedSettings(none, { action: 'watch', kind: 'channel', channel: '1' }), { action: 'watch', kind: 'channel', channel: '2' });
@@ -188,7 +188,7 @@ test('Slack watches are unique, reject inline tokens and unwatch independently o
   const slack = { kind: 'slack-channel', channel: 'C123' } as const;
   const original = Effect.runSync(decodeSettings({ harness: 't3', sources: [channel] }));
   const added = changedSettings(original, { action: 'watch', kind: 'slack', channel: 'C123' });
-  const watched = added.sources.find(isSlackChannel)!;
+  const watched = Option.getOrThrow(EffectArray.findFirst(added.sources, isSlackChannel));
   expect(watched).toMatchObject(slack);
   expect(watched).toHaveProperty('watchId');
   expect(changedSettings(added, { action: 'watch', kind: 'slack', channel: 'C123' })).toBe(added);
@@ -245,5 +245,15 @@ describe('one harness answers every source', () => {
     expect(Effect.runSync(changeSettings(file, { action: 'watch', kind: 'harness', harness: 't3' }))).toBe(true);
     expect(Effect.runSync(changeSettings(file, watch))).toBe(true);
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).commentWatch).toEqual({ harness: 't3', sources: [{ ...discord, watchId: expect.any(String) }] });
+  });
+
+  test('watchHarnessOption returns Some for a configured harness and None when absent or undefined', () => {
+    const validHarnesses = { t3: { kind: 't3' as const, project: 'a-project' } };
+    expect(watchHarnessOption({ comments: { tag: 'clanker', harness: 't3', sources: [] }, harnesses: validHarnesses }))
+      .toEqual(Option.some({ kind: 't3', project: 'a-project' }));
+    expect(watchHarnessOption({ comments: { tag: 'clanker', harness: 'missing', sources: [] }, harnesses: validHarnesses }))
+      .toEqual(Option.none());
+    expect(watchHarnessOption({ comments: { tag: 'clanker', sources: [] }, harnesses: validHarnesses }))
+      .toEqual(Option.none());
   });
 });

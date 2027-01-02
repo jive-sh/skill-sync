@@ -1,5 +1,5 @@
 import { imageDraft, type ImagePlacement } from './images';
-import { Option, Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
 import { blockedRefusal, MAX_PROGRESS_SENTENCES, PROGRESS_REPORT_WITHIN_SECONDS, progressRefusal } from './progress';
 import { MODEL_LINE, replyRefusal, withStatedModel } from './protocol';
 
@@ -67,19 +67,31 @@ const completion = /^- Done in (https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/commit\
 
 const requestId = (source: WorkerSource, key: string) => `${source}-${key}-1`;
 
+const captureAt = (match: RegExpExecArray, index: number): Option.Option<string> =>
+  Option.flatMap(EffectArray.get(match, index), Option.fromUndefinedOr);
+
 // T3 encodes the MCP command in both IDs. Its command scope is opaque and differs from the parent thread ID.
-const matchesAssignment = (source: WorkerSource, key: string, task: Pick<typeof Report.Type['task'], 'taskId' | 'childNodeId' | 'childThreadId'>) => {
-  const match = /^node:(delegated-task:command%3Amcp%3A[^%:]+%3Adelegate-task%3A(.+))$/.exec(task.taskId);
-  return match !== null && match[2] === requestId(source, key) &&
-    task.childNodeId === task.taskId && task.childThreadId === 'thread:' + match[1];
+const matchesAssignment = (source: WorkerSource, key: string, task: Pick<typeof Report.Type['task'], 'taskId' | 'childNodeId' | 'childThreadId'>) =>
+  Option.exists(
+    Option.fromNullOr(/^node:(delegated-task:command%3Amcp%3A[^%:]+%3Adelegate-task%3A(.+))$/.exec(task.taskId)),
+    (match) => Option.contains(captureAt(match, 2), requestId(source, key)) &&
+      task.childNodeId === task.taskId &&
+      Option.exists(captureAt(match, 1), (suffix) => task.childThreadId === 'thread:' + suffix),
+  );
+
+/** Only runs whose IDs encode this child have a comparable ordinal. */
+export const runOrdinalOption = (thread: string, run: string): Option.Option<number> => {
+  const prefix = `run:thread:${encodeURIComponent(thread)}:ordinal:`;
+  if (!run.startsWith(prefix)) return Option.none();
+  const suffix = run.slice(prefix.length);
+  if (!/^[1-9]\d*$/.test(suffix)) return Option.none();
+  const ordinal = Number(suffix);
+  return Number.isSafeInteger(ordinal) ? Option.some(ordinal) : Option.none();
 };
 
 /** Only runs whose IDs encode this child have a comparable ordinal. */
-export const runOrdinal = (thread: string, run: string) => {
-  const prefix = `run:thread:${encodeURIComponent(thread)}:ordinal:`;
-  const ordinal = run.startsWith(prefix) && /^[1-9]\d*$/.test(run.slice(prefix.length)) ? Number(run.slice(prefix.length)) : NaN;
-  return Number.isSafeInteger(ordinal) ? ordinal : NaN;
-};
+export const runOrdinal = (thread: string, run: string): number =>
+  Option.getOrElse(runOrdinalOption(thread, run), () => NaN);
 
 /**
  * A task can finish before the parent reports its Claim. Accept that result only for the exact delegation this approval
@@ -89,14 +101,22 @@ export const confirmsAssignment = ({ source, key, report, recovery }: {
   readonly source: WorkerSource; readonly key: string; readonly report: WorkerReport; readonly recovery?: string | null;
 }) => {
   const { worker, firstRun } = report;
-  if (worker.state !== 'completed' || !(runOrdinal(worker.thread, worker.run) >= runOrdinal(worker.thread, firstRun))) return false;
+  const inOrder = Option.exists(
+    Option.zipWith(runOrdinalOption(worker.thread, worker.run), runOrdinalOption(worker.thread, firstRun), (current, first) => current >= first),
+    Boolean,
+  );
+  if (worker.state !== 'completed' || !inOrder) return false;
   if (worker.attempt === 1) {
     return matchesAssignment(source, key, { taskId: worker.task, childNodeId: worker.node, childThreadId: worker.thread });
   }
   // A recovery targets the existing child. The store checks the previous attempt's failure, owner and thread. Its
   // thread-send operation must match exactly, even for a later correction of that attempt's result.
-  const command = /^node:delegated-task:command%3Amcp%3A[^%:]+%3Athread-send%3A(.+)$/.exec(worker.task);
-  return !!recovery && command?.[1] === recovery &&
+  const maybeRecovery = Option.filter(Option.fromNullishOr(recovery), (value) => value !== '');
+  const maybeCommand = Option.flatMap(
+    Option.fromNullOr(/^node:delegated-task:command%3Amcp%3A[^%:]+%3Athread-send%3A(.+)$/.exec(worker.task)),
+    (match) => captureAt(match, 1),
+  );
+  return Option.isSome(maybeRecovery) && Option.contains(maybeCommand, maybeRecovery.value) &&
     (worker.node === worker.task || worker.node === worker.thread.replace(/^thread:/, 'node:'));
 };
 
@@ -108,15 +128,23 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   if (input.source === 'slack' && attempt === 1 && !matchesAssignment(input.source, input.key, task)) {
     return { refused: 'the T3 task does not match this Slack approval’s clientRequestId' };
   }
+  const maybePendingApproval = Option.fromNullOr(task.pendingApproval);
+  const maybeLatestTerminalRunId = Option.fromNullOr(task.latestTerminalRunId);
+  const maybeLatestTerminalStatus = Option.fromNullishOr(task.latestTerminalStatus);
+  const hasExplicitNullTerminalStatus = Option.exists(
+    Option.fromUndefinedOr(task.latestTerminalStatus),
+    (terminalStatus) => Option.isNone(Option.fromNullOr(terminalStatus)),
+  );
+  const maybeActiveRunId = Option.fromNullOr(thread.activeRunId);
   // A launch receipt describes the instant before work began. Only the fresh thread can establish a running Claim.
   const switched = thread.providerInstanceId !== task.providerInstanceId;
   if ((task.status === 'starting' || switched) && (input.source !== 'discord' || attempt !== 1 ||
-      !matchesAssignment(input.source, input.key, task) || runOrdinal(thread.threadId, task.childRunId) !== 1 ||
-      thread.parentThreadId === thread.threadId || task.hasPendingQuestion || task.pendingApproval !== null || thread.archived)) {
+      !matchesAssignment(input.source, input.key, task) || !Option.contains(runOrdinalOption(thread.threadId, task.childRunId), 1) ||
+      thread.parentThreadId === thread.threadId || task.hasPendingQuestion || Option.isSome(maybePendingApproval) || thread.archived)) {
     return { refused: 'the task does not confirm this Discord assignment' };
   }
   if (task.status === 'starting' && (task.workState !== 'working' || task.hasPendingChildRuns ||
-      task.latestTerminalRunId !== null || task.latestTerminalStatus !== null || thread.settled ||
+      Option.isSome(maybeLatestTerminalRunId) || !hasExplicitNullTerminalStatus || thread.settled ||
       thread.pendingRequestCount !== 0 || thread.status !== 'running' || switched)) {
     return { refused: 'the launch receipt needs its active running child before a Claim' };
   }
@@ -126,28 +154,47 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   // in its thread: while it runs it is the thread's active and latest run, a pending child run of a task that still shows its
   // first run's end, and once it ends it is the task's latest terminal run. Before any of these, a report is of the first
   // run, the one its Claim names.
-  const followUp = terminal && task.hasPendingChildRuns && thread.activeRunId !== null && thread.activeRunId === thread.latestRunId &&
-    thread.activeRunId !== task.childRunId ? thread.activeRunId : null;
-  const run = followUp !== null ? followUp : terminal && task.latestTerminalRunId !== null ? task.latestTerminalRunId : task.childRunId;
+  const maybeFollowUp = Option.filter(
+    maybeActiveRunId,
+    (activeRunId) => terminal && task.hasPendingChildRuns && activeRunId === thread.latestRunId && activeRunId !== task.childRunId,
+  );
+  const run = Option.getOrElse(
+    Option.orElse(maybeFollowUp, () => (terminal ? maybeLatestTerminalRunId : Option.none())),
+    () => task.childRunId,
+  );
   // The reported run's own status, which for a later run is not the task's.
-  const status = followUp !== null ? thread.status
-    : run !== task.childRunId && task.latestTerminalStatus !== undefined && task.latestTerminalStatus !== null ? task.latestTerminalStatus : taskStatus;
+  const status = Option.match(maybeFollowUp, {
+    onSome: () => thread.status,
+    onNone: () => (run !== task.childRunId ? Option.getOrElse(maybeLatestTerminalStatus, () => taskStatus) : taskStatus),
+  });
   const ended = ENDED.includes(status);
   // What task_status confirms of that run: an ended run is its latest terminal run, with that status, and a run going on is
   // either the task's own still working, or a later one.
-  const confirmed = followUp !== null || (terminal ? task.latestTerminalRunId !== null && task.latestTerminalStatus === status : task.workState !== 'result_available');
-  if (!confirmed && (input.source === 'slack' || thread.settled || verified !== undefined || blocked !== undefined)) return { refused: 'the task does not confirm this worker run' };
+  const confirmed = Option.isSome(maybeFollowUp) || (terminal
+    ? Option.isSome(maybeLatestTerminalRunId) && Option.contains(maybeLatestTerminalStatus, status)
+    : task.workState !== 'result_available');
+  const maybeVerified = Option.fromUndefinedOr(verified);
+  const maybeProgress = Option.fromUndefinedOr(progress);
+  const maybeBlocked = Option.fromUndefinedOr(blocked);
+  if (!confirmed && (input.source === 'slack' || thread.settled || Option.isSome(maybeVerified) || Option.isSome(maybeBlocked))) {
+    return { refused: 'the task does not confirm this worker run' };
+  }
+  const activeRunMatches = ended ? Option.isNone(maybeActiveRunId) : Option.contains(maybeActiveRunId, run);
   if (thread.projectId !== input.project || thread.threadId !== task.childThreadId ||
-      thread.latestRunId !== run || thread.status !== status || thread.activeRunId !== (ended ? null : run)) return { refused: 'the task and current T3 worker run do not match' };
+      thread.latestRunId !== run || thread.status !== status || !activeRunMatches) {
+    return { refused: 'the task and current T3 worker run do not match' };
+  }
   // A resumed child can change providers. The original task keeps its provider and must corroborate the newer run.
   if (switched) {
-    const current = runOrdinal(thread.threadId, run);
-    const last = task.latestTerminalRunId === null ? NaN : runOrdinal(thread.threadId, task.latestTerminalRunId);
-    const corroborated = followUp !== null
-      ? AT_WORK.includes(status) && !thread.settled && last < current && (last !== 1 || task.latestTerminalStatus === task.status)
-      : ended && !task.hasPendingChildRuns && last === current;
-    if (task.status !== 'completed' || task.workState !== 'result_available' || !confirmed || !(current > 1) ||
-        !task.latestTerminalStatus || !ENDED.includes(task.latestTerminalStatus) || !corroborated) {
+    const maybeCurrent = runOrdinalOption(thread.threadId, run);
+    const maybeLast = Option.flatMap(maybeLatestTerminalRunId, (id) => runOrdinalOption(thread.threadId, id));
+    const corroborated = Option.isSome(maybeFollowUp)
+      ? AT_WORK.includes(status) && !thread.settled &&
+        Option.exists(Option.zipWith(maybeLast, maybeCurrent, (last, current) => last < current && (last !== 1 || Option.contains(maybeLatestTerminalStatus, task.status))), Boolean)
+      : ended && !task.hasPendingChildRuns &&
+        Option.exists(Option.zipWith(maybeLast, maybeCurrent, (last, current) => last === current), Boolean);
+    if (task.status !== 'completed' || task.workState !== 'result_available' || !confirmed || !Option.exists(maybeCurrent, (current) => current > 1) ||
+        !Option.exists(maybeLatestTerminalStatus, (terminalStatus) => ENDED.includes(terminalStatus)) || !corroborated) {
       return { refused: 'the original task does not confirm a later run in this child' };
     }
   }
@@ -155,8 +202,8 @@ export const workerReport = (input: { readonly text: string; readonly project: s
   // A pending request, another run, or archival still prevents a Blocked or verified report.
   const settledWithoutResult = thread.settled && !(terminal && confirmed && status === 'completed');
   // A later run is itself the task's pending child run, and the task, ended, shows no question or approval of the child's.
-  const waiting = followUp !== null ? thread.pendingRequestCount !== 0 || thread.archived || thread.settled
-    : task.hasPendingQuestion || task.pendingApproval !== null || thread.pendingRequestCount !== 0 ||
+  const waiting = Option.isSome(maybeFollowUp) ? thread.pendingRequestCount !== 0 || thread.archived || thread.settled
+    : task.hasPendingQuestion || Option.isSome(maybePendingApproval) || thread.pendingRequestCount !== 0 ||
       task.hasPendingChildRuns || task.workState === 'waiting_for_children' || thread.archived || settledWithoutResult ||
       (terminal && task.workState !== 'result_available');
   const worker: Worker = {
@@ -165,47 +212,72 @@ export const workerReport = (input: { readonly text: string; readonly project: s
     state: status === 'cancelled' || status === 'interrupted' ? status : waiting ? 'waiting' : status,
   };
   const firstRun = task.childRunId;
-  if ([progress, blocked, verified].filter((field) => field !== undefined).length > 1) {
+  if ([maybeProgress, maybeBlocked, maybeVerified].filter(Option.isSome).length > 1) {
     return { refused: 'a report gives one of "progress", "blocked" and "verified" at most' };
   }
-  if (blocked !== undefined) {
+  if (Option.isSome(maybeBlocked)) {
     // A Blocked report ends the worker's turn: it comes once the child's run has ended, and is no Done.
     if (worker.state !== 'completed') return { refused: `the worker is ${worker.state}: a Blocked report ends its turn, so send it with the task's state once that turn has ended` };
-    const { words, maybeModel } = withStatedModel(blocked.trim());
-    const why = blockedRefusal(words);
-    if (why !== null) return { refused: why };
+    const { words, maybeModel } = withStatedModel(maybeBlocked.value.trim());
+    const maybeWhy = Option.fromNullOr(blockedRefusal(words));
+    if (Option.isSome(maybeWhy)) return { refused: maybeWhy.value };
     if (words.length > MAX_REPORTED_POST_LENGTH) return { refused: `a Blocked report holds at most ${MAX_REPORTED_POST_LENGTH} characters, and this one holds ${words.length}` };
     return { worker, firstRun, blocked: words, statedModel: maybeModel };
   }
-  if (progress !== undefined) {
+  if (Option.isSome(maybeProgress)) {
     if (!AT_WORK.includes(worker.state)) return { refused: `the worker is ${worker.state}: report that without "progress"` };
-    const { words, maybeModel } = withStatedModel(progress.trim());
-    const why = progressRefusal(words);
-    if (why !== null) return { refused: why };
+    const { words, maybeModel } = withStatedModel(maybeProgress.value.trim());
+    const maybeWhy = Option.fromNullOr(progressRefusal(words));
+    if (Option.isSome(maybeWhy)) return { refused: maybeWhy.value };
     if (words.length > MAX_REPORTED_POST_LENGTH) return { refused: `a check-in holds at most ${MAX_REPORTED_POST_LENGTH} characters, and this one holds ${words.length}` };
     return { worker, firstRun, progress: words, statedModel: maybeModel };
   }
-  if (verified === undefined) {
+  if (Option.isNone(maybeVerified)) {
     const { threadTitle } = decoded.value;
     return worker.state === 'running' && typeof threadTitle === 'string' ? { worker, firstRun, threadTitle } : { worker, firstRun };
   }
-  const draft = typeof verified === 'string' ? undefined : imageDraft(verified);
-  if (draft && 'refused' in draft) return { refused: draft.refused };
-  if (draft?.threadTitle !== undefined) return { refused: 'Only a running Claim can suggest a thread title.' };
-  const { words, maybeModel } = withStatedModel(typeof verified === 'string' ? verified.trim() : draft!.text);
-  const match = completion.exec(words);
-  if (worker.state !== 'completed' || match === null || URL.parse(match[2]!) === null || URL.parse(match[2]!)?.pathname === '/' || match[2]!.startsWith(match[1]!) || words.length > MAX_REPORTED_POST_LENGTH) {
+  const verifiedValue = maybeVerified.value;
+  const maybeDraft = typeof verifiedValue === 'string' ? Option.none() : Option.some(imageDraft(verifiedValue));
+  if (Option.isSome(maybeDraft)) {
+    if ('refused' in maybeDraft.value) return { refused: maybeDraft.value.refused };
+    if (Option.isSome(Option.fromUndefinedOr(maybeDraft.value.threadTitle))) return { refused: 'Only a running Claim can suggest a thread title.' };
+  }
+  const rawWords = Option.match(maybeDraft, {
+    onNone: () => (typeof verifiedValue === 'string' ? verifiedValue.trim() : ''),
+    onSome: (draft) => ('refused' in draft ? '' : draft.text),
+  });
+  const { words, maybeModel } = withStatedModel(rawWords);
+  const maybeCompletion = Option.flatMap(
+    Option.fromNullOr(completion.exec(words)),
+    (match) => Option.zipWith(captureAt(match, 1), captureAt(match, 2), (commit, evidence) => ({ commit, evidence })),
+  );
+  const validCompletion = Option.filter(
+    maybeCompletion,
+    ({ commit, evidence }) => Option.exists(Option.fromNullOr(URL.parse(evidence)), (parsed) => parsed.pathname !== '/') && !evidence.startsWith(commit),
+  );
+  if (worker.state !== 'completed' || Option.isNone(validCompletion) || words.length > MAX_REPORTED_POST_LENGTH) {
     return { refused: 'verified completion requires a finished task, a full commit link and a separate passing check formatted as "- The [checks](https://…) passed."' };
   }
-  const why = replyRefusal(words);
-  if (why !== null) return { refused: why };
-  return { worker, firstRun, verified: { words, ...(draft ? { images: draft.images } : {}), commit: match[1]!, evidence: match[2]! }, statedModel: maybeModel };
+  const maybeWhy = Option.fromNullOr(replyRefusal(words));
+  if (Option.isSome(maybeWhy)) return { refused: maybeWhy.value };
+  const maybeImages = Option.flatMap(maybeDraft, (draft) => ('refused' in draft ? Option.none() : Option.some(draft.images)));
+  return {
+    worker, firstRun,
+    verified: {
+      words,
+      ...Option.match(maybeImages, { onNone: () => ({}), onSome: (images) => ({ images }) }),
+      commit: validCompletion.value.commit,
+      evidence: validCompletion.value.evidence,
+    },
+    statedModel: maybeModel,
+  };
 };
 
 export const recoveryMessage = (input: { readonly key: string; readonly url: string; readonly worker: Worker; readonly delivery: string; readonly reminder?: string }) => {
   const { key, url, worker, delivery } = input;
+  const request = Option.getOrElse(Option.fromUndefinedOr(input.reminder), () => delivery);
   return [
-    `Forward this recovery to the owning topical thread ${worker.owner} using t3_thread_send mode auto with clientRequestId ${input.reminder ?? delivery}-owner. Only that parent may inspect task_status for ${worker.task}.`,
+    `Forward this recovery to the owning topical thread ${worker.owner} using t3_thread_send mode auto with clientRequestId ${request}-owner. Only that parent may inspect task_status for ${worker.task}.`,
     `Resume only the approved work at ${url}. Check task_status and t3_thread_read on ${worker.thread} first. Run ${worker.run} must still be the latest failed run, with no active run, pending request, queued work, cancellation or later attempt. Never interrupt live work. If uncertain, stop.`,
     `Use t3_thread_send on that same child thread in queue mode with clientRequestId ${delivery}. Reconcile partial changes and CI before continuing. Reuse the returned taskId on retries. Do not repeat the start message.`,
     reportInstructions(worker.attempt + 1),

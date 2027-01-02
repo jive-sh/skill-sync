@@ -3,8 +3,9 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Option } from "effect";
 import type { AccountLimits, AccountUsage, LocalUse } from "../wire";
-import { PERIOD_DAYS, linesFromEnd, type AccountContext, type AccountReading, type AgentTool } from "./agent-tool";
+import { PERIOD_DAYS, linesFromEnd, parseJson, windowName, type AccountContext, type AccountReading, type AgentTool } from "./agent-tool";
 import {
   claude, claudeStatePath, estimateSpend, isBedrockModelId, latestSessionCost, parseAuthStatus, parseClaudeState, parseResetTime,
   parseUsageOutput, settingsUseBedrock, type SessionCost,
@@ -829,4 +830,54 @@ test("a command last seen running is found from where it was remembered, once it
     { env: { PATH: "/usr/bin:/bin", SHELL: "/usr/bin/false", HOME: root }, encoding: "utf-8" });
   rmSync(root, { recursive: true, force: true });
   expect(run.stdout.trim()).toBe(tool);
+});
+
+test("windowName and parseJson handle null, day/minute durations, and invalid JSON", () => {
+  expect(windowName(null)).toBe("limit");
+  expect(windowName(300)).toBe("5-hour");
+  expect(windowName(24 * 60)).toBe("daily");
+  expect(windowName(7 * 24 * 60)).toBe("weekly");
+  expect(windowName(2 * 24 * 60)).toBe("2-day");
+  expect(windowName(45)).toBe("45-minute");
+  expect(Option.getOrUndefined(parseJson('{"ok":true}'))).toEqual({ ok: true });
+  expect(Option.isNone(parseJson("{bad"))).toBe(true);
+});
+
+test("Claude, Codex, and Grok parsers handle non-object state, monthly/daily windows, and invalid timestamps", () => {
+  expect(parseClaudeState("null")).toEqual({ identity: null, limits: { state: "none", reason: "no usage recorded" } });
+  const badReset = claudeCache();
+  badReset.utilization.five_hour = claudeWindow(10, "not-a-timestamp");
+  const badResetReading = parseClaudeState(claudeState(badReset)).limits;
+  expect(badResetReading.state === "unknown" && badResetReading.reason).toContain("five_hour.resets_at is not a time");
+
+  expect(parseAuthStatus(JSON.stringify({ loggedIn: true, apiProvider: "bedrock" }))).toEqual({
+    kind: "noPlan", identity: null, reason: "signed in with bedrock: no plan limits",
+  });
+  expect(parseAuthStatus(JSON.stringify({ loggedIn: true }))).toEqual({
+    kind: "noPlan", identity: null, reason: "signed in with an API key: no plan limits",
+  });
+
+  expect(parseUsageOutput("Current day: 5% used\nCurrent month (all models): 10% used\n", USAGE_NOW)).toEqual({
+    state: "reading",
+    asOf: USAGE_NOW,
+    source: "account",
+    windows: [
+      { name: "daily", minutes: 1440, usedPercent: 5, resetsAt: null },
+      { name: "monthly", minutes: null, usedPercent: 10, resetsAt: null },
+    ],
+  });
+
+  const noInfoLine = JSON.stringify({
+    timestamp: "2026-09-05T19:40:38.460Z",
+    type: "event_msg",
+    payload: { type: "token_count", info: null, rate_limits: codexLimits },
+  });
+  expect(parseCodexLine(noInfoLine)).toEqual({ limits: codexReading, tokens: undefined });
+  expect(parseCodexLine(codexLine(codexLimits, "not-a-time"))?.limits?.state).toBe("unknown");
+
+  const badGrokPeriod = parseBillingAnswer({
+    id: 2,
+    result: { config: { creditUsagePercent: 10, currentPeriod: { start: "bad", end: "2026-11-08T00:00:00Z" } } },
+  }, USAGE_NOW);
+  expect(badGrokPeriod.state === "unknown" && badGrokPeriod.reason).toContain("not a time");
 });

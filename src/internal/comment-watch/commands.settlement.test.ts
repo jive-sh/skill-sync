@@ -3,9 +3,12 @@
  * shared rules each source reads its posts by (`protocol.ts`, `verdicts.ts`, `settlement.ts`).
  */
 import { expect, test } from 'bun:test';
-import { Option } from 'effect';
+import { Array as EffectArray, Option } from 'effect';
 import { commandOf, isDone, isOrder, openingOf } from './protocol';
-import { readSettlement, resolveSignalKey, settleSignals, type SettleFacts } from './settlement';
+import { targetKey } from './key';
+import { created, ordinaryRequest } from './notice';
+import { projectOf, projectOfOption } from './routing';
+import { latestDone, readSettlement, resolveSignalKey, settleSignals, type SettleFacts } from './settlement';
 import { readConversation, verdictOfText, type Role, type Said } from './verdicts';
 
 const TAG = 'clanker';
@@ -38,7 +41,7 @@ test.each([
   { name: 'in code', text: '`clanker COMPLETE`' },
   { name: "in an agent's post", text: '🤖: clanker APPROVED' },
 ])('a post is no command with the words $name', ({ text }) => {
-  expect(commandOf({ text, tag: TAG })).toBeNull();
+  expect(Option.fromNullOr(commandOf({ text, tag: TAG }))).toEqual(Option.none());
 });
 
 test('a command is for the agent with no @, so a place that needs a tag reads it', () => {
@@ -48,7 +51,7 @@ test('a command is for the agent with no @, so a place that needs a tag reads it
 
 test('APPROVED is a verdict like a 👍, on the plan above it; COMPLETE is never a comment', () => {
   expect(verdictOfText({ text: 'Clanker APPROVED', tag: TAG })).toBe('approved');
-  expect(verdictOfText({ text: 'clanker approved', tag: TAG })).toBeNull();
+  expect(Option.fromNullOr(verdictOfText({ text: 'clanker approved', tag: TAG }))).toEqual(Option.none());
   expect(readConversation({ tag: TAG, posts: [person({ post: 'asked', text: 'rename it' }), agent({ post: 'plan', text: PLAN }), person({ post: 'yes', text: '@CLANKER APPROVED' })] }))
     .toEqual([{ kind: 'comment', post: 'asked', pendingPlan: Option.none() }, { kind: 'reply verdict', verdict: 'approved', post: 'yes', plan: 'plan' }]);
   expect(readConversation({ tag: TAG, posts: [agent({ post: 'done', text: DONE }), person({ post: 'complete', text: 'clanker COMPLETE' })] })).toEqual([]);
@@ -60,34 +63,34 @@ test("the agent's Done is its post starting \"- Done in\", after any opening lin
   expect(isDone('- Done in https://github.com/o/r/commit/0123. Renamed.')).toBe(false);
   expect(isDone('🤖: - It is done.')).toBe(false);
   expect(openingOf('🤖: https://example.invalid/1 - an answer')).toBe('https://example.invalid/1');
-  expect(openingOf('🤖: - an answer')).toBeNull();
+  expect(Option.fromNullOr(openingOf('🤖: - an answer'))).toEqual(Option.none());
 });
 
 const ASKED = person({ post: 'asked', text: 'rename it' });
 const noChecks = Option.none<{ readonly emoji: string; readonly original: ReadonlyArray<string>; readonly done: ReadonlyArray<string> }>();
-const checks = (input: { readonly original?: ReadonlyArray<string>; readonly done?: ReadonlyArray<string> }) =>
-  Option.some({ emoji: '✅', original: input.original ?? [], done: input.done ?? [] });
-const facts = (input: { readonly posts: ReadonlyArray<Said<string>>; readonly checks?: SettleFacts<string>['checks']; readonly resolved?: boolean }): SettleFacts<string> =>
-  ({ posts: input.posts, tag: TAG, original: input.posts[0]!.post, checks: input.checks ?? noChecks, resolved: input.resolved ?? false });
+const checks = ({ original = [], done = [] }: { readonly original?: ReadonlyArray<string>; readonly done?: ReadonlyArray<string> }) =>
+  Option.some({ emoji: '✅', original, done });
+const facts = ({ posts, checks: givenChecks = noChecks, resolved = false }: { readonly posts: ReadonlyArray<Said<string>>; readonly checks?: SettleFacts<string>['checks']; readonly resolved?: boolean }): SettleFacts<string> =>
+  ({ posts, tag: TAG, original: Option.getOrThrow(EffectArray.head(posts)).post, checks: givenChecks, resolved });
 /** What settles a discussion, as `[post, person]`, oldest first. */
-const settledBy = (given: ReturnType<typeof readSettlement<string>>) => given.map((g) => [g.post, Option.getOrNull(g.person)] as const);
+const settledBy = (given: ReturnType<typeof readSettlement<string>>) => given.map((g) => [g.post, g.person] as const);
 
-test.each<{ readonly name: string; readonly facts: SettleFacts<string>; readonly settledBy: ReadonlyArray<readonly [string, string | null]> }>([
+test.each<{ readonly name: string; readonly facts: SettleFacts<string>; readonly settledBy: ReadonlyArray<readonly [string, Option.Option<string>]> }>([
   { name: 'nothing settles a discussion with no signal in it', facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE })], checks: checks({}) }), settledBy: [] },
   {
     name: 'a COMPLETE settles it with no Done yet',
     facts: facts({ posts: [ASKED, agent({ post: 'plan', text: PLAN }), person({ post: 'complete', text: 'clanker COMPLETE' })] }),
-    settledBy: [['complete', null]],
+    settledBy: [['complete', Option.none()]],
   },
   {
     name: 'a COMPLETE before the latest Done still settles it',
     facts: facts({ posts: [ASKED, agent({ post: 'first', text: DONE }), person({ post: 'complete', text: 'Clanker COMPLETE' }), agent({ post: 'done', text: DONE })] }),
-    settledBy: [['complete', null]],
+    settledBy: [['complete', Option.none()]],
   },
   {
     name: 'a pending plan or an unanswered comment holds no COMPLETE back',
     facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE }), person({ post: 'more', text: 'and the date?' }), agent({ post: 'plan', text: PLAN }), person({ post: 'complete', text: '@clanker COMPLETE' })] }),
-    settledBy: [['complete', null]],
+    settledBy: [['complete', Option.none()]],
   },
   {
     name: "someone the place doesn't count as a person gives no command",
@@ -97,12 +100,12 @@ test.each<{ readonly name: string; readonly facts: SettleFacts<string>; readonly
   {
     name: 'a ✅ on the first post settles it with no Done, whoever left it and whenever',
     facts: facts({ posts: [ASKED, agent({ post: 'plan', text: PLAN })], checks: checks({ original: ['sam', 'kim', 'sam'] }) }),
-    settledBy: [['asked', 'sam'], ['asked', 'kim']],
+    settledBy: [['asked', Option.some('sam')], ['asked', Option.some('kim')]],
   },
   {
     name: "a ✅ on the agent's latest Done settles it",
     facts: facts({ posts: [ASKED, agent({ post: 'first', text: DONE }), agent({ post: 'done', text: DONE })], checks: checks({ done: ['sam'] }) }),
-    settledBy: [['done', 'sam']],
+    settledBy: [['done', Option.some('sam')]],
   },
   {
     name: 'a ✅ on the Done counts as nothing where there is no Done',
@@ -112,7 +115,7 @@ test.each<{ readonly name: string; readonly facts: SettleFacts<string>; readonly
   {
     name: 'every signal counts, the first post before the Done before COMPLETE',
     facts: facts({ posts: [ASKED, agent({ post: 'done', text: DONE }), person({ post: 'complete', text: 'clanker COMPLETE' })], checks: checks({ original: ['kim'], done: ['sam'] }) }),
-    settledBy: [['asked', 'kim'], ['done', 'sam'], ['complete', null]],
+    settledBy: [['asked', Option.some('kim')], ['done', Option.some('sam')], ['complete', Option.none()]],
   },
   {
     name: 'a place that counts no reactions settles on COMPLETE alone',
@@ -160,6 +163,32 @@ test("a resolve is one signal per discussion, the same on every read, and the di
   const again = signalsOf({ posts: [ASKED, agent({ post: 'later', text: DONE })], resolved: true });
   expect(again.map((s) => s.key)).toEqual(first.map((s) => s.key));
   expect(first.map((s) => s.key)).toEqual([resolveSignalKey({ source: 'google-doc:doc', discussion: 'comment' })]);
-  expect(first[0]!.key).not.toBe(resolveSignalKey({ source: 'google-doc:doc', discussion: 'another comment' }));
+  expect(Option.getOrThrow(EffectArray.head(first)).key).not.toBe(resolveSignalKey({ source: 'google-doc:doc', discussion: 'another comment' }));
+});
+
+test('latestDone returns the last agent Done as an Option', () => {
+  expect(Option.isNone(latestDone([ASKED, person({ post: 'fake', text: DONE })]))).toBe(true);
+  expect(latestDone([ASKED, agent({ post: 'first', text: DONE }), agent({ post: 'second', text: DONE })])).toEqual(Option.some('second'));
+});
+
+test('ordinaryRequest and created validate commands, verdicts, and ISO timestamps', () => {
+  expect(ordinaryRequest({ text: 'please rename it', tag: TAG })).toBe(true);
+  expect(ordinaryRequest({ text: 'clanker APPROVED', tag: TAG })).toBe(false);
+  expect(ordinaryRequest({ text: 'clanker COMPLETE', tag: TAG })).toBe(false);
+  expect(created('2026-01-02T03:04:05Z')).toBe(Date.parse('2026-01-02T03:04:05Z') / 1000);
+  expect(Number.isNaN(created(Option.getOrNull(Option.none())))).toBe(true);
+  expect(Number.isNaN(created(Option.getOrUndefined(Option.none())))).toBe(true);
+  expect(Number.isNaN(created('not-a-timestamp'))).toBe(true);
+});
+
+test('projectOfOption and targetKey preserve project fallback and partition precedence', () => {
+  expect(projectOfOption({ target: { kind: 'project', id: 'own' }, project: 'fallback' })).toEqual(Option.some('own'));
+  expect(projectOfOption({ target: { kind: 'project' }, project: 'fallback' })).toEqual(Option.some('fallback'));
+  expect(projectOfOption({ target: { kind: 'pull request', url: 'https://example.invalid/pr/1' }, project: 'fallback' })).toEqual(Option.some('fallback'));
+  expect(Option.isNone(projectOfOption({ target: { kind: 'project' }, project: Option.getOrUndefined(Option.none()) }))).toBe(true);
+  expect(Option.fromUndefinedOr(projectOf({ target: { kind: 'project' }, project: Option.getOrUndefined(Option.none()) }))).toEqual(Option.none());
+  expect(targetKey({ kind: 'project' })).toBe(targetKey({ kind: 'project', id: '' }));
+  expect(targetKey({ kind: 'project', id: 'p', partition: '' })).toBe(targetKey({ kind: 'project', id: 'p' }));
+  expect(targetKey({ kind: 'project', id: 'p', partition: 'part' })).not.toBe(targetKey({ kind: 'project', id: 'p' }));
 });
 

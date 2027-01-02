@@ -204,7 +204,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     await active.prs.turn();
     const result = await Effect.runPromise(Effect.gen(() => active.watch.store.post({ id: pending[0]!, now })));
     expect(result.event).toMatchObject({ source: 'slack', kind: 'plan approved' });
-    expect(await Effect.runPromise(Effect.gen(() => active.watch.store.dispatch.assignmentFor(result.event.key)))).toBe('slack:reviewer');
+    expect(await Effect.runPromise(Effect.gen(() => active.watch.store.dispatch.assignmentFor(result.event.key)))).toEqual(Option.some('slack:reviewer'));
     await active.turn();
     await active.post();
     await active.turn();

@@ -1,5 +1,5 @@
 /** A GOOGLE DOC IN THE SETTINGS: which of its tabs are watched, and the Google sign-in it is read as. */
-import { Schema } from 'effect';
+import { Array as EffectArray, Option, Schema } from 'effect';
 import type { CommentWatchSettings, SourceSettings } from '../../settings';
 
 const Name = Schema.NonEmptyString;
@@ -35,15 +35,27 @@ export const isGoogleDoc = (s: SourceSettings): s is GoogleDocSettings => s.kind
 
 const googleSignInOf = (account: GoogleSignIn): GoogleSignIn => {
   const credentials = 'googleAccount' in account ? { googleAccount: account.googleAccount } : { tokenCommand: account.tokenCommand };
-  return account.quotaProject === undefined ? credentials : { ...credentials, quotaProject: account.quotaProject };
+  return Option.match(Option.fromUndefinedOr(account.quotaProject), {
+    onNone: () => credentials,
+    onSome: (quotaProject) => ({ ...credentials, quotaProject }),
+  });
 };
 
 /** Use the named Doc's sign-in for its check, otherwise the machine default or the sole sign-in already in use. */
-export const googleSignIn = (settings: CommentWatchSettings, document?: string): GoogleSignIn | undefined => {
-  const existing = settings.sources.filter(isGoogleDoc).find((s) => s.document === document);
-  if (existing !== undefined) return googleSignInOf(existing);
-  if (settings.google !== undefined) return settings.google;
-  const accounts = settings.sources.filter(isGoogleDoc).map(googleSignInOf);
-  const [first] = accounts;
-  return first !== undefined && accounts.every((account) => JSON.stringify(account) === JSON.stringify(first)) ? first : undefined;
+export const googleSignInOption = (settings: CommentWatchSettings, document?: string): Option.Option<GoogleSignIn> => {
+  const googleDocs = settings.sources.filter(isGoogleDoc);
+  const maybeExisting = Option.flatMap(Option.fromUndefinedOr(document), (docId) =>
+    EffectArray.findFirst(googleDocs, (s) => s.document === docId).pipe(Option.map(googleSignInOf)),
+  );
+  if (Option.isSome(maybeExisting)) return maybeExisting;
+  const maybeDefault = Option.fromUndefinedOr(settings.google);
+  if (Option.isSome(maybeDefault)) return maybeDefault;
+  const accounts = googleDocs.map(googleSignInOf);
+  return EffectArray.head(accounts).pipe(
+    Option.filter((first) => accounts.every((account) => JSON.stringify(account) === JSON.stringify(first))),
+  );
 };
+
+/** Use the named Doc's sign-in for its check, otherwise the machine default or the sole sign-in already in use. */
+export const googleSignIn = (settings: CommentWatchSettings, document?: string) =>
+  Option.getOrUndefined(googleSignInOption(settings, document));

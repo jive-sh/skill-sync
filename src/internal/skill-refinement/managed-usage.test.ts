@@ -4,7 +4,7 @@ import { refinementVersion, skillRefinement } from 'skill-sync-managed-runtime';
 import { accountReading, ACCOUNT_READ_MS } from '../agents';
 import type { AccountReading, AgentTool } from '../agents/agent-tool';
 import { claude } from '../agents/claude';
-import type { UsageObservation, WriterAvailability } from '../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, type UsageObservation, type WriterAvailability } from '../writer/interface';
 import { accountAvailability } from '../writer/selection';
 import { ManagedUsageReports } from './managed-usage';
 import { decodeProxiedFunction, PROXY_DEPLOYMENT_URL } from './managed-worker-credentials';
@@ -20,7 +20,7 @@ const claim = {
   modelChoice: { resource: 'writer1', model, connector: 'Claude-1' }, resources: { writer1: binding },
 };
 const usage = (observedAt: number): WriterAvailability => ({
-  available: true, planCode: 'max', observedAt, windows: [{ window: 'weekly', remainingPercent: 63 }],
+  ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('max'), observedAt: Option.some(observedAt), windows: Option.some([{ window: 'weekly', remainingPercent: 63 }]),
 });
 const rpc = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({ path: Schema.String, args: Schema.Array(Schema.Unknown) })));
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -42,10 +42,11 @@ function turn(options: {
   const writers = refinementWriters({
     subscriptions: [{ provider: 'claude', account: '.claude-private', model }],
     home: '/private', scratch: '/private/scratch', claudeCommand: undefined,
-    open: ({ setting, tool }) => ({
+    open: ({ setting, tool }) => Option.some({
       provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
-      async available(observation) {
-        if (!observation) return options.ordinary ? options.ordinary() : usage(start - 300_000);
+      async available(maybeObservation) {
+        if (Option.isNone(maybeObservation)) return options.ordinary ? options.ordinary() : usage(start - 300_000);
+        const observation = maybeObservation.value;
         observations.push(observation);
         return options.read ? options.read(observation) : usage(observation.observedAt);
       },
@@ -310,7 +311,12 @@ test('missing provenance, cached and saved readings, and revoked bindings never 
       state: 'reading', source: 'saved', asOf: start + 40_000, windows: [],
     } },
   });
-  for (const status of [saved, usage(start - 300_000), { available: true }, { available: false, unauthorized: true, reason: 'signed out' }] satisfies WriterAvailability[]) {
+  for (const status of [
+    saved,
+    usage(start - 300_000),
+    { ...WRITER_AVAILABILITY_DEFAULTS, available: true },
+    { ...WRITER_AVAILABILITY_DEFAULTS, available: false, retryAt: Option.none(), unauthorized: true, reason: 'signed out' },
+  ] satisfies WriterAvailability[]) {
     const active = turn({ read: async () => status });
     await active.send(40_000);
     expect(active.sent).toEqual([]);

@@ -3,9 +3,10 @@
  */
 import { afterAll, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
-import { engineDatabase, locateSkillCopy, machineIntakeFolders, platformDatabase } from './paths';
+import { engineDatabase, locateSkillCopy, locateSkillCopyOption, machineIntakeFolders, platformDatabase } from './paths';
 import { otherLiveRunner, workerEnabled } from './service';
 
 const root = path.join(import.meta.dir, '../../../.synctest', `runner-start-${Date.now().toString(36)}`);
@@ -39,8 +40,13 @@ test.each([
 test('a set account folder decides the copy, and one without the skill means no runner', () => {
   const home = homeWith('set', ['.claude', '.claude-alex'], '.claude');
   expect(locateSkillCopy({ home, claudeConfigDir: path.join(home, '.claude-alex') })?.accountFolder).toBe(path.join(home, '.claude-alex'));
+  expect(Option.map(locateSkillCopyOption({ home, claudeConfigDir: path.join(home, '.claude-alex') }), (copy) => copy.accountFolder))
+    .toEqual(Option.some(path.join(home, '.claude-alex')));
   expect(locateSkillCopy({ home, claudeConfigDir: path.join(home, '.claude-none') })).toBeNull();
-  expect(locateSkillCopy({ home: homeWith('none', []), claudeConfigDir: undefined })).toBeNull();
+  expect(locateSkillCopyOption({ home, claudeConfigDir: path.join(home, '.claude-none') })).toEqual(Option.none());
+  const emptyHome = homeWith('none', []);
+  expect(locateSkillCopy({ home: emptyHome, claudeConfigDir: undefined })).toBeNull();
+  expect(locateSkillCopyOption({ home: emptyHome, claudeConfigDir: undefined })).toEqual(Option.none());
 });
 
 test('feedback an Antigravity agent leaves in the copy it loaded, under ~/.gemini/config/skills, is read with the rest', () => {

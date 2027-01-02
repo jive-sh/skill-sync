@@ -6,12 +6,12 @@
  * An acknowledgement that ends with a hidden line is known by that line instead, without any record here.
  */
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Option, pipe, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe, Schema } from 'effect';
 import { holdsAcknowledgementLine, sameWords, TIMING_RECEIPT } from '../protocol';
 import { authorizeHarnessResult } from '../replies';
-import { isOrderKind, ServiceUnavailable, type ICommentSource, type PreparedReply, type Refused, type SignInExpired } from '../source/interface';
+import { isOrderKind, ServiceUnavailable, type ICommentSource, type PreparedReply, type Refused, type SignInExpired, type ThreadPost } from '../source/interface';
 import type { ICommentStore, WatchStoreError } from '../store/interface';
-import { positioned, unavailableImages, unsupported, type UploadedImage } from '../images';
+import { positioned, unavailableImages, unsupported, type ImageProvider, type UploadedImage } from '../images';
 import { postParts } from './post-parts';
 import { timingFooter } from './reply-timing';
 
@@ -35,9 +35,10 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
   const make = Effect.gen(function* (): Effect.fn.Return<Made, OutsideServiceUnavailable | SignInExpired | ServiceUnavailable | Refused | WatchStoreError> {
     const post = yield* store.post({ id, now: now() });
     if (Option.isSome(post.posted)) return { outcome: 'already there', ...post.posted.value, why: 'it was recorded as posted' };
-    if (post.refused !== null) return { outcome: 'refused', post: '', url: '', why: post.refused };
-    const source = deps.sources.find((s) => s.id === post.event.source);
-    if (source === undefined) return yield* refused(`this machine no longer watches ${post.event.url}`);
+    if (Option.isSome(post.refused)) return { outcome: 'refused', post: '', url: '', why: post.refused.value };
+    const maybeSource = EffectArray.findFirst(deps.sources, (s) => s.id === post.event.source);
+    if (Option.isNone(maybeSource)) return yield* refused(`this machine no longer watches ${post.event.url}`);
+    const source = maybeSource.value;
     const bytes = Buffer.byteLength(post.text);
     if (Option.isSome(source.maxPostBytes) && bytes > source.maxPostBytes.value) return yield* refused(`it is ${bytes} bytes as posted, and no more than ${source.maxPostBytes.value} can be`);
 
@@ -48,79 +49,103 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
     // The discussion is settled first, so a reply made meanwhile can't hold that up (a Discord thread is deleted only as a
     // person left it). Where that reply reopens it, the next poll has it settled again.
     if (post.purpose === 'settled' && (yield* store.settlements.isSettling(post.event.key))) return held('its discussion is being settled first');
-    const line = post.event.acknowledgementLine;
-    const hidden = post.purpose === 'acknowledgement' ? line : null;
+    const maybeHidden = post.purpose === 'acknowledgement' ? Option.fromNullOr(post.event.acknowledgementLine) : Option.none<string>();
+    const maybeThereBefore = post.thereBefore;
     const images = yield* store.images.load(id, post.event.key);
     const approval = !isOrderKind(post.event.kind) && (source.id === 'slack' ||
-      (post.purpose === 'reply' && (yield* store.dispatch.assignmentFor(post.event.key))?.startsWith('slack:')));
+      (post.purpose === 'reply' && Option.exists(yield* store.dispatch.assignmentFor(post.event.key), (assignment) => assignment.startsWith('slack:'))));
     // Style review and preparation can outlive approval. Re-run the check only for new sends, after receipt recovery.
-    const authorizeSend = approval ? authorizeHarnessResult(source, post.event) : Effect.void;
+    const authorizeSend = approval ? authorizeHarnessResult(Option.some(source), post.event) : Effect.void;
     const guarded = (reply: PreparedReply): PreparedReply => !approval ? reply : ({
-      parts: input => reply.parts(input),
+      parts: (input) => reply.parts(input),
       *send(content, files) {
         yield* authorizeSend;
         return yield* reply.send(content, files);
       },
     });
-    if (images.length && !approval && source.authorize) yield* source.authorize(post.event);
+    const maybeAuthorize = source.authorize;
+    if (images.length > 0 && !approval && Option.isSome(maybeAuthorize)) yield* maybeAuthorize.value.call(source, post.event);
     const posts = yield* source.thread(post.event);
-    const provider = images.length && source.images ? yield* source.images(post.event) : undefined;
-    if (images.length && !provider) return yield* refused(unsupported);
-    const prepared = post.timed && source.prepareReply !== undefined
-      ? yield* source.prepareReply(post.event) : undefined;
+    const maybeImagesProvider = source.images;
+    const maybeProvider: Option.Option<ImageProvider> = images.length > 0 && Option.isSome(maybeImagesProvider)
+      ? Option.some(yield* maybeImagesProvider.value.call(source, post.event))
+      : Option.none();
+    if (images.length > 0 && Option.isNone(maybeProvider)) return yield* refused(unsupported);
+    const maybePrepareReply = source.prepareReply;
+    const maybePrepared: Option.Option<PreparedReply> = post.timed && Option.isSome(maybePrepareReply)
+      ? Option.some(yield* maybePrepareReply.value.call(source, post.event))
+      : Option.none();
     // Freeze the footer once for every destination, including retries after a lost response.
     const maybeTiming = post.timed ? yield* store.replyTiming({ id, at: now() }) : Option.none();
-    const footer = Option.isSome(maybeTiming) ? `\n\n${timingFooter(maybeTiming.value, source.replyFormat)}` : '';
+    const footer = Option.match(maybeTiming, { onNone: () => '', onSome: (timing) => `\n\n${timingFooter(timing, source.replyFormat)}` });
     const tooLarge = (text: string) => Option.isSome(source.maxPostBytes) && Buffer.byteLength(text) > source.maxPostBytes.value;
-    const delivery: PreparedReply = prepared ?? {
+    const delivery: PreparedReply = Option.getOrElse(maybePrepared, (): PreparedReply => ({
       // Keep an accepted body intact. A separate receipt uses the same durable multipart send as a long Discord reply.
-      parts: ({ text, footer }) => footer && tooLarge(text + footer) ? [text, TIMING_RECEIPT + footer.trimStart()] : [text + footer],
+      parts: ({ text, footer }) => footer !== '' && tooLarge(text + footer) ? [text, TIMING_RECEIPT + footer.trimStart()] : [text + footer],
       send: (text, files) => source.reply(post.event, text, files),
-    };
-    if (provider) {
+    }));
+    if (Option.isSome(maybeProvider)) {
+      const provider = maybeProvider.value;
       const uploaded: UploadedImage[] = [];
       for (const [slot, image] of images.entries()) {
         const receipt = yield* store.images.receipt(id, slot, image);
+        const maybePrevious = receipt.previous;
         // recordPosting follows every completed upload. Recover the message with those receipts before checking a resend.
-        if (approval && post.thereBefore !== null && receipt.previous !== null) {
-          uploaded.push({ ...image, remote: receipt.previous });
+        if (approval && Option.isSome(maybeThereBefore) && Option.isSome(maybePrevious)) {
+          uploaded.push({ ...image, remote: maybePrevious.value });
           continue;
         }
         yield* authorizeSend;
         const remote = yield* provider.upload(image, receipt);
-        if (receipt.previous !== remote) yield* receipt.save(remote);
+        if (!Option.contains(maybePrevious, remote)) yield* receipt.save(remote);
         uploaded.push({ ...image, remote });
       }
       const ordered = positioned(post.text, uploaded);
       const parts: string[] = [];
       const files: UploadedImage[][] = [];
-      if (prepared) {
+      if (Option.isSome(maybePrepared)) {
+        const prepared = maybePrepared.value;
         // Discord shows attachments below their message, so finish each paragraph before starting the next.
         for (const item of ordered) {
-          if (typeof item !== 'string') files.at(-1)!.push(item);
-          else for (const part of prepared.parts({ text: item, footer: '' })) {
-            parts.push(part);
-            files.push([]);
+          if (typeof item !== 'string') {
+            const maybeLastFiles = EffectArray.last(files);
+            if (Option.isSome(maybeLastFiles)) maybeLastFiles.value.push(item);
+          } else {
+            for (const part of prepared.parts({ text: item, footer: '' })) {
+              parts.push(part);
+              files.push([]);
+            }
           }
         }
-        if (footer) {
-          const tail = prepared.parts({ text: parts.pop()!, footer });
-          parts.push(...tail);
-          if (tail.length > 1) files.push([]);
+        if (footer !== '') {
+          const maybeTailText = EffectArray.last(parts);
+          if (Option.isSome(maybeTailText)) {
+            const tail = prepared.parts({ text: maybeTailText.value, footer });
+            parts.splice(parts.length - 1, 1, ...tail);
+            if (tail.length > 1) files.push([]);
+          }
         }
       } else {
-        const reference = provider.reference;
-        const text = reference ? ordered.map(item => typeof item === 'string' ? item : reference(item)).join('\n') : post.text;
+        const maybeReference = provider.reference;
+        const text = Option.match(maybeReference, {
+          onNone: () => post.text,
+          onSome: (reference) => ordered.map((item) => typeof item === 'string' ? item : reference(item)).join('\n'),
+        });
         parts.push(...delivery.parts({ text, footer }));
         if (parts.some(tooLarge)) {
           return yield* Effect.fail(unavailableImages('The reply with its image links exceeds the destination limit.'));
         }
-        files.push(reference ? [] : uploaded);
+        files.push(Option.isSome(maybeReference) ? [] : uploaded);
         if (parts.length > 1) files.push([]);
       }
-      const { first, sent } = yield* postParts({ store, post, posts, parts, files, now,
+      const maybeFirstPart = EffectArray.head(parts);
+      const { first, sent } = yield* postParts({
+        store, post, posts, parts, files, now,
         filesThread: () => source.thread(post.event),
-        prepared: guarded(prepared ?? { parts: delivery.parts, send: text => source.reply(post.event, text, text === parts[0] ? uploaded : undefined) }),
+        prepared: guarded(Option.getOrElse(maybePrepared, (): PreparedReply => ({
+          parts: delivery.parts,
+          send: (text) => Option.contains(maybeFirstPart, text) ? source.reply(post.event, text, uploaded) : source.reply(post.event, text, []),
+        }))),
       });
       for (const image of uploaded) yield* provider.verify(image);
       yield* store.recordPosted({ id, post: first.post, url: first.url, at: now() });
@@ -136,29 +161,32 @@ export const postOnce = (deps: { readonly sources: ReadonlyArray<ICommentSource>
       }
     }
     const text = post.text + footer;
-    const same = posts.filter((p) => p.mine && (hidden === null ? sameWords(p.text, text) : holdsAcknowledgementLine({ text: p.text, line: hidden })));
-    let landed = hidden !== null ? same[0] : undefined;
-    if (hidden === null && post.thereBefore !== null) {
+    const same = posts.filter((p) => p.mine && Option.match(maybeHidden, {
+      onNone: () => sameWords(p.text, text),
+      onSome: (line) => holdsAcknowledgementLine({ text: p.text, line }),
+    }));
+    let maybeLanded = Option.isSome(maybeHidden) ? EffectArray.head(same) : Option.none<ThreadPost>();
+    if (Option.isNone(maybeHidden) && Option.isSome(maybeThereBefore)) {
       for (const p of same) {
-        if (post.thereBefore.includes(p.post) || (yield* store.postedHere({ source: source.id, post: p.post }))) continue;
-        landed = p;
+        if (maybeThereBefore.value.includes(p.post) || (yield* store.postedHere({ source: source.id, post: p.post }))) continue;
+        maybeLanded = Option.some(p);
         break;
       }
     }
-    if (landed !== undefined) {
-      yield* store.recordPosted({ id, post: landed.post, url: landed.url, at: now() });
-      return { outcome: 'already there', post: landed.post, url: landed.url, why: 'an earlier try posted it' };
+    if (Option.isSome(maybeLanded)) {
+      yield* store.recordPosted({ id, post: maybeLanded.value.post, url: maybeLanded.value.url, at: now() });
+      return { outcome: 'already there', post: maybeLanded.value.post, url: maybeLanded.value.url, why: 'an earlier try posted it' };
     }
     if (post.purpose === 'delay') {
       const decision = yield* store.delayNotice(post.event.key, deps.sources);
       if (decision === 'obsolete') return yield* refused('the response is no longer overdue');
       if (decision === 'wait') return held('the current watch has not confirmed this request');
-      if (!approval && source.authorize) yield* source.authorize(post.event);
+      if (!approval && Option.isSome(maybeAuthorize)) yield* maybeAuthorize.value.call(source, post.event);
     }
     yield* authorizeSend;
     yield* store.recordPosting({ id, thereBefore: same.map((p) => p.post), at: now() });
     const made = yield* pipe(
-      Effect.gen(() => prepared === undefined || footer === '' ? source.reply(post.event, text) : prepared.send(text)),
+      Effect.gen(() => Option.isNone(maybePrepared) || footer === '' ? source.reply(post.event, text, []) : maybePrepared.value.send(text, [])),
       // It was not made: nothing to look for.
       Effect.tapErrorTag(['Refused', 'SignInExpired'], () => Effect.gen(() => store.recordNotPosted(id))),
     );

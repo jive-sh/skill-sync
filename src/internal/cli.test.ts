@@ -38,7 +38,7 @@ function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
     *addFeedback() { return "2026-11-17T11-30-00-reply-first"; },
     *retractFeedback(item) { return { outcome: "alreadyRetracted", item, at: 0 }; },
     *watching() { return { comments: { state: "nothing set up" }, prWatch: { state: "nothing set up" } }; },
-    *changeWatch() { return { changed: true, unavailable: null }; },
+    *changeWatch() { return { changed: true, unavailable: Option.none() }; },
     *reply() { return { posted: "https://example.invalid/1" }; },
     *flags() { return [dispatchRule]; },
     *changeFlag() { return { flag: dispatchRule }; },
@@ -299,7 +299,7 @@ test.each([
 
 test("watch and unwatch send the selected repository-author pair or Doc to the daemon", async () => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: Option.none() }; } });
   expect((await invoke(["watch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Added watch for owner/repo by alice\n");
   expect((await invoke(["unwatch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Removed watch for owner/repo by alice\n");
   expect((await invoke(["unwatch", "doc", "doc-id"], daemon)).stdout).toBe("Removed watch for doc-id\n");
@@ -336,7 +336,7 @@ test("Tab uses the running watch's repository and author pairs and Doc IDs", asy
 
 test("watch and unwatch slack send the channel ID to the daemon", async () => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: Option.none() }; } });
   expect((await invoke(["watch", "slack", "https://workspace.slack.com/archives/C123"], daemon)).stdout)
     .toBe("Added watch for Slack channel C123\n");
   expect((await invoke(["unwatch", "slack", "C123"], daemon)).stdout).toBe("Removed watch for Slack channel C123\n");
@@ -350,7 +350,7 @@ test("watch and unwatch slack send the channel ID to the daemon", async () => {
 
 test("watch harness sends the name of the harness that answers from then on", async () => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: changes.length === 1, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: changes.length === 1, unavailable: Option.none() }; } });
   expect((await invoke(["watch", "harness", "reviewer"], daemon)).stdout).toBe("New conversations now go to harness reviewer\n");
   expect((await invoke(["watch", "harness", "reviewer"], daemon)).stdout).toBe("New conversations already go to harness reviewer\n");
   for (const args of [["watch", "harness"], ["watch", "harness", "a", "b"]]) expect((await invoke(args, daemon)).exitCode).toBe(2);
@@ -427,7 +427,7 @@ test.each([
   { kind: "figma", given: "https://figma.com/design/AbCdEf123456/Checkout-flow?node-id=1-2&t=x", link: "https://www.figma.com/design/AbCdEf123456", other: "https://www.figma.com/design/AbCdEf123456/branch/GhIj789/Checkout-flow" },
 ])("watch $kind and unwatch $kind send a normalized link to the daemon, and refuse any other", async ({ kind, given, link, other }) => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: Option.none() }; } });
   expect((await invoke(["watch", kind, given], daemon)).exitCode).toBe(0);
   expect((await invoke(["unwatch", kind, given], daemon)).exitCode).toBe(0);
   for (const args of [["watch", kind, other], ["watch", kind, given, "p"], ["unwatch", kind, other]]) expect((await invoke(args, daemon)).exitCode).toBe(2);

@@ -4,11 +4,11 @@ import { FetchHttpClient } from 'effect/http';
 import { Jev } from '../jev/interface';
 import { liveModules } from './service';
 import { refinement, skillRefinement } from 'skill-sync-managed-runtime';
-import type { WriterAvailability } from '../writer/interface';
+import { WRITER_AVAILABILITY_DEFAULTS, type WriterAvailability } from '../writer/interface';
 import { accountAvailability, WriterGroup, unavailable } from '../writer/selection';
 import type { InferenceSubscriptionSetting } from '../writer/subscriptions';
 import { managedWriter } from './managed-writer';
-import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
+import { boundWriterOption, classifierBindingOption, draftingNotRunningOption, refinementModels, refinementWriters } from './model-bindings';
 
 const config = { jevModel: 'jev-latest', typesafeApiKey: () => 'private-token' };
 const claude = { provider: 'claude', model: 'claude-opus-5-5', account: '/private/first' } as const;
@@ -24,19 +24,19 @@ function fixture(subscriptions: readonly InferenceSubscriptionSetting[], options
   const calls: string[] = [];
   const writers = refinementWriters({
     subscriptions, home: '/private', scratch: '/private/scratch', claudeCommand: undefined,
-    open: ({ setting, tool }) => setting.account === options.missing ? undefined : {
+    open: ({ setting, tool }) => setting.account === options.missing ? Option.none() : Option.some({
       provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
-      async available() { return options.status?.(setting.account) ?? { available: true }; },
+      async available() { return options.status?.(setting.account) ?? { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
       *write() {
         calls.push(setting.account);
         if (setting.account === options.refuse) {
           return yield* unavailable(tool, setting.account + ' hit your weekly limit, retry at 2099-01-01T00:00:00Z');
         }
         return { text: 'answer', spend: {
-          tool, model: setting.model, inputTokens: 2, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0,
-        } };
+          tool: Option.some(tool), model: setting.model, inputTokens: 2, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0,
+        }, earlierAttempts: [] };
       },
-    },
+    }),
   }, options.groups);
   const models = refinementModels(config, writers);
   const managed = managedWriter({ writers, runsOn: models.writer, now: () => Date.now() / 1000, onWithheldFailure: () => {} });
@@ -53,8 +53,8 @@ test('a subscription lookup reads only the exact bound writer and shares its pub
     status: account => {
       reads.push(account);
       return account === second.account
-        ? { available: false, reason: '/private/reason', planCode: 'max', windows: windows.map(window => ({ ...window, account })) }
-        : { available: true };
+        ? { ...WRITER_AVAILABILITY_DEFAULTS, available: false, reason: '/private/reason', retryAt: Option.none(), unauthorized: false, planCode: Option.some('max'), windows: Option.some(windows.map(window => ({ ...window, account }))) }
+        : { ...WRITER_AVAILABILITY_DEFAULTS, available: true };
     },
   });
   for (const other of [
@@ -83,7 +83,7 @@ test('a locally bound pair outside the packaged writer declarations is never pro
   let reads = 0;
   const { writers, models, offers } = fixture([{ ...claude, ...choice }], {
     groups: { drafting: { kind: 'agent', choices: [choice] } },
-    status: () => { reads++; return { available: true }; },
+    status: () => { reads++; return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
   });
   expect(writers.tools).toEqual(['Claude-4']);
   expect(await models.findSubscription(choice)).toEqual(Option.none());
@@ -93,16 +93,16 @@ test('a locally bound pair outside the packaged writer declarations is never pro
 
 test('a writer with unknown usage differs from one with no windows, and revocation hides the whole subscription', async () => {
   const choice = { resource: 'writer1', model: claude.model };
-  let status: WriterAvailability = { available: true, planCode: '/private/plan', windows: null };
+  let status: WriterAvailability = { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('/private/plan'), windows: Option.none() };
   const { models, offers } = fixture([claude], { status: () => status });
   expect(await models.findSubscription(choice)).toEqual(Option.some({
     available: true, maybePlan: Option.none(), maybeWindows: Option.none(),
   }));
-  status = { available: true, windows: [] };
+  status = { ...WRITER_AVAILABILITY_DEFAULTS, available: true, windows: Option.some([]) };
   expect(await models.findSubscription(choice)).toEqual(Option.some({
     available: true, maybePlan: Option.none(), maybeWindows: Option.some([]),
   }));
-  status = { available: false, unauthorized: true, reason: '/private/revoked', planCode: 'max', windows: [] };
+  status = { ...WRITER_AVAILABILITY_DEFAULTS, available: false, retryAt: Option.none(), unauthorized: true, reason: '/private/revoked', planCode: Option.some('max'), windows: Option.some([]) };
   expect(await models.findSubscription(choice)).toEqual(Option.none());
   expect((await offers()).map(offer => offer.resource)).toEqual(['jev']);
   expect((await models.report())['drafting']?.active).toBeNull();
@@ -110,7 +110,7 @@ test('a writer with unknown usage differs from one with no windows, and revocati
 
 test('a changed writer binding invalidates the in-flight subscription read and prevents another probe', async () => {
   let reads = 0;
-  const { models, writers } = fixture([claude], { status: () => { reads++; return { available: true }; } });
+  const { models, writers } = fixture([claude], { status: () => { reads++; return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; } });
   const choice = { resource: 'writer1', model: claude.model };
   const pending = models.findSubscription(choice);
   Object.assign(writers.backends[0]!, { tool: 'Replaced' });
@@ -132,7 +132,7 @@ test('local execution and worker offers follow the declared order, even with ide
   expect(report['drafting']?.choices[2]).toEqual({ icon: '', name: claude.model, windows: null });
   expect(report['checking']).toMatchObject({ active: 0, choices: [{ connector: 'TypeSafe', windows: [] }] });
   const first = await Effect.runPromise(Effect.gen(() => writers.writer.write(call)));
-  expect(first.spend.tool).toBe(offered[0]!.connector);
+  expect(first.spend.tool).toEqual(Option.some(offered[0]!.connector));
   const selected = Option.getOrThrow(managed.selectionFor(offered[1]!));
   const answer = await Effect.runPromise(selected.run(backend => Effect.gen(() => backend.write(call))));
   expect(answer.spend.model).toBe('Claude-2 (claude-opus-5-5)');
@@ -147,7 +147,7 @@ test('a missing CLI, signed-out account or mismatched binding cannot take anothe
   ], {
     missing: claude.account,
     status: account => account === codex.account
-      ? { available: false, unauthorized: true, reason: '/private/reason' } : { available: true },
+      ? { ...WRITER_AVAILABILITY_DEFAULTS, available: false, retryAt: Option.none(), unauthorized: true, reason: '/private/reason' } : { ...WRITER_AVAILABILITY_DEFAULTS, available: true },
   });
   expect((await offers()).map(entry => entry.resource)).toEqual(['writer2', 'jev']);
   expect((await models.report())['drafting']?.active).toBe(1);
@@ -214,10 +214,9 @@ test('window readings preserve zero and unknown, omit private labels, and distin
     ] } },
   });
   // The monthly reading over 100% has no reset, so the account waits for a fresh reading rather than a stated time.
-  expect(status).toMatchObject({ available: false, reason: 'its monthly limit is used up', validUntil: resetsAt / 1000 });
-  expect(status).not.toHaveProperty('retryAt');
+  expect(status).toMatchObject({ available: false, reason: 'its monthly limit is used up', validUntil: Option.some(resetsAt / 1000), retryAt: Option.none() });
   const { models, offers } = fixture([claude, codex], {
-    status: account => account === claude.account ? status : { available: true, planCode: 'private' },
+    status: account => account === claude.account ? status : { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('private') },
   });
   const report = await models.report();
   const offered = await offers();
@@ -237,7 +236,7 @@ test('window readings preserve zero and unknown, omit private labels, and distin
   expect(report['drafting']?.choices[3]?.windows).toBeNull();
   for (const state of ['none', 'unknown'] as const) {
     const reading = accountAvailability({ model: codex.model, now: 200, account: { identity, limits: { state, reason: 'private' } } });
-    expect(reading.windows).toEqual(state === 'none' ? [] : null);
+    expect(reading.windows).toEqual(state === 'none' ? Option.some([]) : Option.none());
   }
 });
 
@@ -259,7 +258,7 @@ test.each([
 
 test.each(['private', 'unknown', 'plus', 'Max', 'constructor', '__proto__', 'private@example.org', '/private/account'])(
   'Claude omits unrecognized plan code %s from both reports and offers', async planCode => {
-    const { models, offers } = fixture([claude], { status: () => ({ available: true, planCode }) });
+    const { models, offers } = fixture([claude], { status: () => ({ ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some(planCode) }) });
     expect((await offers())[0]).not.toHaveProperty('plan');
     expect((await models.report())['drafting']?.choices[0]?.subscription).not.toHaveProperty('plan');
   },
@@ -314,9 +313,9 @@ test('revoking the key or changing the classifier model removes its offer and le
   const models = refinementModels(local);
   expect((await models.report())['checking']?.active).toBe(0);
   key = ' ';
-  expect(classifierBinding(local)).toBeUndefined();
-  expect(classifierBinding({ ...config, typesafeApiKey: () => { throw new Error('private'); } })).toBeUndefined();
-  expect(classifierBinding({ ...config, jevModel: 'other' })).toBeUndefined();
+  expect(classifierBindingOption(local)).toEqual(Option.none());
+  expect(classifierBindingOption({ ...config, typesafeApiKey: () => { throw new Error('private'); } })).toEqual(Option.none());
+  expect(classifierBindingOption({ ...config, jevModel: 'other' })).toEqual(Option.none());
   expect((await models.report())['checking']?.active).toBeNull();
   expect(await Effect.runPromise(Effect.gen(() => models.modelOffers(skillRefinement)))).toEqual([]);
 });
@@ -356,8 +355,8 @@ test('an expired eligibility reading is checked between writes even within one m
   let signedIn = true;
   const { calls, offers, managed } = fixture([claude, codex], {
     status: account => account === claude.account && !signedIn
-      ? { available: false, unauthorized: true, reason: 'revoked' }
-      : { available: true, validUntil: 0 },
+      ? { ...WRITER_AVAILABILITY_DEFAULTS, available: false, retryAt: Option.none(), unauthorized: true, reason: 'revoked' }
+      : { ...WRITER_AVAILABILITY_DEFAULTS, available: true, validUntil: Option.some(0) },
   });
   const choice = (await offers())[0]!;
   const selected = Option.getOrThrow(managed.selectionFor(choice));
@@ -428,6 +427,23 @@ test.each<{
 ])('$name is reported with its reason, never a path outside the home folder', ({ subscriptions, missing, unbound, drafting }) => {
   const { writers } = fixture(subscriptions, missing === undefined ? {} : { missing });
   expect(writers.unbound).toEqual(unbound);
-  expect(draftingNotRunning(writers)).toBe(drafting);
-  expect(JSON.stringify([writers.unbound, draftingNotRunning(writers) ?? ''])).not.toContain('/private');
+  expect(draftingNotRunningOption(writers)).toEqual(Option.fromUndefinedOr(drafting));
+  expect(JSON.stringify([writers.unbound, Option.getOrElse(draftingNotRunningOption(writers), () => '')])).not.toContain('/private');
+});
+
+test('Option helpers expose classifier bindings and exact writer matches without null or undefined sentinels', async () => {
+  expect(Option.map(classifierBindingOption(config), ({ selected, key }) => ({ connector: selected.connector, key })))
+    .toEqual(Option.some({ connector: 'TypeSafe', key: 'private-token' }));
+  expect(classifierBindingOption({ ...config, typesafeApiKey: () => '   ' })).toEqual(Option.none());
+  expect(classifierBindingOption({ ...config, jevModel: 'other' })).toEqual(Option.none());
+
+  const { writers, offers } = fixture([claude, codex]);
+  const [first] = await offers();
+  expect(first).toBeDefined();
+  const matched = boundWriterOption(writers, first!);
+  expect(Option.map(matched, (backend) => ({ tool: backend.tool, model: backend.model })))
+    .toEqual(Option.some({ tool: 'Claude-1', model: claude.model }));
+  expect(boundWriterOption(writers, { ...first!, connector: 'Claude-2' })).toEqual(Option.none());
+  expect(boundWriterOption(writers, { ...first!, resource: 'writer2' })).toEqual(Option.none());
+  expect(boundWriterOption(writers, { ...first!, model: 'unknown-model' })).toEqual(Option.none());
 });

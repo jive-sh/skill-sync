@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { Result, Schema } from "effect";
+import { Option, Result, Schema } from "effect";
 import type { AccountLimits, LocalUse } from "../wire";
-import { CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, USD_MICROS, homesNamed, inSessionOrder, isDirectory, parseJson, unknownShape, windowName, type AgentTool } from "./agent-tool";
+import { CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, USD_MICROS, homesNamed, inSessionOrder, isDirectory, mapGet, noneIdentity, parseJson, unknownShape, windowName, type AgentTool } from "./agent-tool";
 import { askJsonRpc, type RpcResponse } from "./command";
 
 /**
@@ -23,7 +23,7 @@ export const grok: AgentTool = {
   skillsFolders: (home) => homesNamed(home, "grok").map((account) => join(account, "skills")),
   globalInstructions: () => [],
   accounts: (home) => homesNamed(home, "grok"),
-  readAccount: async (account, { home, now }) => ({ identity: null, limits: await readGrokLimits({ account, home, now }) }),
+  readAccount: async (account, { home, now }) => ({ identity: noneIdentity, limits: await readGrokLimits({ account, home, now }) }),
   readLocalUse: (account, _home, now) => readGrok(account, now),
 };
 
@@ -63,11 +63,15 @@ async function readGrokLimits(input: { readonly account: string; readonly home: 
     ],
   });
   if (asked.kind === "failed") return { state: "unknown", reason: asked.reason };
-  return parseBillingAnswer(asked.answers.get(REQUEST_BILLING)!, input.now);
+  return Option.match(mapGet(asked.answers, REQUEST_BILLING), {
+    onNone: () => ({ state: "unknown", reason: "`_x.ai/billing` answer was missing" }),
+    onSome: (answer) => parseBillingAnswer(answer, input.now),
+  });
 }
 
 export function parseBillingAnswer(answer: RpcResponse, now: number): AccountLimits {
-  if (answer.error !== undefined) return { state: "unknown", reason: `\`_x.ai/billing\` failed: ${answer.error.message.slice(0, 160)}` };
+  const maybeError = Option.fromUndefinedOr(answer.error);
+  if (Option.isSome(maybeError)) return { state: "unknown", reason: `\`_x.ai/billing\` failed: ${maybeError.value.message.slice(0, 160)}` };
   const decoded = Schema.decodeUnknownResult(BillingAnswer)(answer.result);
   if (Result.isFailure(decoded)) return unknownShape("Grok's `_x.ai/billing` answer", decoded.failure.issue);
   const { creditUsagePercent, currentPeriod } = decoded.success.config;
@@ -113,10 +117,11 @@ function readGrok(account: string, now: number): LocalUse {
 
   const totals: (Extract<SessionTotals, { kind: "totals" }> & { readonly id: string })[] = [];
   for (const session of sessions) {
-    const cached = sessionCache.get(session.path);
-    const result = cached !== undefined && cached.modifiedAt === session.modifiedAt
-      ? cached.totals
-      : runGrokUsage(command, account, session.id);
+    const maybeCached = Option.filter(mapGet(sessionCache, session.path), (entry) => entry.modifiedAt === session.modifiedAt);
+    const result = Option.match(maybeCached, {
+      onSome: (entry) => entry.totals,
+      onNone: () => runGrokUsage(command, account, session.id),
+    });
     // A failure is asked again next time rather than kept until the session changes.
     if (result.kind !== "failed") sessionCache.set(session.path, { modifiedAt: session.modifiedAt, totals: result });
     if (result.kind === "failed") return { state: "unknown", reason: result.reason };
@@ -129,7 +134,7 @@ function readGrok(account: string, now: number): LocalUse {
     ...USD_MICROS,
     sessions: inSessionOrder(totals.map((session) => ({ id: session.id, amount: Math.round(session.usd * 10 ** USD_MICROS.exponent), lastActiveAt: session.updatedAt }))),
     partial: false,
-    provider: null,
+    provider: Option.getOrNull(Option.none<"bedrock">()),
   };
 }
 
@@ -158,13 +163,17 @@ export function runGrokUsage(command: string, account: string, sessionId: string
     timeout: COMMAND_TIMEOUT_MS,
   });
   if (run.status === 0) return parseGrokUsage(run.stdout);
-  const stderr = (run.stderr ?? "").trim();
+  const stderr = Option.getOrElse(Option.fromNullishOr(run.stderr), () => "").trim();
   if (stderr.includes("No usage recorded")) return { kind: "empty" };
-  return { kind: "failed", reason: `\`grok usage\` failed: ${run.error?.message ?? (stderr.slice(0, 160) || `exit ${run.status}`)}` };
+  const detail = Option.getOrElse(
+    Option.map(Option.fromUndefinedOr(run.error), (error) => error.message),
+    () => stderr.slice(0, 160) || `exit ${run.status}`,
+  );
+  return { kind: "failed", reason: `\`grok usage\` failed: ${detail}` };
 }
 
 export function parseGrokUsage(stdout: string): SessionTotals {
-  const decoded = Schema.decodeUnknownResult(GrokUsage)(parseJson(stdout));
+  const decoded = Schema.decodeUnknownResult(GrokUsage)(Option.getOrUndefined(parseJson(stdout)));
   if (Result.isFailure(decoded)) {
     const reading = unknownShape("`grok usage` output", decoded.failure.issue);
     return { kind: "failed", reason: reading.state === "unknown" ? reading.reason : "" };

@@ -11,6 +11,7 @@ import { managedDaemon } from './managed-daemon';
 import { describeManagedFailure, runManagedWorker } from './managed-worker-loop';
 import { managedWriter } from './managed-writer';
 import { ServiceBackoff } from '../service-backoff';
+import { WRITER_AVAILABILITY_DEFAULTS } from '../writer/interface';
 import { accountAvailability } from '../writer/selection';
 // These turns claim no run, so no step reads or installs a skill through skill-sync's service.
 import { noSkillSyncService } from '../fakes/fake-fetch.test';
@@ -119,13 +120,13 @@ test.skipIf(process.platform === 'win32')('with local jive-daemon proxy and the 
     };
     const writers = refinementWriters({
       subscriptions: config.subscriptions, home, scratch: home, claudeCommand: undefined,
-      open: ({ setting, tool }) => ({
+      open: ({ setting, tool }) => Option.some({
         provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
         async available() {
-          if (tool === 'Claude-1') return { available: false, reason: 'limit reached', planCode: 'max', windows: exhausted };
-          if (tool === 'Claude-3') return { available: true, planCode: 'team', windows: null };
-          if (setting.provider === 'codex') return { available: true, planCode: 'plus', windows: [] };
-          return { available: true, planCode: 'max', windows };
+          if (tool === 'Claude-1') return { ...WRITER_AVAILABILITY_DEFAULTS, available: false, reason: 'limit reached', retryAt: Option.none(), unauthorized: false, planCode: Option.some('max'), windows: Option.some(exhausted) };
+          if (tool === 'Claude-3') return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('team'), windows: Option.none() };
+          if (setting.provider === 'codex') return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('plus'), windows: Option.some([]) };
+          return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('max'), windows: Option.some(windows) };
         },
         *write() { throw new Error('the agent budget is zero'); },
       }),
@@ -245,10 +246,11 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
     const writers = refinementWriters({
       subscriptions: config.subscriptions,
       home, scratch: home, claudeCommand: undefined,
-      open: ({ setting, tool }) => ({
+      open: ({ setting, tool }) => Option.some({
         provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
-        async available(read) {
-          if (!read) return { available: true, windows: [{ window: 'weekly', remainingPercent: 87 }] };
+        async available(maybeRead) {
+          if (Option.isNone(maybeRead)) return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, windows: Option.some([{ window: 'weekly', remainingPercent: 87 }]) };
+          const read = maybeRead.value;
           observations.set(tool, read.observedAt);
           return accountAvailability({
             model, now: read.observedAt,
@@ -278,7 +280,8 @@ test.skipIf(process.platform === 'win32')('a managed draft renews its own lease 
                 state_before: ['A reading is available.'], wanted: 'Usage only', went_wrong: 'Named the account',
               },
             }),
-            spend: { model, inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 },
+            spend: { tool: Option.some(tool), model, inputTokens: 3, cacheReadTokens: 1, cacheWriteTokens: 0, outputTokens: 2, costUsd: 0.01 },
+            earlierAttempts: [],
           };
         },
       }),
@@ -733,9 +736,9 @@ test.skipIf(process.platform === 'win32')('a waiting machine watches the steps i
     const config = turnConfig(home);
     const writers = refinementWriters({
       subscriptions: config.subscriptions, home, scratch: home, claudeCommand: undefined,
-      open: ({ setting, tool }) => ({
+      open: ({ setting, tool }) => Option.some({
         provider: setting.provider, model: setting.model, tool, acpAgent: () => Option.none(),
-        async available() { return { available: true, planCode: 'max', windows: [{ window: 'Weekly', remainingPercent: 40, resetsAt: 1_900_000_000_000 }] }; },
+        async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true, planCode: Option.some('max'), windows: Option.some([{ window: 'Weekly', remainingPercent: 40, resetsAt: 1_900_000_000_000 }]) }; },
         *write() { throw new Error('the fixture writes nothing'); },
       }),
     });

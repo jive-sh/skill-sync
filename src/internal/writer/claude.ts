@@ -51,34 +51,44 @@ class ClaudeCliWriter implements InferenceSubscription {
   get tool() { return this.config.tool; }
   get model() { return this.config.model; }
 
-  async available(observation?: UsageObservation) {
-    const now = observation?.observedAt ?? Date.now();
+  async available(observation: Option.Option<UsageObservation>) {
+    const now = Option.match(observation, { onNone: () => Date.now(), onSome: (obs) => obs.observedAt });
+    const context = Option.match(observation, {
+      onNone: () => ({ home: homedir(), now, findCommand: () => this.config.claudeCommand }),
+      onSome: (obs) => ({ home: homedir(), now, findCommand: () => this.config.claudeCommand, liveOnly: obs }),
+    });
     const account = await accountReading({
       tool: claude, account: this.config.claudeConfigDir,
-      context: { home: homedir(), now, findCommand: () => this.config.claudeCommand, ...(observation && { liveOnly: observation }) },
+      context,
     });
     return accountAvailability({ account, model: this.config.model, now });
   }
   constructor(private readonly config: WriterConfig) {}
 
   /** Looked for once: finding node can start the login shell. */
-  private maybeAcpAgent: Option.Option<AcpLaunch> | undefined;
+  private acpAgentCache: Option.Option<Option.Option<AcpLaunch>> = Option.none();
 
   /**
    * Claude Code's adapter, on the same account and the same Claude Code. It gets only what it needs to run (`HOME`, and a
    * `PATH`), never the daemon's other variables, as `ClaudeSession` gives a native turn.
    */
   acpAgent(): Option.Option<AcpLaunch> {
+    if (Option.isSome(this.acpAgentCache)) return this.acpAgentCache.value;
     const { claudeCommand, claudeConfigDir } = this.config;
-    this.maybeAcpAgent ??= acpAdapterLaunch({
+    const homeEnv = Option.match(Option.fromUndefinedOr(process.env['HOME']), {
+      onNone: () => ({}),
+      onSome: (HOME) => ({ HOME }),
+    });
+    const launch = acpAdapterLaunch({
       adapter: ACP_ADAPTERS.claude, home: homedir(),
       env: {
-        ...(process.env['HOME'] === undefined ? {} : { HOME: process.env['HOME'] }),
+        ...homeEnv,
         ...claudeConfigDirEnv(claudeConfigDir, homedir()),
         CLAUDE_CODE_EXECUTABLE: claudeCommand,
       },
     });
-    return this.maybeAcpAgent;
+    this.acpAgentCache = Option.some(launch);
+    return launch;
   }
 
   *write(input: { readonly system: string; readonly prompt: string }): Effect.fn.Return<Written, WriterError | OutsideServiceUnavailable> {
@@ -105,19 +115,19 @@ class ClaudeCliWriter implements InferenceSubscription {
     });
     const parsed = yield* Effect.mapError(decodeResult(out.stdout), () => claudeFailure({ text: out.stdout + out.stderr, reason: `claude exited ${out.code}: ${(out.stdout + out.stderr).slice(0, 600)}` }));
     const spend = {
-        tool: this.tool,
-        model: config.model,
-        inputTokens: parsed.usage.input_tokens,
-        cacheReadTokens: parsed.usage.cache_read_input_tokens,
-        cacheWriteTokens: parsed.usage.cache_creation_input_tokens,
-        outputTokens: parsed.usage.output_tokens,
-        costUsd: parsed.total_cost_usd,
+      tool: Option.some(this.tool),
+      model: config.model,
+      inputTokens: parsed.usage.input_tokens,
+      cacheReadTokens: parsed.usage.cache_read_input_tokens,
+      cacheWriteTokens: parsed.usage.cache_creation_input_tokens,
+      outputTokens: parsed.usage.output_tokens,
+      costUsd: parsed.total_cost_usd,
     };
     if (parsed.is_error) {
       const error = claudeFailure({ text: parsed.result, reason: `claude failed: ${parsed.result.slice(0, 600)}` });
       return yield* Effect.fail(error instanceof OutsideServiceUnavailable ? unavailable(this.tool, error.reason, spend) : error);
     }
-    return { text: parsed.result, spend };
+    return { text: parsed.result, spend, earlierAttempts: [] };
   }
 }
 
@@ -130,7 +140,10 @@ export const claudeWriter = (config: WriterConfig): InferenceSubscription => new
 export const childEnv = (claudeConfigDir: string, home = homedir()): Record<string, string> => {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined && !k.startsWith('CLAUDE_CODE') && k !== 'CLAUDECODE' && k !== 'CLAUDE_CONFIG_DIR') env[k] = v;
+    const maybeValue = Option.fromUndefinedOr(v);
+    if (Option.isSome(maybeValue) && !k.startsWith('CLAUDE_CODE') && k !== 'CLAUDECODE' && k !== 'CLAUDE_CONFIG_DIR') {
+      env[k] = maybeValue.value;
+    }
   }
   return { ...env, ...claudeConfigDirEnv(claudeConfigDir, home) };
 };

@@ -16,7 +16,8 @@
  *
  * Code holds each to its shape, and says why where words miss it. All pure.
  */
-import { AGENT_PREFIX, afterOpening, asAgents, DONE, isDone, isPlan, PLAN, replyRefusal, sentencesIn, withoutAgentPrefix } from './protocol';
+import { Array as EffectArray, Option } from 'effect';
+import { AGENT_PREFIX, afterOpening, asAgents, DONE, isDone, isPlan, PLAN, replyRefusalOption, sentencesIn, withoutAgentPrefix } from './protocol';
 
 /** How long after a worker turn starts, or after the plan's last check-in, the next one is asked for. */
 export const PROGRESS_EVERY_SECONDS = 3600;
@@ -49,7 +50,7 @@ const checkInPrefix = (hours: number): string => `${hours} hour check-in:`;
 
 /** A check-in its owning parent reported, as posted: its prefix on a line of its own, then the parent's bullets. */
 export const checkIn = (input: { readonly hours: number; readonly words: string; readonly tag: string }): string =>
-  asAgents({ text: `${checkInPrefix(input.hours)}\n${withoutAgentPrefix(input.words)}`, opening: null, tag: input.tag });
+  asAgents({ text: `${checkInPrefix(input.hours)}\n${withoutAgentPrefix(input.words)}`, opening: Option.getOrNull(Option.none<string>()), tag: input.tag });
 
 /**
  * A check-in no report came for in time, as posted, in Alex's words. It names the agent by its tag, which `asAgents` would
@@ -63,7 +64,7 @@ const answerWords = (tag: string): string => `${ANSWER_BEFORE_TAG}${tag}${ANSWER
 
 /** A Blocked report, as posted: its label on a line of its own, the parent's bullets, then the watch's bullet on how to answer. */
 export const blocked = (input: { readonly words: string; readonly tag: string }): string =>
-  `${asAgents({ text: `${BLOCKED_LABEL}\n${withoutAgentPrefix(input.words)}`, opening: null, tag: input.tag })}\n- ${answerWords(input.tag)}`;
+  `${asAgents({ text: `${BLOCKED_LABEL}\n${withoutAgentPrefix(input.words)}`, opening: Option.getOrNull(Option.none<string>()), tag: input.tag })}\n- ${answerWords(input.tag)}`;
 
 /** Whether a post's first line, after 🤖:, is the heading of an update: a check-in's prefix, or the Blocked label. */
 export const isUpdateHeading = (line: string): boolean => /^\d+ hour check-in:$/.test(line.trim()) || line.trim() === BLOCKED_LABEL;
@@ -75,9 +76,10 @@ export const isUpdateHeading = (line: string): boolean => /^\d+ hour check-in:$/
  */
 export const judgedUpdateWords = (text: string): string => {
   const trimmed = text.trim();
-  const tag = trimmed.startsWith(ANSWER_BEFORE_TAG) && trimmed.endsWith(ANSWER_AFTER_TAG)
-    ? trimmed.slice(ANSWER_BEFORE_TAG.length, trimmed.length - ANSWER_AFTER_TAG.length) : null;
-  if (tag !== null && /^\S+$/.test(tag)) return '';
+  const maybeTag = trimmed.startsWith(ANSWER_BEFORE_TAG) && trimmed.endsWith(ANSWER_AFTER_TAG)
+    ? Option.some(trimmed.slice(ANSWER_BEFORE_TAG.length, trimmed.length - ANSWER_AFTER_TAG.length))
+    : Option.none<string>();
+  if (Option.exists(maybeTag, (tag) => /^\S+$/.test(tag))) return '';
   return trimmed.replace(new RegExp(`^(?:${DONE_LABEL}|${REMAINING_LABEL})\\s*`), '').replace(RECOMMENDED, '$1').trim();
 };
 
@@ -91,39 +93,43 @@ const BULLET_LINE = /^(\s*)(?:[-*+]|\d+[.)])(?:\s+(.*))?$/;
 
 /** The bullets of words, each with the ones nested under it, or why the words are not bullets nested one level at most. */
 const outline = (words: string): ReadonlyArray<Bullet> | { readonly refused: string } => {
-  const top: Array<{ text: string; nested: string[]; nestedAt: number | null }> = [];
+  const top: Array<{ text: string; nested: string[]; nestedAt: Option.Option<number> }> = [];
   for (const line of withoutAgentPrefix(words).split(/\r\n?|\n/)) {
     if (line.trim() === '') continue;
-    const bullet = BULLET_LINE.exec(line);
-    const last = top.at(-1);
-    if (bullet === null) {
+    const maybeBullet = Option.fromNullOr(BULLET_LINE.exec(line));
+    const maybeLast = EffectArray.last(top);
+    if (Option.isNone(maybeBullet)) {
       // An indented line goes on with the bullet above it.
-      if (last === undefined || !/^\s/.test(line)) return { refused: 'write every part as a bullet starting with "- "' };
-      if (last.nested.length > 0) last.nested[last.nested.length - 1] += ` ${line.trim()}`;
+      if (Option.isNone(maybeLast) || !/^\s/.test(line)) return { refused: 'write every part as a bullet starting with "- "' };
+      const last = maybeLast.value;
+      const lastNestedIndex = last.nested.length - 1;
+      const maybeLastNested = lastNestedIndex >= 0 ? EffectArray.get(last.nested, lastNestedIndex) : Option.none<string>();
+      if (Option.isSome(maybeLastNested)) last.nested[lastNestedIndex] = `${maybeLastNested.value} ${line.trim()}`;
       else last.text += ` ${line.trim()}`;
       continue;
     }
-    const indent = bullet[1]!.length;
-    const text = (bullet[2] ?? '').trim();
-    if (indent === 0) { top.push({ text, nested: [], nestedAt: null }); continue; }
-    if (last === undefined) return { refused: 'start with a bullet that is not indented' };
-    if (last.nestedAt !== null && indent > last.nestedAt) return { refused: 'nest bullets one level deep at most: an option or a detail is one bullet' };
-    last.nestedAt ??= indent;
+    const indent = Option.getOrElse(Option.fromUndefinedOr(maybeBullet.value[1]), () => '').length;
+    const text = Option.getOrElse(Option.fromUndefinedOr(maybeBullet.value[2]), () => '').trim();
+    if (indent === 0) { top.push({ text, nested: [], nestedAt: Option.none() }); continue; }
+    if (Option.isNone(maybeLast)) return { refused: 'start with a bullet that is not indented' };
+    const last = maybeLast.value;
+    if (Option.exists(last.nestedAt, (at) => indent > at)) return { refused: 'nest bullets one level deep at most: an option or a detail is one bullet' };
+    if (Option.isNone(last.nestedAt)) last.nestedAt = Option.some(indent);
     last.nested.push(text);
   }
   return top.map(({ text, nested }) => ({ text, nested }));
 };
 
 /** Whether a bullet opens with `label` and says something after it, or in the bullets under it. */
-const says = (bullet: Bullet | undefined, label: string): boolean =>
-  bullet !== undefined && bullet.text.startsWith(label) && (bullet.text.slice(label.length).trim() !== '' || bullet.nested.some((n) => n !== ''));
+const says = (maybeBullet: Option.Option<Bullet>, label: string): boolean =>
+  Option.exists(maybeBullet, (bullet) => bullet.text.startsWith(label) && (bullet.text.slice(label.length).trim() !== '' || bullet.nested.some((n) => n !== '')));
 
 /** Why words could never be an update in a conversation: not bullets, a plan, or the Done. None where they are none of these. */
-const shapeRefusal = (words: string): string | null => {
+const shapeRefusalOption = (words: string): Option.Option<string> => {
   const posted = `${AGENT_PREFIX} ${withoutAgentPrefix(words)}`;
-  if (isPlan(posted)) return `an update is no plan: leave out the ${PLAN} line`;
-  if (isDone(posted)) return `an update never starts "${DONE.trim()}", which marks the Done`;
-  return replyRefusal(words);
+  if (isPlan(posted)) return Option.some(`an update is no plan: leave out the ${PLAN} line`);
+  if (isDone(posted)) return Option.some(`an update never starts "${DONE.trim()}", which marks the Done`);
+  return replyRefusalOption(words);
 };
 
 /**
@@ -131,20 +137,22 @@ const shapeRefusal = (words: string): string | null => {
  * (`replyRefusal`): two bullets in order, "Done:" what was finished and "Remaining:" what remains, details nested one level
  * under them, in at most `MAX_PROGRESS_SENTENCES` sentences in all, the labels apart.
  */
-export const progressRefusal = (words: string): string | null => {
-  const why = shapeRefusal(words);
-  if (why !== null) return why;
+export const progressRefusalOption = (words: string): Option.Option<string> => {
+  const maybeWhy = shapeRefusalOption(words);
+  if (Option.isSome(maybeWhy)) return maybeWhy;
   const bullets = outline(words);
-  if ('refused' in bullets) return bullets.refused;
-  if (bullets.length !== 2 || !says(bullets[0], DONE_LABEL) || !says(bullets[1], REMAINING_LABEL)) {
-    return `a check-in is two bullets in order, each saying something: "${DONE_LABEL}" what was finished, and "${REMAINING_LABEL}" what remains`;
+  if ('refused' in bullets) return Option.some(bullets.refused);
+  if (bullets.length !== 2 || !says(EffectArray.get(bullets, 0), DONE_LABEL) || !says(EffectArray.get(bullets, 1), REMAINING_LABEL)) {
+    return Option.some(`a check-in is two bullets in order, each saying something: "${DONE_LABEL}" what was finished, and "${REMAINING_LABEL}" what remains`);
   }
   const sentences = bullets.flatMap((b) => [b.text, ...b.nested]).map(judgedUpdateWords).filter((text) => text !== '')
     .reduce((n, text) => n + sentencesIn(text), 0);
   return sentences > MAX_PROGRESS_SENTENCES
-    ? `a check-in holds at most ${MAX_PROGRESS_SENTENCES} sentences in all its bullets, and fewer where they say it. This one holds ${sentences}`
-    : null;
+    ? Option.some(`a check-in holds at most ${MAX_PROGRESS_SENTENCES} sentences in all its bullets, and fewer where they say it. This one holds ${sentences}`)
+    : Option.none();
 };
+
+export const progressRefusal = (words: string): string | null => Option.getOrNull(progressRefusalOption(words));
 
 /**
  * Why words are not a Blocked report; none where they are. They follow the protocol every agent reply follows
@@ -152,17 +160,22 @@ export const progressRefusal = (words: string): string | null => {
  * without the person, and the question, with each option a bullet of its own under it, two at least, one of them marked
  * "(recommended)" at its end.
  */
-export const blockedRefusal = (words: string): string | null => {
-  const why = shapeRefusal(words);
-  if (why !== null) return why;
+export const blockedRefusalOption = (words: string): Option.Option<string> => {
+  const maybeWhy = shapeRefusalOption(words);
+  if (Option.isSome(maybeWhy)) return maybeWhy;
   const bullets = outline(words);
-  if ('refused' in bullets) return bullets.refused;
-  const [done, remaining, question] = bullets;
-  if (bullets.length !== 3 || !says(done, DONE_LABEL) || !says(remaining, REMAINING_LABEL) || question === undefined) {
-    return `a Blocked report is three bullets in order: "${DONE_LABEL}" what has shipped so far, "${REMAINING_LABEL}" what is left and why it can't go on without the person, and the question, with each option a bullet of its own under it`;
+  if ('refused' in bullets) return Option.some(bullets.refused);
+  const maybeDone = EffectArray.get(bullets, 0);
+  const maybeRemaining = EffectArray.get(bullets, 1);
+  const maybeQuestion = EffectArray.get(bullets, 2);
+  if (bullets.length !== 3 || !says(maybeDone, DONE_LABEL) || !says(maybeRemaining, REMAINING_LABEL) || Option.isNone(maybeQuestion)) {
+    return Option.some(`a Blocked report is three bullets in order: "${DONE_LABEL}" what has shipped so far, "${REMAINING_LABEL}" what is left and why it can't go on without the person, and the question, with each option a bullet of its own under it`);
   }
-  if (!question.text.includes('?')) return 'the third bullet of a Blocked report is the question for the person, with its question mark';
-  if (question.nested.length < 2) return 'put each option of the question on a bullet of its own under it, two at least';
+  const question = maybeQuestion.value;
+  if (!question.text.includes('?')) return Option.some('the third bullet of a Blocked report is the question for the person, with its question mark');
+  if (question.nested.length < 2) return Option.some('put each option of the question on a bullet of its own under it, two at least');
   const recommended = question.nested.filter((option) => RECOMMENDED.test(option)).length;
-  return recommended === 1 ? null : 'mark the one option you recommend, and only that one, by ending it with "(recommended)"';
+  return recommended === 1 ? Option.none() : Option.some('mark the one option you recommend, and only that one, by ending it with "(recommended)"');
 };
+
+export const blockedRefusal = (words: string): string | null => Option.getOrNull(blockedRefusalOption(words));

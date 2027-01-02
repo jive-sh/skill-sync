@@ -3,6 +3,7 @@
  * skills folder holds one), the one whose `.local/` holds this machine's data, the synced skills folder around it, and the
  * code itself. The daemon locates them once at start (`locateSkillCopy`); a test passes its own folders.
  */
+import { Array as EffectArray, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { detectFolders } from '../agents';
@@ -53,17 +54,21 @@ export const skillCopies = (home: string): ReadonlyArray<string> => detectFolder
  * already holds the workflow's database, so a machine keeps its queue and records; else the first Claude account's copy.
  * None when the machine has no copy of the skill.
  */
-export const locateSkillCopy = (input: { readonly home: string; readonly claudeConfigDir: string | undefined }): SkillCopy | null => {
-  if (input.claudeConfigDir !== undefined) {
-    const set = path.join(input.claudeConfigDir, 'skills', OWNING_SKILL_FOLDER);
-    return fs.existsSync(path.join(set, 'SKILL.md')) ? copyAt(set) : null;
+export const locateSkillCopyOption = (input: { readonly home: string; readonly claudeConfigDir: string | undefined }): Option.Option<SkillCopy> => {
+  const maybeClaudeConfigDir = Option.fromUndefinedOr(input.claudeConfigDir);
+  if (Option.isSome(maybeClaudeConfigDir)) {
+    const set = path.join(maybeClaudeConfigDir.value, 'skills', OWNING_SKILL_FOLDER);
+    return fs.existsSync(path.join(set, 'SKILL.md')) ? Option.some(copyAt(set)) : Option.none();
   }
   const copies = skillCopies(input.home);
-  const withData = copies.find((d) => fs.existsSync(platformDatabase(copyAt(d).folders)));
-  const claude = copies.find((d) => /^\.claude(-|$)/.test(path.basename(path.dirname(path.dirname(d)))));
-  const chosen = withData ?? claude ?? copies[0];
-  return chosen === undefined ? null : copyAt(chosen);
+  const withData = EffectArray.findFirst(copies, (d) => fs.existsSync(platformDatabase(copyAt(d).folders)));
+  const claude = EffectArray.findFirst(copies, (d) => /^\.claude(-|$)/.test(path.basename(path.dirname(path.dirname(d)))));
+  const chosen = Option.orElse(Option.orElse(withData, () => claude), () => EffectArray.head(copies));
+  return Option.map(chosen, copyAt);
 };
+
+export const locateSkillCopy = (input: { readonly home: string; readonly claudeConfigDir: string | undefined }): SkillCopy | null =>
+  Option.getOrNull(locateSkillCopyOption(input));
 
 /** One file per feedback item handed to the workflow, named by the item's id. */
 export const intakeFolder = (f: WorkflowFolders) => path.join(f.local, 'intake');

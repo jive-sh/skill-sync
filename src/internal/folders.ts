@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { Option } from "effect";
 import { detectFolders } from "./agents";
 import { hashBytes, listLocalFiles, type Config } from "./config";
 import { fetchServer, refused } from "./server";
@@ -28,7 +29,8 @@ export function localSkills(folder: string, config: Config): LocalSkill[] {
     } catch {
       continue; // Deleted between listing and reading; the next check reports the folder as it is.
     }
-    byName.set(name, [...(byName.get(name) ?? []), { path, hash }]);
+    const existing = Option.getOrElse(Option.fromUndefinedOr(byName.get(name)), (): ReadonlyArray<FileHash> => []);
+    byName.set(name, [...existing, { path, hash }]);
   }
   return [...byName].map(([name, files]) => ({ name, files }));
 }

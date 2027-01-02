@@ -48,7 +48,7 @@ export interface IDaemonControl {
   retractFeedback(item: string): Effect.fn.Return<RetractionOutcome | RetractionRefused, DaemonError>;
   /** What the daemon is watching for comments and pull requests now, as its own reads found it. */
   watching(): Effect.fn.Return<{ readonly comments: Watching; readonly prWatch: PrWatching }, DaemonError>;
-  changeWatch(change: WatchChange): Effect.fn.Return<{ readonly changed: boolean; readonly unavailable: string | null }, DaemonError>;
+  changeWatch(change: WatchChange): Effect.fn.Return<{ readonly changed: boolean; readonly unavailable: Option.Option<string> }, DaemonError>;
   /** Hands over an agent's words for a comment it was told of; says what became of them. */
   reply(words: { readonly key: string; readonly text: string }): Effect.fn.Return<Replied, DaemonError>;
   /** The comment watch's flag rules, with each variant this machine cannot run. */

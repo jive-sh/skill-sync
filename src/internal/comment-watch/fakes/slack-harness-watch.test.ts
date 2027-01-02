@@ -1,6 +1,6 @@
 /** A whole watch on one place whose workflow answers through a Slack harness, so every source is tested with the same one. */
 import { expect, spyOn } from 'bun:test';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,7 +46,7 @@ export const answersThroughSlackHarness = async (place: AnsweredPlace) => {
   const turn = async () => {
     now += 61;
     place.later();
-    const find = watch.platform.steps.declaredWorkflows().find((w) => w.name === FIND_WORKFLOW)!;
+    const find = Option.getOrThrow(EffectArray.findFirst(watch.platform.steps.declaredWorkflows(), (w) => w.name === FIND_WORKFLOW));
     await watch.runtime.runPromise(find.startOn({ turn: now }, { wait: true }));
     await watch.deliver();
     await idle(DELIVER_WORKFLOW);
@@ -64,14 +64,14 @@ export const answersThroughSlackHarness = async (place: AnsweredPlace) => {
     expect(place.holding(PLAN)).toHaveLength(0);
     await turn();
     expect(invoke).toHaveBeenCalledTimes(2);
-    expect(invoke.mock.calls[1]![0].prompt).toContain(MODEL_MISSING_FAILURE);
+    expect(Option.getOrThrow(EffectArray.get(invoke.mock.calls, 1))[0].prompt).toContain(MODEL_MISSING_FAILURE);
     expect(place.holding(PLAN)).toHaveLength(1);
     expect(place.holding(PLAN)[0]).toContain(TEST_MODEL);
     place.approve(PLAN);
     await turn();
     expect(invoke).toHaveBeenCalledTimes(3);
     expect(invoke.mock.calls.map(([{ settings }]) => settings)).toEqual([reviewer, reviewer, reviewer]);
-    expect(invoke.mock.calls[2]![0].prompt).toContain(PLAN);
+    expect(Option.getOrThrow(EffectArray.get(invoke.mock.calls, 2))[0].prompt).toContain(PLAN);
     expect(place.holding(ANSWER)).toHaveLength(1);
     expect(place.holding(ANSWER)[0]).toContain(TEST_MODEL);
     expect(told.posts).toEqual([]);

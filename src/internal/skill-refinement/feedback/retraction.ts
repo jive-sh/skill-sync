@@ -75,8 +75,8 @@ export const makeManagedRetraction = (send: OrganizationSiteSender) => {
     const response = await send('/worker/feedback/retract', {}, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ item }),
     });
-    const body: unknown = await response.json().catch(() => null);
-    const maybeAnswer = Schema.decodeUnknownOption(OrganizationAnswer)(body);
+    const maybeBody: Option.Option<unknown> = await response.json().then(Option.some, () => Option.none<unknown>());
+    const maybeAnswer = Option.flatMap(maybeBody, Schema.decodeUnknownOption(OrganizationAnswer));
     if ([200, 404, 409].includes(response.status) && Option.isSome(maybeAnswer)) return maybeAnswer.value;
     // A 404 with no answer of ours is a route the organization doesn't have yet.
     if (response.status === 404) return { outcome: 'notOffered', status: response.status };
@@ -105,10 +105,13 @@ const refuse = (reason: RetractionRefusalReason, message: string) => Effect.fail
 
 /** What an installed item changed, as its task's fields record it. Pure. */
 const installedAs = (fields: unknown): string =>
-  Option.match(Schema.decodeUnknownOption(Installed)(fields), {
-    onNone: () => 'the change its task records',
-    onSome: ({ installed }) => (installed === null ? 'the change its task records' : `"${installed.rule}" in ${installed.skill}`),
-  });
+  Option.match(
+    Option.flatMap(Schema.decodeUnknownOption(Installed)(fields), ({ installed }) => Option.fromNullOr(installed)),
+    {
+      onNone: () => 'the change its task records',
+      onSome: (installed) => `"${installed.rule}" in ${installed.skill}`,
+    },
+  );
 
 /**
  * Retracts one item, by the id `skill-sync feedback` printed. An item in the outbox and not yet sent is withdrawn there.

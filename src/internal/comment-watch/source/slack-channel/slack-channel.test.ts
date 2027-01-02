@@ -11,6 +11,7 @@ import { CHANNEL, FakeSlack, MENTION, tokens } from './fake-slack.test';
 import { slackChannelKind } from './kind';
 import { slackTokenFile } from '../../../slack/app';
 import { isSlackChannel, slackChannelOfLink } from './settings';
+import { emojiOf, humanMessage, planRequest, requestPredatesPlan } from './messages';
 import { KEPT_OPEN } from '../kept-open';
 import type { SettleSignal } from '../interface';
 import { RESOLVING } from '../../protocol';
@@ -742,4 +743,38 @@ test('ordinary Slack answers keep their first bullet, nested list and links with
   expect((await run(() => source.thread(request))).at(-1)?.text).toBe(words);
   slack.reactors({ ts: sent.ts, name: '+1' }).add('UPERSON');
   expect(await read()).toEqual([]);
+});
+
+test('Slack link parsing, message helpers, and kind rendering handle absent and edge-case fields', () => {
+  expect(slackChannelOfLink('  https://slack.com/app_redirect?channel=C123ABC  ')).toEqual(Option.some('C123ABC'));
+  expect(slackChannelOfLink('https://slack.com/app_redirect')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://slack.com/app_redirect?channel=D123')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://workspace.slack.com:8443/archives/C123ABC')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://user@workspace.slack.com/archives/C123ABC')).toEqual(Option.none());
+
+  expect(emojiOf('+1::skin-tone-4')).toBe('👍');
+  expect(emojiOf('thumbsdown::skin-tone-2')).toBe('👎');
+  expect(emojiOf('eyes')).toBe('');
+
+  expect(humanMessage({ ts: '1.0', user: 'U1', text: 'hello' })).toBe(true);
+  expect(humanMessage({ ts: '1.0', user: 'USLACKBOT', text: 'hello' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', bot_id: 'B1', text: 'hello' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', subtype: 'channel_join', text: 'joined' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', subtype: 'file_share', text: 'shared' })).toBe(true);
+  expect(humanMessage({ ts: '1.0', user: 'U1' })).toBe(false);
+
+  expect(planRequest({ ts: '2.0', edited: { ts: '2.1' } }, {})).toEqual(Option.none());
+  expect(requestPredatesPlan({ ts: '1.0' }, { ts: '2.0' })).toBe(true);
+  expect(requestPredatesPlan({ ts: '1.0', edited: { ts: '1.5' } }, { ts: '2.0' })).toBe(true);
+  expect(requestPredatesPlan({ ts: '1.0', edited: { ts: '2.5' } }, { ts: '2.0' })).toBe(false);
+  expect(requestPredatesPlan({ ts: '1.0', edited: null }, { ts: '2.0' })).toBe(false);
+
+  const unnamed = watchedPlace(afterRead({
+    kept: null,
+    read: { id: CHANNEL, kind: 'slack-channel', name: null, missing: null, link: 'https://slack.com/app_redirect?channel=' + CHANNEL, entries: [] },
+    at: 1,
+  }));
+  expect(watchingLines({ state: 'watching', places: [unnamed] }, () => 'now')).toEqual([
+    'Slack channel ' + CHANNEL + '  read now  https://slack.com/app_redirect?channel=' + CHANNEL,
+  ]);
 });

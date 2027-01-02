@@ -237,6 +237,69 @@ test.each([
   }
 });
 
+test("a malformed conflict leaves the local edit pending until the service accepts it", async () => {
+  const refusals = new Map([["PUT /files", 409]]);
+  const service = fileService(refusals);
+  running.push(service.server);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const path = "jive/example.md";
+    const local = join(folder, path);
+    const bytes = Buffer.from("local edit\n");
+    mkdirSync(dirname(local));
+    writeFileSync(local, bytes);
+    const state: State = { cursor: 0, known: { [path]: "previous" }, skills: ["jive"] };
+    const config = configFor(service.endpoint);
+    const skills = new Set(["jive"]);
+
+    await expect(syncOnce(config, folder, state, skills)).rejects.toThrow(ServiceRefused);
+    expect(service.requests).toEqual(["GET /files?since=0", "PUT /files"]);
+    expect(state.known).toEqual({ [path]: "previous" });
+    expect(readFileSync(local)).toEqual(bytes);
+
+    refusals.clear();
+    expect((await syncOnce(config, folder, state, skills)).pushed).toEqual([path]);
+    expect(state.known).toEqual({ [path]: hashBytes(bytes) });
+    expect(service.contents).toEqual(new Map([[hashBytes(bytes), bytes]]));
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
+test.each([
+  { change: "deletion", maybeContent: Option.none<Buffer>() },
+  { change: "edit", maybeContent: Option.some(Buffer.from("later\n")) },
+])("a refused upload applies the service's later $change immediately", async ({ maybeContent }) => {
+  const service = fileService();
+  running.push(service.server);
+  const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
+  try {
+    const path = "jive/example.md";
+    const local = join(folder, path);
+    mkdirSync(dirname(local));
+    writeFileSync(local, "local edit\n");
+    const maybeHash = Option.map(maybeContent, hashBytes);
+    if (Option.isSome(maybeContent)) service.contents.set(hashBytes(maybeContent.value), maybeContent.value);
+    service.write({ path, hash: Option.getOrNull(maybeHash), editedAt: Date.now() + 60_000 });
+    // Start past the row so only the PUT response can reveal the newer version.
+    const state: State = { cursor: service.head(), known: { [path]: "previous" }, skills: ["jive"] };
+    const report = await syncOnce(configFor(service.endpoint), folder, state, new Set(["jive"]));
+    expect(report.pushed).toEqual([]);
+    expect(service.requests.slice(0, 2)).toEqual(["GET /files?since=1", "PUT /files"]);
+    if (Option.isSome(maybeContent)) {
+      expect(report.pulled).toEqual([path]);
+      expect(readFileSync(local)).toEqual(maybeContent.value);
+      expect(state.known).toEqual({ [path]: hashBytes(maybeContent.value) });
+    } else {
+      expect(report.deletedLocally).toEqual([path]);
+      expect(existsSync(local)).toBe(false);
+      expect(state.known).toEqual({});
+    }
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+});
+
 test("a newer service edit survives a refused deletion, failed download and retry", async () => {
   const folder = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
   try {

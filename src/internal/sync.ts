@@ -1,4 +1,4 @@
-import { Option } from "effect";
+import { Option, Schema } from "effect";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { hashBytes, isLock, listLocalFiles, type Config, type State } from "./config";
@@ -165,13 +165,13 @@ async function push(ctx: Cycle, present: Set<string>): Promise<void> {
     const bytes = readFileSync(file);
     const hash = hashBytes(bytes);
     if (state.known[path] === hash) continue;
-    const later = await put(config, { path, hash, content: Buffer.from(bytes).toString("base64"), editedAt: editedAt(file) });
-    if (later === undefined) {
+    const maybeLater = await put(config, { path, hash, content: Buffer.from(bytes).toString("base64"), editedAt: editedAt(file) });
+    if (Option.isNone(maybeLater)) {
       state.known[path] = hash;
       if (Option.isSome(ctx.maybeDeletions)) ctx.maybeDeletions.value.delete(path);
       report.pushed.push(path);
     } else {
-      await apply(ctx, { path, ...later }, present);
+      await apply(ctx, { path, ...maybeLater.value }, present);
     }
   }
 
@@ -183,15 +183,15 @@ async function push(ctx: Cycle, present: Set<string>): Promise<void> {
     if (Option.isSome(ctx.maybeDeletions) && existsSync(join(folder, path))) {
       throw new Error(`The local file ${path} reappeared before deletion. Retry the sync.`);
     }
-    const later = await put(config, { path, hash: null, content: null, editedAt: Date.now() });
-    if (later === undefined) {
+    const maybeLater = await put(config, { path, hash: null, content: null, editedAt: Date.now() });
+    if (Option.isNone(maybeLater)) {
       delete state.known[path];
       if (Option.isSome(ctx.maybeDeletions)) acknowledged.add(path);
       report.pushed.push(`${path} (deleted)`);
     } else {
       // A later service edit supersedes the local deletion even if its download fails.
       if (Option.isSome(ctx.maybeDeletions)) delete state.known[path];
-      await apply(ctx, { path, ...later }, present);
+      await apply(ctx, { path, ...maybeLater.value }, present);
     }
   }
   if (Option.isSome(ctx.maybeDeletions) && acknowledged.size > 0) {
@@ -231,10 +231,7 @@ async function confirmDeletions(input: {
 }
 
 /** The server's version of a file, as it answers a refused write. */
-interface ServerVersion {
-  readonly hash: string | null;
-  readonly editedAt: number;
-}
+type ServerVersion = Pick<RemoteFile, "hash" | "editedAt">;
 
 /**
  * Writes the server's version of a file here: its bytes with its edit time, or a deletion. Used by the
@@ -277,19 +274,29 @@ function removeEmptyParents(folder: string, file: string): void {
   }
 }
 
-/** Undefined when the server took the write; otherwise the later version it holds instead. */
-async function put(config: Config, request: PutFileRequest): Promise<ServerVersion | undefined> {
+const WriteConflict = Schema.Struct({
+  error: Schema.String,
+  currentHash: Schema.NullOr(Schema.String),
+  currentEditedAt: Schema.Finite,
+});
+const decodeConflict = Schema.decodeUnknownOption(Schema.fromJsonString(WriteConflict));
+
+/** A later version exists only on conflict. A conflict with a null hash means the server deleted the file. */
+async function put(config: Config, request: PutFileRequest): Promise<Option.Option<ServerVersion>> {
   const response = await fetchServer(config, "/files", {
     method: "PUT",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(request),
   });
+  if (response.ok) return Option.none();
   if (response.status === 409) {
-    const current = await response.json() as { currentHash: string | null; currentEditedAt: number };
-    return { hash: current.currentHash, editedAt: current.currentEditedAt };
+    const maybeConflict = decodeConflict(await response.clone().text());
+    if (Option.isSome(maybeConflict)) {
+      const { currentHash, currentEditedAt } = maybeConflict.value;
+      return Option.some({ hash: currentHash, editedAt: currentEditedAt });
+    }
   }
-  if (!response.ok) throw await refused({ route: `PUT /files ${request.path}`, response });
-  return undefined;
+  throw await refused({ route: `PUT /files ${request.path}`, response });
 }
 
 async function call(config: Config, path: string): Promise<Response> {

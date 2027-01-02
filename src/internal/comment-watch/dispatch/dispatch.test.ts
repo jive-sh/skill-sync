@@ -73,6 +73,25 @@ test('Discord threads and Slack roots share an assignment across messages but ne
     expect(key(start)).toBe(key(follow));
     expect(key(start)).not.toBe(key(follow, 'another'));
   }
+  const discordKey = (ref: string) => conversationKey('discord', { ref, target });
+  // Discord conversation keys prefer thread over root over message, and fall back to the raw ref on invalid JSON.
+  expect(discordKey(JSON.stringify({ message: '3', root: '2', thread: '1' }))).toBe(discordKey(JSON.stringify({ message: '9', thread: '1' })));
+  expect(discordKey(JSON.stringify({ message: '3', root: '2' }))).toBe(discordKey(JSON.stringify({ message: '9', root: '2' })));
+  expect(discordKey(JSON.stringify({ message: '3' }))).toBe(discordKey(JSON.stringify({ message: '3' })));
+  expect(discordKey('not-json')).toBe(keyOf({ of: JSON.stringify(['discord', target.id]), id: 'not-json' }));
+});
+
+test('DispatchExperiment falls back to t3 when a flag returns an unavailable or unknown variant', async () => {
+  const unavailable = new DispatchExperiment({
+    flags: { *variant() { return 'custom'; } },
+    variants: new Set(['t3', 'native']),
+  });
+  expect(await run(() => unavailable.assignmentOf('conv-1'))).toBe('t3');
+  const unknown = new DispatchExperiment({
+    flags: { *variant() { return 'unknown-variant'; } },
+    variants: new Set(VARIANTS),
+  });
+  expect(await run(() => unknown.assignmentOf('conv-1'))).toBe('t3');
 });
 
 test('a new conversation starts on t3 and keeps its assignment through changes to the split', async () => {

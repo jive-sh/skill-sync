@@ -198,15 +198,19 @@ test('a native Plan list containing the proposed steps becomes an approvable pla
 
 test('a Plan label without an enclosing list of steps stays an ordinary answer', () => {
   for (const answer of [
+    '',
     '- Plan ahead.\n  - I will check.',
     '- Plan\n- Budget',
     '- Plan\n  - First option.\n- Price\n  - No charge.',
     '- Details\n  - Plan\n    - First option.',
     '- Plan',
+    '- Plan\nModel: gpt-6.3-astra',
   ]) {
     expect(slackCommentDraft(answer)).toBe(answer);
     expect(isPlan('🤖: ' + slackCommentDraft(answer))).toBeFalse();
   }
+  expect(slackCommentDraft('- *Plan*\n\n  1. First step.\n  2. Second step.\nModel: gpt-6.3-astra'))
+    .toBe('**Plan**\n\n1. First step.\n2. Second step.\nModel: gpt-6.3-astra');
 });
 
 const reviewPlan = '**Plan**\n- Open review threads for rule team: https://github.com/acme/repo/pull/41';

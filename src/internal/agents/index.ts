@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
+import { Option } from "effect";
 import type { AccountUsage, LocalUse } from "../wire";
-import type { AccountContext, AccountReading, AgentSkills, AgentTool } from "./agent-tool";
+import { mapGet, noneIdentity, type AccountContext, type AccountReading, type AgentSkills, type AgentTool } from "./agent-tool";
 import { findCommand } from "./command";
 import { antigravity } from "./antigravity";
 import { claude } from "./claude";
@@ -40,18 +41,24 @@ const accountCache = new Map<string, CachedAccount>();
 const refreshing = new Map<string, { readonly reading: Promise<AccountReading>; expiresAt: number }>();
 
 const live = ({ identity, limits }: AccountReading) =>
-  identity !== null && limits.state === "reading" && limits.source === "account" && limits.cliFailure === undefined;
+  Option.isSome(Option.fromNullOr(identity))
+  && limits.state === "reading"
+  && limits.source === "account"
+  && Option.isNone(Option.fromUndefinedOr(limits.cliFailure));
 
 /**
  * Every account of every agent tool on this machine: who it is and its plan limits (from the tool's CLI,
  * at most every `ACCOUNT_READ_MS`), and this machine's use of it. One account's failure never hides another's.
  */
 export async function readUsage(input: Partial<AccountContext> = {}): Promise<AccountUsage[]> {
-  const home = input.home ?? homedir();
+  const home = Option.getOrElse(Option.fromUndefinedOr(input.home), homedir);
   const context: AccountContext = {
     home,
-    now: input.now ?? Date.now(),
-    findCommand: input.findCommand ?? ((command) => findCommand({ ...command, home })),
+    now: Option.getOrElse(Option.fromUndefinedOr(input.now), Date.now),
+    findCommand: Option.getOrElse(
+      Option.fromUndefinedOr(input.findCommand),
+      () => (command: { readonly name: string; readonly also?: ReadonlyArray<string> }) => findCommand({ ...command, home }),
+    ),
   };
   const now = context.now;
   const accounts = AGENT_TOOLS
@@ -81,40 +88,47 @@ export async function accountReading(input: {
 }): Promise<AccountReading> {
   const { tool, account, context } = input;
   const now = context.now;
-  const cached = accountCache.get(account);
-  if (cached !== undefined && now < cached.expiresAt &&
-    (!context.liveOnly || !cached.refreshable || now <= cached.startedAt)) return cached.reading;
-  if (context.liveOnly) {
-    if (context.liveOnly.signal.aborted) return { identity: null, limits: { state: "unknown", reason: "cancelled" } };
-    const pending = refreshing.get(account);
-    if (pending && now < pending.expiresAt) return pending.reading;
+  const maybeLiveOnly = Option.fromUndefinedOr(context.liveOnly);
+  const maybeCached = mapGet(accountCache, account);
+  if (Option.isSome(maybeCached) && now < maybeCached.value.expiresAt
+    && (Option.isNone(maybeLiveOnly) || !maybeCached.value.refreshable || now <= maybeCached.value.startedAt)) {
+    return maybeCached.value.reading;
+  }
+  if (Option.isSome(maybeLiveOnly)) {
+    if (maybeLiveOnly.value.signal.aborted) return { identity: noneIdentity, limits: { state: "unknown", reason: "cancelled" } };
+    const maybePending = mapGet(refreshing, account);
+    if (Option.isSome(maybePending) && now < maybePending.value.expiresAt) return maybePending.value.reading;
   }
   const entry = {
     startedAt: now,
     refreshable: false,
     expiresAt: now + ACCOUNT_READ_MS,
     reading: tool.readAccount(account, context).catch((cause: unknown): AccountReading =>
-      ({ identity: null, limits: { state: "unknown", reason: `could not read: ${describe(cause)}` } })),
+      ({ identity: noneIdentity, limits: { state: "unknown", reason: `could not read: ${describe(cause)}` } })),
   };
   const discard = () => {
-    if (refreshing.get(account) === entry) refreshing.delete(account);
+    if (Option.exists(mapGet(refreshing, account), (current) => current === entry)) refreshing.delete(account);
   };
-  if (context.liveOnly) {
+  if (Option.isSome(maybeLiveOnly)) {
     refreshing.set(account, entry);
     // A retry can arrive before the cancelled CLI has exited.
-    context.liveOnly.signal.addEventListener("abort", discard, { once: true });
+    maybeLiveOnly.value.signal.addEventListener("abort", discard, { once: true });
   } else accountCache.set(account, entry);
   const reading = await entry.reading;
-  if (context.liveOnly) {
-    context.liveOnly.signal.removeEventListener("abort", discard);
-    if (context.liveOnly.signal.aborted || refreshing.get(account) !== entry || accountCache.get(account) !== cached) {
+  if (Option.isSome(maybeLiveOnly)) {
+    maybeLiveOnly.value.signal.removeEventListener("abort", discard);
+    const sameCached = Option.match(maybeCached, {
+      onNone: () => Option.isNone(mapGet(accountCache, account)),
+      onSome: (cached) => Option.exists(mapGet(accountCache, account), (current) => current === cached),
+    });
+    if (maybeLiveOnly.value.signal.aborted || !Option.exists(mapGet(refreshing, account), (current) => current === entry) || !sameCached) {
       discard();
-      return { identity: null, limits: { state: "unknown", reason: "cancelled or superseded" } };
+      return { identity: noneIdentity, limits: { state: "unknown", reason: "cancelled or superseded" } };
     }
     if (!live(reading)) return reading;
     discard();
     if (reading.limits.state !== "reading" || reading.limits.asOf !== now) {
-      return { identity: null, limits: { state: "unknown", reason: "superseded" } };
+      return { identity: noneIdentity, limits: { state: "unknown", reason: "superseded" } };
     }
     accountCache.set(account, entry);
   }
@@ -126,6 +140,8 @@ export async function accountReading(input: {
 /** When the first limit the reading shows resets after `now`, in milliseconds; never when none does. Pure. */
 const firstResetAfter = (input: { readonly reading: AccountReading; readonly now: number }): number =>
   input.reading.limits.state !== "reading" ? Infinity
-    : Math.min(...input.reading.limits.windows.flatMap((window) => window.resetsAt !== null && window.resetsAt > input.now ? [window.resetsAt] : []));
+    : Math.min(...input.reading.limits.windows.flatMap((window) =>
+      Option.toArray(Option.filter(Option.fromNullOr(window.resetsAt), (resetsAt) => resetsAt > input.now)),
+    ));
 
 const describe = (cause: unknown): string => cause instanceof Error ? cause.message : String(cause);

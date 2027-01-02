@@ -1,10 +1,10 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
-import { Result, Schema, SchemaIssue } from "effect";
-import type { AccountIdentity, AccountLimits, LocalUse, Money, UsageWindow } from "../wire";
+import { Array as EffectArray, Option, Result, Schema, SchemaIssue } from "effect";
+import type { AccountIdentity, AccountLimits, AccountUsage, LocalUse, Money, UsageWindow } from "../wire";
 import {
-  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, USD_MICROS, homesNamed, inSessionOrder, isDirectory, linesFromEnd, parseJson, unknownShape, windowName,
+  CLI_TIMEOUT_MS, DAY_MS, PERIOD_DAYS, USD_MICROS, captureAt, homesNamed, inSessionOrder, isDirectory, linesFromEnd, mapGet, noneIdentity, noneString, parseJson, recordGet, unknownShape, windowName,
   type AccountContext, type AccountReading, type AgentTool,
 } from "./agent-tool";
 import { runCommand } from "./command";
@@ -63,14 +63,16 @@ const accountUsesBedrock = (accountPath: string): boolean => {
 // ── The account ─────────────────────────────────────────────────────────────────────────────────────
 
 async function readClaudeAccount(accountPath: string, { home, now, findCommand, liveOnly }: AccountContext): Promise<AccountReading> {
-  const fallback = (reason: string): AccountReading => liveOnly
-    ? { identity: null, limits: { state: "unknown", reason } }
+  const maybeLiveOnly = Option.fromUndefinedOr(liveOnly);
+  const fallback = (reason: string): AccountReading => Option.isSome(maybeLiveOnly)
+    ? { identity: noneIdentity, limits: { state: "unknown", reason } }
     : savedAccount(accountPath, home, reason);
   if (accountUsesBedrock(accountPath)) {
-    return { identity: null, limits: { state: "none", reason: "Amazon Bedrock has no plan limits" } };
+    return { identity: noneIdentity, limits: { state: "none", reason: "Amazon Bedrock has no plan limits" } };
   }
-  const command = findCommand({ name: "claude", also: [join(home, ".claude", "local", "claude")] });
-  if (command === undefined) return fallback("`claude` was not found");
+  const maybeCommand = Option.fromUndefinedOr(findCommand({ name: "claude", also: [join(home, ".claude", "local", "claude")] }));
+  if (Option.isNone(maybeCommand)) return fallback("`claude` was not found");
+  const command = maybeCommand.value;
   const { CLAUDE_CONFIG_DIR: _inherited, ...env } = process.env;
   const run = (args: ReadonlyArray<string>) => runCommand({
     command,
@@ -79,7 +81,7 @@ async function readClaudeAccount(accountPath: string, { home, now, findCommand, 
     // Away from any project, so no project's settings or hooks apply.
     cwd: tmpdir(),
     timeoutMs: CLI_TIMEOUT_MS,
-    ...(liveOnly && { signal: liveOnly.signal }),
+    ...(Option.isSome(maybeLiveOnly) ? { signal: maybeLiveOnly.value.signal } : {}),
   });
   const [auth, usage] = await Promise.all([
     run(["auth", "status"]),
@@ -87,15 +89,20 @@ async function readClaudeAccount(accountPath: string, { home, now, findCommand, 
     run(["-p", "/usage", "--no-session-persistence"]),
   ]);
   // Signed out, it still prints its JSON, and exits 1.
-  const status = auth.failure === undefined ? parseAuthStatus(auth.stdout) : undefined;
-  if (status === undefined || (status.kind === "changed" && auth.status !== 0)) {
-    return fallback(`\`claude auth status\` failed: ${auth.failure ?? (auth.stderr.trim().slice(0, 160) || `exit ${auth.status}`)}`);
+  const maybeAuthFailure = Option.fromUndefinedOr(auth.failure);
+  const maybeStatus = Option.isNone(maybeAuthFailure) ? Option.some(parseAuthStatus(auth.stdout)) : Option.none<AuthStatus>();
+  if (Option.isNone(maybeStatus) || (maybeStatus.value.kind === "changed" && auth.status !== 0)) {
+    const detail = Option.getOrElse(maybeAuthFailure, () => auth.stderr.trim().slice(0, 160) || `exit ${auth.status}`);
+    return fallback(`\`claude auth status\` failed: ${detail}`);
   }
-  if (status.kind === "changed") return { identity: null, limits: status.limits };
-  if (status.kind === "signedOut") return { identity: null, limits: { state: "none", reason: "signed out" } };
+  const status = maybeStatus.value;
+  if (status.kind === "changed") return { identity: noneIdentity, limits: status.limits };
+  if (status.kind === "signedOut") return { identity: noneIdentity, limits: { state: "none", reason: "signed out" } };
   if (status.kind === "noPlan") return { identity: status.identity, limits: { state: "none", reason: status.reason } };
-  if (usage.failure !== undefined || usage.status !== 0) {
-    const saved = fallback(`\`claude -p /usage\` failed: ${usage.failure ?? (usage.stderr.trim().slice(0, 160) || `exit ${usage.status}`)}`);
+  const maybeUsageFailure = Option.fromUndefinedOr(usage.failure);
+  if (Option.isSome(maybeUsageFailure) || usage.status !== 0) {
+    const detail = Option.getOrElse(maybeUsageFailure, () => usage.stderr.trim().slice(0, 160) || `exit ${usage.status}`);
+    const saved = fallback(`\`claude -p /usage\` failed: ${detail}`);
     return { identity: status.identity, limits: saved.limits };
   }
   return { identity: status.identity, limits: parseUsageOutput(usage.stdout, now) };
@@ -113,23 +120,31 @@ const AuthStatus = Schema.Struct({
 export type AuthStatus =
   | { readonly kind: "subscription"; readonly identity: AccountIdentity }
   /** Signed in another way (an API key, a cloud provider): no plan limits to read. */
-  | { readonly kind: "noPlan"; readonly identity: AccountIdentity | null; readonly reason: string }
+  | { readonly kind: "noPlan"; readonly identity: AccountUsage["identity"]; readonly reason: string }
   | { readonly kind: "signedOut" }
   | { readonly kind: "changed"; readonly limits: AccountLimits };
 
 /** What `claude auth status` prints: JSON naming the sign-in method, and for claude.ai the account. */
 export function parseAuthStatus(stdout: string): AuthStatus {
-  const decoded = Schema.decodeUnknownResult(AuthStatus)(parseJson(stdout.trim()));
+  const decoded = Schema.decodeUnknownResult(AuthStatus)(Option.getOrUndefined(parseJson(stdout.trim())));
   if (Result.isFailure(decoded)) return { kind: "changed", limits: unknownShape("`claude auth status` output", decoded.failure.issue) };
   const status = decoded.success;
   if (!status.loggedIn) return { kind: "signedOut" };
-  const identity: AccountIdentity | null = typeof status.orgId === "string" && typeof status.email === "string"
-    ? { id: status.orgId, email: status.email, plan: status.subscriptionType ?? null }
-    : null;
-  if (status.authMethod !== "claude.ai" || identity === null) {
-    return { kind: "noPlan", identity, reason: `signed in with ${status.authMethod ?? status.apiProvider ?? "an API key"}: no plan limits` };
+  const maybeIdentity = Option.flatMap(Option.fromNullishOr(status.orgId), (id) =>
+    Option.map(Option.fromNullishOr(status.email), (email): AccountIdentity => ({
+      id,
+      email,
+      plan: Option.getOrNull(Option.fromNullishOr(status.subscriptionType)),
+    })),
+  );
+  if (status.authMethod !== "claude.ai" || Option.isNone(maybeIdentity)) {
+    const method = Option.getOrElse(
+      Option.orElse(Option.fromUndefinedOr(status.authMethod), () => Option.fromUndefinedOr(status.apiProvider)),
+      () => "an API key",
+    );
+    return { kind: "noPlan", identity: Option.getOrNull(maybeIdentity), reason: `signed in with ${method}: no plan limits` };
   }
-  return { kind: "subscription", identity };
+  return { kind: "subscription", identity: maybeIdentity.value };
 }
 
 /**
@@ -147,19 +162,36 @@ const USAGE_LINE = /^Current (session|day|week|month)(?: \(([^)]+)\))?: (\d+(?:\
 export function parseUsageOutput(stdout: string, now: number): AccountLimits {
   const windows: UsageWindow[] = [];
   for (const raw of stdout.split("\n")) {
-    const match = USAGE_LINE.exec(raw.trim());
-    if (match === null) continue;
-    const [, period, scope, used, resets, timeZone] = match;
+    const maybeMatch = Option.fromNullOr(USAGE_LINE.exec(raw.trim()));
+    if (Option.isNone(maybeMatch)) continue;
+    const match = maybeMatch.value;
+    const maybePeriod = captureAt(match, 1);
+    const maybeUsed = captureAt(match, 3);
+    if (Option.isNone(maybePeriod) || Option.isNone(maybeUsed)) continue;
+    const period = maybePeriod.value;
+    const maybeScope = captureAt(match, 2);
+    const maybeResets = captureAt(match, 4);
+    const maybeTimeZone = captureAt(match, 5);
     // A session is Claude's 5-hour limit.
-    const minutes = period === "session" ? 300 : period === "day" ? 24 * 60 : period === "week" ? 7 * 24 * 60 : null;
-    let resetsAt: number | null = null;
-    if (resets !== undefined && timeZone !== undefined) {
-      const parsed = parseResetTime({ text: resets, timeZone, now });
-      if (parsed === undefined) return { state: "unknown", reason: `\`claude /usage\` changed shape: reset time "${resets} (${timeZone})"` };
-      resetsAt = parsed;
+    const maybeMinutes = period === "session" ? Option.some(300)
+      : period === "day" ? Option.some(24 * 60)
+      : period === "week" ? Option.some(7 * 24 * 60)
+      : Option.none<number>();
+    let maybeResetsAt: Option.Option<number> = Option.none();
+    if (Option.isSome(maybeResets) && Option.isSome(maybeTimeZone)) {
+      const maybeParsed = parseResetTimeOption({ text: maybeResets.value, timeZone: maybeTimeZone.value, now });
+      if (Option.isNone(maybeParsed)) {
+        return { state: "unknown", reason: `\`claude /usage\` changed shape: reset time "${maybeResets.value} (${maybeTimeZone.value})"` };
+      }
+      maybeResetsAt = maybeParsed;
     }
+    const minutes = Option.getOrNull(maybeMinutes);
     const base = period === "month" ? "monthly" : windowName(minutes);
-    windows.push({ name: scope === undefined || scope === "all models" ? base : `${base} ${scope}`, minutes, usedPercent: Number(used), resetsAt });
+    const name = Option.match(Option.filter(maybeScope, (scope) => scope !== "all models"), {
+      onNone: () => base,
+      onSome: (scope) => `${base} ${scope}`,
+    });
+    windows.push({ name, minutes, usedPercent: Number(maybeUsed.value), resetsAt: Option.getOrNull(maybeResetsAt) });
   }
   if (windows.length === 0) {
     return { state: "unknown", reason: `\`claude /usage\` changed shape: no "Current …: N% used" line in "${stdout.trim().slice(0, 120)}"` };
@@ -174,59 +206,90 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
  */
 const RESET_TIME = /^(?:([A-Z][a-z]{2}) (\d{1,2})(?:, (\d{4}))?(?: at |, ))?(\d{1,2})(?::(\d{2}))?(am|pm)$/;
 
+function parseResetTimeOption(input: { readonly text: string; readonly timeZone: string; readonly now: number }): Option.Option<number> {
+  const maybeMatch = Option.fromNullOr(RESET_TIME.exec(input.text.trim()));
+  if (Option.isNone(maybeMatch)) return Option.none();
+  const match = maybeMatch.value;
+  const maybeMonthName = captureAt(match, 1);
+  const maybeDay = captureAt(match, 2);
+  const maybeYear = captureAt(match, 3);
+  const maybeHour12 = captureAt(match, 4);
+  const maybeMinute = captureAt(match, 5);
+  const maybeMeridiem = captureAt(match, 6);
+  if (Option.isNone(maybeHour12) || Option.isNone(maybeMeridiem)) return Option.none();
+  const hour = (Number(maybeHour12.value) % 12) + (maybeMeridiem.value === "pm" ? 12 : 0);
+  const minute = Number(Option.getOrElse(maybeMinute, () => "0"));
+  const maybeToday = wallClock(input.now, input.timeZone);
+  if (Option.isNone(maybeToday)) return Option.none();
+  const today = maybeToday.value;
+  const at = (y: number, m: number, d: number) => zonedTime({ year: y, month: m, day: d, hour, minute, timeZone: input.timeZone });
+  if (Option.isNone(maybeMonthName)) {
+    return Option.flatMap(at(today.year, today.month, today.day), (sameDay) =>
+      sameDay >= input.now - 60_000 ? Option.some(sameDay) : at(today.year, today.month, today.day + 1),
+    );
+  }
+  const month = MONTHS.indexOf(maybeMonthName.value);
+  if (month === -1 || Option.isNone(maybeDay)) return Option.none();
+  const day = Number(maybeDay.value);
+  if (Option.isSome(maybeYear)) return at(Number(maybeYear.value), month, day);
+  const candidates = [today.year - 1, today.year, today.year + 1].flatMap((y) => Option.toArray(at(y, month, day)));
+  return Option.map(EffectArray.head(candidates), (first) =>
+    candidates.reduce((best, candidate) => Math.abs(candidate - input.now) < Math.abs(best - input.now) ? candidate : best, first),
+  );
+}
+
 /**
  * A reset time as `/usage` prints it, a wall-clock time in a named time zone, in milliseconds since the
  * epoch. Without a year, the year that puts it nearest to now; without a date, the next such time.
  * Undefined when it is not in that form or the zone is unknown.
  */
 export function parseResetTime(input: { readonly text: string; readonly timeZone: string; readonly now: number }): number | undefined {
-  const match = RESET_TIME.exec(input.text.trim());
-  if (match === null) return undefined;
-  const [, monthName, day, year, hour12, minute, meridiem] = match;
-  const hour = (Number(hour12) % 12) + (meridiem === "pm" ? 12 : 0);
-  let today: { year: number; month: number; day: number };
-  try {
-    today = wallClock(input.now, input.timeZone);
-  } catch {
-    return undefined;
-  }
-  const at = (y: number, m: number, d: number) => zonedTime({ year: y, month: m, day: d, hour, minute: Number(minute ?? 0), timeZone: input.timeZone });
-  if (monthName === undefined) {
-    const sameDay = at(today.year, today.month, today.day);
-    return sameDay >= input.now - 60_000 ? sameDay : at(today.year, today.month, today.day + 1);
-  }
-  const month = MONTHS.indexOf(monthName);
-  if (month === -1) return undefined;
-  if (year !== undefined) return at(Number(year), month, Number(day));
-  return [today.year - 1, today.year, today.year + 1]
-    .map((y) => at(y, month, Number(day)))
-    .reduce((best, candidate) => Math.abs(candidate - input.now) < Math.abs(best - input.now) ? candidate : best);
+  return Option.getOrUndefined(parseResetTimeOption(input));
 }
 
-/** The date and time in a time zone at an instant; month counted from 0, as `Date.UTC` takes it. Throws for an unknown zone. */
-function wallClock(at: number, timeZone: string): { year: number; month: number; day: number; hour: number; minute: number; second: number } {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
-    timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
-  }).formatToParts(new Date(at)).map((part) => [part.type, Number(part.value)]));
-  return { year: parts["year"]!, month: parts["month"]! - 1, day: parts["day"]!, hour: parts["hour"]!, minute: parts["minute"]!, second: parts["second"]! };
+/** The date and time in a time zone at an instant; month counted from 0, as `Date.UTC` takes it. None for an unknown zone. */
+function wallClock(at: number, timeZone: string): Option.Option<{ year: number; month: number; day: number; hour: number; minute: number; second: number }> {
+  let formatted: Intl.DateTimeFormatPart[];
+  try {
+    formatted = new Intl.DateTimeFormat("en-US", {
+      timeZone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric",
+    }).formatToParts(new Date(at));
+  } catch {
+    return Option.none();
+  }
+  const parts = Object.fromEntries(formatted.map((part) => [part.type, Number(part.value)]));
+  return Option.map(
+    Option.all({
+      year: recordGet(parts, "year"),
+      month: recordGet(parts, "month"),
+      day: recordGet(parts, "day"),
+      hour: recordGet(parts, "hour"),
+      minute: recordGet(parts, "minute"),
+      second: recordGet(parts, "second"),
+    }),
+    (clock) => ({ ...clock, month: clock.month - 1 }),
+  );
 }
 
 /** The instant a wall-clock time in a time zone names: its UTC reading, moved by the zone's offset at that instant. */
-function zonedTime(input: { year: number; month: number; day: number; hour: number; minute: number; timeZone: string }): number {
+function zonedTime(input: { year: number; month: number; day: number; hour: number; minute: number; timeZone: string }): Option.Option<number> {
   const asUtc = Date.UTC(input.year, input.month, input.day, input.hour, input.minute);
-  const offsetAt = (instant: number) => {
-    const clock = wallClock(instant, input.timeZone);
-    return Date.UTC(clock.year, clock.month, clock.day, clock.hour, clock.minute, clock.second) - Math.floor(instant / 1000) * 1000;
-  };
-  const guess = asUtc - offsetAt(asUtc);
-  // Across a daylight-saving change the offset at the guess can differ from the one first assumed.
-  return asUtc - offsetAt(guess);
+  const offsetAt = (instant: number): Option.Option<number> =>
+    Option.map(
+      wallClock(instant, input.timeZone),
+      (clock) => Date.UTC(clock.year, clock.month, clock.day, clock.hour, clock.minute, clock.second) - Math.floor(instant / 1000) * 1000,
+    );
+  return Option.flatMap(offsetAt(asUtc), (firstOffset) => {
+    const guess = asUtc - firstOffset;
+    // Across a daylight-saving change the offset at the guess can differ from the one first assumed.
+    return Option.map(offsetAt(guess), (secondOffset) => asUtc - secondOffset);
+  });
 }
 
 /** The account as the account's `.claude.json` last recorded it, for when the CLI cannot be asked. */
 function savedAccount(accountPath: string, home: string, why: string): AccountReading {
   const statePath = claudeStatePath(accountPath, home);
-  if (!existsSync(statePath)) return { identity: null, limits: { state: "unknown", reason: why } };
+  if (!existsSync(statePath)) return { identity: noneIdentity, limits: { state: "unknown", reason: why } };
   const saved = parseClaudeState(readFileSync(statePath, "utf-8"));
   const limits: AccountLimits = saved.limits.state === "reading" ? { ...saved.limits, cliFailure: why }
     : saved.limits.state === "none" ? { state: "unknown", reason: why }
@@ -252,17 +315,15 @@ const CLAUDE_TAIL_BYTES = 16 * 1024 * 1024;
  * `CLAUDE_CODE_USE_MANTLE` selects Bedrock's Mantle endpoint. Set only in a shell, it is invisible here;
  * the model IDs in the account's sessions then say Bedrock instead.
  */
+const decodeSettingsWithEnv = Schema.decodeUnknownOption(Schema.Struct({ env: Schema.Record(Schema.String, Schema.Unknown) }));
+
 export function settingsUseBedrock(text: string): boolean {
-  let settings: unknown;
-  try {
-    settings = JSON.parse(text);
-  } catch {
-    return false;
-  }
-  const env = Schema.decodeUnknownOption(Schema.Struct({ env: Schema.Record(Schema.String, Schema.Unknown) }))(settings);
-  if (env._tag === "None") return false;
-  return [env.value.env["CLAUDE_CODE_USE_BEDROCK"], env.value.env["CLAUDE_CODE_USE_MANTLE"]]
-    .some((value) => value === true || (typeof value === "string" && /^(1|true)$/i.test(value.trim())));
+  const maybeEnv = Option.flatMap(parseJson(text), decodeSettingsWithEnv);
+  return Option.exists(maybeEnv, ({ env }) =>
+    [recordGet(env, "CLAUDE_CODE_USE_BEDROCK"), recordGet(env, "CLAUDE_CODE_USE_MANTLE")].some((maybeValue) =>
+      Option.exists(maybeValue, (value) => value === true || (typeof value === "string" && /^(1|true)$/i.test(value.trim()))),
+    ),
+  );
 }
 
 /**
@@ -317,24 +378,27 @@ function forgetOtherSessionFiles(projects: string, current: ReadonlySet<string>)
  * The cost a session file last saved, and when the session was last active before that save: the time of the
  * nearest earlier line that has one, since the cost line itself carries no time.
  */
+const isCostStateEntry = Schema.is(Schema.Struct({ type: Schema.Literal("cost-state") }));
+const decodeTimestampEntry = Schema.decodeUnknownOption(Schema.Struct({ timestamp: Schema.String }));
+
 export function latestSessionCost(file: { readonly path: string; readonly modifiedAt: number }): SessionCost {
-  const cached = sessionCostCache.get(file.path);
-  if (cached !== undefined && cached.modifiedAt === file.modifiedAt) return cached.cost;
-  let found: Extract<SessionCost, { kind: "cost" }> | undefined;
+  const maybeCached = Option.filter(mapGet(sessionCostCache, file.path), (entry) => entry.modifiedAt === file.modifiedAt);
+  if (Option.isSome(maybeCached)) return maybeCached.value.cost;
+  let maybeFound: Option.Option<Extract<SessionCost, { kind: "cost" }>> = Option.none();
   let cost: SessionCost = { kind: "none" };
   for (const line of linesFromEnd(file.path, CLAUDE_TAIL_BYTES)) {
-    if (found === undefined) {
+    if (Option.isNone(maybeFound)) {
       // Cheap test first: only the cost line is worth parsing until it is found.
       if (!line.includes("\"cost-state\"")) continue;
-      const entry = parseJson(line);
-      if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "cost-state") continue;
-      const decoded = Schema.decodeUnknownResult(CostState)(entry);
+      const maybeEntry = Option.filter(parseJson(line), isCostStateEntry);
+      if (Option.isNone(maybeEntry)) continue;
+      const decoded = Schema.decodeUnknownResult(CostState)(maybeEntry.value);
       if (Result.isFailure(decoded)) {
         cost = { kind: "changed", issue: decoded.failure.issue };
         break;
       }
       const state = decoded.success;
-      found = {
+      const found: Extract<SessionCost, { kind: "cost" }> = {
         kind: "cost",
         sessionId: state.sessionId,
         costUsd: state.totalCostUSD,
@@ -342,16 +406,17 @@ export function latestSessionCost(file: { readonly path: string; readonly modifi
         partial: state.hasUnknownModelCost === true,
         models: Object.keys(state.modelUsage),
       };
+      maybeFound = Option.some(found);
       cost = found;
       continue;
     }
     if (!line.includes("\"timestamp\"")) continue;
-    const entry = parseJson(line);
-    const at = typeof entry === "object" && entry !== null && "timestamp" in entry && typeof entry.timestamp === "string"
-      ? Date.parse(entry.timestamp)
-      : NaN;
-    if (Number.isFinite(at)) {
-      cost = { ...found, lastActiveAt: at };
+    const maybeAt = Option.filter(
+      Option.map(Option.flatMap(parseJson(line), decodeTimestampEntry), (entry) => Date.parse(entry.timestamp)),
+      Number.isFinite,
+    );
+    if (Option.isSome(maybeAt)) {
+      cost = { ...maybeFound.value, lastActiveAt: maybeAt.value };
       break;
     }
   }
@@ -366,14 +431,16 @@ export function latestSessionCost(file: { readonly path: string; readonly modifi
  * started with, so the sum can count that part twice.
  */
 export function estimateSpend(input: { readonly sessions: ReadonlyArray<SessionCost>; readonly bedrockSetting: boolean; readonly now: number }): LocalUse {
-  const changed = input.sessions.find((session) => session.kind === "changed");
-  if (changed !== undefined) return unknownShape("Claude Code's session cost record", changed.issue);
+  const maybeChanged = EffectArray.findFirst(input.sessions, (session) => session.kind === "changed");
+  if (Option.isSome(maybeChanged) && maybeChanged.value.kind === "changed") {
+    return unknownShape("Claude Code's session cost record", maybeChanged.value.issue);
+  }
   const since = input.now - PERIOD_DAYS * DAY_MS;
   const bySession = new Map<string, Extract<SessionCost, { kind: "cost" }>>();
   for (const session of input.sessions) {
     if (session.kind !== "cost" || session.lastActiveAt < since) continue;
-    const seen = bySession.get(session.sessionId);
-    if (seen === undefined || session.costUsd > seen.costUsd) bySession.set(session.sessionId, session);
+    const maybeSeen = mapGet(bySession, session.sessionId);
+    if (Option.isNone(maybeSeen) || session.costUsd > maybeSeen.value.costUsd) bySession.set(session.sessionId, session);
   }
   const counted = [...bySession.values()];
   if (counted.length === 0) return { state: "none" };
@@ -383,7 +450,9 @@ export function estimateSpend(input: { readonly sessions: ReadonlyArray<SessionC
     ...USD_MICROS,
     sessions: inSessionOrder(counted.map((session) => ({ id: session.sessionId, amount: Math.round(session.costUsd * 10 ** USD_MICROS.exponent), lastActiveAt: session.lastActiveAt }))),
     partial: counted.some((session) => session.partial),
-    provider: input.bedrockSetting || counted.some((session) => session.models.some(isBedrockModelId)) ? "bedrock" : null,
+    provider: input.bedrockSetting || counted.some((session) => session.models.some(isBedrockModelId))
+      ? "bedrock"
+      : Option.getOrNull(Option.none<"bedrock">()),
   };
 }
 
@@ -406,41 +475,50 @@ const OAuthAccount = Schema.Struct({ emailAddress: Schema.String, organizationUu
 /** Claude's documented window lengths: its status line calls them the 5-hour and 7-day limits. */
 const CLAUDE_WINDOWS = [["five_hour", 300], ["seven_day", 7 * 24 * 60]] as const;
 
+const decodeStateRecord = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown));
+const decodeOAuthAccount = Schema.decodeUnknownOption(OAuthAccount);
+const decodeClaudeMoney = Schema.decodeUnknownOption(ClaudeMoney);
+
 /**
  * The account and its plan usage as Claude Code last recorded them in the account's `.claude.json`: who
  * signed in under `oauthAccount`, the usage it last fetched under `cachedUsageUtilization`.
  */
 export function parseClaudeState(text: string): AccountReading {
-  let state: unknown;
-  try {
-    state = JSON.parse(text);
-  } catch {
+  const maybeParsed = parseJson(text);
+  if (Option.isNone(maybeParsed)) {
     // Claude Code rewrites the file while it runs; a half-written one reads fine a moment later.
-    return { identity: null, limits: { state: "unknown", reason: "the account's .claude.json is not valid JSON" } };
+    return { identity: noneIdentity, limits: { state: "unknown", reason: "the account's .claude.json is not valid JSON" } };
   }
-  if (typeof state !== "object" || state === null) return { identity: null, limits: { state: "none", reason: "no usage recorded" } };
-  const account = Schema.decodeUnknownOption(OAuthAccount)("oauthAccount" in state ? state.oauthAccount : undefined);
-  const identity: AccountIdentity | null = account._tag === "Some"
-    ? { id: account.value.organizationUuid, email: account.value.emailAddress, plan: null }
-    : null;
-  if (!("cachedUsageUtilization" in state)) return { identity, limits: { state: "none", reason: "no usage recorded" } };
-  const decoded = Schema.decodeUnknownResult(ClaudeUsageCache)(state.cachedUsageUtilization);
+  const maybeState = decodeStateRecord(maybeParsed.value);
+  if (Option.isNone(maybeState)) return { identity: noneIdentity, limits: { state: "none", reason: "no usage recorded" } };
+  const state = maybeState.value;
+  const maybeAccount = Option.flatMap(recordGet(state, "oauthAccount"), decodeOAuthAccount);
+  const identity: AccountUsage["identity"] = Option.getOrNull(
+    Option.map(maybeAccount, (account): AccountIdentity => ({
+      id: account.organizationUuid,
+      email: account.emailAddress,
+      plan: noneString,
+    })),
+  );
+  const maybeCache = recordGet(state, "cachedUsageUtilization");
+  if (Option.isNone(maybeCache)) return { identity, limits: { state: "none", reason: "no usage recorded" } };
+  const decoded = Schema.decodeUnknownResult(ClaudeUsageCache)(maybeCache.value);
   if (Result.isFailure(decoded)) return { identity, limits: unknownShape("Claude Code's usage cache", decoded.failure.issue) };
   const cache = decoded.success;
 
   const windows: UsageWindow[] = [];
   for (const [key, minutes] of CLAUDE_WINDOWS) {
-    const window = cache.utilization[key];
-    if (window === undefined || window === null) continue;
-    const resetsAt = window.resets_at === null ? null : Date.parse(window.resets_at);
-    if (resetsAt !== null && !Number.isFinite(resetsAt)) {
+    const maybeWindow = Option.fromNullishOr(cache.utilization[key]);
+    if (Option.isNone(maybeWindow)) continue;
+    const window = maybeWindow.value;
+    const maybeResetsAt = Option.map(Option.fromNullOr(window.resets_at), Date.parse);
+    if (Option.exists(maybeResetsAt, (resetsAt) => !Number.isFinite(resetsAt))) {
       return { identity, limits: { state: "unknown", reason: `Claude Code's usage cache changed shape: ${key}.resets_at is not a time` } };
     }
-    windows.push({ name: windowName(minutes), minutes, usedPercent: window.utilization, resetsAt });
+    windows.push({ name: windowName(minutes), minutes, usedPercent: window.utilization, resetsAt: Option.getOrNull(maybeResetsAt) });
   }
 
-  const spend = cache.utilization.spend;
-  const limit = Schema.decodeUnknownOption(ClaudeMoney)(spend?.limit);
+  const maybeEnabledSpend = Option.filter(Option.fromNullishOr(cache.utilization.spend), (spend) => spend.enabled === true);
   return {
     identity,
     limits: {
@@ -448,8 +526,13 @@ export function parseClaudeState(text: string): AccountReading {
       asOf: cache.fetchedAtMs,
       source: "saved",
       windows,
-      ...(spend?.enabled === true
-        ? { spent: { used: money(spend.used), limit: limit._tag === "Some" ? money(limit.value) : null } }
+      ...(Option.isSome(maybeEnabledSpend)
+        ? {
+          spent: {
+            used: money(maybeEnabledSpend.value.used),
+            limit: Option.getOrNull(Option.map(decodeClaudeMoney(maybeEnabledSpend.value.limit), money)),
+          },
+        }
         : {}),
     },
   };

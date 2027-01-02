@@ -2,8 +2,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, delimiter, dirname, join } from "node:path";
-import { Option, Schema } from "effect";
-import { parseJson } from "./agent-tool";
+import { Array as EffectArray, Option, Schema } from "effect";
+import { mapGet, parseJson, recordGet } from "./agent-tool";
+
+const envGet = (name: string): Option.Option<string> => Option.fromUndefinedOr(process.env[name]);
 
 /**
  * Finding and running an agent tool's own CLI.
@@ -55,11 +57,17 @@ export const isFile = (path: string): boolean => {
  */
 export function findCommand(input: { readonly name: string; readonly home: string; readonly also?: ReadonlyArray<string> }): string | undefined {
   const file = process.platform === "win32" ? `${input.name}.exe` : input.name;
-  const onPath = (process.env["PATH"] ?? "").split(delimiter).filter((folder) => folder !== "");
-  const candidates = [...[...onPath, ...installFolders(input.home)].map((folder) => join(folder, file)), ...(input.also ?? [])];
-  return candidates.find(isFile)
-    ?? loginShellFolders().map((folder) => join(folder, file)).find(isFile)
-    ?? runningOrRemembered(input.name, input.home);
+  const onPath = Option.getOrElse(envGet("PATH"), () => "").split(delimiter).filter((folder) => folder !== "");
+  const also = Option.getOrElse(Option.fromUndefinedOr(input.also), (): ReadonlyArray<string> => []);
+  const candidates = [...[...onPath, ...installFolders(input.home)].map((folder) => join(folder, file)), ...also];
+  const maybeFound = Option.orElse(
+    Option.orElse(
+      EffectArray.findFirst(candidates, isFile),
+      () => EffectArray.findFirst(loginShellFolders().map((folder) => join(folder, file)), isFile),
+    ),
+    () => runningOrRemembered(input.name, input.home),
+  );
+  return Option.getOrUndefined(maybeFound);
 }
 
 /** The `bin` of a package's manifest: one command named after the package, or each command by name. */
@@ -102,13 +110,16 @@ const scriptIn = (input: { readonly folder: string; readonly packageName: string
     return Option.none();
   }
   return Option.flatMap(decodeManifest(text), ({ bin }) => {
-    const script = typeof bin === "string" ? (input.command === basename(input.packageName) ? bin : undefined) : bin[input.command];
-    if (script === undefined) return Option.none();
-    try {
-      return Option.some(realpathSync(join(input.folder, script)));
-    } catch {
-      return Option.none();
-    }
+    const maybeScript = typeof bin === "string"
+      ? (input.command === basename(input.packageName) ? Option.some(bin) : Option.none<string>())
+      : recordGet(bin, input.command);
+    return Option.flatMap(maybeScript, (script) => {
+      try {
+        return Option.some(realpathSync(join(input.folder, script)));
+      } catch {
+        return Option.none();
+      }
+    });
   });
 };
 
@@ -127,10 +138,17 @@ export function findDependencyScript(input: { readonly packageName: string; read
 /** Where each CLI was last seen running: `~/.jive/skill-sync-commands.json`, `{ "codex": "/path/to/codex" }`. */
 const rememberedPath = (home: string) => join(home, ".jive", "skill-sync-commands.json");
 
+const decodeJsonRecord = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown));
+
 function readRemembered(home: string): Record<string, string> {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(rememberedPath(home), "utf-8"));
-    return typeof parsed === "object" && parsed !== null ? Object.fromEntries(Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string")) : {};
+    const maybeParsed = Option.flatMap(parseJson(readFileSync(rememberedPath(home), "utf-8")), decodeJsonRecord);
+    return Option.match(maybeParsed, {
+      onNone: () => ({}),
+      onSome: (parsed) => Object.fromEntries(
+        Object.entries(parsed).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+      ),
+    });
   } catch {
     return {};
   }
@@ -140,28 +158,34 @@ function readRemembered(home: string): Record<string, string> {
  * A running process's executable named `name`, which is then remembered for when none runs; otherwise the
  * remembered one, if it still exists.
  */
-function runningOrRemembered(name: string, home: string): string | undefined {
+function runningOrRemembered(name: string, home: string): Option.Option<string> {
   const remembered = readRemembered(home);
-  const running = runningExecutables(name).find(isFile);
-  if (running !== undefined) {
-    if (remembered[name] !== running) {
+  const maybeRunning = EffectArray.findFirst(runningExecutables(name), isFile);
+  if (Option.isSome(maybeRunning)) {
+    const running = maybeRunning.value;
+    if (!Option.contains(recordGet(remembered, name), running)) {
       try {
-        writeFileSync(rememberedPath(home), JSON.stringify({ ...remembered, [name]: running }, null, 2) + "\n");
+        writeFileSync(
+          rememberedPath(home),
+          `${JSON.stringify({ ...remembered, [name]: running }, Option.getOrNull(Option.none<never>()), 2)}\n`,
+        );
       } catch {
         // Not remembered: found again the next time it runs.
       }
     }
-    return running;
+    return maybeRunning;
   }
-  const last = remembered[name];
-  return last !== undefined && isFile(last) ? last : undefined;
+  return Option.filter(recordGet(remembered, name), isFile);
 }
 
 /** The executables of running processes named `name`: from `ps` on macOS, `/proc/<pid>/exe` on Linux. */
 export function runningExecutables(name: string): string[] {
   if (process.platform === "darwin") {
     const run = spawnSync("/bin/ps", ["-axo", "comm="], { encoding: "utf-8", timeout: 5_000 });
-    return (run.stdout ?? "").split("\n").map((line) => line.trim()).filter((line) => line.startsWith("/") && basename(line) === name);
+    return Option.getOrElse(Option.fromNullishOr(run.stdout), () => "")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith("/") && basename(line) === name);
   }
   if (process.platform === "linux") {
     let pids: string[];
@@ -188,29 +212,39 @@ export function runningExecutables(name: string): string[] {
  * login shell adds, which the service manager's PATH lacks.
  */
 export function pathVariableFor(program: string): string {
-  const folders = [dirname(program), ...(process.env["PATH"] ?? "").split(delimiter), ...loginShellFolders()].filter((folder) => folder !== "");
+  const folders = [dirname(program), ...Option.getOrElse(envGet("PATH"), () => "").split(delimiter), ...loginShellFolders()].filter((folder) => folder !== "");
   return [...new Set(folders)].join(delimiter);
 }
 
 /** The login shell's PATH is read once per daemon process: starting the shell takes up to a second. */
-let loginShellPathCache: ReadonlyArray<string> | undefined;
+let loginShellPathCache: Option.Option<ReadonlyArray<string>> = Option.none();
 
 /**
  * The folders on the PATH the user's login shell sets up (its profile and rc files), as their terminal
  * sees it. Empty on Windows, whose service PATH is already the user's, and when the shell fails.
  */
 export function loginShellFolders(): ReadonlyArray<string> {
-  if (loginShellPathCache !== undefined) return loginShellPathCache;
-  loginShellPathCache = process.platform === "win32" ? [] : readLoginShellPath();
-  return loginShellPathCache;
+  if (Option.isSome(loginShellPathCache)) return loginShellPathCache.value;
+  const folders: ReadonlyArray<string> = process.platform === "win32" ? [] : readLoginShellPath();
+  loginShellPathCache = Option.some(folders);
+  return folders;
 }
 
 function readLoginShellPath(): string[] {
-  const shell = process.env["SHELL"] ?? userInfo().shell ?? "/bin/sh";
+  const shell = Option.getOrElse(
+    Option.orElse(envGet("SHELL"), () => Option.fromNullishOr(userInfo().shell)),
+    () => "/bin/sh",
+  );
   // `env` prints PATH joined by ":" in every shell (fish keeps it as a list internally).
   const run = spawnSync(shell, ["-l", "-i", "-c", "env"], { encoding: "utf-8", timeout: 5_000, stdio: ["ignore", "pipe", "ignore"] });
-  const line = (run.stdout ?? "").split("\n").find((entry) => entry.startsWith("PATH="));
-  return line === undefined ? [] : line.slice("PATH=".length).split(":").filter((folder) => folder !== "");
+  const maybeLine = EffectArray.findFirst(
+    Option.getOrElse(Option.fromNullishOr(run.stdout), () => "").split("\n"),
+    (entry) => entry.startsWith("PATH="),
+  );
+  return Option.match(maybeLine, {
+    onNone: () => [],
+    onSome: (line) => line.slice("PATH=".length).split(":").filter((folder) => folder !== ""),
+  });
 }
 
 export interface CommandResult {
@@ -232,26 +266,32 @@ export function runCommand(input: {
   readonly timeoutMs: number;
 }): Promise<CommandResult> {
   return new Promise((resolve) => {
-    const child = spawn(input.command, [...input.args], { env: input.env, cwd: input.cwd, stdio: ["ignore", "pipe", "pipe"], signal: input.signal });
+    const maybeSignal = Option.fromUndefinedOr(input.signal);
+    const child = spawn(input.command, [...input.args], {
+      env: input.env,
+      cwd: input.cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      ...(Option.isSome(maybeSignal) ? { signal: maybeSignal.value } : {}),
+    });
     let stdout = "";
     let stderr = "";
-    let failure: string | undefined;
+    let maybeFailure: Option.Option<string> = Option.none();
     child.stdout.setEncoding("utf-8").on("data", (chunk: string) => { stdout += chunk; });
     child.stderr.setEncoding("utf-8").on("data", (chunk: string) => { stderr += chunk; });
     const timer = setTimeout(() => {
-      failure = `did not finish within ${input.timeoutMs / 1000} s`;
+      maybeFailure = Option.some(`did not finish within ${input.timeoutMs / 1000} s`);
       child.kill("SIGKILL");
     }, input.timeoutMs);
     // A command that cannot start emits `error`, and may or may not emit `close` after it.
-    const finish = (status: number | null) => {
+    const finish = (maybeStatus: Option.Option<number>) => {
       clearTimeout(timer);
-      resolve({ status, stdout, stderr, failure });
+      resolve({ status: Option.getOrNull(maybeStatus), stdout, stderr, failure: Option.getOrUndefined(maybeFailure) });
     };
     child.on("error", (error) => {
-      failure = error.message;
-      finish(null);
+      maybeFailure = Option.some(error.message);
+      finish(Option.none());
     });
-    child.on("close", finish);
+    child.on("close", (status) => finish(Option.fromNullOr(status)));
   });
 }
 
@@ -289,10 +329,16 @@ export function askJsonRpc(input: {
   | { readonly kind: "failed"; readonly reason: string }
 > {
   const { name } = input;
-  const requestIds = input.messages.flatMap((message) => message.id === undefined ? [] : [message.id]);
-  const handshakeId = requestIds[0];
+  const requestIds = input.messages.flatMap((message) => Option.toArray(Option.fromUndefinedOr(message.id)));
+  const maybeHandshakeId = EffectArray.head(requestIds);
   return new Promise((resolve) => {
-    const child = spawn(input.command, [...input.args], { env: input.env, cwd: input.cwd, stdio: ["pipe", "pipe", "pipe"], signal: input.signal });
+    const maybeSignal = Option.fromUndefinedOr(input.signal);
+    const child = spawn(input.command, [...input.args], {
+      env: input.env,
+      cwd: input.cwd,
+      stdio: ["pipe", "pipe", "pipe"],
+      ...(Option.isSome(maybeSignal) ? { signal: maybeSignal.value } : {}),
+    });
     const answers = new Map<number, RpcResponse>();
     let stderr = "";
     let pending = "";
@@ -311,15 +357,18 @@ export function askJsonRpc(input: {
     child.stdout.setEncoding("utf-8").on("data", (chunk: string) => {
       pending += chunk;
       const lines = pending.split("\n");
-      pending = lines.pop() ?? "";
+      pending = Option.getOrElse(Option.fromUndefinedOr(lines.pop()), () => "");
       for (const line of lines) {
         // Notifications arrive between responses; only responses have an id.
-        const response = Schema.decodeUnknownOption(RpcResponse)(parseJson(line));
-        if (response._tag === "Some") answers.set(response.value.id, response.value);
+        const maybeResponse = Option.flatMap(parseJson(line), Schema.decodeUnknownOption(RpcResponse));
+        if (Option.isSome(maybeResponse)) answers.set(maybeResponse.value.id, maybeResponse.value);
       }
-      const handshake = handshakeId === undefined ? undefined : answers.get(handshakeId);
-      if (handshake?.error !== undefined) {
-        settle({ kind: "failed", reason: `\`${name}\` refused to initialize: ${handshake.error.message.slice(0, 160)}` });
+      const maybeHandshakeError = Option.flatMap(
+        Option.flatMap(maybeHandshakeId, (id) => mapGet(answers, id)),
+        (handshake) => Option.fromUndefinedOr(handshake.error),
+      );
+      if (Option.isSome(maybeHandshakeError)) {
+        settle({ kind: "failed", reason: `\`${name}\` refused to initialize: ${maybeHandshakeError.value.message.slice(0, 160)}` });
         return;
       }
       if (requestIds.every((id) => answers.has(id))) settle({ kind: "answered", answers });

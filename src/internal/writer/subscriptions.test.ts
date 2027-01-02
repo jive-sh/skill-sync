@@ -1,10 +1,11 @@
 /** The configured order of inference subscriptions: read strictly, and written once where a machine names none yet. */
 import { afterAll, expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeIntake } from '../skill-refinement/feedback/intake';
-import { accountFolderOf, describeSubscriptions, ensureInferenceSubscriptions, orderBeforeTheSetting, readInferenceSubscriptions, SUBSCRIPTIONS_KEY, subscriptionName } from './subscriptions';
+import { liveSubscriptionOption, liveWritersOption } from './live';
+import { accountFolderOf, describeSubscriptions, ensureInferenceSubscriptions, orderBeforeTheSetting, publicPlanOption, readInferenceSubscriptions, SUBSCRIPTIONS_KEY, subscriptionName } from './subscriptions';
 
 const root = path.join(import.meta.dir, '../../../.synctest', `subscriptions-${Date.now().toString(36)}`);
 afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
@@ -109,3 +110,53 @@ test.each(['/private/token', '.claude-private', 'someone@example.org', 'a\\b', '
     expect(await Effect.runPromise(Effect.flip(readInferenceSubscriptions(file)))).toContain('a public connector name');
   },
 );
+
+test('publicPlanOption resolves known provider codes and rejects unknown or inherited keys', () => {
+  expect(publicPlanOption({ provider: 'claude', code: Option.some('max') })).toEqual(Option.some('Claude Max'));
+  expect(publicPlanOption({ provider: 'codex', code: Option.some('team') })).toEqual(Option.some('ChatGPT Business'));
+  expect(publicPlanOption({ provider: 'claude', code: Option.some('unknown') })).toEqual(Option.none());
+  expect(publicPlanOption({ provider: 'claude', code: Option.none() })).toEqual(Option.none());
+  expect(publicPlanOption({ provider: 'codex', code: Option.some('toString') })).toEqual(Option.none());
+});
+
+test('orderBeforeTheSetting handles a null firstClaudeAccount and ensureInferenceSubscriptions rejects non-object JSON', async () => {
+  expect(orderBeforeTheSetting({
+    home: '/home/fixture',
+    firstClaudeAccount: Option.getOrNull(Option.none()),
+    claudeAccounts: ['/home/fixture/.claude'],
+    codexInstalled: false,
+  })).toEqual([{ provider: 'claude', account: '.claude', model: 'claude-opus-5-5' }]);
+
+  fs.mkdirSync(root, { recursive: true });
+  for (const [label, body] of [['null', 'null'], ['array', '[]']] as const) {
+    const file = path.join(root, `non-object-${label}.json`);
+    fs.writeFileSync(file, body, { mode: 0o600 });
+    expect(await Effect.runPromise(Effect.flip(ensureInferenceSubscriptions({ file, discovered: () => CODEX_FIRST })))).toContain('is not a JSON object');
+  }
+});
+
+test('liveSubscriptionOption and liveWritersOption skip subscriptions without a CLI and construct configured Claude writers', () => {
+  const claudeSetting = CODEX_FIRST[1];
+  const noClaudeCommand = Option.getOrUndefined(Option.none());
+  expect(Option.isNone(liveSubscriptionOption({
+    setting: claudeSetting, tool: subscriptionName(claudeSetting), home: '/home/fixture', scratch: '/tmp/scratch', claudeCommand: noClaudeCommand,
+  }))).toBe(true);
+  const maybeClaude = liveSubscriptionOption({
+    setting: claudeSetting, tool: subscriptionName(claudeSetting), home: '/home/fixture', scratch: '/tmp/scratch', claudeCommand: '/usr/bin/claude',
+  });
+  expect(Option.isSome(maybeClaude)).toBe(true);
+  if (Option.isSome(maybeClaude)) {
+    expect(maybeClaude.value.provider).toBe('claude');
+    expect(maybeClaude.value.tool).toBe('claude:.claude-alex');
+    expect(maybeClaude.value.model).toBe('claude-opus-5-5');
+  }
+  expect(Option.isNone(liveWritersOption({
+    home: '/home/fixture', scratch: '/tmp/scratch', claudeCommand: noClaudeCommand, subscriptions: [claudeSetting],
+  }))).toBe(true);
+  expect(Option.isNone(liveWritersOption({
+    home: '/home/fixture', scratch: '/tmp/scratch', claudeCommand: noClaudeCommand, subscriptions: [],
+  }))).toBe(true);
+  expect(Option.isSome(liveWritersOption({
+    home: '/home/fixture', scratch: '/tmp/scratch', claudeCommand: '/usr/bin/claude', subscriptions: [claudeSetting],
+  }))).toBe(true);
+});

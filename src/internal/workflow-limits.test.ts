@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -33,8 +33,9 @@ test('setting one limit leaves the other, and clearing the run limit gives the d
   await Effect.runPromise(startLimits(records, [{ workflow: 'New', agents: 1 }]));
   await Effect.runPromise(setWorkflowLimit(records, { workflow: 'New', limit: 'agents', value: 3 }));
   expect(await limitsOf('New')).toEqual({ agents: 3, runs: 1 });
-  await Effect.runPromise(setWorkflowLimit(records, { workflow: 'New', limit: 'runs', value: null }));
-  expect(await limitsOf('New')).toEqual({ agents: 3, runs: null });
-  await expect(Effect.runPromise(setWorkflowLimit(records, { workflow: 'New', limit: 'agents', value: null }))).rejects.toThrow('needs a number');
-  expect(await limitsOf('New')).toEqual({ agents: 3, runs: null });
+  const noLimit = Option.getOrNull(Option.none());
+  await Effect.runPromise(setWorkflowLimit(records, { workflow: 'New', limit: 'runs', value: noLimit }));
+  expect(await limitsOf('New')).toEqual({ agents: 3, runs: noLimit });
+  await expect(Effect.runPromise(setWorkflowLimit(records, { workflow: 'New', limit: 'agents', value: noLimit }))).rejects.toThrow('needs a number');
+  expect(await limitsOf('New')).toEqual({ agents: 3, runs: noLimit });
 });

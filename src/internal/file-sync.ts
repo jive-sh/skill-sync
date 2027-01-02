@@ -1,3 +1,4 @@
+import { Option, String as EffectString } from "effect";
 import type { State } from "./config";
 import { skillOf, type ListedSkill } from "./wire";
 
@@ -43,7 +44,11 @@ export function describeActivity(report: Report): string {
   const direction = (verb: string, paths: ReadonlyArray<string>): string => {
     if (paths.length === 0) return "";
     const perSkill = new Map<string, number>();
-    for (const path of paths) perSkill.set(skillOf(path), (perSkill.get(skillOf(path)) ?? 0) + 1);
+    for (const path of paths) {
+      const skill = skillOf(path);
+      const count = Option.getOrElse(Option.fromUndefinedOr(perSkill.get(skill)), () => 0);
+      perSkill.set(skill, count + 1);
+    }
     const skills = [...perSkill].sort(([a], [b]) => a.localeCompare(b)).map(([skill, files]) => `${skill} ${files}`);
     return `${verb} ${paths.length} ${paths.length === 1 ? "file" : "files"}: ${skills.join(", ")}`;
   };
@@ -51,5 +56,5 @@ export function describeActivity(report: Report): string {
     direction("pulled", report.pulled),
     direction("pushed", report.pushed),
     direction("deleted", report.deletedLocally),
-  ].filter(Boolean).join("; ");
+  ].filter((part) => !EffectString.isEmpty(part)).join("; ");
 }

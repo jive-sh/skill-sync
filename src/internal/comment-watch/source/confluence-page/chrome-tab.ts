@@ -6,7 +6,7 @@
  * Ported from `@ozyman42/confluence-review-loop`'s `chrome-tab` module, which is never published to npm and so can't be
  * imported; the site is a setting here rather than a constant there.
  */
-import { Effect, Schema } from 'effect';
+import { Effect, Option, Schema } from 'effect';
 import { runCommand } from '../../../agents/command';
 import { ServiceUnavailable } from '../interface';
 
@@ -62,7 +62,7 @@ const EXECUTE = `function run(argv) {
 const utf8Base64 = (text: string) => Buffer.from(text, 'utf8').toString('base64');
 
 export class ChromeTab {
-  private maybeTab: BrowserTab | null = null;
+  private maybeTab = Option.none<BrowserTab>();
   private readonly service: string;
 
   constructor(private readonly input: {
@@ -82,8 +82,9 @@ export class ChromeTab {
    * resolves to, which must be JSON-serializable. The tab is reused across calls; another is picked when it stops answering.
    */
   *run(asyncFunctionBody: string): Effect.fn.Return<unknown, ServiceUnavailable> {
-    if ((this.input.platform ?? process.platform) !== 'darwin') {
-      return yield* this.unavailable(`${this.service} is reached through Google Chrome on macOS, and this machine runs ${this.input.platform ?? process.platform}`);
+    const platform = Option.getOrElse(Option.fromUndefinedOr(this.input.platform), () => process.platform);
+    if (platform !== 'darwin') {
+      return yield* this.unavailable(`${this.service} is reached through Google Chrome on macOS, and this machine runs ${platform}`);
     }
     const key = `k${Date.now()}${Math.floor(Math.random() * 1e9)}`;
     const tab = yield* this.startIn(this.startScript({ key, asyncFunctionBody }));
@@ -120,15 +121,15 @@ export class ChromeTab {
 
   /** Starts the script in the remembered tab, else in the first background tab on the origin that answers. */
   private *startIn(start: string): Effect.fn.Return<BrowserTab, ServiceUnavailable> {
-    const remembered = this.maybeTab;
-    if (remembered !== null) {
+    if (Option.isSome(this.maybeTab)) {
+      const remembered = this.maybeTab.value;
       const answer = yield* Effect.result(Effect.gen(() => this.execute({ tab: remembered, javascript: start, refuseSelected: true })));
       if (answer._tag === 'Success' && answer.success === STARTED) return remembered;
     }
     const tab = yield* this.answeringTab();
     const answer = yield* this.execute({ tab, javascript: start, refuseSelected: true });
     if (answer !== STARTED) {
-      this.maybeTab = null;
+      this.maybeTab = Option.none();
       return yield* this.unavailable(`the Chrome tab did not start the request (it answered ${JSON.stringify(answer).slice(0, 100)})`);
     }
     return tab;
@@ -146,11 +147,11 @@ export class ChromeTab {
       const tab = { windowId: candidate.windowId, tabId: candidate.tabId, url: candidate.url };
       const answer = yield* Effect.result(Effect.gen(() => this.execute({ tab, javascript: "'alive'", refuseSelected: true })));
       if (answer._tag === 'Success' && answer.success === 'alive') {
-        this.maybeTab = tab;
+        this.maybeTab = Option.some(tab);
         return tab;
       }
     }
-    this.maybeTab = null;
+    this.maybeTab = Option.none();
     return yield* this.unavailable(`none of the ${candidates.length} background Chrome tabs on ${this.input.origin} answered (Chrome may have frozen them to save memory); switching to one for a moment wakes it`);
   }
 
@@ -162,7 +163,11 @@ export class ChromeTab {
     const ran = yield* Effect.promise(() => runCommand({
       command: '/usr/bin/osascript', args: ['-l', 'JavaScript', '-e', input.script, ...input.args], env: process.env, cwd: this.input.home, timeoutMs: APPLE_EVENT_TIMEOUT_MS,
     }));
-    if (ran.failure !== undefined || ran.status !== 0) return yield* this.unavailable(`Chrome did not answer (${ran.failure ?? `osascript exited ${String(ran.status)}`}): ${ran.stderr.trim().slice(0, 200)}`);
+    const maybeFailure = Option.fromUndefinedOr(ran.failure);
+    if (Option.isSome(maybeFailure) || ran.status !== 0) {
+      const detail = Option.getOrElse(maybeFailure, () => `osascript exited ${String(ran.status)}`);
+      return yield* this.unavailable(`Chrome did not answer (${detail}): ${ran.stderr.trim().slice(0, 200)}`);
+    }
     return ran.stdout.replace(/\n$/, '');
   }
 

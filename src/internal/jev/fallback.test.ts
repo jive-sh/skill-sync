@@ -2,20 +2,25 @@
  * Jev on TypeSafe first; where TypeSafe cannot answer at all, the writers answer the same questions as JSON, in their
  * order, and a reply that is not that JSON goes back to its writer once.
  */
-import { expect, test } from 'bun:test';
+import { afterAll, expect, test } from 'bun:test';
 import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Effect, Layer, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Layer, Option, pipe } from 'effect';
 import { FetchHttpClient } from 'effect/http';
-import { WriterError, type InferenceSubscription } from '../writer/interface';
+import fs from 'node:fs';
+import path from 'node:path';
+import { WRITER_AVAILABILITY_DEFAULTS, WriterError, type InferenceSubscription } from '../writer/interface';
 import { selectWriter, unavailable } from '../writer/selection';
-import { JevLive } from './impl';
+import { JevLive, jevRefused, typesafeApiKeyFrom } from './impl';
 import { Jev, type JevQuestion } from './interface';
 import { writerJev } from './writer';
+
+const root = path.join(import.meta.dir, '../../../.synctest', `jev-${Date.now().toString(36)}`);
+afterAll(() => { fs.rmSync(root, { recursive: true, force: true }); });
 
 const SPEND = { model: 'test-model', inputTokens: 10, cacheReadTokens: 5, cacheWriteTokens: 1, outputTokens: 4, costUsd: 0.01 };
 const QUESTIONS = {
   kept: { type: 'noul', instructions: 'Is the requirement still stated?' },
-  kind: { type: 'choice', instructions: 'What is this feedback?', criteria: { new: 'no rule covers it', repeat: 'a rule covers it', correction: null } },
+  kind: { type: 'choice', instructions: 'What is this feedback?', criteria: { new: Option.some('no rule covers it'), repeat: Option.some('a rule covers it'), correction: Option.none() } },
 } satisfies Readonly<Record<string, JevQuestion>>;
 const ANSWER = JSON.stringify({ answers: { kept: 0.8, kind: { choice: 'repeat', probabilities: { repeat: 0.7, new: 0.2 } } } });
 const NO_CREDIT = () => new Response('{"detail":"no available TypeSafe API credits"}', { status: 402 });
@@ -25,12 +30,12 @@ const scriptedWriter = (tool: string, replies: ReadonlyArray<string | 'refuse'>)
   const prompts: string[] = [];
   const backend: InferenceSubscription = {
     tool, provider: 'claude', model: tool + '-model', acpAgent: () => Option.none(),
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write(input) {
       prompts.push(input.prompt);
-      const reply = replies[prompts.length - 1] ?? 'refuse';
-      if (reply === 'refuse') return yield* Effect.fail(unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...SPEND, tool }));
-      return { text: reply, spend: { ...SPEND, tool } };
+      const reply = Option.getOrElse(EffectArray.get(replies, prompts.length - 1), () => 'refuse');
+      if (reply === 'refuse') return yield* Effect.fail(unavailable(tool, 'You hit your weekly limit · resets 6am (UTC)', { ...SPEND, tool: Option.some(tool) }));
+      return { text: reply, spend: { ...SPEND, tool: Option.some(tool) }, earlierAttempts: [] };
     },
   };
   return { backend, prompts };
@@ -133,11 +138,68 @@ test('TypeSafe and every writer refusing fails as an outside failure naming each
 test('a writer failing for another reason fails as JevError, without trying the next', async () => {
   const broken: InferenceSubscription = {
     tool: 'claude', provider: 'claude', model: 'claude-model', acpAgent: () => Option.none(),
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write() { return yield* Effect.fail(new WriterError({ reason: 'claude exited 1' })); },
   };
   const codex = scriptedWriter('codex', [ANSWER]);
   const failure = await Effect.runPromise(Effect.flip(ask({ typesafe: NO_CREDIT, writers: [broken, codex.backend] }).asked));
   expect(failure).toMatchObject({ _tag: 'JevError', reason: 'the writer answering for Jev failed: claude exited 1' });
   expect(codex.prompts).toHaveLength(0);
+});
+
+test('typesafeApiKeyFrom prefers TYPESAFE_API_KEY, else reads and trims keyFile, else returns empty', () => {
+  const previous = Option.fromUndefinedOr(process.env['TYPESAFE_API_KEY']);
+  fs.mkdirSync(root, { recursive: true });
+  const keyFile = path.join(root, 'jev-key');
+  fs.writeFileSync(keyFile, '  file-key  \n', 'utf8');
+  try {
+    delete process.env['TYPESAFE_API_KEY'];
+    expect(typesafeApiKeyFrom(Option.getOrNull(Option.none()))()).toBe('');
+    expect(typesafeApiKeyFrom(path.join(root, 'missing-key'))()).toBe('');
+    expect(typesafeApiKeyFrom(keyFile)()).toBe('file-key');
+    process.env['TYPESAFE_API_KEY'] = 'env-key';
+    expect(typesafeApiKeyFrom(keyFile)()).toBe('env-key');
+    process.env['TYPESAFE_API_KEY'] = '';
+    expect(typesafeApiKeyFrom(keyFile)()).toBe('');
+  } finally {
+    Option.match(previous, {
+      onNone: () => { delete process.env['TYPESAFE_API_KEY']; },
+      onSome: (value) => { process.env['TYPESAFE_API_KEY'] = value; },
+    });
+  }
+});
+
+test('jevRefused distinguishes outside outages from JevError', () => {
+  for (const status of [402, 408, 429, 500, 503]) {
+    expect(jevRefused({ status, text: 'busy' })).toBeInstanceOf(OutsideServiceUnavailable);
+  }
+  expect(jevRefused({ status: 400, text: 'Unknown model: jev-latest' })).toBeInstanceOf(OutsideServiceUnavailable);
+  expect(jevRefused({ status: 400, text: 'invalid prompt' })).toMatchObject({ _tag: 'JevError' });
+});
+
+test('JevLive without fallback rejects blank API key, missing question answer, and 402 directly', async () => {
+  const askDirect = (apiKey: string, responder: () => Response) => {
+    const fetch = async (_url: string | URL | Request) => responder();
+    const layer = pipe(
+      JevLive({ apiKey: () => apiKey, model: 'jev-latest' }),
+      Layer.provide(Layer.succeed(FetchHttpClient.Fetch, fetch as unknown as typeof globalThis.fetch)),
+    );
+    return Effect.runPromise(Effect.flip(pipe(
+      Effect.gen(function* () { return yield* (yield* Jev).ask({ state: {}, questions: QUESTIONS }); }),
+      Effect.provide(layer),
+    )));
+  };
+
+  const blank = await askDirect('   ', NO_CREDIT);
+  expect(blank).toBeInstanceOf(OutsideServiceUnavailable);
+  expect((blank as OutsideServiceUnavailable).reason).toBe('no authorized classifier binding');
+
+  const missingAnswer = await askDirect('test-key', () => Response.json({
+    model: 'jev-1', usage: { input_tokens: 1, output_tokens: 1 },
+    answers: { kept: { type: 'noul', noul: 0.5 } },
+  }));
+  expect(missingAnswer).toMatchObject({ _tag: 'JevError', reason: 'no answer for question kind' });
+
+  const noCredit = await askDirect('test-key', NO_CREDIT);
+  expect(noCredit).toBeInstanceOf(OutsideServiceUnavailable);
 });

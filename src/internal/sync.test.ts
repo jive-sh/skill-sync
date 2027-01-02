@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Array as EffectArray, Option } from "effect";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -26,10 +27,10 @@ const SERVICE_PAGE_ROWS = 500;
  * change number, a listing of the rows after a cursor oldest first and a page at a time, and the latest edit winning.
  */
 function fileService() {
-  const rows = new Map<string, { readonly hash: string | null; readonly seq: number; readonly editedAt: number }>();
+  const rows = new Map<string, { readonly hash: Option.Option<string>; readonly seq: number; readonly editedAt: number }>();
   const contents = new Map<string, Uint8Array>();
   let seq = 0;
-  const write = (input: { readonly path: string; readonly hash: string | null; readonly editedAt: number }): void => {
+  const write = (input: { readonly path: string; readonly hash: Option.Option<string>; readonly editedAt: number }): void => {
     seq += 1;
     rows.set(input.path, { hash: input.hash, seq, editedAt: input.editedAt });
   };
@@ -38,28 +39,32 @@ function fileService() {
     async fetch(request) {
       const url = new URL(request.url);
       if (request.method === "GET" && url.pathname === "/files") {
-        const since = Number(url.searchParams.get("since") ?? 0);
+        const since = Number(Option.getOrElse(Option.fromNullOr(url.searchParams.get("since")), () => "0"));
         const page = [...rows].filter(([, row]) => row.seq > since).sort(([, a], [, b]) => a.seq - b.seq).slice(0, SERVICE_PAGE_ROWS);
         const body: ListFilesResponse = {
-          cursor: page.length > 0 ? page[page.length - 1]![1].seq : since,
-          files: page.map(([path, row]) => ({ path, hash: row.hash, editedAt: row.editedAt, updatedBy: "machine-1" })),
+          cursor: Option.match(EffectArray.last(page), { onNone: () => since, onSome: ([, row]) => row.seq }),
+          files: page.map(([path, row]) => ({ path, hash: Option.getOrNull(row.hash), editedAt: row.editedAt, updatedBy: "machine-1" })),
         };
         return Response.json(body);
       }
       if (request.method === "PUT" && url.pathname === "/files") {
         const put = await request.json() as PutFileRequest;
-        const held = rows.get(put.path);
-        if (held !== undefined && held.hash === put.hash) return Response.json({ ok: true, unchanged: true });
-        if (held !== undefined && put.editedAt <= held.editedAt) {
-          return Response.json({ error: "a later edit is held", currentHash: held.hash, currentEditedAt: held.editedAt }, { status: 409 });
+        const held = Option.fromUndefinedOr(rows.get(put.path));
+        if (Option.isSome(held) && Option.getOrNull(held.value.hash) === put.hash) return Response.json({ ok: true, unchanged: true });
+        if (Option.isSome(held) && put.editedAt <= held.value.editedAt) {
+          return Response.json({ error: "a later edit is held", currentHash: Option.getOrNull(held.value.hash), currentEditedAt: held.value.editedAt }, { status: 409 });
         }
-        if (put.hash !== null && put.content !== null) contents.set(put.hash, Buffer.from(put.content, "base64"));
-        write({ path: put.path, hash: put.hash, editedAt: put.editedAt });
+        const putHash = Option.fromNullOr(put.hash);
+        const putContent = Option.fromNullOr(put.content);
+        if (Option.isSome(putHash) && Option.isSome(putContent)) contents.set(putHash.value, Buffer.from(putContent.value, "base64"));
+        write({ path: put.path, hash: putHash, editedAt: put.editedAt });
         return Response.json({ ok: true });
       }
       if (request.method === "GET" && url.pathname.startsWith("/content/")) {
-        const bytes = contents.get(url.pathname.slice("/content/".length));
-        return bytes === undefined ? Response.json({ error: "no such content" }, { status: 404 }) : new Response(bytes);
+        return Option.match(Option.fromUndefinedOr(contents.get(url.pathname.slice("/content/".length))), {
+          onNone: () => Response.json({ error: "no such content" }, { status: 404 }),
+          onSome: (bytes) => new Response(bytes),
+        });
       }
       return new Response("not found", { status: 404 });
     },
@@ -76,7 +81,7 @@ test("a skill added to the list in one folder is in every folder of the machine 
   const service = fileService();
   running.push(service.server);
   // The service keeps a row for every path ever written, deleted files and other skills' included: more than two pages.
-  for (let file = 0; file < 2 * SERVICE_PAGE_ROWS; file++) service.write({ path: `retired-skill/example-${file}.md`, hash: null, editedAt: 1 });
+  for (let file = 0; file < 2 * SERVICE_PAGE_ROWS; file++) service.write({ path: `retired-skill/example-${file}.md`, hash: Option.none(), editedAt: 1 });
   const config: Config = { endpoint: service.endpoint, exclude: ["synced"], token: "session-token", machineKey: "machine-key", serviceBackoff: new ServiceBackoff() };
   const home = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
   try {
@@ -90,7 +95,7 @@ test("a skill added to the list in one folder is in every folder of the machine 
     // `skill-sync add software-architecture`: the daemon's cycle with the new list, then the follow-up pass the push asks for.
     const synced = new Set(["jive", "software-architecture"]);
     for (let pass = 0; pass < 2; pass++) {
-      for (const folder of folders) await syncOnce(config, folder, states.get(folder)!, synced);
+      for (const folder of folders) await syncOnce(config, folder, Option.getOrThrow(Option.fromUndefinedOr(states.get(folder))), synced);
     }
 
     const copy = (folder: string): string => {
@@ -107,11 +112,11 @@ test("a skill added to the list in one folder is in every folder of the machine 
 test("a folder's last sync through the service reads every row from the start, applies it, and answers each synced deletion with when it was made", async () => {
   const service = fileService();
   running.push(service.server);
-  service.write({ path: "jive/deleted-long-ago.md", hash: null, editedAt: 1_000 });
-  service.write({ path: "other-skill/deleted.md", hash: null, editedAt: 2_000 });
+  service.write({ path: "jive/deleted-long-ago.md", hash: Option.none(), editedAt: 1_000 });
+  service.write({ path: "other-skill/deleted.md", hash: Option.none(), editedAt: 2_000 });
   // Over a page of rows, so the deletion made last is on the last page.
-  for (let file = 0; file < SERVICE_PAGE_ROWS; file++) service.write({ path: `retired-skill/example-${file}.md`, hash: null, editedAt: 1 });
-  service.write({ path: "jive/deleted-just-now.md", hash: null, editedAt: 3_000 });
+  for (let file = 0; file < SERVICE_PAGE_ROWS; file++) service.write({ path: `retired-skill/example-${file}.md`, hash: Option.none(), editedAt: 1 });
+  service.write({ path: "jive/deleted-just-now.md", hash: Option.none(), editedAt: 3_000 });
   const config: Config = { endpoint: service.endpoint, exclude: ["synced"], token: "session-token", machineKey: "machine-key", serviceBackoff: new ServiceBackoff() };
   const home = mkdtempSync(join(tmpdir(), "skill-sync-test-"));
   try {

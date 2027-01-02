@@ -1,5 +1,5 @@
 /** THIS MACHINE'S SLACK APP: which installation it is, where its tokens are kept, and what names a channel. */
-import { Schema } from 'effect';
+import { Option, Schema } from 'effect';
 import path from 'node:path';
 
 export const CHANNEL = /^[CG][A-Z0-9]+$/;
@@ -15,5 +15,10 @@ export const SlackApp = Schema.Struct({
   tokenFile: Schema.optionalKey(Schema.String.check(Schema.isPattern(/^comment-watch-slack-tokens(?:-[a-zA-Z0-9_-]+)?$/))),
 });
 export type SlackApp = typeof SlackApp.Type;
-export const slackTokenFile = (home: string, slack?: SlackApp) =>
-  path.join(home, '.jive', slack?.tokenFile ?? 'comment-watch-slack-tokens');
+export const slackTokenFile = (home: string, slack?: SlackApp) => {
+  const tokenFile = Option.fromUndefinedOr(slack).pipe(
+    Option.flatMap((app) => Option.fromUndefinedOr(app.tokenFile)),
+    Option.getOrElse(() => 'comment-watch-slack-tokens'),
+  );
+  return path.join(home, '.jive', tokenFile);
+};

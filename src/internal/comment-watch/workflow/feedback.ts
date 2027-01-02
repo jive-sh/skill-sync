@@ -14,7 +14,7 @@
 import { FEEDBACK_WORKFLOW, FIND_WORKFLOW } from './names';
 import { activity, enqueue, enqueued } from '../../workflow-activity';
 import { A_STEP_FAILS, OutsideServiceUnavailable, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema } from 'effect';
 import { jsonIn, type IWriter } from '../../writer/interface';
 import { writeWithSpend } from '../../writer/step-spend';
 import type { FeedbackToHandOver, ICommentStore } from '../store/interface';
@@ -87,8 +87,9 @@ export const defineFeedback = (deps: {
   });
 
   const pick = (run: string) => Effect.gen(function* () {
-    const key = (yield* queueNow({ workflow: FEEDBACK_WORKFLOW, run }))[0]?.ref.item;
-    if (key === undefined) return Option.none();
+    const maybeKey = Option.flatMap(EffectArray.head(yield* queueNow({ workflow: FEEDBACK_WORKFLOW, run })), (entry) => Option.fromNullishOr(entry.ref.item));
+    if (Option.isNone(maybeKey)) return Option.none();
+    const key = maybeKey.value;
     const kept = yield* feedback.get(key);
     const looks = Option.isSome(kept) && kept.value.given.kind === 'plan refinement' && kept.value.given.lesson.state === 'not looked for';
     return Option.some({ key, next: looks ? 'find lesson' as const : 'hand over' as const });
@@ -102,7 +103,7 @@ export const defineFeedback = (deps: {
     if (given.lesson.state !== 'not looked for') return { found: given.lesson.state === 'found' };
     const written = yield* writeWithSpend(deps.writer, 'find lesson', { system: LESSON_SYSTEM, prompt: lessonPrompt(given) });
     const answer = yield* Effect.mapError(decodeLesson(jsonIn(written.text)), (e) => `the agent's answer was not the JSON asked for: ${e.message}`);
-    const lesson = Option.filter(Option.fromNullishOr(answer.lesson?.trim()), (text) => text !== '');
+    const lesson = Option.filter(Option.map(Option.fromNullOr(answer.lesson), (text) => text.trim()), (text) => text !== '');
     yield* feedback.recordLesson({ key, lesson });
     return { found: Option.isSome(lesson) };
   });
@@ -110,13 +111,13 @@ export const defineFeedback = (deps: {
   /** The words to hand over: the explicit feedback, or the lesson found; none where Find lesson found none. */
   const handOver = (key: string) => Effect.gen(function* () {
     const kept = yield* feedback.get(key);
-    if (Option.isNone(kept)) return { item: null, outcome: 'handed over already' };
+    if (Option.isNone(kept)) return { item: Option.getOrNull(Option.none<string>()), outcome: 'handed over already' };
     const { given } = kept.value;
     const text = given.kind === 'explicit' ? Option.some(given.feedback)
       : given.lesson.state === 'found' ? Option.some(given.lesson.text) : Option.none<string>();
     if (Option.isNone(text)) {
       yield* feedback.finish({ key, item: Option.none(), outcome: 'no reusable lesson', at: deps.now() });
-      return { item: null, outcome: 'no reusable lesson' };
+      return { item: Option.getOrNull(Option.none<string>()), outcome: 'no reusable lesson' };
     }
     const item = yield* deps.handOver({ ...feedbackItem(kept.value), text: text.value });
     const outcome = `handed over as ${item}`;
@@ -128,13 +129,16 @@ export const defineFeedback = (deps: {
     at, item: 'comment', finishedWord: 'handed over', description: 'Hands the feedback a comment gives to skill refinement: explicit feedback as written, or the lesson an agent finds in a comment on a pending plan.',
     steps: () => [
       activity({ step: PICK, inputs: [enqueued], question: 'Does this need a lesson?' }),
-      activity({ step: LESSON, models: deps.preferences ?? [] }),
+      activity({ step: LESSON, models: Option.getOrElse(Option.fromUndefinedOr(deps.preferences), () => []) }),
       activity({ step: HAND_OVER, effects: [enqueue(WORKFLOW)] }),
     ],
     fedBy: [FIND_WORKFLOW],
     picksQueueHead: true,
     pending: () => Effect.orElseSucceed(Effect.gen(function* () { return { lines: [{ label: 'comments with feedback', items: yield* feedback.pending() }], waits: [] }; }), () => ({ lines: [], waits: [] })),
-    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
+    outcomes: (o) => Option.match(Option.fromNullOr(o.item), {
+      onNone: () => [],
+      onSome: (subject) => [{ subject, outcome: o.outcome, finished: o.finished }],
+    }),
     graph: () => [
       { from: RUN_STARTS, to: PICK.name, when: 'a comment with feedback was found' },
       { from: PICK.name, to: RUN_ENDS, when: 'none left' },
@@ -149,7 +153,7 @@ export const defineFeedback = (deps: {
   const layer = workflow.toLayer((payload) => Effect.gen(function* () {
     const { run } = payload as { readonly run: string };
     const picked = yield* PICK.run(pick(run));
-    if (Option.isNone(picked)) return { item: null, outcome: 'nothing to hand over', finished: false };
+    if (Option.isNone(picked)) return { item: Option.getOrNull(Option.none<string>()), outcome: 'nothing to hand over', finished: false };
     const { key, next } = picked.value;
     const orRest = <A, E, R>(step: Effect.Effect<A, E, R>) => Effect.tapCause(step, () => Effect.sync(() => deps.rests(key)));
     if (next === 'find lesson') yield* orRest(LESSON.run(findLesson(key)));

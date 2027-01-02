@@ -5,35 +5,35 @@ import { compactDuration, replyDurations, threeLinesOf, timingFooter, type Reply
 
 const timeline = (input: Partial<ReplyTimeline>): ReplyTimeline => ({ startedAt: 0, maybeReadEnd: Option.some(3), requests: [5], drafts: [20], sendingAt: 23, ...input });
 
-test.each<{ readonly name: string; readonly timeline: ReplyTimeline; readonly parts: { read: number | null; waiting: number; agentic: number; posting: number; total: number } }>([
-  { name: 'one request and its draft', timeline: timeline({}), parts: { read: 3, waiting: 2, agentic: 15, posting: 3, total: 23 } },
+test.each<{ readonly name: string; readonly timeline: ReplyTimeline; readonly parts: { read: Option.Option<number>; waiting: number; agentic: number; posting: number; total: number } }>([
+  { name: 'one request and its draft', timeline: timeline({}), parts: { read: Option.some(3), waiting: 2, agentic: 15, posting: 3, total: 23 } },
   {
     name: 'a draft sent back: the time up to each request waits, the time up to each draft is the agent’s',
-    timeline: timeline({ requests: [5, 12], drafts: [8, 20] }), parts: { read: 3, waiting: 6, agentic: 11, posting: 3, total: 23 },
+    timeline: timeline({ requests: [5, 12], drafts: [8, 20] }), parts: { read: Option.some(3), waiting: 6, agentic: 11, posting: 3, total: 23 },
   },
   {
     name: 'a redraft handed over before its request goes: the agent was working all along',
-    timeline: timeline({ requests: [5], drafts: [8, 20] }), parts: { read: 3, waiting: 2, agentic: 15, posting: 3, total: 23 },
+    timeline: timeline({ requests: [5], drafts: [8, 20] }), parts: { read: Option.some(3), waiting: 2, agentic: 15, posting: 3, total: 23 },
   },
   {
     name: 'an approval read at 10 s and requested at 14 s',
-    timeline: { startedAt: 10, maybeReadEnd: Option.some(14), requests: [14], drafts: [30], sendingAt: 31 }, parts: { read: 4, waiting: 0, agentic: 16, posting: 1, total: 21 },
+    timeline: { startedAt: 10, maybeReadEnd: Option.some(14), requests: [14], drafts: [30], sendingAt: 31 }, parts: { read: Option.some(4), waiting: 0, agentic: 16, posting: 1, total: 21 },
   },
   {
     name: 'no 👀 time: Read is unknown and the rest still adds up',
-    timeline: timeline({ startedAt: 2, maybeReadEnd: Option.none() }), parts: { read: null, waiting: 3, agentic: 15, posting: 3, total: 21 },
+    timeline: timeline({ startedAt: 2, maybeReadEnd: Option.none() }), parts: { read: Option.none(), waiting: 3, agentic: 15, posting: 3, total: 21 },
   },
   {
     name: 'a request before 👀: what is out of order counts from the time before it, never below nothing',
-    timeline: timeline({ maybeReadEnd: Option.some(7), requests: [5] }), parts: { read: 7, waiting: 0, agentic: 13, posting: 3, total: 23 },
+    timeline: timeline({ maybeReadEnd: Option.some(7), requests: [5] }), parts: { read: Option.some(7), waiting: 0, agentic: 13, posting: 3, total: 23 },
   },
   {
     name: 'a clock that went back: every part is nothing',
-    timeline: { startedAt: 50, maybeReadEnd: Option.some(40), requests: [41], drafts: [42], sendingAt: 43 }, parts: { read: 0, waiting: 0, agentic: 0, posting: 0, total: 0 },
+    timeline: { startedAt: 50, maybeReadEnd: Option.some(40), requests: [41], drafts: [42], sendingAt: 43 }, parts: { read: Option.some(0), waiting: 0, agentic: 0, posting: 0, total: 0 },
   },
 ])('$name', ({ timeline, parts }) => {
   const durations = replyDurations(timeline);
-  expect({ read: Option.getOrNull(durations.maybeRead), waiting: durations.waiting, agentic: durations.agentic, posting: durations.posting, total: durations.total }).toEqual(parts);
+  expect({ read: durations.maybeRead, waiting: durations.waiting, agentic: durations.agentic, posting: durations.posting, total: durations.total }).toEqual(parts);
   expect(Option.getOrElse(durations.maybeRead, () => 0) + durations.waiting + durations.agentic + durations.posting).toBe(durations.total);
 });
 

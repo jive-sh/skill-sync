@@ -2,12 +2,19 @@
  * THE WATCHES' SETTINGS WHERE THEY MEET: PR Watch posts in Slack and Discord channels that `commentWatch` lists, through the
  * same Slack app and named harnesses. Neither workflow reads the other's settings; the daemon reads both here.
  */
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { changeSettings, namedChannels, readWatchSettings, type WatchSettings } from './comment-watch/settings';
 import { prSettings, type PrSettings } from './pr-watch/settings';
 
 const prSettingsIn = ({ raw, comments, harnesses }: WatchSettings): Effect.Effect<PrSettings, string> => Effect.try({
-  try: () => prSettings(raw, { channels: namedChannels(comments), harnesses, ...(comments.slack && { slack: comments.slack }) }),
+  try: () => prSettings(raw, {
+    channels: namedChannels(comments),
+    harnesses,
+    ...Option.match(Option.fromUndefinedOr(comments.slack), {
+      onNone: () => ({}),
+      onSome: (slack) => ({ slack }),
+    }),
+  }),
   catch: (cause) => String(cause),
 });
 

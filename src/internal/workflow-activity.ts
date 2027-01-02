@@ -1,13 +1,14 @@
 import {
   A_STEP_FAILS, inOrder, RUN_ENDS, RUN_STARTS, type StepDeclaration, type WorkflowDeclaration,
 } from '@jive-sh/workflow-platform';
+import { Array as EffectArray, Option, String as EffectString } from 'effect';
 import {
   activityInputTitle, type ActivityClassifier, type ActivityEffect, type ActivityInput, type ActivityModel,
   type ActivityRuntime, type ActivityStep, type ActivityWorkflow,
 } from 'skill-sync-managed-runtime/activity';
 import type { InferenceSubscriptionSetting } from './writer/subscriptions';
 
-interface ModelActivity {
+export interface ModelActivity {
   readonly groups: NonNullable<ActivityWorkflow['modelGroups']>;
   readonly report: () => Promise<NonNullable<ActivityRuntime['modelGroups']>>;
 }
@@ -47,50 +48,104 @@ export function writerModels(settings: readonly InferenceSubscriptionSetting[]):
 
 type LocalStep = StepDeclaration & { readonly display?: StepActivity };
 
-export function workflowModels(declaration: WorkflowDeclaration) {
+const routingOfStep = (step: LocalStep): Option.Option<ModelActivity> =>
+  Option.flatMap(Option.fromUndefinedOr(step.display), (display) => Option.fromUndefinedOr(display.routing));
+
+export function workflowModelsOption(declaration: WorkflowDeclaration): Option.Option<ModelActivity> {
   const steps: readonly LocalStep[] = declaration.steps();
-  return steps.find(step => step.display?.routing)?.display?.routing;
+  return Option.flatMap(
+    EffectArray.findFirst(steps, (step) => Option.isSome(routingOfStep(step))),
+    routingOfStep,
+  );
+}
+
+export function workflowModels(declaration: WorkflowDeclaration): ModelActivity | undefined {
+  return Option.getOrUndefined(workflowModelsOption(declaration));
 }
 
 function publicStep(step: LocalStep): ActivityStep {
-  const { effects, models, question, classifiers } = step.display ?? {};
+  const maybeDisplay = Option.fromUndefinedOr(step.display);
+  const maybeEffects = Option.flatMap(maybeDisplay, (display) => Option.fromUndefinedOr(display.effects));
+  const maybeModels = Option.flatMap(maybeDisplay, (display) => Option.fromUndefinedOr(display.models));
+  const maybeQuestion = Option.filter(
+    Option.flatMap(maybeDisplay, (display) => Option.fromUndefinedOr(display.question)),
+    (question) => !EffectString.isEmpty(question),
+  );
+  const maybeClassifiers = Option.flatMap(maybeDisplay, (display) => Option.fromUndefinedOr(display.classifiers));
+  const title = Option.getOrElse(
+    Option.flatMap(maybeDisplay, (display) => Option.fromUndefinedOr(display.title)),
+    () => step.name,
+  );
   const base = {
-    id: step.name, title: step.display?.title ?? step.name, description: step.description,
-    ...(effects && { effects }), ...(question && { question }),
+    id: step.name,
+    title,
+    description: step.description,
+    ...Option.match(maybeEffects, { onNone: () => ({}), onSome: (effects) => ({ effects }) }),
+    ...Option.match(maybeQuestion, { onNone: () => ({}), onSome: (question) => ({ question }) }),
   };
-  if (step.workflow !== undefined) {
-    if (step.runsOnItsOwnTrigger) return { ...base, kind: 'code', effects: [enqueue(step.workflow)] };
-    return { ...base, kind: 'subworkflow', workflow: step.workflow };
+  const maybeWorkflow = Option.fromUndefinedOr(step.workflow);
+  if (Option.isSome(maybeWorkflow)) {
+    if (step.runsOnItsOwnTrigger) return { ...base, kind: 'code', effects: [enqueue(maybeWorkflow.value)] };
+    return { ...base, kind: 'subworkflow', workflow: maybeWorkflow.value };
   }
-  const { routing, modelGroup } = step.display ?? {};
-  if (routing && modelGroup) {
-    const group = routing.groups[modelGroup];
-    if (group?.kind === 'agent') return { ...base, kind: 'agent', modelGroup, models: group.choices };
-    if (group?.kind === 'decision') return {
-      ...base, kind: 'decision', modelGroup,
-      models: group.choices.map(model => ({ ...model, kind: 'classification' as const })),
+  const maybeRoutingAndGroup = Option.all({
+    routing: Option.flatMap(maybeDisplay, (display) => Option.fromUndefinedOr(display.routing)),
+    modelGroup: Option.filter(
+      Option.flatMap(maybeDisplay, (display) => Option.fromUndefinedOr(display.modelGroup)),
+      (group) => !EffectString.isEmpty(group),
+    ),
+  });
+  if (Option.isSome(maybeRoutingAndGroup)) {
+    const { routing, modelGroup } = maybeRoutingAndGroup.value;
+    const maybeGroup = Option.fromUndefinedOr(routing.groups[modelGroup]);
+    if (Option.isSome(maybeGroup)) {
+      const group = maybeGroup.value;
+      if (group.kind === 'agent') return { ...base, kind: 'agent', modelGroup, models: group.choices };
+      if (group.kind === 'decision') return {
+        ...base,
+        kind: 'decision',
+        modelGroup,
+        models: group.choices.map(model => ({ ...model, kind: 'classification' as const })),
+      };
+    }
+  }
+  if (Option.isSome(maybeClassifiers) || step.runs === 'classification') {
+    return { ...base, kind: 'decision', models: Option.getOrElse(maybeClassifiers, (): readonly ActivityClassifier[] => []) };
+  }
+  if (step.runs === 'agentic') {
+    return {
+      ...base,
+      kind: 'agent',
+      ...Option.match(maybeModels, { onNone: () => ({}), onSome: (models) => ({ models }) }),
     };
   }
-  if (classifiers || step.runs === 'classification') return { ...base, kind: 'decision', models: classifiers ?? [] };
-  if (step.runs === 'agentic') return { ...base, kind: 'agent', ...(models && { models }) };
   return { ...base, kind: 'code' };
 }
 
 /** Stable declaration names bind the activity nodes to SQLite step records, including repeated calls and loops. */
 export function workflowActivity(declaration: WorkflowDeclaration): ActivityWorkflow {
   const steps: readonly LocalStep[] = declaration.steps();
-  const routing = workflowModels(declaration);
-  const graph = declaration.graph === undefined ? inOrder(steps) : declaration.graph();
+  const maybeRouting = workflowModelsOption(declaration);
+  const graph = Option.match(Option.fromUndefinedOr(declaration.graph), {
+    onNone: () => inOrder(steps),
+    onSome: (buildGraph) => buildGraph.call(declaration),
+  });
   const inputs: ActivityInput[] = [];
   const edges: ActivityWorkflow['edges'][number][] = [];
   const connect = (from: string, to: string, when: string) => {
-    edges.push({ id: 'edge-' + edges.length, from, to, guard: when && when !== 'always' ? when : 'Completed' });
+    edges.push({ id: 'edge-' + edges.length, from, to, guard: !EffectString.isEmpty(when) && when !== 'always' ? when : 'Completed' });
   };
   for (const edge of graph) {
     if (edge.from === RUN_STARTS || edge.from === A_STEP_FAILS) {
-      const step = steps.find(s => s.name === edge.to);
+      const maybeStep = EffectArray.findFirst(steps, (s) => s.name === edge.to);
       const failure = edge.from === A_STEP_FAILS;
-      const triggers = failure ? [onEvent('workflow.step', 'failed')] : step?.display?.inputs ?? [onEvent('workflow.run', 'started')];
+      const triggers = failure
+        ? [onEvent('workflow.step', 'failed')]
+        : Option.getOrElse(
+          Option.flatMap(maybeStep, (step) =>
+            Option.flatMap(Option.fromUndefinedOr(step.display), (display) => Option.fromUndefinedOr(display.inputs))),
+          () => [onEvent('workflow.run', 'started')],
+        );
       for (const trigger of triggers) {
         const id = trigger.id + '-' + inputs.length;
         inputs.push({ ...trigger, id });
@@ -102,7 +157,7 @@ export function workflowActivity(declaration: WorkflowDeclaration): ActivityWork
   }
   return {
     id: declaration.name, title: declaration.name, inputs, steps: steps.map(publicStep), edges,
-    ...(routing && { modelGroups: routing.groups }),
-    ...(edges.some(e => e.to === RUN_ENDS) && { ends: [{ id: RUN_ENDS, title: 'End' }] }),
+    ...Option.match(maybeRouting, { onNone: () => ({}), onSome: (routing) => ({ modelGroups: routing.groups }) }),
+    ...(edges.some(e => e.to === RUN_ENDS) ? { ends: [{ id: RUN_ENDS, title: 'End' }] } : {}),
   };
 }

@@ -14,11 +14,11 @@
  * It runs on every poll. The store adds a task only where the request has none, in the transaction that adds it, so each
  * request gets one task of a kind however often its thread is read.
  */
-import { Effect, Result } from 'effect';
+import { Array as EffectArray, Effect, Option, Result } from 'effect';
 import { isCheckIn } from '../progress';
 import { ACKNOWLEDGEMENT, acknowledgementText, isAcknowledgement, isAgents, isPlan, isReceipt } from '../protocol';
 import type { ICommentSource, SourceFailure, ThreadPost, ThreadSnapshot } from '../source/interface';
-import type { ICommentStore, ReplyKindTaken, ThreadRequest, WatchStoreError } from '../store/interface';
+import { ADD_POST_DEFAULTS, type ICommentStore, type ReplyKindTaken, type ThreadRequest, type WatchStoreError } from '../store/interface';
 
 /** One task a request in a thread still needs. `text` is the request's words as the thread shows them. */
 export interface MissingTask {
@@ -28,9 +28,10 @@ export interface MissingTask {
 }
 
 /** The post a request is, as the thread shows it: for an approval, the plan it still stands for. */
-const postOf = ({ event }: ThreadRequest, posts: ReadonlyArray<ThreadPost>): number => posts.findIndex((post) => event.kind === 'plan approved'
-  ? post.approvalKey === event.key && isPlan(post.text)
-  : post.post === event.post);
+const postOf = ({ event }: ThreadRequest, posts: ReadonlyArray<ThreadPost>): Option.Option<number> =>
+  EffectArray.findFirstIndex(posts, (post) => event.kind === 'plan approved'
+    ? Option.contains(post.approvalKey, event.key) && isPlan(post.text)
+    : post.post === event.post);
 
 /** What requests of a thread still need, by what it shows after each. Nothing is judged from a request it doesn't show. Pure. */
 export const missingTasks = ({ thread, settled, requests }: {
@@ -40,15 +41,18 @@ export const missingTasks = ({ thread, settled, requests }: {
   readonly requests: ReadonlyArray<ThreadRequest>;
 }): ReadonlyArray<MissingTask> =>
   requests.flatMap((request): ReadonlyArray<MissingTask> => {
-    const at = postOf(request, thread.posts);
-    if (at < 0) return [];
+    const maybeAt = postOf(request, thread.posts);
+    if (Option.isNone(maybeAt)) return [];
+    const at = maybeAt.value;
+    const maybePost = EffectArray.get(thread.posts, at);
+    if (Option.isNone(maybePost)) return [];
     const approved = request.event.kind === 'plan approved';
     // The account can be a person's and their agent's, so only an agent's words after the request are the bot's.
     const said = thread.posts.slice(at + 1).filter((post) => post.mine && isAgents(post.text) && !isReceipt(post.text));
     const started = said.some((post) => isAcknowledgement(post.text));
     const answered = said.some((post) => !isAcknowledgement(post.text) && !isCheckIn(post.text));
     if (answered || request.replied) return [];
-    const missing = (task: MissingTask['task']): MissingTask => ({ task, request, text: thread.posts[at]!.text });
+    const missing = (task: MissingTask['task']): MissingTask => ({ task, request, text: maybePost.value.text });
     if (settled) return thread.closed || approved || request.handedOver !== 'told' ? [] : [missing('fixed reply')];
     if (request.handedOver === 'never sent') return approved ? [missing('delivery')] : [];
     if (request.handedOver === 'withdrawn') return approved ? [missing('report')] : [];
@@ -73,8 +77,9 @@ export const reconcile = (input: {
   const queued: string[] = [];
   /** Whether its place is still watched and, for an approval, the plan is still the one approved. */
   const authorized = (request: ThreadRequest) => Effect.gen(function* () {
-    if (source.authorize === undefined) return request.handedOver === 'told';
-    const allowed = yield* Effect.result(Effect.gen(() => source.authorize!(request.event)));
+    const maybeAuthorize = source.authorize;
+    if (Option.isNone(maybeAuthorize)) return request.handedOver === 'told';
+    const allowed = yield* Effect.result(Effect.gen(() => maybeAuthorize.value.call(source, request.event)));
     if (Result.isSuccess(allowed)) return true;
     if (allowed.failure._tag === 'Refused') return false;
     return yield* Effect.fail(allowed.failure);
@@ -83,14 +88,14 @@ export const reconcile = (input: {
   const queueTask = ({ task, request, text }: MissingTask) => Effect.gen(function* () {
     const { event, delivery } = request;
     const at = now();
-    if (task === 'fixed reply') return yield* store.answerSettled({ event, delivery, tag, at });
+    if (task === 'fixed reply') return yield* store.answerSettled({ event, delivery: Option.some(delivery), tag, at });
     // Asked before the source is: most requests with no answer yet are being worked on.
     if (task === 'report' && !(yield* store.lacksReportRequest(request))) return false;
     if (!(yield* authorized(request))) return false;
     if (task === 'report') return yield* store.requestReport(request, text, at);
     if (task === 'delivery') return yield* store.deliverAgain(request, text);
     if (task === 'check-in') return yield* store.progress.resume(event.key);
-    yield* store.addPost({ key: event.key, purpose: 'acknowledgement', text: acknowledgementText({ event, text: ACKNOWLEDGEMENT, tag }), at });
+    yield* store.addPost({ ...ADD_POST_DEFAULTS, key: event.key, purpose: 'acknowledgement', text: acknowledgementText({ event, text: ACKNOWLEDGEMENT, tag }), at });
     return true;
   });
 

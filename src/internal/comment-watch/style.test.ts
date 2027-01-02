@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import type { ChoiceAnswer } from '../jev/interface';
 import { FakeJev } from './fakes/fake-jev.test';
 import { deliveryMessage } from './message';
@@ -13,22 +13,27 @@ const PLAN_TEXT = [
   '2. Delete the empty bullet above Product.',
 ].join('\n');
 
-const passing = (labels: ReadonlyArray<string>): ChoiceAnswer => ({ choice: labels[0]!, confidence: 1, probabilities: Object.fromEntries(labels.map((l, i) => [l, i === 0 ? 1 : 0])) });
+const NONE = Option.getOrNull(Option.none());
+const at = <T>(record: Readonly<Record<string, T>>, key: string) => Option.getOrThrow(Option.fromUndefinedOr(record[key]));
+const passing = (labels: ReadonlyArray<string>): ChoiceAnswer => ({ choice: Option.getOrThrow(EffectArray.head(labels)), confidence: 1, probabilities: Object.fromEntries(labels.map((l, i) => [l, i === 0 ? 1 : 0])) });
 /** Every question answered with its first option, a pass, except those given. */
 const answered = (words: string, choices: Readonly<Record<string, string>> = {}): Record<string, ChoiceAnswer> =>
   Object.fromEntries(Object.entries(styleQuestions(words)).map(([key, q]) => {
     const labels = Object.keys(q.criteria);
-    const choice = choices[key];
-    return [key, choice === undefined ? passing(labels) : { choice, confidence: 1, probabilities: Object.fromEntries(labels.map((l) => [l, l === choice ? 1 : 0])) }];
+    return [key, Option.match(Option.fromUndefinedOr(choices[key]), {
+      onNone: () => passing(labels),
+      onSome: (choice) => ({ choice, confidence: 1, probabilities: Object.fromEntries(labels.map((l) => [l, l === choice ? 1 : 0])) }),
+    })];
   }));
 
 test('the writer gets the same rules for initial drafts and revisions', () => {
   const event: SourceEvent = {
     key: 'test', post: '1', ref: '{}', kind: 'comment', target: { kind: 'project', id: 'p' }, title: 'Discord',
-    url: 'https://example.invalid/1', text: '@clanker test', where: null, conversation: null, opening: null, acknowledgementLine: null,
+    url: 'https://example.invalid/1', text: '@clanker test', where: NONE, conversation: NONE, opening: NONE, acknowledgementLine: NONE,
   };
   const initial = deliveryMessage({ events: [event], sentBack: [], tag: 'clanker' });
   const revision = deliveryMessage({ events: [], sentBack: [{
+    original: Option.none(), owner: Option.none(), update: Option.none(),
     post: '2', event: { ...event, source: 'discord' }, draft: '🤖: - Test successful.', reasons: ['rewrite this fragment as a complete sentence'],
   }], tag: 'clanker' });
   expect(initial).toContain('> clanker test');
@@ -52,7 +57,7 @@ test('the writer gets the same rules for initial drafts and revisions', () => {
 });
 
 test('a plan heading is separate and its numbered bullets keep their labels in feedback', () => {
-  expect(replyRefusal(PLAN_TEXT)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(PLAN_TEXT))).toEqual(Option.none());
   expect(judgedParts(PLAN_TEXT).map((p) => p.label)).toEqual([
     'Bullet 1 ("Turn each section title into a normal top-level bullet. Each…")',
     'Bullet 2 ("Delete the empty bullet above Product.")',
@@ -69,18 +74,20 @@ test.each([
   { words: '- I updated [the guide](https://example.invalid/guide).' },
   { words: '- Done in https://example.invalid/commit. I renamed the tab.' },
 ])('the only questions for "$words" are about the English and direct links', async ({ words }) => {
-  expect(replyRefusal(words)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(words))).toEqual(Option.none());
   const jev = new FakeJev();
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
   expect(jev.requests).toEqual([{ state: { reply: words }, questions: styleQuestions(words) }]);
   const questions = styleQuestions(words);
   expect(Object.keys(questions)).toEqual(['plain_1', 'links_1']);
-  expect(Object.keys(questions['plain_1']!.criteria)).toEqual(['plain', 'fragments', 'unnatural']);
-  expect(questions['plain_1']!.criteria['plain']).toContain('subject and a finite verb');
-  expect(questions['plain_1']!.criteria['plain']).toContain('complete imperative');
-  expect(questions['plain_1']!.criteria['plain']).not.toContain('Done in');
-  expect(questions['links_1']!.criteria['linked']).toContain('Product names and ordinary confirmations do not need links.');
-  expect(questions['links_1']!.criteria['linked']).toContain('no specific artifact');
+  const plain1 = at(questions, 'plain_1');
+  const links1 = at(questions, 'links_1');
+  expect(Object.keys(plain1.criteria)).toEqual(['plain', 'fragments', 'unnatural']);
+  expect(Option.getOrThrow(at(plain1.criteria, 'plain'))).toContain('subject and a finite verb');
+  expect(Option.getOrThrow(at(plain1.criteria, 'plain'))).toContain('complete imperative');
+  expect(Option.getOrThrow(at(plain1.criteria, 'plain'))).not.toContain('Done in');
+  expect(Option.getOrThrow(at(links1.criteria, 'linked'))).toContain('Product names and ordinary confirmations do not need links.');
+  expect(Option.getOrThrow(at(links1.criteria, 'linked'))).toContain('no specific artifact');
   expect(JSON.stringify(questions)).not.toMatch(/jargon|mechanics|unchanged|restat|shorter|repeat|relevance/i);
   expect(JSON.stringify(Object.values(questions).map((q) => q.criteria))).not.toMatch(/Discord|I can read messages/i);
   expect(judged.failures).toEqual([]);
@@ -88,34 +95,34 @@ test.each([
 
 test('only a bullet with bullets nested beneath it can be a category label', () => {
   const questions = styleQuestions('- **Status**\n- **Progress**\n  - I received your message.\n  - **Details**');
-  expect(questions['plain_1']!.instructions).toContain('no nested bullets');
-  expect(questions['plain_2']).toBeUndefined();
-  expect(questions['links_2']).toBeDefined();
-  expect(questions['plain_3']!.instructions).toContain('no nested bullets');
-  expect(questions['plain_4']!.instructions).toContain('no nested bullets');
+  expect(at(questions, 'plain_1').instructions).toContain('no nested bullets');
+  expect(Option.fromUndefinedOr(questions['plain_2'])).toEqual(Option.none());
+  expect(Option.isSome(Option.fromUndefinedOr(questions['links_2']))).toBe(true);
+  expect(at(questions, 'plain_3').instructions).toContain('no nested bullets');
+  expect(at(questions, 'plain_4').instructions).toContain('no nested bullets');
   for (const words of ['- Test received.', '- All good.', '- **Status**']) {
-    const question = styleQuestions(words)['plain_1']!;
+    const question = at(styleQuestions(words), 'plain_1');
     expect(question.instructions).toContain('no nested bullets');
-    expect(question.criteria['plain']).not.toContain('category label');
-    expect(question.criteria['fragments']).toContain('shorthand confirmations');
-    expect(question.criteria['fragments']).toContain('verbless phrases');
-    expect(question.criteria['fragments']).toContain('standalone headings');
+    expect(Option.getOrThrow(at(question.criteria, 'plain'))).not.toContain('category label');
+    expect(Option.getOrThrow(at(question.criteria, 'fragments'))).toContain('shorthand confirmations');
+    expect(Option.getOrThrow(at(question.criteria, 'fragments'))).toContain('verbless phrases');
+    expect(Option.getOrThrow(at(question.criteria, 'fragments'))).toContain('standalone headings');
   }
-  const sentences = styleQuestions('- I checked two places. Both fail.\n  - The Doc fails.')['plain_1']!;
+  const sentences = at(styleQuestions('- I checked two places. Both fail.\n  - The Doc fails.'), 'plain_1');
   expect(sentences.instructions).toContain('may be a category label');
-  expect(sentences.criteria['plain']).toContain('valid without a sentence');
+  expect(Option.getOrThrow(at(sentences.criteria, 'plain'))).toContain('valid without a sentence');
 });
 
 test('a category can be a label and each nested bullet is checked independently', async () => {
   const words = '- **Discord**\n  - I can read messages in this channel.\n  - Test successful.';
-  expect(replyRefusal(words)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(words))).toEqual(Option.none());
   const jev = new FakeJev();
   jev.fragmentsIn.add('Test successful.');
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
   const questions = styleQuestions(words);
-  expect(questions['plain_1']).toBeUndefined();
-  expect(questions['links_1']!.instructions).toContain('**Discord**');
-  expect(questions['plain_2']!.instructions).toContain('I can read messages in this channel.');
+  expect(Option.fromUndefinedOr(questions['plain_1'])).toEqual(Option.none());
+  expect(at(questions, 'links_1').instructions).toContain('**Discord**');
+  expect(at(questions, 'plain_2').instructions).toContain('I can read messages in this channel.');
   expect(jev.asked).toEqual([words]);
   expect(judged.failures).toEqual(['Bullet 3 ("Test successful."): rewrite this fragment as a complete sentence']);
 });
@@ -148,7 +155,7 @@ test.each([
     asked: ['links_1', 'plain_2', 'links_2', 'plain_3', 'links_3', 'links_4', 'plain_5', 'links_5'],
   },
 ])('the $reply reply passes even where Jev would choose fragments for its bold labels, and every other bullet is judged', async ({ words, labels, asked }) => {
-  expect(replyRefusal(words)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(words))).toEqual(Option.none());
   expect(Object.keys(styleQuestions(words))).toEqual([...asked]);
   const jev = new FakeJev();
   for (const label of labels) jev.fragmentsIn.add(label);
@@ -167,7 +174,7 @@ test.each([
     flagged: ['**Google Docs**', '**Confluence**'], part: 3, label: '**Confluence**',
   },
 ])('a label with no bullets nested beneath it, $shape, is still judged as a sentence and can fail', async ({ words, flagged, part, label }) => {
-  expect(styleQuestions(words)[`plain_${part}`]!.instructions).toContain('no nested bullets');
+  expect(at(styleQuestions(words), `plain_${part}`).instructions).toContain('no nested bullets');
   const jev = new FakeJev();
   for (const text of flagged) jev.fragmentsIn.add(text);
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
@@ -183,7 +190,7 @@ test('a fragment nested beneath a category label still fails, named by its own b
     '- **Why Agentic and Total can differ so much**',
     '  - **Total** runs from when the watch found the comment to when the reply is sent, but **Agentic** starts at the last hand-off to the thread ([reply-timing.ts](https://example.invalid/reply-timing)).',
   ].join('\n');
-  expect(replyRefusal(words)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(words))).toEqual(Option.none());
   const jev = new FakeJev();
   for (const flagged of ['**How pickup works today**', fragment, '**Why Agentic and Total can differ so much**']) jev.fragmentsIn.add(flagged);
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
@@ -258,14 +265,14 @@ test.each([
   { shape: 'a comma', words: `- Done in ${SUMMARY}, this edit links …`, sentence: 'this edit links …' },
   { shape: 'a commit link', words: '- Done in https://github.com/o/r/commit/0123. I renamed the tab.', sentence: 'I renamed the tab.' },
 ])('a Done bullet with $shape after its link passes: Jev judges only the sentence as English, and the whole bullet for links', async ({ words, sentence }) => {
-  expect(replyRefusal(words)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(words))).toEqual(Option.none());
   const jev = new FakeJev();
   jev.fragmentsIn.add('Done in');
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
   expect(judged.failures).toEqual([]);
   const questions = styleQuestions(words);
-  expect(questions['plain_1']!.instructions).toEndWith(`Part 1: ${JSON.stringify(sentence)}`);
-  expect(questions['links_1']!.instructions).toEndWith(`Part 1: ${JSON.stringify(words.slice(2))}`);
+  expect(at(questions, 'plain_1').instructions).toEndWith(`Part 1: ${JSON.stringify(sentence)}`);
+  expect(at(questions, 'links_1').instructions).toEndWith(`Part 1: ${JSON.stringify(words.slice(2))}`);
 });
 
 test.each([
@@ -275,5 +282,21 @@ test.each([
   const jev = new FakeJev();
   jev.fragmentsIn.add(flagged);
   const judged = await Effect.runPromise(judgeStyle({ jev, words }));
-  expect(judged.failures).toEqual([`${judgedParts(words)[0]!.label}: rewrite this fragment as a complete sentence`]);
+  expect(judged.failures).toEqual([`${Option.getOrThrow(EffectArray.head(judgedParts(words))).label}: rewrite this fragment as a complete sentence`]);
+});
+
+test('styleFailures reports missing answers and ignores unknown or prototype choices safely', () => {
+  const words = '- The check passed.';
+  const label = Option.getOrThrow(EffectArray.head(judgedParts(words))).label;
+  expect(styleFailures({ words, answers: {} })).toEqual([
+    `${label}: Jev gave no answer to plain_1`,
+    `${label}: Jev gave no answer to links_1`,
+  ]);
+  expect(styleFailures({
+    words,
+    answers: {
+      plain_1: { choice: 'toString', confidence: 1, probabilities: { toString: 1 } },
+      links_1: { choice: 'linked', confidence: 1, probabilities: { linked: 1 } },
+    },
+  })).toEqual([]);
 });

@@ -1,4 +1,5 @@
 /** Google's Docs API over one Doc, as its published schema (v1, revision 20261118) describes it. Every name here is made up. */
+import { Array as EffectArray, Option } from 'effect';
 import { FakeService } from '../../fakes/fake-fetch.test';
 
 interface FakePost { postId: string; content?: string; deleted?: boolean; author?: { displayName: string; me: boolean }; commentAction?: string }
@@ -24,16 +25,26 @@ export class FakeGoogleDoc extends FakeService {
 
   tab(id: string, options?: { readonly under?: string }): FakeTab {
     const tab: FakeTab = { id, title: `Tab ${id}`, anchors: new Set(), children: [] };
-    (options?.under === undefined ? this.tabs : this.find(options.under)!.children).push(tab);
+    const parent = Option.flatMap(Option.fromUndefinedOr(options), (o) => Option.fromUndefinedOr(o.under));
+    Option.match(parent, {
+      onNone: () => { this.tabs.push(tab); },
+      onSome: (under) => { Option.getOrThrow(this.find(under)).children.push(tab); },
+    });
     return tab;
   }
 
   /** The account's owner comments on a tab's text; on the whole Doc where no tab is given; someone else with `by`. */
-  comment(input: { readonly tab: string | null; readonly text: string; readonly by?: string; readonly quote?: string }): FakeThread {
-    const thread: FakeThread = { commentId: `AAAA${this.next()}`, headPost: this.newPost(input), replies: [], plainTextQuote: input.quote ?? 'the text it is on' };
-    if (input.tab !== null) {
+  comment(input: { readonly tab?: string; readonly text: string; readonly by?: string; readonly quote?: string }): FakeThread {
+    const thread: FakeThread = {
+      commentId: `AAAA${this.next()}`,
+      headPost: this.newPost(input),
+      replies: [],
+      plainTextQuote: Option.getOrElse(Option.fromUndefinedOr(input.quote), () => 'the text it is on'),
+    };
+    const maybeTab = Option.fromUndefinedOr(input.tab);
+    if (Option.isSome(maybeTab)) {
       thread.anchorId = `kix.${this.next()}`;
-      this.find(input.tab)!.anchors.add(thread.anchorId);
+      Option.getOrThrow(this.find(maybeTab.value)).anchors.add(thread.anchorId);
     }
     this.threads.push(thread);
     return thread;
@@ -45,17 +56,29 @@ export class FakeGoogleDoc extends FakeService {
     return post;
   }
 
-  posts(thread: FakeThread): ReadonlyArray<string> { return [thread.headPost, ...thread.replies].filter((p) => p.deleted !== true).map((p) => p.content ?? ''); }
+  posts(thread: FakeThread): ReadonlyArray<string> {
+    return [thread.headPost, ...thread.replies]
+      .filter((p) => p.deleted !== true)
+      .map((p) => Option.getOrElse(Option.fromUndefinedOr(p.content), () => ''));
+  }
   /** Every post whose text holds `text`. */
   holding(text: string): ReadonlyArray<string> { return this.threads.flatMap((t) => this.posts(t)).filter((p) => p.includes(text)); }
 
   private next(): string { this.ids += 1; return String(this.ids); }
   private newPost(input: { readonly text: string; readonly by?: string }): FakePost {
-    return { postId: `p${this.next()}`, content: input.text, author: { displayName: input.by ?? 'The owner', me: input.by === undefined } };
+    const maybeBy = Option.fromUndefinedOr(input.by);
+    return {
+      postId: `p${this.next()}`,
+      content: input.text,
+      author: { displayName: Option.getOrElse(maybeBy, () => 'The owner'), me: Option.isNone(maybeBy) },
+    };
   }
-  find(id: string, tabs: ReadonlyArray<FakeTab> = this.tabs): FakeTab | undefined {
-    for (const t of tabs) { const found = t.id === id ? t : this.find(id, t.children); if (found !== undefined) return found; }
-    return undefined;
+  find(id: string, tabs: ReadonlyArray<FakeTab> = this.tabs): Option.Option<FakeTab> {
+    for (const t of tabs) {
+      const found = t.id === id ? Option.some(t) : this.find(id, t.children);
+      if (Option.isSome(found)) return found;
+    }
+    return Option.none();
   }
 
   private async answer(request: Request): Promise<Response> {
@@ -74,7 +97,7 @@ export class FakeGoogleDoc extends FakeService {
       documentId: DOCUMENT, title: this.title, revisionId: 'r1', suggestionsViewMode: 'SUGGESTIONS_INLINE',
       commentsViewMode: comments ? 'COMMENTS_VIEW_MODE_INCLUDED' : 'COMMENTS_VIEW_MODE_OMITTED',
       tabs: this.tabs.map((t) => this.tabJson({ tab: t, comments })),
-      ...(comments ? { comments: this.threads.map((t) => ({ ...t, status: t.status ?? 'OPEN' })) } : {}),
+      ...(comments ? { comments: this.threads.map((t) => ({ ...t, status: Option.getOrElse(Option.fromUndefinedOr(t.status), () => 'OPEN') })) } : {}),
     });
   }
 
@@ -96,53 +119,77 @@ export class FakeGoogleDoc extends FakeService {
     const replies: object[] = [];
     for (const r of body.requests) {
       const refused = this.one(r, replies);
-      if (refused !== null) {
+      if (Option.isSome(refused)) {
         this.threads.splice(0, this.threads.length, ...before);
-        return error(400, refused);
+        return error(400, refused.value);
       }
     }
     return Response.json({ documentId: DOCUMENT, replies, commentUpdateState: 'ALL_SAVED', writeControl: { requiredRevisionId: 'r1' } });
   }
 
-  private one(r: Record<string, any>, replies: object[]): string | null {
-    const content: string | undefined = r['addCommentReply']?.post?.content ?? r['updateCommentPost']?.content;
-    if (content !== undefined && (content === '' || Buffer.byteLength(content) > 2048)) return 'content must be 1 to 2048 UTF-8 code units';
-    // "Required to be non-empty if commentAction is not RESOLVE or REOPEN" (`Post.content`): a reply can only resolve.
-    const action: string | undefined = r['addCommentReply']?.post?.commentAction;
-    if (r['addCommentReply'] !== undefined && action !== undefined) {
-      const thread = this.threads.find((t) => t.commentId === r['addCommentReply'].commentId);
-      if (thread === undefined) return 'no such comment';
-      if (action !== 'RESOLVE' && action !== 'REOPEN') return 'unknown comment action';
-      thread.status = action === 'RESOLVE' ? 'RESOLVED' : 'OPEN';
-      const post: FakePost = { postId: `p${this.next()}`, author: { displayName: 'The owner', me: true }, commentAction: action, ...(content === undefined ? {} : { content }) };
-      thread.replies.push(post);
-      replies.push({ addCommentReply: { post } });
-      return null;
+  private one(r: BatchRequest, replies: object[]): Option.Option<string> {
+    const addCommentReply = Option.fromUndefinedOr(r.addCommentReply);
+    const updateCommentPost = Option.fromUndefinedOr(r.updateCommentPost);
+    const deleteCommentReply = Option.fromUndefinedOr(r.deleteCommentReply);
+    const content = Option.orElse(
+      Option.flatMap(addCommentReply, (a) => Option.flatMap(Option.fromUndefinedOr(a.post), (p) => Option.fromUndefinedOr(p.content))),
+      () => Option.flatMap(updateCommentPost, (u) => Option.fromUndefinedOr(u.content)),
+    );
+    if (Option.isSome(content) && (content.value === '' || Buffer.byteLength(content.value) > 2048)) {
+      return Option.some('content must be 1 to 2048 UTF-8 code units');
     }
-    if (r['addCommentReply'] !== undefined) {
-      const thread = this.threads.find((t) => t.commentId === r['addCommentReply'].commentId);
-      if (thread === undefined) return 'no such comment';
-      replies.push({ addCommentReply: { post: this.replyTo(thread, { text: content! }) } });
-    } else if (r['updateCommentPost'] !== undefined) {
-      const post = this.postOf(r['updateCommentPost']);
-      if (post?.author?.me !== true) return 'no such post of yours';
-      post.content = content!;
-      replies.push({ updateCommentPost: { post } });
-    } else if (r['deleteCommentReply'] !== undefined) {
-      const thread = this.threads.find((t) => t.commentId === r['deleteCommentReply'].commentId);
-      const i = thread?.replies.findIndex((p) => p.postId === r['deleteCommentReply'].postId) ?? -1;
-      if (thread === undefined || i < 0 || thread.replies[i]!.author?.me !== true) return 'no such reply of yours';
-      thread.replies.splice(i, 1);
+    // "Required to be non-empty if commentAction is not RESOLVE or REOPEN" (`Post.content`): a reply can only resolve.
+    const action = Option.flatMap(addCommentReply, (a) => Option.flatMap(Option.fromUndefinedOr(a.post), (p) => Option.fromUndefinedOr(p.commentAction)));
+    if (Option.isSome(addCommentReply) && Option.isSome(action)) {
+      const thread = EffectArray.findFirst(this.threads, (t) => t.commentId === addCommentReply.value.commentId);
+      if (Option.isNone(thread)) return Option.some('no such comment');
+      if (action.value !== 'RESOLVE' && action.value !== 'REOPEN') return Option.some('unknown comment action');
+      thread.value.status = action.value === 'RESOLVE' ? 'RESOLVED' : 'OPEN';
+      const post: FakePost = {
+        postId: `p${this.next()}`,
+        author: { displayName: 'The owner', me: true },
+        commentAction: action.value,
+        ...(Option.isSome(content) ? { content: content.value } : {}),
+      };
+      thread.value.replies.push(post);
+      replies.push({ addCommentReply: { post } });
+      return Option.none();
+    }
+    if (Option.isSome(addCommentReply)) {
+      const thread = EffectArray.findFirst(this.threads, (t) => t.commentId === addCommentReply.value.commentId);
+      if (Option.isNone(thread)) return Option.some('no such comment');
+      replies.push({ addCommentReply: { post: this.replyTo(thread.value, { text: Option.getOrThrow(content) }) } });
+    } else if (Option.isSome(updateCommentPost)) {
+      const post = this.postOf(updateCommentPost.value);
+      const isMine = Option.exists(post, (p) => Option.exists(Option.fromUndefinedOr(p.author), (a) => a.me));
+      if (Option.isNone(post) || !isMine) return Option.some('no such post of yours');
+      post.value.content = Option.getOrThrow(content);
+      replies.push({ updateCommentPost: { post: post.value } });
+    } else if (Option.isSome(deleteCommentReply)) {
+      const thread = EffectArray.findFirst(this.threads, (t) => t.commentId === deleteCommentReply.value.commentId);
+      if (Option.isNone(thread)) return Option.some('no such reply of yours');
+      const i = thread.value.replies.findIndex((p) => p.postId === deleteCommentReply.value.postId);
+      const target = EffectArray.get(thread.value.replies, i);
+      const isMine = Option.exists(target, (p) => Option.exists(Option.fromUndefinedOr(p.author), (a) => a.me));
+      if (i < 0 || !isMine) return Option.some('no such reply of yours');
+      thread.value.replies.splice(i, 1);
       replies.push({});
-    } else return 'unknown request';
-    return null;
+    } else return Option.some('unknown request');
+    return Option.none();
   }
 
-  private postOf(at: { commentId: string; postId: string }): FakePost | undefined {
-    const thread = this.threads.find((t) => t.commentId === at.commentId);
-    return [thread?.headPost, ...(thread?.replies ?? [])].find((p) => p?.postId === at.postId);
+  private postOf(at: { commentId: string; postId: string }): Option.Option<FakePost> {
+    return Option.flatMap(
+      EffectArray.findFirst(this.threads, (t) => t.commentId === at.commentId),
+      (thread) => EffectArray.findFirst([thread.headPost, ...thread.replies], (p) => p.postId === at.postId),
+    );
   }
 }
 
-interface Batch { readonly requests: ReadonlyArray<Record<string, any>> }
+interface BatchRequest {
+  readonly addCommentReply?: { readonly commentId: string; readonly post?: { readonly content?: string; readonly commentAction?: string } };
+  readonly updateCommentPost?: { readonly commentId: string; readonly postId: string; readonly content?: string };
+  readonly deleteCommentReply?: { readonly commentId: string; readonly postId: string };
+}
+interface Batch { readonly requests: ReadonlyArray<BatchRequest> }
 const error = (code: number, message: string) => Response.json({ error: { code, message } }, { status: code });

@@ -49,8 +49,10 @@ export function addableSkills(input: {
 
 function readDescription(skillFile: string): Option.Option<string> {
   if (!existsSync(skillFile)) return Option.none();
-  const description = readFrontmatter(readFileSync(skillFile, "utf8"))?.get("description");
-  return description === undefined || description === "" ? Option.none() : Option.some(description);
+  return readFrontmatter(readFileSync(skillFile, "utf8")).pipe(
+    Option.flatMap((fields) => Option.fromUndefinedOr(fields.get("description"))),
+    Option.filter((description) => description !== ""),
+  );
 }
 
 function entries(folder: string): ReadonlyArray<string> {

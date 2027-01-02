@@ -9,10 +9,12 @@ import { claudeWriter } from './claude';
 import { meetsActionBar } from '../skill-refinement/workflow/skill-refinement';
 import { canRetryWithAlternate, retryAt, retryInput } from '../skill-refinement/workflow/retry';
 import { codexWriter } from './codex';
-import type { InferenceSubscription } from './interface';
-import { liveWriters } from './live';
+import { WRITER_AVAILABILITY_DEFAULTS, type InferenceSubscription } from './interface';
+import { liveWritersOption } from './live';
 import { accountAvailability, selectWriter, unavailable } from './selection';
 
+const NONE = Option.getOrNull(Option.none());
+const UNSET = Option.getOrUndefined(Option.none());
 const prompt = { system: 'system', prompt: 'reply' };
 const now = Date.parse('2026-12-01T19:00:00Z') / 1000;
 const utc = (s: string) => Date.parse(s) / 1000;
@@ -32,48 +34,48 @@ function fixture(options: { claude?: 'ready' | 'limited' | 'partial' | 'signed o
   const home = mkdtempSync(join(tmpdir(), 'writer-fake-'));
   const scratch = join(home, 'scratch');
   mkdirSync(scratch);
-  const claude = options.claude === undefined ? undefined : claudeWriter({
+  const claude = Option.map(Option.fromUndefinedOr(options.claude), (claudeMode) => claudeWriter({
     claudeCommand: commandIn(home, 'claude', `
-if [ "$1" = auth ]; then printf '%s\\n' '${options.claude === 'signed out' ? '{"loggedIn":false}' : '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org","orgId":"org-fixture","subscriptionType":"max"}'}'; exit 0; fi
-if [ "$2" = /usage ]; then printf '%s\\n' '${options.claude === 'full' ? `Current week (all models): 100% used · resets ${reset.text} (UTC)` : 'Current session: 2% used'}'; exit 0; fi
-if [ '${options.claude}' = 'partial' ] && [ "$(cat)" = candidate ]; then
+if [ "$1" = auth ]; then printf '%s\\n' '${claudeMode === 'signed out' ? '{"loggedIn":false}' : '{"loggedIn":true,"authMethod":"claude.ai","email":"fixture@example.org","orgId":"org-fixture","subscriptionType":"max"}'}'; exit 0; fi
+if [ "$2" = /usage ]; then printf '%s\\n' '${claudeMode === 'full' ? `Current week (all models): 100% used · resets ${reset.text} (UTC)` : 'Current session: 2% used'}'; exit 0; fi
+if [ '${claudeMode}' = 'partial' ] && [ "$(cat)" = candidate ]; then
 printf '%s\\n' '{"is_error":true,"result":"You hit your weekly limit · resets 6am (UTC)","total_cost_usd":0,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}'
 exit 0
 fi
 printf '%s\\n' '${JSON.stringify({
-  is_error: options.claude === 'limited' || options.claude === 'failing',
-  result: options.claude === 'limited' ? 'You hit your weekly limit · resets 6am (UTC)' : options.claude === 'failing' ? 'API Error: 500 Internal server error' : 'claude',
+  is_error: claudeMode === 'limited' || claudeMode === 'failing',
+  result: claudeMode === 'limited' ? 'You hit your weekly limit · resets 6am (UTC)' : claudeMode === 'failing' ? 'API Error: 500 Internal server error' : 'claude',
   total_cost_usd: 0.01, usage: { input_tokens: 3, cache_creation_input_tokens: 4, cache_read_input_tokens: 5, output_tokens: 6 },
 })}'`),
     claudeConfigDir: home, model: 'claude-opus-test', scratch, tool: 'claude:.claude',
-  });
-  const codex = options.codex === undefined ? undefined : codexWriter({
+  }));
+  const codex = Option.flatMap(Option.fromUndefinedOr(options.codex), (codexMode) => Option.fromNullishOr(codexWriter({
     home, scratch, account: join(home, '.codex'), model: 'gpt-test', tool: 'codex:.codex', command: commandIn(home, 'codex', `
 if [ "$1" = app-server ]; then exit 1; fi
-if [ "$1" = login ]; then exit ${options.codex === 'signed out' ? '1' : '0'}; fi
+if [ "$1" = login ]; then exit ${codexMode === 'signed out' ? '1' : '0'}; fi
 case " $* " in *' --ephemeral --json '*) ;; *) exit 4;; esac
-if [ '${options.codex}' = 'limited' ]; then
+if [ '${codexMode}' = 'limited' ]; then
 printf '%s\\n' '{"type":"turn.failed","error":{"message":"You hit your usage limit. Try again at 10:00 PM."}}'
 exit 1
 fi
 printf '%s\\n' '{"type":"item.completed","item":{"type":"agent_message","text":"codex"}}' '{"type":"turn.completed","usage":{"input_tokens":11,"cached_input_tokens":4,"cache_write_input_tokens":2,"output_tokens":3}}'
 `),
-  });
-  const backends = options.first === 'codex' ? [codex, claude] : [claude, codex];
-  return { ...selectWriter(backends.filter(backend => backend !== undefined), () => now), home };
+  })));
+  const backends = (options.first === 'codex' ? [codex, claude] : [claude, codex]).flatMap(Option.toArray);
+  return { ...selectWriter(backends, () => now), home };
 }
 
 /** A subscription that answers with its own name, or refuses with `refusal`, and counts its calls. */
-const scripted = (input: { readonly tool: string; readonly refusal?: () => string | null }) => {
+const scripted = (input: { readonly tool: string; readonly refusal?: () => Option.Option<string> }) => {
   let calls = 0;
   const backend: InferenceSubscription = {
     tool: input.tool, provider: 'claude', model: input.tool + '-model', acpAgent: () => Option.none(),
-    async available() { return { available: true }; },
+    async available() { return { ...WRITER_AVAILABILITY_DEFAULTS, available: true }; },
     *write() {
       calls++;
-      const refusal = input.refusal?.() ?? null;
-      if (refusal !== null) return yield* Effect.fail(unavailable(input.tool, refusal));
-      return { text: input.tool, spend: { tool: input.tool, model: input.tool + '-model', inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, costUsd: 0 } };
+      const refusal = Option.flatMap(Option.fromUndefinedOr(input.refusal), (fn) => fn());
+      if (Option.isSome(refusal)) return yield* Effect.fail(unavailable(input.tool, refusal.value));
+      return { text: input.tool, spend: { tool: Option.some(input.tool), model: input.tool + '-model', inputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, costUsd: 0 }, earlierAttempts: [] };
     },
   };
   return { backend, calls: () => calls };
@@ -98,8 +100,8 @@ test.skipIf(process.platform === 'win32')('a mid-call limit switches subscriptio
   const pool = fixture({ claude: 'limited', codex: 'ready' });
   const result = await Effect.runPromise(Effect.gen(() => pool.writer.write(prompt)));
   expect(result.text).toBe('codex');
-  expect(result.spend).toMatchObject({ tool: 'codex:.codex', model: 'gpt-test', inputTokens: 7, cacheReadTokens: 4, cacheWriteTokens: 2, outputTokens: 3 });
-  expect(result.earlierAttempts).toMatchObject([{ tool: 'claude:.claude', inputTokens: 3, costUsd: 0.01 }]);
+  expect(result.spend).toMatchObject({ tool: Option.some('codex:.codex'), model: 'gpt-test', inputTokens: 7, cacheReadTokens: 4, cacheWriteTokens: 2, outputTokens: 3 });
+  expect(result.earlierAttempts).toMatchObject([{ tool: Option.some('claude:.claude'), inputTokens: 3, costUsd: 0.01 }]);
 });
 
 test.skipIf(process.platform === 'win32')('a failed subscription never contributes replies to a comparison retried on another', async () => {
@@ -136,7 +138,7 @@ test.skipIf(process.platform === 'win32')('two limited subscriptions report the 
 test('a subscription that refuses for a usage limit is skipped until the reset it states, then tried first again', async () => {
   let clock = now;
   let limited = true;
-  const first = scripted({ tool: 'first', refusal: () => (limited ? "You've hit your weekly limit · resets 9pm (UTC)" : null) });
+  const first = scripted({ tool: 'first', refusal: () => (limited ? Option.some("You've hit your weekly limit · resets 9pm (UTC)") : Option.none()) });
   const second = scripted({ tool: 'second' });
   const pool = selectWriter([first.backend, second.backend], () => clock);
   const write = () => Effect.runPromise(Effect.gen(() => pool.writer.write(prompt)));
@@ -156,7 +158,7 @@ test('a subscription that refuses for a usage limit is skipped until the reset i
 
 test('a refusal that states no reset passes the call on, and the subscription is tried again on the next call', async () => {
   let overloaded = true;
-  const first = scripted({ tool: 'first', refusal: () => (overloaded ? 'API Error: 529 overloaded' : null) });
+  const first = scripted({ tool: 'first', refusal: () => (overloaded ? Option.some('API Error: 529 overloaded') : Option.none()) });
   const second = scripted({ tool: 'second' });
   const pool = selectWriter([first.backend, second.backend], () => now);
   expect((await Effect.runPromise(Effect.gen(() => pool.writer.write(prompt)))).text).toBe('second');
@@ -173,18 +175,18 @@ test('the action judge must meet the complete original bar, and a missing calibr
 test('a parked limit is due on another subscription that is free, with the same retry input after completion', () => {
   const old = { why: 'failed: OutsideServiceUnavailable: service=claude:.claude-alex reason=You hit your weekly limit · resets 6am (UTC)', at: now };
   const reset = utc('2026-12-02T06:00:00Z');
-  expect(canRetryWithAlternate(old, ['claude:.claude-alex'])).toBe(false);
-  expect(canRetryWithAlternate(old, ['codex:.codex'])).toBe(true);
-  expect(canRetryWithAlternate(old, [])).toBe(false);
+  expect(canRetryWithAlternate(old, Option.some(['claude:.claude-alex']))).toBe(false);
+  expect(canRetryWithAlternate(old, Option.some(['codex:.codex']))).toBe(true);
+  expect(canRetryWithAlternate(old, Option.some([]))).toBe(false);
   // Before 0.32 a subscription was named by its tool alone.
-  expect(canRetryWithAlternate({ ...old, why: old.why.replace('service=claude:.claude-alex', 'service=claude') }, ['claude:.claude-alex'])).toBe(true);
+  expect(canRetryWithAlternate({ ...old, why: old.why.replace('service=claude:.claude-alex', 'service=claude') }, Option.some(['claude:.claude-alex']))).toBe(true);
   // Every subscription refused: any one free now can take it.
-  expect(canRetryWithAlternate({ why: 'failed: OutsideServiceUnavailable: service=writer reason=writers unavailable: claude:.claude-alex You hit your weekly limit', at: now }, ['codex:.codex'])).toBe(true);
-  expect(retryInput({ outcomes: [old], now })).toBeNull();
-  expect(retryInput({ outcomes: [old], now, unlocked: [old.at] })).toBe(reset);
-  expect(retryInput({ outcomes: [old, { why: 'no candidate wins', at: now + 1 }], now: now + 2, unlocked: [old.at] })).toBe(reset);
+  expect(canRetryWithAlternate({ why: 'failed: OutsideServiceUnavailable: service=writer reason=writers unavailable: claude:.claude-alex You hit your weekly limit', at: now }, Option.some(['codex:.codex']))).toBe(true);
+  expect(retryInput({ outcomes: [old], now })).toEqual(Option.none());
+  expect(retryInput({ outcomes: [old], now, unlocked: [old.at] })).toEqual(Option.some(reset));
+  expect(retryInput({ outcomes: [old, { why: 'no candidate wins', at: now + 1 }], now: now + 2, unlocked: [old.at] })).toEqual(Option.some(reset));
   expect(retryAt({ why: 'failed: OutsideServiceUnavailable: service=codex:.codex reason=You hit your usage limit. Try again at Dec 3rd, 2026 11:00 PM.', at: now }))
-    .toBe(utc('2026-12-03T23:00:00Z'));
+    .toEqual(Option.some(utc('2026-12-03T23:00:00Z')));
 });
 
 test.skipIf(process.platform === 'win32')('a limit the reading shows used up skips that subscription, and the next one answers', async () => {
@@ -209,9 +211,9 @@ test.each([
 ])('$name: available is $available', ({ identity, windows, available }) => {
   const resetsAt = Date.parse('2026-12-02T06:00:00Z');
   const limits = { state: 'reading' as const, asOf: 0, source: 'account' as const, windows: windows.map((w) => ({ minutes: 7 * 24 * 60, resetsAt, ...w })) };
-  const reading = accountAvailability({ account: { identity: identity ? { id: 'org', email: 'fixture@example.org', plan: 'max' } : null, limits }, model: 'claude-opus-5-5', now: now * 1000 });
+  const reading = accountAvailability({ account: { identity: identity ? { id: 'org', email: 'fixture@example.org', plan: 'max' } : NONE, limits }, model: 'claude-opus-5-5', now: now * 1000 });
   expect(reading.available).toBe(available);
-  if (!reading.available && identity) expect(reading.retryAt).toBe(resetsAt / 1000);
+  if (!reading.available && identity) expect(reading.retryAt).toEqual(Option.some(resetsAt / 1000));
 });
 
 test.skipIf(process.platform === 'win32')('a Claude account that refuses passes the call to the next Claude account in the configured order', async () => {
@@ -229,21 +231,21 @@ if [ "$2" = /usage ]; then printf '%s\\n' 'Current session: 2% used'; exit 0; fi
 if [ "$CLAUDE_CONFIG_DIR" = '${first}' ]; then printf '%s\\n' '${result({ isError: true, result: 'You hit your weekly limit · resets 6am (UTC)' })}'; exit 0; fi
 printf '%s\\n' '${result({ isError: false, result: 'second account' })}'
 `);
-  const writers = liveWriters({
+  const writers = Option.getOrThrow(liveWritersOption({
     home, scratch, claudeCommand: command,
     subscriptions: [{ provider: 'claude', account: '.claude-first', model: 'claude-opus-test' }, { provider: 'claude', account: '.claude-second', model: 'claude-opus-test' }],
-  })!;
+  }));
   expect(writers.tools).toEqual(['claude:.claude-first', 'claude:.claude-second']);
   const written = await Effect.runPromise(Effect.gen(() => writers.writer.write(prompt)));
   expect(written.text).toBe('second account');
-  expect(written.spend.tool).toBe('claude:.claude-second');
-  expect(written.earlierAttempts).toMatchObject([{ tool: 'claude:.claude-first' }]);
+  expect(written.spend.tool).toEqual(Option.some('claude:.claude-second'));
+  expect(written.earlierAttempts).toMatchObject([{ tool: Option.some('claude:.claude-first') }]);
 });
 
 test('a subscription whose CLI is not installed is left out, and with none that can run there is no writer', () => {
   const home = mkdtempSync(join(tmpdir(), 'writer-none-'));
   const subscriptions = [{ provider: 'claude' as const, account: '.claude', model: 'claude-opus-test' }];
-  expect(liveWriters({ home, scratch: join(home, 'scratch'), claudeCommand: undefined, subscriptions })).toBeUndefined();
+  expect(liveWritersOption({ home, scratch: join(home, 'scratch'), claudeCommand: UNSET, subscriptions })).toEqual(Option.none());
 });
 
 test.skipIf(process.platform === 'win32').each([
@@ -259,7 +261,7 @@ if [ "$1" = auth ]; then printf '%s\\n' '{"loggedIn":true,"authMethod":"claude.a
 if [ "$2" = /usage ]; then printf '%s\\n' 'Current session: 2% used'; exit 0; fi
 printf '{"is_error":false,"result":"%s","total_cost_usd":0,"usage":{"input_tokens":1,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}\\n' "$(basename "$CLAUDE_CONFIG_DIR")"
 `);
-  const writers = liveWriters({ home, scratch, claudeCommand: command, subscriptions: order.map((account) => ({ provider: 'claude' as const, account, model: 'claude-opus-test' })) })!;
+  const writers = Option.getOrThrow(liveWritersOption({ home, scratch, claudeCommand: command, subscriptions: order.map((account) => ({ provider: 'claude' as const, account, model: 'claude-opus-test' })) }));
   expect(writers.tools).toEqual(order.map((account) => `claude:${account}`));
   expect((await Effect.runPromise(Effect.gen(() => writers.writer.write(prompt)))).text).toBe(answers);
 });
@@ -273,7 +275,7 @@ test('availability expires at the next quota boundary, even inside the polling i
     async readAccount() {
       reads++;
       return {
-        identity: { id: 'account', email: 'fixture@example.org', plan: null },
+        identity: { id: 'account', email: 'fixture@example.org', plan: NONE },
         limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
           { name: 'weekly', usedPercent: 100, resetsAt: (now + 4) * 1000, minutes: 10080 },
           { name: 'daily', usedPercent: 65, resetsAt: (now + 7) * 1000, minutes: 1440 },
@@ -285,7 +287,7 @@ test('availability expires at the next quota boundary, even inside the polling i
   const backend: InferenceSubscription = {
     tool: 'Team', provider: 'claude', model: 'claude-opus', acpAgent: () => Option.none(),
     async available() {
-      const reading = await accountReading({ tool, account, context: { home: account, now: time * 1000, findCommand: () => undefined } });
+      const reading = await accountReading({ tool, account, context: { home: account, now: time * 1000, findCommand: () => UNSET } });
       return accountAvailability({ now: time * 1000, model: this.model, account: reading });
     },
     *write() { throw new Error('no model call'); },
@@ -297,9 +299,9 @@ test('availability expires at the next quota boundary, even inside the polling i
   expect(reads).toBe(1);
   time++;
   expect(await pool.available()).toEqual([backend]);
-  expect((await pool.status(backend)).windows?.map(window => window.remainingPercent)).toEqual([null, 35]);
+  expect(Option.getOrThrow((await pool.status(backend)).windows).map(window => window.remainingPercent)).toEqual([NONE, 35]);
   time += 3;
-  expect((await pool.status(backend)).windows?.map(window => window.remainingPercent)).toEqual([null, null]);
+  expect(Option.getOrThrow((await pool.status(backend)).windows).map(window => window.remainingPercent)).toEqual([NONE, NONE]);
   expect(reads).toBe(3);
 });
 
@@ -307,32 +309,34 @@ test('an exhausted account without a stated reset waits for a fresh reading', ()
   const reading = accountAvailability({
     now: now * 1000, model: 'claude-opus',
     account: {
-      identity: { id: 'account', email: 'fixture@example.org', plan: null },
+      identity: { id: 'account', email: 'fixture@example.org', plan: NONE },
       limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
-        { name: 'weekly', usedPercent: 100, resetsAt: null, minutes: 10080 },
+        { name: 'weekly', usedPercent: 100, resetsAt: NONE, minutes: 10080 },
       ] },
     },
   });
-  expect(reading).toMatchObject({ available: false, windows: [{ window: 'weekly', remainingPercent: 0 }] });
-  expect(reading).not.toHaveProperty('retryAt');
+  expect(reading).toMatchObject({ available: false, windows: Option.some([{ window: 'weekly', remainingPercent: 0 }]), retryAt: Option.none() });
 });
 
 test.each([
-  { name: 'with a stated reset', resetsAt: (now + 3600) * 1000 },
-  { name: 'without a stated reset', resetsAt: null },
+  { name: 'with a stated reset', resetsAt: Option.some((now + 3600) * 1000) },
+  { name: 'without a stated reset', resetsAt: Option.none<number>() },
 ])('a limit reading over 100% blocks the account $name, as a used-up one does', ({ resetsAt }) => {
   const reading = accountAvailability({
     now: now * 1000, model: 'claude-opus',
     account: {
-      identity: { id: 'account', email: 'fixture@example.org', plan: null },
+      identity: { id: 'account', email: 'fixture@example.org', plan: NONE },
       limits: { state: 'reading', asOf: now * 1000, source: 'account', windows: [
-        { name: 'weekly', usedPercent: 101, resetsAt, minutes: 10080 },
+        { name: 'weekly', usedPercent: 101, resetsAt: Option.getOrNull(resetsAt), minutes: 10080 },
       ] },
     },
   });
-  expect(reading).toMatchObject({ available: false, reason: 'its weekly limit is used up', windows: [{ window: 'weekly', remainingPercent: null }] });
-  if (resetsAt === null) expect(reading).not.toHaveProperty('retryAt');
-  else expect(reading).toMatchObject({ retryAt: resetsAt / 1000 });
+  expect(reading).toMatchObject({
+    available: false,
+    reason: 'its weekly limit is used up',
+    windows: Option.some([{ window: 'weekly', remainingPercent: NONE }]),
+    retryAt: Option.map(resetsAt, (r) => r / 1000),
+  });
 });
 
 afterEach(() => setSystemTime());
@@ -386,7 +390,7 @@ test.skipIf(process.platform === 'win32')('a usage-limit refusal blocks the acco
   const failure = await Effect.runPromise(Effect.flip(Effect.gen(() => pool.writer.write(prompt))));
   expect(failure._tag).toBe('OutsideServiceUnavailable');
   setSystemTime(new Date(start + 61_000));
-  expect(await pool.status(writer)).toMatchObject({ available: false, retryAt: utc('2026-12-02T06:00:00Z'), reason: expect.stringContaining('weekly limit') });
+  expect(await pool.status(writer)).toMatchObject({ available: false, retryAt: Option.some(utc('2026-12-02T06:00:00Z')), reason: expect.stringContaining('weekly limit') });
   expect(starts('-p /usage')).toBe(1);
 });
 
@@ -399,7 +403,7 @@ test.skipIf(process.platform === 'win32')('a reading whose limit resets is read 
   });
   const pool = selectWriter([writer]);
   setSystemTime(new Date(start));
-  expect(await pool.status(writer)).toMatchObject({ available: false, retryAt: utc('2026-12-01T18:00:00Z') });
+  expect(await pool.status(writer)).toMatchObject({ available: false, retryAt: Option.some(utc('2026-12-01T18:00:00Z')) });
   setSystemTime(new Date(Date.parse('2026-12-01T17:59:59Z')));
   expect((await pool.status(writer)).available).toBe(false);
   expect(starts('-p /usage')).toBe(1);
@@ -414,13 +418,13 @@ test.skipIf(process.platform === 'win32')('a Codex account whose reading fails a
   const scratch = join(home, 'scratch');
   mkdirSync(scratch);
   const calls = join(home, 'calls');
-  const writer = codexWriter({
+  const writer = Option.getOrThrow(Option.fromNullishOr(codexWriter({
     home, scratch, account: join(home, '.codex'), model: 'gpt-test', tool: 'codex:.codex', command: commandIn(home, 'codex', `
 printf '%s\\n' "$1" >> '${calls}'
 if [ "$1" = app-server ]; then exit 1; fi
 if [ "$1" = login ]; then exit 0; fi
 exit 4`),
-  })!;
+  })));
   const pool = selectWriter([writer]);
   for (let at = start; at < start + 2 * ACCOUNT_READ_MS; at += 15_000) {
     setSystemTime(new Date(at));

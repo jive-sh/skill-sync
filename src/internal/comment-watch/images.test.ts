@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -8,9 +8,9 @@ import { HttpApi } from './source/http-api';
 import { repositoryImages } from './source/github-pull-requests/images';
 import { emptyDatabase, openStore } from './fakes/opened-store.test';
 import { heldIn } from './held';
-import { markdownImage, parseImageDraft, unavailableImages, type ImageProvider, type ImageReceipt } from './images';
+import { markdownImage, parseImageDraft, parseImageDraftOption, unavailableImages, type ImageProvider, type ImageReceipt } from './images';
 import { handOver } from './replies';
-import { ServiceUnavailable, type ICommentSource, type SourceEvent, type ThreadPost } from './source/interface';
+import { ServiceUnavailable, SOURCE_DEFAULTS, THREAD_POST_DEFAULTS, type ICommentSource, type SourceEvent, type ThreadPost } from './source/interface';
 import { attachmentImage, storageImages, textToStorage } from './source/confluence-page/storage-text';
 import { postedFiles, postedText } from '../slack/api';
 import { keptOpen } from './source/kept-open';
@@ -18,6 +18,7 @@ import { untitled } from './source/untitled';
 import { postOnce } from './workflow/post-once';
 
 const key = '1'.repeat(24);
+const NONE = Option.getOrNull(Option.none());
 const root = path.join(import.meta.dir, '../../../.synctest', 'reply-images-' + crypto.randomUUID());
 const directory = path.join(root, 'images', key, 'draft');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
@@ -44,20 +45,20 @@ function setup(limit?: number) {
   let partial = true;
   let visible = false;
   const source: ICommentSource = {
-    ...untitled, ...keptOpen, settings: [], id: 'example', maxPostBytes: Option.fromNullishOr(limit),
+    ...SOURCE_DEFAULTS, ...untitled, ...keptOpen, settings: [], id: 'example', maxPostBytes: Option.fromNullishOr(limit),
     *newSince() { return { events: [], cursor: '', notes: [], watched: [], settles: [], threads: [] }; },
     *showReceived() { return { changed: 0, failed: [] }; },
     *removeNotices() { return { removed: 0, failed: [] }; },
     *thread() { return posts; },
     *reply(_event, text) {
-      const made = { text, post: String(posts.length + 1), mine: true, author: 'me', url: 'https://example.org/post' };
+      const made: ThreadPost = { ...THREAD_POST_DEFAULTS, text, post: String(posts.length + 1), mine: true, author: 'me', url: 'https://example.org/post' };
       posts.push(made);
       return made;
     },
-    *images(): Effect.fn.Return<ImageProvider> {
+    images: Option.some(function* (): Effect.fn.Return<ImageProvider> {
       return {
         *upload(file, receipt) {
-          if (receipt.previous) return receipt.previous;
+          if (Option.isSome(receipt.previous)) return receipt.previous.value;
           if (partial && file.alt === 'Two') {
             partial = false;
             return yield* Effect.fail(fail());
@@ -65,15 +66,15 @@ function setup(limit?: number) {
           uploads.push(file.alt);
           return 'https://example.org/' + file.alt;
         },
-        reference: markdownImage,
+        reference: Option.some(markdownImage),
         *verify() { if (!visible) return yield* Effect.fail(unavailableImages('Cannot read back the upload.')); },
       };
-    },
+    }),
   };
   const event: SourceEvent = { key, kind: 'comment', target: { kind: 'project', id: 'p' }, ref: '{}', post: 'comment', url: 'u',
-    title: 'test', text: 'request', conversation: null, where: null, opening: null, acknowledgementLine: null };
-  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ before: false, event, conversation: 'thread' }],
-    settles: [], threads: [], cursor: '1', watched: [], notes: [] }, *classify() { return 'queued'; }, at: 1 })));
+    title: 'test', text: 'request', conversation: NONE, where: NONE, opening: NONE, acknowledgementLine: NONE };
+  Effect.runSync(Effect.gen(() => store.take({ source: source.id, listing: { events: [{ before: false, reopens: false, event, conversation: 'thread' }],
+    settles: [], threads: [], cursor: '1', watched: [], notes: [] }, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: 1 })));
   const give = (text: string) => Effect.runSync(handOver({ sources: [source], store, tag: 'clanker', now })({ key, text }));
   const make = (id: string) => Effect.runPromise(Effect.result(postOnce({ sources: [source], store: openStore(db, held), now })(id)));
   return { store, event, posts, uploads, give, make, resume() { visible = true; seconds += 120; } };
@@ -88,7 +89,7 @@ test('a restart after a partial upload or failed verification neither uploads no
   expect(posts).toEqual([]);
   expect((await make(handed.id))._tag).toBe('Failure');
   expect(uploads).toEqual(['One', 'Two']);
-  expect(posts[0]?.text).toBe('🤖: - This is the first image.\n![One](https://example.org/One)\n- This is the second image.\n![Two](https://example.org/Two)');
+  expect(Option.map(EffectArray.head(posts), (post) => post.text)).toEqual(Option.some('🤖: - This is the first image.\n![One](https://example.org/One)\n- This is the second image.\n![Two](https://example.org/Two)'));
   expect(fs.readdirSync(directory).sort()).toEqual(['one.png', 'two.png']);
   expect(give('- A replacement must not take over a visible reply.')).toHaveProperty('refused');
   resume();
@@ -103,8 +104,8 @@ test('a restart after a partial upload or failed verification neither uploads no
 test('image links count toward the byte limit before the workflow attaches its timing receipt', async () => {
   const { store, event, give, make, resume, posts, uploads } = setup(140);
   Effect.runSync(Effect.gen(function* () {
-    const delivery = yield* store.prepare({ target: event.target, events: [key], sentBack: [], message: 'draft', at: 2 });
-    yield* store.recordDispatch({ id: delivery.id, at: 3 });
+    const delivery = yield* store.prepare({ queue: Option.none(), target: event.target, events: [key], sentBack: [], message: 'draft', at: 2 });
+    yield* store.recordDispatch({ id: delivery.id, at: 3, exclusive: false });
     yield* store.recordTold({ id: delivery.id, at: 4 });
   }));
   const handed = give(draft());
@@ -114,8 +115,8 @@ test('image links count toward the byte limit before the workflow attaches its t
   expect((await make(handed.id))._tag).toBe('Success');
   expect(uploads).toEqual(['One', 'Two']);
   expect(posts).toHaveLength(2);
-  expect(posts[0]?.text).toEndWith('![Two](https://example.org/Two)');
-  expect(posts[1]?.text).toContain('**Harness:** t3');
+  expect(Option.getOrThrow(EffectArray.head(posts)).text).toEndWith('![Two](https://example.org/Two)');
+  expect(Option.getOrThrow(EffectArray.get(posts, 1)).text).toContain('**Harness:** t3');
   expect(posts.every(post => Buffer.byteLength(post.text) <= 140)).toBeTrue();
 });
 
@@ -159,7 +160,7 @@ test('GitHub links only matching bytes on the same repository and never uploads 
   const provider = repositoryImages(new HttpApi({ client: service.client(), origin, service: 'GitHub', headers: {},
     signIn: new FakeSignIn(), scheme: 'Bearer' }), 'team/private');
   const image = { bytes: png, after: 1, path: 'local/gate.png', name: 'gate.png', digest: 'digest', mime: 'image/png', alt: 'Gate' };
-  const receipt: ImageReceipt<never> = { previous: null, *save() {} };
+  const receipt: ImageReceipt<never> = { previous: Option.none(), *save() {} };
   const remote = await Effect.runPromise(Effect.gen(() => provider.upload(image, receipt)));
   expect(remote).toBe('https://github.com/team/private/blob/' + head + '/a%20%28b%29.png?raw=true');
   await Effect.runPromise(Effect.gen(() => provider.verify({ ...image, remote })));
@@ -188,10 +189,18 @@ test('Confluence recovers placement and escaped alt text from page attachments',
 });
 
 test('malformed image drafts never fall through to text and plain or titled replies keep their format', () => {
-  expect(parseImageDraft('- These are words.')).toBeUndefined();
-  expect(parseImageDraft('{"text":"- These are words.","threadTitle":"Title"}')).toBeUndefined();
+  expect(Option.fromUndefinedOr(parseImageDraft('- These are words.'))).toEqual(Option.none());
+  expect(Option.fromUndefinedOr(parseImageDraft('{"text":"- These are words.","threadTitle":"Title"}'))).toEqual(Option.none());
+  expect(Option.isNone(parseImageDraftOption('- These are words.'))).toBe(true);
+  expect(Option.isNone(parseImageDraftOption('null'))).toBe(true);
+  const validWithTitle = parseImageDraftOption(JSON.stringify({ parts: [{ text: '- Text.' }, { path: 'a/b.png', alt: 'Photo' }], threadTitle: 'Photos' }));
+  expect(Option.isSome(validWithTitle) && 'threadTitle' in validWithTitle.value && validWithTitle.value.threadTitle).toBe('Photos');
+  const validWithoutTitle = parseImageDraftOption(JSON.stringify({ parts: [{ text: '- Text.' }, { path: 'a/b.png', alt: 'Photo' }] }));
+  expect(Option.isSome(validWithoutTitle) && !('threadTitle' in validWithoutTitle.value)).toBe(true);
   for (const input of ['{"parts":[', '{"parts":[]}', '{"parts":[{"text":"- Text."},{"path":"a/b.png","alt":" "}]}',
     '{"text":"- Silent fallback.","parts":[{"text":"- Text."},{"path":"a/b.png","alt":"Photo"}]}']) {
     expect(parseImageDraft(input)).toHaveProperty('refused');
+    const parsed = parseImageDraftOption(input);
+    expect(Option.isSome(parsed) && 'refused' in parsed.value).toBe(true);
   }
 });

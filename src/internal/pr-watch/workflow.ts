@@ -1,6 +1,6 @@
 import { action, activity, enqueue, enqueued, onEvent, timer } from '../workflow-activity';
 import { A_STEP_FAILS, RUN_ENDS, RUN_STARTS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Layer, Schema } from 'effect';
+import { Array as EffectArray, Effect, Layer, Option, Schema, String as EffectString } from 'effect';
 import { z } from 'zod';
 import type { WorkflowEvent } from '../workflows';
 import type { makePrWatch } from './engine';
@@ -28,10 +28,15 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
   let start: Start = async () => { throw new Error('Workflow engine has not started'); };
   const watch = await make((key, run) => start(BRIEF, { key, run }, true));
   const rules = settings.watch.rules.filter(r => r.needsMyReview || r.needsTeamReview);
-  const destination = (rule: Rule) => settings.destinations.get(rule.destination)!;
+  const destination = (rule: Rule) => Option.getOrElse(
+    Option.fromUndefinedOr(settings.destinations.get(rule.destination)),
+    () => { throw new Error(`Unknown PR Watch destination ${rule.destination}`); },
+  );
   function validate(ruleId: string) {
-    const rule = rules.find(r => r.id === ruleId);
-    if (!rule) throw new Error('Unknown or disabled review rule');
+    const rule = Option.getOrElse(
+      EffectArray.findFirst(rules, (r) => r.id === ruleId),
+      () => { throw new Error('Unknown or disabled review rule'); },
+    );
     return destination(rule);
   }
 
@@ -54,14 +59,15 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
     ],
   })(PR_WATCH, { payload: { run: Schema.String, selection: Schema.NullOr(Selection) },
     idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
-  const intakeLayer = intake.toLayer(({ selection }, executionId) => selection === null
-    ? scan.run(Effect.tryPromise({ try: () => watch.poll(), catch: () => 'Review scan unavailable' }))
-    : select.run(Effect.tryPromise({
+  const intakeLayer = intake.toLayer(({ selection }, executionId) => Option.match(Option.fromNullOr(selection), {
+    onNone: () => scan.run(Effect.tryPromise({ try: () => watch.poll(), catch: () => 'Review scan unavailable' })),
+    onSome: (selected) => select.run(Effect.tryPromise({
       try: async () => {
-        validate(selection.ruleId);
-        await watch.enqueueReviews(selection.ruleId, selection.urls, selection.origin.url, executionId);
+        validate(selected.ruleId);
+        await watch.enqueueReviews(selected.ruleId, selected.urls, selected.origin.url, executionId);
       }, catch: () => 'Could not queue this selection of current review requests',
-    })));
+    })),
+  }));
 
   const publish = defineStep({ name: 'Prepare and publish', runs: 'agentic', model: 'configured review harness', at,
     description: 'Reuse or open the review thread, draft with the configured harness and verify eligibility and revision before posting.',
@@ -89,7 +95,7 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
       const queues = await Promise.all([...channels].map(channel => scans.context(channel)));
       return { ...z.toJSONSchema(Fields), description: [
         'Review rules: ' + rules.map(r => r.id + ' in ' + r.organization).join(', '),
-        ...queues.filter(Boolean),
+        ...queues.flatMap((queue) => Option.toArray(Option.fromUndefinedOr(queue).pipe(Option.filter((text) => !EffectString.isEmpty(text))))),
       ].join('\n') };
     },
     validate(fields) {
@@ -104,21 +110,39 @@ export async function defineReviews(platform: WorkflowPlatform<never>, settings:
       const origin = { url: 'urn:skill-sync:' + requestId };
       // The selection ledger binds the original run to its receipts. An attempt that
       // failed before committing needs a fresh execution id, even for the same request.
-      const read = () => watch.selectedReviews(origin.url, ruleId, urls);
-      let saved = await read();
-      if (!saved || saved.retry || !saved.task) {
+      const read = async () => Option.fromUndefinedOr(await watch.selectedReviews(origin.url, ruleId, urls));
+      const taskKeyOf = (saved: NonNullable<Awaited<ReturnType<Watch['selectedReviews']>>>) =>
+        Option.fromNullishOr(saved.task).pipe(Option.filter((task) => !EffectString.isEmpty(task)));
+      let maybeSaved = await read();
+      if (Option.isNone(maybeSaved) || maybeSaved.value.retry || Option.isNone(taskKeyOf(maybeSaved.value))) {
         const payload = { run: requestId + '/' + crypto.randomUUID(), selection: { ruleId, urls, origin } };
         await start(PR_WATCH, payload, true);
-        saved = await read();
+        maybeSaved = await read();
       }
-      if (!saved?.task) throw new Error('Selection was not recorded');
-      const task = await Effect.runPromise(platform.storage.tasks.taskId({ workflow: PR_WATCH, item: saved.task }));
-      if (task === null) throw new Error('Review task unavailable');
-      const slackUrl = dest.kind === 'slack-channel' && saved.reviews.some(({ thread }) => thread) ? await scans.slackUrl() : undefined;
-      return { taskId: String(task), destination: dest.channel, reviews: saved.reviews.map(row => {
-        const link = slackUrl && row.thread && scans.threadLink(slackUrl, dest.channel, row.thread);
-        return { ...row, ...(link && { link }) };
-      }) };
+      const maybeTaskKey = Option.flatMap(maybeSaved, taskKeyOf);
+      if (Option.isNone(maybeSaved) || Option.isNone(maybeTaskKey)) throw new Error('Selection was not recorded');
+      const saved = maybeSaved.value;
+      const maybeTask = Option.fromNullOr(await Effect.runPromise(platform.storage.tasks.taskId({ workflow: PR_WATCH, item: maybeTaskKey.value })));
+      if (Option.isNone(maybeTask)) throw new Error('Review task unavailable');
+      const hasThread = saved.reviews.some(({ thread }) => Option.exists(Option.fromNullOr(thread), (ts) => !EffectString.isEmpty(ts)));
+      const maybeSlackUrl = dest.kind === 'slack-channel' && hasThread
+        ? Option.fromUndefinedOr(await scans.slackUrl()).pipe(Option.filter((url) => !EffectString.isEmpty(url)))
+        : Option.none<string>();
+      return {
+        taskId: String(maybeTask.value),
+        destination: dest.channel,
+        reviews: saved.reviews.map((row) => {
+          const maybeLink = Option.flatMap(maybeSlackUrl, (slackUrl) =>
+            Option.flatMap(
+              Option.fromNullOr(row.thread).pipe(Option.filter((thread) => !EffectString.isEmpty(thread))),
+              (thread) => Option.fromUndefinedOr(scans.threadLink(slackUrl, dest.channel, thread)).pipe(Option.filter((link) => !EffectString.isEmpty(link))),
+            ));
+          return {
+            ...row,
+            ...Option.match(maybeLink, { onNone: () => ({}), onSome: (link) => ({ link }) }),
+          };
+        }),
+      };
     },
   };
   let due = 0;

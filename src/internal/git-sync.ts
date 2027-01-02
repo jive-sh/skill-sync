@@ -1,8 +1,8 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { Option } from "effect";
+import { Array as EffectArray, Option, String as EffectString } from "effect";
 import { runCommand, type CommandResult } from "./agents/command";
-import { hashBytes, isNeverUploaded, listLocalFiles, type State } from "./config";
+import { hashBytes, isNeverUploaded, listLocalFiles, type RepositoryState, type State } from "./config";
 import { emptyReport, type FileSync, type Report } from "./file-sync";
 import { invalidPathReason } from "./path";
 import { skillOf, type ListedSkill } from "./wire";
@@ -91,9 +91,16 @@ const GIT_BOILERPLATE = [/^fatal: Could not read from remote repository\.?$/, /^
 
 /** The one line that says why a git command failed: the first line that is not git's boilerplate, else the last. */
 function causeOf(result: CommandResult): string {
-  if (result.failure !== undefined) return result.failure;
-  const lines = result.stderr.split("\n").map((line) => line.trim()).filter((line) => line !== "");
-  const cause = lines.find((line) => !GIT_BOILERPLATE.some((pattern) => pattern.test(line))) ?? lines.at(-1) ?? `exit ${result.status}`;
+  const maybeFailure = Option.fromUndefinedOr(result.failure);
+  if (Option.isSome(maybeFailure)) return maybeFailure.value;
+  const lines = result.stderr.split("\n").map((line) => EffectString.trim(line)).filter((line) => !EffectString.isEmpty(line));
+  const cause = Option.getOrElse(
+    Option.orElse(
+      EffectArray.findFirst(lines, (line) => !GIT_BOILERPLATE.some((pattern) => pattern.test(line))),
+      () => EffectArray.last(lines),
+    ),
+    () => `exit ${result.status}`,
+  );
   return cause.slice(0, 300);
 }
 
@@ -107,9 +114,9 @@ interface Author {
   readonly at: number;
 }
 
-/** An edit in this folder as it was when the sync started: its bytes, or null when the file was deleted here. */
+/** An edit in this folder as it was when the sync started: its bytes, or none when the file was deleted here. */
 interface LocalEdit {
-  readonly bytes: Buffer | null;
+  readonly maybeBytes: Option.Option<Buffer>;
   /** When it was edited, in milliseconds: its modification time, or for a deletion, when the sync noticed it. */
   readonly editedAt: number;
 }
@@ -168,11 +175,19 @@ export class GitSkillsRepository {
     };
     return {
       syncFolder: (input) => this.exclusive(async () => {
-        if (input.state.repository?.name !== this.input.name) {
+        const maybeExisting = Option.filter(
+          Option.fromUndefinedOr(input.state.repository),
+          (repo) => repo.name === this.input.name,
+        );
+        let agreed: RepositoryState;
+        if (Option.isSome(maybeExisting)) {
+          agreed = maybeExisting.value;
+        } else {
           const deletedOnService = await cycle.lastServiceSync(input);
-          input.state.repository = { name: this.input.name, known: {}, deletedOnService: Object.fromEntries(deletedOnService) };
+          agreed = { name: this.input.name, known: {}, deletedOnService: Object.fromEntries(deletedOnService) };
+          input.state.repository = agreed;
         }
-        return await this.syncFolder({ ...input, agreed: input.state.repository, maybeServiceHead, reportHead });
+        return await this.syncFolder({ ...input, agreed, maybeServiceHead, reportHead });
       }),
       listSkills: () => this.exclusive(async () => {
         await this.refresh({ maybeServiceHead, force: false });
@@ -185,7 +200,10 @@ export class GitSkillsRepository {
           const paths = this.localFiles(folder).filter((path) => skillOf(path) === skill);
           if (paths.length === 0) throw new GitFailed(`${folder} holds no file of ${skill} that can sync`);
           const lastEdits = await this.lastEdits();
-          for (const path of paths) await this.settle({ path, edit: this.readEdit(join(folder, path)), lastEdits });
+          for (const path of paths) {
+            const fileEdit = this.readFileEdit(join(folder, path));
+            await this.settle({ path, edit: { maybeBytes: Option.some(fileEdit.bytes), editedAt: fileEdit.editedAt }, lastEdits });
+          }
         }, maybeServiceHead);
         if (Option.isSome(pushed)) await reportHead(pushed.value);
         return { added: true };
@@ -195,19 +213,22 @@ export class GitSkillsRepository {
 
   private exclusive<A>(work: () => Promise<A>): Promise<A> {
     const run = this.queue.then(work, work);
-    this.queue = run.catch(() => undefined);
+    this.queue = run.catch(() => {});
     return run;
   }
 
   private run(args: ReadonlyArray<string>, options: { readonly timeoutMs?: number; readonly env?: NodeJS.ProcessEnv; readonly inClone?: boolean } = {}): Promise<CommandResult> {
     mkdirSync(dirname(this.input.clone), { recursive: true });
+    const inClone = Option.getOrElse(Option.fromUndefinedOr(options.inClone), () => true);
+    const extraEnv = Option.getOrElse(Option.fromUndefinedOr(options.env), (): NodeJS.ProcessEnv => ({}));
+    const timeoutMs = Option.getOrElse(Option.fromUndefinedOr(options.timeoutMs), () => LOCAL_TIMEOUT_MS);
     return runCommand({
       command: this.input.git,
-      args: [...(options.inClone === false ? [] : ["-C", this.input.clone]), "-c", "core.quotePath=false", ...args],
+      args: [...(inClone ? ["-C", this.input.clone] : []), "-c", "core.quotePath=false", ...args],
       // No prompt can be answered, and a path is never a pattern.
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_LITERAL_PATHSPECS: "1", ...options.env },
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_LITERAL_PATHSPECS: "1", ...extraEnv },
       cwd: dirname(this.input.clone),
-      timeoutMs: options.timeoutMs ?? LOCAL_TIMEOUT_MS,
+      timeoutMs,
     });
   }
 
@@ -288,19 +309,25 @@ export class GitSkillsRepository {
     return listLocalFiles(folder, this.input.exclude).filter((path) => !NEVER_COMMITTED.has(path));
   }
 
-  private readEdit(file: string): LocalEdit {
+  private readFileEdit(file: string): { readonly bytes: Buffer; readonly editedAt: number } {
     return { bytes: readFileSync(file), editedAt: Math.floor(statSync(file).mtimeMs) };
   }
 
   /** The last commit that touched each path at HEAD, deletions included: its author and author date. One `git log`. */
   private async lastEdits(): Promise<ReadonlyMap<string, Author>> {
     const latest = new Map<string, Author>();
-    let commit: Author | undefined;
+    let maybeCommit: Option.Option<Author> = Option.none();
     for (const line of (await this.must("log", ["log", "--no-renames", "--format=%x01%at%x00%an%x00%ae", "--name-only", "HEAD"])).split("\n")) {
       if (line.startsWith("\x01")) {
-        const [at, name, email] = line.slice(1).split("\0");
-        commit = { at: Number(at), name: name!, email: email! };
-      } else if (line !== "" && commit !== undefined && !latest.has(line)) latest.set(line, commit);
+        const parts = line.slice(1).split("\0");
+        maybeCommit = Option.all({
+          at: Option.map(EffectArray.get(parts, 0), Number),
+          name: EffectArray.get(parts, 1),
+          email: EffectArray.get(parts, 2),
+        });
+      } else if (!EffectString.isEmpty(line) && Option.isSome(maybeCommit) && !latest.has(line)) {
+        latest.set(line, maybeCommit.value);
+      }
     }
     return latest;
   }
@@ -324,17 +351,17 @@ export class GitSkillsRepository {
   private async settle(input: { readonly path: string; readonly edit: LocalEdit; readonly lastEdits: ReadonlyMap<string, Author> }): Promise<Settled> {
     const { path, edit } = input;
     const file = join(this.input.clone, path);
-    const previous = readCloneFileOrNull(file);
-    if (hashOrNull(previous) === hashOrNull(edit.bytes)) return "agreed";
+    const maybePrevious = readCloneFileOption(file);
+    if (sameOption(hashOption(maybePrevious), hashOption(edit.maybeBytes))) return "agreed";
     const maybeRepositoryEdit = Option.fromUndefinedOr(input.lastEdits.get(path));
     const machine = this.input.machineId();
     const editedAt = Math.floor(edit.editedAt / 1000);
-    writeOrRemove(file, edit.bytes);
-    await this.commitPath({ path, author: machineAuthor(machine, editedAt), message: `${path}: ${edit.bytes === null ? "deleted" : "edited"} on ${machine}` });
+    writeOrRemove(file, edit.maybeBytes);
+    await this.commitPath({ path, author: machineAuthor(machine, editedAt), message: `${path}: ${Option.isNone(edit.maybeBytes) ? "deleted" : "edited"} on ${machine}` });
     if (Option.isNone(maybeRepositoryEdit) || maybeRepositoryEdit.value.at < editedAt) return "kept";
     // The repository's version is the later edit: it stays, and this machine's is the commit before.
     const repositoryEdit = maybeRepositoryEdit.value;
-    writeOrRemove(file, previous);
+    writeOrRemove(file, maybePrevious);
     await this.commitPath({ path, author: repositoryEdit, message: `${path}: kept ${repositoryEdit.name}'s later edit; ${machine}'s earlier one is the commit before` });
     return "lost";
   }
@@ -348,11 +375,11 @@ export class GitSkillsRepository {
       const branch = await this.refresh({ maybeServiceHead, force: attempt > 1 });
       await commit();
       const outgoing = await this.must("log", ["log", "--no-renames", "--format=", "--name-only", `refs/remotes/origin/${branch}..HEAD`]);
-      if (outgoing.trim() === "") return Option.none();
-      const credential = outgoing.split("\n").find((path) => NEVER_COMMITTED.has(path));
-      if (credential !== undefined) {
+      if (EffectString.isEmpty(EffectString.trim(outgoing))) return Option.none();
+      const maybeCredential = EffectArray.findFirst(outgoing.split("\n"), (path) => NEVER_COMMITTED.has(path));
+      if (Option.isSome(maybeCredential)) {
         await this.must("reset", ["reset", "--quiet", "--hard", `refs/remotes/origin/${branch}`]);
-        throw new GitFailed(`refused to push ${credential}, which holds a credential`);
+        throw new GitFailed(`refused to push ${maybeCredential.value}, which holds a credential`);
       }
       const push = await this.run(["push", "--porcelain", "origin", `HEAD:refs/heads/${branch}`], { timeoutMs: NETWORK_TIMEOUT_MS });
       if (push.status === 0) {
@@ -371,7 +398,7 @@ export class GitSkillsRepository {
     readonly folder: string;
     readonly state: State;
     readonly serviceList: ReadonlySet<string>;
-    readonly agreed: NonNullable<State["repository"]>;
+    readonly agreed: RepositoryState;
     readonly maybeServiceHead: Option.Option<string>;
     readonly reportHead: (head: string) => Promise<void>;
   }): Promise<Report> {
@@ -394,26 +421,29 @@ export class GitSkillsRepository {
       const edits = new Map<string, LocalEdit>();
       snapshot = new Map();
       for (const path of this.localFiles(folder).filter((path) => skills.has(skillOf(path)))) {
-        const edit = this.readEdit(join(folder, path));
-        const hash = hashBytes(edit.bytes!);
+        const fileEdit = this.readFileEdit(join(folder, path));
+        const hash = hashBytes(fileEdit.bytes);
         snapshot.set(path, hash);
-        if (agreed.known[path] !== hash) edits.set(path, edit);
+        if (!Option.contains(Option.fromUndefinedOr(agreed.known[path]), hash)) {
+          edits.set(path, { maybeBytes: Option.some(fileEdit.bytes), editedAt: fileEdit.editedAt });
+        }
       }
       for (const path of Object.keys(agreed.known)) {
-        if (!snapshot.has(path)) edits.set(path, { bytes: null, editedAt: this.input.now() });
+        if (!snapshot.has(path)) edits.set(path, { maybeBytes: Option.none(), editedAt: this.input.now() });
       }
       // The folder's first sync: a synced file the service held as deleted and the folder lacks is a deletion made when
       // the service recorded it, not a file never there; the repository keeps it only when its own copy is later.
-      for (const [path, deletedAt] of Object.entries(agreed.deletedOnService ?? {})) {
+      const deletedOnService = Option.getOrElse(Option.fromUndefinedOr(agreed.deletedOnService), (): Record<string, number> => ({}));
+      for (const [path, deletedAt] of Object.entries(deletedOnService)) {
         if (snapshot.has(path) || edits.has(path) || !skills.has(skillOf(path)) || NEVER_COMMITTED.has(path)
           || isNeverUploaded({ relativePath: path, exclude: this.input.exclude })) continue;
-        edits.set(path, { bytes: null, editedAt: deletedAt });
+        edits.set(path, { maybeBytes: Option.none(), editedAt: deletedAt });
       }
       // Step 4.
       pushed.length = 0;
       const lastEdits = edits.size === 0 ? new Map<string, Author>() : await this.lastEdits();
       for (const [path, edit] of [...edits].sort(([a], [b]) => a.localeCompare(b))) {
-        if (await this.settle({ path, edit, lastEdits }) === "kept") pushed.push(edit.bytes === null ? `${path} (deleted)` : path);
+        if (await this.settle({ path, edit, lastEdits }) === "kept") pushed.push(Option.isNone(edit.maybeBytes) ? `${path} (deleted)` : path);
       }
     }, input.maybeServiceHead);
     if (Option.isSome(maybePushed)) report.pushed.push(...pushed);
@@ -423,12 +453,12 @@ export class GitSkillsRepository {
     const inRepository = new Set<string>();
     for (const path of await this.trackedFiles()) {
       if (NEVER_COMMITTED.has(path) || !skills.has(skillOf(path)) || isNeverUploaded({ relativePath: path, exclude: this.input.exclude })) continue;
-      const badPath = invalidPathReason(path);
-      if (badPath !== undefined) {
-        report.rejected.push(`${path} (${badPath})`);
+      const maybeBadPath = Option.fromUndefinedOr(invalidPathReason(path));
+      if (Option.isSome(maybeBadPath)) {
+        report.rejected.push(`${path} (${maybeBadPath.value})`);
         continue;
       }
-      const maybeBytes = Option.fromNullOr(readCloneFileOrNull(join(this.input.clone, path)));
+      const maybeBytes = readCloneFileOption(join(this.input.clone, path));
       if (Option.isNone(maybeBytes)) {
         report.rejected.push(`${path} (not a regular file)`);
         continue;
@@ -437,26 +467,26 @@ export class GitSkillsRepository {
       const bytes = maybeBytes.value;
       const target = hashBytes(bytes);
       const folderFile = join(folder, path);
-      const current = hashOrNull(readFileOrNull(folderFile));
-      if (current === target) {
+      const maybeCurrent = hashOption(readFileOption(folderFile));
+      if (Option.contains(maybeCurrent, target)) {
         agreed.known[path] = target;
         continue;
       }
       // Edited here while this sync ran: the next sync sends it.
-      if (current !== (snapshot.get(path) ?? null)) continue;
-      writeOrRemove(folderFile, bytes);
+      if (!sameOption(maybeCurrent, Option.fromUndefinedOr(snapshot.get(path)))) continue;
+      writeOrRemove(folderFile, Option.some(bytes));
       agreed.known[path] = target;
       report.pulled.push(path);
     }
     for (const path of new Set([...Object.keys(agreed.known), ...snapshot.keys()])) {
       if (inRepository.has(path)) continue;
       const file = join(folder, path);
-      const current = hashOrNull(readFileOrNull(file));
-      if (current === null) {
+      const maybeCurrent = hashOption(readFileOption(file));
+      if (Option.isNone(maybeCurrent)) {
         delete agreed.known[path];
         continue;
       }
-      if (current !== (snapshot.get(path) ?? null)) continue;
+      if (!sameOption(maybeCurrent, Option.fromUndefinedOr(snapshot.get(path)))) continue;
       rmSync(file, { force: true });
       removeEmptyParents(folder, file);
       delete agreed.known[path];
@@ -478,45 +508,66 @@ export class GitSkillsRepository {
     const lastEdits = await this.lastEdits();
     return [...await this.repositorySkills()].sort().map((name): ListedSkill => {
       const files = paths.filter((path) => skillOf(path) === name);
-      const newest = files.map((path) => lastEdits.get(path)).filter((edit) => edit !== undefined)
-        .reduce<Author | undefined>((a, b) => (a === undefined || b.at > a.at ? b : a), undefined);
-      const maybeText = Option.fromNullOr(readCloneFileOrNull(join(this.input.clone, name, "SKILL.md")));
-      const words = Option.isNone(maybeText) ? null : maybeText.value.toString("utf-8").split(/\s+/).filter((word) => word !== "").length;
-      return { name, files: files.length, words, editedAt: newest === undefined ? null : newest.at * 1000, editedBy: newest?.name ?? null };
+      const maybeNewest = files
+        .flatMap((path) => Option.toArray(Option.fromUndefinedOr(lastEdits.get(path))))
+        .reduce<Option.Option<Author>>(
+          (maybeBest, edit) => Option.match(maybeBest, {
+            onNone: () => Option.some(edit),
+            onSome: (best) => (edit.at > best.at ? Option.some(edit) : maybeBest),
+          }),
+          Option.none(),
+        );
+      const maybeText = readCloneFileOption(join(this.input.clone, name, "SKILL.md"));
+      const words = Option.getOrNull(
+        Option.map(maybeText, (buf) => buf.toString("utf-8").split(/\s+/).filter((word) => !EffectString.isEmpty(word)).length),
+      );
+      return {
+        name,
+        files: files.length,
+        words,
+        editedAt: Option.getOrNull(Option.map(maybeNewest, (newest) => newest.at * 1000)),
+        editedBy: Option.getOrNull(Option.map(maybeNewest, (newest) => newest.name)),
+      };
     });
   }
 }
 
-const hashOrNull = (bytes: Uint8Array | null): string | null => (bytes === null ? null : hashBytes(bytes));
+const hashOption = (maybeBytes: Option.Option<Uint8Array>): Option.Option<string> => Option.map(maybeBytes, hashBytes);
+
+const sameOption = (a: Option.Option<string>, b: Option.Option<string>): boolean =>
+  Option.match(a, {
+    onNone: () => Option.isNone(b),
+    onSome: (va) => Option.contains(b, va),
+  });
 
 /**
- * Writes `bytes` to `file`, making its folders, or removes the file when `bytes` is null. What was at `file` goes
+ * Writes `maybeBytes` to `file`, making its folders, or removes the file when `maybeBytes` is none. What was at `file` goes
  * first, so a symbolic link there is replaced, never written through.
  */
-function writeOrRemove(file: string, bytes: Uint8Array | null): void {
+function writeOrRemove(file: string, maybeBytes: Option.Option<Uint8Array>): void {
   rmSync(file, { force: true });
-  if (bytes === null) return;
+  if (Option.isNone(maybeBytes)) return;
   mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, bytes);
+  writeFileSync(file, maybeBytes.value);
 }
 
 /**
  * A file in the clone, only when it is a regular file: a symbolic link someone committed is never followed, so nothing
  * outside the clone is ever read as a skill file.
  */
-function readCloneFileOrNull(file: string): Buffer | null {
+function readCloneFileOption(file: string): Option.Option<Buffer> {
   try {
-    return lstatSync(file).isFile() ? readFileSync(file) : null;
+    return lstatSync(file).isFile() ? Option.some(readFileSync(file)) : Option.none();
   } catch {
-    return null;
+    return Option.none();
   }
 }
 
-function readFileOrNull(file: string): Buffer | null {
+function readFileOption(file: string): Option.Option<Buffer> {
   try {
-    return statSync(file).isFile() ? readFileSync(file) : null;
+    return statSync(file).isFile() ? Option.some(readFileSync(file)) : Option.none();
   } catch {
-    return null;
+    return Option.none();
   }
 }
 

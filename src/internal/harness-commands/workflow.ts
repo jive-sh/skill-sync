@@ -29,7 +29,7 @@ export const defineCommandWorkflow = (deps: {
   readonly platform: WorkflowPlatform<never>;
   readonly api: SlackApi;
   /** None while this machine is signed out. */
-  readonly workflows: () => MachineWorkflows | undefined;
+  readonly workflows: () => Option.Option<MachineWorkflows>;
   /** Done once the commands are to stop. A stop waits for the step in progress, and a workflow may never answer. */
   readonly stopping: Deferred.Deferred<never, string>;
 }) => {
@@ -45,7 +45,7 @@ export const defineCommandWorkflow = (deps: {
   });
 
   const workflow = defineWorkflow({
-    at, item: null, description: 'Runs a command the agent of a Slack harness posted in the harness’s channel, and answers it in the same thread.',
+    at, item: Option.getOrNull(Option.none<never>()), description: 'Runs a command the agent of a Slack harness posted in the harness’s channel, and answers it in the same thread.',
     steps: () => [
       activity({ step: run, inputs: [onEvent('Slack channel', 'harness command posted')], effects: [emit('workflow', 'submitted event')] }),
       activity({ step: post, effects: [action('Slack thread', 'post result')] }),
@@ -64,8 +64,9 @@ export const defineCommandWorkflow = (deps: {
     const text = yield* run.run(Effect.gen(function* () {
       const maybeCommand = commandIn(command.text);
       if (Option.isNone(maybeCommand)) return yield* Effect.fail('the message holds no command');
-      const workflows = deps.workflows();
-      if (workflows === undefined) return yield* Effect.fail('this machine is signed out');
+      const maybeWorkflows = deps.workflows();
+      if (Option.isNone(maybeWorkflows)) return yield* Effect.fail('this machine is signed out');
+      const workflows = maybeWorkflows.value;
       const answer = Effect.tryPromise({
         try: (signal) => runCommand({
           command: maybeCommand.value, workflows, signal,

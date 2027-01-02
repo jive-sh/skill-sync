@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { Migrations } from '../database';
 
@@ -209,8 +209,10 @@ const makeOutdatedAgain = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`PRAGMA defer_foreign_keys = ON`;
   for (const { table, columns, outdated } of MADE_AGAIN) {
-    const [made] = yield* sql<{ readonly sql: string }>`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ${table}`;
-    if (made === undefined || !outdated(made.sql)) continue;
+    const maybeMade = EffectArray.head(
+      yield* sql<{ readonly sql: string }>`SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ${table}`,
+    );
+    if (Option.isNone(maybeMade) || !outdated(maybeMade.value.sql)) continue;
     yield* run([
       `CREATE TEMP TABLE copied_rows AS SELECT ${columns} FROM ${table} ORDER BY rowid`,
       `DROP TABLE ${table}`,

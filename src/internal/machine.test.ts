@@ -3,7 +3,8 @@ import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deleteRetiredMachineKey, readRetiredMachineKey } from "./machine";
+import { Option } from "effect";
+import { deleteRetiredMachineKey, readRetiredMachineKey, readRetiredMachineKeyOption } from "./machine";
 import { formatWorkflowId, isMachineId, isMachineKey, isRetiredMachineKey, parseWorkflowId } from "./wire";
 
 const temporary = (): string => mkdtempSync(join(tmpdir(), "skill-sync-machine-"));
@@ -23,17 +24,16 @@ test("the retired key is read from its file, signs with the key it names, and is
   const home = temporary();
   try {
     const file = join(home, ".jive", "skill-sync-machine-key.pem");
-    expect(readRetiredMachineKey(file)).toBeUndefined();
+    expect(Option.isNone(Option.fromUndefinedOr(readRetiredMachineKey(file)))).toBe(true);
     mkdirSync(join(home, ".jive"));
     const { privateKey } = generateKeyPairSync("ed25519");
     writeFileSync(file, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600 });
-    const retired = readRetiredMachineKey(file);
-    if (retired === undefined) throw new Error("the retired key was not read");
+    const retired = Option.getOrThrow(Option.fromUndefinedOr(readRetiredMachineKey(file)));
     expect(isRetiredMachineKey(retired.key)).toBe(true);
     const publicKey = createPublicKey({ key: { kty: "OKP", crv: "Ed25519", x: retired.key }, format: "jwk" });
     const signature = Buffer.from(retired.sign("skill-sync session\nchallenge"), "base64url");
-    expect(verify(null, Buffer.from("skill-sync session\nchallenge"), publicKey, signature)).toBe(true);
-    expect(verify(null, Buffer.from("skill-sync session\nother"), publicKey, signature)).toBe(false);
+    expect(verify(Option.getOrNull(Option.none()), Buffer.from("skill-sync session\nchallenge"), publicKey, signature)).toBe(true);
+    expect(verify(Option.getOrNull(Option.none()), Buffer.from("skill-sync session\nother"), publicKey, signature)).toBe(false);
     deleteRetiredMachineKey(file);
     expect(existsSync(file)).toBe(false);
   } finally {
@@ -45,8 +45,16 @@ test("a key file that is not Ed25519 is no retired key", () => {
   const home = temporary();
   try {
     const file = join(home, "key.pem");
+    expect(Option.isNone(readRetiredMachineKeyOption(file))).toBe(true);
     writeFileSync(file, generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "pem", type: "pkcs8" }));
-    expect(readRetiredMachineKey(file)).toBeUndefined();
+    expect(Option.isNone(Option.fromUndefinedOr(readRetiredMachineKey(file)))).toBe(true);
+    expect(Option.isNone(readRetiredMachineKeyOption(file))).toBe(true);
+
+    const edFile = join(home, "ed.pem");
+    writeFileSync(edFile, generateKeyPairSync("ed25519").privateKey.export({ format: "pem", type: "pkcs8" }));
+    const maybeKey = readRetiredMachineKeyOption(edFile);
+    expect(Option.isSome(maybeKey)).toBe(true);
+    if (Option.isSome(maybeKey)) expect(isRetiredMachineKey(maybeKey.value.key)).toBe(true);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
@@ -75,7 +83,7 @@ test("a workflow ID is <machine ID>.<workflow slug>, read back one way only", ()
   expect(parseWorkflowId("alex-pr.watch")).toEqual({ machineId: "alex-pr", workflow: "watch" });
   expect(parseWorkflowId("alex.pr-watch")).toEqual({ machineId: "alex", workflow: "pr-watch" });
   for (const invalid of ["alex-pr-watch", "panda.", ".pr-watch", "panda.pr.watch", "Panda.pr-watch", "panda.PR"]) {
-    expect(parseWorkflowId(invalid)).toBeUndefined();
+    expect(Option.isNone(Option.fromUndefinedOr(parseWorkflowId(invalid)))).toBe(true);
   }
 });
 

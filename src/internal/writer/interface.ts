@@ -3,13 +3,13 @@
  * version. Each call is a fresh, small request with only the text the step gives it: no tools, no settings, no history.
  */
 import type { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
-import { Context, Data, type Effect, type Option } from 'effect';
+import { Context, Data, Option, type Effect } from 'effect';
 import type { ActivityModelWindow } from 'skill-sync-managed-runtime/activity';
 import type { InferenceSubscriptionSetting } from './subscriptions';
 
 /** What one call spent, as the model's API reported it, and its list price. */
 export interface WriterSpend {
-  readonly tool?: string;
+  readonly tool: Option.Option<string>;
   readonly model: string;
   readonly inputTokens: number;
   readonly cacheReadTokens: number;
@@ -21,7 +21,7 @@ export interface WriterSpend {
 export interface Written {
   readonly text: string;
   readonly spend: WriterSpend;
-  readonly earlierAttempts?: ReadonlyArray<WriterSpend>;
+  readonly earlierAttempts: ReadonlyArray<WriterSpend>;
 }
 
 /** The JSON object in a writer's reply, from its first `{` to its last `}`: a model may wrap it in a code fence or a sentence. Pure. */
@@ -45,16 +45,23 @@ export type WriterInput = Parameters<IWriter['write']>[0];
 /** Whether a subscription may be tried now; `retryAt` (unix seconds) is the reset its limit states, until which it is skipped. */
 export type WriterAvailability = {
   /** Only the CLI's live quota response carries the time its provider read began, in Unix milliseconds. */
-  readonly observedAt?: number;
+  readonly observedAt: Option.Option<number>;
   /** The next quota reset that invalidates this reading, in unix seconds. */
-  readonly validUntil?: number;
-  readonly windows?: readonly ActivityModelWindow[] | null;
+  readonly validUntil: Option.Option<number>;
+  readonly windows: Option.Option<readonly ActivityModelWindow[]>;
   /** Private provider value. Only the corresponding public plan name may leave the writer. */
-  readonly planCode?: string;
+  readonly planCode: Option.Option<string>;
 } & (
   | { readonly available: true }
-  | { readonly available: false; readonly reason: string; readonly retryAt?: number; readonly unauthorized?: boolean }
+  | { readonly available: false; readonly reason: string; readonly retryAt: Option.Option<number>; readonly unauthorized: boolean }
 );
+
+export const WRITER_AVAILABILITY_DEFAULTS = {
+  observedAt: Option.none<number>(),
+  validUntil: Option.none<number>(),
+  windows: Option.none<readonly ActivityModelWindow[]>(),
+  planCode: Option.none<string>(),
+} as const;
 
 /** How to start an agent as an Agent Client Protocol agent over stdio (https://agentclientprotocol.com/protocol/v1/transports). */
 export interface AcpLaunch {
@@ -80,7 +87,7 @@ export interface InferenceSubscription extends IWriter {
   readonly provider: InferenceSubscriptionSetting['provider'];
   readonly model: string;
   /** Whether it may be tried now: signed in, and no limit its account reports used up. */
-  available(observation?: UsageObservation): Promise<WriterAvailability>;
+  available(observation: Option.Option<UsageObservation>): Promise<WriterAvailability>;
   /** The same account as an ACP agent, for the agent harness; none where its adapter cannot start here (`acpAdapterLaunch`). */
   acpAgent(): Option.Option<AcpLaunch>;
 }

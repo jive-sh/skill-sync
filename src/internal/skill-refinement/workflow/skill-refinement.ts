@@ -4,7 +4,7 @@ import type { refinementModels } from '../model-bindings';
 import { jev } from 'skill-sync-managed-runtime/activity';
 import { activity } from '../../workflow-activity';
 import { RUN_ENDS, RUN_STARTS, A_STEP_FAILS, type WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Effect, Option, Schema, Struct } from 'effect';
+import { Array as EffectArray, Effect, Option, Schema, Struct } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { WriterGroup, type WriterSelection } from '../../writer/selection';
@@ -80,7 +80,7 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   const compareOn = scoped(definition.AB.modelGroup);
   const judgeOn = scoped(definition.JUDGE.modelGroup);
   /** A step's first call in a run has no number in SQLite. */
-  const nth = (call: number) => call === 1 ? undefined : { call };
+  const nth = (call: number) => Option.getOrUndefined(call === 1 ? Option.none<{ readonly call: number }>() : Option.some({ call }));
   const routed = {
     CALIBRATE: { run: (execute, call) => steps.CALIBRATE.run(calibrateOn(execute), nth(call)) },
     CLASSIFY: { run: (execute, call) => steps.CLASSIFY.run(execute, nth(call)) },
@@ -97,13 +97,22 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
   });
 
   /** Pick: the queue's head, the platform's order. */
-  const pick = (run: string) => Effect.map(queueNow({ workflow: WORKFLOW, run }), (queue) => Option.fromNullishOr(queue[0]?.ref.item));
+  const pick = (run: string) => Effect.map(
+    queueNow({ workflow: WORKFLOW, run }),
+    (queue) => Option.flatMap(EffectArray.head(queue), (entry) => Option.fromNullishOr(entry.ref.item)),
+  );
 
   /** An item's outcomes, oldest first, as the platform noted them. */
   const outcomesOf = (item: string) => Effect.map(
     Effect.orElseSucceed(deps.platform.tasks.taskNotes({ workflow: WORKFLOW, item }), () => []),
     (notes): ReadonlyArray<NotedOutcome> => notes.filter((n) => n.kind === 'outcome').map((n) => ({ why: n.why, at: n.at })),
   );
+
+  const availableTools = (): Effect.Effect<Option.Option<ReadonlyArray<string>>> =>
+    Option.match(Option.fromUndefinedOr(deps.writers), {
+      onNone: () => Effect.succeed(Option.none()),
+      onSome: (selection) => Effect.map(Effect.promise(selection.available), (available) => Option.some(available.map((w) => w.tool))),
+    });
 
   /**
    * Whether an open item's retry time falls after `from` and by `to` (unix seconds): its waiting Pick is woken then, as nothing else wakes it.
@@ -113,31 +122,31 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
    * so an item that still fails is blocked again after its tries.
    */
   const retryFallsDue = (input: { readonly from: number; readonly to: number }) => Effect.orElseSucceed(Effect.gen(function* () {
-    const writers = deps.writers === undefined ? undefined : (yield* Effect.promise(deps.writers.available)).map((w) => w.tool);
+    const maybeWriters = yield* availableTools();
     const codeNow = `Run again: the workflow's code is now version ${codeVersion()}, which none of its failed tries ran`;
     let due = false;
     for (const id of yield* deps.intake.open()) {
       const task = { workflow: WORKFLOW, item: id };
       const status = yield* deps.platform.tasks.statusOf(task);
-      if (status.status === 'blocked' && status.noted.why !== null && /^\d+ failed tries$/.test(status.noted.why)) {
+      const maybeWhy = Option.fromNullOr(status.noted.why);
+      if (status.status === 'blocked' && Option.exists(maybeWhy, (why) => /^\d+ failed tries$/.test(why))) {
         const notes = yield* deps.platform.tasks.taskNotes(task);
         if (!notes.some((n) => n.why === codeNow)) {
           yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: PICK.name }, why: codeNow });
           due = true;
         }
       }
-      const newest = (yield* outcomesOf(id)).at(-1);
-      if (newest?.why.startsWith(HELD_BASELINE)) {
-        const task = { workflow: WORKFLOW, item: id };
-        const status = yield* deps.platform.tasks.statusOf(task);
-        if (status.status === 'blocked' && status.noted.why === HELD_BASELINE) {
+      const maybeNewest = EffectArray.last(yield* outcomesOf(id));
+      if (Option.exists(maybeNewest, (newest) => newest.why.startsWith(HELD_BASELINE))) {
+        const heldStatus = yield* deps.platform.tasks.statusOf(task);
+        if (heldStatus.status === 'blocked' && Option.contains(Option.fromNullOr(heldStatus.noted.why), HELD_BASELINE)) {
           yield* deps.platform.tasks.requeue({ task, by: { workflow: WORKFLOW, run: null, step: JUDGE.name }, why: 'Run again: 0.10.4 to 0.14.0 held every item whose current skill failed its own case' });
           due = true;
         }
       }
-      const at = newest === undefined ? null : retryAt(newest);
-      if (at !== null && at > input.from && at <= input.to) due = true;
-      if (newest !== undefined && canRetryWithAlternate(newest, writers)) due = true;
+      const maybeAt = Option.flatMap(maybeNewest, retryAt);
+      if (Option.exists(maybeAt, (at) => at > input.from && at <= input.to)) due = true;
+      if (Option.exists(maybeNewest, (newest) => canRetryWithAlternate(newest, maybeWriters))) due = true;
     }
     return due;
   }), () => false);
@@ -159,34 +168,43 @@ export const defineSkillRefinement = (deps: SkillRefinementDeps) => {
       const now = deps.now();
       const code = codeVersion();
       const out = new Map<string, { readonly fingerprint: string }>();
-      const writers = deps.writers === undefined ? undefined : (yield* Effect.promise(deps.writers.available)).map((w) => w.tool);
+      const maybeWriters = yield* availableTools();
       for (const id of open) {
         const outcomes = yield* outcomesOf(id);
-        const newest = outcomes.at(-1);
+        const maybeNewest = EffectArray.last(outcomes);
         const file = path.join(deps.folders.local, 'writer-retries', shaOf(id) + '.json');
         let unlocked = fs.existsSync(file) ? yield* readJson<ReadonlyArray<number>>(file) : [];
-        if (newest !== undefined && !unlocked.includes(newest.at) && canRetryWithAlternate(newest, writers)
-          && (retryAt(newest) ?? now) > now) {
-          unlocked = [...unlocked, newest.at];
+        if (
+          Option.isSome(maybeNewest)
+          && !unlocked.includes(maybeNewest.value.at)
+          && canRetryWithAlternate(maybeNewest.value, maybeWriters)
+          && Option.exists(retryAt(maybeNewest.value), (due) => due > now)
+        ) {
+          unlocked = [...unlocked, maybeNewest.value.at];
           yield* writeJson(file, unlocked);
         }
-        const retry = retryInput({ outcomes, now, unlocked });
+        const maybeRetry = retryInput({ outcomes, now, unlocked });
         // An item no writer could take waits for the reset its failure states while still no writer is free: a skill edit
         // changes its inputs, but no run can make progress before then. On panda, 2026-12-09, each edit reopened all 69
         // usage-limited items, 3,324 Classify failures in a day.
-        const held = writers !== undefined && writers.length === 0 && newest !== undefined && writerHeldUntil(newest) > now
-          ? (yield* deps.platform.tasks.statusOf({ workflow: WORKFLOW, item: id })).noted.inputs
-          : null;
-        if (held !== null) {
-          out.set(id, { fingerprint: held });
+        const maybeHeld = Option.exists(maybeWriters, (available) => available.length === 0)
+          && Option.exists(maybeNewest, (newest) => writerHeldUntil(newest) > now)
+          ? Option.fromNullOr((yield* deps.platform.tasks.statusOf({ workflow: WORKFLOW, item: id })).noted.inputs)
+          : Option.none<string>();
+        if (Option.isSome(maybeHeld)) {
+          out.set(id, { fingerprint: maybeHeld.value });
           continue;
         }
+        const retrySuffix = Option.match(maybeRetry, { onNone: () => '', onSome: (retry) => `\nretry at ${retry}` });
         // The workflow's code is one of its inputs: a release that fixes a step gives an item blocked for nothing new a run.
-        out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}\ncode ${code}${retry === null ? '' : `\nretry at ${retry}`}`) });
+        out.set(id, { fingerprint: shaOf(`${yield* deps.intake.text(id)}\n${deps.configFingerprint()}\ncode ${code}${retrySuffix}`) });
       }
       return out as ReadonlyMap<string, { readonly fingerprint: string }>;
     }), () => new Map()),
-    outcomes: (o) => (o.item === null ? [] : [{ subject: o.item, outcome: o.outcome, finished: o.finished }]),
+    outcomes: (o) => Option.match(Option.fromNullOr(o.item), {
+      onNone: () => [],
+      onSome: (subject) => [{ subject, outcome: o.outcome, finished: o.finished }],
+    }),
     graph: () => refinement.graph({ RUN_STARTS, RUN_ENDS, A_STEP_FAILS, compiled: skillRefinement.graph }),
   })(WORKFLOW, {
     payload: { run: Schema.String },

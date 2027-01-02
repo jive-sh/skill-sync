@@ -1,6 +1,6 @@
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { chmodSync, rmSync } from "node:fs";
-import { Cause, Data, Effect, Queue, Stream } from "effect";
+import { Cause, Data, Effect, Queue, Stream, String as EffectString } from "effect";
 import { CONTROL_SOCKET } from "./config";
 import type { DriveDoc, ReadableDoc } from "./comment-watch/google-docs";
 import type { FlagChange, ShownFlag } from "./comment-watch/flags/interface";
@@ -159,7 +159,7 @@ export async function serve(handle: (message: ControlRequest, reply: Reply) => v
         reply.send({ type: "error", message: cause instanceof Error ? cause.message : String(cause) });
       }
     });
-    socket.on("error", () => undefined); // A CLI that went away mid-request; nothing to tell it.
+    socket.on("error", () => {}); // A CLI that went away mid-request; nothing to tell it.
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -188,9 +188,9 @@ function readLines(socket: Socket, onLine: (line: string) => void): void {
     buffer += chunk.toString();
     let newline: number;
     while ((newline = buffer.indexOf("\n")) >= 0) {
-      const line = buffer.slice(0, newline).trim();
+      const line = EffectString.trim(buffer.slice(0, newline));
       buffer = buffer.slice(newline + 1);
-      if (line !== "") onLine(line);
+      if (!EffectString.isEmpty(line)) onLine(line);
     }
   });
 }

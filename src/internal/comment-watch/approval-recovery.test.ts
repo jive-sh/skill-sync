@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { APPROVAL_REMINDERS, approvalReminderMessage } from './approval-reminders';
 import type { IHeld } from './held';
 import { keyOf } from './key';
@@ -8,6 +8,7 @@ import { beforeMigrations, emptyDatabase, openedAsWatch, openStore } from './fak
 import { workerReport, type WorkerReport, type WorkerSource } from './worker';
 
 const KEY = '048cc4d09d9b0952ac330e34';
+const NONE = Option.getOrNull(Option.none());
 const VERIFIED = `- Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I changed it.\n- The [checks](https://github.com/example/project/actions/runs/1) passed.`;
 const BLOCKED = [
   '- Done: I shipped the new footer in 0.31.17.',
@@ -25,12 +26,12 @@ const terminal = (source: WorkerSource) => {
     attempt: 1,
     task: {
       taskId, childNodeId: taskId, childThreadId: threadId, childRunId: run, providerInstanceId: 'codex',
-      status: 'completed', workState: 'result_available', hasPendingQuestion: false, pendingApproval: null,
+      status: 'completed', workState: 'result_available', hasPendingQuestion: false, pendingApproval: NONE,
       hasPendingChildRuns: false, latestTerminalRunId: run, latestTerminalStatus: 'completed',
     },
     thread: {
       threadId, parentThreadId: 'owner', relationshipToParent: 'subagent', projectId: 'p', providerInstanceId: 'codex',
-      status: 'completed', latestRunId: run, activeRunId: null, pendingRequestCount: 0, archived: false, settled: true,
+      status: 'completed', latestRunId: run, activeRunId: NONE, pendingRequestCount: 0, archived: false, settled: true,
     },
   };
 };
@@ -46,18 +47,18 @@ const approved = (source: WorkerSource) => {
   const files = new Map<string, string>();
   const held: IHeld = {
     has: (name) => files.has(name),
-    read: (name) => files.get(name)!, write: ({ name, text }) => { files.set(name, text); }, remove: (name) => { files.delete(name); },
+    read: (name) => Option.getOrThrow(Option.fromUndefinedOr(files.get(name))), write: ({ name, text }) => { files.set(name, text); }, remove: (name) => { files.delete(name); },
   };
   const store = openStore(db, held);
   const target = { kind: 'project', id: 'p' } as const;
   const event = {
     key: KEY, kind: 'plan approved' as const, post: 'plan', target, ref: '{}', url: 'https://example.invalid', title: 'A plan',
-    text: 'Implement it.', where: null, conversation: null, opening: null, acknowledgementLine: null,
+    text: 'Implement it.', where: NONE, conversation: NONE, opening: NONE, acknowledgementLine: NONE,
   };
-  const listing = { cursor: '1', events: [{ event, before: false, conversation: 'one' }], settles: [], threads: [], watched: [], notes: [] };
-  run(() => store.take({ source, listing, *classify() { return 'queued'; }, at: 1 }));
-  const { id } = run(() => store.prepare({ target, events: [KEY], sentBack: [], message: 'the approval', at: 2 }));
-  run(() => store.recordDispatch({ id, at: 3 }));
+  const listing = { cursor: '1', events: [{ event, before: false, reopens: false, conversation: 'one' }], settles: [], threads: [], watched: [], notes: [] };
+  run(() => store.take({ source, listing, pickup: Option.none(), *classify() { return 'queued'; }, tag: Option.none(), at: 1 }));
+  const { id } = run(() => store.prepare({ queue: Option.none(), target, events: [KEY], sentBack: [], message: 'the approval', at: 2 }));
+  run(() => store.recordDispatch({ id, at: 3, exclusive: false }));
   const reminders = openedAsWatch(db);
   const pending = () => Effect.runSync(reminders.execute(APPROVAL_REMINDERS));
   expect(pending()).toEqual([]);
@@ -71,7 +72,7 @@ test('Discord keeps one start from launch through a Blocked turn, a provider swi
   const { task, thread } = terminal('discord');
   const receipt = {
     ...task, providerInstanceId: 'claudeAgent', status: 'starting', workState: 'working',
-    latestTerminalRunId: null, latestTerminalStatus: null, waitTimedOut: false, summary: null,
+    latestTerminalRunId: NONE, latestTerminalStatus: NONE, waitTimedOut: false, summary: NONE,
     next: 'Completion wakes this thread. Do not wait on it or poll it.',
   };
   const running = { ...thread, providerInstanceId: 'claudeAgent', status: 'running', activeRunId: task.childRunId, settled: false };
@@ -96,7 +97,7 @@ test('Discord keeps one start from launch through a Blocked turn, a provider swi
   });
   expect(send(finish(3), 11)).toHaveProperty('refused');
   expect(db.query('SELECT task, provider, run, state, claimed_at, verified_post FROM discord_attempts').all()).toEqual([
-    { task: task.taskId, provider: 'claudeAgent', run: runId(4), state: 'running', claimed_at: 10, verified_post: null },
+    { task: task.taskId, provider: 'claudeAgent', run: runId(4), state: 'running', claimed_at: 10, verified_post: NONE },
   ]);
   const done = send(finish(4), 12);
   expect(done).toHaveProperty('id');
@@ -108,18 +109,18 @@ test('Discord keeps one start from launch through a Blocked turn, a provider swi
 
 test('a starting Discord receipt requires the exact first run, assignment and a live child without pending requests', () => {
   const { task, thread } = terminal('discord');
-  const receipt = { ...task, status: 'starting', workState: 'working', latestTerminalRunId: null, latestTerminalStatus: null };
+  const receipt = { ...task, status: 'starting', workState: 'working', latestTerminalRunId: NONE, latestTerminalStatus: NONE };
   const live = { ...thread, status: 'running', activeRunId: task.childRunId, settled: false };
   const claim = { attempt: 1, task: receipt, thread: live };
   const second = task.childRunId.replace('ordinal:1', 'ordinal:2');
   for (const change of [
-    { thread: undefined }, { attempt: 2 }, { verified: VERIFIED }, { blocked: BLOCKED },
+    { thread: Option.getOrUndefined(Option.none()) }, { attempt: 2 }, { verified: VERIFIED }, { blocked: BLOCKED },
     { task: { ...receipt, childRunId: second }, thread: { ...live, latestRunId: second, activeRunId: second } },
     ...[{ childNodeId: 'other' }, { hasPendingChildRuns: true }, { hasPendingQuestion: true }, { pendingApproval: { requestId: 'r' } },
       { latestTerminalRunId: task.childRunId }, { latestTerminalStatus: 'completed' }, { workState: 'result_available' }]
       .map((fields) => ({ task: { ...receipt, ...fields } })),
-    ...[{ status: 'starting' }, { status: 'queued' }, { status: 'completed' }, { activeRunId: null }, { latestRunId: second },
-      { parentThreadId: null }, { relationshipToParent: 'fork' }, { projectId: 'elsewhere' }, { threadId: 'other' },
+    ...[{ status: 'starting' }, { status: 'queued' }, { status: 'completed' }, { activeRunId: NONE }, { latestRunId: second },
+      { parentThreadId: NONE }, { relationshipToParent: 'fork' }, { projectId: 'elsewhere' }, { threadId: 'other' },
       { archived: true }, { settled: true }, { pendingRequestCount: 1 }, { providerInstanceId: 'other' }]
       .map((fields) => ({ thread: { ...live, ...fields } })),
   ]) {
@@ -141,7 +142,7 @@ test('switching providers requires a newer run corroborated by the original Disc
     { task, thread: active }, { task: pending, thread: active, verified: VERIFIED },
     { task: { ...pending, latestTerminalRunId: second }, thread: active },
     { task: { ...pending, latestTerminalStatus: 'failed' }, thread: active },
-    { task: { ...pending, latestTerminalRunId: null }, thread: active },
+    { task: { ...pending, latestTerminalRunId: NONE }, thread: active },
     { task: { ...pending, childNodeId: 'other' }, thread: active },
     { task: pending, thread: { ...active, activeRunId: 'other', latestRunId: 'other' } },
     { task, thread: { ...thread, providerInstanceId: 'other' }, verified: VERIFIED },
@@ -170,7 +171,7 @@ test.each(['discord', 'slack'] as const)('%s: a settled child needs a verified r
     const id = post.id;
     expect(send(final, 7)).toEqual(post);
     expect(run(() => store.toPost(8))).toEqual([post.id]);
-    expect(db.query('SELECT claimed_at FROM discord_attempts').get()).toEqual({ claimed_at: null });
+    expect(db.query('SELECT claimed_at FROM discord_attempts').get()).toEqual({ claimed_at: NONE });
     expect(pending()).toEqual([]);
     run(() => store.recordStyle({ id, style: { verdict: 'not posted', reasons: ['shorten it'] }, at: 9 }));
     expect(pending()).toHaveLength(1);
@@ -180,7 +181,7 @@ test.each(['discord', 'slack'] as const)('%s: a settled child needs a verified r
 test('settlement cannot stand in for a matching, finished run or release work with pending requests', () => {
   const { task, thread } = terminal('discord');
   for (const fields of [
-    { task: { ...task, latestTerminalRunId: null } }, { task: { ...task, latestTerminalStatus: 'failed' } },
+    { task: { ...task, latestTerminalRunId: NONE } }, { task: { ...task, latestTerminalStatus: 'failed' } },
     { thread: { ...thread, pendingRequestCount: 1 } }, { thread: { ...thread, archived: true } },
     { task: { ...task, hasPendingChildRuns: true } }, { thread: { ...thread, activeRunId: thread.latestRunId } },
   ]) {
@@ -213,7 +214,7 @@ test('an inherited Claim needs a fresh report before any public hourly check-in,
 });
 
 test('a Discord reminder steers the owner with the same assignment before and after the Claim', () => {
-  for (const worker of [null, decode('discord', {}).worker]) {
+  for (const worker of [NONE, decode('discord', {}).worker]) {
     const message = approvalReminderMessage({ key: KEY, source: 'discord', worker, url: 'https://example.invalid', original: 'original', delivery: 'reminder' });
     expect(message).toContain('t3_thread_send mode auto with clientRequestId reminder-owner');
     expect(message).toContain(`discord-${KEY}-1`);
@@ -276,7 +277,7 @@ test.each(['discord', 'slack'] as const)('%s: a resumed turn that fails before i
   const failure = result(runId(3), 'failed');
   expect(send(failure, 7)).toEqual({ waiting: 'recovery was queued for the owning thread' });
   expect(send(failure, 8)).toEqual({ waiting: 'recovery was already requested' });
-  expect(db.query('SELECT run, state, claimed_at FROM discord_attempts').all()).toEqual([{ run: runId(3), state: 'failed', claimed_at: null }]);
+  expect(db.query('SELECT run, state, claimed_at FROM discord_attempts').all()).toEqual([{ run: runId(3), state: 'failed', claimed_at: NONE }]);
   expect(db.query('SELECT delivery FROM comment_approval_recoveries').all()).toEqual([{ delivery: keyOf({ of: KEY, id: runId(3) }) }]);
   expect(run(() => store.toPost(9))).toEqual([]);
 

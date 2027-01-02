@@ -2,7 +2,7 @@ import { mkdirSync, type FSWatcher } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { autoUpgrade, exitWhenUninstalled } from "jive-abstract-library";
-import { Effect, Option, Schema } from "effect";
+import { Array as EffectArray, Effect, Option, Predicate, Schema, String as EffectString } from "effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { workflowDirectory, workflowReply } from "../internal/workflows";
 import { name, version } from "../../package.json";
@@ -44,7 +44,6 @@ import { changeWatchSettings, readPrSettings } from "../internal/watch-settings"
 import { startHarnessCommands, type HarnessCommands } from "../internal/harness-commands/host";
 import { startPrWatch, type PrWatch } from "../internal/pr-watch/host";
 import { CommentNotice } from "../internal/comment-watch/notice";
-import { Schema as WireSchema } from "effect";
 import { startCommentWatch, startedCommentWatch, type CommentWatch } from "../internal/comment-watch/service";
 import { replaceSlackTokens, slackBotOf } from "../internal/slack/bot";
 import { slackTokenFile } from "../internal/slack/app";
@@ -116,56 +115,62 @@ const SETTINGS_RECHECK_MS = 10_000;
 
 // A settings file the daemon cannot use never stops upgrades: it keeps upgrading, answers every request with what to fix,
 // and exits with 1 once the file is fixed, so the service manager starts it again on the fixed file.
-const settingsRefusal = settingsProblem();
-if (settingsRefusal !== undefined) {
+const maybeSettingsRefusal = Option.fromUndefinedOr(settingsProblem());
+if (Option.isSome(maybeSettingsRefusal)) {
   const serving = await runWhileSettingsRefused({
-    refusal: settingsRefusal, serve, upgrade: () => autoUpgrade({ packageName: name, maybeCommandPath: Option.none() }), recheck: settingsProblem,
+    refusal: maybeSettingsRefusal.value, serve, upgrade: () => autoUpgrade({ packageName: name, maybeCommandPath: Option.none() }), recheck: settingsProblem,
     restart: () => process.exit(1), recheckMs: SETTINGS_RECHECK_MS,
   });
   if (!serving) {
     console.log("another skill-sync daemon is already running for this user; standing down");
     process.exit(0);
   }
-  await new Promise<never>(() => undefined);
+  await new Promise<never>(() => {});
 }
-const settings: Settings = loadSettings()!;
+const settings: Settings = Option.getOrElse(Option.fromUndefinedOr(loadSettings()), () => {
+  throw new Error(`could not load settings from ${CONFIG_PATH}`);
+});
 const states = loadStates();
 /**
  * This machine's identity on the service: its Jive machine key, which jive-daemon keeps and signs with. Asked for when
  * the first session starts, not at boot, so a missing or old jive-daemon is reported where a person looks: the sign-in.
  */
-let machine: JiveMachine | undefined;
+let maybeMachine: Option.Option<JiveMachine> = Option.none();
 async function machineKey(): Promise<JiveMachine> {
-  machine ??= await jiveMachine(homedir());
-  return machine;
+  if (Option.isSome(maybeMachine)) return maybeMachine.value;
+  const loaded = await jiveMachine(homedir());
+  maybeMachine = Option.some(loaded);
+  return loaded;
 }
 /**
  * The machine's ID as the service said it when the session started, or as the hub said after a rename on the dashboard:
  * for log lines and the skill refinement worker's label, so people never see the key in its place.
  */
-let machineId: string | undefined;
+let maybeMachineId: Option.Option<string> = Option.none();
 
 /**
  * A rename on the dashboard. The skill refinement worker reads the ID at every turn, so its next turn already runs as
  * the new ID; a turn in progress finishes under the old one.
  */
 function renamed(id: string): void {
-  if (id === machineId) return;
-  console.log(`renamed on the dashboard from ${machineId ?? "no ID"} to ${id}: skill refinement's next turn runs as ${id}`);
-  machineId = id;
+  if (Option.contains(maybeMachineId, id)) return;
+  const previous = Option.getOrElse(maybeMachineId, () => "no ID");
+  console.log(`renamed on the dashboard from ${previous} to ${id}: skill refinement's next turn runs as ${id}`);
+  maybeMachineId = Option.some(id);
 }
 
 /** Every request to the service, from any session, waits on this after the service refused one for its load or its fault. */
 const serviceBackoff = new ServiceBackoff();
 
 /** The device token a sign-in gave, while signed in: it only starts sessions (`MachineSessionRequest`). */
-let deviceToken: string | undefined;
+let maybeDeviceToken: Option.Option<string> = Option.none();
 /** Set while a session runs: its token, never the device token. Everything that talks to the server reads it; signing out clears it. */
-let session: Config | undefined;
+let maybeSession: Option.Option<Config> = Option.none();
 /** The signed-in config, for code that only runs during a session. */
 function current(): Config {
-  if (session === undefined) throw new Error("not signed in");
-  return session;
+  return Option.getOrElse(maybeSession, () => {
+    throw new Error("not signed in");
+  });
 }
 
 /** What was last registered, so registration is repeated only when a folder or skill appears or goes. */
@@ -229,7 +234,7 @@ function applyPrefs(folders: ReadonlyArray<FolderPrefs>): void {
 
 // ── Hub connection ──────────────────────────────────────────────────────────────────────────────────
 
-let socket: WebSocket | undefined;
+let maybeSocket: Option.Option<WebSocket> = Option.none();
 let reportingSession = new AbortController();
 reportingSession.abort();
 let lastPong = 0;
@@ -237,18 +242,28 @@ let reconnectDelay = RECONNECT_MIN_MS;
 /** What the hub was last told about each folder (state and detail), so only changes are sent. */
 const reported = new Map<string, string>();
 
+const isCurrentSocket = (ws: WebSocket, config: Config): boolean =>
+  Option.contains(maybeSocket, ws) && Option.contains(maybeSession, config);
+
+const isCurrentOpenSocket = (ws: WebSocket, config: Config): boolean =>
+  isCurrentSocket(ws, config) && ws.readyState === WebSocket.OPEN;
+
+const sendToSocket = (payload: string): void => {
+  if (Option.isSome(maybeSocket)) maybeSocket.value.send(payload);
+};
+
 function connect(): void {
-  if (session === undefined) return;
-  const config = session;
+  if (Option.isNone(maybeSession)) return;
+  const config = maybeSession.value;
   const url = `${config.endpoint.replace(/^http/, "ws")}/daemon`;
   // Bun's WebSocket takes headers; the browser's does not, which is why the token can travel this way.
   // The version goes with it: an upgrade restarts the daemon, so each connection runs exactly one version.
   const ws = new WebSocket(url, { headers: authHeaders(config, { [DAEMON_VERSION_HEADER]: version }) } as unknown as string[]);
   ws.onopen = () => {
-    if (session !== config) { ws.close(); return; }
+    if (!Option.contains(maybeSession, config)) { ws.close(); return; }
     reportingSession.abort();
     reportingSession = new AbortController();
-    socket = ws;
+    maybeSocket = Option.some(ws);
     lastPong = Date.now();
     reconnectDelay = RECONNECT_MIN_MS;
     console.log("connected to the hub");
@@ -270,30 +285,33 @@ function connect(): void {
       return;
     }
     const message = JSON.parse(data) as HubToDaemon;
-    if (message.type === "workflowActivityRequest" && socket === ws && session === config) {
-      void useWatch(async watch => {
-        if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
+    if (message.type === "workflowActivityRequest" && isCurrentSocket(ws, config)) {
+      void useWatch(async (watch) => {
+        if (!isCurrentOpenSocket(ws, config)) return;
         const directory = await directoryFor(config, watch);
-        const frame = await directory.activityMessage(message, (await currentHarnessCommands).platform);
-        if (frame && socket === ws && session === config && ws.readyState === WebSocket.OPEN) ws.send(frame);
+        const maybeFrame = Option.fromUndefinedOr(
+          await directory.activityMessage(message, (await currentHarnessCommands).platform),
+        ).pipe(Option.filter((frame) => !EffectString.isEmpty(frame)));
+        if (Option.isSome(maybeFrame) && isCurrentOpenSocket(ws, config)) ws.send(maybeFrame.value);
       }).catch(() => console.error("Workflow activity could not be read."));
       return;
     }
-    if (message.type === "workflowRequest" && socket === ws && session === config) {
-      void useWatch(async watch => {
-        if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
-        const result = await workflowReply(await directoryFor(config, watch), message);
-        if (result && socket === ws && session === config && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(result));
+    if (message.type === "workflowRequest" && isCurrentSocket(ws, config)) {
+      void useWatch(async (watch) => {
+        if (!isCurrentOpenSocket(ws, config)) return;
+        const maybeResult = Option.fromUndefinedOr(await workflowReply(await directoryFor(config, watch), message));
+        if (Option.isSome(maybeResult) && isCurrentOpenSocket(ws, config)) {
+          ws.send(JSON.stringify(maybeResult.value));
         }
       }).catch(() => console.error("Workflow request could not be confirmed."));
       return;
     }
-    if (message.type === "commentEvent" && socket === ws && session === config && WireSchema.is(CommentNotice)(message)) {
-      void useWatch(async watch => {
-        if (!watch.receive) return;
-        await watch.receive(message);
-        if (socket === ws && session === config && ws.readyState === WebSocket.OPEN) {
+    if (message.type === "commentEvent" && isCurrentSocket(ws, config) && Schema.is(CommentNotice)(message)) {
+      void useWatch(async (watch) => {
+        const maybeReceive = Option.fromUndefinedOr(watch.receive);
+        if (Option.isNone(maybeReceive)) return;
+        await maybeReceive.value.call(watch, message);
+        if (isCurrentOpenSocket(ws, config)) {
           ws.send(JSON.stringify({ type: "commentAck", id: message.id } satisfies DaemonMessage));
         }
       }).catch(() => console.error("A comment notification could not be processed. The hub will retry it."));
@@ -303,19 +321,19 @@ function connect(): void {
     if (message.type === "setLimit") setRefinementLimit(message);
     if (message.type === "setSlackTokens") setSlackTokens(message);
     if (message.type === "setDiscordBotToken") setDiscordBotToken(message.token);
-    if (message.type === "renamed" && socket === ws && session === config && isMachineId(message.id)) renamed(message.id);
-    if (message.type === "figmaAuthorized" && socket === ws && session === config && typeof message.state === "string" && typeof message.code === "string") {
+    if (message.type === "renamed" && isCurrentSocket(ws, config) && isMachineId(message.id)) renamed(message.id);
+    if (message.type === "figmaAuthorized" && isCurrentSocket(ws, config) && Predicate.isString(message.state) && Predicate.isString(message.code)) {
       answerFigmaAuthorized(ws, message);
     }
   };
   ws.onclose = () => {
-    if (socket === ws) {
+    if (Option.contains(maybeSocket, ws)) {
       reportingSession.abort();
-      socket = undefined;
+      maybeSocket = Option.none();
     }
     // Only the session that opened it reconnects: after a sign-out, or a sign-in with a new token, this
     // socket belongs to nobody.
-    if (session !== config) return;
+    if (!Option.contains(maybeSession, config)) return;
     setTimeout(connect, reconnectDelay);
     reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
   };
@@ -325,27 +343,32 @@ function connect(): void {
 }
 
 setInterval(() => {
-  if (socket === undefined) return;
+  if (Option.isNone(maybeSocket)) return;
   if (Date.now() - lastPong > PONG_TIMEOUT_MS) {
     console.error("hub connection went quiet; reconnecting");
-    socket.close();
+    maybeSocket.value.close();
     return;
   }
-  socket.send("ping");
+  maybeSocket.value.send("ping");
 }, PING_MS);
 
-function report(folder: string, state: FolderState, detail?: string, activity?: string): void {
-  const key = `${state}|${detail ?? ""}`;
-  if (reported.get(folder) === key && activity === undefined) return;
-  if (socket === undefined) return;
+function report(
+  folder: string,
+  state: FolderState,
+  maybeDetail: Option.Option<string> = Option.none(),
+  maybeActivity: Option.Option<string> = Option.none(),
+): void {
+  const key = `${state}|${Option.getOrElse(maybeDetail, () => "")}`;
+  if (Option.contains(Option.fromUndefinedOr(reported.get(folder)), key) && Option.isNone(maybeActivity)) return;
+  if (Option.isNone(maybeSocket)) return;
   const message: DaemonMessage = {
     type: "status",
     folder,
     state,
-    ...(detail === undefined ? {} : { detail }),
-    ...(activity === undefined ? {} : { activity }),
+    ...Option.match(maybeDetail, { onNone: () => ({}), onSome: (detail) => ({ detail }) }),
+    ...Option.match(maybeActivity, { onNone: () => ({}), onSome: (activity) => ({ activity }) }),
   };
-  socket.send(JSON.stringify(message));
+  maybeSocket.value.send(JSON.stringify(message));
   reported.set(folder, key);
 }
 
@@ -357,22 +380,22 @@ let readingUsage = false;
 
 /** Sends every account's usage to the hub when it differs from what was last sent. */
 async function reportUsage(): Promise<void> {
-  if (socket === undefined || readingUsage) return;
+  if (Option.isNone(maybeSocket) || readingUsage) return;
   readingUsage = true;
   let message: DaemonMessage;
   try {
     message = { type: "usage", accounts: await readUsage() };
   } catch (cause) {
     // Only an unreadable home directory gets here; each account's own failure is reported as `unknown`.
-    console.error(`could not read account usage: ${cause instanceof Error ? cause.message : String(cause)}`);
+    console.error(`could not read account usage: ${describeError(cause)}`);
     return;
   } finally {
     readingUsage = false;
   }
   const text = JSON.stringify(message);
   // The socket can have closed, or been replaced, while the CLIs ran.
-  if (text === reportedUsage || socket === undefined) return;
-  socket.send(text);
+  if (text === reportedUsage || Option.isNone(maybeSocket)) return;
+  maybeSocket.value.send(text);
   reportedUsage = text;
 }
 
@@ -387,7 +410,7 @@ let reportedRefinement = "";
 
 /** Sends the workflow's state and figures to the hub when they differ from what was last sent. */
 async function reportRefinement(): Promise<void> {
-  if (socket === undefined) return;
+  if (Option.isNone(maybeSocket)) return;
   const runner = refinement;
   let state: Refinement;
   try {
@@ -401,8 +424,8 @@ async function reportRefinement(): Promise<void> {
     console.error(`skill refinement: its report for the dashboard is ${text.length} bytes, over the hub's limit; sending only that it is too big`);
     text = JSON.stringify({ type: "refinement", refinement: { state: "notRunning", reason: `its report for the dashboard (${text.length} bytes) is too big to send` } } satisfies DaemonMessage);
   }
-  if (text === reportedRefinement || socket === undefined) return;
-  socket.send(text);
+  if (text === reportedRefinement || Option.isNone(maybeSocket)) return;
+  maybeSocket.value.send(text);
   reportedRefinement = text;
 }
 
@@ -423,9 +446,8 @@ function setRefinementLimit(change: Extract<HubToDaemon, { type: "setLimit" }>):
 
 /** The synced list, for the workflow's install guard: the same answer `skill-sync list` gives, from this process. */
 async function syncedSkills(): Promise<ReadonlyArray<ListedSkill>> {
-  const config = session;
-  if (config === undefined) throw new Error(signedOutMessage());
-  return await (await currentFileSync(config)).listSkills();
+  if (Option.isNone(maybeSession)) throw new Error(signedOutMessage());
+  return await (await currentFileSync(maybeSession.value)).listSkills();
 }
 
 /** Hands a feedback item to the workflow, for `skill-sync feedback`. */
@@ -451,7 +473,7 @@ function retractFeedback(item: string, reply: Reply): void {
     reply.send({ type: "error", message: `skill refinement is not running on this machine, so nothing was retracted: ${runner.notRunning}` });
     return;
   }
-  runner.retractFeedback({ item, by: machineId ?? hostname() }).then(
+  runner.retractFeedback({ item, by: Option.getOrElse(maybeMachineId, () => hostname()) }).then(
     (done) => {
       if (done instanceof RetractionRefused) {
         console.log(`skill refinement: feedback ${item} not retracted: ${done.message}`);
@@ -469,8 +491,8 @@ function retractFeedback(item: string, reply: Reply): void {
 
 /** A request to the service as this machine, in the session running when it is sent. */
 const skillSyncService = async (path: string, init: RequestInit = {}): Promise<Response> => {
-  if (session === undefined) throw new Error(signedOutMessage());
-  return await fetchServer(session, path, init);
+  if (Option.isNone(maybeSession)) throw new Error(signedOutMessage());
+  return await fetchServer(maybeSession.value, path, init);
 };
 
 const watchOptions = {
@@ -493,7 +515,7 @@ function answerGoogleRequest(event: Effect.Effect<Parameters<Reply["send"]>[0], 
   );
 }
 
-let startWatches: () => void = () => undefined;
+let startWatches: () => void = () => {};
 const mayStart = new Promise<void>((resolve) => { startWatches = resolve; });
 let currentWatch = startedCommentWatch(mayStart.then(() => startCommentWatch(watchOptions))).started;
 /** PR Watch runs beside comment watch: neither knows of the other, and one that cannot start leaves the other running. */
@@ -503,9 +525,10 @@ let currentPrWatch = mayStart.then(runPrWatch);
 const runHarnessCommands = (): Promise<HarnessCommands> => startHarnessCommands({
   home: watchOptions.home, settingsFile: CONFIG_PATH,
   workflows: () => {
-    const config = session;
-    return config === undefined || machineId === undefined ? undefined
-      : { machineId, use: (work) => useWatch(async (watch) => work(await directoryFor(config, watch))) };
+    const maybeReady = Option.all({ config: maybeSession, id: maybeMachineId });
+    if (Option.isNone(maybeReady)) return undefined;
+    const { config, id } = maybeReady.value;
+    return { machineId: id, use: (work) => useWatch(async (watch) => work(await directoryFor(config, watch))) };
   },
 });
 let currentHarnessCommands = mayStart.then(runHarnessCommands);
@@ -527,20 +550,21 @@ async function useWatch<A>(use: (watch: CommentWatch) => Promise<A>): Promise<A>
 async function directoryFor(config: Config, watch: CommentWatch) {
   const prWatch = await currentPrWatch;
   return workflowDirectory(config.machineKey, [
-    ...(watch.workflows ? [watch.workflows] : []),
-    ...(prWatch.workflows ? [prWatch.workflows] : []),
+    ...Option.toArray(Option.fromUndefinedOr(watch.workflows)),
+    ...Option.toArray(Option.fromUndefinedOr(prWatch.workflows)),
     ...("notRunning" in refinement ? [] : [refinement.workflows]),
   ]);
 }
 
 function reportWorkflows(): void {
-  const config = session;
-  const ws = socket;
-  if (!config || ws?.readyState !== WebSocket.OPEN) return;
-  void useWatch(async watch => {
+  const maybeReady = Option.all({ config: maybeSession, ws: maybeSocket });
+  if (Option.isNone(maybeReady)) return;
+  const { config, ws } = maybeReady.value;
+  if (ws.readyState !== WebSocket.OPEN) return;
+  void useWatch(async (watch) => {
     const directory = await directoryFor(config, watch);
     const harness = await currentHarnessCommands;
-    if (socket !== ws || session !== config || ws.readyState !== WebSocket.OPEN) return;
+    if (!isCurrentOpenSocket(ws, config)) return;
     ws.send(directory.catalogMessage(harness.declaredWorkflows));
   }).catch(() => console.error("Could not announce the workflows on this machine."));
 }
@@ -554,7 +578,11 @@ async function restartWatches(previous: CommentWatch): Promise<void> {
   settingsFileReload.restarted();
   await (await currentHarnessCommands).stop();
   await Promise.allSettled(activeWatchRequests);
-  await Promise.all([previous.stop?.(), (await currentPrWatch).stop?.()]);
+  const prWatch = await currentPrWatch;
+  await Promise.all([
+    Option.match(Option.fromUndefinedOr(previous.stop), { onNone: () => Promise.resolve(), onSome: (stop) => stop.call(previous) }),
+    Option.match(Option.fromUndefinedOr(prWatch.stop), { onNone: () => Promise.resolve(), onSome: (stop) => stop.call(prWatch) }),
+  ]);
   currentWatch = startedCommentWatch(startCommentWatch(watchOptions)).started;
   currentPrWatch = runPrWatch();
   currentHarnessCommands = runHarnessCommands();
@@ -569,11 +597,16 @@ function changeWatch(change: WatchChange, reply: Reply): void {
     const previous = await currentWatch;
     const changed = await Effect.runPromise(changeWatchSettings(CONFIG_PATH, change));
     // A repeat also retries a reload that previously failed.
-    const reload = changed || previous.notWatching !== null || (await currentPrWatch).watching().state === "not watching";
+    const reload = changed
+      || Option.isSome(Option.fromNullOr(previous.notWatching))
+      || (await currentPrWatch).watching().state === "not watching";
     if (reload) await restartWatches(previous);
     const state = await currentWatch;
-    const unavailable = state.notWatching !== null && (await state.watching()).state === "not watching" ? state.notWatching : null;
-    reply.send({ type: "watchChanged", changed, unavailable });
+    const maybeNotWatching = Option.fromNullOr(state.notWatching);
+    const maybeUnavailable = Option.isSome(maybeNotWatching) && (await state.watching()).state === "not watching"
+      ? maybeNotWatching
+      : Option.none<string>();
+    reply.send({ type: "watchChanged", changed, unavailable: Option.getOrNull(maybeUnavailable) });
   });
   edited = edit.catch((cause) => {
     reply.send({ type: "error", message: describeError(cause) });
@@ -591,7 +624,7 @@ function reportSlackBot(): void {
     }),
     FetchHttpClient.layer,
   )).then((bot) => {
-    if (report === slackReport) socket?.send(JSON.stringify({ type: "slackBot", bot } satisfies DaemonMessage));
+    if (report === slackReport) sendToSocket(JSON.stringify({ type: "slackBot", bot } satisfies DaemonMessage));
   }).catch(() => console.error("Slack could not verify the tokens"));
 }
 
@@ -608,7 +641,7 @@ function setSlackTokens(tokens: SlackTokens): void {
       FetchHttpClient.layer,
     ));
     slackReport++;
-    socket?.send(JSON.stringify({ type: "slackBot", bot } satisfies DaemonMessage));
+    sendToSocket(JSON.stringify({ type: "slackBot", bot } satisfies DaemonMessage));
   }).catch(() => console.error("Slack could not update the comment watch"));
 }
 
@@ -621,7 +654,7 @@ async function reportDiscordBot(): Promise<void> {
     FetchHttpClient.layer,
   ));
   if (bot.state === "invalid") console.error(`discord: the kept bot token does not work: ${bot.reason}`);
-  socket?.send(JSON.stringify({ type: "discordBot", bot } satisfies DaemonMessage));
+  sendToSocket(JSON.stringify({ type: "discordBot", bot } satisfies DaemonMessage));
 }
 
 /** A Discord bot token from the dashboard: kept beside the other credentials, checked, and read by a restarted comment watch. */
@@ -629,7 +662,7 @@ function setDiscordBotToken(token: string): void {
   const saved = Effect.runSync(Effect.result(saveBotToken({ file: discordTokenFile, token })));
   if (saved._tag === "Failure") {
     console.error(`discord: the bot token from the dashboard was not kept: ${saved.failure}`);
-    socket?.send(JSON.stringify({ type: "discordBot", bot: { state: "invalid", reason: saved.failure } } satisfies DaemonMessage));
+    sendToSocket(JSON.stringify({ type: "discordBot", bot: { state: "invalid", reason: saved.failure } } satisfies DaemonMessage));
     return;
   }
   console.log(`discord: kept the bot token from the dashboard in ${discordTokenFile}`);
@@ -644,11 +677,11 @@ const figmaSignIns = new FigmaSignIns({ file: figmaFile, skillSync: skillSyncSer
 
 /** `skill-sync figma-login`: the link to approve, then the Figma account once its approval reaches this daemon. */
 function figmaLogin(reply: Reply): void {
-  const config = session;
-  if (config === undefined) {
+  if (Option.isNone(maybeSession)) {
     reply.send({ type: "error", message: signedOutMessage() });
     return;
   }
+  const config = maybeSession.value;
   void Effect.runPromise(Effect.gen(function* () {
     const { link, signedIn } = yield* figmaSignIns.open({ endpoint: config.endpoint, machineKey: config.machineKey });
     reply.send({ type: "open", url: link });
@@ -672,7 +705,7 @@ function figmaLogin(reply: Reply): void {
 function answerFigmaAuthorized(ws: WebSocket, authorized: { readonly state: string; readonly code: string }): void {
   void Effect.runPromise(Effect.provide(Effect.gen(() => figmaSignIns.authorized(authorized)), FetchHttpClient.layer)).then((result) => {
     if (!result.ok) console.error(`figma: a sign-in was not kept: ${result.reason}`);
-    if (socket === ws && ws.readyState === WebSocket.OPEN) {
+    if (Option.contains(maybeSocket, ws) && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: "figmaSignInResult", state: authorized.state, result } satisfies DaemonMessage));
     }
   });
@@ -718,7 +751,7 @@ function changeFlag(input: unknown, reply: Reply): void {
 // ── Sync cycles ─────────────────────────────────────────────────────────────────────────────────────
 
 /** The daemon's clone of the skills repository the service names, kept across cycles; replaced if the service names another. */
-let skillsRepository: { readonly key: string; readonly repository: GitSkillsRepository } | undefined;
+let maybeSkillsRepository: Option.Option<{ readonly key: string; readonly repository: GitSkillsRepository }> = Option.none();
 
 /**
  * How files sync now: through the GitHub repository the service names (`GET /skills-repository`), with git over
@@ -735,29 +768,33 @@ async function currentFileSync(config: Config): Promise<FileSync> {
   }
   const address = maybeAddress.value;
   const key = `${address.organization} ${address.repository}`;
-  if (skillsRepository?.key !== key) {
-    skillsRepository = {
-      key,
-      repository: new GitSkillsRepository({
-        remote: repositoryRemote(address),
-        clone: join(SKILLS_REPOSITORY_CLONES, ...address.repository.split("/")),
-        name: address.repository,
-        git: findCommand({ name: "git", home: homedir() }) ?? "git",
-        sshCommand: sshCommandFor({ jive: findCommand({ name: "jive", home: homedir() }) ?? "jive", organization: address.organization }),
-        exclude: config.exclude,
-        machineId: () => machineId ?? hostname(),
-        now: Date.now,
-      }),
-    };
-  }
-  return skillsRepository.repository.fileSync({
+  const repository = Option.isSome(maybeSkillsRepository) && maybeSkillsRepository.value.key === key
+    ? maybeSkillsRepository.value.repository
+    : (() => {
+        const created = new GitSkillsRepository({
+          remote: repositoryRemote(address),
+          clone: join(SKILLS_REPOSITORY_CLONES, ...address.repository.split("/")),
+          name: address.repository,
+          git: Option.getOrElse(Option.fromUndefinedOr(findCommand({ name: "git", home: homedir() })), () => "git"),
+          sshCommand: sshCommandFor({
+            jive: Option.getOrElse(Option.fromUndefinedOr(findCommand({ name: "jive", home: homedir() })), () => "jive"),
+            organization: address.organization,
+          }),
+          exclude: config.exclude,
+          machineId: () => Option.getOrElse(maybeMachineId, () => hostname()),
+          now: Date.now,
+        });
+        maybeSkillsRepository = Option.some({ key, repository: created });
+        return created;
+      })();
+  return repository.fileSync({
     tracked: {
-      maybeHead: Option.fromNullOr(state.head?.sha ?? null),
+      maybeHead: Option.map(Option.fromNullOr(state.head), (head) => head.sha),
       // A service that cannot be told only delays the other daemons until their next fetch, so it never fails a sync.
       report: async ({ from, to }) => {
         try {
           const reported = await reportSkillsRepositoryHead(config, { from: Option.getOrNull(from), to });
-          return Option.fromNullOr(reported.head?.sha ?? null);
+          return Option.map(Option.fromNullOr(reported.head), (head) => head.sha);
         } catch (cause) {
           console.error(`could not tell the service the skills repository is at ${to}: ${describeError(cause)}`);
           return from;
@@ -770,21 +807,23 @@ async function currentFileSync(config: Config): Promise<FileSync> {
 
 let running = false;
 let cycleQueued = false;
-let serviceWaitTimer: ReturnType<typeof setTimeout> | undefined;
+let maybeServiceWaitTimer: Option.Option<ReturnType<typeof setTimeout>> = Option.none();
 
 /** True while the wait after a refusal (`serviceBackoff`) runs; one cycle is then due when it ends, whatever asked for this one. */
 function waitingForService(): boolean {
   const waitMs = serviceBackoff.waitMs();
   if (waitMs === 0) return false;
-  serviceWaitTimer ??= setTimeout(() => {
-    serviceWaitTimer = undefined;
-    void runCycle();
-  }, waitMs);
+  if (Option.isNone(maybeServiceWaitTimer)) {
+    maybeServiceWaitTimer = Option.some(setTimeout(() => {
+      maybeServiceWaitTimer = Option.none();
+      void runCycle();
+    }, waitMs));
+  }
   return true;
 }
 
 async function runCycle(): Promise<void> {
-  if (session === undefined) return;
+  if (Option.isNone(maybeSession)) return;
   if (running) {
     cycleQueued = true;
     return;
@@ -801,24 +840,25 @@ async function runCycle(): Promise<void> {
         const result = await fileSync.syncFolder({ folder, state: stateFor(states, folder), serviceList: skills });
         saveStates(states);
         log(folder, result);
-        if (result.rejected.length > 0) report(folder, "attention", result.rejected.join("; "), describeActivity(result) || undefined);
-        else report(folder, "idle", undefined, isQuiet(result) ? undefined : describeActivity(result));
+        const maybeActivity = Option.some(describeActivity(result)).pipe(Option.filter((text) => !EffectString.isEmpty(text)));
+        if (result.rejected.length > 0) report(folder, "attention", Option.some(result.rejected.join("; ")), maybeActivity);
+        else report(folder, "idle", Option.none(), isQuiet(result) ? Option.none() : maybeActivity);
         // What this folder pushed is pulled into the machine's other folders on the follow-up pass.
         if (result.pushed.length > 0) cycleQueued = true;
       } catch (cause) {
         if (endRefusedSession(cause)) return;
-        const reason = cause instanceof Error ? cause.message : String(cause);
+        const reason = describeError(cause);
         if (isServiceWait(cause)) {
           // The service is refusing for its load or its fault: no folder asks it again until the wait ends. Only a request
           // actually refused is logged, once.
           if (cause instanceof ServiceRefused) console.error(`${folder}: sync failed: ${reason}`);
-          for (const waiting of prefs.keys()) report(waiting, "attention", `sync failed: ${reason}`);
+          for (const waiting of prefs.keys()) report(waiting, "attention", Option.some(`sync failed: ${reason}`));
           waitingForService();
           break;
         }
         // One failed folder must not end the daemon or the other folders: the usual cause is the network.
         console.error(`${folder}: sync failed: ${reason}`);
-        report(folder, "attention", `sync failed: ${reason}`);
+        report(folder, "attention", Option.some(`sync failed: ${reason}`));
       }
     }
     keepGlobalInstructions();
@@ -846,7 +886,7 @@ function keepGlobalInstructions(): void {
       for (const override of overriddenBy) console.error(`${file}: Codex does not read it while ${override} is not empty`);
     }
   } catch (cause) {
-    console.error(`global instructions: ${cause instanceof Error ? cause.message : String(cause)}`);
+    console.error(`global instructions: ${describeError(cause)}`);
   }
 }
 
@@ -857,19 +897,21 @@ function log(folder: string, result: Report): void {
   for (const path of result.rejected) console.error(`${folder}: refused a path the server sent: ${path}`);
 }
 
-let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let maybePollTimer: Option.Option<ReturnType<typeof setTimeout>> = Option.none();
 
 /** Re-detects folders each poll: an agent home created since the last one should join without a restart. */
 async function poll(): Promise<void> {
-  if (session === undefined) return;
+  if (Option.isNone(maybeSession)) return;
   try {
-    if (registered === "" || registrationStale()) await registerFolders();
+    if (EffectString.isEmpty(registered) || registrationStale()) await registerFolders();
   } catch (cause) {
     if (endRefusedSession(cause)) return;
-    if (!(cause instanceof WaitingForService)) console.error(`could not register folders: ${cause instanceof Error ? cause.message : String(cause)}`);
+    if (!(cause instanceof WaitingForService)) console.error(`could not register folders: ${describeError(cause)}`);
   }
   await runCycle();
-  if (session !== undefined) pollTimer = setTimeout(poll, socket === undefined ? POLL_DISCONNECTED_MS : POLL_CONNECTED_MS);
+  if (Option.isSome(maybeSession)) {
+    maybePollTimer = Option.some(setTimeout(poll, Option.isNone(maybeSocket) ? POLL_DISCONNECTED_MS : POLL_CONNECTED_MS));
+  }
 }
 
 // ── Signing in and out ──────────────────────────────────────────────────────────────────────────────
@@ -881,22 +923,22 @@ async function poll(): Promise<void> {
  */
 async function beginSession(token: string): Promise<void> {
   // Set before jive-daemon is asked: a resume that fails because it is not running yet is retried for this token.
-  deviceToken = token;
+  maybeDeviceToken = Option.some(token);
   const key = await machineKey();
-  const device: Config = { ...settings!, token, machineKey: key.publicKey, serviceBackoff };
-  const retiredKey = readRetiredMachineKey(RETIRED_MACHINE_KEY_PATH);
-  const started = await startMachineSession({ config: device, machine: key, retiredKey });
-  if (deviceToken !== token) return;
-  if (retiredKey !== undefined) {
+  const device: Config = { ...settings, token, machineKey: key.publicKey, serviceBackoff };
+  const maybeRetiredKey = Option.fromUndefinedOr(readRetiredMachineKey(RETIRED_MACHINE_KEY_PATH));
+  const started = await startMachineSession({ config: device, machine: key, retiredKey: Option.getOrUndefined(maybeRetiredKey) });
+  if (!Option.contains(maybeDeviceToken, token)) return;
+  if (Option.isSome(maybeRetiredKey)) {
     deleteRetiredMachineKey(RETIRED_MACHINE_KEY_PATH);
     console.log(`deleted ${RETIRED_MACHINE_KEY_PATH}: this machine is now named by its Jive machine key`);
   }
-  machineId = started.id;
-  sessionRefusal = undefined;
-  sessionStartFailure = undefined;
-  tokenOfAnotherMachine = undefined;
-  session = { ...device, token: started.sessionToken };
-  console.log(`signed in as ${machineId}: the server checked this machine's key's signature; syncing with ${device.endpoint}`);
+  maybeMachineId = Option.some(started.id);
+  maybeSessionRefusal = Option.none();
+  maybeSessionStartFailure = Option.none();
+  maybeTokenOfAnotherMachine = Option.none();
+  maybeSession = Option.some({ ...device, token: started.sessionToken });
+  console.log(`signed in as ${started.id}: the server checked this machine's key's signature; syncing with ${device.endpoint}`);
   connect();
   void poll();
 }
@@ -906,19 +948,19 @@ async function beginSession(token: string): Promise<void> {
  * and the token unsaved.
  */
 async function signIn(token: string): Promise<void> {
-  if (deviceToken !== undefined) await signOut();
-  tokenOfAnotherMachine = undefined;
+  if (Option.isSome(maybeDeviceToken)) await signOut();
+  maybeTokenOfAnotherMachine = Option.none();
   try {
     await beginSession(token);
   } catch (cause) {
     stopSession();
-    deviceToken = undefined;
+    maybeDeviceToken = Option.none();
     throw cause;
   }
   saveToken(token);
 }
 
-let sessionRetry: ReturnType<typeof setTimeout> | undefined;
+let maybeSessionRetry: Option.Option<ReturnType<typeof setTimeout>> = Option.none();
 
 /**
  * Starts a session with the token saved by an earlier sign-in, again and again until one starts: at boot the network
@@ -927,32 +969,34 @@ let sessionRetry: ReturnType<typeof setTimeout> | undefined;
  * machine, while nothing syncs. A rejected token signs out (`endRefusedSession`).
  */
 function resume(token: string): void {
-  const retrying = sessionRetry !== undefined;
-  if (retrying) clearTimeout(sessionRetry);
-  sessionRetry = undefined;
-  if (!retrying) console.log(`resuming with the sign-in in ${TOKEN_PATH}; starting a session with ${settings!.endpoint}`);
+  const retrying = Option.isSome(maybeSessionRetry);
+  if (Option.isSome(maybeSessionRetry)) clearTimeout(maybeSessionRetry.value);
+  maybeSessionRetry = Option.none();
+  if (!retrying) console.log(`resuming with the sign-in in ${TOKEN_PATH}; starting a session with ${settings.endpoint}`);
   beginSession(token).catch((cause: unknown) => {
     // After a refusal for the service's load or its fault, the next try is when that wait ends.
     const retryMs = Math.max(POLL_DISCONNECTED_MS, serviceBackoff.waitMs());
     if (cause instanceof SessionRefused) {
       // Such as a machine with no ID: giving it one on the dashboard lifts the refusal, so the daemon keeps asking.
-      if (sessionRefusal !== cause.message) console.error(`${cause.message}; asking again every ${POLL_DISCONNECTED_MS / 1000} seconds`);
-      sessionRefusal = cause.message;
+      if (!Option.contains(maybeSessionRefusal, cause.message)) console.error(`${cause.message}; asking again every ${POLL_DISCONNECTED_MS / 1000} seconds`);
+      maybeSessionRefusal = Option.some(cause.message);
     } else if (cause instanceof TokenOfAnotherMachine && cause.token === token) {
       // Nothing syncs or reports without a session, and asking for one writes nothing, so the daemon keeps asking: a
       // service deployed after this daemon upgraded refuses its first sessions this way, and then accepts them.
-      if (tokenOfAnotherMachine === undefined) console.error(`${describeTokenOfAnotherMachine(cause)} Asking again every ${POLL_DISCONNECTED_MS / 1000} seconds.`);
-      tokenOfAnotherMachine = cause;
+      if (Option.isNone(maybeTokenOfAnotherMachine)) console.error(`${describeTokenOfAnotherMachine(cause)} Asking again every ${POLL_DISCONNECTED_MS / 1000} seconds.`);
+      maybeTokenOfAnotherMachine = Option.some(cause);
     } else {
       if (endRefusedSession(cause)) return;
       if (!(cause instanceof WaitingForService)) console.error(`could not start a session: ${describeError(cause)}; trying again in ${describeWait(retryMs)}`);
       // A start held by the wait after an earlier refusal keeps that refusal as the reason: it is why no session runs.
-      if (deviceToken === token) sessionStartFailure = {
-        cause: cause instanceof WaitingForService && sessionStartFailure !== undefined ? sessionStartFailure.cause : cause,
-        nextTryAt: Date.now() + retryMs,
-      };
+      if (Option.contains(maybeDeviceToken, token)) {
+        maybeSessionStartFailure = Option.some({
+          cause: cause instanceof WaitingForService && Option.isSome(maybeSessionStartFailure) ? maybeSessionStartFailure.value.cause : cause,
+          nextTryAt: Date.now() + retryMs,
+        });
+      }
     }
-    if (deviceToken === token) sessionRetry = setTimeout(() => resume(token), retryMs);
+    if (Option.contains(maybeDeviceToken, token)) maybeSessionRetry = Option.some(setTimeout(() => resume(token), retryMs));
   });
 }
 
@@ -960,42 +1004,43 @@ function resume(token: string): void {
  * Stops syncing and reporting. The token file stays: `endSession` deletes it, and a token found to be another
  * machine's is left for that machine's sake. Returns the session that stopped.
  */
-function stopSession(): Config | undefined {
-  if (sessionRetry !== undefined) clearTimeout(sessionRetry);
-  sessionRetry = undefined;
-  const config = session;
-  if (config === undefined) return undefined;
-  session = undefined;
+function stopSession(): Option.Option<Config> {
+  if (Option.isSome(maybeSessionRetry)) clearTimeout(maybeSessionRetry.value);
+  maybeSessionRetry = Option.none();
+  const maybeConfig = maybeSession;
+  if (Option.isNone(maybeConfig)) return Option.none();
+  maybeSession = Option.none();
   reportingSession.abort();
-  if (pollTimer !== undefined) clearTimeout(pollTimer);
-  socket?.close();
-  socket = undefined;
+  if (Option.isSome(maybePollTimer)) clearTimeout(maybePollTimer.value);
+  maybePollTimer = Option.none();
+  if (Option.isSome(maybeSocket)) maybeSocket.value.close();
+  maybeSocket = Option.none();
   for (const watcher of watchers.values()) watcher.close();
   watchers.clear();
   prefs = new Map();
   registered = "";
-  return config;
+  return maybeConfig;
 }
 
 /** Stops syncing and forgets the device token, here and in `TOKEN_PATH`. Returns the device token, if signed in. */
-function endSession(): string | undefined {
+function endSession(): Option.Option<string> {
   stopSession();
-  const token = deviceToken;
-  deviceToken = undefined;
-  if (token !== undefined) deleteToken();
-  return token;
+  const maybeToken = maybeDeviceToken;
+  maybeDeviceToken = Option.none();
+  if (Option.isSome(maybeToken)) deleteToken();
+  return maybeToken;
 }
 
 /** Why the service refused this machine a session (`SessionRefused`), such as a machine with no ID; until a sign-in. */
-let sessionRefusal: string | undefined;
+let maybeSessionRefusal: Option.Option<string> = Option.none();
 /** Why the last start with the saved sign-in failed otherwise, such as the service over its daily limit; until a session starts or a sign-out. */
-let sessionStartFailure: SessionStartFailure | undefined;
+let maybeSessionStartFailure: Option.Option<SessionStartFailure> = Option.none();
 
 /**
  * Set when the server said the saved token was issued to another machine. The session is stopped and the
  * token file kept; the CLI's requests are answered with `describeTokenOfAnotherMachine` until a sign-in.
  */
-let tokenOfAnotherMachine: TokenOfAnotherMachine | undefined;
+let maybeTokenOfAnotherMachine: Option.Option<TokenOfAnotherMachine> = Option.none();
 
 /** What to tell a person about a token issued to another machine, and the one command that fixes it. */
 const describeTokenOfAnotherMachine = (cause: TokenOfAnotherMachine): string =>
@@ -1011,12 +1056,13 @@ const describeTokenOfAnotherMachine = (cause: TokenOfAnotherMachine): string =>
  * sign-in may be refused too.
  */
 function endRefusedSession(cause: unknown): boolean {
-  const ours = (token: string) => token === session?.token || token === deviceToken;
+  const ours = (token: string) =>
+    Option.exists(maybeSession, (config) => config.token === token) || Option.contains(maybeDeviceToken, token);
   if (cause instanceof SessionEnded) {
-    if (session?.token !== cause.token || deviceToken === undefined) return true;
+    if (!Option.exists(maybeSession, (config) => config.token === cause.token) || Option.isNone(maybeDeviceToken)) return true;
     // A newer session of this sign-in ended this one; the device token still starts another.
     console.error(`${cause.message}; starting another`);
-    const token = deviceToken;
+    const token = maybeDeviceToken.value;
     stopSession();
     resume(token);
     return true;
@@ -1030,7 +1076,7 @@ function endRefusedSession(cause: unknown): boolean {
   if (cause instanceof TokenOfAnotherMachine) {
     if (!ours(cause.token)) return true;
     stopSession();
-    tokenOfAnotherMachine = cause;
+    maybeTokenOfAnotherMachine = Option.some(cause);
     console.error(describeTokenOfAnotherMachine(cause));
     return true;
   }
@@ -1039,22 +1085,33 @@ function endRefusedSession(cause: unknown): boolean {
 
 /** Why a request that needs the server cannot be made: no session, or a token that is another machine's. */
 const signedOutMessage = (): string => describeNoSession({
-  tokenOfAnotherMachine: tokenOfAnotherMachine === undefined ? undefined : describeTokenOfAnotherMachine(tokenOfAnotherMachine),
-  sessionRefusal, holdsSignIn: deviceToken !== undefined, sessionStartFailure, now: Date.now(),
+  tokenOfAnotherMachine: Option.getOrUndefined(Option.map(maybeTokenOfAnotherMachine, describeTokenOfAnotherMachine)),
+  sessionRefusal: Option.getOrUndefined(maybeSessionRefusal),
+  holdsSignIn: Option.isSome(maybeDeviceToken),
+  sessionStartFailure: Option.getOrUndefined(maybeSessionStartFailure),
+  now: Date.now(),
 });
 
 /** Revokes the token on the server, forgets it, and stops syncing. Returns whether the revoke succeeded. */
 async function signOut(): Promise<boolean> {
-  const token = endSession();
-  sessionRefusal = undefined;
-  sessionStartFailure = undefined;
-  if (token === undefined) return false;
+  const maybeToken = endSession();
+  maybeSessionRefusal = Option.none();
+  maybeSessionStartFailure = Option.none();
+  if (Option.isNone(maybeToken)) return false;
   // Revoked, not just forgotten: a token copied while it was live would otherwise keep working. The device token
   // revokes itself, and every session it started with it, so this works while no session runs.
   // A token the server already rejects is as revoked as it can be. The revocation is sent even while syncing waits after
   // a refusal (`serviceBackoff`): one request a person asked for costs less than a token left working.
-  const revoked = await fetchServer({ ...settings!, token, machineKey: machine?.publicKey ?? "", serviceBackoff: new ServiceBackoff() }, "/cli/token", { method: "DELETE" })
-    .then((response) => response.ok, (cause: unknown) => cause instanceof TokenRejected);
+  const revoked = await fetchServer(
+    {
+      ...settings,
+      token: maybeToken.value,
+      machineKey: Option.match(maybeMachine, { onNone: () => "", onSome: (key) => key.publicKey }),
+      serviceBackoff: new ServiceBackoff(),
+    },
+    "/cli/token",
+    { method: "DELETE" },
+  ).then((response) => response.ok, (cause: unknown) => cause instanceof TokenRejected);
   console.log(`signed out${revoked ? "" : " (the server could not be reached to revoke the token)"}`);
   return revoked;
 }
@@ -1066,7 +1123,7 @@ let loginInProgress = false;
  * request every few seconds until a passkey has approved it, on this computer or any other, or it expires.
  * The claim secret stays in this process, so only this daemon can collect the token.
  */
-function login(reply: Reply, requestedId: string | null): void {
+function login(reply: Reply, maybeRequestedId: Option.Option<string>): void {
   if (loginInProgress) {
     reply.send({ type: "error", message: "a sign-in is already in progress" });
     return;
@@ -1077,7 +1134,11 @@ function login(reply: Reply, requestedId: string | null): void {
     reply.send({ type: "error", message });
   };
   const opened = machineKey().then(async (key) => {
-    const request = await openSignInRequest({ endpoint: settings!.endpoint, key: key.publicKey, ...(requestedId === null ? {} : { id: requestedId }) });
+    const request = await openSignInRequest({
+      endpoint: settings.endpoint,
+      key: key.publicKey,
+      ...Option.match(maybeRequestedId, { onNone: () => ({}), onSome: (id) => ({ id }) }),
+    });
     // One signature serves every claim of this request: it signs the request's secret, which never changes.
     return { ...request, signature: await signInClaimSignature({ machine: key, claimSecret: request.claimSecret }) };
   });
@@ -1085,7 +1146,7 @@ function login(reply: Reply, requestedId: string | null): void {
     ({ url, claimSecret, expiresAt, signature }) => {
       reply.send({ type: "open", url });
       const claim = (): void => {
-        claimSignInRequest({ endpoint: settings!.endpoint, claimSecret, signature }).then(
+        claimSignInRequest({ endpoint: settings.endpoint, claimSecret, signature }).then(
           (answer) => {
             if (answer.state === "pending") return void setTimeout(claim, SIGN_IN_CLAIM_MS);
             if (answer.state === "expired") return fail("the sign-in expired before it was approved; run `skill-sync login` again");
@@ -1108,11 +1169,13 @@ function login(reply: Reply, requestedId: string | null): void {
   );
 }
 
-const describeError = (cause: unknown): string => cause instanceof Error ? cause.message : String(cause);
+function describeError(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
 
 /** The synced list, from the skills repository or the service: the CLI has no token to ask with, so it asks this daemon. */
 function list(reply: Reply): void {
-  if (session === undefined) {
+  if (Option.isNone(maybeSession)) {
     reply.send({ type: "error", message: signedOutMessage() });
     return;
   }
@@ -1123,7 +1186,7 @@ function list(reply: Reply): void {
         reply.send({ type: "error", message: signedOutMessage() });
         return;
       }
-      reply.send({ type: "error", message: `could not reach the server: ${cause instanceof Error ? cause.message : String(cause)}` });
+      reply.send({ type: "error", message: `could not reach the server: ${describeError(cause)}` });
     });
 }
 
@@ -1133,13 +1196,17 @@ function list(reply: Reply): void {
  * name, and every daemon then syncs the skill.
  */
 async function addToSyncedList(skill: string): Promise<{ readonly added: boolean; readonly folders: ReadonlyArray<string>; readonly syncingFolders: ReadonlyArray<string> }> {
-  const config = session;
-  if (config === undefined) throw new Error(signedOutMessage());
+  if (Option.isNone(maybeSession)) throw new Error(signedOutMessage());
+  const config = maybeSession.value;
   const check = checkSkillToAdd({ skill, folders: detectFolders(), exclude: config.exclude });
   if (!check.ok) throw new SkillRefused(check.reason);
   const syncingFolders = check.folders.filter((folder) => prefs.has(folder));
   // Through the skills repository, the skill's files are committed from a folder that holds it, one that syncs first.
-  const { added } = await (await currentFileSync(config)).addSkill({ skill, folder: syncingFolders[0] ?? check.folders[0]! });
+  const folder = Option.getOrElse(
+    Option.orElse(EffectArray.head(syncingFolders), () => EffectArray.head(check.folders)),
+    () => { throw new Error(`no folder holds ${skill}`); },
+  );
+  const { added } = await (await currentFileSync(config)).addSkill({ skill, folder });
   return { added, folders: check.folders, syncingFolders };
 }
 
@@ -1154,19 +1221,19 @@ function add(skill: string, reply: Reply): void {
         reply.send({ type: "error", message: cause.message });
         return;
       }
-      if (session === undefined || endRefusedSession(cause)) {
+      if (Option.isNone(maybeSession) || endRefusedSession(cause)) {
         reply.send({ type: "error", message: signedOutMessage() });
         return;
       }
-      reply.send({ type: "error", message: `could not reach the server: ${cause instanceof Error ? cause.message : String(cause)}` });
+      reply.send({ type: "error", message: `could not reach the server: ${describeError(cause)}` });
     });
 }
 
 function handleControl(message: ControlRequest, reply: Reply): void {
-  if (message.type === "login") login(reply, message.id);
+  if (message.type === "login") login(reply, Option.fromNullOr(message.id));
   else if (message.type === "figmaLogin") figmaLogin(reply);
   // A token issued to another machine is that machine's sign-in: revoking it would sign that machine out.
-  else if (message.type === "logout" && tokenOfAnotherMachine !== undefined) reply.send({ type: "error", message: signedOutMessage() });
+  else if (message.type === "logout" && Option.isSome(maybeTokenOfAnotherMachine)) reply.send({ type: "error", message: signedOutMessage() });
   else if (message.type === "logout") void signOut().then((revoked) => reply.send({ type: "signedOut", revoked }));
   else if (message.type === "list") list(reply);
   else if (message.type === "add") add(message.skill, reply);
@@ -1178,7 +1245,7 @@ function handleControl(message: ControlRequest, reply: Reply): void {
     return { type: "watchDocs", docs };
   }), reply);
   else if (message.type === "readWatchDoc") {
-    if (typeof message.document !== "string" || !/^[A-Za-z0-9_-]+$/.test(message.document)) {
+    if (!Predicate.isString(message.document) || !/^[A-Za-z0-9_-]+$/.test(message.document)) {
       reply.send({ type: "error", message: "give a Google Doc ID" });
     } else answerGoogleRequest(Effect.gen(function* () {
       const doc = yield* googleDocs.read(message.document);
@@ -1204,12 +1271,19 @@ const ensured = Effect.runSync(Effect.result(ensureInferenceSubscriptions({
   file: CONFIG_PATH,
   discovered: () => {
     const home = homedir();
-    const configured = process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"];
+    const maybeConfigured = Option.fromUndefinedOr(process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"]);
+    const maybeFirstClaudeAccount = Option.orElse(
+      maybeConfigured,
+      () => Option.map(
+        Option.fromNullOr(locateSkillCopy({ home, claudeConfigDir: Option.getOrUndefined(Option.none()) })),
+        (copy) => copy.accountFolder,
+      ),
+    );
     return orderBeforeTheSetting({
       home,
-      firstClaudeAccount: configured ?? locateSkillCopy({ home, claudeConfigDir: undefined })?.accountFolder ?? null,
+      firstClaudeAccount: Option.getOrNull(maybeFirstClaudeAccount),
       claudeAccounts: claude.accounts(home),
-      codexInstalled: findCommand({ name: "codex", home, also: extensionBinaries(home) }) !== undefined,
+      codexInstalled: Option.isSome(Option.fromUndefinedOr(findCommand({ name: "codex", home, also: extensionBinaries(home) }))),
     });
   },
 })));
@@ -1220,7 +1294,7 @@ startSkillRefinement({
   home: homedir(),
   settingsFile: CONFIG_PATH,
   managed: managedDaemon({
-    home: homedir(), machineId: () => machineId, serviceBackoff, signal: new AbortController().signal,
+    home: homedir(), machineId: () => Option.getOrUndefined(maybeMachineId), serviceBackoff, signal: new AbortController().signal,
     reportingSession: () => reportingSession.signal,
     skillSync: skillSyncService,
   }),
@@ -1228,7 +1302,20 @@ startSkillRefinement({
   syncedSkills,
   addToSynced: async (skill) => { await addToSyncedList(skill); },
   // The names this machine's folders synced last cycle, through the repository or the service; every folder syncs the same list.
-  syncedNames: () => (prefs.size === 0 ? null : new Set([...prefs.keys()].flatMap((folder) => states[folder]?.skills ?? [...prefs.get(folder) ?? []]))),
+  syncedNames: () => Option.getOrNull(
+    prefs.size === 0
+      ? Option.none<ReadonlySet<string>>()
+      : Option.some(
+          new Set(
+            [...prefs.keys()].flatMap((folder) =>
+              Option.getOrElse(
+                Option.flatMap(Option.fromUndefinedOr(states[folder]), (folderState) => Option.fromUndefinedOr(folderState.skills)),
+                () => Option.getOrElse(Option.map(Option.fromUndefinedOr(prefs.get(folder)), (skills) => [...skills]), () => []),
+              ),
+            ),
+          ),
+        ),
+  ),
   onState: (state) => {
     refinement = state;
     reportWorkflows();
@@ -1252,10 +1339,11 @@ watchSettingsFile({
 });
 // Each watch validates its settings before polling. A bad one must leave the other, sync and upgrades running.
 void currentWatch.then(async (watch) => {
-  if (watch.notWatching !== null && (await watch.watching()).state === "not watching") {
-    console.error(`comment watch: ${CONFIG_PATH}: ${watch.notWatching}`);
+  const maybeNotWatching = Option.fromNullOr(watch.notWatching);
+  if (Option.isSome(maybeNotWatching) && (await watch.watching()).state === "not watching") {
+    console.error(`comment watch: ${CONFIG_PATH}: ${maybeNotWatching.value}`);
   } else {
-    console.log("comment watch: " + (watch.notWatching ?? "watching"));
+    console.log("comment watch: " + Option.getOrElse(maybeNotWatching, () => "watching"));
   }
 });
 void currentPrWatch.then((prWatch) => {
@@ -1263,6 +1351,6 @@ void currentPrWatch.then((prWatch) => {
   if (found.state === "not watching") console.error(`PR Watch: ${CONFIG_PATH}: ${found.reason}`);
   else console.log(`PR Watch: ${found.state}`);
 });
-const savedToken = loadToken();
-if (savedToken !== undefined) resume(savedToken);
+const maybeSavedToken = Option.fromUndefinedOr(loadToken());
+if (Option.isSome(maybeSavedToken)) resume(maybeSavedToken.value);
 else console.log("skill-sync daemon: waiting for `skill-sync login --id <id>`");

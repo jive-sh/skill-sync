@@ -1,6 +1,6 @@
 import { inOrder, stepUsesAnAgent, type WorkflowDeclaration } from '@jive-sh/workflow-platform';
 import type { ActivityMeasurements, ActivityRuntime, ActivityWorkflow } from 'skill-sync-managed-runtime/activity';
-import { Effect, Option, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Predicate, Result, Schema } from 'effect';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import type { localPlatform } from './local-platform';
@@ -10,12 +10,15 @@ const MAX_WORKFLOW_MESSAGE_BYTES = 64 * 1024;
 
 function workflowGraph(declaration: WorkflowDeclaration): WorkflowGraph {
   const steps = declaration.steps();
-  const edges = declaration.graph === undefined ? inOrder(steps) : declaration.graph();
+  const edges = Option.match(Option.fromUndefinedOr(declaration.graph), {
+    onNone: () => inOrder(steps),
+    onSome: (buildGraph) => buildGraph.call(declaration),
+  });
   return {
     name: declaration.name, description: declaration.description,
     steps: steps.map(step => ({
       name: step.name, description: step.description, kind: stepUsesAnAgent(step) ? 'agentic' : 'code',
-      workflow: step.workflow === undefined ? null : step.workflow,
+      workflow: Option.getOrNull(Option.fromUndefinedOr(step.workflow)),
     })),
     edges: edges.map(({ from, to, when }) => ({ from, to, when })),
   };
@@ -52,7 +55,7 @@ const key = (...parts: string[]) => createHash('sha256').update(JSON.stringify(p
 
 // JSON objects have no field order. Array order, including the order of submitted records, is significant.
 const canonical = (input: unknown): string => JSON.stringify(input, (_key, value: unknown) =>
-  value && typeof value === 'object' && !Array.isArray(value)
+  Predicate.isObject(value) && !Array.isArray(value)
     ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
     : value);
 
@@ -85,9 +88,9 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
 
   const execute = async (input: WorkflowRequest) => {
     const { workflow, args, operation, clientId, direct } = request.parse(input);
-    const host = unique.find(w => w.entry.workflow === workflow);
-    if (!host) throw new Unavailable('Unknown or ambiguous workflow on this machine.');
-    const { entry, platform, events } = host;
+    const maybeHost = EffectArray.findFirst(unique, (w) => w.entry.workflow === workflow);
+    if (Option.isNone(maybeHost)) throw new Unavailable('Unknown or ambiguous workflow on this machine.');
+    const { entry, platform, events } = maybeHost.value;
     if (operation === 'describe') {
       z.strictObject({}).parse(args);
       return { name: entry.name, description: entry.description, events: await Promise.all(events.map(async ({ event, description, schema }) =>
@@ -97,10 +100,12 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
       if (!direct) throw new Unavailable('This client can only read workflows.');
       const { event, fields, requestId } = submission.parse(args);
       const matches = events.filter(e => e.event === event);
-      if (matches.length !== 1) throw new Unavailable('Unknown workflow event.');
-      const definition = matches[0]!;
+      const maybeDefinition = matches.length === 1 ? EffectArray.head(matches) : Option.none();
+      if (Option.isNone(maybeDefinition)) throw new Unavailable('Unknown workflow event.');
+      const definition = maybeDefinition.value;
       const stable = key(machineKey, clientId, requestId);
-      definition.validate?.(fields);
+      const maybeValidate = Option.fromUndefinedOr(definition.validate);
+      if (Option.isSome(maybeValidate)) maybeValidate.value(fields);
       const maybeArrived = await Effect.runPromise(platform.bindEvent({
         request: stable, fingerprint: key(workflow, event, canonical(fields)),
       }));
@@ -115,25 +120,28 @@ export function workflowDirectory(machineKey: string, hosts: readonly WorkflowHo
       task: String(t.id), status: t.status, tries: t.tries, since: t.since,
     });
     if ('task' in filter) {
-      const task = tasks.find(t => String(t.id) === filter.task);
-      if (!task) throw new Unavailable('No such task in this workflow.');
-      return summary(task);
+      const maybeTask = EffectArray.findFirst(tasks, (t) => String(t.id) === filter.task);
+      if (Option.isNone(maybeTask)) throw new Unavailable('No such task in this workflow.');
+      return summary(maybeTask.value);
     }
     return tasks.slice().sort((a, b) => b.since - a.since || b.id - a.id).slice(0, filter.limit).map(summary);
   };
-  const activityMessage = async (input: unknown, graphOnly?: WorkflowHost['platform']) => {
-    if (!Schema.is(ActivityRequest)(input)) return;
+  const activityMessage = async (input: unknown, graphOnly?: WorkflowHost['platform']): Promise<string | undefined> => {
+    if (!Schema.is(ActivityRequest)(input)) return Option.getOrUndefined(Option.none());
     const { id, workflow } = input;
     const unavailable = JSON.stringify({ type: 'workflowActivityUnavailable', id } satisfies DaemonMessage);
-    const platforms = hosts.map(host => host.platform);
-    if (graphOnly) platforms.push(graphOnly);
+    const platforms = [
+      ...hosts.map(host => host.platform),
+      ...Option.toArray(Option.fromUndefinedOr(graphOnly)),
+    ];
     const matches = platforms.flatMap(platform => platform.steps.declaredWorkflows()
       .filter(d => !d.system && d.name === workflow).map(declaration => ({ platform, declaration })));
-    if (matches.length !== 1) return unavailable;
-    const { platform, declaration } = matches[0]!;
+    const maybeMatch = matches.length === 1 ? EffectArray.head(matches) : Option.none();
+    if (Option.isNone(maybeMatch)) return unavailable;
+    const { platform, declaration } = maybeMatch.value;
     const result = await Effect.runPromiseExit(platform.activity(declaration));
     if (result._tag === 'Failure') return unavailable;
-    return activityFrame({ id, ...result.value }) ?? unavailable;
+    return Option.getOrElse(activityFrameOption({ id, ...result.value }), () => unavailable);
   };
   return { catalog, catalogMessage, activityMessage, execute };
 }
@@ -145,36 +153,62 @@ const ActivityRequest = Schema.Struct({
 });
 
 /** Cap only task details. Counts and historical distributions always describe all records. */
-export function activityFrame({ id, workflow, runtime }: { id: string; workflow: ActivityWorkflow; runtime: ActivityRuntime }) {
+export function activityFrameOption({ id, workflow, runtime }: { id: string; workflow: ActivityWorkflow; runtime: ActivityRuntime }): Option.Option<string> {
   const encode = (runtime: ActivityRuntime) => JSON.stringify({ type: 'workflowActivity', id, workflow, runtime } satisfies DaemonMessage);
   const full = encode(runtime);
-  if (Buffer.byteLength(full) <= MAX_WORKFLOW_MESSAGE_BYTES) return full;
+  if (Buffer.byteLength(full) <= MAX_WORKFLOW_MESSAGE_BYTES) return Option.some(full);
   for (const limit of [100, 25, 5, 1, 0]) {
-    const shorten = (value: ActivityMeasurements): ActivityMeasurements => ({
-      ...value,
-      ...(value.running && value.running.length > limit && { running: value.running.slice(0, limit), runningCount: value.runningCount ?? value.running.length }),
-      ...(value.queued && value.queued.length > limit && { queued: value.queued.slice(0, limit), queuedCount: value.queuedCount ?? value.queued.length }),
-    });
+    const shorten = (value: ActivityMeasurements): ActivityMeasurements => {
+      let next: ActivityMeasurements = value;
+      const maybeRunning = Option.filter(Option.fromNullishOr(value.running), (list) => list.length > limit);
+      if (Option.isSome(maybeRunning)) {
+        const running = maybeRunning.value;
+        next = {
+          ...next,
+          running: running.slice(0, limit),
+          runningCount: Option.getOrElse(Option.fromNullishOr(value.runningCount), () => running.length),
+        };
+      }
+      const maybeQueued = Option.filter(Option.fromNullishOr(value.queued), (list) => list.length > limit);
+      if (Option.isSome(maybeQueued)) {
+        const queued = maybeQueued.value;
+        next = {
+          ...next,
+          queued: queued.slice(0, limit),
+          queuedCount: Option.getOrElse(Option.fromNullishOr(value.queuedCount), () => queued.length),
+        };
+      }
+      return next;
+    };
     const group = (items: ActivityRuntime['steps']) =>
       Object.fromEntries(Object.entries(items).map(([key, value]) => [key, shorten(value)]));
-    const frame = encode({
-      ...runtime, workflow: shorten(runtime.workflow), steps: group(runtime.steps), edges: group(runtime.edges),
-      ...(runtime.ends && { ends: group(runtime.ends) }),
-    });
-    if (Buffer.byteLength(frame) <= MAX_WORKFLOW_MESSAGE_BYTES) return frame;
+    const baseRuntime: ActivityRuntime = {
+      ...runtime,
+      workflow: shorten(runtime.workflow),
+      steps: group(runtime.steps),
+      edges: group(runtime.edges),
+    };
+    const maybeEnds = Option.fromNullishOr(runtime.ends);
+    const frame = encode(Option.isSome(maybeEnds) ? { ...baseRuntime, ends: group(maybeEnds.value) } : baseRuntime);
+    if (Buffer.byteLength(frame) <= MAX_WORKFLOW_MESSAGE_BYTES) return Option.some(frame);
   }
-  return undefined;
+  return Option.none();
+}
+
+/** Cap only task details. Counts and historical distributions always describe all records. */
+export function activityFrame(input: { id: string; workflow: ActivityWorkflow; runtime: ActivityRuntime }): string | undefined {
+  return Option.getOrUndefined(activityFrameOption(input));
 }
 
 /** Confine failures and local diagnostics to the daemon. Correlate replies on the same authenticated socket. */
 export async function workflowReply(directory: ReturnType<typeof workflowDirectory>, input: unknown) {
   const decoded = request.safeParse(input);
-  if (!decoded.success) return;
+  if (!decoded.success) return Option.getOrUndefined(Option.none());
   const header = { type: 'workflowResult', id: decoded.data.id } as const;
   try {
     const value = await directory.execute(decoded.data);
     const result = { ...header, ok: true, value } as const;
-    if (value !== undefined && Buffer.byteLength(JSON.stringify(result)) <= MAX_WORKFLOW_MESSAGE_BYTES) return result;
+    if (Option.isSome(Option.fromUndefinedOr(value)) && Buffer.byteLength(JSON.stringify(result)) <= MAX_WORKFLOW_MESSAGE_BYTES) return result;
     return { ...header, ok: false, error: 'Workflow result too large or unavailable.' } as const;
   } catch (error) {
     const reason = error instanceof Unavailable ? error.message : error instanceof z.ZodError ? 'Invalid request arguments.'

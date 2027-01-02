@@ -14,8 +14,10 @@ import type { ListedSkill } from "./wire";
  * folders are not covered here; their disk logic is tested in `local-skills.test.ts`.
  */
 
+const NONE = Option.getOrNull(Option.none());
+
 const listed: ReadonlyArray<ListedSkill> = [
-  { name: "jive", files: 0, words: null, editedAt: null, editedBy: null },
+  { name: "jive", files: 0, words: NONE, editedAt: NONE, editedBy: NONE },
   { name: "senior-swe", files: 1, words: 17196, editedAt: Date.UTC(2026, 10, 1), editedBy: "rose" },
 ];
 
@@ -38,7 +40,7 @@ function fakeDaemon(overrides: Partial<IDaemonControl> = {}): IDaemonControl {
     *addFeedback() { return "2026-11-17T11-30-00-reply-first"; },
     *retractFeedback(item) { return { outcome: "alreadyRetracted", item, at: 0 }; },
     *watching() { return { comments: { state: "nothing set up" }, prWatch: { state: "nothing set up" } }; },
-    *changeWatch() { return { changed: true, unavailable: null }; },
+    *changeWatch() { return { changed: true, unavailable: Option.none() }; },
     *reply() { return { posted: "https://example.invalid/1" }; },
     *flags() { return [dispatchRule]; },
     *changeFlag() { return { flag: dispatchRule }; },
@@ -233,8 +235,8 @@ test("feedback without a slug and a file says how to call it, and asks nothing o
 const doc: Watching = {
   state: "watching",
   places: [{
-    kind: "google-doc", title: "A Doc", link: "https://example.invalid/d", lastRead: "2026-01-05T09:00:00.000Z", failing: null,
-    subtabs: [{ path: "Plans › Questions", link: "https://example.invalid/d?tab=a", lastRead: "2026-01-05T09:00:00.000Z", failing: null, coveredBy: null }],
+    kind: "google-doc", title: "A Doc", link: "https://example.invalid/d", lastRead: "2026-01-05T09:00:00.000Z", failing: NONE,
+    subtabs: [{ path: "Plans › Questions", link: "https://example.invalid/d?tab=a", lastRead: "2026-01-05T09:00:00.000Z", failing: NONE, coveredBy: NONE }],
   }],
 };
 
@@ -299,7 +301,7 @@ test.each([
 
 test("watch and unwatch send the selected repository-author pair or Doc to the daemon", async () => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: Option.none() }; } });
   expect((await invoke(["watch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Added watch for owner/repo by alice\n");
   expect((await invoke(["unwatch", "pr", "owner/repo", "alice"], daemon)).stdout).toBe("Removed watch for owner/repo by alice\n");
   expect((await invoke(["unwatch", "doc", "doc-id"], daemon)).stdout).toBe("Removed watch for doc-id\n");
@@ -314,7 +316,7 @@ test("watch and unwatch send the selected repository-author pair or Doc to the d
 });
 
 test("Tab uses the running watch's repository and author pairs and Doc IDs", async () => {
-  const read = { lastRead: null, failing: null };
+  const read = { lastRead: NONE, failing: NONE };
   const daemon = fakeDaemon({
     *watching() {
       return { prWatch: { state: "nothing set up" }, comments: { state: "watching", places: [
@@ -336,7 +338,7 @@ test("Tab uses the running watch's repository and author pairs and Doc IDs", asy
 
 test("watch and unwatch slack send the channel ID to the daemon", async () => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: Option.none() }; } });
   expect((await invoke(["watch", "slack", "https://workspace.slack.com/archives/C123"], daemon)).stdout)
     .toBe("Added watch for Slack channel C123\n");
   expect((await invoke(["unwatch", "slack", "C123"], daemon)).stdout).toBe("Removed watch for Slack channel C123\n");
@@ -350,7 +352,7 @@ test("watch and unwatch slack send the channel ID to the daemon", async () => {
 
 test("watch harness sends the name of the harness that answers from then on", async () => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: changes.length === 1, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: changes.length === 1, unavailable: Option.none() }; } });
   expect((await invoke(["watch", "harness", "reviewer"], daemon)).stdout).toBe("New conversations now go to harness reviewer\n");
   expect((await invoke(["watch", "harness", "reviewer"], daemon)).stdout).toBe("New conversations already go to harness reviewer\n");
   for (const args of [["watch", "harness"], ["watch", "harness", "a", "b"]]) expect((await invoke(args, daemon)).exitCode).toBe(2);
@@ -427,7 +429,7 @@ test.each([
   { kind: "figma", given: "https://figma.com/design/AbCdEf123456/Checkout-flow?node-id=1-2&t=x", link: "https://www.figma.com/design/AbCdEf123456", other: "https://www.figma.com/design/AbCdEf123456/branch/GhIj789/Checkout-flow" },
 ])("watch $kind and unwatch $kind send a normalized link to the daemon, and refuse any other", async ({ kind, given, link, other }) => {
   const changes: unknown[] = [];
-  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: null }; } });
+  const daemon = fakeDaemon({ *changeWatch(change) { changes.push(change); return { changed: true, unavailable: Option.none() }; } });
   expect((await invoke(["watch", kind, given], daemon)).exitCode).toBe(0);
   expect((await invoke(["unwatch", kind, given], daemon)).exitCode).toBe(0);
   for (const args of [["watch", kind, other], ["watch", kind, given, "p"], ["unwatch", kind, other]]) expect((await invoke(args, daemon)).exitCode).toBe(2);

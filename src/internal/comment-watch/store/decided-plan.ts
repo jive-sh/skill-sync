@@ -16,6 +16,9 @@ export const decidedPlan = ({ source, ref }: { readonly source: string; readonly
     return Option.map(Schema.decodeUnknownOption(DiscordVerdict)(ref), ({ channel, message }) => JSON.stringify({ channel, message }));
   }
   if (source !== 'slack') return Option.none();
-  return Option.flatMap(Schema.decodeUnknownOption(SlackVerdict)(ref), ({ team, bot, channel, watchId, generation, root, message, plan = message }) =>
-    plan === undefined ? Option.none() : Option.some(JSON.stringify({ team, bot, channel, watchId, generation, root, plan })));
+  return Option.flatMap(Schema.decodeUnknownOption(SlackVerdict)(ref), ({ team, bot, channel, watchId, generation, root, message, plan }) =>
+    Option.map(
+      Option.orElse(Option.fromUndefinedOr(plan), () => Option.fromUndefinedOr(message)),
+      (resolvedPlan) => JSON.stringify({ team, bot, channel, watchId, generation, root, plan: resolvedPlan }),
+    ));
 };

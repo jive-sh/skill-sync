@@ -133,7 +133,7 @@ export interface Listed {
    * Its place has no second thread to start for anything new, and it was written after every settle signal its discussion
    * shows: a request like that opens a settled discussion again, instead of getting the watch's fixed reply.
    */
-  readonly reopens?: boolean;
+  readonly reopens: boolean;
 }
 
 /**
@@ -166,12 +166,13 @@ export interface SettleSignal {
  * open; or the permission the source lacks to settle it, which the workflow says in the discussion.
  */
 export type Settled =
-  | { readonly settled: string; readonly resumeWith?: string; readonly resumeAfterSeconds?: number }
+  | { readonly settled: string }
+  | { readonly settled: string; readonly resumeWith: string; readonly resumeAfterSeconds: Option.Option<number> }
   | { readonly open: string }
   | { readonly missing: MissingPermission };
 
 /** Where a post about settling a discussion goes: what `reply` and `thread` read, and the link it opens with, if any. */
-export interface NoticePlace { readonly ref: string; readonly opening: string | null }
+export interface NoticePlace { readonly ref: string; readonly opening: Option.Option<string> }
 
 /**
  * A DISCUSSION'S SETTLEMENT, AS THE WORKFLOW SEES IT ON EVERY SOURCE: the source reports the facts `settlement.ts` reads
@@ -187,9 +188,9 @@ export interface IConversationSettlement {
   settle(signal: SettleSignal): Effect.fn.Return<Settled, SourceFailure>;
   /**
    * Where the workflow posts in the discussion about settling it: none where it is closed already, since a post would reopen
-   * it. A source without this takes posts where the signal's own reference says.
+   * it. Defaults to `defaultNoticePlace`, taking posts where the signal's own reference says.
    */
-  noticePlace?(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure>;
+  noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure>;
 }
 
 /** What a source found. It may give an event again, and gives each until its place no longer holds it: the store takes each once. */
@@ -207,8 +208,14 @@ export interface Listing {
   readonly notes: ReadonlyArray<string>;
 }
 
+export interface ReplyPartFile {
+  readonly remote: string;
+  readonly alt: string;
+  readonly after: Option.Option<number>;
+}
+
 export interface ReplyPart {
-  readonly files?: ReadonlyArray<{ readonly remote: string; readonly alt: string; readonly after?: number }>;
+  readonly files: ReadonlyArray<ReplyPartFile>;
   readonly post: string;
   readonly text: string;
   readonly url: string;
@@ -232,14 +239,20 @@ export interface ThreadSnapshot {
 }
 
 export interface ThreadPost extends ReplyPart {
-  /** The key of the approval (`SourceEvent.key`) that stands for this plan as this read shows it. */
-  readonly approvalKey?: string;
+  /** The key of the approval (`SourceEvent.key`) that stands for this plan as this read shows it; none otherwise. */
+  readonly approvalKey: Option.Option<string>;
   readonly author: string;
-  /** Individually addressable messages, where the service splits a reply. */
-  readonly parts?: ReadonlyArray<ReplyPart>;
+  /** Individually addressable messages, where the service splits a reply; none where the post is one message. */
+  readonly parts: Option.Option<ReadonlyArray<ReplyPart>>;
   /** The account this machine is signed in as wrote it: a person's or their agent's. */
   readonly mine: boolean;
 }
+
+export const THREAD_POST_DEFAULTS = {
+  files: [] as ReadonlyArray<ReplyPartFile>,
+  approvalKey: Option.none<string>(),
+  parts: Option.none<ReadonlyArray<ReplyPart>>(),
+} as const;
 
 type Where = Pick<SourceEvent, 'key' | 'ref'>;
 
@@ -255,7 +268,7 @@ export interface Receipts extends Pick<Pickup, 'claimReply' | 'releaseReply'> {
 
 export interface PreparedReply {
   parts(reply: { readonly text: string; readonly footer: string }): ReadonlyArray<string>;
-  send(content: string, files?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
+  send(content: string, files: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
 }
 
 /** How many of the service's own notices were removed, and why each that was not could not be. */
@@ -269,45 +282,77 @@ export interface HistoryWindow {
   readonly known: (key: string) => Effect.fn.Return<boolean, WatchStoreError>;
 }
 
+export interface NewSinceOptions {
+  readonly unanswered: Option.Option<() => Effect.fn.Return<ReadonlyArray<Pick<SourceEvent, 'ref'>>, WatchStoreError>>;
+  readonly history: Option.Option<HistoryWindow>;
+  readonly pickup: Option.Option<Pickup>;
+}
+
+export const NO_NEW_SINCE_OPTIONS: NewSinceOptions = {
+  unanswered: Option.none(),
+  history: Option.none(),
+  pickup: Option.none(),
+};
+
 export type ReminderEvent = Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'> & {
   /** The original comment predates dispatch tracking and has no rejected draft to correct. */
-  readonly legacyComment?: boolean;
+  readonly legacyComment: boolean;
 };
 
 /** Each source is also the conversations it holds, their titles (`IConversationTitles`) and settlement (`IConversationSettlement`) included. */
 export interface ICommentSource extends IConversationTitles, IConversationSettlement {
   /** Check an old delivery against the current watch before asking about it again. */
-  acceptsReminder?(event: ReminderEvent): boolean;
-  /** Whether no listing has shown yet that the watch still covers an approval's place. Only a source that learns it from its listings has this. */
-  awaitsListing?(event: ReminderEvent): boolean;
-  /** Revalidate a stored event against the current watch before handing off work. */
-  authorize?(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>): Effect.fn.Return<void, SourceFailure>;
+  acceptsReminder(event: ReminderEvent): boolean;
+  /** Whether no listing has shown yet that the watch still covers an approval's place. Only a source that learns it from its listings returns true. */
+  awaitsListing(event: Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'>): boolean;
+  /** Revalidate a stored event against the current watch before handing off work; none where the source does not revalidate events. */
+  readonly authorize: Option.Option<(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>) => Effect.fn.Return<void, SourceFailure>>;
   /** Names it in the store and in records: the same for as long as the settings name any of its places. */
   readonly id: string;
   /** Its places and their entries as the settings alone name them, for what no read has come to. */
   readonly settings: ReadonlyArray<NamedPlace>;
   /** A source that reads only new messages can also revisit unanswered comments for 👀 after a restart. */
-  newSince(cursor: Option.Option<string>, unanswered?: () => Effect.fn.Return<ReadonlyArray<Pick<SourceEvent, 'ref'>>, WatchStoreError>, history?: HistoryWindow, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError>;
+  newSince(cursor: Option.Option<string>, options: NewSinceOptions): Effect.fn.Return<Listing, SourceFailure | WatchStoreError>;
   /** Reconcile the listing with Find's desired receipts. Failed changes are retried on the next listing. */
   showReceived(input: Receipts): Effect.fn.Return<Shown, WatchStoreError>;
   /** Remove only this bot's receipt from the exact request. Find reconciles a failed removal. */
-  clearReceived?(event: Where): Effect.fn.Return<void, SourceFailure>;
+  clearReceived(event: Where): Effect.fn.Return<void, SourceFailure>;
   /** Every post of an event's conversation, oldest first, however long it is: Post looks here for a reply already made. */
   thread(event: Where): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure>;
-  /** Resolve the destination's upload and verification rules after rechecking the original discussion. */
-  images?(event: Where): Effect.fn.Return<ImageProvider, SourceFailure>;
-  /** True only for an upload the provider positively identified and removed with its deleted thread. */
-  removeDeletedImage?(image: TrackedImage): Effect.fn.Return<boolean, SourceFailure>;
-  reply(event: Where, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
-  /** Resolve a destination that needs setup or multiple messages before sending a reply. */
-  prepareReply?(event: Where): Effect.fn.Return<PreparedReply, SourceFailure>;
+  /** Resolve the destination's upload and verification rules after rechecking the original discussion; none where images are unsupported. */
+  readonly images: Option.Option<(event: Where) => Effect.fn.Return<ImageProvider, SourceFailure>>;
+  /** True only for an upload the provider positively identified and removed with its deleted thread; none where the source tracks no deletions. */
+  readonly removeDeletedImage: Option.Option<(image: TrackedImage) => Effect.fn.Return<boolean, SourceFailure>>;
+  reply(event: Where, text: string, images: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure>;
+  /** Resolve a destination that needs setup or multiple messages before sending a reply; none where replies are single posts. */
+  readonly prepareReply: Option.Option<(event: Where) => Effect.fn.Return<PreparedReply, SourceFailure>>;
   /**
    * Removes what the service posted on its own about the replies in an event's conversation: on Discord, its notice in the
    * channel that the bot started a thread. Nothing where the service posts none. Removing what is gone already is no failure.
    */
   removeNotices(event: Where): Effect.fn.Return<Removed, SourceFailure>;
-  /** Rendering supported by this destination for generated text. Defaults to Markdown. */
-  readonly replyFormat?: 'plain' | 'markdown';
+  /** Rendering supported by this destination for generated text. */
+  readonly replyFormat: 'plain' | 'markdown';
   /** The most bytes of UTF-8 a post may hold here; none where the service states no limit. */
   readonly maxPostBytes: Option.Option<number>;
 }
+
+/** Default settlement notice destination: posts where the signal's own reference says, with no opening link. */
+export function* defaultNoticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
+  return Option.some({ ref: signal.ref, opening: Option.none() });
+}
+
+export const defaultAcceptsReminder = (_event: ReminderEvent): boolean => true;
+export const defaultAwaitsListing = (_event: Pick<SourceEvent, 'ref' | 'target' | 'key' | 'post' | 'kind'>): boolean => false;
+export function* noClearReceived(_event: Where): Effect.fn.Return<void, SourceFailure> {}
+
+export const SOURCE_DEFAULTS = {
+  acceptsReminder: defaultAcceptsReminder,
+  awaitsListing: defaultAwaitsListing,
+  authorize: Option.none<(event: Pick<SourceEvent, 'ref' | 'target' | 'kind'>) => Effect.fn.Return<void, SourceFailure>>(),
+  clearReceived: noClearReceived,
+  images: Option.none<(event: Where) => Effect.fn.Return<ImageProvider, SourceFailure>>(),
+  removeDeletedImage: Option.none<(image: TrackedImage) => Effect.fn.Return<boolean, SourceFailure>>(),
+  prepareReply: Option.none<(event: Where) => Effect.fn.Return<PreparedReply, SourceFailure>>(),
+  replyFormat: 'markdown' as const,
+};

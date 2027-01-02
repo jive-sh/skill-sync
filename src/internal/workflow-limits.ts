@@ -2,7 +2,7 @@
  * Each workflow's limits (`workflow_budgets`): how many runs it keeps going and how many agents it may use at once. The
  * platform reads the table from its records file and leaves making and writing it to the project.
  */
-import { Data, Effect, pipe } from 'effect';
+import { Data, Effect, Option, pipe } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import { databaseFailure, openDatabase, type Database } from './database';
 import type { LimitChange } from './wire';
@@ -46,9 +46,10 @@ export const setWorkflowLimit = (records: string, { workflow, limit, value }: Li
       Query.onConflict('workflow', { update: { runs: value, changed_at } }),
     )));
   }
-  if (value === null) return Effect.fail(new WorkflowLimitsError({ reason: 'the agents\' limit needs a number' }));
+  const maybeValue = Option.fromNullOr(value);
+  if (Option.isNone(maybeValue)) return Effect.fail(new WorkflowLimitsError({ reason: 'the agents\' limit needs a number' }));
   return withLimits(records, `${workflow}'s agent limit could not be set`, ({ execute }) => execute(pipe(
-    Query.insert(limits, { workflow, budget: value, changed_at }),
-    Query.onConflict('workflow', { update: { budget: value, changed_at } }),
+    Query.insert(limits, { workflow, budget: maybeValue.value, changed_at }),
+    Query.onConflict('workflow', { update: { budget: maybeValue.value, changed_at } }),
   )));
 };

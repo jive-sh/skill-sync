@@ -6,7 +6,7 @@
 import type { ActivityModel } from 'skill-sync-managed-runtime/activity';
 import { activity, workflowActivity } from '../../workflow-activity';
 import type { WorkflowPlatform } from '@jive-sh/workflow-platform';
-import { Layer, Schema } from 'effect';
+import { Array as EffectArray, Layer, Option, Schema } from 'effect';
 import type { IJev } from '../../jev/interface';
 import type { IWriter } from '../../writer/interface';
 import type { DispatchServices } from '../dispatch/send';
@@ -43,11 +43,17 @@ export const defineCommentWatch = (deps: DispatchServices & {
   const remind = defineRemind(deps);
   const { defineWorkflow, defineWorkflowStep, graphOfFeeds } = deps.platform.steps;
   const parts = [FIND_WORKFLOW, DELIVER_WORKFLOW, POST_WORKFLOW, SETTLE_WORKFLOW, TITLE_WORKFLOW, FEEDBACK_WORKFLOW, PROGRESS_WORKFLOW, REMIND_WORKFLOW].map((name) => {
-    const child = deps.platform.steps.declaredWorkflows().find(d => d.name === name)!;
+    const child = Option.match(
+      EffectArray.findFirst(deps.platform.steps.declaredWorkflows(), (d) => d.name === name),
+      {
+        onNone: () => { throw new Error(`comment watch workflow not declared: ${name}`); },
+        onSome: (declared) => declared,
+      },
+    );
     return activity({ step: defineWorkflowStep(name), inputs: workflowActivity(child).inputs.filter(input => input.name !== 'event' || input.resource !== 'workflow.step') });
   });
   defineWorkflow({
-    at: import.meta.path, item: null, description: 'Finds the comments left for an agent in the places this machine watches, routes them to the assigned agent, requests missing replies until answered, posts the answers, hands the feedback they give to skill refinement, and posts an hourly check-in on each approved plan while its worker turn runs.',
+    at: import.meta.path, item: Option.getOrNull(Option.none<never>()), description: 'Finds the comments left for an agent in the places this machine watches, routes them to the assigned agent, requests missing replies until answered, posts the answers, hands the feedback they give to skill refinement, and posts an hourly check-in on each approved plan while its worker turn runs.',
     steps: () => parts,
     graph: () => graphOfFeeds(parts.map((p) => p.name)),
   })(COMMENT_WATCH, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });

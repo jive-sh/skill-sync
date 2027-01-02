@@ -9,7 +9,7 @@ import { evalCasesFolder, retiredCasesFolder, runFolder, type WorkflowFolders } 
 
 export const writeJson = (file: string, value: unknown) => Effect.sync(() => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 1));
+  fs.writeFileSync(file, JSON.stringify(value, undefined, 1));
 });
 export const readJson = <A>(file: string): Effect.Effect<A> => Effect.sync(() => JSON.parse(fs.readFileSync(file, 'utf8')));
 

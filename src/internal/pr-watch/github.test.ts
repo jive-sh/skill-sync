@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,10 +16,11 @@ const node = (n: number) => ({
   id: String(n), number: n, url: 'https://github.com/acme/service/pull/' + n, title: 'PR ' + n,
   state: 'OPEN', headRefOid: 'abc', repository: { nameWithOwner: 'acme/service', isArchived: false },
 });
-const page = (numbers: number[], issueCount: number, next: string | null = null) => ({
+const NONE = Option.getOrNull(Option.none());
+const page = (numbers: number[], issueCount: number, next: Option.Option<string> = Option.none()) => ({
   viewer, search: {
     issueCount, nodes: numbers.map(n => ({ ...node(n), viewerDidAuthor: false })),
-    pageInfo: { hasNextPage: !!next, endCursor: next },
+    pageInfo: { hasNextPage: Option.isSome(next), endCursor: Option.getOrNull(next) },
   },
 });
 
@@ -36,7 +38,7 @@ test('reads every page of direct requests and adds team-only requests independen
     if (!vars['q']) return { viewer };
     searches.push(vars['q']);
     if (String(vars['q']).includes('team-review')) return page([2, 3], 2);
-    return vars['after'] ? page([2], 2) : page([1], 2, 'next');
+    return vars['after'] ? page([2], 2) : page([1], 2, Option.some('next'));
   });
   const login = await gh.viewer(signal);
   expect(login).toBe('alice');
@@ -50,7 +52,7 @@ test('reads every page of direct requests and adds team-only requests independen
 
 test('never treats incomplete, redirected or wrong-account searches as a complete scan', async () => {
   for (const response of [
-    page([1], 2), page([1], 1001), page([1], 2, 'repeat'), { ...page([], 0), viewer: { login: 'mallory' } },
+    page([1], 2), page([1], 1001), page([1], 2, Option.some('repeat')), { ...page([], 0), viewer: { login: 'mallory' } },
     { viewer, search: { ...page([1], 1).search, nodes: [{ ...node(1), viewerDidAuthor: false, url: 'https://example.org' }] } },
   ]) {
     await expect(queries(async () => response).reviews(rule, viewer.login, signal)).rejects.toThrow();
@@ -63,9 +65,11 @@ test('checks repository, account, state and current commit of linked PRs', async
     return { viewer, repository: { pullRequest } };
   }).lookup({ repository: 'Acme/service', number: 1 }, login, signal);
   expect(await lookup(node(1))).toMatchObject({ number: 1, head: 'abc' });
-  expect(await lookup({ ...node(1), state: 'MERGED' })).toBeNull();
-  expect(await lookup({ ...node(1), repository: { ...node(1).repository, isArchived: true } })).toBeNull();
-  expect(await lookup(null)).toBeNull();
+  expect(Option.isNone(Option.fromNullOr(await lookup({ ...node(1), state: 'MERGED' })))).toBe(true);
+  expect(Option.isNone(Option.fromNullOr(await lookup({ ...node(1), repository: { ...node(1).repository, isArchived: true } })))).toBe(true);
+  expect(Option.isNone(Option.fromNullOr(await lookup(NONE)))).toBe(true);
+  expect(Option.isNone(Option.fromNullOr(await queries(async () => ({ viewer, repository: NONE })).lookup({ repository: 'Acme/service', number: 1 }, 'alice', signal)))).toBe(true);
+  await expect(queries(async () => ({ viewer, repository: NONE })).lookup({ repository: 'Acme', number: 1 }, 'alice', signal)).rejects.toThrow('Missing GitHub repository');
   await expect(lookup(node(2))).rejects.toThrow();
   await expect(lookup(node(1), 'mallory')).rejects.toThrow();
 });
@@ -74,8 +78,8 @@ test('excludes viewer-authored PRs and drops direct requests closed before the t
   const gh = queries(async (query, vars) => {
     expect(query).toContain('viewerDidAuthor');
     const result = page([1, 2], 2);
-    result.search.nodes[0]!.viewerDidAuthor = true;
-    if (String(vars['q']).includes('team-review')) result.search.nodes[1]!.state = 'CLOSED';
+    Option.getOrThrow(EffectArray.get(result.search.nodes, 0)).viewerDidAuthor = true;
+    if (String(vars['q']).includes('team-review')) Option.getOrThrow(EffectArray.get(result.search.nodes, 1)).state = 'CLOSED';
     return result;
   });
   expect((await gh.reviews(rule, 'alice', signal)).map(p => p.number)).toEqual([2]);
@@ -87,18 +91,18 @@ test('validates every team page independently and never returns a partial union'
   const both = { ...rule, needsTeamReview: true };
   const scan = (last: unknown) => queries(async (_, vars) => {
     if (!String(vars['q']).includes('team-review')) return page([1], 1);
-    return vars['after'] === 'team-next' ? last : page([1, 2], 4, 'team-next');
+    return vars['after'] === 'team-next' ? last : page([1, 2], 4, Option.some('team-next'));
   }).reviews(both, 'alice', signal);
   expect((await scan(page([3, 4], 4))).map(p => p.number)).toEqual([1, 2, 3, 4]);
   for (const response of [
-    page([3], 3), page([2, 3, 4], 4), page([3], 4, 'team-next'),
+    page([3], 3), page([2, 3, 4], 4), page([3], 4, Option.some('team-next')),
     { ...page([3, 4], 4), viewer: { login: 'bob' } },
     { viewer, search: { ...page([], 4).search, nodes: [node(3), node(4)] } },
   ]) await expect(scan(response)).rejects.toThrow();
 });
 
 test('stops pagination immediately on pages that cannot make progress', async () => {
-  for (const bad of [page([], 1, 'next'), page([1], 1, 'next'), page([1, 1], 2, 'next')]) {
+  for (const bad of [page([], 1, Option.some('next')), page([1], 1, Option.some('next')), page([1, 1], 2, Option.some('next'))]) {
     let calls = 0;
     const gh = queries(async () => ++calls === 1 ? bad : page([], 0));
     await expect(gh.reviews(rule, 'alice', signal)).rejects.toThrow();
@@ -108,7 +112,7 @@ test('stops pagination immediately on pages that cannot make progress', async ()
 
 test.skipIf(process.platform === 'win32')('rejects CLI failures, invalid JSON and partial GraphQL results without exposing request details', async () => {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-gh-'));
-  const path = process.env['PATH'];
+  const path = Option.fromUndefinedOr(process.env['PATH']);
   try {
     const file = join(home, 'gh');
     writeFileSync(file, `#!/bin/sh\necho '{"data":{"viewer":{"login":"alice"}}}'\n`, { mode: 0o700 });
@@ -116,8 +120,10 @@ test.skipIf(process.platform === 'win32')('rejects CLI failures, invalid JSON an
     process.env['PATH'] = home;
     try { gh = github(home); }
     finally {
-      if (path === undefined) delete process.env['PATH'];
-      else process.env['PATH'] = path;
+      Option.match(path, {
+        onNone: () => { delete process.env['PATH']; },
+        onSome: (value) => { process.env['PATH'] = value; },
+      });
     }
     expect(await gh.viewer(signal)).toBe('alice');
     for (const script of [

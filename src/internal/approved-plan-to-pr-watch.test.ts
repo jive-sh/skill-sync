@@ -1,5 +1,5 @@
 import { expect, mock, spyOn, test } from 'bun:test';
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -42,7 +42,7 @@ function pull(number: number): Pull {
 }
 
 test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigned agent submit a workflow event once across restart without T3 (%s)', async scenario => {
-  const delayed = scenario === 'delayed' ? Promise.withResolvers<void>() : undefined;
+  const delayed = scenario === 'delayed' ? Option.some(Promise.withResolvers<void>()) : Option.none<PromiseWithResolvers<void>>();
   const home = mkdtempSync(join(tmpdir(), 'slack-review-integration-'));
   const slack = new FakeSlack();
   // PR Watch asks Slack where a thread it opened is.
@@ -56,7 +56,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
   const gh: GitHub = {
     viewer: async () => 'alice',
     reviews: async () => requests,
-    lookup: async ref => requests.find(p => p.number === ref.number) ?? null,
+    lookup: async ref => Option.getOrNull(EffectArray.findFirst(requests, p => p.number === ref.number)),
   };
   // Claude Tag supplies link labels without the scheme. Exercise the real rich-text
   // reader before the plan is posted, read back, approved and submitted.
@@ -94,7 +94,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     const host = await hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport: { send }, client: slack.client(), platform }, {
       gh,
       io: { ...io, openThread: async job => {
-        if (delayed && job.pr.url === first.url) await delayed.promise;
+        if (Option.isSome(delayed) && job.pr.url === first.url) await delayed.value.promise;
         return io.openThread(job);
       } },
     }));
@@ -114,7 +114,7 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       }
     };
     const turn = async () => {
-      const find = watch.platform.steps.declaredWorkflows().find(w => w.name === FIND_WORKFLOW)!;
+      const find = Option.getOrThrow(EffectArray.findFirst(watch.platform.steps.declaredWorkflows(), w => w.name === FIND_WORKFLOW));
       now += FIND_EVERY_SECONDS;
       await watch.runtime.runPromise(find.startOn({ turn: now }, { wait: true }));
       // Find leaves Deliver starting: joining that start keeps it from looking idle before its run exists.
@@ -134,24 +134,25 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     } };
   };
 
-  let active!: Awaited<ReturnType<typeof start>>;
+  let active: Option.Option<Awaited<ReturnType<typeof start>>> = Option.none();
   try {
-    active = await start();
-    await active.prs.turn();
-    await active.turn();
+    let running = await start();
+    active = Option.some(running);
+    await running.prs.turn();
+    await running.turn();
     const request = slack.say({ text: MENTION + ' open review threads for #42 and #41' });
-    await active.turn();
-    await active.post();
+    await running.turn();
+    await running.post();
     expect(slack.posts).toHaveLength(1);
     expect(slack.posts[0]).toMatchObject({ thread_ts: request, text: expect.stringContaining(plan) });
     expect(invoke).toHaveBeenCalledTimes(1);
-    const [draft] = invoke.mock.calls[0]!;
+    const [draft] = Option.getOrThrow(EffectArray.head(invoke.mock.calls));
     expect(draft.prompt).toContain('workflows_list');
     expect(draft.prompt).not.toContain('workflows_submit_event');
     // What the agent posts in the harness channel, and what it is answered there.
     const post = (text: string) => runCommand({
       command: Option.getOrThrow(commandIn(text)), request: { id: crypto.randomUUID(), clientId: 'slack:CWORK:1.000001' }, signal: new AbortController().signal,
-      workflows: { machineId: 'test-mac', use: (work) => work(active.directory) },
+      workflows: { machineId: 'test-mac', use: (work) => work(running.directory) },
     });
     expect(await post('workflows_describe test-mac.pr-watch')).toContain('"event": "requestReviews"');
     const submit = (delivery: string) => post([
@@ -159,12 +160,12 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
       JSON.stringify({ ruleId: 'direct', urls: selected.map((p) => p.url) }),
     ].join('\n'));
 
-    const planTs = slack.messages.at(-1)!.ts;
+    const planTs = Option.getOrThrow(EffectArray.last(slack.messages)).ts;
     slack.reactors({ ts: planTs, name: '+1' }).add('UPERSON');
-    await active.turn();
+    await running.turn();
     expect(slack.posts).toHaveLength(2);
     expect(slack.posts[1]).toMatchObject({ thread_ts: request, text: expect.stringContaining(ACKNOWLEDGEMENT) });
-    const [execution] = invoke.mock.calls[1]!;
+    const [execution] = Option.getOrThrow(EffectArray.get(invoke.mock.calls, 1));
     const approved = execution.requestId.slice('comment:'.length);
     expect(execution.prompt).toContain('workflows_submit_event');
     expect(execution.prompt).toContain(approved + '-1');
@@ -173,10 +174,10 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     // Simulate Claude posting the command from the approved turn. No human-facing wording triggers work.
     const submission = await submit(approved);
     expect(submission).toContain('"taskId"');
-    if (delayed) {
-      expect(await Effect.runPromise(Effect.gen(() => active.watch.store.toPost(now)))).toEqual([]);
-      expect(await Effect.runPromise(Effect.gen(() => active.watch.store.toDeliver()))).toHaveLength(1);
-      delayed.resolve();
+    if (Option.isSome(delayed)) {
+      expect(await Effect.runPromise(Effect.gen(() => running.watch.store.toPost(now)))).toEqual([]);
+      expect(await Effect.runPromise(Effect.gen(() => running.watch.store.toDeliver()))).toHaveLength(1);
+      delayed.value.resolve();
     }
     const deadline = Date.now() + 10_000;
     while (slack.posts.length < 6 && Date.now() < deadline) await Bun.sleep(20);
@@ -188,48 +189,51 @@ test.each(['immediate', 'delayed', 'native links'])('Slack 👍 lets the assigne
     expect(slack.posts).toHaveLength(6);
     expect(invoke).toHaveBeenCalledTimes(4);
     const lines = selected.map(({ url, number }) => {
-      const root = roots.find(m => m.text?.includes(url))!;
+      const root = Option.getOrThrow(EffectArray.findFirst(roots, m => Option.exists(Option.fromUndefinedOr(m.text), t => t.includes(url))));
       const link = 'https://workspace.slack.com/archives/' + CHANNEL + '/p' + root.ts.replace('.', '');
       expect(confirmed).toContain(link);
       return '- [acme/repo#' + number + '](' + url + ') has a [review thread](' + link + ').';
     });
     resultDraft.resolve(withModel(lines.join('\n')));
-    await active.turn();
+    await running.turn();
 
     // Restart after the jobs finish but before Comment Watch posts the approval result.
-    const pending = await Effect.runPromise(Effect.gen(() => active.watch.store.toPost(now)));
+    const pending = await Effect.runPromise(Effect.gen(() => running.watch.store.toPost(now)));
     expect(pending).toHaveLength(1);
-    await active.stop();
-    active = await start();
-    await active.prs.turn();
-    const result = await Effect.runPromise(Effect.gen(() => active.watch.store.post({ id: pending[0]!, now })));
+    await running.stop();
+    running = await start();
+    active = Option.some(running);
+    await running.prs.turn();
+    const pendingId = Option.getOrThrow(EffectArray.head(pending));
+    const result = await Effect.runPromise(Effect.gen(() => running.watch.store.post({ id: pendingId, now })));
     expect(result.event).toMatchObject({ source: 'slack', kind: 'plan approved' });
-    expect(await Effect.runPromise(Effect.gen(() => active.watch.store.dispatch.assignmentFor(result.event.key)))).toBe('slack:reviewer');
-    await active.turn();
-    await active.post();
-    await active.turn();
-    await active.post();
+    expect(await Effect.runPromise(Effect.gen(() => running.watch.store.dispatch.assignmentFor(result.event.key)))).toEqual(Option.some('slack:reviewer'));
+    await running.turn();
+    await running.post();
+    await running.turn();
+    await running.post();
 
-    expect(await Effect.runPromise(Effect.gen(() => active.watch.store.isAnswered(result.event.key)))).toBe(true);
+    expect(await Effect.runPromise(Effect.gen(() => running.watch.store.isAnswered(result.event.key)))).toBe(true);
     expect(slack.posts).toHaveLength(7);
     expect(slack.posts.every(p => p.channel === CHANNEL)).toBe(true);
     const replies = slack.posts.filter(p => p.thread_ts === request);
     expect(replies).toHaveLength(3);
-    expect(replies[2]!.text).not.toContain(omitted.url);
+    const thirdReply = Option.getOrThrow(EffectArray.get(replies, 2));
+    expect(thirdReply.text).not.toContain(omitted.url);
     for (const { url, number } of selected) {
-      const root = roots.find(m => m.text?.includes(url))!;
+      const root = Option.getOrThrow(EffectArray.findFirst(roots, m => Option.exists(Option.fromUndefinedOr(m.text), t => t.includes(url))));
       expect(root).toBeDefined();
       expect(slack.posts.filter(p => p.thread_ts === root.ts).map(p => p.text)).toEqual(['Brief for change ' + number]);
       const link = 'https://workspace.slack.com/archives/' + CHANNEL + '/p' + root.ts.replace('.', '');
-      expect(replies[2]!.text).toContain(`[acme/repo#${number}](${url}) has a [review thread](${link})`);
+      expect(thirdReply.text).toContain(`[acme/repo#${number}](${url}) has a [review thread](${link})`);
     }
     expect(invoke).toHaveBeenCalledTimes(4);
     for (const [input] of invoke.mock.calls) expect(input.settings).toEqual(reviewer);
     expect(tell).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   } finally {
-    delayed?.resolve();
-    await active?.stop();
+    Option.map(delayed, (d) => d.resolve());
+    await Option.match(active, { onNone: () => Promise.resolve(), onSome: (running) => running.stop() });
     resultDraft.resolve(withModel('- Stopped.'));
     invoke.mockRestore();
     tell.mockRestore();

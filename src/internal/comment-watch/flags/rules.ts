@@ -1,4 +1,4 @@
-import { Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { Column, PrimaryKey, Query, Table } from 'effect-qb';
 import { databaseFailure, type Database } from '../../database';
 import { DISPATCH_FLAG, dispatchAlwaysOn, T3_VARIANT } from '../dispatch/experiment';
@@ -28,27 +28,36 @@ const SHARES = pipe(
 
 interface ShareRow extends VariantShare { readonly flag: string; readonly on: boolean; readonly changedAt: number }
 
+const firstDuplicate = (items: ReadonlyArray<string>): Option.Option<string> => {
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (seen.has(item)) return Option.some(item);
+    seen.add(item);
+  }
+  return Option.none();
+};
+
 /** Why `shares` cannot be a flag's split over `variants`, or none where they can. Pure. */
-const refusalOf = (input: { readonly flag: string; readonly variants: ReadonlyArray<string>; readonly shares: ReadonlyArray<VariantShare> }): string | null => {
+const refusalOf = (input: { readonly flag: string; readonly variants: ReadonlyArray<string>; readonly shares: ReadonlyArray<VariantShare> }): Option.Option<string> => {
   const { flag, variants, shares } = input;
   for (const { variant, percent } of shares) {
-    if (!variants.includes(variant)) return `${flag} has no variant ${variant}: its variants are ${variants.join(', ')}`;
-    if (!Number.isInteger(percent) || percent < 0 || percent > 100) return `${variant}=${percent} is not a whole percent from 0 to 100`;
+    if (!variants.includes(variant)) return Option.some(`${flag} has no variant ${variant}: its variants are ${variants.join(', ')}`);
+    if (!Number.isInteger(percent) || percent < 0 || percent > 100) return Option.some(`${variant}=${percent} is not a whole percent from 0 to 100`);
   }
-  const named = shares.map((share) => share.variant);
-  const twice = named.find((variant, i) => named.indexOf(variant) !== i);
-  if (twice !== undefined) return `${twice} is given twice`;
+  const maybeTwice = firstDuplicate(shares.map((share) => share.variant));
+  if (Option.isSome(maybeTwice)) return Option.some(`${maybeTwice.value} is given twice`);
   const total = shares.reduce((sum, share) => sum + share.percent, 0);
-  return total === 100 ? null : `the shares add up to ${total}%, not 100%`;
+  return total === 100 ? Option.none() : Option.some(`the shares add up to ${total}%, not 100%`);
 };
 
 /** One flag's rule from its share rows, in their order. */
-const ruleOf = (rows: ReadonlyArray<ShareRow>): FlagRule => ({
-  flag: rows[0]!.flag,
-  on: rows[0]!.on,
-  split: rows.map(({ variant, percent }) => ({ variant, percent })),
-  changedAt: rows[0]!.changedAt,
-});
+const ruleOf = (rows: ReadonlyArray<ShareRow>): Option.Option<FlagRule> =>
+  Option.map(EffectArray.head(rows), (first) => ({
+    flag: first.flag,
+    on: first.on,
+    split: rows.map(({ variant, percent }) => ({ variant, percent })),
+    changedAt: first.changedAt,
+  }));
 
 const attempt = <A, E, R>(what: string, work: Effect.Effect<A, E, R>): Effect.Effect<A, FlagRulesError, R> =>
   Effect.mapError(work, (error) => new FlagRulesError({ reason: `could not ${what}: ${databaseFailure(error)}` }));
@@ -59,28 +68,28 @@ export class SqliteFlagRules implements IFlagRules {
 
   *rules(): Effect.fn.Return<ReadonlyArray<FlagRule>, FlagRulesError> {
     const rows = yield* attempt('read the flag rules', this.database.execute(pipe(SHARES, Query.orderBy(flagRules.flag), Query.orderBy(flagShares.position))));
-    return [...new Set(rows.map((row) => row.flag))].map((flag) => ruleOf(rows.filter((row) => row.flag === flag)));
+    return [...new Set(rows.map((row) => row.flag))].flatMap((flag) => Option.toArray(ruleOf(rows.filter((row) => row.flag === flag))));
   }
 
   *rule(flag: string): Effect.fn.Return<Option.Option<FlagRule>, FlagRulesError> {
     const rows = yield* attempt('read a flag rule', this.sharesOf(flag));
-    return rows.length === 0 ? Option.none() : Option.some(ruleOf(rows));
+    return ruleOf(rows);
   }
 
   *define(rule: Omit<FlagRule, 'changedAt'>): Effect.fn.Return<void, FlagRulesError> {
-    const refused = refusalOf({ flag: rule.flag, variants: rule.split.map((share) => share.variant), shares: rule.split });
-    if (refused !== null) return yield* Effect.fail(new FlagRulesError({ reason: `the rule defined for ${rule.flag} is not a split: ${refused}` }));
+    const maybeRefused = refusalOf({ flag: rule.flag, variants: rule.split.map((share) => share.variant), shares: rule.split });
+    if (Option.isSome(maybeRefused)) return yield* Effect.fail(new FlagRulesError({ reason: `the rule defined for ${rule.flag} is not a split: ${maybeRefused.value}` }));
     const { database } = this;
     yield* attempt('define a flag rule', database.transaction(Effect.gen({ self: this }, function* () {
       if (rule.flag === DISPATCH_FLAG) {
         // Preserve bucket positions on enabled watches. A disabled watch sent every conversation to T3.
-        const former = (yield* this.sharesOf(rule.flag)).find((share) => share.variant === 'harness');
-        if (former !== undefined) {
-          yield* database.execute(pipe(Query.delete(flagShares), Query.where(Query.and(Query.eq(flagShares.flag, rule.flag), Query.eq(flagShares.variant, former.variant)))));
-          yield* database.execute(Query.insert(flagShares, { flag: rule.flag, variant: 'custom', percent: former.percent, position: former.position }));
+        const maybeFormer = EffectArray.findFirst(yield* this.sharesOf(rule.flag), (share) => share.variant === 'harness');
+        if (Option.isSome(maybeFormer)) {
+          yield* database.execute(pipe(Query.delete(flagShares), Query.where(Query.and(Query.eq(flagShares.flag, rule.flag), Query.eq(flagShares.variant, maybeFormer.value.variant)))));
+          yield* database.execute(Query.insert(flagShares, { flag: rule.flag, variant: 'custom', percent: maybeFormer.value.percent, position: maybeFormer.value.position }));
         }
         const shares = yield* this.sharesOf(rule.flag);
-        if (shares[0]?.on === false) {
+        if (Option.exists(EffectArray.head(shares), (first) => !first.on)) {
           for (const { variant } of shares) yield* this.share({ flag: rule.flag, variant, percent: variant === T3_VARIANT ? 100 : 0 });
           yield* this.turn(rule.flag, true);
         }
@@ -106,13 +115,21 @@ export class SqliteFlagRules implements IFlagRules {
         yield* this.turn(change.flag, change.on);
       } else {
         const variants = kept.map((row) => row.variant);
-        const refused = refusalOf({ flag: change.flag, variants, shares: change.split });
-        if (refused !== null) return refused;
+        const maybeRefused = refusalOf({ flag: change.flag, variants, shares: change.split });
+        if (Option.isSome(maybeRefused)) return maybeRefused.value;
         // A variant the change leaves out gets no share.
-        for (const variant of variants) yield* this.share({ flag: change.flag, variant, percent: change.split.find((share) => share.variant === variant)?.percent ?? 0 });
+        for (const variant of variants) {
+          const percent = Option.getOrElse(
+            Option.map(EffectArray.findFirst(change.split, (share) => share.variant === variant), (share) => share.percent),
+            () => 0,
+          );
+          yield* this.share({ flag: change.flag, variant, percent });
+        }
         yield* database.execute(pipe(Query.update(flagRules, { changed_at: this.now() }), Query.where(Query.eq(flagRules.flag, change.flag))));
       }
-      return ruleOf(yield* this.sharesOf(change.flag));
+      const maybeUpdated = ruleOf(yield* this.sharesOf(change.flag));
+      if (Option.isNone(maybeUpdated)) return `there is no flag ${change.flag}`;
+      return maybeUpdated.value;
     })));
     if (typeof outcome === 'string') return yield* Effect.fail(new FlagChangeRefused({ reason: outcome }));
     return outcome;

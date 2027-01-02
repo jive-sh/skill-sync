@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { FakeService, FakeSignIn } from '../../../fakes/fake-fetch.test';
 import type { ImageReceipt, ReplyImage } from '../../images';
 import { keyOf } from '../../key';
@@ -13,7 +13,7 @@ const member = { id: 'two', type: 'group', role: 'writer', emailAddress: 'group@
 
 function fixture() {
   const state = { deleted: false, owned: true, marker: keyOf({ of: 'doc', id: JSON.stringify(['thread', image.name, image.digest]) }),
-    uploaded: false, grants: [] as unknown[], deletes: [] as string[], readers: [owner, member], remote: null as string | null };
+    uploaded: false, grants: [] as unknown[], deletes: [] as string[], readers: [owner, member], remote: Option.none<string>() };
   const service = new FakeService(DRIVE, async request => {
     const url = new URL(request.url);
     const path = url.pathname;
@@ -37,16 +37,16 @@ function fixture() {
     if (path.endsWith('/file')) {
       if (request.method === 'DELETE') {
         state.deletes.push(path);
-        return new Response(null, { status: 204 });
+        return new Response(Option.getOrNull(Option.none()), { status: 204 });
       }
-      if (!state.uploaded) return new Response(null, { status: 404 });
+      if (!state.uploaded) return new Response(Option.getOrNull(Option.none()), { status: 404 });
       return Response.json({ id: 'file', ownedByMe: state.owned, trashed: false, name: image.name,
         sha256Checksum: image.digest, appProperties: { skillSyncReply: state.marker } });
     }
     throw new Error('unexpected request');
   });
   const drive = new DriveImages(new HttpApi({ client: service.client(), signIn: new FakeSignIn(), origin: DRIVE, headers: {}, scheme: 'Bearer', service: 'Drive' }), 'doc');
-  const receipt = (): ImageReceipt<never> => ({ previous: state.remote, *save(remote) { state.remote = remote; } });
+  const receipt = (): ImageReceipt<never> => ({ previous: state.remote, *save(remote) { state.remote = Option.some(remote); } });
   return { state, drive, service, upload: () => Effect.gen(() => drive.provider('thread').upload(image, receipt())) };
 }
 
@@ -63,7 +63,7 @@ test('a lost Drive response reuses the reserved file and grants only named reade
   const { state, service, upload, drive } = fixture();
   service.faults.push({ on: request => request.url.includes('/upload/'), does: 'lost' });
   expect((await Effect.runPromise(Effect.result(upload())))._tag).toBe('Failure');
-  expect(state.remote).toBe('file');
+  expect(state.remote).toEqual(Option.some('file'));
   expect(await Effect.runPromise(upload())).toBe('file');
   expect(service.requests.filter(r => r.url.includes('/upload/'))).toHaveLength(1);
   expect(state.grants).toEqual([{ type: 'group', emailAddress: member.emailAddress, role: 'reader' }]);

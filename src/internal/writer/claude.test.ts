@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { childEnv, claudeWriter } from './claude';
 
 const home = '/home/fixture';
@@ -10,7 +10,7 @@ const home = '/home/fixture';
 test('the default account runs claude with no CLAUDE_CONFIG_DIR, even one the daemon inherited', () => {
   process.env["CLAUDE_CONFIG_DIR"] = '/inherited';
   try {
-    expect(childEnv(join(home, '.claude'), home)["CLAUDE_CONFIG_DIR"]).toBeUndefined();
+    expect(Option.isNone(Option.fromUndefinedOr(childEnv(join(home, '.claude'), home)["CLAUDE_CONFIG_DIR"]))).toBe(true);
   } finally {
     delete process.env["CLAUDE_CONFIG_DIR"];
   }

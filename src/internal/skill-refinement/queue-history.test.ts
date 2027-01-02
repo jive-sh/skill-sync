@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { Array as EffectArray, Option } from 'effect';
 import { thinQueueHistory, type QueueCountRow } from './queue-history';
 
 const BUDGET = 400_000;
@@ -17,10 +18,10 @@ const busyHistory = (): QueueCountRow[] => {
   let at = start;
   while (rows.length < 31_600) {
     at += Math.ceil(random() * 170);
-    const workflow = WORKFLOWS[Math.floor(random() * WORKFLOWS.length)]!;
+    const workflow = Option.getOrThrow(EffectArray.get(WORKFLOWS, Math.floor(random() * WORKFLOWS.length)));
     const moved = random() < 0.5 ? 2 : 1;
     for (let k = 0; k < moved; k += 1) {
-      rows.push({ at, workflow: `${workflow} ${'x'.repeat(20)}`, bucket: BUCKETS[Math.floor(random() * BUCKETS.length)]!, tasks: Math.floor(random() * 4000) });
+      rows.push({ at, workflow: `${workflow} ${'x'.repeat(20)}`, bucket: Option.getOrThrow(EffectArray.get(BUCKETS, Math.floor(random() * BUCKETS.length))), tasks: Math.floor(random() * 4000) });
     }
   }
   return rows;
@@ -64,4 +65,11 @@ test('at its widest slot each workflow keeps only its last counts', () => {
   const workflows = new Set(history.map((row) => row.workflow));
   expect(thinned.length).toBeLessThanOrEqual(workflows.size * BUCKETS.length);
   for (const workflow of workflows) expect(countsAt(thinned, workflow, Infinity)).toEqual(countsAt(history, workflow, Infinity));
+});
+
+test('empty and single-row histories are handled cleanly even under tiny budgets', () => {
+  const empty: QueueCountRow[] = [];
+  expect(thinQueueHistory(empty, { budgetBytes: 0, firstSlotSeconds: 60 })).toBe(empty);
+  const single: QueueCountRow[] = [{ at: 100, workflow: 'Retention', bucket: 'queued', tasks: 1 }];
+  expect(thinQueueHistory(single, { budgetBytes: 1, firstSlotSeconds: 60 })).toEqual(single);
 });

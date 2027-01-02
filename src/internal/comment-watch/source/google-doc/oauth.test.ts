@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
-import { Effect, Result } from 'effect';
+import { Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as oauth from 'oauth4webapi';
@@ -28,11 +28,11 @@ test('two Docs share a desktop sign-in, retained for discovery after both are re
 test('a legacy command remains local to its Doc and cannot be combined with an account', () => {
   const old = { kind: 'google-doc', document: 'old', tabs: ['t.1'], ...legacy };
   const mixed = Effect.runSync(decodeSettings({ harness: 't3', sources: [old, ...docs] }));
-  expect(googleSignIn(mixed)).toBeUndefined();
+  expect(Option.fromUndefinedOr(googleSignIn(mixed))).toEqual(Option.none());
   expect(googleSignIn(mixed, 'old')).toEqual(legacy);
   expect(googleSignIn(mixed, 'second')).toEqual(grant);
   for (const invalid of [{ sources: [{ ...old, ...grant }] }, { sources: [], google: { ...legacy, ...grant } },
-    { sources: [{ ...old, tokenCommand: undefined, googleAccount: '../not-an-email' }] }]) {
+    { sources: [{ ...old, tokenCommand: Option.getOrUndefined(Option.none()), googleAccount: '../not-an-email' }] }]) {
     expect(Result.isFailure(Effect.runSync(Effect.result(decodeSettings({ harness: 't3', ...invalid }))))).toBe(true);
   }
 });
@@ -72,7 +72,7 @@ function fixture() {
       scenario.exchanges++;
       expect(body.get('grant_type')).toBe('authorization_code');
       expect(body.get('code')).toBe('private-code');
-      expect(await oauth.calculatePKCECodeChallenge(body.get('code_verifier')!)).toBe(params.get('code_challenge')!);
+      expect(await oauth.calculatePKCECodeChallenge(Option.getOrThrow(Option.fromNullOr(body.get('code_verifier'))))).toBe(Option.getOrThrow(Option.fromNullOr(params.get('code_challenge'))));
       expect(body.get('redirect_uri')).toBe(params.get('redirect_uri'));
       const now = Math.floor(Date.now() / 1000);
       const claims = {
@@ -93,14 +93,14 @@ function fixture() {
     expect(params.get('access_type')).toBe('offline');
     expect(params.get('code_challenge_method')).toBe('S256');
     expect(params.get('login_hint')).toBe(account);
-    const callback = new URL(params.get('redirect_uri')!);
+    const callback = new URL(Option.getOrThrow(Option.fromNullOr(params.get('redirect_uri'))));
     expect(callback.hostname).toBe('127.0.0.1');
     expect(callback.pathname).toBe('/');
     expect(callback.port).not.toBe('');
     callback.searchParams.set('state', 'unrelated');
     callback.searchParams.set('code', 'unrelated');
     expect((await fetch(callback)).status).toBe(400);
-    callback.search = new URLSearchParams({ state: params.get('state')! }).toString();
+    callback.search = new URLSearchParams({ state: Option.getOrThrow(Option.fromNullOr(params.get('state'))) }).toString();
     if (scenario.denied) callback.searchParams.set('error', 'access_denied');
     else if (!scenario.missingCode) callback.searchParams.set('code', 'private-code');
     const response = await fetch(callback);

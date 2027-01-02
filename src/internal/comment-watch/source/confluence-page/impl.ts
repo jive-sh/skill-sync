@@ -6,7 +6,7 @@
  * it; one starting with 🤖 is an agent's, never an order: `🤖:` as this watch writes it, or `🤖 ` as
  * `@ozyman42/confluence-review-loop` does, which answers `@clanker` from the same account.
  */
-import { Effect, Option, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Result, Schema } from 'effect';
 import { created, ordinaryRequest, type Pickup } from '../../notice';
 import { positioned, unavailableImages, type ImageProvider, type UploadedImage } from '../../images';
 import { keyOf } from '../../key';
@@ -15,7 +15,7 @@ import { settleSignals } from '../../settlement';
 import { approvals, newestPlan, readConversation, VERDICT_KIND, type Reaction, type Reading, type Said } from '../../verdicts';
 import type { WatchStoreError } from '../../store/interface';
 import type { NamedPlace } from '../../watching';
-import { feedbackFields, Refused, type ICommentSource, type Listed, type Listing, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
+import { defaultAcceptsReminder, defaultAwaitsListing, feedbackFields, NO_NEW_SINCE_OPTIONS, noClearReceived, Refused, SOURCE_DEFAULTS, THREAD_POST_DEFAULTS, type ICommentSource, type Listed, type Listing, type NewSinceOptions, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
 import { missingWhereForbidden } from '../forbidden';
 import { KEPT_OPEN, keptOpen } from '../kept-open';
 import { untitled } from '../untitled';
@@ -35,6 +35,12 @@ const LIMIT = 250;
 /** Reactions asked for in one GraphQL query. */
 const REACTIONS_A_QUERY = 50;
 const NOT_THERE = "the page is not there, or this account can't see it";
+const noneString = Option.getOrNull(Option.none<string>());
+const nonePulls: NamedPlace['entries'][number]['pulls'] = Option.getOrNull(Option.none<never>());
+const EMPTY_REACTIONS: ReadonlyArray<Reaction> = [];
+const EMPTY_SUMMARY: ReadonlyArray<{ readonly emojiId: string; readonly reacted: boolean }> = [];
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+const recordGet = <V>(record: Readonly<Record<string, V>>, key: string): Option.Option<V> => Option.fromUndefinedOr(record[key]);
 
 const CurrentUser = Schema.Struct({ accountId: Schema.String, displayName: Schema.optionalKey(Schema.String) });
 const User = Schema.Struct({ displayName: Schema.optionalKey(Schema.String) });
@@ -62,6 +68,7 @@ const isAgentsHere = (text: string): boolean => isAgents(text) || text.trimStart
 const eventOf = (reading: Reading<PagePost>): string => (reading.kind === 'reaction verdict' ? `${reading.plan.id}/${reading.verdict}` : reading.post.id);
 
 interface ReadPage { readonly page: string; readonly meta: PageMeta; readonly threads: ReadonlyArray<PageThread> }
+interface LastRead { readonly me: string; readonly pages: ReadonlyArray<ReadPage> }
 interface FoundThread { readonly ref: (typeof Ref)['Type']; readonly meta: PageMeta; readonly thread: PageThread }
 
 export class ConfluencePageSource implements ICommentSource {
@@ -71,33 +78,47 @@ export class ConfluencePageSource implements ICommentSource {
   readonly maxPostBytes = Option.none<number>();
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;
+  readonly acceptsReminder = defaultAcceptsReminder;
+  readonly awaitsListing = defaultAwaitsListing;
+  readonly authorize = SOURCE_DEFAULTS.authorize;
+  readonly clearReceived = noClearReceived;
+  readonly removeDeletedImage = SOURCE_DEFAULTS.removeDeletedImage;
+  readonly prepareReply = SOURCE_DEFAULTS.prepareReply;
+  readonly images = Option.some((event: Pick<SourceEvent, 'key' | 'ref'>) => this.resolveImages(event));
   private readonly api: ConfluenceApi;
   /** What the last listing read, and as whom. */
-  private last: { readonly me: string; readonly pages: ReadonlyArray<ReadPage> } | null = null;
-  private maybeCloudId: string | null = null;
+  private maybeLast = Option.none<LastRead>();
+  private maybeCloudId = Option.none<string>();
   /** Names by account id, as Confluence gave them: they are read once. */
   private readonly names = new Map<string, string>();
 
   constructor(private readonly set: ConfluencePageSettings & { readonly tag: string }, deps: { readonly session: ISiteSession }) {
     this.id = `confluence:${set.site}`;
     this.api = new ConfluenceApi({ session: deps.session, site: set.site });
-    this.settings = [this.place(set.pages.map((page) => ({ id: page, name: null, link: pageLink({ site: set.site, page }), missing: null, pulls: null, coveredBy: null })))];
+    this.settings = [this.place(set.pages.map((page) => ({ id: page, name: noneString, link: pageLink({ site: set.site, page }), missing: noneString, pulls: nonePulls, coveredBy: noneString })))];
   }
 
-  *newSince(cursor: Option.Option<string>, _unanswered?: unknown, _history?: unknown, pickup?: Pickup): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
+  *newSince(cursor: Option.Option<string>, options: NewSinceOptions = NO_NEW_SINCE_OPTIONS): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
+    const maybePickup = options.pickup;
     const was = Option.isNone(cursor) ? { pages: [] } : yield* Effect.orDie(Schema.decodeUnknownEffect(Cursor)(cursor.value));
     const me = yield* this.me();
     const read: ReadPage[] = [];
     const entries: Array<NamedPlace['entries'][number]> = [];
     for (const page of this.set.pages) {
-      if (pickup && (pickup.notice.tenant !== this.set.site || pickup.notice.resource !== page || !was.pages.includes(page))) continue;
+      if (Option.isSome(maybePickup) && (maybePickup.value.notice.tenant !== this.set.site || maybePickup.value.notice.resource !== page || !was.pages.includes(page))) continue;
       const meta = yield* this.pageMeta(page);
       if (Option.isNone(meta)) {
-        entries.push({ id: page, name: null, link: pageLink({ site: this.set.site, page }), missing: NOT_THERE, pulls: null, coveredBy: null });
+        entries.push({ id: page, name: noneString, link: pageLink({ site: this.set.site, page }), missing: NOT_THERE, pulls: nonePulls, coveredBy: noneString });
         continue;
       }
-      read.push({ page, meta: meta.value, threads: pickup ? yield* this.changedThread({ page, meta: meta.value, me, pickup }) : yield* this.threads({ page, meta: meta.value }) });
-      entries.push({ id: page, name: meta.value.title, link: pageWebLink({ site: this.set.site, page: meta.value }), missing: null, pulls: null, coveredBy: null });
+      read.push({
+        page,
+        meta: meta.value,
+        threads: Option.isSome(maybePickup)
+          ? yield* this.changedThread({ page, meta: meta.value, me, pickup: maybePickup.value })
+          : yield* this.threads({ page, meta: meta.value }),
+      });
+      entries.push({ id: page, name: meta.value.title, link: pageWebLink({ site: this.set.site, page: meta.value }), missing: noneString, pulls: nonePulls, coveredBy: noneString });
     }
 
     const events: Listed[] = [];
@@ -105,18 +126,24 @@ export class ConfluencePageSource implements ICommentSource {
     const snapshots: ThreadSnapshot[] = [];
     for (const { page, meta, threads } of read) {
       // Only the newest plan's reactions can decide anything (`verdicts.ts`).
-      const plans = threads.filter((t) => !t.resolved).flatMap((thread) => {
-        const plan = newestPlan(this.said({ posts: thread.posts, me }));
-        return plan === undefined ? [] : [plan.id];
-      });
+      const plans = threads
+        .filter((t) => !t.resolved)
+        .flatMap((thread) => Option.toArray(Option.map(Option.fromUndefinedOr(newestPlan(this.said({ posts: thread.posts, me }))), (plan) => plan.id)));
       const reactions = plans.length === 0 ? new Map<string, ReadonlyArray<Reaction>>() : yield* this.verdictReactionsOn({ page, posts: plans });
       for (const thread of threads) {
         const conversation = conversationOf({ page, thread });
         const common = {
-          title: meta.title, where: thread.where, ref: JSON.stringify({ page, root: thread.root, location: thread.location } satisfies (typeof Ref)['Type']),
-          target: { kind: 'project' as const }, opening: null, acknowledgementLine: null,
+          title: meta.title,
+          where: Option.getOrNull(thread.maybeWhere),
+          ref: JSON.stringify({ page, root: thread.root, location: thread.location } satisfies (typeof Ref)['Type']),
+          target: { kind: 'project' as const },
+          opening: noneString,
+          acknowledgementLine: noneString,
         };
-        const said = this.said({ posts: thread.posts, me }).map((s) => ({ ...s, reactions: reactions.get(s.post.id) ?? [] }));
+        const said = this.said({ posts: thread.posts, me }).map((s) => ({
+          ...s,
+          reactions: Option.getOrElse(mapGet(reactions, s.post.id), () => EMPTY_REACTIONS),
+        }));
         const readings = readConversation({ posts: said, tag: this.set.tag });
         const approved = new Map(approvals(readings).map((r) => [r.plan, this.eventKey({ page, reading: r })] as const));
         snapshots.push({
@@ -124,49 +151,56 @@ export class ConfluencePageSource implements ICommentSource {
           // Nothing resolves a footer discussion, and this watch resolves no inline comment of a draft (`settle`).
           closed: thread.resolved || thread.location === 'footer' || isDraft(meta),
           posts: thread.posts.map((post) => {
-            const approvalKey = approved.get(post);
+            const maybeApprovalKey = mapGet(approved, post);
             const shown = this.threadPost({ post, me });
             // An answer of `@ozyman42/confluence-review-loop` has no colon after its 🤖.
-            return { ...shown, ...(isAgentsHere(post.text) && !isAgents(post.text) ? { text: post.text.replace('🤖', AGENT_PREFIX) } : {}), ...(approvalKey === undefined ? {} : { approvalKey }) };
+            return {
+              ...shown,
+              ...(isAgentsHere(post.text) && !isAgents(post.text) ? { text: post.text.replace('🤖', AGENT_PREFIX) } : {}),
+              approvalKey: maybeApprovalKey,
+            };
           }),
         });
         // A thread is one discussion. Reactions are no fact here until the reaction query is shown to give how many people
         // left each: it says only whether this account did. Resolving an inline comment in the editor settles it.
-        if (said.length > 0) settles.push(...settleSignals({
-          facts: { posts: said, tag: this.set.tag, original: said[0]!.post, checks: Option.none(), resolved: thread.resolved },
-          source: this.id, discussion: conversation, conversation, ref: common.ref, target: common.target, url: said[0]!.post.link, idOf: (post) => post.id,
-        }));
+        const maybeFirstSaid = EffectArray.head(said);
+        if (Option.isSome(maybeFirstSaid)) {
+          settles.push(...settleSignals({
+            facts: { posts: said, tag: this.set.tag, original: maybeFirstSaid.value.post, checks: Option.none(), resolved: thread.resolved },
+            source: this.id, discussion: conversation, conversation, ref: common.ref, target: common.target, url: maybeFirstSaid.value.post.link, idOf: (post) => post.id,
+          }));
+        }
         // Nothing in a thread someone resolved is taken as a request.
         if (thread.resolved) continue;
         for (const reading of readings) {
           if (reading.kind === 'reaction verdict') {
             const { plan } = reading;
             const id = eventOf(reading);
-            events.push({ before: !was.pages.includes(page), conversation, event: {
+            events.push({ before: !was.pages.includes(page), conversation, reopens: false, event: {
               ...common, key: this.eventKey({ page, reading }), post: id, kind: VERDICT_KIND[reading.verdict], text: plan.text, url: plan.link,
               conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(plan) + 1), me }),
             } });
             continue;
           }
           const { post } = reading;
-          const plan = reading.kind === 'reply verdict' ? reading.plan : undefined;
-          events.push({ before: !was.pages.includes(page), conversation, event: {
+          const text = reading.kind === 'reply verdict' ? reading.plan.text : post.text;
+          events.push({ before: !was.pages.includes(page), conversation, reopens: false, event: {
             ...common, key: this.eventKey({ page, reading }), post: post.id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment',
-            text: (plan ?? post).text, url: post.link, conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(post) + 1), me }),
+            text, url: post.link, conversation: yield* this.conversation({ posts: thread.posts.slice(0, thread.posts.indexOf(post) + 1), me }),
             ...(reading.kind === 'comment' ? feedbackFields({ words: post.text, tag: this.set.tag, pendingPlan: Option.map(reading.pendingPlan, (pending) => pending.text) }) : {}),
           } });
         }
       }
     }
-    this.last = { me, pages: read };
+    this.maybeLast = Option.some({ me, pages: read });
     const threads = read.reduce((n, p) => n + p.threads.length, 0);
-    const missing = entries.filter((e) => e.missing !== null).map((e) => e.id);
+    const missing = entries.filter((e) => Option.isSome(Option.fromNullOr(e.missing))).map((e) => e.id);
     return {
       events,
       settles,
       threads: snapshots,
       // A page that could not be read was not read: what is on it when it can be is from before.
-      cursor: pickup ? Option.getOrThrow(cursor) : JSON.stringify({ pages: this.set.pages.filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
+      cursor: Option.isSome(maybePickup) ? Option.getOrThrow(cursor) : JSON.stringify({ pages: this.set.pages.filter((page) => !missing.includes(page) || was.pages.includes(page)) } satisfies (typeof Cursor)['Type']),
       watched: [this.place(entries)],
       notes: [
         `${read.length} page${read.length === 1 ? '' : 's'} read, ${threads} thread${threads === 1 ? '' : 's'}`,
@@ -180,11 +214,11 @@ export class ConfluencePageSource implements ICommentSource {
    * is. A 👀 on a comment never queued here is left alone: another automation on the account may have put it there.
    */
   *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
-    if (this.last === null) return { changed: 0, failed: [] };
-    const { me } = this.last;
+    if (Option.isNone(this.maybeLast)) return { changed: 0, failed: [] };
+    const { me, pages } = this.maybeLast.value;
     const failed: string[] = [];
     let changed = 0;
-    for (const { page, threads } of this.last.pages) {
+    for (const { page, threads } of pages) {
       const looked: Array<{ readonly post: PagePost; readonly key: string; readonly wanted: boolean }> = [];
       for (const reading of threads.filter((t) => !t.resolved).flatMap((thread) => readConversation({ posts: this.said({ posts: thread.posts, me }), tag: this.set.tag }))) {
         if (reading.kind !== 'comment') continue;
@@ -201,12 +235,12 @@ export class ConfluencePageSource implements ICommentSource {
       }
       for (const { post, key, wanted } of looked) {
         if (wanted === shown.success.has(post.id)) continue;
-        const confirm = wanted ? requested() : undefined;
+        const maybeConfirm = wanted ? Option.some(requested()) : Option.none();
         const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: post.id, reacted: wanted })));
         if (Result.isFailure(done)) failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         else {
           changed += 1;
-          if (confirm) yield* confirm(key, created(post.createdAt));
+          if (Option.isSome(maybeConfirm)) yield* maybeConfirm.value(key, created(Option.getOrUndefined(post.maybeCreatedAt)));
         }
       }
     }
@@ -221,7 +255,18 @@ export class ConfluencePageSource implements ICommentSource {
 
   private threadPost({ post, me }: { readonly post: PagePost; readonly me: string }): ThreadPost {
     const mine = post.authorId === me;
-    return { post: post.id, ...(post.files ? { files: post.files } : {}), author: mine ? 'this account' : this.names.get(post.authorId) ?? 'someone', text: post.text, url: post.link, mine };
+    return {
+      ...THREAD_POST_DEFAULTS,
+      post: post.id,
+      files: Option.match(post.maybeFiles, {
+        onNone: () => [],
+        onSome: (files) => files.map((file) => ({ remote: file.remote, alt: file.alt, after: Option.some(file.after) })),
+      }),
+      author: mine ? 'this account' : Option.getOrElse(mapGet(this.names, post.authorId), () => 'someone'),
+      text: post.text,
+      url: post.link,
+      mine,
+    };
   }
 
   /** The key of the event a reading of a page's comments is. */
@@ -258,10 +303,10 @@ export class ConfluencePageSource implements ICommentSource {
 
   /** The comment's own thread, but where it is resolved, since a reply would add to a closed one, or gone. */
   *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
-    return Option.flatMap(yield* this.findThread(signal), ({ thread }) => (thread.resolved ? Option.none() : Option.some({ ref: signal.ref, opening: null })));
+    return Option.flatMap(yield* this.findThread(signal), ({ thread }) => (thread.resolved ? Option.none() : Option.some({ ref: signal.ref, opening: Option.none() })));
   }
 
-  *images(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
+  private *resolveImages(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ImageProvider, SourceFailure> {
     const { ref, meta, thread } = yield* this.threadOf(event);
     if (meta.status !== 'current' || thread.resolved) return yield* Effect.fail(unavailableImages('Confluence needs an open comment on a published page for attachments.'));
     const api = this.api;
@@ -269,16 +314,18 @@ export class ConfluencePageSource implements ICommentSource {
     const list = function* (name: string) {
       const result = yield* api.get('/wiki/api/v2/pages/' + encodeURIComponent(ref.page) + '/attachments?filename=' + encodeURIComponent(name),
         Schema.Struct({ results: Schema.Array(Schema.Struct({ title: Schema.String, fileSize: Schema.Finite, version: Schema.Struct({ authorId: Schema.String }) })) }));
-      return result.results.filter(file => file.title === name);
+      return result.results.filter((file) => file.title === name);
     };
     return {
+      reference: Option.none(),
       *upload(image, receipt) {
         if (image.bytes.length > 65536) return yield* Effect.fail(unavailableImages('Confluence’s Chrome session accepts attachments up to 64 KiB.'));
         const found = yield* list(image.name);
-        if (found.length && (found.length !== 1 || found[0]!.version.authorId !== viewer || found[0]!.fileSize !== image.bytes.length)) {
+        const maybeOnly = Option.filter(EffectArray.head(found), () => found.length === 1);
+        if (found.length > 0 && !Option.exists(maybeOnly, (file) => file.version.authorId === viewer && file.fileSize === image.bytes.length)) {
           return yield* Effect.fail(unavailableImages('A different Confluence attachment already uses this name.'));
         }
-        if (!found.length && !receipt.previous) {
+        if (found.length === 0 && Option.isNone(receipt.previous)) {
           yield* api.send({ method: 'POST', path: '/wiki/rest/api/content/' + encodeURIComponent(ref.page) + '/child/attachment',
             maybeBody: Option.none(), file: image }, Schema.Struct({ results: Schema.Array(Schema.Struct({ id: Schema.String })) }));
         }
@@ -286,20 +333,22 @@ export class ConfluencePageSource implements ICommentSource {
       },
       *verify(image) {
         const found = yield* list(image.name);
-        if (found.length !== 1 || found[0]!.version.authorId !== viewer || found[0]!.fileSize !== image.bytes.length) {
+        const maybeOnly = Option.filter(EffectArray.head(found), () => found.length === 1);
+        if (!Option.exists(maybeOnly, (file) => file.version.authorId === viewer && file.fileSize === image.bytes.length)) {
           return yield* Effect.fail(unavailableImages('Confluence could not verify the page attachment.'));
         }
       },
     };
   }
 
-  *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string, images?: ReadonlyArray<UploadedImage>): Effect.fn.Return<ThreadPost, SourceFailure> {
+  *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string, images: ReadonlyArray<UploadedImage> = []): Effect.fn.Return<ThreadPost, SourceFailure> {
     const ref = yield* this.refOf(event);
     const meta = yield* this.existingPage(ref.page);
-    if (images && meta.status !== 'current') return yield* Effect.fail(unavailableImages('Confluence needs a published page for images.'));
-    const id = isDraft(meta) ? yield* this.replyOnDraft({ ref, text }) : yield* this.replyOnPublished({ ref, text, ...(images ? { images } : {}) });
+    const maybeImages = images.length > 0 ? Option.some(images) : Option.none<ReadonlyArray<UploadedImage>>();
+    if (Option.isSome(maybeImages) && meta.status !== 'current') return yield* Effect.fail(unavailableImages('Confluence needs a published page for images.'));
+    const id = isDraft(meta) ? yield* this.replyOnDraft({ ref, text }) : yield* this.replyOnPublished({ ref, text, maybeImages });
     const link = pageWebLink({ site: this.set.site, page: meta });
-    return { post: id, author: 'this account', text, url: `${link}${link.includes('?') ? '&' : '?'}focusedCommentId=${id}`, mine: true };
+    return { ...THREAD_POST_DEFAULTS, post: id, author: 'this account', text, url: `${link}${link.includes('?') ? '&' : '?'}focusedCommentId=${id}`, mine: true };
   }
 
   /**
@@ -331,18 +380,20 @@ export class ConfluencePageSource implements ICommentSource {
 
   /** An account's name as Confluence shows it; "someone" where it can't be read, which holds up nothing. */
   private *nameOf(accountId: string): Effect.fn.Return<string> {
-    const known = this.names.get(accountId);
-    if (known !== undefined) return known;
+    const maybeKnown = mapGet(this.names, accountId);
+    if (Option.isSome(maybeKnown)) return maybeKnown.value;
     const user = yield* Effect.result(Effect.gen(() => this.api.get(`/wiki/rest/api/user?accountId=${encodeURIComponent(accountId)}`, User)));
-    const name = Result.isSuccess(user) && user.success.displayName !== undefined ? user.success.displayName : 'someone';
-    if (Result.isSuccess(user)) this.names.set(accountId, name);
+    if (Result.isFailure(user)) return 'someone';
+    const name = Option.getOrElse(Option.fromUndefinedOr(user.success.displayName), () => 'someone');
+    this.names.set(accountId, name);
     return name;
   }
 
   /** The account the session is signed in as: every reply is posted as it. */
   private *me(): Effect.fn.Return<string, SourceFailure> {
     const user = yield* this.api.get('/wiki/rest/api/user/current', CurrentUser);
-    if (user.displayName !== undefined) this.names.set(user.accountId, user.displayName);
+    const maybeDisplayName = Option.fromUndefinedOr(user.displayName);
+    if (Option.isSome(maybeDisplayName)) this.names.set(user.accountId, maybeDisplayName.value);
     return user.accountId;
   }
 
@@ -353,7 +404,7 @@ export class ConfluencePageSource implements ICommentSource {
 
   private *existingPage(page: string): Effect.fn.Return<PageMeta, SourceFailure> {
     const meta = yield* this.pageMeta(page);
-    if (Option.isNone(meta)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `page ${page}: ${NOT_THERE}`, status: 404, plain: NOT_THERE }));
+    if (Option.isNone(meta)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `page ${page}: ${NOT_THERE}`, status: Option.some(404), plain: NOT_THERE }));
     return meta.value;
   }
 
@@ -365,20 +416,28 @@ export class ConfluencePageSource implements ICommentSource {
       const path = '/wiki/api/v2/' + location + '-comments/';
       const item = yield* this.api.find(path + id + '?body-format=storage', Comment);
       if (Option.isNone(item) || item.value.id !== id) continue;
-      const parent = item.value.parentCommentId;
-      const root = parent ? yield* this.api.find(path + encodeURIComponent(parent) + '?body-format=storage', Comment) : item;
+      const maybeParent = Option.filter(Option.fromUndefinedOr(item.value.parentCommentId), (parentId) => parentId.length > 0);
+      const root = Option.isSome(maybeParent) ? yield* this.api.find(path + encodeURIComponent(maybeParent.value) + '?body-format=storage', Comment) : item;
+      const maybeItemPageId = Option.filter(Option.fromUndefinedOr(item.value.pageId), (pageId) => pageId.length > 0);
       if (Option.isNone(root) || root.value.pageId !== page || root.value.resolutionStatus === 'resolved' ||
-          (parent && parent !== root.value.id) || (item.value.pageId && item.value.pageId !== page)) return [];
+          (Option.isSome(maybeParent) && maybeParent.value !== root.value.id) ||
+          Option.exists(maybeItemPageId, (itemPageId) => itemPageId !== page)) return [];
       const common = { site: this.set.site, location, root: root.value, fallbackLink: pageWebLink({ site: this.set.site, page: meta }) };
-      const candidate = threadOf({ ...common, replies: parent ? [item.value] : [] }).posts.find(p => p.id === id);
+      const maybeCandidate = EffectArray.findFirst(
+        threadOf({ ...common, replies: Option.isSome(maybeParent) ? [item.value] : [] }).posts,
+        (p) => p.id === id,
+      );
       const key = keyOf({ of: this.id, id: page + '/' + id });
-      if (candidate && this.said({ posts: [candidate], me })[0]?.role === 'order' &&
-          ordinaryRequest({ text: candidate.text, tag: this.set.tag }) && (yield* pickup.eligible(key, id))) {
-        const shown = yield* this.eyesOn({ page, posts: [id] });
-        if (!shown.has(id)) {
-          const confirmed = pickup.requested(key, created(candidate.createdAt));
-          const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: id, reacted: true })));
-          if (Result.isSuccess(done)) yield* confirmed();
+      if (Option.isSome(maybeCandidate)) {
+        const candidate = maybeCandidate.value;
+        const isOrder = Option.exists(EffectArray.head(this.said({ posts: [candidate], me })), (s) => s.role === 'order');
+        if (isOrder && ordinaryRequest({ text: candidate.text, tag: this.set.tag }) && (yield* pickup.eligible(key, id))) {
+          const shown = yield* this.eyesOn({ page, posts: [id] });
+          if (!shown.has(id)) {
+            const confirmed = pickup.requested(key, created(Option.getOrUndefined(candidate.maybeCreatedAt)));
+            const done = yield* Effect.result(Effect.gen(() => this.react({ page, comment: id, reacted: true })));
+            if (Result.isSuccess(done)) yield* confirmed();
+          }
         }
       }
       const replies = yield* this.every(path + encodeURIComponent(root.value.id) + '/children?body-format=storage&sort=created-date&limit=' + LIMIT);
@@ -404,12 +463,13 @@ export class ConfluencePageSource implements ICommentSource {
   private *every(first: string): Effect.fn.Return<ReadonlyArray<Comment>, SourceFailure> {
     const all: Comment[] = [];
     const seen = new Set<string>();
-    for (let path: string | undefined = first; path !== undefined;) {
-      if (seen.has(path)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${SERVICE} repeated a page of a listing: ${path}`, status: null, plain: `${SERVICE} repeated a page of a listing` }));
+    for (let maybePath = Option.some(first); Option.isSome(maybePath);) {
+      const path = maybePath.value;
+      if (seen.has(path)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${SERVICE} repeated a page of a listing: ${path}`, status: Option.none(), plain: `${SERVICE} repeated a page of a listing` }));
       seen.add(path);
       const page: typeof CommentList.Type = yield* this.api.get(path, CommentList);
       all.push(...page.results);
-      path = page._links.next;
+      maybePath = Option.fromUndefinedOr(page._links.next);
     }
     return all;
   }
@@ -420,8 +480,10 @@ export class ConfluencePageSource implements ICommentSource {
     const maybeMeta = yield* this.pageMeta(ref.page);
     if (Option.isNone(maybeMeta)) return Option.none();
     const meta = maybeMeta.value;
-    const thread = (yield* this.threads({ page: ref.page, meta })).find((t) => t.root === ref.root && t.location === ref.location);
-    return thread === undefined ? Option.none() : Option.some({ ref, meta, thread });
+    return Option.map(
+      EffectArray.findFirst(yield* this.threads({ page: ref.page, meta }), (t) => t.root === ref.root && t.location === ref.location),
+      (thread) => ({ ref, meta, thread }),
+    );
   }
 
   private *threadOf(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<FoundThread, SourceFailure> {
@@ -429,15 +491,17 @@ export class ConfluencePageSource implements ICommentSource {
     if (Option.isSome(maybeFound)) return maybeFound.value;
     const ref = yield* this.refOf(event);
     yield* this.existingPage(ref.page);
-    return yield* Effect.fail(new Refused({ service: SERVICE, reason: `comment ${ref.root} is no longer on page ${ref.page}`, status: null, plain: 'the comment is no longer on the page' }));
+    return yield* Effect.fail(new Refused({ service: SERVICE, reason: `comment ${ref.root} is no longer on page ${ref.page}`, status: Option.none(), plain: 'the comment is no longer on the page' }));
   }
 
-  private *replyOnPublished(input: { readonly images?: ReadonlyArray<UploadedImage>; readonly ref: (typeof Ref)['Type']; readonly text: string }): Effect.fn.Return<string, SourceFailure> {
+  private *replyOnPublished(input: { readonly maybeImages: Option.Option<ReadonlyArray<UploadedImage>>; readonly ref: (typeof Ref)['Type']; readonly text: string }): Effect.fn.Return<string, SourceFailure> {
+    const value = Option.match(input.maybeImages, {
+      onNone: () => textToStorage(input.text),
+      onSome: (images) => positioned(input.text, images).map((item) => (typeof item === 'string' ? textToStorage(item) : attachmentImage(item.name, item.alt))).join(''),
+    });
     const made = yield* this.api.send({
       method: 'POST', path: `/wiki/api/v2/${input.ref.location}-comments`,
-      maybeBody: Option.some({ parentCommentId: input.ref.root, body: { representation: 'storage', value: input.images
-        ? positioned(input.text, input.images).map(item => typeof item === 'string' ? textToStorage(item) : attachmentImage(item.name, item.alt)).join('')
-        : textToStorage(input.text) } }),
+      maybeBody: Option.some({ parentCommentId: input.ref.root, body: { representation: 'storage', value } }),
     }, Created);
     return made.id;
   }
@@ -455,10 +519,10 @@ export class ConfluencePageSource implements ICommentSource {
       } },
       data: Made(field),
     });
-    const made = data[field];
+    const maybeMade = Option.flatMap(recordGet(data, field), Option.fromNullOr);
     // Saved or not is not known: the next read of the thread says.
-    if (made === null || made === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${field} named no comment`, status: null, plain: `${SERVICE} named no comment` }));
-    return made.id;
+    if (Option.isNone(maybeMade)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${field} named no comment`, status: Option.none(), plain: `${SERVICE} named no comment` }));
+    return maybeMade.value.id;
   }
 
   /** Which of a page's comments show the session account's 👀 now. */
@@ -478,7 +542,13 @@ export class ConfluencePageSource implements ICommentSource {
         variables: { cloudId, page: input.page },
         data: Reactions,
       });
-      chunk.forEach((id, i) => summaries.set(id, data[`c${i}`]?.reactionsSummaryForEmoji ?? []));
+      chunk.forEach((id, i) => {
+        const summary = Option.getOrElse(
+          Option.map(Option.flatMap(recordGet(data, `c${i}`), Option.fromNullOr), (entry) => entry.reactionsSummaryForEmoji),
+          () => EMPTY_SUMMARY,
+        );
+        summaries.set(id, summary);
+      });
     }
     return summaries;
   }
@@ -492,14 +562,15 @@ export class ConfluencePageSource implements ICommentSource {
       variables: { cloudId, page: input.page, comment: input.comment, emoji: EYES_EMOJI },
       data: Reacted,
     });
-    if (data['r'] === null || data['r'] === undefined) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${mutation} gave no result`, status: null, plain: `${SERVICE} refused the reaction` }));
+    const maybeResult = Option.flatMap(recordGet(data, 'r'), Option.fromNullOr);
+    if (Option.isNone(maybeResult)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: `${mutation} gave no result`, status: Option.none(), plain: `${SERVICE} refused the reaction` }));
   }
 
   /** The site's cloud id, which reactions are addressed by: read once. */
   private *cloudId(): Effect.fn.Return<string, SourceFailure> {
-    if (this.maybeCloudId !== null) return this.maybeCloudId;
+    if (Option.isSome(this.maybeCloudId)) return this.maybeCloudId.value;
     const tenant = yield* this.api.get('/_edge/tenant_info', TenantInfo);
-    this.maybeCloudId = tenant.cloudId;
+    this.maybeCloudId = Option.some(tenant.cloudId);
     return tenant.cloudId;
   }
 
@@ -508,7 +579,7 @@ export class ConfluencePageSource implements ICommentSource {
   }
 
   private place(entries: ReadonlyArray<NamedPlace['entries'][number]>): NamedPlace {
-    return { id: this.set.site, kind: 'confluence', name: new URL(this.set.site).host, link: `${this.set.site}/wiki`, missing: null, entries };
+    return { id: this.set.site, kind: 'confluence', name: new URL(this.set.site).host, link: `${this.set.site}/wiki`, missing: noneString, entries };
   }
 }
 

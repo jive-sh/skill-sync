@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from 'bun:test';
-import { Effect, Option, Result } from 'effect';
+import { Array as EffectArray, Effect, Option, Result } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { changeSettings, readSettings } from '../../settings';
@@ -11,11 +11,13 @@ import { CHANNEL, FakeSlack, MENTION, tokens } from './fake-slack.test';
 import { slackChannelKind } from './kind';
 import { slackTokenFile } from '../../../slack/app';
 import { isSlackChannel, slackChannelOfLink } from './settings';
+import { emojiOf, humanMessage, planRequest, requestPredatesPlan } from './messages';
 import { KEPT_OPEN } from '../kept-open';
-import type { SettleSignal } from '../interface';
+import { NO_NEW_SINCE_OPTIONS, type SettleSignal } from '../interface';
 import { RESOLVING } from '../../protocol';
 import type { SlackChannelSource } from './impl';
 
+const NULL = Option.getOrNull(Option.none());
 const root = path.join(import.meta.dir, '../../../../../.synctest', 'slack-' + crypto.randomUUID());
 afterAll(() => fs.rmSync(root, { recursive: true, force: true }));
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>) => Effect.runPromise(Effect.gen(effect));
@@ -39,9 +41,12 @@ test('Slack checks the workspace and acknowledges the tagged reply before readin
   const cursor = Option.some((await list()).cursor);
   const post = slack.say({ text: MENTION + ' help please', thread_ts: root });
   const seen: number[] = [];
-  const receive = (tenant: string) => run(() => source.newSince(cursor, undefined, undefined, {
-    notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'slack', tenant, resource: CHANNEL, conversation: root, post, kind: 'comment', fallback: false },
-    *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
+  const receive = (tenant: string) => run(() => source.newSince(cursor, {
+    ...NO_NEW_SINCE_OPTIONS,
+    pickup: Option.some({
+      notice: { type: 'commentEvent', id: '1'.repeat(64), platform: 'slack', tenant, resource: CHANNEL, conversation: root, post, kind: 'comment', fallback: false },
+      *eligible() { return true; }, requested: (_, at) => function* () { seen.push(at); },
+    }),
   }));
   slack.requests.length = 0;
   expect((await receive('TOTHER')).cursor).toBe(Option.getOrThrow(cursor));
@@ -136,20 +141,20 @@ test('unwatching even the last Slack channel invalidates its cursor, pending rep
   const baseline = await run(() => first.newSince(Option.none()));
   const rootTs = slack.say({ text: MENTION + ' old request' });
   const old = await run(() => first.newSince(Option.some(baseline.cursor)));
-  const event = old.events[0]!.event;
+  const event = Option.getOrThrow(EffectArray.head(old.events)).event;
   await run(() => first.reply(event, plan));
   Effect.runSync(changeSettings(settings, { action: 'unwatch', kind: 'slack', channel: CHANNEL }));
   expect(channels()).toEqual([]);
-  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: '+1' }).add('UPERSON');
   slack.say({ text: MENTION + ' while unwatched' });
   Effect.runSync(changeSettings(settings, watch));
   const again = start();
-  const resumed = await run(() => again.newSince(Option.some(old.cursor), function* () { return [event]; }));
+  const resumed = await run(() => again.newSince(Option.some(old.cursor), { ...NO_NEW_SINCE_OPTIONS, unanswered: Option.some(function* () { return [event]; }) }));
   expect(resumed.events).toEqual([]);
   expect(Result.isFailure(await Effect.runPromise(Effect.result(Effect.gen(() => again.thread(event)))))).toBe(true);
   slack.say({ text: 'A follow-up to the old request', thread_ts: rootTs });
   slack.say({ text: MENTION + ' after rewatch' });
-  const next = await run(() => start().newSince(Option.some(resumed.cursor), function* () { return [event]; }));
+  const next = await run(() => start().newSince(Option.some(resumed.cursor), { ...NO_NEW_SINCE_OPTIONS, unanswered: Option.some(function* () { return [event]; }) }));
   expect(next.events.map((e) => e.event.text)).toEqual(['@clanker after rewatch']);
 });
 
@@ -163,7 +168,7 @@ test('Slack watches a channel from its first read, paginates, answers the root, 
   slack.say({ text: MENTION, subtype: 'channel_join' });
   const events = await read();
   expect(events).toHaveLength(1);
-  const event = events[0]!;
+  const event = Option.getOrThrow(EffectArray.head(events));
   expect(event).toMatchObject({ kind: 'comment', text: '@clanker build?', target: { kind: 'project' } });
   const text = '🤖: - It passed. https://example.com/?a=1&b=2';
   const posted = await run(() => source.reply(event, text));
@@ -175,10 +180,11 @@ test('Slack watches a channel from its first read, paginates, answers the root, 
   slack.say({ text: '@clanker And the tests?', thread_ts: root });
   const followups = await read();
   expect(followups.map((e) => e.text)).toEqual(['@clanker And the tests?']);
-  expect(followups[0]!.conversation?.map((p) => p.text)).toEqual(['@clanker build?', text, 'Sam, does that match what you saw?', '@clanker And the tests?']);
+  const firstFollowup = Option.getOrThrow(EffectArray.head(followups));
+  expect(Option.map(Option.fromNullOr(firstFollowup.conversation), (c) => c.map((p) => p.text))).toEqual(Option.some(['@clanker build?', text, 'Sam, does that match what you saw?', '@clanker And the tests?']));
   expect((await run(() => source.thread(event))).find((p) => p.mine)).toMatchObject({ post: posted.post, text });
-  await run(() => source.reply(followups[0]!, '🤖: - The tests passed.'));
-  expect(slack.posts[1]!.thread_ts).toBe(root);
+  await run(() => source.reply(firstFollowup, '🤖: - The tests passed.'));
+  expect(Option.getOrThrow(EffectArray.get(slack.posts, 1)).thread_ts).toBe(root);
   expect(await read()).toEqual([]);
 });
 
@@ -199,10 +205,10 @@ test.each([
   const { slack, source, read } = setup();
   await read();
   slack.say({ text: MENTION + ' rename' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(request, plan));
-  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
-  const decision = (await read())[0]!;
+  slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: '+1' }).add('UPERSON');
+  const decision = Option.getOrThrow(EffectArray.head(await read()));
   const receipt = await run(() => source.reply(decision, '🤖: - I renamed the tab.'));
   const before = slack.requests.length;
   Object.assign(slack.channel, change);
@@ -217,7 +223,7 @@ test('Slack checks membership between thread pages and before retrying a rate-li
   const { slack, source, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   slack.say({ thread_ts: root, text: 'One' });
   slack.say({ thread_ts: root, text: 'Two' });
   for (const rateLimited of [false, true]) {
@@ -241,12 +247,12 @@ test('only the author of the exact Slack request can approve, even with interven
   const { slack, source, read, restart } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   slack.say({ user: 'UOTHER', thread_ts: root, text: MENTION + ' Move the tab too.' });
-  const followup = (await read())[0]!;
+  const followup = Option.getOrThrow(EffectArray.head(await read()));
   expect(followup).toMatchObject({ kind: 'comment', text: '@clanker Move the tab too.' });
   await run(() => source.reply(request, plan));
-  const original = slack.messages.at(-1)!.ts;
+  const original = Option.getOrThrow(EffectArray.last(slack.messages)).ts;
   const likes = slack.reactors({ ts: original, name: '+1' });
   likes.add('UOTHER');
   slack.say({ user: 'UOTHER', thread_ts: root, text: 'clanker APPROVED' });
@@ -267,9 +273,9 @@ test.each([true, false])('a human rejection vetoes conflicting Slack reactions, 
   const { slack, source, read, restart } = setup();
   await read();
   slack.say({ text: MENTION + ' rename' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(request, plan));
-  const ts = slack.messages.at(-1)!.ts;
+  const ts = Option.getOrThrow(EffectArray.last(slack.messages)).ts;
   for (const name of approvalFirst ? ['+1', '-1'] : ['-1', '+1']) {
     slack.reactors({ ts, name }).add(name === '+1' ? 'UPERSON' : 'UOTHER');
   }
@@ -283,9 +289,9 @@ test('Slack withholds approval while it omits the identity behind an opposing re
   const { slack, source, read } = setup();
   await read();
   slack.say({ text: MENTION + ' rename' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(request, plan));
-  const ts = slack.messages.at(-1)!.ts;
+  const ts = Option.getOrThrow(EffectArray.last(slack.messages)).ts;
   slack.faults.push({
     on: (r) => r.url.includes('reactions.get') && new URL(r.url).searchParams.get('timestamp') === ts,
     does: { answer: () => Response.json({ ok: true, message: { reactions: [
@@ -300,9 +306,9 @@ test('a missing Slack account cannot be mistaken for a bot veto or cached as one
   const { slack, source, read } = setup();
   await read();
   slack.say({ text: MENTION + ' rename' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(request, plan));
-  const ts = slack.messages.at(-1)!.ts;
+  const ts = Option.getOrThrow(EffectArray.last(slack.messages)).ts;
   slack.reactors({ ts, name: '+1' }).add('UPERSON');
   slack.reactors({ ts, name: '-1' }).add('UUNKNOWN');
   slack.faults.push({ on: (r) => new URL(r.url).searchParams.get('user') === 'UUNKNOWN',
@@ -325,9 +331,9 @@ test.each(['reaction', 'clanker APPROVED'])('watching a Slack channel again neve
   const baseline = await run(() => first.newSince(Option.none()));
   const rootTs = slack.say({ text: MENTION + ' rename' });
   const old = await run(() => first.newSince(Option.some(baseline.cursor)));
-  await run(() => first.reply(old.events[0]!.event, plan));
+  await run(() => first.reply(Option.getOrThrow(EffectArray.head(old.events)).event, plan));
   Effect.runSync(changeSettings(settings, { action: 'unwatch', kind: 'slack', channel: CHANNEL }));
-  if (vote === 'reaction') slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  if (vote === 'reaction') slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: '+1' }).add('UPERSON');
   else slack.say({ thread_ts: rootTs, text: 'clanker APPROVED' });
   const again = watch();
   const restarted = await run(() => again.newSince(Option.some(old.cursor)));
@@ -335,7 +341,7 @@ test.each(['reaction', 'clanker APPROVED'])('watching a Slack channel again neve
   slack.say({ thread_ts: rootTs, text: MENTION + ' Propose it again' });
   const next = await run(() => again.newSince(Option.some(restarted.cursor)));
   expect(next.events.map((e) => e.event.text)).toEqual(['@clanker Propose it again']);
-  await run(() => again.reply(next.events[0]!.event, plan));
+  await run(() => again.reply(Option.getOrThrow(EffectArray.head(next.events)).event, plan));
   slack.say({ thread_ts: rootTs, text: 'clanker APPROVED' });
   const current = await run(() => again.newSince(Option.some(next.cursor)));
   expect(current.events.map((e) => e.event.kind)).toEqual(['plan approved']);
@@ -359,9 +365,9 @@ test.each([
   const { slack, source, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
-  const event = (await read())[0]!;
+  const event = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(event, plan));
-  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: '+1' }).add('UPERSON');
   slack.say({ thread_ts: root, text });
   expect((await read()).map((e) => ({ kind: e.kind, text: e.text }))).toEqual([{ kind, text: plan }]);
   expect(await read()).toEqual([]);
@@ -371,9 +377,9 @@ test.each(['yes', ':thumbsdown:', '👎🏽'])('an untagged %s reply is no verdi
   const { slack, source, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename' });
-  const event = (await read())[0]!;
+  const event = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(event, plan));
-  slack.reactors({ ts: slack.messages.at(-1)!.ts, name: '+1' }).add('UPERSON');
+  slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: '+1' }).add('UPERSON');
   slack.say({ thread_ts: root, text });
   expect((await read()).map((e) => ({ kind: e.kind, text: e.text }))).toEqual([{ kind: 'plan approved', text: plan }]);
   expect(await read()).toEqual([]);
@@ -383,12 +389,12 @@ test.each([{ name: '+1::skin-tone-4', kind: 'plan approved' }, { name: '-1', kin
   const { slack, source, read, restart } = setup();
   await read();
   slack.say({ text: MENTION + ' rename' });
-  const event = (await read())[0]!;
+  const event = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(event, plan));
-  slack.reactors({ ts: slack.messages.at(-1)!.ts, name }).add('UPERSON');
+  slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name }).add('UPERSON');
   const newest = plan + ' Again.';
   await run(() => source.reply(event, newest));
-  const reactors = slack.reactors({ ts: slack.messages.at(-1)!.ts, name });
+  const reactors = slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name });
   reactors.add('UROBOT').add('UAGENT');
   expect(await read()).toEqual([]);
   reactors.add('UPERSON');
@@ -400,13 +406,13 @@ test.each([{ name: '+1::skin-tone-4', kind: 'plan approved' }, { name: '-1', kin
 test('Slack reports a channel by name, and retries a failed thread read without dropping the mention', async () => {
   const { slack, source, read } = setup();
   const listing = await run(() => source.newSince(Option.none()));
-  const place = watchedPlace(afterRead({ kept: null, read: listing.watched[0]!, at: 1 }));
+  const place = watchedPlace(afterRead({ kept: NULL, read: Option.getOrThrow(EffectArray.head(listing.watched)), at: 1 }));
   expect(watchingLines({ state: 'watching', places: [place] }, () => 'now')).toEqual(['Slack #agents  read now  https://workspace.slack.com/archives/C123ABC']);
   await read();
   slack.say({ text: MENTION + ' retry' });
   slack.faults.push({ on: (r) => r.url.includes('conversations.replies'), does: { answer: () => Response.json({ ok: false, error: 'missing_scope' }) } });
   const denied = await run(() => source.newSince(Option.some(listing.cursor)));
-  expect(denied.watched[0]!.missing).toContain('user token history scope');
+  expect(Option.getOrThrow(EffectArray.head(denied.watched)).missing).toContain('user token history scope');
   expect(denied.cursor).toBe(listing.cursor);
   expect((await read()).map((e) => e.text)).toEqual(['@clanker retry']);
 });
@@ -441,21 +447,21 @@ test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('an
   if (given === '✅ on the first post') slack.reactors({ ts: root, name: 'white_check_mark' }).add('UPERSON');
   // The bot's own ✅ is no signal.
   slack.reactors({ ts: root, name: 'white_check_mark' }).add('UAGENT');
-  const event = (await read())[0]!;
+  const event = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(event, plan));
   // A COMPLETE needs no Done, and a pending plan holds none back.
   if (given === 'COMPLETE') slack.say({ text: 'Clanker COMPLETE', thread_ts: root, user: 'UOTHER' });
   if (given === '✅ on the Done') {
     expect((await list()).settles).toEqual([]);
     await run(() => source.reply(event, `🤖: - Done in https://github.com/example/project/commit/${'a'.repeat(40)}. I renamed the tab.`));
-    slack.reactors({ ts: slack.messages.at(-1)!.ts, name: 'white_check_mark' }).add('UOTHER');
+    slack.reactors({ ts: Option.getOrThrow(EffectArray.last(slack.messages)).ts, name: 'white_check_mark' }).add('UOTHER');
   }
   const { events, settles } = await list();
   expect(events).toEqual([]);
   expect(settles.map(({ said, discussion, conversation }) => ({ said, discussion, conversation }))).toEqual([
     { said: given === 'COMPLETE' ? 'clanker COMPLETE' : given, discussion: `TONE/${CHANNEL}/${root}`, conversation: `TONE/${CHANNEL}/${root}` },
   ]);
-  expect(await run(() => source.settle(settles[0]!))).toEqual(CAN_BE_DELETED);
+  expect(await run(() => source.settle(Option.getOrThrow(EffectArray.head(settles))))).toEqual(CAN_BE_DELETED);
   expect(slack.requests.some((r) => r.url.endsWith('/reactions.add') || r.url.endsWith('/chat.delete'))).toBe(false);
   // Given again on the next read, a signal is the same one. A follow-up still reaches the watch, which answers it itself.
   expect((await list()).settles.map((signal) => signal.key)).toEqual(settles.map((signal) => signal.key));
@@ -463,12 +469,12 @@ test.each(['✅ on the Done', '✅ on the first post', 'COMPLETE'] as const)('an
   expect((await read()).map((e) => e.text)).toEqual(['@clanker And the next tab?']);
 });
 
-const CAN_BE_DELETED = { settled: 'the thread can be deleted', resumeWith: expect.any(String), resumeAfterSeconds: 5 };
+const CAN_BE_DELETED = { settled: 'the thread can be deleted', resumeWith: expect.any(String), resumeAfterSeconds: Option.some(5) };
 const settle = (source: SlackChannelSource, signal: SettleSignal) => run(() => source.settle(signal));
 /** The signal as the workflow keeps it once its source has said how to go on. */
 const onward = async (source: SlackChannelSource, signal: SettleSignal): Promise<SettleSignal> => {
   const settled = await settle(source, signal);
-  if (!('settled' in settled) || settled.resumeWith === undefined) throw new Error('it does not go on: ' + JSON.stringify(settled));
+  if (!('settled' in settled) || !('resumeWith' in settled)) throw new Error('it does not go on: ' + JSON.stringify(settled));
   return { ...signal, ref: settled.resumeWith };
 };
 /** Each chat.delete so far: whose token made it, and of which message. */
@@ -480,16 +486,16 @@ const planned = async (asker = 'UPERSON') => {
   const { slack, source, list, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' rename', user: asker });
-  const event = (await read())[0]!;
+  const event = Option.getOrThrow(EffectArray.head(await read()));
   await run(() => source.reply(event, plan));
   /** The words that settle it and the signal read from them, with the notice the workflow then posts. */
   const complete = async () => {
     const command = slack.say({ text: 'clanker COMPLETE', thread_ts: root, user: asker });
-    const signal = (await list()).settles[0]!;
+    const signal = Option.getOrThrow(EffectArray.head((await list()).settles));
     await run(() => source.reply(signal, '🤖: ' + RESOLVING));
-    return { command, signal, notice: slack.messages.at(-1)!.ts };
+    return { command, signal, notice: Option.getOrThrow(EffectArray.last(slack.messages)).ts };
   };
-  return { slack, source, list, root, plan: slack.messages.at(-1)!.ts, complete };
+  return { slack, source, list, root, plan: Option.getOrThrow(EffectArray.last(slack.messages)).ts, complete };
 };
 
 test('a settled thread is deleted for good, five seconds after its notice: the bot’s messages with the bot token, everyone else’s with the user token, and the first message last', async () => {
@@ -500,7 +506,7 @@ test('a settled thread is deleted for good, five seconds after its notice: the b
   const { command, signal, notice } = await complete();
   expect(await settle(source, signal)).toEqual(CAN_BE_DELETED);
   const announced = await onward(source, signal);
-  expect(await settle(source, announced)).toEqual({ settled: 'deleting the thread', resumeWith: expect.any(String) });
+  expect(await settle(source, announced)).toEqual({ settled: 'deleting the thread', resumeWith: expect.any(String), resumeAfterSeconds: Option.none() });
   expect(await deletions(slack)).toEqual([]);
   const deleting = await onward(source, announced);
   expect(await settle(source, deleting)).toEqual({ settled: 'deleted the thread' });
@@ -534,10 +540,10 @@ test.each([
   const { slack, source, list, root } = await planned();
   const check = slack.reactors({ ts: root, name: 'white_check_mark' });
   check.add('UOTHER');
-  const signal = (await list()).settles[0]!;
+  const signal = Option.getOrThrow(EffectArray.head((await list()).settles));
   const announced = await onward(source, signal);
   if (change === 'someone posts') slack.say({ text: 'Wait', thread_ts: root });
-  if (change === 'a message is edited') slack.messages[0] = { ...slack.messages[0]!, text: MENTION + ' rename it, but not yet' };
+  if (change === 'a message is edited') slack.messages[0] = { ...Option.getOrThrow(EffectArray.head(slack.messages)), text: MENTION + ' rename it, but not yet' };
   if (change === 'the signal is taken back') check.clear();
   for (const stage of [signal, announced]) expect(await settle(source, stage)).toEqual({ open });
   expect(await deletions(slack)).toEqual([]);
@@ -595,7 +601,7 @@ test('a deletion the workspace’s own settings refuse names the message and the
   expect(await settle(source, deleting)).toEqual({ missing: {
     permission: `Slack’s permission for reader to delete the message ${link}`, grant: expect.stringContaining('Delete own messages'),
   } });
-  expect(slack.messages[0]!.ts).toBe(root);
+  expect(Option.getOrThrow(EffectArray.head(slack.messages)).ts).toBe(root);
   expect(slack.messages).toHaveLength(4);
 });
 
@@ -607,10 +613,11 @@ test('a thread people started and called the bot into later is theirs: it is mar
   slack.say({ text: 'clanker COMPLETE', thread_ts: root });
   const { settles, threads } = await list();
   // Nothing is left to do there, so it is never settled again.
-  expect(threads.map(({ discussion, closed }) => ({ discussion, closed }))).toEqual([{ discussion: settles[0]!.discussion, closed: true }]);
-  expect(await settle(source, settles[0]!)).toEqual({ settled: KEPT_OPEN });
+  const firstSettle = Option.getOrThrow(EffectArray.head(settles));
+  expect(threads.map(({ discussion, closed }) => ({ discussion, closed }))).toEqual([{ discussion: firstSettle.discussion, closed: true }]);
+  expect(await settle(source, firstSettle)).toEqual({ settled: KEPT_OPEN });
   // So is one whose signal was read before the watch deleted threads.
-  expect(await settle(source, beforeDeletion(settles[0]!))).toEqual({ settled: KEPT_OPEN });
+  expect(await settle(source, beforeDeletion(firstSettle))).toEqual({ settled: KEPT_OPEN });
   expect(await deletions(slack)).toEqual([]);
 });
 
@@ -647,10 +654,10 @@ test("the bot's own mention or the tag in any case starts explicit feedback, an 
   const { slack, source, read } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' FEEDBACK: link the failing run' });
-  const [explicit] = await read();
+  const explicit = Option.getOrThrow(EffectArray.head(await read()));
   expect(explicit).toMatchObject({ kind: 'comment', text: '@clanker FEEDBACK: link the failing run', explicitFeedback: 'link the failing run' });
-  expect(explicit!.pendingPlan).toBeUndefined();
-  await run(() => source.reply(explicit!, plan));
+  expect(Option.fromUndefinedOr(explicit.pendingPlan)).toEqual(Option.none());
+  await run(() => source.reply(explicit, plan));
   slack.say({ text: 'FEEDBACK: not tagged', thread_ts: root });
   slack.say({ text: '@CLANKER FEEDBACK: typed tag', thread_ts: root });
   const followups = await read();
@@ -687,17 +694,17 @@ test('Comment Watch and dashboard verify the same Slack installation, with no ex
   expect(fs.existsSync(defaults)).toBe(false);
   expect(await run(() => slackBotOf({ client, tokenFile: file, slack: { ...installation, appId: 'AOTHER' } })))
     .toMatchObject({ state: 'invalid' });
-  const source = (appId: string) => slackChannelKind.sources({
+  const source = (appId: string) => Option.getOrThrow(EffectArray.head(slackChannelKind.sources({
     deps: { client, home, signIn() { throw new Error('unexpected sign-in'); }, skillSync() { throw new Error('unexpected request to the Skill Sync service'); } },
     settings: {
       tag: 'clanker', slack: { ...installation, appId },
       sources: [{ kind: 'slack-channel', channel: CHANNEL }],
     },
-  })[0]!;
+  })));
   slack.requests.length = 0;
-  await expect(run(() => source('AOTHER').newSince(Option.none()))).rejects.toBeDefined();
+  await expect(run(() => source('AOTHER').newSince(Option.none(), NO_NEW_SINCE_OPTIONS))).rejects.toBeDefined();
   expect(slack.requests.some(r => r.url.includes('conversations.'))).toBe(false);
-  await run(() => source('AAPP').newSince(Option.none()));
+  await run(() => source('AAPP').newSince(Option.none(), NO_NEW_SINCE_OPTIONS));
   expect(slack.requests.some(r => r.url.includes('conversations.history'))).toBe(true);
 });
 
@@ -705,10 +712,10 @@ test('Slack displays a plan as a bold heading and native list and binds the exac
   const { slack, source, read, restart } = setup();
   await read();
   const root = slack.say({ text: MENTION + ' make two entries' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   const words = '🤖: **Plan**\n- I will look up the requests.\n- I will create two entries.\n- I will link both threads.\n- I will wait for approval.';
   await run(() => source.reply(request, words));
-  const sent = slack.messages.at(-1)!;
+  const sent = Option.getOrThrow(EffectArray.last(slack.messages));
   expect(structuredClone(sent.blocks)).toMatchObject([{
     type: 'rich_text', block_id: expect.stringMatching(new RegExp('^' + root + '/')),
     elements: [
@@ -721,7 +728,7 @@ test('Slack displays a plan as a bold heading and native list and binds the exac
   blocks[0].elements[0].elements.splice(0, 1, { type: 'emoji', name: 'robot_face', unicode: '1f916' }, { type: 'text', text: ': ' });
   slack.messages[slack.messages.length - 1] = { ...sent, blocks, text: ':robot_face:: Plan I will look up the requests. ...' };
   const resumed = restart();
-  expect((await run(() => resumed.thread(request))).at(-1)?.text).toBe(words);
+  expect(Option.map(EffectArray.last(await run(() => resumed.thread(request))), (p) => p.text)).toEqual(Option.some(words));
   slack.reactors({ ts: sent.ts, name: '+1' }).add('UPERSON');
   expect(await read()).toMatchObject([{ kind: 'plan approved', text: words }]);
   expect(await read()).toEqual([]);
@@ -731,15 +738,49 @@ test('ordinary Slack answers keep their first bullet, nested list and links with
   const { slack, source, read } = setup();
   await read();
   slack.say({ text: MENTION + ' report' });
-  const request = (await read())[0]!;
+  const request = Option.getOrThrow(EffectArray.head(await read()));
   const words = '🤖: - Results\n  - See [the diff](https://example.org/diff).\n- I checked https://example.org/issue.';
   await run(() => source.reply(request, words));
-  const sent = slack.messages.at(-1)!;
+  const sent = Option.getOrThrow(EffectArray.last(slack.messages));
   expect(structuredClone(sent.blocks)).toMatchObject([{ type: 'rich_text', elements: [
     { type: 'rich_text_section', elements: [{ text: '🤖:' }] },
     { type: 'rich_text_list', indent: 0 }, { type: 'rich_text_list', indent: 1 }, { type: 'rich_text_list', indent: 0 },
   ] }]);
-  expect((await run(() => source.thread(request))).at(-1)?.text).toBe(words);
+  expect(Option.map(EffectArray.last(await run(() => source.thread(request))), (p) => p.text)).toEqual(Option.some(words));
   slack.reactors({ ts: sent.ts, name: '+1' }).add('UPERSON');
   expect(await read()).toEqual([]);
+});
+
+test('Slack link parsing, message helpers, and kind rendering handle absent and edge-case fields', () => {
+  expect(slackChannelOfLink('  https://slack.com/app_redirect?channel=C123ABC  ')).toEqual(Option.some('C123ABC'));
+  expect(slackChannelOfLink('https://slack.com/app_redirect')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://slack.com/app_redirect?channel=D123')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://workspace.slack.com:8443/archives/C123ABC')).toEqual(Option.none());
+  expect(slackChannelOfLink('https://user@workspace.slack.com/archives/C123ABC')).toEqual(Option.none());
+
+  expect(emojiOf('+1::skin-tone-4')).toBe('👍');
+  expect(emojiOf('thumbsdown::skin-tone-2')).toBe('👎');
+  expect(emojiOf('eyes')).toBe('');
+
+  expect(humanMessage({ ts: '1.0', user: 'U1', text: 'hello' })).toBe(true);
+  expect(humanMessage({ ts: '1.0', user: 'USLACKBOT', text: 'hello' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', bot_id: 'B1', text: 'hello' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', subtype: 'channel_join', text: 'joined' })).toBe(false);
+  expect(humanMessage({ ts: '1.0', user: 'U1', subtype: 'file_share', text: 'shared' })).toBe(true);
+  expect(humanMessage({ ts: '1.0', user: 'U1' })).toBe(false);
+
+  expect(planRequest({ ts: '2.0', edited: { ts: '2.1' } }, {})).toEqual(Option.none());
+  expect(requestPredatesPlan({ ts: '1.0' }, { ts: '2.0' })).toBe(true);
+  expect(requestPredatesPlan({ ts: '1.0', edited: { ts: '1.5' } }, { ts: '2.0' })).toBe(true);
+  expect(requestPredatesPlan({ ts: '1.0', edited: { ts: '2.5' } }, { ts: '2.0' })).toBe(false);
+  expect(requestPredatesPlan({ ts: '1.0', edited: NULL }, { ts: '2.0' })).toBe(false);
+
+  const unnamed = watchedPlace(afterRead({
+    kept: NULL,
+    read: { id: CHANNEL, kind: 'slack-channel', name: NULL, missing: NULL, link: 'https://slack.com/app_redirect?channel=' + CHANNEL, entries: [] },
+    at: 1,
+  }));
+  expect(watchingLines({ state: 'watching', places: [unnamed] }, () => 'now')).toEqual([
+    'Slack channel ' + CHANNEL + '  read now  https://slack.com/app_redirect?channel=' + CHANNEL,
+  ]);
 });

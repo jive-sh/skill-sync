@@ -1,5 +1,5 @@
 /** THE IMAGES OF A POST as the Slack and Discord clients take them: the files, how a service stores one, and where each stands in the text. */
-import { Schema, type Effect } from 'effect';
+import { Schema, type Effect, type Option } from 'effect';
 import type { SourceFailure } from './service-failures';
 
 export const ImagePlacement = Schema.Struct({ path: Schema.String, alt: Schema.String, after: Schema.Finite });
@@ -19,7 +19,7 @@ export interface UploadedImage extends ReplyImage {
 
 /** `E` is the caller's own failure to save. */
 export interface ImageReceipt<E> {
-  readonly previous: string | null;
+  readonly previous: Option.Option<string>;
   /** Save the provider's id before a subsequent operation can fail. Never store signed URLs. */
   save(remote: string): Effect.fn.Return<void, E>;
 }
@@ -28,7 +28,7 @@ export interface ImageProvider {
   upload<E>(image: ReplyImage, receipt: ImageReceipt<E>): Effect.fn.Return<string, SourceFailure | E>;
   verify(image: UploadedImage): Effect.fn.Return<void, SourceFailure>;
   /** A textual reference at the image's position. Native messages use the file instead. */
-  reference?(image: UploadedImage): string;
+  readonly reference: Option.Option<(image: UploadedImage) => string>;
 }
 
 /** Reinsert files after prefixing and checking the words. Neither the style judge nor readers see local paths. */

@@ -34,6 +34,8 @@ interface Account {
   readonly transport?: Pick<oauth.TokenEndpointRequestOptions, typeof oauth.customFetch>;
 }
 const grantFile = ({ home, account }: Account) => path.join(home, '.jive', 'comment-watch-google-' + encodeURIComponent(account.toLowerCase()) + '.json');
+const emptyBody = Option.getOrNull(Option.none<string>());
+const isNonEmpty = (value: string): boolean => value.length > 0;
 const expired = (reason: string) => new SignInExpired({ service: 'Google Docs', reason, plain: reason + '. Run skill-sync google-login to sign in again.' });
 const retry = (reason: string) => new ServiceUnavailable({ service: 'Google Docs', reason, plain: reason + '. The watch will retry.' });
 
@@ -104,11 +106,11 @@ function* authorize(input: Login, client: oauth.Client, challenge: string, nonce
       fetch(request, listener) {
         const url = new URL(request.url);
         if (request.method !== 'GET' || url.origin !== listener.url.origin || url.pathname !== '/' ||
-          url.searchParams.getAll('state').length !== 1 || url.searchParams.get('state') !== state) return new Response(null, { status: 400 });
+          url.searchParams.getAll('state').length !== 1 || !Option.contains(Option.fromNullOr(url.searchParams.get('state')), state)) return new Response(emptyBody, { status: 400 });
         const headers = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' };
         try {
           const params = oauth.validateAuthResponse(google, client, url, state);
-          if (params.getAll('code').length !== 1 || !params.get('code')) throw failed('Missing code');
+          if (params.getAll('code').length !== 1 || !Option.exists(Option.fromNullOr(params.get('code')), isNonEmpty)) throw failed('Missing code');
           Deferred.doneUnsafe(callback, Effect.succeed(params));
           return new Response('Google responded. You can close this tab and check the result in skill-sync.', { headers });
         } catch {
@@ -151,15 +153,24 @@ export function* googleLogin(input: Login): Effect.fn.Return<void, GoogleLoginFa
       .then(response => oauth.processAuthorizationCodeResponse(google, client, response, { expectedNonce: nonce, requireIdToken: true })),
     catch: () => failed('Google could not confirm the sign-in. Check the desktop client and try again.'),
   });
-  const claims = oauth.getValidatedIdTokenClaims(tokens);
+  const maybeClaims = Option.fromUndefinedOr(oauth.getValidatedIdTokenClaims(tokens));
   const account = input.account.toLowerCase();
-  if (!claims?.sub || claims['email_verified'] !== true || typeof claims['email'] !== 'string' || claims['email'].toLowerCase() !== account) {
+  const maybeSub = Option.filter(
+    Option.flatMap(maybeClaims, (claims) =>
+      claims['email_verified'] === true && typeof claims['email'] === 'string' && claims['email'].toLowerCase() === account
+        ? Option.fromUndefinedOr(claims.sub)
+        : Option.none(),
+    ),
+    isNonEmpty,
+  );
+  if (Option.isNone(maybeSub)) {
     return yield* failed('Google did not confirm the requested account. Sign in with its primary email address.');
   }
-  const refresh_token = tokens.refresh_token;
-  if (!refresh_token || !tokens.scope || !granted(tokens.scope)) return yield* failed('Google did not grant the requested offline Docs and Drive access.');
-  if (Option.isSome(previous) && previous.value.sub !== claims.sub) return yield* failed('The Google identity differs from the saved account.');
-  yield* Effect.mapError(Effect.gen(() => saveGrant(input, { ...client, account, sub: claims.sub, refresh_token }, Option.none())), asLoginError);
+  const maybeRefreshToken = Option.filter(Option.fromUndefinedOr(tokens.refresh_token), isNonEmpty);
+  const hasGrantedScope = Option.exists(Option.fromUndefinedOr(tokens.scope), (scope) => isNonEmpty(scope) && granted(scope));
+  if (Option.isNone(maybeRefreshToken) || !hasGrantedScope) return yield* failed('Google did not grant the requested offline Docs and Drive access.');
+  if (Option.isSome(previous) && previous.value.sub !== maybeSub.value) return yield* failed('The Google identity differs from the saved account.');
+  yield* Effect.mapError(Effect.gen(() => saveGrant(input, { ...client, account, sub: maybeSub.value, refresh_token: maybeRefreshToken.value }, Option.none())), asLoginError);
 }
 
 /** Access tokens stay in memory. A 401 bypasses the cache and rereads the grant, including any intervening login. */
@@ -178,14 +189,20 @@ export class GoogleOAuth implements ISignIn {
       catch: cause => cause instanceof oauth.ResponseBodyError && cause.error === 'invalid_grant'
         ? expired('Google revoked or expired this sign-in') : retry('Could not refresh Google Docs access'),
     });
-    const claims = oauth.getValidatedIdTokenClaims(tokens);
-    if ((claims && claims.sub !== grant.sub) || (tokens.scope !== undefined && !granted(tokens.scope))) {
+    const maybeClaims = Option.fromUndefinedOr(oauth.getValidatedIdTokenClaims(tokens));
+    const maybeScope = Option.fromUndefinedOr(tokens.scope);
+    if (Option.exists(maybeClaims, (claims) => claims.sub !== grant.sub) || Option.exists(maybeScope, (scope) => !granted(scope))) {
       return yield* expired('The Google account or its permissions changed');
     }
-    if (tokens.refresh_token && tokens.refresh_token !== grant.refresh_token) {
-      yield* saveGrant(this.input, { ...grant, refresh_token: tokens.refresh_token }, Option.some(grant));
+    const maybeRotated = Option.filter(
+      Option.fromUndefinedOr(tokens.refresh_token),
+      (refreshToken) => isNonEmpty(refreshToken) && refreshToken !== grant.refresh_token,
+    );
+    if (Option.isSome(maybeRotated)) {
+      yield* saveGrant(this.input, { ...grant, refresh_token: maybeRotated.value }, Option.some(grant));
     }
-    this.cached = Option.some({ token: tokens.access_token, until: Date.now() + ((tokens.expires_in ?? 0) - 60) * 1000 });
+    const expiresIn = Option.getOrElse(Option.fromUndefinedOr(tokens.expires_in), () => 0);
+    this.cached = Option.some({ token: tokens.access_token, until: Date.now() + (expiresIn - 60) * 1000 });
     return tokens.access_token;
   }
 }

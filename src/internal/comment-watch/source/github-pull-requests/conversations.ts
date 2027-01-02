@@ -11,13 +11,13 @@
  * comment the agent answers, found by following each agent post's opening link back to it, with the agent's posts that answer
  * it and each `clanker COMPLETE` that follows one of them.
  */
-import { Option } from 'effect';
+import { Array as EffectArray, Option } from 'effect';
 import { created } from '../../notice';
 import { keyOf } from '../../key';
 import { acknowledgementLine, commandOf, isAgents, isOrder, isPlan, openingOf } from '../../protocol';
 import { latestDone, settleSignals } from '../../settlement';
 import { approvals, readConversation, VERDICT_KIND, type Reading, type Said, verdictOfEmoji } from '../../verdicts';
-import { feedbackFields, type SettleSignal, type SourceEvent, type ThreadPost, type ThreadSnapshot } from '../interface';
+import { feedbackFields, THREAD_POST_DEFAULTS, type SettleSignal, type SourceEvent, type ThreadPost, type ThreadSnapshot } from '../interface';
 import type { IssueComment, PullRequest, Review, ReviewComment } from './queries';
 
 /** Where an event is, as its replies and reactions are addressed. */
@@ -32,6 +32,20 @@ export interface PullRef {
 const EMOJI: Readonly<Record<string, string>> = { THUMBS_UP: '👍', THUMBS_DOWN: '👎' };
 /** 🎉, which settles a discussion on GitHub, whose reactions have no ✅. */
 const SETTLES = 'HOORAY';
+
+interface ReactionGroup {
+  readonly content: string;
+  readonly viewerHasReacted: boolean;
+}
+const EMPTY_GROUPS: ReadonlyArray<ReactionGroup> = [];
+const noneString = Option.getOrNull(Option.none<string>());
+
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+const emojiOf = (content: string): Option.Option<string> => Option.fromUndefinedOr(EMOJI[content]);
+const authorLogin = (author: { readonly login: string } | null): Option.Option<string> =>
+  Option.map(Option.fromNullOr(author), (a) => a.login);
+const reactionGroupsOf = (groups: IssueComment['reactionGroups']): ReadonlyArray<ReactionGroup> =>
+  Option.getOrElse(Option.fromNullOr(groups), () => EMPTY_GROUPS);
 
 export interface Conversations {
   /** Each event, with the conversation it is in: a pull request's own, or one of its review threads. */
@@ -60,9 +74,9 @@ interface Entry {
   readonly url: string;
   readonly body: string;
   readonly time: string;
-  readonly createdAt?: string | undefined;
-  readonly author: IssueComment['author'];
-  readonly groups: IssueComment['reactionGroups'];
+  readonly createdAt: Option.Option<string>;
+  readonly author: Option.Option<string>;
+  readonly groups: ReadonlyArray<ReactionGroup>;
   readonly reactions: IssueComment['reactions']['nodes'];
 }
 
@@ -78,62 +92,85 @@ export const readConversations = (input: {
   const settling: string[] = [];
   const eyes: Array<Conversations['eyes'][number]> = [];
   const openPlans: string[] = [];
-  const isMe = (author: { readonly login: string } | null) => author?.login.toLowerCase() === input.me.toLowerCase();
+  const isMe = (author: Option.Option<string>) =>
+    Option.exists(author, (login) => login.toLowerCase() === input.me.toLowerCase());
 
   for (const { pull, since } of input.pulls) {
     const repository = pull.repository.nameWithOwner;
-    const reviews = pull.reviews.nodes.filter((r): r is Review & { readonly submittedAt: string } => r.submittedAt !== null);
+    const reviews = pull.reviews.nodes.flatMap((r) => Option.toArray(
+      Option.map(Option.fromNullOr(r.submittedAt), (submittedAt) => ({ ...r, submittedAt })),
+    ));
     const lines = reviews.flatMap((r) => r.comments.nodes);
-    const rootOf = (c: ReviewComment) => String(c.replyTo?.fullDatabaseId ?? c.fullDatabaseId);
+    const rootOf = (c: ReviewComment) =>
+      String(Option.match(Option.fromNullOr(c.replyTo), { onNone: () => c.fullDatabaseId, onSome: (reply) => reply.fullDatabaseId }));
     /** Each review thread by its first comment. */
     const reviewThreads = new Map(pull.reviewThreads.nodes.flatMap((t) => t.comments.nodes.map((c) => [String(c.fullDatabaseId), t] as const)));
-    const common = { target: { kind: 'pull request' as const, url: pull.url }, title: pull.title, conversation: null };
-    const refOf = (thread: string | null) => JSON.stringify({ repository, pull: pull.number, thread } satisfies PullRef);
+    const common = { target: { kind: 'pull request' as const, url: pull.url }, title: pull.title, conversation: Option.getOrNull(Option.none()) };
+    const refOf = (thread: Option.Option<string>) => JSON.stringify({ repository, pull: pull.number, thread: Option.getOrNull(thread) } satisfies PullRef);
     /** The account's own verdict reactions on a post since the pull request was first watched. */
-    const verdictReactions = (e: Entry) => e.reactions.filter((r) => isMe(r.user) && EMOJI[r.content] !== undefined && at(r.createdAt) >= at(since));
+    const verdictReactions = (e: Entry) => e.reactions.flatMap((r) => Option.toArray(
+      isMe(authorLogin(r.user)) && at(r.createdAt) >= at(since)
+        ? Option.map(emojiOf(r.content), (emoji) => ({ reaction: r, emoji }))
+        : Option.none(),
+    ));
 
-    const read = (conversation: { readonly entries: ReadonlyArray<Entry>; readonly thread: string | null; readonly where: (e: Entry) => string | null }) => {
+    const read = (conversation: { readonly entries: ReadonlyArray<Entry>; readonly thread: Option.Option<string>; readonly where: (e: Entry) => Option.Option<string> }) => {
       const { entries, thread, where } = conversation;
-      const name = `${repository}#${pull.number}${thread === null ? '' : `/${thread}`}`;
+      const name = `${repository}#${pull.number}${Option.match(thread, { onNone: () => '', onSome: (t) => `/${t}` })}`;
       // GitHub threads line comments alone: a reply to any other is a comment of its own that links what it answers.
-      const opening = (e: Entry) => (thread === null ? e.url : null);
+      const opening = (e: Entry): Option.Option<string> => (Option.isNone(thread) ? Option.some(e.url) : Option.none());
       const said: ReadonlyArray<Said<Entry>> = entries.map((e) => ({
         post: e, text: e.body, role: isMe(e.author) && isAgents(e.body) ? 'agent' : isOrder({ text: e.body, tag: input.tag }) ? 'order' : 'other',
-        reactions: verdictReactions(e).map((r) => ({ emoji: EMOJI[r.content]!, byBot: false })),
+        reactions: verdictReactions(e).map(({ emoji }) => ({ emoji, byBot: false })),
       }));
       const readings = readConversation({ posts: said, tag: input.tag });
       const approved = new Map(approvals(readings).map((r) => [r.plan, keyOf({ of: 'github', id: eventOf(r) })] as const));
-      const threadPost = (e: Entry): ThreadPost => {
-        const approvalKey = approved.get(e);
-        return { post: e.post, author: e.author?.login ?? 'a deleted account', text: e.body, url: e.url, mine: isMe(e.author), ...(approvalKey === undefined ? {} : { approvalKey }) };
-      };
-      const reviewThread = thread === null ? undefined : reviewThreads.get(thread);
+      const threadPost = (e: Entry): ThreadPost => ({
+        ...THREAD_POST_DEFAULTS,
+        post: e.post,
+        author: Option.getOrElse(e.author, () => 'a deleted account'),
+        text: e.body,
+        url: e.url,
+        mine: isMe(e.author),
+        approvalKey: mapGet(approved, e),
+      });
+      const maybeReviewThread = Option.flatMap(thread, (t) => mapGet(reviewThreads, t));
       for (const { original, posts } of discussionsOf({ said, thread, readings, isMe, tag: input.tag })) {
         const maybeDone = Option.filter(latestDone(posts), (done) => done !== original);
-        const discussion = thread === null ? `${name}/${original.id}` : name;
+        const discussion = Option.isNone(thread) ? `${name}/${original.id}` : name;
         // GitHub resolves a review thread alone: a comment in the pull request's own conversation can't be closed.
-        if (thread === null || reviewThread !== undefined) {
-          threads.push({ discussion, conversation: name, ref: refOf(thread), posts: posts.map((p) => threadPost(p.post)), closed: reviewThread?.isResolved ?? true });
+        if (Option.isNone(thread) || Option.isSome(maybeReviewThread)) {
+          threads.push({
+            discussion,
+            conversation: name,
+            ref: refOf(thread),
+            posts: posts.map((p) => threadPost(p.post)),
+            closed: Option.match(maybeReviewThread, { onNone: () => true, onSome: (rt) => rt.isResolved }),
+          });
         }
         settles.push(...settleSignals({
           facts: {
             posts, tag: input.tag, original, checks: Option.some({ emoji: '🎉', original: hoorays(original), done: Option.match(maybeDone, { onNone: () => [], onSome: hoorays }) }),
-            resolved: reviewThread?.isResolved === true,
+            resolved: Option.exists(maybeReviewThread, (rt) => rt.isResolved),
           },
           source: 'github', discussion, conversation: name, ref: refOf(thread),
           target: common.target, url: original.url, idOf: (e) => e.id,
         }));
         settling.push(...[original, ...Option.toArray(maybeDone)].filter((e) => e.kind !== 'review').map((e) => e.id));
-        if (reviewThread !== undefined) settling.push(reviewThread.id);
+        if (Option.isSome(maybeReviewThread)) settling.push(maybeReviewThread.value.id);
       }
       for (const reading of readings) {
         if (reading.kind === 'reaction verdict') {
           const { plan, verdict } = reading;
           const id = eventOf(reading);
-          const given = verdictReactions(plan).filter((r) => verdictOfEmoji(EMOJI[r.content]!) === verdict).map((r) => at(r.createdAt));
+          const given = verdictReactions(plan)
+            .filter(({ emoji }) => Option.contains(Option.fromNullOr(verdictOfEmoji(emoji)), verdict))
+            .map(({ reaction }) => at(reaction.createdAt));
           events.push({ conversation: name, at: Math.max(...given), event: {
-            ...common, key: keyOf({ of: 'github', id }), kind: VERDICT_KIND[verdict], post: `verdict:${id}`, ref: refOf(thread), url: plan.url, text: plan.body, where: where(plan),
-            opening: opening(plan), acknowledgementLine: verdict === 'approved' ? acknowledgementLine(id) : null,
+            ...common, key: keyOf({ of: 'github', id }), kind: VERDICT_KIND[verdict], post: `verdict:${id}`, ref: refOf(thread), url: plan.url, text: plan.body,
+            where: Option.getOrNull(where(plan)),
+            opening: Option.getOrNull(opening(plan)),
+            acknowledgementLine: Option.getOrNull(verdict === 'approved' ? Option.some(acknowledgementLine(id)) : Option.none()),
           } });
           continue;
         }
@@ -141,36 +178,41 @@ export const readConversations = (input: {
         if (at(post.time) < at(since)) continue;
         if (reading.kind === 'reply verdict') {
           events.push({ conversation: name, at: at(post.time), event: {
-            ...common, key: keyOf({ of: 'github', id: eventOf(reading) }), kind: VERDICT_KIND[reading.verdict], post: post.post, ref: refOf(thread), url: post.url, text: reading.plan.body, where: where(post),
-            opening: opening(post), acknowledgementLine: reading.verdict === 'approved' ? acknowledgementLine(post.id) : null,
+            ...common, key: keyOf({ of: 'github', id: eventOf(reading) }), kind: VERDICT_KIND[reading.verdict], post: post.post, ref: refOf(thread), url: post.url, text: reading.plan.body,
+            where: Option.getOrNull(where(post)),
+            opening: Option.getOrNull(opening(post)),
+            acknowledgementLine: Option.getOrNull(reading.verdict === 'approved' ? Option.some(acknowledgementLine(post.id)) : Option.none()),
           } });
           continue;
         }
         events.push({ conversation: name, at: at(post.time), event: {
-          ...common, key: keyOf({ of: 'github', id: eventOf(reading) }), kind: post.kind, post: post.post, ref: refOf(thread), url: post.url, text: post.body, where: where(post),
-          opening: opening(post), acknowledgementLine: null,
+          ...common, key: keyOf({ of: 'github', id: eventOf(reading) }), kind: post.kind, post: post.post, ref: refOf(thread), url: post.url, text: post.body,
+          where: Option.getOrNull(where(post)),
+          opening: Option.getOrNull(opening(post)),
+          acknowledgementLine: noneString,
           ...feedbackFields({ words: post.body, tag: input.tag, pendingPlan: Option.map(reading.pendingPlan, (plan) => plan.body) }),
         } });
-        eyes.push({ subject: post.id, messageAt: created(post.kind === 'review' ? post.createdAt : post.time), key: keyOf({ of: 'github', id: eventOf(reading) }), shown: (post.groups ?? []).some((g) => g.content === 'EYES' && g.viewerHasReacted) });
+        const messageTime = post.kind === 'review' ? Option.getOrUndefined(post.createdAt) : post.time;
+        eyes.push({ subject: post.id, messageAt: created(messageTime), key: keyOf({ of: 'github', id: eventOf(reading) }), shown: post.groups.some((g) => g.content === 'EYES' && g.viewerHasReacted) });
       }
       // Every plan of the account's without a verdict of its own yet is read again each poll, for one given later.
       for (const e of entries) {
-        if (isMe(e.author) && isPlan(e.body) && !e.reactions.some((r) => isMe(r.user) && EMOJI[r.content] !== undefined) && at(e.time) >= at(since)) openPlans.push(e.id);
+        if (isMe(e.author) && isPlan(e.body) && !e.reactions.some((r) => isMe(authorLogin(r.user)) && Option.isSome(emojiOf(r.content))) && at(e.time) >= at(since)) openPlans.push(e.id);
       }
     };
 
-    const comment = (c: IssueComment): Entry => ({ kind: 'comment', id: c.id, post: `conversation:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, reactions: c.reactions.nodes });
-    const review = (r: Review & { readonly submittedAt: string }): Entry => ({ kind: 'review', id: r.id, post: `review:${r.id}`, url: r.url, body: r.body, time: r.submittedAt, createdAt: r.createdAt, author: r.author, groups: r.reactionGroups, reactions: [] });
-    const line = (c: ReviewComment): Entry => ({ kind: 'line comment', id: c.id, post: `line:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, author: c.author, groups: c.reactionGroups, reactions: c.reactions.nodes });
+    const comment = (c: IssueComment): Entry => ({ kind: 'comment', id: c.id, post: `conversation:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, createdAt: Option.none(), author: authorLogin(c.author), groups: reactionGroupsOf(c.reactionGroups), reactions: c.reactions.nodes });
+    const review = (r: Review & { readonly submittedAt: string }): Entry => ({ kind: 'review', id: r.id, post: `review:${r.id}`, url: r.url, body: r.body, time: r.submittedAt, createdAt: Option.fromUndefinedOr(r.createdAt), author: authorLogin(r.author), groups: reactionGroupsOf(r.reactionGroups), reactions: [] });
+    const line = (c: ReviewComment): Entry => ({ kind: 'line comment', id: c.id, post: `line:${c.fullDatabaseId}`, url: c.url, body: c.body, time: c.createdAt, createdAt: Option.none(), author: authorLogin(c.author), groups: reactionGroupsOf(c.reactionGroups), reactions: c.reactions.nodes });
     const byTime = (a: Entry, b: Entry) => at(a.time) - at(b.time);
 
-    read({ entries: [...pull.comments.nodes.map(comment), ...reviews.map(review)].sort(byTime), thread: null, where: () => null });
+    read({ entries: [...pull.comments.nodes.map(comment), ...reviews.map(review)].sort(byTime), thread: Option.none(), where: () => Option.none() });
     const whereOf = new Map(lines.map((c) => {
-      const number = c.line ?? c.originalLine;
-      return [c.id, `${c.path}${number === null ? '' : ` line ${number}`}`] as const;
+      const maybeNumber = Option.orElse(Option.fromNullOr(c.line), () => Option.fromNullOr(c.originalLine));
+      return [c.id, `${c.path}${Option.match(maybeNumber, { onNone: () => '', onSome: (number) => ` line ${number}` })}`] as const;
     }));
     for (const root of new Set(lines.map(rootOf))) {
-      read({ entries: lines.filter((c) => rootOf(c) === root).map(line).sort(byTime), thread: root, where: (e) => whereOf.get(e.id) ?? null });
+      read({ entries: lines.filter((c) => rootOf(c) === root).map(line).sort(byTime), thread: Option.some(root), where: (e) => mapGet(whereOf, e.id) });
     }
   }
   return { events: events.sort((a, b) => a.at - b.at).map(({ event, conversation }) => ({ event, conversation })), settles, threads, settling, eyes, openPlans };
@@ -180,7 +222,10 @@ export const readConversations = (input: {
 const eventOf = (reading: Reading<Entry>): string => (reading.kind === 'reaction verdict' ? `${reading.plan.id}/${reading.verdict}` : reading.post.id);
 
 /** Who left a 🎉 on a post, by login, or by the reaction where its account is deleted. */
-const hoorays = (e: Entry): ReadonlyArray<string> => e.reactions.filter((r) => r.content === SETTLES).map((r) => r.user?.login.toLowerCase() ?? r.id);
+const hoorays = (e: Entry): ReadonlyArray<string> =>
+  e.reactions
+    .filter((r) => r.content === SETTLES)
+    .map((r) => Option.match(authorLogin(r.user), { onNone: () => r.id, onSome: (login) => login.toLowerCase() }));
 
 /**
  * The discussions of a conversation, each with the post that started it and its posts, oldest first. A review thread is one.
@@ -189,20 +234,23 @@ const hoorays = (e: Entry): ReadonlyArray<string> => e.reactions.filter((r) => r
  * in it. Pure.
  */
 const discussionsOf = (input: {
-  readonly said: ReadonlyArray<Said<Entry>>; readonly thread: string | null; readonly readings: ReadonlyArray<Reading<Entry>>;
+  readonly said: ReadonlyArray<Said<Entry>>; readonly thread: Option.Option<string>; readonly readings: ReadonlyArray<Reading<Entry>>;
   readonly isMe: (author: Entry['author']) => boolean; readonly tag: string;
 }): ReadonlyArray<{ readonly original: Entry; readonly posts: ReadonlyArray<Said<Entry>> }> => {
   const { said, thread, readings, isMe, tag } = input;
-  if (said.length === 0) return [];
-  if (thread !== null) return [{ original: said[0]!.post, posts: said }];
+  const maybeFirst = EffectArray.head(said);
+  if (Option.isNone(maybeFirst)) return [];
+  if (Option.isSome(thread)) return [{ original: maybeFirst.value.post, posts: said }];
   const entries = said.map((s) => s.post);
   const discussions = new Map<Entry, Array<Said<Entry>>>();
-  let lastAgents: Entry | undefined;
+  let maybeLastAgents: Option.Option<Entry> = Option.none();
   for (const s of said) {
-    const complete = s.role !== 'agent' && commandOf({ text: s.text, tag }) === 'COMPLETE';
-    const original = firstOf({ from: complete && lastAgents !== undefined ? lastAgents : s.post, entries, readings, isMe });
-    discussions.set(original, [...discussions.get(original) ?? [], s]);
-    if (s.role === 'agent') lastAgents = s.post;
+    const complete = s.role !== 'agent' && Option.contains(Option.fromNullOr(commandOf({ text: s.text, tag })), 'COMPLETE');
+    const from = complete ? Option.getOrElse(maybeLastAgents, () => s.post) : s.post;
+    const original = firstOf({ from, entries, readings, isMe });
+    const existing = Option.getOrElse(mapGet(discussions, original), (): ReadonlyArray<Said<Entry>> => []);
+    discussions.set(original, [...existing, s]);
+    if (s.role === 'agent') maybeLastAgents = Option.some(s.post);
   }
   return [...discussions].filter(([original, posts]) => posts.some((p) => p.role === 'agent' || (p.post === original && p.role === 'order')))
     .map(([original, posts]) => ({ original, posts }));
@@ -221,20 +269,30 @@ const firstOf = (input: {
   const seen = new Set<Entry>();
   for (let post = input.from; ;) {
     seen.add(post);
-    const next = input.isMe(post.author) && isAgents(post.body) ? byUrl.get(openingOf(post.body) ?? '') : planOf.get(post);
-    if (next === undefined || seen.has(next)) return post;
-    post = next;
+    const maybeNext = input.isMe(post.author) && isAgents(post.body)
+      ? Option.flatMap(Option.fromNullOr(openingOf(post.body)), (url) => mapGet(byUrl, url))
+      : mapGet(planOf, post);
+    if (Option.isNone(maybeNext) || seen.has(maybeNext.value)) return post;
+    post = maybeNext.value;
   }
 };
 
 /** The same pull request with what is newly known of one of its posts or review threads. */
-export const updated = (pull: PullRequest, id: string, known: { readonly reactions?: IssueComment['reactions'] | undefined; readonly isResolved?: boolean | undefined; readonly eyes?: boolean }): PullRequest => {
-  const groups = (g: IssueComment['reactionGroups']) => (known.eyes === undefined ? g : [...(g ?? []).filter((x) => x.content !== 'EYES'), { content: 'EYES', viewerHasReacted: known.eyes }]);
-  const post = <P extends IssueComment | ReviewComment>(c: P): P => (c.id !== id ? c : { ...c, reactions: known.reactions ?? c.reactions, reactionGroups: groups(c.reactionGroups) });
+export const updated = (pull: PullRequest, id: string, known: { readonly reactions?: IssueComment['reactions']; readonly isResolved?: boolean; readonly eyes?: boolean }): PullRequest => {
+  const maybeEyes = Option.fromUndefinedOr(known.eyes);
+  const maybeReactions = Option.fromUndefinedOr(known.reactions);
+  const maybeResolved = Option.fromUndefinedOr(known.isResolved);
+  const groups = (g: IssueComment['reactionGroups']): IssueComment['reactionGroups'] =>
+    Option.match(maybeEyes, {
+      onNone: () => g,
+      onSome: (eyes) => [...reactionGroupsOf(g).filter((x) => x.content !== 'EYES'), { content: 'EYES', viewerHasReacted: eyes }],
+    });
+  const post = <P extends IssueComment | ReviewComment>(c: P): P =>
+    (c.id !== id ? c : { ...c, reactions: Option.getOrElse(maybeReactions, () => c.reactions), reactionGroups: groups(c.reactionGroups) });
   return {
     ...pull,
     comments: { ...pull.comments, nodes: pull.comments.nodes.map(post) },
     reviews: { ...pull.reviews, nodes: pull.reviews.nodes.map((r) => ({ ...r, reactionGroups: r.id === id ? groups(r.reactionGroups) : r.reactionGroups, comments: { ...r.comments, nodes: r.comments.nodes.map(post) } })) },
-    reviewThreads: { ...pull.reviewThreads, nodes: pull.reviewThreads.nodes.map((t) => (t.id !== id ? t : { ...t, isResolved: known.isResolved ?? t.isResolved })) },
+    reviewThreads: { ...pull.reviewThreads, nodes: pull.reviewThreads.nodes.map((t) => (t.id !== id ? t : { ...t, isResolved: Option.getOrElse(maybeResolved, () => t.isResolved) })) },
   };
 };

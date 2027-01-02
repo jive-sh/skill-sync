@@ -15,7 +15,13 @@ export const conversationKey = (source: string, event: Pick<SourceEvent, 'target
   const of = JSON.stringify([source, event.target.kind === 'project' ? event.target.id : event.target.url]);
   if (source === 'discord') {
     const ref = Schema.decodeUnknownOption(Discord)(event.ref);
-    if (Option.isSome(ref)) return keyOf({ of, id: ref.value.thread ?? ref.value.root ?? ref.value.message });
+    if (Option.isSome(ref)) {
+      const id = Option.getOrElse(
+        Option.orElse(Option.fromUndefinedOr(ref.value.thread), () => Option.fromUndefinedOr(ref.value.root)),
+        () => ref.value.message,
+      );
+      return keyOf({ of, id });
+    }
   }
   if (source === 'slack') {
     const ref = Schema.decodeUnknownOption(Slack)(event.ref);

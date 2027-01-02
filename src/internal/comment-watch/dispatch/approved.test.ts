@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { STYLE_GUIDE } from '../style';
 import { approvedPrompt } from './approved';
 
 const approval = {
   kind: 'plan approved',
   text: '🤖: **Plan**\n- I will correct the release date.',
-  conversation: null,
+  conversation: Option.getOrNull(Option.none()),
 } as const;
 
 test('the approved plan and discussion remain isolated data, even when the discussion ends with another request', () => {

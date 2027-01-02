@@ -7,7 +7,7 @@
  * Whose post is whose: the person and the agents post from the one account the token is for. A post that tags the agent is for
  * it, whoever wrote it; one starting 🤖: is an agent's, never an order.
  */
-import { Effect, Option, Result, Schema } from 'effect';
+import { Array as EffectArray, Effect, Option, Result, Schema } from 'effect';
 import { keyOf } from '../../key';
 import { created } from '../../notice';
 import { isAgents, isOrder, isReceipt } from '../../protocol';
@@ -16,7 +16,7 @@ import type { WatchStoreError } from '../../store/interface';
 import { approvals, readConversation, VERDICT_KIND, type Reading, type Said } from '../../verdicts';
 import type { NamedPlace } from '../../watching';
 import type { HttpApi } from '../http-api';
-import { feedbackFields, Refused, SignInExpired, type ICommentSource, type Listed, type Listing, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
+import { defaultAcceptsReminder, defaultAwaitsListing, feedbackFields, NO_NEW_SINCE_OPTIONS, noClearReceived, Refused, SignInExpired, SOURCE_DEFAULTS, THREAD_POST_DEFAULTS, type ICommentSource, type Listed, type Listing, type NewSinceOptions, type NoticePlace, type Removed, type SettleSignal, type Settled, type Shown, type SourceEvent, type SourceFailure, type ThreadPost, type ThreadSnapshot } from '../interface';
 import { KEPT_OPEN } from '../kept-open';
 import { untitled } from '../untitled';
 import { Comment, Comments, Done, emojiOf, EYES_SHORTCODE, FileMeta, Me, threadsOf, type CommentThread } from './comments';
@@ -32,6 +32,13 @@ export const FIGMA_TOKEN = { scheme: 'Bearer', refusesTokenWith: [403] } as cons
 
 /** Any cursor says the file was read once: what was in it at its first read was there before it was watched. */
 const READ_ONCE = 'read once';
+const noneString = Option.getOrNull(Option.none<string>());
+const mapGet = <K, V>(map: ReadonlyMap<K, V>, key: K): Option.Option<V> => Option.fromUndefinedOr(map.get(key));
+
+interface LastRead {
+  readonly me: string;
+  readonly threads: ReadonlyArray<CommentThread>;
+}
 
 const Ref = Schema.fromJsonString(Schema.Struct({ comment: Schema.String }));
 
@@ -50,22 +57,29 @@ export class FigmaFileSource implements ICommentSource {
   readonly maxPostBytes = Option.none<number>();
   readonly titleContext = untitled.titleContext;
   readonly applyTitle = untitled.applyTitle;
+  readonly acceptsReminder = defaultAcceptsReminder;
+  readonly awaitsListing = defaultAwaitsListing;
+  readonly authorize = SOURCE_DEFAULTS.authorize;
+  readonly clearReceived = noClearReceived;
+  readonly images = SOURCE_DEFAULTS.images;
+  readonly removeDeletedImage = SOURCE_DEFAULTS.removeDeletedImage;
+  readonly prepareReply = SOURCE_DEFAULTS.prepareReply;
   private readonly file: string;
   private readonly api: HttpApi;
   /** The account the token is for, read once: Figma gives each user a "unique stable id". */
-  private maybeMe: string | null = null;
+  private maybeMe = Option.none<string>();
   /** What the last listing read, and as whom. */
-  private last: { readonly me: string; readonly threads: ReadonlyArray<CommentThread> } | null = null;
+  private maybeLast = Option.none<LastRead>();
 
   constructor(private readonly set: FigmaFileSettings & { readonly tag: string }, deps: { readonly api: HttpApi }) {
     this.file = fileKeyOf(set.link);
     this.id = `figma:${this.file}`;
     this.api = deps.api;
-    this.settings = [this.place(null)];
+    this.settings = [this.place(Option.none())];
   }
 
   /** Every thread of the file, and in each one no person resolved, each request for the agent and each verdict on its plan. */
-  *newSince(cursor: Option.Option<string>): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
+  *newSince(cursor: Option.Option<string>, _options: NewSinceOptions = NO_NEW_SINCE_OPTIONS): Effect.fn.Return<Listing, SourceFailure | WatchStoreError> {
     const me = yield* this.me();
     const { file: { name } } = yield* this.get(`/v1/files/${encodeURIComponent(this.file)}/meta`, FileMeta);
     const threads = yield* this.threads();
@@ -82,10 +96,10 @@ export class FigmaFileSource implements ICommentSource {
       // Nothing this watch does resolves a Figma comment, so settling one changes nothing there.
       snapshots.push({
         discussion: conversation, conversation, ref, closed: true,
-        posts: thread.posts.map((post) => {
-          const approvalKey = approved.get(post);
-          return { ...this.threadPost({ post, me }), ...(approvalKey === undefined ? {} : { approvalKey }) };
-        }),
+        posts: thread.posts.map((post) => ({
+          ...this.threadPost({ post, me }),
+          approvalKey: mapGet(approved, post),
+        })),
       });
       settles.push(...settleSignals({
         facts: {
@@ -96,27 +110,30 @@ export class FigmaFileSource implements ICommentSource {
       }));
       // Nothing in a thread someone resolved is taken as a request.
       if (thread.resolved) continue;
-      const common = { title: name, where: null, ref, target: { kind: 'project' as const }, url: this.set.link, opening: null, acknowledgementLine: null };
+      const common = {
+        title: name, where: noneString, ref, target: { kind: 'project' as const }, url: this.set.link,
+        opening: noneString, acknowledgementLine: noneString,
+      };
       const upTo = (post: Comment) => this.conversation(thread.posts.slice(0, thread.posts.indexOf(post) + 1));
       for (const reading of readings) {
         if (reading.kind === 'reaction verdict') {
-          events.push({ before, conversation, event: {
+          events.push({ before, conversation, reopens: false, event: {
             ...common, key: this.eventKey(reading), post: eventOf(reading), kind: VERDICT_KIND[reading.verdict], text: reading.plan.message, conversation: upTo(reading.plan),
           } });
           continue;
         }
         const { post } = reading;
-        const plan = reading.kind === 'reply verdict' ? reading.plan : undefined;
-        events.push({ before, conversation, event: {
+        const text = reading.kind === 'reply verdict' ? reading.plan.message : post.message;
+        events.push({ before, conversation, reopens: false, event: {
           ...common, key: this.eventKey(reading), post: post.id, kind: reading.kind === 'reply verdict' ? VERDICT_KIND[reading.verdict] : 'comment',
-          text: (plan ?? post).message, conversation: upTo(post),
+          text, conversation: upTo(post),
           ...(reading.kind === 'comment' ? feedbackFields({ words: post.message, tag: this.set.tag, pendingPlan: Option.map(reading.pendingPlan, (pending) => pending.message) }) : {}),
         } });
       }
     }
-    this.last = { me, threads };
+    this.maybeLast = Option.some({ me, threads });
     return {
-      events, settles, threads: snapshots, cursor: READ_ONCE, watched: [this.place(name)],
+      events, settles, threads: snapshots, cursor: READ_ONCE, watched: [this.place(Option.some(name))],
       notes: [`${threads.length} comment thread${threads.length === 1 ? '' : 's'}`],
     };
   }
@@ -126,8 +143,8 @@ export class FigmaFileSource implements ICommentSource {
    * 👀 on a comment never queued here is left alone: the person may have left it.
    */
   *showReceived({ desired, requested }: Parameters<ICommentSource['showReceived']>[0]): Effect.fn.Return<Shown, WatchStoreError> {
-    if (this.last === null) return { changed: 0, failed: [] };
-    const { me, threads } = this.last;
+    if (Option.isNone(this.maybeLast)) return { changed: 0, failed: [] };
+    const { me, threads } = this.maybeLast.value;
     const failed: string[] = [];
     let changed = 0;
     for (const thread of threads.filter((t) => !t.resolved)) {
@@ -139,12 +156,12 @@ export class FigmaFileSource implements ICommentSource {
         if (state === 'ignore') continue;
         const wanted = state === 'show';
         if (wanted === post.reactions.some((r) => r.user.id === me && emojiOf(r.emoji) === '👀')) continue;
-        const confirm = wanted ? requested() : undefined;
+        const maybeConfirm = wanted ? Option.some(requested()) : Option.none();
         const done = yield* Effect.result(Effect.gen(() => this.react({ comment: post.id, reacted: wanted })));
         if (Result.isFailure(done)) failed.push(`👀 could not be ${wanted ? 'added' : 'taken off'}: ${done.failure.reason}`);
         else {
           changed += 1;
-          if (confirm) yield* confirm(key, created(post.created_at));
+          if (Option.isSome(maybeConfirm)) yield* maybeConfirm.value(key, created(post.created_at));
         }
       }
     }
@@ -154,7 +171,7 @@ export class FigmaFileSource implements ICommentSource {
   *thread(event: Pick<SourceEvent, 'key' | 'ref'>): Effect.fn.Return<ReadonlyArray<ThreadPost>, SourceFailure> {
     const me = yield* this.me();
     const maybeThread = yield* this.findThread(event);
-    if (Option.isNone(maybeThread)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the file', status: null, plain: 'the comment is no longer in the file' }));
+    if (Option.isNone(maybeThread)) return yield* Effect.fail(new Refused({ service: SERVICE, reason: 'the comment is no longer in the file', status: Option.none(), plain: 'the comment is no longer in the file' }));
     return maybeThread.value.posts.map((post) => this.threadPost({ post, me }));
   }
 
@@ -162,7 +179,7 @@ export class FigmaFileSource implements ICommentSource {
   *reply(event: Pick<SourceEvent, 'key' | 'ref'>, text: string): Effect.fn.Return<ThreadPost, SourceFailure> {
     const { comment } = yield* this.refOf(event);
     const made = yield* this.signedIn(() => this.api.send({ method: 'POST', url: `${ORIGIN}/v1/files/${encodeURIComponent(this.file)}/comments`, body: { message: text, comment_id: comment } }, Comment));
-    return { post: made.body.id, author: 'this account', text, url: this.set.link, mine: true };
+    return { ...THREAD_POST_DEFAULTS, post: made.body.id, author: 'this account', text, url: this.set.link, mine: true };
   }
 
   /**
@@ -178,7 +195,7 @@ export class FigmaFileSource implements ICommentSource {
 
   /** The comment's own thread, but where a person resolved it, since a reply may open it again, or it is gone. */
   *noticePlace(signal: SettleSignal): Effect.fn.Return<Option.Option<NoticePlace>, SourceFailure> {
-    return Option.flatMap(yield* this.findThread(signal), (thread) => (thread.resolved ? Option.none() : Option.some({ ref: signal.ref, opening: null })));
+    return Option.flatMap(yield* this.findThread(signal), (thread) => (thread.resolved ? Option.none() : Option.some({ ref: signal.ref, opening: Option.none() })));
   }
 
   /** Figma posts nothing of its own when a comment is answered. */
@@ -204,7 +221,7 @@ export class FigmaFileSource implements ICommentSource {
 
   private threadPost({ post, me }: { readonly post: Comment; readonly me: string }): ThreadPost {
     const mine = post.user.id === me;
-    return { post: post.id, author: mine ? 'this account' : post.user.handle, text: post.message, url: this.set.link, mine };
+    return { ...THREAD_POST_DEFAULTS, post: post.id, author: mine ? 'this account' : post.user.handle, text: post.message, url: this.set.link, mine };
   }
 
   /** The key of the event a reading of the file's comments is. */
@@ -222,7 +239,7 @@ export class FigmaFileSource implements ICommentSource {
   /** The thread an event or signal is in, as the file has it now; none where its top-level comment is gone. */
   private *findThread(event: Pick<SourceEvent, 'ref'>): Effect.fn.Return<Option.Option<CommentThread>, SourceFailure> {
     const { comment } = yield* this.refOf(event);
-    return Option.fromNullishOr((yield* this.threads()).find((t) => t.root.id === comment));
+    return EffectArray.findFirst(yield* this.threads(), (t) => t.root.id === comment);
   }
 
   private *threads(): Effect.fn.Return<ReadonlyArray<CommentThread>, SourceFailure> {
@@ -235,11 +252,11 @@ export class FigmaFileSource implements ICommentSource {
 
   /** The account the token is for. Figma answers a token it does not take with 403. */
   private *me(): Effect.fn.Return<string, SourceFailure> {
-    if (this.maybeMe !== null) return this.maybeMe;
+    if (Option.isSome(this.maybeMe)) return this.maybeMe.value;
     const read = yield* Effect.result(Effect.gen(() => this.api.get(`${ORIGIN}/v1/me`, Me)));
-    if (Result.isFailure(read)) return yield* Effect.fail(read.failure._tag === 'Refused' && read.failure.status === 403 ? expired(read.failure.reason) : read.failure);
-    this.maybeMe = read.success.body.id;
-    return this.maybeMe;
+    if (Result.isFailure(read)) return yield* Effect.fail(read.failure._tag === 'Refused' && Option.contains(read.failure.status, 403) ? expired(read.failure.reason) : read.failure);
+    this.maybeMe = Option.some(read.success.body.id);
+    return read.success.body.id;
   }
 
   /**
@@ -249,9 +266,9 @@ export class FigmaFileSource implements ICommentSource {
   private *signedIn<A>(call: () => Effect.fn.Return<A, SourceFailure>): Effect.fn.Return<A, SourceFailure> {
     const made = yield* Effect.result(Effect.gen(call));
     if (Result.isSuccess(made)) return made.success;
-    if (made.failure._tag !== 'Refused' || made.failure.status !== 403) return yield* Effect.fail(made.failure);
+    if (made.failure._tag !== 'Refused' || !Option.contains(made.failure.status, 403)) return yield* Effect.fail(made.failure);
     const me = yield* Effect.result(Effect.gen(() => this.api.get(`${ORIGIN}/v1/me`, Me)));
-    if (Result.isFailure(me) && me.failure._tag === 'Refused' && me.failure.status === 403) return yield* Effect.fail(expired(made.failure.reason));
+    if (Result.isFailure(me) && me.failure._tag === 'Refused' && Option.contains(me.failure.status, 403)) return yield* Effect.fail(expired(made.failure.reason));
     return yield* Effect.fail(made.failure);
   }
 
@@ -259,7 +276,7 @@ export class FigmaFileSource implements ICommentSource {
     return yield* Effect.orDie(Schema.decodeUnknownEffect(Ref)(event.ref));
   }
 
-  private place(name: string | null): NamedPlace {
-    return { id: this.file, kind: 'figma', name, link: this.set.link, missing: null, entries: [] };
+  private place(maybeName: Option.Option<string>): NamedPlace {
+    return { id: this.file, kind: 'figma', name: Option.getOrNull(maybeName), link: this.set.link, missing: noneString, entries: [] };
   }
 }

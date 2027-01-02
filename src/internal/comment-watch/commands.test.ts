@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Effect } from 'effect';
+import { Effect, Option } from 'effect';
 import { HttpClient } from 'effect/http';
 import { FakeService } from '../fakes/fake-fetch.test';
 import { GoogleDocs } from './google-docs';
@@ -23,7 +23,7 @@ function startDaemon(home: string) {
   };
   const watching = async () => {
     let status = await cli('watching', '--json');
-    for (let retries = 0; status.code !== 0 && daemon.exitCode === null && retries < 30; retries++) {
+    for (let retries = 0; status.code !== 0 && Option.isNone(Option.fromNullOr(daemon.exitCode)) && retries < 30; retries++) {
       await Bun.sleep(100);
       status = await cli('watching', '--json');
     }
@@ -70,7 +70,7 @@ for (const { file, watch, reason, stopped, status: expected } of [
       expect(status.code).toBe(0);
       expect(JSON.parse(status.out)).toMatchObject(expected);
       expect(await cli('list')).toMatchObject({ code: 1, err: expect.stringContaining('this machine is signed out') });
-      expect(daemon.exitCode).toBeNull();
+      expect(Option.fromNullOr(daemon.exitCode)).toEqual(Option.none());
       expect(existsSync(join(dir, 'comment-watch', 'comment-watch.db'))).toBeFalse();
       expect(existsSync(join(dir, 'pr-watch', 'watch.db'))).toBeFalse();
     } finally {
@@ -121,7 +121,7 @@ test.skipIf(process.platform === 'win32')('the same running daemon reloads seria
     expect(await cli('watch', 'harness', 'nobody')).toMatchObject({ code: 1, err: expect.stringContaining('commentWatch.harness is "nobody"') });
     expect(await cli('watch', 'harness', 'reviewer')).toMatchObject({ code: 0, out: 'New conversations now go to harness reviewer\n' });
     expect(JSON.parse(readFileSync(settings, 'utf8')).commentWatch).toEqual({ ...raw.commentWatch, harness: 'reviewer' });
-    expect(daemon.exitCode).toBeNull();
+    expect(Option.fromNullOr(daemon.exitCode)).toEqual(Option.none());
   } finally {
     await stop();
   }
@@ -190,7 +190,7 @@ test.skipIf(process.platform === 'win32')('a hand edit the daemon cannot use lea
       // Comment watch's settings are fine, but the watches would restart on subscriptions they cannot use.
       JSON.stringify({ ...watchingDoc('doc-2'), inferenceSubscriptions: [{ provider: 'nobody' }] }),
       // What the daemon's next start would refuse.
-      JSON.stringify({ ...watchingDoc('doc-2'), endpoint: undefined }),
+      JSON.stringify({ ...watchingDoc('doc-2'), endpoint: Option.getOrUndefined(Option.none()) }),
     ]) {
       writeFileSync(settings, unusable);
       await Bun.sleep(SETTLED_MS);
@@ -251,7 +251,7 @@ test('the configured sign-in lists all Drive pages and checks a Doc with one com
   const docs = new FakeService('https://docs.googleapis.com', async (request) => {
     const url = new URL(request.url);
     expect(url.searchParams.get('commentsViewMode')).toBe('COMMENTS_VIEW_MODE_INCLUDED');
-    if (url.pathname.endsWith('/hidden')) return new Response(null, { status: 403 });
+    if (url.pathname.endsWith('/hidden')) return new Response(Option.getOrNull(Option.none()), { status: 403 });
     return Response.json({ title: 'First', commentsViewMode: 'COMMENTS_VIEW_MODE_INCLUDED', tabs: [
       { tabProperties: { tabId: 't.root', title: 'Root' }, childTabs: [{ tabProperties: { tabId: 't.child', title: 'Child' } }] },
     ] });

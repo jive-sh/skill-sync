@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { SlackApi } from '../../../slack/api';
 import { CHANNEL, FakeSlack, tokens } from './fake-slack.test';
 import { slackBrief } from '../../../slack/format';
@@ -26,7 +26,7 @@ function fixture() {
 test('a PR root survives a title edit and copied markers with contradictory sender IDs', async () => {
   const { slack, post } = fixture();
   const root = await post(pr);
-  const blocks = slack.posts[0]!.blocks;
+  const blocks = Option.getOrThrow(EffectArray.head(slack.posts)).blocks;
   slack.say({ thread_ts: root, text: 'reply' });
   slack.say({ blocks, user: 'UOTHER', bot_id: 'BAGENT' });
   slack.say({ blocks, user: 'UAGENT', bot_id: 'BOTHER' });
@@ -41,9 +41,9 @@ test('a harness request follows opaque history cursors through empty pages to a 
   expect(slack.posts[0]).toMatchObject({ text: '<@UCLAUDE> Review &lt;!channel&gt; &amp; &lt;@UOTHER&gt;', parse: 'none',
     unfurl_links: false, unfurl_media: false });
   answer('conversations.history', { messages: [], response_metadata: { next_cursor: 'opaque+cursor=' } });
-  answer('conversations.history', { messages: [{ ts: root, bot_id: 'BAGENT', blocks: slack.posts[0]!.blocks }] });
+  answer('conversations.history', { messages: [{ ts: root, bot_id: 'BAGENT', blocks: Option.getOrThrow(EffectArray.head(slack.posts)).blocks }] });
   expect(await post(harness)).toBe(root);
-  const page = slack.requests.filter(method('conversations.history')).at(-1)!;
+  const page = Option.getOrThrow(EffectArray.last(slack.requests.filter(method('conversations.history'))));
   expect(new URL(page.url).searchParams.get('cursor')).toBe('opaque+cursor=');
   expect(slack.posts).toHaveLength(1);
 });
@@ -60,8 +60,8 @@ test.each(['fresh', 'fixed'])('read-only recovery of a %s harness request waits 
   const input = mode === 'fresh' ? harness : { ...harness, root: slack.say({ text: 'work' }) };
   slack.faults.push({ on: method('chat.postMessage'), does: 'lost' });
   await expect(post(input)).rejects.toMatchObject({ _tag: 'ServiceUnavailable' });
-  const sent = slack.messages.pop()!;
-  expect(await find(input)).toBeUndefined();
+  const sent = Option.getOrThrow(Option.fromUndefinedOr(slack.messages.pop()));
+  expect(Option.fromUndefinedOr(await find(input))).toEqual(Option.none());
   slack.messages.push(sent);
   expect(await find(input)).toBe(sent.ts);
   expect(slack.requests.filter(method('chat.postMessage'))).toHaveLength(1);
@@ -74,9 +74,10 @@ test('a brief with a lost receipt recovers only the marked reply in the requeste
   slack.say({ thread_ts: root, text: 'other' });
   slack.faults.push({ on: method('chat.postMessage'), does: 'lost' });
   await expect(post(brief)).rejects.toMatchObject({ _tag: 'ServiceUnavailable' });
-  const reply = slack.messages.at(-1)!;
-  slack.messages[0] = { ts: root, user: 'UAGENT', thread_ts: root, blocks: reply.blocks! };
-  slack.messages[1] = { ts: slack.messages[1]!.ts, user: 'UOTHER', bot_id: 'BAGENT', thread_ts: root, blocks: reply.blocks! };
+  const reply = Option.getOrThrow(EffectArray.last(slack.messages));
+  const replyBlocks = Option.getOrThrow(Option.fromUndefinedOr(reply.blocks));
+  slack.messages[0] = { ts: root, user: 'UAGENT', thread_ts: root, blocks: replyBlocks };
+  slack.messages[1] = { ts: Option.getOrThrow(EffectArray.get(slack.messages, 1)).ts, user: 'UOTHER', bot_id: 'BAGENT', thread_ts: root, blocks: replyBlocks };
   expect(await post(brief)).toBe(reply.ts);
   expect(slack.posts).toHaveLength(1);
 });
@@ -93,7 +94,7 @@ test('missing or contradictory Slack confirmations never count as a delivered th
   const { slack, post, answer } = fixture();
   const root = slack.say({ text: 'work' });
   const ts = await post({ ...harness, root });
-  const message = slack.messages.pop()!;
+  const message = Option.getOrThrow(Option.fromUndefinedOr(slack.messages.pop()));
   for (const receipt of [
     { channel: CHANNEL }, { ts }, { ts, channel: 'COTHER' }, { channel: CHANNEL, ts: root },
     { channel: CHANNEL, ts, message: { ...message, thread_ts: '1.0' } },

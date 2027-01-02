@@ -17,7 +17,7 @@ import {
   claimsCounting,
   describeFailure, KEEP_RUNNING_EVERY_SECONDS, newRunId, oneTurnAtATime, planRunStarts, runsNow, START_LIMIT_SECONDS, TURN_LIMIT_MS,
 } from '@jive-sh/workflow-platform';
-import { Effect, Layer, ManagedRuntime, Option, pipe, Scope } from 'effect';
+import { Array as EffectArray, Effect, Layer, ManagedRuntime, Option, pipe, Scope } from 'effect';
 import { Column, Query, Table } from 'effect-qb';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -36,7 +36,7 @@ import { describeManagedFailure, runManagedWorker, type ManagedOperation } from 
 import { FALLBACK_FOR_MS, makeManagedWaiter, SYSTEM_CLOCK, Wakes, type AwaitLiveAnswer } from './managed-wait';
 import { describeManagedStep, type ManagedTurn } from './managed-step-log';
 import { JEV_MODEL, JevLive, typesafeApiKeyFrom } from '../jev/impl';
-import { classifierBinding, draftingNotRunning, refinementModels, refinementWriters } from './model-bindings';
+import { classifierBindingOption, draftingNotRunningOption, refinementModels, refinementWriters } from './model-bindings';
 import { engineDatabase, installedFolder, intakeFolder, locateSkillCopy, machineIntakeFolders, platformDatabase, runFolder, type WorkflowFolders } from './paths';
 import OPUS_JUDGE_ORIGINAL from './evals/opus-judge-original.json';
 import OPUS_ACTION_JUDGE_ORIGINAL from './evals/opus-action-judge-original.json';
@@ -84,10 +84,10 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   // Everything a run reads beyond the item: an item that ended without an install runs again once any of it changes.
   // A key put in place queues the items its absence stopped; a change to Draft or the judge queues every item that
   // ended under the old one; an edit to a skill (an install, another machine's edit pulled) queues those that would draft on it.
-  const now = config.now ?? (() => Date.now() / 1000);
+  const now = Option.getOrElse(Option.fromUndefinedOr(config.now), () => () => Date.now() / 1000);
   const configFingerprint = () => JSON.stringify({
     judge: judgeVersion(), draft: draftVersion(), skills: skillsTextSha(folders.skills),
-    jev: config.jevModel, jevKeySet: classifierBinding(config) !== undefined, subscriptions: describeSubscriptions(config.subscriptions),
+    jev: config.jevModel, jevKeySet: Option.isSome(classifierBindingOption(config)), subscriptions: describeSubscriptions(config.subscriptions),
     bindings: config.subscriptions.map(({ resource, connector }) => [resource, connector]),
   });
   const models = refinementModels(config, writers);
@@ -103,7 +103,9 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
   let importing = false;
   let startsInFlight = 0;
 
-  const readLimits = async (workflow: string) => (await Effect.runPromise(platform.storage.budgets.limitsOf(workflow))) ?? { agents: 0, runs: null };
+  const defaultLimits = (): { agents: number; runs: number | null } => ({ agents: 0, runs: null });
+  const readLimits = async (workflow: string) =>
+    Option.getOrElse(Option.fromNullishOr(await Effect.runPromise(platform.storage.budgets.limitsOf(workflow))), defaultLimits);
 
   /** One turn: each workflow's list read into its task queue, then the runs the limits keep, started and left to the engine. */
   const turn = oneTurnAtATime(async (stillCurrent) => {
@@ -112,25 +114,27 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     await runtime.runPromise(Effect.void);
     const declared = platform.steps.declaredWorkflows();
     for (const d of declared) {
-      if (d.pending === undefined) continue;
-      const work = await Effect.runPromise(d.pending());
+      const maybePending = Option.fromUndefinedOr(d.pending);
+      if (Option.isNone(maybePending)) continue;
+      const work = await Effect.runPromise(maybePending.value());
       await Effect.runPromise(platform.tasks.recordListing({ workflow: d.name, work, everyItem: false }));
     }
     // Keep admission, history and managed timers working on machines without a matching local CLI.
-    if (writers?.backends.length === 0) return;
-    const state = new Map<string, { readonly limits: Awaited<ReturnType<typeof readLimits>>; readonly going: number; readonly noWork: string | null }>();
+    if (Option.exists(Option.fromUndefinedOr(writers), (selection) => selection.backends.length === 0)) return;
+    const state = new Map<string, { readonly limits: Awaited<ReturnType<typeof readLimits>>; readonly going: number; readonly maybeNoWork: Option.Option<string> }>();
     for (const d of declared) {
       state.set(d.name, {
         limits: await readLimits(d.name),
         going: await Effect.runPromise(platform.storage.engine.runningRuns(d.name)),
-        noWork: await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(d.name)),
+        maybeNoWork: Option.fromNullOr(await Effect.runPromise(platform.steps.whyNoRunCanTakeWork(d.name))),
       });
     }
+    const stateOf = (workflow: string) => Option.fromUndefinedOr(state.get(workflow));
     const plans = planRunStarts({
       declared,
-      limitsOf: (workflow) => state.get(workflow)?.limits ?? { agents: 0, runs: null },
-      runningRuns: (workflow) => state.get(workflow)?.going ?? 0,
-      noWork: (workflow) => state.get(workflow)?.noWork ?? null,
+      limitsOf: (workflow) => Option.match(stateOf(workflow), { onNone: defaultLimits, onSome: (entry) => entry.limits }),
+      runningRuns: (workflow) => Option.match(stateOf(workflow), { onNone: () => 0, onSome: (entry) => entry.going }),
+      noWork: (workflow) => Option.getOrNull(Option.flatMap(stateOf(workflow), (entry) => entry.maybeNoWork)),
     });
     for (const p of plans) {
       for (let i = 0; i < p.start; i++) {
@@ -193,6 +197,7 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     });
 
   const pageData = async (stoppedDrafting?: string): Promise<RefinementPageData> => {
+    const maybeStoppedDrafting = Option.fromUndefinedOr(stoppedDrafting);
     const now = Date.now() / 1000;
     const declared = platform.steps.declaredWorkflows();
     // The engine keeps unfinished runs after an upgrade removes their workflow. Only registered workflows can resume.
@@ -201,15 +206,15 @@ export const makeService = (config: ServiceConfig, modules: Layer.Layer<Jev | Wr
     const newest = await Effect.runPromise(platform.storage.stepRecords.newestStepRecords(unfinished.map((u) => u.run)));
     const figures: Record<string, object> = {};
     for (const d of declared) {
-      const read = await Effect.runPromise(platform.figures({ workflow: d.name, now, hours: FIGURES_HOURS }));
-      if (read !== null) figures[d.name] = read;
+      const maybeRead = Option.fromNullOr(await Effect.runPromise(platform.figures({ workflow: d.name, now, hours: FIGURES_HOURS })));
+      if (Option.isSome(maybeRead)) figures[d.name] = maybeRead.value;
     }
     return {
       view: thinnedView(await Effect.runPromise(platform.view({ now, top: WORKFLOW }))),
       runsNow: runsNow({ declared, unfinished, newest, claims: claimsCounting(await Effect.runPromise(platform.storage.claims.openAgentClaims()), new Set(unfinished.map((u) => u.run))) }),
       cpu: { limit: os.cpus().length, use: null },
       figures,
-      ...(stoppedDrafting === undefined ? {} : { draftingNotRunning: stoppedDrafting }),
+      ...(Option.isSome(maybeStoppedDrafting) ? { draftingNotRunning: maybeStoppedDrafting.value } : {}),
     };
   };
 
@@ -227,7 +232,7 @@ export interface LiveInputs {
 
 /** The live modules the workflow's steps call: the declared Jev classifier, the generative model and the synced skills. */
 export const liveModules = (config: ServiceConfig, live: Pick<LiveInputs, 'syncedSkills' | 'syncedNames' | 'addToSynced'>, writers: WriterSelection): Layer.Layer<Jev | Writer | SkillFiles> => Layer.mergeAll(
-  JevLive({ apiKey: () => classifierBinding(config)?.key ?? '', model: config.jevModel }),
+  JevLive({ apiKey: () => Option.match(classifierBindingOption(config), { onNone: () => '', onSome: (binding) => binding.key }), model: config.jevModel }),
   Layer.succeed(Writer, writers.writer),
   SkillFilesLive({ root: config.folders.skills, syncedSkills: live.syncedSkills, syncedNames: live.syncedNames, addToSynced: live.addToSynced }),
 );
@@ -282,30 +287,39 @@ const runners = Table.make('cluster_runners', { address: Column.text(), last_hea
  * took the work over (`skill-refinement.service`), or a copy started by hand. Read from the engine's own runner
  * registrations, each named `<host>:<pid>` and heartbeating while it lives.
  */
-export const otherLiveRunner = async (folders: WorkflowFolders, now: number): Promise<string | null> => {
+export const otherLiveRunnerOption = async (folders: WorkflowFolders, now: number): Promise<Option.Option<string>> => {
   const file = engineDatabase(folders);
-  if (!fs.existsSync(file)) return null;
+  if (!fs.existsSync(file)) return Option.none();
   const registered = await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const { execute } = yield* openToRead(file);
     const made = yield* execute(pipe(Query.select({ name: schemaObjects.name }), Query.from(schemaObjects), Query.where(Query.eq(schemaObjects.name, 'cluster_runners'))));
     return made.length === 0 ? [] : yield* execute(pipe(Query.select({ address: runners.address, heartbeat: runners.last_heartbeat }), Query.from(runners)));
   })));
   for (const { address, heartbeat } of registered) {
-    const pid = Number(address.split(':').pop());
+    const maybePid = Option.filter(
+      Option.map(Option.filter(EffectArray.last(address.split(':')), (raw) => raw.length > 0), Number),
+      (pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid,
+    );
     const beat = Date.parse(`${heartbeat.replace(' ', 'T')}Z`);
-    if (!Number.isInteger(pid) || pid === process.pid || Number.isNaN(beat) || now - beat > RUNNER_HEARTBEAT_STALE_MS) continue;
+    if (Option.isNone(maybePid) || Number.isNaN(beat) || now - beat > RUNNER_HEARTBEAT_STALE_MS) continue;
     try {
-      process.kill(pid, 0);
-      return `process ${pid} runs it (heartbeat ${new Date(beat).toISOString()})`;
+      process.kill(maybePid.value, 0);
+      return Option.some(`process ${maybePid.value} runs it (heartbeat ${new Date(beat).toISOString()})`);
     } catch {
       // Gone: its row is left from before.
     }
   }
-  return null;
+  return Option.none();
 };
 
+export const otherLiveRunner = async (folders: WorkflowFolders, now: number): Promise<string | null> =>
+  Option.getOrNull(await otherLiveRunnerOption(folders, now));
+
 export const workerEnabled = (limits: { agents: number; runs: number | null } | undefined | null) =>
-  limits != null && limits.agents > 0 && (limits.runs === null || limits.runs > 0);
+  Option.exists(
+    Option.fromNullishOr(limits),
+    (current) => current.agents > 0 && Option.match(Option.fromNullOr(current.runs), { onNone: () => true, onSome: (runs) => runs > 0 }),
+  );
 
 /**
  * Starts the workflow on this machine's copy of the skill, once no other process runs it. Waits, checking every minute,
@@ -345,14 +359,17 @@ export const startSkillRefinement = async (input: {
     readonly renewReport: (modelOffers: ReturnType<typeof refinementModels>['modelOffers']) => Promise<Option.Option<number>>;
   };
 }): Promise<void> => {
-  const copy = locateSkillCopy({ home: input.home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] });
-  if (copy === null) return input.onState({ notRunning: 'this machine has no copy of the autonomous-skill-refinement skill' });
-  let waitingFor = '';
+  const maybeCopy = Option.fromNullOr(locateSkillCopy({ home: input.home, claudeConfigDir: process.env["SKILL_REFINEMENT_CLAUDE_CONFIG_DIR"] }));
+  if (Option.isNone(maybeCopy)) return input.onState({ notRunning: 'this machine has no copy of the autonomous-skill-refinement skill' });
+  const copy = maybeCopy.value;
+  let maybeWaitingFor = Option.none<string>();
   for (;;) {
-    const other = await otherLiveRunner(copy.folders, Date.now());
-    if (other === null) break;
-    if (other !== waitingFor) input.onState({ notRunning: `waiting to take over: ${other}` });
-    waitingFor = other;
+    const maybeOther = await otherLiveRunnerOption(copy.folders, Date.now());
+    if (Option.isNone(maybeOther)) break;
+    if (!Option.contains(maybeWaitingFor, maybeOther.value)) {
+      input.onState({ notRunning: `waiting to take over: ${maybeOther.value}` });
+    }
+    maybeWaitingFor = maybeOther;
     await Bun.sleep(60_000);
   }
   const subscriptions = await Effect.runPromise(Effect.result(readInferenceSubscriptions(input.settingsFile)));
@@ -370,25 +387,27 @@ export const startSkillRefinement = async (input: {
   // A machine's first start has no such folder yet, and the outbox opens before the service makes its own folders.
   fs.mkdirSync(config.folders.local, { recursive: true });
   const outboxPath = path.join(config.folders.local, 'managed-refinement-outbox.db');
+  const maybeManaged = Option.fromUndefinedOr(input.managed);
   // Open as long as the daemon runs: nothing closes the scope but the process ending.
-  const outbox = input.managed !== undefined || fs.existsSync(outboxPath)
-    ? makeFeedbackOutbox(await Effect.runPromise(Scope.provide(openOutboxDatabase(outboxPath), Scope.makeUnsafe())))
-    : undefined;
-  const cutOver = async () => outbox !== undefined && await Effect.runPromise(outbox.cutOver());
+  const maybeOutbox = Option.isSome(maybeManaged) || fs.existsSync(outboxPath)
+    ? Option.some(makeFeedbackOutbox(await Effect.runPromise(Scope.provide(openOutboxDatabase(outboxPath), Scope.makeUnsafe()))))
+    : Option.none<ReturnType<typeof makeFeedbackOutbox>>();
+  const cutOver = async () => Option.isSome(maybeOutbox) && await Effect.runPromise(maybeOutbox.value.cutOver());
   const service = makeService(config, liveModules(config, input, writers), cutOver, writers);
-  let managedOutbox: ReturnType<typeof makeFeedbackOutbox> | undefined;
+  let maybeManagedOutbox = Option.none<ReturnType<typeof makeFeedbackOutbox>>();
   /** What ends the managed worker's wait at once: a feedback item queued for it, a limit changed. */
   const managedWakes = new Wakes();
   let reporting = new AbortController();
-  console.log(`[skill refinement] Jev ${classifierBinding(config) ? 'configured' : 'unavailable'}, writers: ${service.models.writer}`);
+  console.log(`[skill refinement] Jev ${Option.isSome(classifierBindingOption(config)) ? 'configured' : 'unavailable'}, writers: ${service.models.writer}`);
   for (const { entry, reason } of writers.unbound) console.log(`[skill refinement] ${entry} is not bound to a writer: ${reason}`);
   // Admission, history and the managed worker keep running; only local drafting stops, and the dashboard says why.
-  const stoppedDrafting = draftingNotRunning(writers);
-  if (stoppedDrafting !== undefined) console.log(`[skill refinement] local drafting is not running: ${stoppedDrafting}`);
+  const maybeStoppedDrafting = draftingNotRunningOption(writers);
+  if (Option.isSome(maybeStoppedDrafting)) console.log(`[skill refinement] local drafting is not running: ${maybeStoppedDrafting.value}`);
   // The engine starts with the runtime; resumed runs continue from their records.
   await service.runtime.runPromise(Effect.void);
-  if (input.managed !== undefined && outbox !== undefined) {
-    const managed = input.managed;
+  if (Option.isSome(maybeManaged) && Option.isSome(maybeOutbox)) {
+    const managed = maybeManaged.value;
+    const outbox = maybeOutbox.value;
     // Between turns with nothing to do, the worker waits on the organization's live answer instead of asking every 5 seconds.
     const waiter = makeManagedWaiter({
       awaitAnswer: managed.awaitAnswer,
@@ -411,7 +430,7 @@ export const startSkillRefinement = async (input: {
         const connection = await managed.connect();
         const sendFeedback = makeManagedIntake(connection.sendHttp);
         const files = makeManagedWorkerFiles(connection.sendHttp);
-        managedOutbox = outbox;
+        maybeManagedOutbox = Option.some(outbox);
         if (!await cutOver() && await Effect.runPromise(outbox.installedRealFeedback())) {
           await service.copyDrainedQueue({ managedCompletedRealWork: true, commit: (items) => Effect.runPromise(outbox.commitLegacy(items)) }).catch(() => {
             // Existing managed work can proceed while a legacy run finishes or the import is retried.
@@ -450,7 +469,7 @@ export const startSkillRefinement = async (input: {
         };
       },
       onUnavailable: (operation) => {
-        if (operation === 'connection') managedOutbox = undefined;
+        if (operation === 'connection') maybeManagedOutbox = Option.none();
       },
       onFailing: ({ operation, cause }) => {
         const log = MANAGED_WORKER_LOG[operation];
@@ -462,7 +481,7 @@ export const startSkillRefinement = async (input: {
     }).catch(() => {
       console.error('skill refinement: the managed worker stopped');
     }).finally(() => {
-      managedOutbox = undefined;
+      maybeManagedOutbox = Option.none();
     });
   }
   for (const folder of config.intakes) fs.watch(folder, () => service.kick());
@@ -489,19 +508,19 @@ export const startSkillRefinement = async (input: {
   // Each queue counted when it may have changed, for the dashboard's queues over time; only the process running the workflow records them.
   platform.queueCounts.record((count) => service.runtime.runPromise(count));
   const addFeedback: SkillRefinementRunner['addFeedback'] = async ({ slug, text, arrived = new Date() }) => {
-    const destination = await cutOver() ? outbox : managedOutbox;
-    if (destination === undefined) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
+    const maybeDestination = await cutOver() ? maybeOutbox : maybeManagedOutbox;
+    if (Option.isNone(maybeDestination)) return Effect.runPromise(service.intake.add({ arrived, slug, text }));
     const item = itemId({ arrived, slug });
-    await Effect.runPromise(destination.enqueue({ item, text }));
+    await Effect.runPromise(maybeDestination.value.enqueue({ item, text }));
     // Sent on the worker's next turn, which starts now rather than when its wait would end.
     managedWakes.wake();
     return item;
   };
   const retractFeedbackItem: SkillRefinementRunner['retractFeedback'] = ({ item, by }) => Effect.runPromise(Effect.catchTag(retractFeedback({
-    outbox: Option.fromUndefinedOr(outbox),
+    outbox: maybeOutbox,
     inLegacyIntake: (id) => Effect.map(service.intake.open(), (open) => open.includes(id)),
     // The same connection the managed worker opens each turn, proxied through jive-daemon.
-    organization: Option.map(Option.fromUndefinedOr(input.managed), (managed) => async (id: string) => {
+    organization: Option.map(maybeManaged, (managed) => async (id: string) => {
       const connection = await managed.connect();
       return await makeManagedRetraction(connection.sendHttp)(id);
     }),
@@ -523,13 +542,14 @@ export const startSkillRefinement = async (input: {
         return { item };
       },
     }] },
-    pageData: () => service.pageData(stoppedDrafting),
+    pageData: () => service.pageData(Option.getOrUndefined(maybeStoppedDrafting)),
     setLimit: async ({ workflow, limit, value }) => {
       if (!platform.steps.declaredWorkflows().some((d) => d.name === workflow)) throw new Error(`no workflow ${workflow} runs here`);
-      if (value !== null && (!Number.isInteger(value) || value < 0)) throw new Error(`a limit is a whole number of 0 or more, not ${value}`);
-      if (value === null && limit === 'agents') throw new Error('the agents\' limit needs a number');
+      const maybeValue = Option.fromNullOr(value);
+      if (Option.exists(maybeValue, (n) => !Number.isInteger(n) || n < 0)) throw new Error(`a limit is a whole number of 0 or more, not ${value}`);
+      if (Option.isNone(maybeValue) && limit === 'agents') throw new Error('the agents\' limit needs a number');
       await Effect.runPromise(setWorkflowLimit(platformDatabase(copy.folders), { workflow, limit, value }));
-      if (workflow === WORKFLOW && value === 0) {
+      if (workflow === WORKFLOW && Option.contains(maybeValue, 0)) {
         reporting.abort();
         reporting = new AbortController();
       }

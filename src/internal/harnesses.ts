@@ -2,7 +2,7 @@
  * THE NAMED HARNESSES: `harnesses` in `~/.jive/skill-sync.jsonc`, each the agent a workflow can be given, by the name that
  * settings use for it: a T3 project, reached through its Comment Router, or an agent another Slack app runs in a channel.
  */
-import { Effect, Schema, SchemaIssue } from 'effect';
+import { Effect, Option, Schema, SchemaIssue } from 'effect';
 import { Timestamp } from './slack/api';
 import { ChannelId, SlackUserId } from './slack/app';
 
@@ -23,13 +23,22 @@ export type Harnesses = typeof Harnesses.Type;
 const formatIssue = SchemaIssue.makeFormatterDefault();
 
 /** The harnesses the settings name, or why one is not one: a mistyped key fails rather than being ignored. */
-export const decodeHarnesses = (raw: unknown): Effect.Effect<Harnesses, string> => raw === undefined
-  ? Effect.succeed({})
-  : Effect.mapError(Schema.decodeUnknownEffect(Harnesses, { onExcessProperty: 'error' })(raw), (e) => 'harnesses: ' + formatIssue(e.issue));
+export const decodeHarnesses = (raw: unknown): Effect.Effect<Harnesses, string> =>
+  Option.match(Option.fromUndefinedOr(raw), {
+    onNone: () => Effect.succeed({}),
+    onSome: (value) => Effect.mapError(
+      Schema.decodeUnknownEffect(Harnesses, { onExcessProperty: 'error' })(value),
+      (e) => 'harnesses: ' + formatIssue(e.issue),
+    ),
+  });
 
 /** The harness a setting names; none where `harnesses` has no entry of that name. */
-export const harnessNamed = ({ harnesses, name }: { readonly harnesses: Harnesses; readonly name: string }): Harness | undefined =>
-  Object.hasOwn(harnesses, name) ? harnesses[name] : undefined;
+export const harnessNamedOption = ({ harnesses, name }: { readonly harnesses: Harnesses; readonly name: string }): Option.Option<Harness> =>
+  Object.hasOwn(harnesses, name) ? Option.fromUndefinedOr(harnesses[name]) : Option.none();
+
+/** The harness a setting names; none where `harnesses` has no entry of that name. */
+export const harnessNamed = (input: { readonly harnesses: Harnesses; readonly name: string }): Harness | undefined =>
+  Option.getOrUndefined(harnessNamedOption(input));
 
 /** What a setting is told that names a harness the file does not define. */
 export const undefinedHarness = ({ setting, name }: { readonly setting: string; readonly name: string }): string =>

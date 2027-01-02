@@ -1,6 +1,6 @@
 /** A whole watch on one ticket whose only conversation is settled, asked something new, answered, and settled again. */
 import { expect } from 'bun:test';
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,7 +45,7 @@ export const requestReopensDiscussion = async (place: OneConversation) => {
   /** One turn of Find, then all it left to deliver, to settle and to post. */
   const turn = async () => {
     now += 61;
-    const find = watch.platform.steps.declaredWorkflows().find((w) => w.name === FIND_WORKFLOW)!;
+    const find = Option.getOrThrow(EffectArray.findFirst(watch.platform.steps.declaredWorkflows(), (w) => w.name === FIND_WORKFLOW));
     await watch.runtime.runPromise(find.startOn({ turn: now }, { wait: true }));
     await watch.deliver();
     await idle(DELIVER_WORKFLOW);
@@ -55,7 +55,7 @@ export const requestReopensDiscussion = async (place: OneConversation) => {
     await idle(POST_WORKFLOW);
   };
   const answer = async (text: string) => {
-    expect(await watch.reply({ key: told.keys().at(-1)!, text: withModel(text) })).toHaveProperty('posted');
+    expect(await watch.reply({ key: Option.getOrThrow(EffectArray.last(told.keys())), text: withModel(text) })).toHaveProperty('posted');
     await idle(POST_WORKFLOW);
     expect(place.holding(text)).toHaveLength(1);
   };

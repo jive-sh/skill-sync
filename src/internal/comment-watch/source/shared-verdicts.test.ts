@@ -4,11 +4,11 @@
  * newest plan. An untagged reply decides nothing.
  */
 import { afterAll, expect, test } from 'bun:test';
-import { Effect, Option } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pullsPlace, docPlace } from '../fakes/places.test';
-import type { ICommentSource, Listing } from './interface';
+import { NO_NEW_SINCE_OPTIONS, type ICommentSource, type Listing } from './interface';
 import { DRAFT, FakeSite, SITE } from './confluence-page/fake-site.test';
 import { ConfluencePageSource } from './confluence-page/impl';
 import { DiscordApi } from '../../discord/api';
@@ -18,9 +18,9 @@ import { DiscordChannelSource } from './discord-channel/impl';
 const PLAN = '🤖: **Plan**\n- Do it.';
 const OTHER_PLAN = '🤖: **Plan**\n- Do that.';
 const run = <A, E>(effect: () => Effect.fn.Return<A, E>): Promise<A> => Effect.runPromise(Effect.gen(effect));
-const list = (source: ICommentSource, cursor: string | null): Promise<Listing> => run(() => source.newSince(Option.fromNullishOr(cursor)));
+const list = (source: ICommentSource, cursor: Option.Option<string>): Promise<Listing> => run(() => source.newSince(cursor, NO_NEW_SINCE_OPTIONS));
 /** Reads a place again and again, as Find does. */
-const reader = (source: ICommentSource) => { let cursor: string | null = null; return async () => { const l = await list(source, cursor); cursor = l.cursor; return l; }; };
+const reader = (source: ICommentSource) => { let cursor: Option.Option<string> = Option.none(); return async () => { const l = await list(source, cursor); cursor = Option.some(l.cursor); return l; }; };
 const verdicts = (l: Listing) => l.events.map((e) => e.event).filter((e) => e.kind !== 'comment' && e.kind !== 'line comment').map((e) => ({ kind: e.kind, text: e.text }));
 
 const root = path.join(import.meta.dir, '../../../../.synctest', `shared-verdicts-${Date.now().toString(36)}`);
@@ -94,7 +94,7 @@ const discordWithPlans = async (plans: ReadonlyArray<string>) => {
   const asked = (await read()).events.map((e) => e.event);
   const posted: Array<{ readonly thread: string; readonly plan: string }> = [];
   for (const [i, event] of asked.entries()) {
-    const plan = await run(() => source.reply(event, plans[i]!));
+    const plan = await run(() => source.reply(event, Option.getOrThrow(EffectArray.get(plans, i))));
     posted.push({ thread: event.post, plan: plan.post });
   }
   return { discord, read, posted };
@@ -102,13 +102,14 @@ const discordWithPlans = async (plans: ReadonlyArray<string>) => {
 
 test("a Discord channel: a person's 👎 in the bot's thread that mentions it rejects its plan, and their 👍 on it approves one; a bot's and the bot's own 👀 count for nothing", async () => {
   const { discord, read, posted } = await discordWithPlans([PLAN, OTHER_PLAN]);
-  const [rejected, approved] = posted;
+  const rejected = Option.getOrThrow(EffectArray.get(posted, 0));
+  const approved = Option.getOrThrow(EffectArray.get(posted, 1));
   // An untagged 👎 in the thread is people talking; the one that mentions the bot is the verdict.
-  discord.say({ channel: rejected!.thread, text: '👎' });
-  discord.say({ channel: rejected!.thread, text: `<@${BOT.id}> 👎🏽` });
-  discord.react({ message: approved!.plan, emoji: '👍🏻', by: ALEX });
-  discord.react({ message: approved!.plan, emoji: '👎', by: OTHER_BOT });
-  discord.message(approved!.plan)!.bot_reactions.add('👀');
+  discord.say({ channel: rejected.thread, text: '👎' });
+  discord.say({ channel: rejected.thread, text: `<@${BOT.id}> 👎🏽` });
+  discord.react({ message: approved.plan, emoji: '👍🏻', by: ALEX });
+  discord.react({ message: approved.plan, emoji: '👎', by: OTHER_BOT });
+  Option.getOrThrow(Option.fromUndefinedOr(discord.message(approved.plan))).bot_reactions.add('👀');
   expect(verdicts(await read())).toEqual([{ kind: 'plan rejected', text: PLAN }, { kind: 'plan approved', text: OTHER_PLAN }]);
 });
 

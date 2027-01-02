@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +17,7 @@ const automatic: Rule = { ...named, id: 'automatic', brief: { ...named.brief, ha
 const pull: Pull = { id: 'P1', number: 1, repository: 'org/repo', url: 'https://github.com/org/repo/pull/1', title: 'PR', head: 'abc' };
 const destination = 'slack-channel/COUT';
 const cleanup: (() => void | Promise<void>)[] = [];
-afterEach(async () => { while (cleanup.length) await cleanup.pop()!(); });
+afterEach(async () => { for (const fn of cleanup.splice(0).reverse()) await fn(); });
 
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-owner-'));
@@ -65,7 +66,7 @@ test('a lost automatic publish response cannot transfer the retry to a manual ru
 test('the selected rule owns the retry even when an automatic rule scans the destination first', async () => {
   const { start, io, calls } = fixture();
   const draft = io.draft;
-  io.draft = async job => { await draft(job); return null; };
+  io.draft = async job => { await draft(job); return Option.getOrNull(Option.none()); };
   const first = await start([automatic, named]);
   await first.run();
   await first.enqueueReviews(named.id, [pull.url]);
@@ -105,7 +106,7 @@ test('intake cannot revive a saved manual brief after revocation, even across a 
 test('a different rule, brief route or review filter cannot inherit or reassign a pending selection', async () => {
   const { start, io, calls } = fixture();
   const draft = io.draft;
-  io.draft = async () => null;
+  io.draft = async () => Option.getOrNull(Option.none());
   const first = await start([named]);
   await first.enqueueReviews(named.id, [pull.url]);
   await first.idle();

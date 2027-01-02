@@ -1,5 +1,5 @@
 /** FIGMA FILES AS A KIND OF PLACE: its settings entries, its sources, its watch changes and how `skill-sync watching` shows it. */
-import { Effect, Schema, SchemaIssue } from 'effect';
+import { Effect, Option, Schema, SchemaIssue } from 'effect';
 import { readState } from '../../watching';
 import { HttpApi } from '../http-api';
 import type { ISourceKind } from '../kind';
@@ -29,5 +29,7 @@ export const figmaFileKind: ISourceKind = {
     return sources.some(same) ? settings : { ...settings, sources: [...sources, { kind: 'figma', link: change.link }] };
   },
   watched: (p) => ({ kind: 'figma', name: p.name, link: p.link, ...readState(p) }),
-  lines: ({ place, line }) => (place.kind === 'figma' ? [line({ depth: 0, name: place.name ?? 'a Figma file', state: place })] : []),
+  lines: ({ place, line }) => (place.kind === 'figma'
+    ? [line({ depth: 0, name: Option.getOrElse(Option.fromNullOr(place.name), () => 'a Figma file'), state: place })]
+    : []),
 };

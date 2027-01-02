@@ -1,4 +1,5 @@
 /** Each kind of place behind one set of moves, so what every source must do is tested the same way on each. */
+import { Array as EffectArray, Option } from 'effect';
 import { HttpApi } from '../source/http-api';
 import { FakeFigma, OTHER_FILE } from '../source/figma-file/fake-figma.test';
 import { FIGMA_TOKEN, FigmaFileSource, ORIGIN as FIGMA_ORIGIN } from '../source/figma-file/impl';
@@ -58,11 +59,11 @@ export const docPlace = (): Place & { readonly doc: FakeGoogleDoc } => {
   doc.tab('t.1');
   doc.tab('t.2');
   const signIn = new FakeSignIn();
-  const threadOf = (text: string) => doc.threads.find((t) => doc.posts(t).some((p) => p.includes(text)))!;
+  const threadOf = (text: string) => Option.getOrThrow(EffectArray.findFirst(doc.threads, (t) => doc.posts(t).some((p) => p.includes(text))));
   return {
     service: doc, signIn, doc,
     source: () => new GoogleDocSource({ kind: 'google-doc', document: doc.document, tabs: ['t.1'], tokenCommand: ['unused'], tag: TAG }, { client: doc.client(), signIn, now: () => doc.now }),
-    later: () => undefined,
+    later: () => {},
     comment: (text) => { doc.comment({ tab: 't.1', text: `@clanker ${text}` }); },
     commentUntagged: (text) => { doc.comment({ tab: 't.1', text }); },
     commentBy: (by, text) => { doc.comment({ tab: 't.1', text, by }); },
@@ -72,8 +73,8 @@ export const docPlace = (): Place & { readonly doc: FakeGoogleDoc } => {
     approve: (text) => { doc.replyTo(threadOf(text), { text: 'clanker APPROVED' }); },
     eyes: (text) => doc.posts(threadOf(text)).filter((p) => p === '🤖: 👀').length,
     holding: (text) => doc.holding(text),
-    rewrite: (from, to) => { for (const t of doc.threads) for (const p of [t.headPost, ...t.replies]) if ((p.content ?? '').includes(from)) p.content = to; },
-    remove: (text) => { for (const t of doc.threads) { const i = t.replies.findIndex((p) => (p.content ?? '').includes(text)); if (i >= 0) t.replies.splice(i, 1); } },
+    rewrite: (from, to) => { for (const t of doc.threads) for (const p of [t.headPost, ...t.replies]) if (Option.getOrElse(Option.fromUndefinedOr(p.content), () => '').includes(from)) p.content = to; },
+    remove: (text) => { for (const t of doc.threads) { const i = t.replies.findIndex((p) => Option.getOrElse(Option.fromUndefinedOr(p.content), () => '').includes(text)); if (i >= 0) t.replies.splice(i, 1); } },
     isReply: async (request) => request.method === 'POST' && /addCommentReply/.test(await bodyOf(request)) && !(await bodyOf(request)).includes('👀'),
     isEyes: async (request) => request.method === 'POST' && (await bodyOf(request)).includes('👀'),
     isSettling: async (request) => (await bodyOf(request)).includes('"RESOLVE"'),
@@ -90,7 +91,7 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
   const pull = github.pull({ author: 'an-author' });
   const other = github.pull({ author: 'another-author' });
   const signIn = new FakeSignIn();
-  const note = (text: string) => github.notes.find((n) => n.body.includes(text))!;
+  const note = (text: string) => Option.getOrThrow(EffectArray.findFirst(github.notes, (n) => n.body.includes(text)));
   return {
     service: github, signIn, github, pull,
     source: () => new GitHubPullRequestsSource({ pairs: [{ repository: github.repository, author: 'An-Author' }], tag: TAG }, { client: github.client(), signIn }),
@@ -99,8 +100,8 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
     commentUntagged: (text) => { github.note({ on: pull, text, kind: 'line' }); },
     commentBy: (by, text) => { github.note({ on: pull, text, kind: 'line', by }); },
     commentElsewhere: (text) => { github.note({ on: other, text: `@clanker ${text}`, kind: 'line' }); },
-    reply: (to, text) => { github.note({ on: pull, text: `@clanker ${text}`, kind: 'line', thread: note(to).thread ?? note(to).id }); },
-    post: (to, text) => { github.note({ on: pull, text, kind: 'line', thread: note(to).thread ?? note(to).id }); },
+    reply: (to, text) => { const target = note(to); github.note({ on: pull, text: `@clanker ${text}`, kind: 'line', thread: Option.getOrElse(Option.fromUndefinedOr(target.thread), () => target.id) }); },
+    post: (to, text) => { const target = note(to); github.note({ on: pull, text, kind: 'line', thread: Option.getOrElse(Option.fromUndefinedOr(target.thread), () => target.id) }); },
     approve: (text) => { github.react(note(text), 'THUMBS_UP'); },
     eyes: (text) => github.eyes(note(text)),
     holding: (text) => github.holding(text),
@@ -109,7 +110,7 @@ export const pullsPlace = (): Place & { readonly github: FakeGitHub; readonly pu
     isReply: (request) => request.method === 'POST' && !request.url.endsWith('/graphql'),
     isEyes: async (request) => request.method === 'POST' && (await bodyOf(request)).includes('EYES'),
     isSettling: async (request) => (await bodyOf(request)).includes('resolveReviewThread'),
-    forbidden: () => Response.json({ data: { resolveReviewThread: null }, errors: [{ type: 'FORBIDDEN', path: ['resolveReviewThread'], message: 'Resource not accessible by personal access token' }] }),
+    forbidden: () => Response.json({ data: { resolveReviewThread: Option.getOrNull(Option.none()) }, errors: [{ type: 'FORBIDDEN', path: ['resolveReviewThread'], message: 'Resource not accessible by personal access token' }] }),
     everythingForbidden: NOT_ALLOWED,
     resolves: true,
   };
@@ -124,7 +125,7 @@ export const figmaPlace = (): Place & { readonly figma: FakeFigma } => {
     source: () => new FigmaFileSource({ kind: 'figma', link: figma.link, tag: TAG }, {
       api: new HttpApi({ client: figma.client(), service: 'Figma', origin: FIGMA_ORIGIN, ...FIGMA_TOKEN, headers: {}, signIn }),
     }),
-    later: () => undefined,
+    later: () => {},
     comment: (text) => { figma.comment({ text: `@clanker ${text}` }); },
     commentUntagged: (text) => { figma.comment({ text }); },
     commentBy: (by, text) => { figma.comment({ text, by }); },

@@ -6,7 +6,7 @@ import { OutsideServiceUnavailable } from '@jive-sh/workflow-platform';
 import { Effect, Option, pipe, Result, Schema } from 'effect';
 import { ManagedUnavailable, type runManagedTurn } from 'skill-sync-managed-runtime';
 import type { SelectedModel } from 'skill-sync-managed-runtime/activity';
-import { boundWriter } from './model-bindings';
+import { boundWriterOption } from './model-bindings';
 import { resetAfter } from '../writer/limit';
 import { WriterError, type Written } from '../writer/interface';
 import { unavailable, type WriterSelection } from '../writer/selection';
@@ -20,9 +20,9 @@ const isRefusal = Schema.is(Schema.Struct({
 export type ManagedWriter = Parameters<typeof runManagedTurn>[0]['writer'];
 
 /** The subscription that answered, with its model, as the managed step records it. */
-const reported = ({ text, spend }: Written, tool = spend.tool, model = spend.model) => ({
+const reported = ({ text, spend }: Written, maybeTool: Option.Option<string> = spend.tool, model = spend.model) => ({
   text, spend: {
-    model: tool === undefined ? model : `${tool} (${model})`,
+    model: Option.match(maybeTool, { onNone: () => model, onSome: (tool) => `${tool} (${model})` }),
     inputTokens: spend.inputTokens, cacheReadTokens: spend.cacheReadTokens, cacheWriteTokens: spend.cacheWriteTokens,
     outputTokens: spend.outputTokens, costUsd: spend.costUsd,
   },
@@ -41,50 +41,60 @@ export const managedWriter = (input: {
   /** Given each failure's own words where the task gets only `FAILED` or the connector's name, for this machine's log. */
   readonly onWithheldFailure: (reason: string) => void;
 }): ManagedWriter => {
-  const resetTime = (reason: string) => Option.map(Option.fromNullishOr(resetAfter({ message: reason, at: input.now() })), (seconds) => seconds * 1000);
+  const resetTime = (reason: string) => Option.map(resetAfter({ message: reason, at: input.now() }), (seconds) => seconds * 1000);
   const toManaged = <E>(error: E) => error instanceof OutsideServiceUnavailable
     ? new ManagedUnavailable({ service: error.service, reason: error.reason, retryAt: resetTime(error.reason) })
     : error;
 
-  const selection = (run: WriterSelection['run'], choice?: SelectedModel): Option.Option.Value<ManagedWriter['maybeSelection']> => ({
+  const selection = (run: WriterSelection['run'], maybeChoice: Option.Option<SelectedModel> = Option.none()): Option.Option.Value<ManagedWriter['maybeSelection']> => ({
     run: (use) => {
-      const connector = choice?.connector;
+      const maybeConnector = Option.map(maybeChoice, (choice) => choice.connector);
       const selected = run((backend) => {
+        const tool = Option.getOrElse(maybeConnector, () => backend.tool);
+        const model = Option.getOrElse(Option.map(maybeChoice, (choice) => choice.model), () => backend.model);
         const comparison = use({
-          tool: connector ?? backend.tool, provider: backend.provider, model: choice?.model ?? backend.model,
+          tool, provider: backend.provider, model,
           *write(call) {
-            if (choice && (boundWriter(input.writers, choice) !== backend ||
-              !(yield* Effect.promise(() => input.writers.status(backend))).available)) {
+            if (Option.isSome(maybeChoice) && (
+              !Option.exists(boundWriterOption(input.writers, maybeChoice.value), (found) => found === backend) ||
+              !(yield* Effect.promise(() => input.writers.status(backend))).available
+            )) {
               return yield* Effect.fail(new ManagedUnavailable({
-                service: choice.connector, reason: 'writer binding changed', retryAt: Option.none(),
+                service: maybeChoice.value.connector, reason: 'writer binding changed', retryAt: Option.none(),
               }));
             }
             const written = yield* pipe(
               Effect.gen(() => backend.write(call)),
               Effect.tapError((failure) => failure instanceof WriterError ? Effect.sync(() => input.onWithheldFailure(failure.reason)) : Effect.void),
-              Effect.mapError(failure => {
-                if (failure instanceof WriterError) return new WriterError({ reason: connector ? connector + ' failed to write' : FAILED });
-                if (!connector) return toManaged(failure);
+              Effect.mapError((failure) => {
+                if (failure instanceof WriterError) {
+                  return new WriterError({
+                    reason: Option.match(maybeConnector, { onNone: () => FAILED, onSome: (connector) => connector + ' failed to write' }),
+                  });
+                }
+                if (Option.isNone(maybeConnector)) return toManaged(failure);
                 const retryAt = resetTime(failure.reason);
-                const retry = Option.isSome(retryAt) ? ' retry at ' + new Date(retryAt.value).toISOString() : '';
-                return new ManagedUnavailable({ service: connector, reason: 'writer unavailable' + retry, retryAt });
+                const retry = Option.match(retryAt, { onNone: () => '', onSome: (at) => ' retry at ' + new Date(at).toISOString() });
+                return new ManagedUnavailable({ service: maybeConnector.value, reason: 'writer unavailable' + retry, retryAt });
               }),
             );
-            return reported(written, connector ?? backend.tool, choice?.model ?? backend.model);
+            return reported(written, Option.some(tool), model);
           },
         });
         return Effect.mapError(comparison, (error) => isRefusal(error) ? unavailable(error.service, error.reason) : error);
       });
-      return Effect.mapError(selected, error => connector && error instanceof OutsideServiceUnavailable
-        ? new ManagedUnavailable({ service: connector, reason: 'writer unavailable', retryAt: resetTime(error.reason) })
+      return Effect.mapError(selected, (error) => Option.isSome(maybeConnector) && error instanceof OutsideServiceUnavailable
+        ? new ManagedUnavailable({ service: maybeConnector.value, reason: 'writer unavailable', retryAt: resetTime(error.reason) })
         : toManaged(error));
     },
   });
 
   return {
     maybeSelection: Option.some(selection(input.writers.run)),
-    selectionFor: choice => Option.map(
-      Option.fromUndefinedOr(boundWriter(input.writers, choice)), (backend) => selection(input.writers.only(backend), { ...choice })),
+    selectionFor: (choice) => Option.map(
+      boundWriterOption(input.writers, choice),
+      (backend) => selection(input.writers.only(backend), Option.some({ ...choice })),
+    ),
     runsOn: input.runsOn,
     write: async (call) => {
       const result = await Effect.runPromise(Effect.result(Effect.gen(() => input.writers.writer.write(call))));

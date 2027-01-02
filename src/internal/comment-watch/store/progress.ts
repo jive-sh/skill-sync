@@ -3,7 +3,7 @@
  * it asks about, and how it was closed. The worker's state is the attempt's (`discord_attempts`); the check-in kept for a
  * request is one of the watch's posts. A plan's hour runs from its worker turn's start or from its last check-in, whichever is later.
  */
-import { Effect, Option, pipe } from 'effect';
+import { Array as EffectArray, Effect, Option, pipe } from 'effect';
 import { Function, Query, Table } from 'effect-qb';
 import type { Database } from '../../database';
 import { PROGRESS_EVERY_SECONDS, PROGRESS_REPORT_WITHIN_SECONDS } from '../progress';
@@ -26,11 +26,11 @@ export interface ProgressRequest {
   readonly attempt: number;
   readonly askedAt: number;
   /** The delivery that asks the owning parent; none for a request closed as its place was no longer watched. */
-  readonly delivery: string | null;
-  readonly closedAt: number | null;
-  readonly outcome: ProgressOutcome | null;
+  readonly delivery: Option.Option<string>;
+  readonly closedAt: Option.Option<number>;
+  readonly outcome: Option.Option<ProgressOutcome>;
   /** The check-in kept for it: the parent's, or the one that says it gave no update. */
-  readonly post: string | null;
+  readonly post: Option.Option<string>;
 }
 
 const a = Table.alias(attempts, 'a');
@@ -76,8 +76,8 @@ const REQUESTS = pipe(
 const OPEN = pipe(REQUESTS, Query.where(Query.isNull(q.closed_at)));
 
 /** When a plan's next request is due: an hour after its worker turn started or its last check-in, whichever is later. */
-const nextAskAt = (plan: { readonly startedAt: number | null; readonly checkedInAt: number | null }) =>
-  Math.max(plan.startedAt ?? 0, plan.checkedInAt ?? 0) + PROGRESS_EVERY_SECONDS;
+const nextAskAt = (plan: { readonly startedAt: Option.Option<number>; readonly checkedInAt: Option.Option<number> }) =>
+  Math.max(Option.getOrElse(plan.startedAt, () => 0), Option.getOrElse(plan.checkedInAt, () => 0)) + PROGRESS_EVERY_SECONDS;
 /** When an open request whose report did not come is due the check-in that says the parent gave no update. */
 const fallBackAt = (request: { readonly askedAt: number }) => request.askedAt + PROGRESS_REPORT_WITHIN_SECONDS;
 
@@ -97,30 +97,36 @@ export class SqliteProgress implements IProgressUpdates {
 
   /** Bind the operation that asks for attempt N + 1 to the failure of attempt N; inside the caller's transaction. */
   *trackRecovery({ key, attempt, delivery }: { readonly key: string; readonly attempt: number; readonly delivery: string }) {
-    const [kept] = yield* this.database.execute(pipe(Query.select({ id: deliveries.id }), Query.from(deliveries), Query.where(Query.eq(deliveries.id, delivery))));
-    if (kept === undefined) return;
+    const kept = yield* this.database.execute(pipe(Query.select({ id: deliveries.id }), Query.from(deliveries), Query.where(Query.eq(deliveries.id, delivery))));
+    if (Option.isNone(EffectArray.head(kept))) return;
     yield* this.database.execute(pipe(Query.insert(recoveries, { key, attempt, delivery }), Query.onConflict(['key', 'attempt'], {})));
   }
 
   /** The one operation that can have started the next attempt in this same child. */
   *recoveryFor({ key, attempt }: { readonly key: string; readonly attempt: number }) {
-    const [row] = yield* this.database.execute(pipe(
+    const rows = yield* this.database.execute(pipe(
       Query.select({ delivery: r.delivery }), Query.from(r), Query.where(Query.and(Query.eq(r.key, key), Query.eq(r.attempt, attempt))),
     ));
-    return row?.delivery ?? null;
+    return Option.map(EffectArray.head(rows), (row) => row.delivery);
   }
 
   *pending(now: number): Effect.fn.Return<ReadonlyArray<string>, WatchStoreError> {
     const plans = yield* attempt('read the plans due a check-in', this.database.execute(AT_WORK_UNASKED));
     const requests = yield* attempt('read the plans due a check-in', this.database.execute(OPEN));
-    return [...plans.map((plan) => ({ key: plan.key, at: nextAskAt(plan) })), ...requests.map((request) => ({ key: request.key, at: fallBackAt(request) }))]
+    return [
+      ...plans.map((plan) => ({
+        key: plan.key,
+        at: nextAskAt({ startedAt: Option.fromNullOr(plan.startedAt), checkedInAt: Option.fromNullOr(plan.checkedInAt) }),
+      })),
+      ...requests.map((request) => ({ key: request.key, at: fallBackAt(request) })),
+    ]
       .filter(({ at }) => at <= now)
       .toSorted((one, other) => one.at - other.at || (one.key < other.key ? -1 : 1))
       .map(({ key }) => key);
   }
 
   *due({ key, now }: { readonly key: string; readonly now: number }): Effect.fn.Return<Option.Option<ProgressDue>, WatchStoreError> {
-    return Option.fromNullishOr(yield* attempt('read what is due for a plan', Effect.gen(() => this.dueFor({ key, now }))));
+    return yield* attempt('read what is due for a plan', Effect.gen(() => this.dueFor({ key, now })));
   }
 
   *stop({ key, attempt: worked, now }: { readonly key: string; readonly attempt: number; readonly now: number }): Effect.fn.Return<void, WatchStoreError> {
@@ -147,24 +153,33 @@ export class SqliteProgress implements IProgressUpdates {
 
   /** What is due for a plan at `now`, inside a transaction of the caller's; none where nothing is. */
   *dueFor({ key, now }: { readonly key: string; readonly now: number }) {
-    const [plan] = yield* this.database.execute(pipe(AT_WORK_UNASKED, Query.where(Query.eq(a.key, key))));
-    if (plan !== undefined && nextAskAt(plan) <= now) return { due: 'ask', attempt: plan.attempt } satisfies ProgressDue;
-    const request = yield* this.open(key);
-    return request !== null && fallBackAt(request) <= now ? { due: 'fall back', attempt: request.attempt } satisfies ProgressDue : null;
+    const maybePlan = EffectArray.head(yield* this.database.execute(pipe(AT_WORK_UNASKED, Query.where(Query.eq(a.key, key)))));
+    if (Option.isSome(maybePlan)
+      && nextAskAt({ startedAt: Option.fromNullOr(maybePlan.value.startedAt), checkedInAt: Option.fromNullOr(maybePlan.value.checkedInAt) }) <= now) {
+      return Option.some<ProgressDue>({ due: 'ask', attempt: maybePlan.value.attempt });
+    }
+    const maybeRequest = yield* this.open(key);
+    return Option.flatMap(maybeRequest, (request) => (fallBackAt(request) <= now ? Option.some<ProgressDue>({ due: 'fall back', attempt: request.attempt }) : Option.none()));
   }
 
   /** The plan's newest request, open or closed; none before its first. */
   *latest(key: string) {
-    const [request] = yield* this.database.execute(pipe(
+    const rows = yield* this.database.execute(pipe(
       REQUESTS, Query.where(Query.eq(q.key, key)), Query.orderBy(q.asked_at, 'desc'), Query.orderBy(q.rowid, 'desc'), Query.limit(1),
     ));
-    return request ?? null;
+    return Option.map(EffectArray.head(rows), (row): ProgressRequest => ({
+      id: row.id, key: row.key, attempt: row.attempt, askedAt: row.askedAt,
+      delivery: Option.fromNullOr(row.delivery), closedAt: Option.fromNullOr(row.closedAt), outcome: Option.fromNullOr(row.outcome), post: Option.fromNullOr(row.post),
+    }));
   }
 
   /** The plan's open request; none where none is open. */
   *open(key: string) {
-    const [request] = yield* this.database.execute(pipe(OPEN, Query.where(Query.eq(q.key, key))));
-    return request ?? null;
+    const rows = yield* this.database.execute(pipe(OPEN, Query.where(Query.eq(q.key, key))));
+    return Option.map(EffectArray.head(rows), (row): ProgressRequest => ({
+      id: row.id, key: row.key, attempt: row.attempt, askedAt: row.askedAt,
+      delivery: Option.fromNullOr(row.delivery), closedAt: Option.fromNullOr(row.closedAt), outcome: Option.fromNullOr(row.outcome), post: Option.fromNullOr(row.post),
+    }));
   }
 
   /** The id of the plan's next request, which the delivery that asks has too: the same for the same plan until that request is kept. */
@@ -179,9 +194,9 @@ export class SqliteProgress implements IProgressUpdates {
   }
 
   /** Closes an open request, with the update kept for it where one was; inside the caller's transaction. */
-  *close({ id, outcome, post, at }: { readonly id: string; readonly outcome: ProgressOutcome; readonly post: string | null; readonly at: number }) {
+  *close({ id, outcome, post, at }: { readonly id: string; readonly outcome: ProgressOutcome; readonly post: Option.Option<string>; readonly at: number }) {
     yield* this.database.execute(pipe(
-      Query.update(progressRequests, { closed_at: at, outcome, post }), Query.where(Query.and(Query.eq(progressRequests.id, id), Query.isNull(progressRequests.closed_at))),
+      Query.update(progressRequests, { closed_at: at, outcome, post: Option.getOrNull(post) }), Query.where(Query.and(Query.eq(progressRequests.id, id), Query.isNull(progressRequests.closed_at))),
     ));
   }
 

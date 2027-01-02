@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Option } from 'effect';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,6 +16,9 @@ const reviewer = { kind: 'slack', channel: 'CWORK', botUser: 'UREVIEWER' };
 const channel = { id: 'reviews', kind: 'slack-channel', channel: 'CDEST' };
 const rule = { id: 'direct', organization: 'acme', needsMyReview: true, destination: 'reviews', brief: { skill: 'pr-brief', harness: 'reviewer' } };
 
+const stopWatch = (watch: { readonly stop?: () => Promise<void> }) =>
+  Option.match(Option.fromUndefinedOr(watch.stop), { onNone: () => Promise.resolve(), onSome: (stop) => stop() });
+
 /** A machine whose settings file holds these rules, and what the daemon starts each watch with. */
 function machine(rules?: ReadonlyArray<object>) {
   const home = mkdtempSync(join(tmpdir(), 'pr-watch-host-'));
@@ -23,7 +27,7 @@ function machine(rules?: ReadonlyArray<object>) {
   writeFileSync(settingsFile, JSON.stringify({
     harnesses: { reviewer, t3: { kind: 't3', project: 'project' } }, commentWatch: { harness: 'reviewer', sources: [channel] }, ...(rules && { pullRequestWatch: { rules } }),
   }));
-  const input = { home, settingsFile, claudeCommand: undefined };
+  const input = { home, settingsFile, claudeCommand: Option.getOrUndefined(Option.none()) };
   return {
     home,
     reviews: () => startPrWatch({ ...input, settings: readPrSettings(settingsFile) }),
@@ -35,7 +39,7 @@ test('without a rule PR Watch runs nothing and makes no folder', async () => {
   const { home, reviews } = machine();
   const watch = await reviews();
   expect(watch.watching()).toEqual({ state: 'nothing set up' });
-  expect(watch.workflows).toBeUndefined();
+  expect(Option.isNone(Option.fromUndefinedOr(watch.workflows))).toBe(true);
   expect(existsSync(prWatchFolder(home))).toBe(false);
 });
 
@@ -46,11 +50,11 @@ test.each([
   const { reviews, comments } = machine(rules);
   const watch = await reviews();
   expect(watch.watching()).toEqual({ state: 'not watching', reason: expect.stringContaining(why) });
-  expect(watch.workflows).toBeUndefined();
+  expect(Option.isNone(Option.fromUndefinedOr(watch.workflows))).toBe(true);
   const beside = await comments();
   try {
-    expect(beside.notWatching).toBeNull();
-  } finally { await beside.stop?.(); }
+    expect(Option.isNone(Option.fromNullOr(beside.notWatching))).toBe(true);
+  } finally { await stopWatch(beside); }
 });
 
 test('a PR Watch that cannot open its records says so instead of failing the daemon', async () => {
@@ -68,22 +72,22 @@ test('PR Watch and comment watch run beside each other, each with only its own w
   const beside = await comments();
   try {
     expect(watch.watching()).toMatchObject({ state: 'watching', rules: [{ id: 'direct', organization: 'acme' }] });
-    const names = (host: typeof watch.workflows) => host!.platform.steps.declaredWorkflows().map(({ name }) => name);
+    const names = (host: typeof watch.workflows) => Option.getOrThrow(Option.fromUndefinedOr(host)).platform.steps.declaredWorkflows().map(({ name }) => name);
     expect(names(watch.workflows)).toContain('PR Watch');
     expect(names(beside.workflows)).not.toContain('PR Watch');
     expect(names(beside.workflows)).toContain('Find comments');
-    expect(watch.workflows!.events.map(({ event }) => event)).toEqual(['requestReviews']);
-    expect(beside.workflows!.events.map(({ event }) => event)).not.toContain('requestReviews');
+    expect(Option.getOrThrow(Option.fromUndefinedOr(watch.workflows)).events.map(({ event }) => event)).toEqual(['requestReviews']);
+    expect(Option.getOrThrow(Option.fromUndefinedOr(beside.workflows)).events.map(({ event }) => event)).not.toContain('requestReviews');
   } finally {
-    await watch.stop?.();
-    await beside.stop?.();
+    await stopWatch(watch);
+    await stopWatch(beside);
   }
 });
 
 test('a comment watch on a named harness needs no Comment Router, and one on T3 does', async () => {
   const { home, comments } = machine();
   const named = await comments();
-  try { expect(named.notWatching).toBeNull(); } finally { await named.stop?.(); }
+  try { expect(Option.isNone(Option.fromNullOr(named.notWatching))).toBe(true); } finally { await stopWatch(named); }
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ harnesses: { reviewer, t3: { kind: 't3', project: 'project' } }, commentWatch: { harness: 't3', sources: [channel] } }));
   expect((await comments()).notWatching).toContain('Comment Router');
 });

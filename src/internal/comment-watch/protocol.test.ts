@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test';
 import { Option } from 'effect';
 import { keyOf } from './key';
-import { ACKNOWLEDGEMENT, acknowledgementLine, afterDoneLink, AGENT_PREFIX, asAgents, commandOf, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, partsOf, replyRefusal, RESOLVING, sameWords, withoutTag, withStatedModel } from './protocol';
+import { ACKNOWLEDGEMENT, acknowledgementLine, afterDoneLink, AGENT_PREFIX, asAgents, commandOf, commandOfOption, explicitFeedbackOf, holdsAcknowledgementLine, isAcknowledgement, isAgents, isEyes, isOrder, isPlan, isReceipt, isSettlementNotice, isTagged, bulletsOf, missingPermissionNotice, openingOfOption, partsOf, replyRefusal, replyRefusalOption, RESOLVING, sameWords, withoutTag, withStatedModel } from './protocol';
 
 const TAG = 'clanker';
+const NONE = Option.getOrNull(Option.none());
 const MISSING = missingPermissionNotice({ permission: 'the Write role in o/r', grant: 'have an admin of the repository add it', tag: TAG });
 
 test.each([
@@ -90,7 +91,7 @@ test.each([
 test.each([
   '@clanker', '@CLANKER', 'a @clanker b', '@@clanker', '`@clanker`', '> @clanker', '@clankers', '@clanker-bot', 'x@clanker.io', '```\n@clanker\n```', '&#64;clanker', '&#x40;Clanker', '&commat;clanker', '&#0064;clanker', '@&#64;clanker', '\\@clanker', '<!-- @clanker -->',
 ])('no message holds the bare tag: %p', (text) => {
-  for (const message of [withoutTag({ text, tag: TAG }), asAgents({ text, opening: null, tag: TAG }), asAgents({ text, opening: 'https://example.invalid/1', tag: TAG })]) {
+  for (const message of [withoutTag({ text, tag: TAG }), asAgents({ text, opening: NONE, tag: TAG }), asAgents({ text, opening: 'https://example.invalid/1', tag: TAG })]) {
     expect(/(?:@|&#0*64;|&#x0*40;|&commat;)clanker/i.test(message)).toBe(false);
     expect(message.toLowerCase()).toContain('clanker');
   }
@@ -99,9 +100,9 @@ test.each([
 test('what is posted starts with 🤖: once, and the link where replies are not threaded', () => {
   const link = 'https://example.invalid/1';
   const answer = '- The test passed.';
-  expect(asAgents({ text: answer, opening: null, tag: TAG })).toBe(`🤖: ${answer}`);
-  expect(asAgents({ text: `🤖: ${answer}`, opening: null, tag: TAG })).toBe(`🤖: ${answer}`);
-  expect(asAgents({ text: `\n🤖: 🤖: ${answer}\n`, opening: null, tag: TAG })).toBe(`🤖: ${answer}`);
+  expect(asAgents({ text: answer, opening: NONE, tag: TAG })).toBe(`🤖: ${answer}`);
+  expect(asAgents({ text: `🤖: ${answer}`, opening: NONE, tag: TAG })).toBe(`🤖: ${answer}`);
+  expect(asAgents({ text: `\n🤖: 🤖: ${answer}\n`, opening: NONE, tag: TAG })).toBe(`🤖: ${answer}`);
   expect(asAgents({ text: answer, opening: link, tag: TAG })).toBe(`🤖: ${link} ${answer}`);
   expect(asAgents({ text: `🤖: ${link} ${answer}`, opening: link, tag: TAG })).toBe(`🤖: ${link} ${answer}`);
   expect(asAgents({ text: ACKNOWLEDGEMENT, opening: link, tag: TAG })).toBe(`🤖: ${link} Plan is approved, working on it...`);
@@ -149,7 +150,7 @@ test.each([
 test('the notice of a missing permission names it, how to give it and how to try again, and is no order itself', () => {
   expect(MISSING).toBe('I can’t resolve this conversation, so I left it open. I need the Write role in o/r. To grant it, have an admin of the repository add it. Then reply “clanker COMPLETE” here.');
   expect([isSettlementNotice(`🤖: ${MISSING}`), isSettlementNotice(MISSING), isSettlementNotice('🤖: - I can resolve it.')]).toEqual([true, false, false]);
-  expect([commandOf({ text: `🤖: ${MISSING}`, tag: TAG }), commandOf({ text: 'clanker COMPLETE', tag: TAG })]).toEqual([null, 'COMPLETE']);
+  expect([Option.fromNullOr(commandOf({ text: `🤖: ${MISSING}`, tag: TAG })), Option.fromNullOr(commandOf({ text: 'clanker COMPLETE', tag: TAG }))]).toEqual([Option.none(), Option.some('COMPLETE')]);
 });
 
 test('only an agent\'s "..." is never an order: more than that, tagged, is theirs', () => {
@@ -197,12 +198,12 @@ test.each([
   { name: 'a bullet whose first sentence ends in a bare link', text: '- See https://example.com/a. Then this. And that.', refused: true },
   { name: 'a bullet whose first sentence ends in a link in angle brackets', text: '- Open <https://example.com/a>. Then this. And that.', refused: true },
 ])('$name is refused: $refused', ({ text, refused }) => {
-  expect(replyRefusal(text) !== null).toBe(refused);
+  expect(Option.isSome(Option.fromNullOr(replyRefusal(text)))).toBe(refused);
 });
 
 test('nested categories and their bullets each have their own two-sentence limit', () => {
   const text = '**Plan**\n- **Tests**\n  * Discord\n    + I will send a message.\n      I will check the reply.\n  1) I will run the build. I will report the result.\n- I will publish it.';
-  expect(replyRefusal(text)).toBeNull();
+  expect(Option.fromNullOr(replyRefusal(text))).toEqual(Option.none());
   expect(replyRefusal(text.replace('- **Tests**', '**Tests**'))).toContain('bullets');
   expect(replyRefusal(text.replace('**Plan**\n', '**Plan** '))).toContain('alone on the first line');
   expect(bulletsOf(text)).toEqual(['**Tests**', 'Discord', 'I will send a message. I will check the reply.', 'I will run the build. I will report the result.', 'I will publish it.']);
@@ -307,4 +308,16 @@ test.each([
   { name: 'a name of several words', text: '- It is fixed.\nModel: Claude Opus 5.5', words: '- It is fixed.' },
 ])('words with $name name no model', ({ text, words }) => {
   expect(withStatedModel(text)).toEqual({ words, maybeModel: Option.none() });
+});
+
+test('Option helpers mirror openingOf, commandOf, and replyRefusal', () => {
+  expect(openingOfOption('🤖: https://example.invalid/1 - Done.')).toEqual(Option.some('https://example.invalid/1'));
+  expect(openingOfOption('🤖: - Done.')).toEqual(Option.none());
+  expect(openingOfOption('https://example.invalid/1 - Done.')).toEqual(Option.none());
+  expect(commandOfOption({ text: '@clanker APPROVED', tag: TAG })).toEqual(Option.some('APPROVED'));
+  expect(commandOfOption({ text: 'clanker COMPLETE', tag: TAG })).toEqual(Option.some('COMPLETE'));
+  expect(commandOfOption({ text: '🤖: @clanker APPROVED', tag: TAG })).toEqual(Option.none());
+  expect(commandOfOption({ text: '@other APPROVED', tag: TAG })).toEqual(Option.none());
+  expect(replyRefusalOption('- The check passed.')).toEqual(Option.none());
+  expect(Option.isSome(replyRefusalOption(''))).toBe(true);
 });

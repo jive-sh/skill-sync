@@ -159,3 +159,41 @@ test('an outbox that cannot be opened says why', () => onFile(function* (file) {
   expect(refused).toBeInstanceOf(OutboxError);
   expect(refused.message).toBe('the feedback outbox could not be opened: file is not a database');
 }));
+
+test('managed intake rejects non-OK HTTP responses, non-object JSON, and empty task receipts', async () => {
+  const item = { item: 'feedback', text: 'words' };
+  const answers = [
+    new Response('error', { status: 503 }),
+    Response.json(null),
+    Response.json('not-an-object'),
+    Response.json({ task: '' }),
+  ];
+  const send = makeManagedIntake(async () => answers.shift() ?? new Response(null, { status: 500 }));
+  await expect(send(item)).rejects.toThrow('HTTP 503');
+  await expect(send(item)).rejects.toThrow('did not name a task');
+  await expect(send(item)).rejects.toThrow('did not name a task');
+  await expect(send(item)).rejects.toThrow('did not name a task');
+});
+
+test('enqueue treats matching absent or present earlierTries as idempotent and rejects mismatching earlierTries', () => onFile(function* (file) {
+  const outbox = yield* outboxOf(file);
+  yield* outbox.enqueue({ item: 'plain', text: 'same' });
+  yield* outbox.enqueue({ item: 'plain', text: 'same' });
+  expect(yield* refusal(outbox.enqueue({ item: 'plain', text: 'same', earlierTries: 'extra' }))).toContain('different content');
+  yield* outbox.enqueue({ item: 'with-tries', text: 'same', earlierTries: 'note' });
+  yield* outbox.enqueue({ item: 'with-tries', text: 'same', earlierTries: 'note' });
+  expect(yield* refusal(outbox.enqueue({ item: 'with-tries', text: 'same' }))).toContain('different content');
+}));
+
+test('retract falls back to an unrecorded machine when retracted_by is null in SQLite', () => onFile(function* (file) {
+  const outbox = yield* outboxOf(file);
+  yield* outbox.enqueue({ item: 'legacy-retracted', text: 'words' });
+  const db = new Database(file);
+  db.run("UPDATE feedback_outbox SET retracted_at = 1234, retracted_by = NULL WHERE item = 'legacy-retracted'");
+  db.close();
+  expect(yield* outbox.retract({ item: 'legacy-retracted', at: 2000, by: 'machine-a' })).toEqual({
+    kind: 'alreadyRetracted',
+    at: 1234,
+    by: 'an unrecorded machine',
+  });
+}));

@@ -139,6 +139,7 @@ test('retraction sends only the item ID through the proxy and preserves organiza
     Response.json({ outcome: 'notFound' }, { status: 404 }),
     new Response('Not Found', { status: 404 }),
     Response.json({ refused: true, reason: 'Permission denied.' }, { status: 403 }),
+    new Response('not json', { status: 200 }),
   ];
   const retract = makeManagedRetraction(async (path, query, init) => {
     expect(path).toBe('/worker/feedback/retract');
@@ -151,4 +152,15 @@ test('retraction sends only the item ID through the proxy and preserves organiza
   expect(await retract(ITEM)).toEqual({ outcome: 'notFound' });
   expect(await retract(ITEM)).toEqual({ outcome: 'notOffered', status: 404 });
   expect(await retract(ITEM)).toEqual({ outcome: 'refused', status: 403 });
+  expect(await retract(ITEM)).toEqual({ outcome: 'refused', status: 200 });
+});
+
+test('ended outcome without an installed rule description falls back to generic task wording', async () => {
+  const org = organization({
+    [ITEM]: { outcome: 'ended', task: 't1', endedAs: 'installed', at: NOW, fields: { installed: null } },
+  });
+  expect(await Effect.runPromise(said(retractFeedback(depsOf(Option.none(), Option.some(org.ask)), ITEM)))).toEqual({
+    refused: 'installed',
+    message: `${ITEM} can't be retracted: its task t1 already ended installed, as the change its task records, at 2026-12-26T21:00:00.000Z`,
+  });
 });

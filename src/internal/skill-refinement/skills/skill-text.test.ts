@@ -228,3 +228,36 @@ test('a rule moved to another skill in the same change is not removed, a rule a 
   expect(Result.isFailure(applyChange({ ...base, deletedSkills: ['c'], edits: [{ skill: 'c', find: '## C', replace: '## D' }] }))).toBe(true);
   expect(Result.isFailure(applyChange({ ...base, deletedSkills: ['agentic-collaboration'], texts: new Map([...texts, ['agentic-collaboration', 'x']]), edits: [] }))).toBe(true);
 });
+
+test('intake rejects empty text, empty slugs, and missing item reads', async () => {
+  const own = path.join(root, 'intake-validation');
+  const intake = makeIntake({ intake: own, intakes: [own], installed: path.join(root, 'installed-validation') });
+  const arrived = new Date('2026-11-17T04:00:00Z');
+  const emptyText = await Effect.runPromise(Effect.flip(intake.add({ arrived, slug: 'valid', text: '   ' })));
+  expect(emptyText.message).toContain('the feedback is empty');
+  const emptySlug = await Effect.runPromise(Effect.flip(intake.add({ arrived, slug: '---', text: 'words' })));
+  expect(emptySlug.message).toContain('an item needs a few words naming it');
+  const missing = await Effect.runPromise(Effect.flip(intake.text('2026-11-17T04-00-00-missing')));
+  expect(missing.message).toContain('no intake holds 2026-11-17T04-00-00-missing');
+});
+
+test('an install without optional example or eval case writes only the edited skill and history', async () => {
+  const pulledAt = new Date(Date.now() - 120_000);
+  const skills = skillsFolder('no-optional-files', pulledAt);
+  const result = await Effect.runPromise(Effect.result(Effect.flatMap(SkillFiles, (files) => Effect.gen(function* () {
+    return yield* files.install({
+      primary: 'jive',
+      edited: [{ skill: 'jive', onSha: shaOf(TEXT), newText: `${TEXT}- without optional files\n` }],
+      created: [],
+      deleted: [],
+      examples: [],
+      history: '## Without optional files',
+      maybeExample: Option.none(),
+      maybeEvalCase: Option.none(),
+    });
+  })).pipe(Effect.provide(SkillFilesLive({ root: skills, syncedNames: () => new Set(fs.readdirSync(skills)), syncedSkills: listed(pulledAt, 'rose'), pullWait: NO_WAIT })))));
+  expect(Result.isSuccess(result)).toBe(true);
+  if (Result.isSuccess(result)) {
+    expect(result.success.files).toEqual([path.join(skills, 'jive', 'SKILL.md'), path.join(skills, 'jive', 'history.md')]);
+  }
+});

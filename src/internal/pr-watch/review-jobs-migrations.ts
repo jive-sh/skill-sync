@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Array as EffectArray, Effect, Option } from 'effect';
 import { SqlClient } from 'effect/sql';
 import type { Migrations } from '../database';
 
@@ -27,7 +27,9 @@ export const reviewJobsMigrations: Migrations = {
     if (yield* lacks({ table: 'review_selections', column: 'task' })) yield* sql`ALTER TABLE review_selections ADD COLUMN task TEXT`;
     // A task saved before PR Watch kept its own records names a run in another workflow's. The next read of the selection
     // records a new one, and its threads stay as they are. Versions 0.33.0 to 0.35.0 marked a file whose tasks are already its own.
-    const [marked] = yield* sql<{ readonly user_version: number }>`PRAGMA user_version`;
-    if (marked?.user_version === 0) yield* sql`UPDATE review_selections SET task = NULL`;
+    const markedRows = yield* sql<{ readonly user_version: number }>`PRAGMA user_version`;
+    if (Option.exists(EffectArray.head(markedRows), (marked) => marked.user_version === 0)) {
+      yield* sql`UPDATE review_selections SET task = NULL`;
+    }
   }),
 };

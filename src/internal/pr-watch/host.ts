@@ -4,7 +4,7 @@
  * the event it declares (`workflows.ts`).
  */
 import { describeFailure } from '@jive-sh/workflow-platform';
-import { Effect, Layer, ManagedRuntime, pipe } from 'effect';
+import { Array as EffectArray, Effect, Layer, ManagedRuntime, Option, pipe } from 'effect';
 import { FetchHttpClient, HttpClient } from 'effect/http';
 import path from 'node:path';
 import { CommentRouterWebhooks, readT3Settings, t3File, type ICommentRouterTransport } from '../comment-router';
@@ -40,8 +40,13 @@ export const hostReviews = async (home: string, define: (platform: ReturnType<ty
     Layer.mergeAll(reviews.layer, platform.system.layer as Layer.Layer<never>),
     Layer.provideMerge(runner('pr-watch', prWatchEngineDatabase(folder))),
   ));
-  reviews.bind((workflow, payload, wait) =>
-    runtime.runPromise(platform.steps.declaredWorkflows().find((d) => d.name === workflow)!.startOn(payload, { wait })));
+  reviews.bind((workflow, payload, wait) => {
+    const declared = Option.getOrElse(
+      EffectArray.findFirst(platform.steps.declaredWorkflows(), (d) => d.name === workflow),
+      () => { throw new Error(`Unknown PR Watch workflow ${workflow}`); },
+    );
+    return runtime.runPromise(declared.startOn(payload, { wait }));
+  });
   return {
     platform, reviews, runtime,
     async stop() {
@@ -53,18 +58,29 @@ export const hostReviews = async (home: string, define: (platform: ReturnType<ty
 
 /** The Comment Router of each T3 project, where a rule has T3 write its briefs; where none does, nothing needs one. */
 const commentRouter = (input: {
-  readonly home: string; readonly settingsFile: string; readonly claudeCommand: string | undefined;
+  readonly home: string; readonly settingsFile: string; readonly maybeClaudeCommand: Option.Option<string>;
   readonly settings: PrSettings; readonly client: HttpClient.HttpClient;
 }): Effect.Effect<ICommentRouterTransport, string> => Effect.gen(function* () {
   const { home, client } = input;
   const { watch, harnesses } = input.settings;
-  if (!watch.rules.some((rule) => harnessNamed({ harnesses, name: rule.brief.harness })?.kind === 't3')) {
+  if (!watch.rules.some((rule) => Option.exists(Option.fromUndefinedOr(harnessNamed({ harnesses, name: rule.brief.harness })), (harness) => harness.kind === 't3'))) {
     return new CommentRouterWebhooks({ settings: { commentRouters: {} }, client, availableAgents: async () => [] });
   }
   const settings = yield* readT3Settings(t3File(home));
   const subscriptions = yield* readInferenceSubscriptions(input.settingsFile);
-  const agents = liveWriters({ home, scratch: path.join(prWatchFolder(home), 'agents'), claudeCommand: input.claudeCommand, subscriptions });
-  return new CommentRouterWebhooks({ settings, client, availableAgents: async () => (agents === undefined ? [] : (await agents.available()).map((s) => s.provider)) });
+  const maybeAgents = Option.fromUndefinedOr(liveWriters({
+    home,
+    scratch: path.join(prWatchFolder(home), 'agents'),
+    claudeCommand: Option.getOrUndefined(input.maybeClaudeCommand),
+    subscriptions,
+  }));
+  return new CommentRouterWebhooks({
+    settings,
+    client,
+    availableAgents: async () => Option.isNone(maybeAgents)
+      ? []
+      : (await maybeAgents.value.available()).map((s) => s.provider),
+  });
 });
 
 interface PrWatchStart {
@@ -78,17 +94,30 @@ const cannot = (reason: string): PrWatch => ({ watching: () => ({ state: 'not wa
 export const startPrWatch = (input: PrWatchStart): Promise<PrWatch> =>
   start(input).catch((cause: unknown) => cannot(`it could not start: ${describeFailure(cause)}`));
 
+interface PrWatchReady {
+  readonly settings: PrSettings;
+  readonly client: HttpClient.HttpClient;
+  readonly transport: ICommentRouterTransport;
+}
+
 const start = async (input: PrWatchStart): Promise<PrWatch> => {
   const { home } = input;
   const read = await Effect.runPromise(Effect.result(Effect.gen(function* () {
     const settings = yield* input.settings;
-    if (settings.watch.rules.length === 0) return undefined;
+    if (settings.watch.rules.length === 0) return Option.none<PrWatchReady>();
     const client = yield* pipe(HttpClient.HttpClient, Effect.provide(FetchHttpClient.layer));
-    return { settings, client, transport: yield* commentRouter({ ...input, settings, client }) };
+    const transport = yield* commentRouter({
+      home: input.home,
+      settingsFile: input.settingsFile,
+      maybeClaudeCommand: Option.fromUndefinedOr(input.claudeCommand),
+      settings,
+      client,
+    });
+    return Option.some<PrWatchReady>({ settings, client, transport });
   })));
   if (read._tag === 'Failure') return cannot(read.failure);
-  if (read.success === undefined) return { watching: () => ({ state: 'nothing set up' }) };
-  const { settings, client, transport } = read.success;
+  if (Option.isNone(read.success)) return { watching: () => ({ state: 'nothing set up' }) };
+  const { settings, client, transport } = read.success.value;
   const said = (what: string) => (e: unknown) => console.error(`[pr watch] ${what}: ${describeFailure(e)}`);
   const host = await hostReviews(home, (platform) => defineReviewWatch({ home, settings, transport, client, platform }));
   const { reviews, platform, runtime } = host;

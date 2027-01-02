@@ -1,4 +1,4 @@
-import { Effect } from 'effect';
+import { Effect, Option, String as EffectString } from 'effect';
 import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { keyOf } from '../key';
@@ -31,19 +31,24 @@ export function briefPrompt(home: string, { rule, pr }: Job): string {
 
 // A T3 webhook acknowledges dispatch before the agent finishes. Bind its local result to the
 // destination, full revision and prompt. Only PR Watch may publish, after rechecking GitHub.
-export async function draftBrief(input: {
+export async function draftBriefOption(input: {
   home: string; job: Job; settings: PrSettings; transport: ICommentRouterTransport;
-}): Promise<string | null> {
+}): Promise<Option.Option<string>> {
   const { home, job, settings, transport } = input;
   const { rule, signal, pr } = job;
   signal.throwIfAborted();
   const prompt = briefPrompt(home, job);
-  const harness = harnessNamed({ harnesses: settings.harnesses, name: rule.brief.harness })!;
+  const harness = Option.getOrElse(
+    Option.fromUndefinedOr(harnessNamed({ harnesses: settings.harnesses, name: rule.brief.harness })),
+    () => { throw new Error(`Unknown PR Watch harness ${rule.brief.harness}`); },
+  );
   const id = keyOf({ of: job.key, id: JSON.stringify([...(harness.kind === 't3' ? [harness.project] : []), rule.brief, prompt]) });
-  if (harness.kind === 'slack') return runSlackHarness({
-    markdown: settings.destinations.get(rule.destination)?.kind === 'slack-channel',
-    home, slack: settings.slack, settings: harness, requestId: id, prompt, signal,
-  });
+  if (harness.kind === 'slack') {
+    return Option.some(await runSlackHarness({
+      markdown: Option.exists(Option.fromUndefinedOr(settings.destinations.get(rule.destination)), (dest) => dest.kind === 'slack-channel'),
+      home, slack: settings.slack, settings: harness, requestId: id, prompt, signal,
+    }));
+  }
   const folder = prWatchBriefs(prWatchFolder(home));
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   const output = join(folder, id + '.md');
@@ -51,16 +56,21 @@ export async function draftBrief(input: {
     const fd = openSync(output, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > 16_384 || (process.getuid && stat.uid !== process.getuid())) throw new Error('Invalid PR brief');
-      const text = readFileSync(fd, 'utf8').trim();
-      if (!text) throw new Error('Empty PR brief');
-      return text;
+      if (!stat.isFile() || stat.size > 16_384 || Option.exists(Option.fromUndefinedOr(process.getuid), (getuid) => stat.uid !== getuid())) {
+        throw new Error('Invalid PR brief');
+      }
+      const text = EffectString.trim(readFileSync(fd, 'utf8'));
+      if (EffectString.isEmpty(text)) throw new Error('Empty PR brief');
+      return Option.some(text);
     } finally { closeSync(fd); }
   }
   const receipt = output + '.requested';
-  const last = statSync(receipt, { throwIfNoEntry: false });
-  if (last && Date.now() - last.mtimeMs < 30 * 60_000) return null;
-  const attempt = last ? Number(readFileSync(receipt, 'utf8')) + 1 : 1;
+  const maybeLast = Option.fromUndefinedOr(statSync(receipt, { throwIfNoEntry: false }));
+  if (Option.exists(maybeLast, (last) => Date.now() - last.mtimeMs < 30 * 60_000)) return Option.none();
+  const attempt = Option.match(maybeLast, {
+    onNone: () => 1,
+    onSome: () => Number(readFileSync(receipt, 'utf8')) + 1,
+  });
   await Effect.runPromise(Effect.gen(() => transport.send({
     route: { project: harness.project, thread: { kind: 'pull request', url: pr.url } },
     delivery: {
@@ -70,5 +80,11 @@ export async function draftBrief(input: {
     },
   })), { signal });
   writeFileSync(receipt, String(attempt), { mode: 0o600 });
-  return null;
+  return Option.none();
+}
+
+export async function draftBrief(input: {
+  home: string; job: Job; settings: PrSettings; transport: ICommentRouterTransport;
+}): Promise<string | null> {
+  return Option.getOrNull(await draftBriefOption(input));
 }

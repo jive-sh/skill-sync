@@ -50,8 +50,22 @@ test('a selection requires validated fields, a rule that watches review requests
   const fields = { ruleId: 'direct', urls: [first] };
   try {
     await f.reviews.turn();
-    expect(JSON.stringify(await f.event.schema())).toContain(first);
-    expect(JSON.stringify(await f.event.schema())).not.toContain('Change');
+    const schema = await f.event.schema();
+    expect(schema).toMatchObject({
+      $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', additionalProperties: false,
+      required: ['ruleId', 'urls'], properties: {
+        ruleId: { type: 'string', pattern: '^[\\w-]+$' },
+        urls: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', maxLength: 512 } },
+      },
+    });
+    expect(JSON.stringify(schema)).toContain(first);
+    expect(JSON.stringify(schema)).not.toContain('Change');
+    const urls = Array.from({ length: 20 }, (_, n) => first + n);
+    expect(() => f.event.validate?.({ ...fields, urls })).not.toThrow();
+    expect(() => f.event.validate?.({ ...fields, urls: [...urls, second] })).toThrow('Invalid request arguments.');
+    const longest = first.padEnd(512, '1');
+    expect(() => f.event.validate?.({ ...fields, urls: [longest] })).not.toThrow();
+    expect(() => f.event.validate?.({ ...fields, urls: [longest + '1'] })).toThrow('Invalid request arguments.');
     for (const id of ['removed', 'intake']) {
       await expect(f.submit({ ...fields, ruleId: id })).rejects.toThrow();
     }

@@ -5,8 +5,7 @@
  * each at a time, the next as the last ends.
  */
 import { runner, runSystemWorkflows } from '../local-platform';
-import { z } from 'zod';
-import type { WorkflowHost } from '../workflows';
+import { noEventFields, type WorkflowHost } from '../workflows';
 import type { Harnesses } from '../harnesses';
 import { startLimits } from '../workflow-limits';
 import {
@@ -406,8 +405,7 @@ export const startCommentWatch = async (input: {
     workflows: { platform: watch.platform, events: [{
       workflow: FIND_WORKFLOW, event: 'scan',
       description: 'Start a scan of all configured comment sources. The normal reconciliation rules apply.',
-      schema: async () => z.toJSONSchema(z.strictObject({})),
-      validate: fields => z.strictObject({}).parse(fields),
+      ...noEventFields,
       async submit({ arrived }) {
         await watch.find(arrived);
         return { accepted: true, turn: arrived };

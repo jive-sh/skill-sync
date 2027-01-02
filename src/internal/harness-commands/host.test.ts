@@ -4,11 +4,10 @@ import { Array, Effect, Option, Schema, String as EffectString } from 'effect';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { z } from 'zod';
 import { commentWatchPlatform } from '../comment-watch/platform';
 import { SlackApi, type Message } from '../slack/api';
 import { CHANNEL, FakeSlack, tokens } from '../slack/fake-slack.test';
-import { workflowDirectory, type WorkflowEvent } from '../workflows';
+import { workflowDirectory, workflowEventFields, type WorkflowEvent } from '../workflows';
 import { harnessChannels } from './channel';
 import { hostCommands, startHarnessCommands } from './host';
 import { commandsFolder } from './paths';
@@ -54,10 +53,9 @@ function fixture() {
     NAME, { payload: { run: Schema.String }, idempotencyKey: ({ run }) => run, success: Schema.Void, error: Schema.String });
   const submissions: string[] = [];
   const event: { submit: WorkflowEvent['submit'] } = { submit: async () => ({ queued: true }) };
-  const fields = z.strictObject({ title: z.string() });
   const directory = workflowDirectory('A'.repeat(43), [{ platform, events: [{
-    workflow: NAME, event: 'submit', description: 'Submits a change.', schema: async () => z.toJSONSchema(fields),
-    validate: (given) => fields.parse(given),
+    workflow: NAME, event: 'submit', description: 'Submits a change.',
+    ...workflowEventFields(Schema.Struct({ title: Schema.String })),
     submit: (input) => {
       submissions.push(input.requestId);
       return event.submit(input);

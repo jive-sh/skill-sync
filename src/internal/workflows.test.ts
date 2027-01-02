@@ -3,10 +3,9 @@ import { Effect, Schema } from 'effect';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { z } from 'zod';
 import { writerModels } from './workflow-activity';
 import { commentWatchPlatform } from './comment-watch/platform';
-import { workflowDirectory, workflowReply, type WorkflowEvent, type WorkflowRequest } from './workflows';
+import { noEventFields, workflowDirectory, workflowEventFields, workflowReply, type WorkflowEvent, type WorkflowRequest } from './workflows';
 
 const folders: string[] = [];
 afterEach(() => { for (const folder of folders.splice(0)) rmSync(folder, { recursive: true, force: true }); });
@@ -22,10 +21,9 @@ const describe: WorkflowRequest = { type: 'workflowRequest', id: 'call', operati
 const fields = { title: 'title', records: [1, 2] };
 const args = { event: 'submit', fields, requestId: 'one' };
 const submit: WorkflowRequest = { ...describe, operation: 'submitEvent', direct: true, args };
-const input = z.strictObject({ title: z.string(), records: z.array(z.number()) });
 const event: WorkflowEvent = {
-  workflow: name, event: 'submit', description: 'Submit a change.', schema: async () => z.toJSONSchema(input),
-  validate: fields => input.parse(fields),
+  workflow: name, event: 'submit', description: 'Submit a change.',
+  ...workflowEventFields(Schema.Struct({ title: Schema.String, records: Schema.Array(Schema.Finite) })),
   submit: async ({ requestId, arrived }) => ({ requestId, arrived }),
 };
 function fixture(folder = temporary(), names = [name], events = [event]) {
@@ -48,6 +46,93 @@ test('the catalog names each workflow by its slug alone, and excludes collisions
   expect(await workflowReply(directory, { ...describe, workflow: 'panda.publish-change-2' })).toBeUndefined();
   expect(await workflowReply(directory, { ...describe, workflow: 'my-mac-2/publish' })).toBeUndefined();
 });
+
+test('malformed workflow envelopes are ignored before dispatch', async () => {
+  const { directory } = fixture();
+  const execute = mock(directory.execute);
+  const { args: _, ...withoutArgs } = describe;
+  const { clientId: _client, ...withoutClient } = describe;
+  for (const input of [
+    null, [], {}, withoutArgs, withoutClient, { ...describe, type: 'workflowResult' },
+    { ...describe, operation: 'other' }, { ...describe, extra: true },
+    { ...describe, workflow: 'publish--change' }, { ...describe, workflow: ' publish' },
+    { ...describe, workflow: 'a'.repeat(129) }, { ...describe, workflow: 'Publish' },
+    ...['', '   ', 'x'.repeat(257), 1].flatMap(value => [{ ...describe, id: value }, { ...describe, clientId: value }]),
+    ...[false, 'true', 1, null].map(direct => ({ ...submit, direct })),
+    ...[[], null, 'args', new Date()].map(args => ({ ...describe, args })),
+  ]) {
+    expect(await workflowReply({ ...directory, execute }, input)).toBeUndefined();
+  }
+  expect(execute).not.toHaveBeenCalled();
+  await expect(directory.execute({ ...describe, id: ' ' })).rejects.toThrow('Invalid request arguments.');
+});
+
+test('describe accepts only empty arguments and correlates the reply with the trimmed ID', async () => {
+  const { directory } = fixture();
+  const id = 'x'.repeat(256);
+  expect(await workflowReply(directory, { ...describe, id: ' ' + id + ' ', clientId: id })).toEqual({
+    type: 'workflowResult', id, ok: true,
+    value: { name, description: 'A declaration.', events: [{ event: event.event, description: event.description, schema: await event.schema() }] },
+  });
+  expect(await workflowReply(directory, { ...describe, workflow: 'a'.repeat(128) })).toMatchObject({
+    ok: false, error: 'Unknown or ambiguous workflow on this machine.',
+  });
+});
+
+test('an event with no fields advertises and enforces a closed empty object', async () => {
+  expect(await noEventFields.schema()).toEqual({
+    $schema: 'https://json-schema.org/draft/2020-12/schema', type: 'object', properties: {}, additionalProperties: false,
+  });
+  expect(noEventFields.validate({})).toEqual({});
+  expect(() => noEventFields.validate({ extra: true })).toThrow('Invalid request arguments.');
+});
+
+test('bad operation arguments return a correlated error without submitting or reserving a request ID', async () => {
+  const submitted = mock(event.submit);
+  const { directory } = fixture(temporary(), [name], [{ ...event, submit: submitted }]);
+  for (const input of [
+    { ...describe, args: { extra: true } },
+    ...[{}, { task: '1', extra: true }, { task: 1 }, { task: ' ' }, { task: 'x'.repeat(257) }]
+      .map(args => ({ ...describe, operation: 'getTask', args })),
+    { ...describe, operation: 'listTasks', args: { limit: 1, task: '1' } },
+    ...[0, -1, 101, 1.5, '1', null, NaN, Infinity].map(limit => ({ ...describe, operation: 'listTasks', args: { limit } })),
+    ...[{}, { event: 'submit', fields }, { requestId: 'one', fields }, { event: 'submit', requestId: 'one' },
+      { ...args, extra: true }, { ...args, fields: [] }, { ...args, fields: null }, { ...args, fields: 'fields' },
+      { ...args, fields: { ...fields, extra: true } }, { ...args, fields: { ...fields, records: ['private'] } },
+      ...['', '  ', 'x'.repeat(257), 1].flatMap(value => [{ ...args, event: value }, { ...args, requestId: value }]),
+    ].map(args => ({ ...submit, args })),
+  ]) {
+    expect(await workflowReply(directory, input)).toEqual({
+      type: 'workflowResult', id: describe.id, ok: false, error: 'Invalid request arguments.',
+    });
+  }
+  const { direct: _, ...readOnly } = submit;
+  expect(await workflowReply(directory, { ...readOnly, args: {} })).toMatchObject({
+    ok: false, error: 'This client can only read workflows.',
+  });
+  expect(submitted).not.toHaveBeenCalled();
+  expect(await workflowReply(directory, submit)).toMatchObject({ ok: true });
+  expect(submitted).toHaveBeenCalledTimes(1);
+});
+
+test('submitEvent normalizes identifiers before binding and passes the original field values', async () => {
+  const eventName = 'e'.repeat(256);
+  const requestId = 'r'.repeat(256);
+  const submitted = mock(event.submit);
+  const { directory } = fixture(temporary(), [name], [{ ...event, event: eventName, submit: submitted }]);
+  const values = { title: '  title  ', records: [2, 1] };
+  const request = { ...submit, args: { event: eventName, requestId, fields: values } };
+  const first = await workflowReply(directory, request);
+  expect(first).toMatchObject({ type: 'workflowResult', id: submit.id, ok: true });
+  expect(await workflowReply(directory, {
+    ...request, clientId: ' client ', args: {
+      event: ' ' + eventName, requestId: requestId + ' ', fields: { ...values, ['__proto__']: 'ignored' },
+    },
+  })).toEqual(first);
+  expect(submitted).toHaveBeenCalledTimes(2);
+  expect(submitted.mock.calls.map(([input]) => input.fields)).toEqual([values, values]);
+});
+
 
 test('the announcement draws every non-system declaration without granting access to graph-only workflows', async () => {
   const { host } = fixture(temporary(), [name, 'Publish-change 2']);
@@ -135,15 +220,24 @@ test('a failing graph or a message over 64 KiB in UTF-8 leaves the original cata
   expect(JSON.parse(directory.catalogMessage())).toEqual(original);
 });
 
-test('listing and reading tasks never return the private queue item or cross workflows', async () => {
+test('listTasks applies its default and bounds, and getTask trims its ID without crossing workflows', async () => {
   const { platform, directory } = fixture(temporary(), [name, 'Other']);
-  await Effect.runPromise(platform.tasks.recordListing({ workflow: name, work: { lines: [{ label: 'queue', items: ['private input'] }], waits: [] }, everyItem: false }));
-  const tasks = await directory.execute({ ...describe, operation: 'listTasks' }) as { task: string }[];
-  expect(tasks).toHaveLength(1);
+  const items = Array.from({ length: 101 }, (_, index) => 'private input ' + index);
+  await Effect.runPromise(platform.tasks.recordListing({ workflow: name, work: { lines: [{ label: 'queue', items }], waits: [] }, everyItem: false }));
+  const list: WorkflowRequest = { ...describe, operation: 'listTasks' };
+  const tasks = await directory.execute({ ...list, args: { limit: 100 } });
+  expect(tasks).toHaveLength(100);
   expect(JSON.stringify(tasks)).not.toContain('private');
-  const get = { ...describe, operation: 'getTask' as const, args: { task: tasks[0]!.task } };
-  expect(await directory.execute(get)).toEqual(tasks[0]!);
+  const page = await workflowReply(directory, list);
+  expect(page?.ok && page.value).toHaveLength(25);
+  expect(await directory.execute({ ...list, args: { limit: undefined } })).toHaveLength(25);
+  expect(await directory.execute({ ...list, args: { limit: 1 } })).toHaveLength(1);
+  const [first] = Schema.decodeUnknownSync(Schema.NonEmptyArray(Schema.Struct({ task: Schema.String })))(tasks);
+  const get: WorkflowRequest = { ...describe, operation: 'getTask', args: { task: ' ' + first.task + ' ' } };
+  expect(await workflowReply(directory, get)).toMatchObject({ ok: true, value: { task: first.task } });
+  expect(await directory.execute({ ...list, args: { limit: 1 } })).toEqual([await directory.execute(get)]);
   await expect(directory.execute({ ...get, workflow: 'other' })).rejects.toThrow('No such task');
+  await expect(directory.execute({ ...get, args: { task: 'x'.repeat(256) } })).rejects.toThrow('No such task');
 });
 
 test('a validated request recovers after a restart, and its request ID takes no other event', async () => {
@@ -152,13 +246,14 @@ test('a validated request recovers after a restart, and its request ID takes no 
   for (const changes of [{ event: 'internal' }, { fields: {} }, { approval: 'approval' }]) {
     await expect(directory.execute({ ...submit, args: { ...args, ...changes } })).rejects.toThrow();
   }
-  const result = await directory.execute(submit);
+  const receipt = Schema.decodeUnknownSync(Schema.Struct({ requestId: Schema.String, arrived: Schema.Number }));
+  const result = receipt(await directory.execute(submit));
   const resumed = fixture(folder).directory;
   expect(await resumed.execute({ ...submit, args: { ...args, fields: { records: [1, 2], title: 'title' } } })).toEqual(result);
   await expect(resumed.execute({ ...submit, args: { ...args, fields: { ...fields, records: [2, 1] } } })).rejects.toThrow('already bound');
   // Another request ID, or another client's, is another request.
   for (const other of [{ ...submit, args: { ...args, requestId: 'two' } }, { ...submit, clientId: 'other' }]) {
-    expect((await resumed.execute(other) as { requestId: string }).requestId).not.toBe((result as { requestId: string }).requestId);
+    expect(receipt(await resumed.execute(other)).requestId).not.toBe(result.requestId);
   }
 });
 
